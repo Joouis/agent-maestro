@@ -4,7 +4,7 @@
 [![Visual Studio Marketplace downloads](https://badgen.net/vs-marketplace/d/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
 [![Visual Studio Marketplace rating](https://badgen.net/vs-marketplace/rating/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
 
-Use your preferred coding client with the GitHub Copilot models available in VS Code. Agent Maestro provides a local API bridge for Claude Code, Claude Desktop, Codex, Gemini CLI, Grok Build, and other compatible clients. Model requests use VS Code's Copilot connection and remain subject to your account's model access and usage limits.
+Use your preferred coding client with the GitHub Copilot models available in VS Code. Agent Maestro provides a local API bridge for Claude Code, Claude Desktop, Codex, Gemini CLI, Antigravity CLI, Grok Build, and other compatible clients. Model requests use VS Code's Copilot connection and remain subject to your account's model access and usage limits.
 
 For automation, Agent Maestro also exposes Roo Code tasks through REST and MCP: start work, follow progress, and respond to tool approvals from another application. Cline integration currently supports basic task creation.
 
@@ -27,7 +27,7 @@ This README and the [documentation index](docs/README.md) describe this checkout
 ### Prerequisites
 
 - VS Code **1.142.0 or newer**, with GitHub Copilot signed in and eligible models available. The LLM proxy currently selects models from the `copilot` vendor.
-- Install the client you want to use: Claude Code, Claude Desktop, Codex, Gemini CLI, or Grok Build. Installing a client alone does not provide proxy models.
+- Install the client you want to use: Claude Code, Claude Desktop, Codex, Gemini CLI, Antigravity CLI, or Grok Build. Installing a client alone does not provide proxy models.
 - Install Roo Code or a compatible variant such as Kilo Code only if you need task orchestration. Cline is optional and currently supports task creation only.
 
 For source development, use Node.js 22 or newer and the pnpm version specified in [package.json](package.json).
@@ -46,15 +46,26 @@ Run **Agent Maestro: Get API Server Status** from the Command Palette to confirm
 
 Open the Command Palette and run the relevant command:
 
-| Client         | Command                                              | Configuration written                                                                             |
-| -------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Claude Code    | **Agent Maestro: Configure Claude Code Settings**    | Choose `~/.claude/settings.json` or `<workspace>/.claude/settings.json`                           |
-| Claude Desktop | **Agent Maestro: Configure Claude Desktop Settings** | Platform-specific `Claude-3p/configLibrary` gateway configuration                                 |
-| Codex          | **Agent Maestro: Configure Codex Settings**          | `~/.codex/config.toml`                                                                            |
-| Gemini CLI     | **Agent Maestro: Configure Gemini CLI Settings**     | Choose `~/.gemini/.env` or `<workspace>/.gemini/.env`, plus `settings.json` in the same directory |
-| Grok Build     | **Agent Maestro: Configure Grok Build Settings**     | `~/.grok/config.toml`, or `$GROK_HOME/config.toml` when that variable is set                      |
+| Client          | Command                                               | Configuration written                                                                                                |
+| --------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Claude Code     | **Agent Maestro: Configure Claude Code Settings**     | Choose `~/.claude/settings.json` or `<workspace>/.claude/settings.json`                                              |
+| Claude Desktop  | **Agent Maestro: Configure Claude Desktop Settings**  | Platform-specific `Claude-3p/configLibrary` gateway configuration                                                    |
+| Codex           | **Agent Maestro: Configure Codex Settings**           | `~/.codex/config.toml`                                                                                               |
+| Gemini CLI      | **Agent Maestro: Configure Gemini CLI Settings**      | Choose `~/.gemini/.env` or `<workspace>/.gemini/.env`, plus `settings.json` in the same directory                    |
+| Antigravity CLI | **Agent Maestro: Configure Antigravity CLI Settings** | `~/.gemini/antigravity-cli/settings.json`, plus user environment variables ([details](#antigravity-cli-environment)) |
+| Grok Build      | **Agent Maestro: Configure Grok Build Settings**      | `~/.grok/config.toml`, or `$GROK_HOME/config.toml` when that variable is set                                         |
 
 For Claude Code, Codex, Gemini CLI, or Grok Build, choose a model from the picker. If the list is empty, check Copilot sign-in and model availability in VS Code before continuing. Claude Code and Gemini CLI also offer project settings when you want the configuration limited to this workspace. Grok Build reads custom models only from its user config, so that command always writes there.
+
+#### Antigravity CLI Environment
+
+Antigravity CLI reads its API key and base URL only from environment variables, not from a config file. The configurator sets `modelProvider` to `gemini` in its settings, then persists `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL` for your user account. Before writing, it lists every file and command and asks for confirmation:
+
+- **Windows:** user environment variables via `setx`.
+- **macOS:** a `com.agent-maestro.env` LaunchAgent, which macOS reports as a new login item, plus the shell files below.
+- **macOS and Linux shells:** a marked block in shell files that already exist (`~/.bashrc`, the bash login file, `~/.profile`, zsh, nushell `env.nu`, PowerShell profiles), and `agent-maestro.fish` in an existing fish `conf.d`. Agent Maestro never creates shell profiles; if none exist, it shows lines to add yourself.
+
+New VS Code terminals get the variables at once. Restart other terminals and apps. If `GEMINI_API_KEY` is already set, you choose whether to keep it or use the placeholder. Gemini CLI and Google GenAI SDKs read the same variables, so they will also use Agent Maestro. If you change the API server port, the variables are updated the next time the extension starts. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo; it leaves `settings.json` unchanged.
 
 Claude Code also offers an optional model for its client-side auto mode classifier (`CLAUDE_CODE_AUTO_MODE_MODEL`, Claude Code 2.1.301+). Choose **Skip** to let Claude Code use its default.
 
@@ -71,6 +82,7 @@ Start a fresh client session so it loads the new configuration. For CLI clients,
 | Claude Code CLI | Run `claude`                                         |
 | Codex CLI       | Run `codex`                                          |
 | Gemini CLI      | Run `gemini`                                         |
+| Antigravity CLI | Run `agy` in a new terminal                          |
 | Grok Build      | Start a new `grok` session                           |
 | Claude Desktop  | Fully quit and reopen the app, then start a new chat |
 

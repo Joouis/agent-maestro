@@ -1,0 +1,417 @@
+import { execFile } from "child_process";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { promisify } from "util";
+
+export type EnvVars = Record<string, string>;
+
+export const BLOCK_START = "# >>> agent-maestro >>>";
+export const BLOCK_END = "# <<< agent-maestro <<<";
+export const LAUNCH_AGENT_LABEL = "com.agent-maestro.env";
+
+/**
+ * `block` upserts a marked block into a file the user already owns.
+ * `create` writes a whole file that Agent Maestro owns.
+ */
+export interface FileEdit {
+  path: string;
+  action: "block" | "create";
+  content: string;
+}
+
+export interface CommandStep {
+  file: string;
+  args: string[];
+  /** Shown to the user instead of `args`, which may contain secrets. */
+  display: string;
+  ignoreFailure?: boolean;
+}
+
+export interface PersistPlan {
+  edits: FileEdit[];
+  commands: CommandStep[];
+}
+
+export interface PlanContext {
+  platform: NodeJS.Platform;
+  home: string;
+  env: NodeJS.ProcessEnv;
+  uid?: number;
+  exists: (p: string) => boolean;
+}
+
+export function defaultPlanContext(): PlanContext {
+  return {
+    platform: process.platform,
+    home: os.homedir(),
+    env: process.env,
+    uid: process.getuid?.(),
+    exists: (p) => fs.existsSync(p),
+  };
+}
+
+export function amEnvShPath(home: string): string {
+  return path.join(home, ".agent-maestro", "env.sh");
+}
+
+export function launchAgentPath(home: string): string {
+  return path.join(
+    home,
+    "Library",
+    "LaunchAgents",
+    `${LAUNCH_AGENT_LABEL}.plist`,
+  );
+}
+
+function xdgConfig(ctx: PlanContext): string {
+  return ctx.env.XDG_CONFIG_HOME || path.join(ctx.home, ".config");
+}
+
+const shQuote = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+const fishQuote = (v: string) => `'${v.replace(/[\\']/g, (c) => `\\${c}`)}'`;
+const psQuote = (v: string) => `'${v.replace(/'/g, "''")}'`;
+const xmlEscape = (v: string) =>
+  v
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+
+const HEADER =
+  "# Managed by Agent Maestro. Remove with the Agent Maestro command.";
+
+function posixSourceLine(): string {
+  const file = '"$HOME/.agent-maestro/env.sh"';
+  return `if [ -f ${file} ]; then . ${file}; fi`;
+}
+
+/** POSIX shell config files that exist and should source env.sh. */
+function posixTargets(ctx: PlanContext): string[] {
+  const h = (f: string) => path.join(ctx.home, f);
+  const targets: string[] = [];
+  const add = (p: string | undefined) => {
+    if (p && ctx.exists(p) && !targets.includes(p)) {
+      targets.push(p);
+    }
+  };
+
+  add(h(".bashrc"));
+  // bash login shells read only the first of these that exists.
+  add([".bash_profile", ".bash_login", ".profile"].map(h).find(ctx.exists));
+  add(h(".profile"));
+
+  const zdot = ctx.env.ZDOTDIR || ctx.home;
+  const zshenv = path.join(zdot, ".zshenv");
+  if (ctx.exists(zshenv)) {
+    add(zshenv);
+  } else {
+    add(path.join(zdot, ".zprofile"));
+    add(path.join(zdot, ".zshrc"));
+  }
+  return targets;
+}
+
+function fishFile(ctx: PlanContext): string {
+  return path.join(xdgConfig(ctx), "fish", "conf.d", "agent-maestro.fish");
+}
+
+function nuCandidates(ctx: PlanContext): string[] {
+  const list = [path.join(xdgConfig(ctx), "nushell", "env.nu")];
+  if (ctx.platform === "darwin") {
+    list.push(
+      path.join(
+        ctx.home,
+        "Library",
+        "Application Support",
+        "nushell",
+        "env.nu",
+      ),
+    );
+  }
+  return list;
+}
+
+function pwshCandidates(ctx: PlanContext): string[] {
+  const dir = path.join(xdgConfig(ctx), "powershell");
+  return [
+    path.join(dir, "Microsoft.PowerShell_profile.ps1"),
+    path.join(dir, "profile.ps1"),
+  ];
+}
+
+function launchAgentPlist(vars: EnvVars): string {
+  const script = Object.entries(vars)
+    .map(([k, v]) => `launchctl setenv ${k} ${shQuote(v)}`)
+    .join("; ");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCH_AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>${xmlEscape(script)}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+`;
+}
+
+/**
+ * Computes every file write and command needed to persist `vars` for the
+ * current user, without side effects. Shell config files are only touched
+ * when they already exist.
+ */
+export function planPersistence(vars: EnvVars, ctx: PlanContext): PersistPlan {
+  const entries = Object.entries(vars);
+
+  if (ctx.platform === "win32") {
+    return {
+      edits: [],
+      commands: entries.map(([k, v]) => ({
+        file: "setx",
+        args: [k, v],
+        display: `setx ${k} (user environment variable)`,
+      })),
+    };
+  }
+
+  const edits: FileEdit[] = [];
+  const commands: CommandStep[] = [];
+
+  const posix = posixTargets(ctx);
+  if (posix.length > 0) {
+    edits.push({
+      path: amEnvShPath(ctx.home),
+      action: "create",
+      content: [
+        HEADER,
+        ...entries.map(([k, v]) => `export ${k}=${shQuote(v)}`),
+      ].join("\n"),
+    });
+    for (const p of posix) {
+      edits.push({ path: p, action: "block", content: posixSourceLine() });
+    }
+  }
+
+  const fish = fishFile(ctx);
+  if (ctx.exists(path.dirname(fish))) {
+    edits.push({
+      path: fish,
+      action: "create",
+      content: [
+        HEADER,
+        ...entries.map(([k, v]) => `set -gx ${k} ${fishQuote(v)}`),
+      ].join("\n"),
+    });
+  }
+
+  for (const p of nuCandidates(ctx).filter(ctx.exists)) {
+    edits.push({
+      path: p,
+      action: "block",
+      content: entries
+        .map(([k, v]) => `$env.${k} = ${JSON.stringify(v)}`)
+        .join("\n"),
+    });
+  }
+
+  for (const p of pwshCandidates(ctx).filter(ctx.exists)) {
+    edits.push({
+      path: p,
+      action: "block",
+      content: entries.map(([k, v]) => `$env:${k} = ${psQuote(v)}`).join("\n"),
+    });
+  }
+
+  if (ctx.platform === "darwin") {
+    const plist = launchAgentPath(ctx.home);
+    edits.push({
+      path: plist,
+      action: "create",
+      content: launchAgentPlist(vars),
+    });
+    for (const [k, v] of entries) {
+      commands.push({
+        file: "launchctl",
+        args: ["setenv", k, v],
+        display: `launchctl setenv ${k}`,
+      });
+    }
+    commands.push(
+      {
+        file: "launchctl",
+        args: ["bootout", `gui/${ctx.uid}/${LAUNCH_AGENT_LABEL}`],
+        display: `launchctl bootout ${LAUNCH_AGENT_LABEL} (if loaded)`,
+        ignoreFailure: true,
+      },
+      {
+        file: "launchctl",
+        args: ["bootstrap", `gui/${ctx.uid}`, plist],
+        display: `launchctl bootstrap ${LAUNCH_AGENT_LABEL}`,
+      },
+    );
+  }
+
+  return { edits, commands };
+}
+
+/** Plans removal of everything {@link planPersistence} could have written. */
+export function planRemoval(keys: string[], ctx: PlanContext): PersistPlan {
+  if (ctx.platform === "win32") {
+    return {
+      edits: [],
+      commands: keys.map((k) => ({
+        file: "reg",
+        args: ["delete", "HKCU\\Environment", "/v", k, "/f"],
+        display: `reg delete HKCU\\Environment /v ${k}`,
+        ignoreFailure: true,
+      })),
+    };
+  }
+
+  const h = (f: string) => path.join(ctx.home, f);
+  const zdot = ctx.env.ZDOTDIR || ctx.home;
+  const blockFiles = [
+    ...[".bashrc", ".bash_profile", ".bash_login", ".profile"].map(h),
+    ...[".zshenv", ".zprofile", ".zshrc"].map((f) => path.join(zdot, f)),
+    ...nuCandidates(ctx),
+    ...pwshCandidates(ctx),
+  ];
+  const ownedFiles = [amEnvShPath(ctx.home), fishFile(ctx)];
+
+  const commands: CommandStep[] = [];
+  if (ctx.platform === "darwin") {
+    ownedFiles.push(launchAgentPath(ctx.home));
+    commands.push({
+      file: "launchctl",
+      args: ["bootout", `gui/${ctx.uid}/${LAUNCH_AGENT_LABEL}`],
+      display: `launchctl bootout ${LAUNCH_AGENT_LABEL}`,
+      ignoreFailure: true,
+    });
+    for (const k of keys) {
+      commands.push({
+        file: "launchctl",
+        args: ["unsetenv", k],
+        display: `launchctl unsetenv ${k}`,
+        ignoreFailure: true,
+      });
+    }
+  }
+
+  // An empty `content` means "remove": blocks are stripped, owned files deleted.
+  const edits: FileEdit[] = [
+    ...[...new Set(blockFiles)]
+      .filter(ctx.exists)
+      .map((p) => ({ path: p, action: "block" as const, content: "" })),
+    ...ownedFiles
+      .filter(ctx.exists)
+      .map((p) => ({ path: p, action: "create" as const, content: "" })),
+  ];
+  return { edits, commands };
+}
+
+/**
+ * Inserts, replaces, or (with an empty body) removes the Agent Maestro marked
+ * block, keeping the file's line endings.
+ */
+export function upsertBlock(text: string, body: string): string {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  const start = lines.indexOf(BLOCK_START);
+  const end = start >= 0 ? lines.indexOf(BLOCK_END, start) : -1;
+
+  const block = body ? [BLOCK_START, ...body.split("\n"), BLOCK_END] : [];
+
+  if (start >= 0 && end >= 0) {
+    lines.splice(start, end - start + 1, ...block);
+    // Drop the blank separator line left behind by a removal.
+    if (!body && start > 0 && lines[start - 1] === "" && lines[start] === "") {
+      lines.splice(start - 1, 1);
+    }
+    return lines.join(eol);
+  }
+
+  if (!body) {
+    return text;
+  }
+
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  const prefix = lines.length > 0 ? [...lines, ""] : [];
+  return [...prefix, ...block, ""].join(eol);
+}
+
+export function hasBlock(text: string): boolean {
+  return text.split(/\r?\n/).includes(BLOCK_START);
+}
+
+export type CommandRunner = (file: string, args: string[]) => Promise<void>;
+
+const execFileAsync = promisify(execFile);
+export const defaultCommandRunner: CommandRunner = async (file, args) => {
+  await execFileAsync(file, args, { windowsHide: true });
+};
+
+/** Applies a plan produced by {@link planPersistence} or {@link planRemoval}. */
+export async function applyPlan(
+  plan: PersistPlan,
+  run: CommandRunner = defaultCommandRunner,
+): Promise<void> {
+  for (const edit of plan.edits) {
+    if (edit.action === "create") {
+      if (!edit.content) {
+        fs.rmSync(edit.path, { force: true });
+        continue;
+      }
+      fs.mkdirSync(path.dirname(edit.path), { recursive: true });
+      // Owned files may contain an API key.
+      fs.writeFileSync(edit.path, `${edit.content}\n`, { mode: 0o600 });
+      fs.chmodSync(edit.path, 0o600);
+      continue;
+    }
+
+    const current = fs.readFileSync(edit.path, "utf8");
+    const next = upsertBlock(current, edit.content);
+    if (next !== current) {
+      fs.writeFileSync(edit.path, next);
+    }
+  }
+
+  for (const step of plan.commands) {
+    try {
+      await run(step.file, step.args);
+    } catch (error) {
+      if (!step.ignoreFailure) {
+        throw new Error(`${step.display} failed: ${(error as Error).message}`);
+      }
+    }
+  }
+}
+
+/** Renders the plan as human-readable lines, hiding command values. */
+export function describePlan(plan: PersistPlan): string[] {
+  const lines: string[] = [];
+  for (const e of plan.edits) {
+    if (e.action === "block") {
+      lines.push(
+        e.content
+          ? `Add a marked block to ${e.path}`
+          : `Remove the marked block from ${e.path}`,
+      );
+    } else {
+      lines.push(e.content ? `Write ${e.path}` : `Delete ${e.path}`);
+    }
+  }
+  for (const c of plan.commands) {
+    lines.push(`Run ${c.display}`);
+  }
+  return lines;
+}

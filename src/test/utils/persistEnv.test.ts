@@ -1,0 +1,309 @@
+import * as assert from "assert";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+
+import {
+  BLOCK_END,
+  BLOCK_START,
+  type PlanContext,
+  amEnvShPath,
+  applyPlan,
+  launchAgentPath,
+  planPersistence,
+  planRemoval,
+  upsertBlock,
+} from "../../utils/persistEnv";
+
+const VARS = {
+  GEMINI_API_KEY: "Powered by Agent Maestro",
+  GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:23333/api/gemini",
+};
+
+suite("persistEnv Test Suite", () => {
+  let home: string;
+
+  const ctx = (
+    platform: NodeJS.Platform,
+    env: NodeJS.ProcessEnv = {},
+  ): PlanContext => ({
+    platform,
+    home,
+    env,
+    uid: 501,
+    exists: (p) => fs.existsSync(p),
+  });
+  const touch = (rel: string, content = "") => {
+    const p = path.join(home, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content);
+    return p;
+  };
+  const edited = (plan: ReturnType<typeof planPersistence>) =>
+    plan.edits.map((e) => path.relative(home, e.path)).sort();
+
+  setup(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "persistEnv-"));
+  });
+
+  teardown(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  suite("upsertBlock", () => {
+    test("appends a block with a blank separator", () => {
+      const out = upsertBlock("alias ll='ls -l'\n", "X=1");
+      assert.strictEqual(
+        out,
+        `alias ll='ls -l'\n\n${BLOCK_START}\nX=1\n${BLOCK_END}\n`,
+      );
+    });
+
+    test("replaces an existing block in place", () => {
+      const before = `a\n${BLOCK_START}\nX=1\n${BLOCK_END}\nb\n`;
+      assert.strictEqual(
+        upsertBlock(before, "X=2"),
+        `a\n${BLOCK_START}\nX=2\n${BLOCK_END}\nb\n`,
+      );
+    });
+
+    test("is idempotent", () => {
+      const once = upsertBlock("a\n", "X=1");
+      assert.strictEqual(upsertBlock(once, "X=1"), once);
+    });
+
+    test("removes the block and its separator", () => {
+      const original = "a\n";
+      assert.strictEqual(
+        upsertBlock(upsertBlock(original, "X=1"), ""),
+        original,
+      );
+    });
+
+    test("keeps CRLF line endings", () => {
+      const out = upsertBlock("a\r\n", "X=1");
+      assert.strictEqual(
+        out,
+        `a\r\n\r\n${BLOCK_START}\r\nX=1\r\n${BLOCK_END}\r\n`,
+      );
+    });
+
+    test("removal leaves files without a block unchanged", () => {
+      assert.strictEqual(upsertBlock("a\nb", ""), "a\nb");
+    });
+  });
+
+  suite("planPersistence", () => {
+    test("Windows uses setx only", () => {
+      const plan = planPersistence(VARS, ctx("win32"));
+      assert.deepStrictEqual(plan.edits, []);
+      assert.deepStrictEqual(
+        plan.commands.map((c) => [c.file, ...c.args]),
+        [
+          ["setx", "GEMINI_API_KEY", VARS.GEMINI_API_KEY],
+          ["setx", "GOOGLE_GEMINI_BASE_URL", VARS.GOOGLE_GEMINI_BASE_URL],
+        ],
+      );
+    });
+
+    test("Linux with no shell config files plans nothing", () => {
+      const plan = planPersistence(VARS, ctx("linux"));
+      assert.deepStrictEqual(plan, { edits: [], commands: [] });
+    });
+
+    test("only existing files are targeted", () => {
+      touch(".bashrc");
+      touch(".profile");
+      const plan = planPersistence(VARS, ctx("linux"));
+      assert.deepStrictEqual(edited(plan), [
+        ".agent-maestro/env.sh",
+        ".bashrc",
+        ".profile",
+      ]);
+    });
+
+    test("bash login uses the first existing login file", () => {
+      touch(".bash_profile");
+      touch(".profile");
+      const plan = planPersistence(VARS, ctx("linux"));
+      assert.ok(edited(plan).includes(".bash_profile"));
+      // .profile is still a target for sh/dash.
+      assert.ok(edited(plan).includes(".profile"));
+    });
+
+    test("zsh prefers .zshenv under ZDOTDIR", () => {
+      const zdot = path.join(home, "zdot");
+      touch("zdot/.zshenv");
+      touch("zdot/.zshrc");
+      touch(".zshrc");
+      const plan = planPersistence(VARS, ctx("linux", { ZDOTDIR: zdot }));
+      assert.deepStrictEqual(edited(plan), [
+        ".agent-maestro/env.sh",
+        "zdot/.zshenv",
+      ]);
+    });
+
+    test("zsh falls back to existing .zprofile and .zshrc", () => {
+      touch(".zprofile");
+      touch(".zshrc");
+      const plan = planPersistence(VARS, ctx("linux"));
+      assert.deepStrictEqual(edited(plan), [
+        ".agent-maestro/env.sh",
+        ".zprofile",
+        ".zshrc",
+      ]);
+    });
+
+    test("fish needs an existing conf.d directory", () => {
+      fs.mkdirSync(path.join(home, ".config", "fish"), { recursive: true });
+      assert.deepStrictEqual(planPersistence(VARS, ctx("linux")).edits, []);
+
+      fs.mkdirSync(path.join(home, ".config", "fish", "conf.d"));
+      const plan = planPersistence(VARS, ctx("linux"));
+      assert.deepStrictEqual(edited(plan), [
+        ".config/fish/conf.d/agent-maestro.fish",
+      ]);
+      assert.ok(
+        plan.edits[0].content.includes(
+          "set -gx GEMINI_API_KEY 'Powered by Agent Maestro'",
+        ),
+      );
+    });
+
+    test("nushell and pwsh blocks hold values directly", () => {
+      touch(".config/nushell/env.nu");
+      touch(".config/powershell/Microsoft.PowerShell_profile.ps1");
+      const plan = planPersistence(VARS, ctx("linux"));
+      const nu = plan.edits.find((e) => e.path.endsWith("env.nu"));
+      const ps = plan.edits.find((e) => e.path.endsWith(".ps1"));
+      assert.strictEqual(
+        nu?.content.split("\n")[1],
+        `$env.GOOGLE_GEMINI_BASE_URL = "${VARS.GOOGLE_GEMINI_BASE_URL}"`,
+      );
+      assert.strictEqual(
+        ps?.content.split("\n")[0],
+        "$env:GEMINI_API_KEY = 'Powered by Agent Maestro'",
+      );
+    });
+
+    test("nushell honors XDG_CONFIG_HOME and the macOS location", () => {
+      const xdg = path.join(home, "xdg");
+      touch("xdg/nushell/env.nu");
+      touch("Library/Application Support/nushell/env.nu");
+      const plan = planPersistence(
+        VARS,
+        ctx("darwin", { XDG_CONFIG_HOME: xdg }),
+      );
+      const nuPaths = edited(plan).filter((p) => p.endsWith("env.nu"));
+      assert.deepStrictEqual(nuPaths, [
+        "Library/Application Support/nushell/env.nu",
+        "xdg/nushell/env.nu",
+      ]);
+    });
+
+    test("macOS adds a LaunchAgent and launchctl steps", () => {
+      const plan = planPersistence(VARS, ctx("darwin"));
+      assert.deepStrictEqual(edited(plan), [
+        "Library/LaunchAgents/com.agent-maestro.env.plist",
+      ]);
+      assert.ok(
+        plan.edits[0].content.includes("launchctl setenv GEMINI_API_KEY"),
+      );
+      assert.deepStrictEqual(
+        plan.commands.map((c) => c.args[0]),
+        ["setenv", "setenv", "bootout", "bootstrap"],
+      );
+      assert.strictEqual(plan.commands[2].ignoreFailure, true);
+      assert.strictEqual(plan.commands[3].args[1], "gui/501");
+    });
+
+    test("values are quoted for the shell", () => {
+      touch(".bashrc");
+      const plan = planPersistence({ K: "a'b $HOME" }, ctx("linux"));
+      const envSh = plan.edits.find((e) => e.path === amEnvShPath(home));
+      assert.ok(envSh?.content.includes(`export K='a'\\''b $HOME'`));
+    });
+
+    test("command descriptions do not reveal values", () => {
+      const secret = { GEMINI_API_KEY: "sk-secret-value" };
+      for (const platform of ["win32", "darwin"] as const) {
+        const plan = planPersistence(secret, ctx(platform));
+        for (const c of plan.commands) {
+          assert.ok(!c.display.includes("sk-secret-value"));
+        }
+      }
+    });
+  });
+
+  suite("applyPlan and planRemoval", () => {
+    test("round trip restores user files and deletes owned files", async () => {
+      const bashrc = touch(".bashrc", "export PATH=$PATH:~/bin\n");
+      fs.mkdirSync(path.join(home, ".config", "fish", "conf.d"), {
+        recursive: true,
+      });
+
+      await applyPlan(planPersistence(VARS, ctx("linux")));
+      assert.ok(fs.readFileSync(bashrc, "utf8").includes(BLOCK_START));
+      assert.ok(fs.existsSync(amEnvShPath(home)));
+      if (process.platform !== "win32") {
+        assert.strictEqual(fs.statSync(amEnvShPath(home)).mode & 0o777, 0o600);
+      }
+
+      await applyPlan(planRemoval(Object.keys(VARS), ctx("linux")));
+      assert.strictEqual(
+        fs.readFileSync(bashrc, "utf8"),
+        "export PATH=$PATH:~/bin\n",
+      );
+      assert.ok(!fs.existsSync(amEnvShPath(home)));
+      assert.ok(
+        !fs.existsSync(
+          path.join(home, ".config", "fish", "conf.d", "agent-maestro.fish"),
+        ),
+      );
+    });
+
+    test("sourcing env.sh exports the values", async function () {
+      if (process.platform === "win32") {
+        this.skip();
+      }
+      touch(".profile");
+      await applyPlan(planPersistence(VARS, ctx("linux")));
+      const { execFileSync } = await import("child_process");
+      const out = execFileSync(
+        "/bin/sh",
+        ["-c", `. "${path.join(home, ".profile")}"; echo "$GEMINI_API_KEY"`],
+        { env: { HOME: home, PATH: process.env.PATH } },
+      ).toString();
+      assert.strictEqual(out.trim(), VARS.GEMINI_API_KEY);
+    });
+
+    test("removal on macOS unloads and deletes the LaunchAgent", async () => {
+      await applyPlan(planPersistence(VARS, ctx("darwin")), async () => {});
+      assert.ok(fs.existsSync(launchAgentPath(home)));
+
+      const calls: string[] = [];
+      await applyPlan(
+        planRemoval(Object.keys(VARS), ctx("darwin")),
+        async (file, args) => {
+          calls.push(`${file} ${args.join(" ")}`);
+          throw new Error("not loaded");
+        },
+      );
+      assert.ok(!fs.existsSync(launchAgentPath(home)));
+      assert.deepStrictEqual(calls, [
+        "launchctl bootout gui/501/com.agent-maestro.env",
+        "launchctl unsetenv GEMINI_API_KEY",
+        "launchctl unsetenv GOOGLE_GEMINI_BASE_URL",
+      ]);
+    });
+
+    test("a required command failure is reported", async () => {
+      await assert.rejects(
+        applyPlan(planPersistence(VARS, ctx("win32")), async () => {
+          throw new Error("denied");
+        }),
+        /setx GEMINI_API_KEY .* failed: denied/,
+      );
+    });
+  });
+});

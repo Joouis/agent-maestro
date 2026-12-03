@@ -1,0 +1,193 @@
+# Antigravity CLI Configurator, 2026-12-03
+
+> **Status:** Implemented; see [README Antigravity CLI environment](../README.md#antigravity-cli-environment). Baseline: `f66b6d9` (v2.17.1). Tested against agy 1.5.22.
+
+## Problem
+
+Agent Maestro (AM) already configures Claude Code, Codex, Grok Build, and Gemini CLI by writing each tool's own config file. Antigravity CLI (`agy`) cannot be configured that way:
+
+- `~/.gemini/antigravity-cli/settings.json` must contain `"modelProvider": "gemini"`. Without it, agy ignores `GEMINI_API_KEY` and uses Google sign-in.
+- The API key and base URL are read **only from the process environment**: `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`. agy does not read `.env` files, and `settings.json` has no `env` block ([Antigravity settings](https://antigravity.google/docs/settings/), [KeyVia guide](https://keyvia.cc/en/docs/antigravity)).
+- `GOOGLE_GEMINI_BASE_URL` is the root URL without `/v1beta`, because agy appends the path. AM's value is `http://127.0.0.1:<proxyPort>/api/gemini`, the same as the Gemini CLI configurator.
+
+We do not know how users start agy: from a VS Code terminal, another terminal app, SSH, or WSL. So the two variables must persist at the user level, on Windows, macOS, and Linux.
+
+## Goals and non-goals
+
+Goals:
+
+- One command, **Configure Antigravity CLI**, that makes agy work from any newly started shell.
+- Every write outside VS Code is shown to the user first and needs explicit consent.
+- Writes are idempotent, update automatically when the port changes, and can be fully undone by a **Remove** command.
+- No administrator or root rights.
+
+Non-goals:
+
+- Creating shell config files or directories the user does not already have.
+- Changing system-wide files (`/etc/*`, `HKLM`, `/Library/*`).
+- Updating processes that are already running. Unix gives no way to do this.
+
+## Why this differs from earlier configurators
+
+Unix has no single, shell-independent store for per-user environment variables. A process inherits its environment from its parent, so a variable has to be injected wherever a session starts, and each kind of session has a different entry point. Windows has one store (`HKCU\Environment`), and macOS has `launchd`, so those platforms need only one write. Linux, and terminal sessions on macOS, need writes into each shell's startup files.
+
+These variables also have side effects. Gemini CLI and the Google GenAI SDKs read the same names, so after configuration they also point at AM. This must be stated in the consent dialog.
+
+## Design
+
+### Variables
+
+| Name                     | Value                                                                                                                              |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `GEMINI_API_KEY`         | Existing key if the user keeps it, otherwise the placeholder `Powered by Agent Maestro`; see [Existing API key](#existing-api-key) |
+| `GOOGLE_GEMINI_BASE_URL` | `http://${LOOPBACK_HOST}:${proxyPort}/api/gemini`                                                                                  |
+
+Both are built by one function, so every layer below writes the same data.
+
+### Layers
+
+| Layer   | Windows                         | macOS                            | Linux                              |
+| ------- | ------------------------------- | -------------------------------- | ---------------------------------- |
+| VS Code | `environmentVariableCollection` | same                             | same                               |
+| System  | `setx` (`HKCU\Environment`)     | LaunchAgent + `launchctl setenv` | none (shell layer only)            |
+| Shell   | not needed                      | shell table below                | shell table below (main mechanism) |
+
+**VS Code layer.** `context.environmentVariableCollection` with `persistent = true`. New integrated terminals get the variables at once, without touching the system. This is also what the "VS Code terminals only" choice does.
+
+**Windows.** Run `setx NAME value` for each variable. It writes `HKCU\Environment` and broadcasts `WM_SETTINGCHANGE`, so newly started cmd, PowerShell, pwsh, and Git Bash processes inherit the variables. No admin rights are needed. To remove, run `reg delete HKCU\Environment /v NAME /f`. Under WSL, the extension host runs on Linux, so only the Linux path applies.
+
+**macOS system layer.** Create **only our own file**, `~/Library/LaunchAgents/com.agent-maestro.env.plist`, with `RunAtLoad` running `launchctl setenv` for each variable. Then:
+
+1. Run `launchctl setenv` directly so it applies right away.
+2. Run `launchctl bootout gui/$UID/com.agent-maestro.env`, ignoring errors, then `launchctl bootstrap gui/$UID <plist>`.
+
+This covers every app launched by launchd after it restarts, including terminal apps, whatever shell they run. It needs no sudo. Since macOS 13, adding the agent shows a "Background Items Added" notification and a Login Items entry. The consent dialog says so in advance. To remove: `bootout`, delete the plist, and `launchctl unsetenv`.
+
+**Linux has no system layer.** `~/.config/environment.d` was considered and rejected: it only covers systemd graphical sessions, while agy is started from terminals, which the shell layer covers. Users of unsupported shells get the manual `export` lines in the completion message.
+
+### Shell layer (macOS and Linux)
+
+POSIX-family shells source one file that AM owns, `~/.agent-maestro/env.sh` (`export KEY="VALUE"`). Each shell config gets a marked, guarded block:
+
+```sh
+# >>> agent-maestro >>>
+[ -f "$HOME/.agent-maestro/env.sh" ] && . "$HOME/.agent-maestro/env.sh"
+# <<< agent-maestro <<<
+```
+
+**Write only what exists.** If a file or directory in the table below is missing, skip it. The only files AM creates are `~/.agent-maestro/env.sh`, and `agent-maestro.fish` inside a fish `conf.d/` directory that already exists.
+
+| Shell       | Target (only if it exists)                                                                                 | Content                                             |
+| ----------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| bash        | `~/.bashrc`                                                                                                | source block                                        |
+| bash login  | the first existing of `~/.bash_profile`, `~/.bash_login`, `~/.profile` (bash reads only that one)          | source block                                        |
+| sh/dash/ksh | `~/.profile`                                                                                               | source block                                        |
+| zsh         | `${ZDOTDIR:-$HOME}/.zshenv`; if missing, whichever of `.zprofile` and `.zshrc` exist                       | source block                                        |
+| fish        | `~/.config/fish/conf.d/` (directory)                                                                       | new `agent-maestro.fish` with `set -gx KEY "VALUE"` |
+| nushell     | `env.nu` under `$XDG_CONFIG_HOME/nushell`, `~/.config/nushell`, or `~/Library/Application Support/nushell` | block with `$env.KEY = "VALUE"`                     |
+| pwsh        | `~/.config/powershell/Microsoft.PowerShell_profile.ps1`, `profile.ps1`                                     | block with `$env:KEY = "VALUE"`                     |
+
+Rules:
+
+- If a block already exists, replace it in place. Sourcing the file twice (for example `.bash_profile` sourcing `.bashrc`) is harmless.
+- nushell and pwsh cannot source POSIX scripts, so their blocks hold the values directly and are rewritten when the port changes.
+- Values are quoted per shell syntax. Both values are under AM's control, but escaping is still applied.
+- tcsh, csh, elvish, and xonsh are not supported. The completion message shows how to set the variables by hand.
+- Writes keep the file's existing line endings and permissions, and add a final newline.
+
+### Command flow
+
+```mermaid
+flowchart TD
+  A[Configure Antigravity CLI] --> B[Start]
+  B --> K{Existing GEMINI_API_KEY?}
+  K -->|none| C
+  K -->|found| L[Ask: keep or replace with placeholder]
+  L --> C[Merge modelProvider: gemini into<br/>~/.gemini/antigravity-cli/settings.json]
+  C --> D[Set environmentVariableCollection]
+  D --> E[Plan: detect targets for this platform]
+  E --> F{Modal consent}
+  F -->|Continue| G[Apply plan, log every path]
+  F -->|VS Code terminals only| H[Done]
+  F -->|Cancel| H
+  G --> I[Remember persisted=true in globalState]
+  I --> J[Done: restart terminals/apps to apply]
+```
+
+Planning and applying are separate steps. `planPersistence()` returns the exact list of files to create or modify and commands to run, without side effects. The modal shows that list, and `applyPersistence(plan)` runs exactly that list. What the user approves is what gets written.
+
+Example modal (Linux):
+
+```text
+Agent Maestro will persist these variables for your user account:
+  GEMINI_API_KEY=Powered by Agent Maestro
+  GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:23333/api/gemini
+
+Append a marked source line to: ~/.bashrc, ~/.profile, ~/.zshenv
+Create: ~/.agent-maestro/env.sh, ~/.config/fish/conf.d/agent-maestro.fish
+
+Gemini CLI and Google GenAI SDKs read the same variables and will also use Agent Maestro.
+Already-open terminals and apps must be restarted. Undo any time with
+"Agent Maestro: Remove Antigravity CLI Environment".
+
+[Continue]  [VS Code terminals only]  [Cancel]
+```
+
+If no target is found, the modal offers no Continue button. It shows the `export` lines to copy instead.
+
+### Existing API key
+
+Before planning, AM looks for an existing `GEMINI_API_KEY`, in this order: `process.env`, a previous AM-written value (`env.sh` or the Windows user variable), and the current `environmentVariableCollection`. If a value other than the placeholder is found, a modal asks:
+
+```text
+An existing GEMINI_API_KEY was found (AIza…x9Q2, from: process environment).
+If you set an Agent Maestro LLM API Key, keep it so agy can authenticate.
+If it is a real Google key, replace it so agy uses Agent Maestro instead.
+
+[Keep existing key]  [Replace with placeholder]  [Cancel]
+```
+
+- The key is masked: first 4 and last 4 characters only. It is never logged.
+- **Keep** writes the existing value into every layer. The consent dialog then states that the key will be stored **in plain text** in the listed files, which may be synced with dotfile repositories.
+- **Replace** writes the placeholder. If the user has set an AM LLM API Key, the dialog warns that requests will be rejected until the real AM key is used.
+- An existing `GOOGLE_GEMINI_BASE_URL` that differs from AM's URL is always replaced; the consent dialog shows the old value.
+- Port-change rewrites reuse the value chosen last time and do not ask again.
+
+### Port changes
+
+The proxy port is read only at activation, so the check runs then: if `globalState` records persistence with a different port, AM rewrites the targets it wrote last time: `env.sh`, the fish/nu/pwsh blocks, the Windows variables, and the LaunchAgent plist (plus `setenv`). The POSIX rc blocks never change. No new targets are added without asking again.
+
+### Removal
+
+**Remove Antigravity CLI Environment** deletes every marked block, every file AM created, and the Windows registry values; runs `bootout` and `unsetenv` on macOS; clears `environmentVariableCollection`; and clears the `globalState` flag. It leaves `settings.json` alone. The cleanup scans all known targets, not only the recorded ones, so it also cleans up after a lost `globalState`.
+
+## Implementation outline
+
+- `src/utils/persistEnv.ts` — `planPersistence(vars, platform, home)`, `applyPersistence(plan)`, and `removePersistence()`. Platform, home directory, and command runner are injectable for tests. Marker-block helpers live here.
+- `src/commands/configuratorCommands.ts` — `agent-maestro.configureAntigravityCli` and `agent-maestro.removeAntigravityCliEnv`.
+- `src/extension.ts` — the port-change hook in the existing `onDidChangeConfiguration` handler.
+- `package.json` — the two commands. `README.md` — an agy section listing what is written and how to undo it. Changeset: `minor`.
+
+## Testing
+
+Unit tests (Mocha, temp home directory):
+
+- Marker blocks: insert, replace in place, remove; CRLF files; missing final newline.
+- Existing-key detection order, masking, keep vs. replace, no prompt for the placeholder.
+- Planning: only existing targets are selected; bash login file precedence; `ZDOTDIR`; fish `conf.d` present vs. absent; nushell XDG vs. macOS path; empty plan.
+- Content snapshots per shell and per platform, including quoting.
+- Windows and macOS command sequences, using a fake command runner.
+
+Manual only, so it must be stated in the PR: new terminals on all three platforms, a macOS GUI app after relogin, a Linux GNOME session, SSH, WSL, and that removal restores a clean state.
+
+## Rejected: base URL in `customModelsConfig`
+
+`customModelsConfig.customModels.<key>.modelName` accepts `gemini-api://<base_url>/models/<model>`, which suggested `settings.json` could carry the base URL and drop `GOOGLE_GEMINI_BASE_URL` from the global environment. Tested against agy 1.5.22 with a request-logging listener:
+
+| Setup                                                     | Request seen                                                                                              |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `GOOGLE_GEMINI_BASE_URL` only (control)                   | `POST /api/gemini/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse`                     |
+| custom model, no env base URL (with or without `http://`) | none; agy calls the Google default endpoint and gets 404                                                  |
+| custom model + env base URL                               | `POST /api/gemini/v1beta/models/127.0.0.1:23411/api/gemini/models/gemini-3.5-flash:streamGenerateContent` |
+
+agy treats everything after `gemini-api://` as an opaque model ID and always sends it to the environment base URL. So `GOOGLE_GEMINI_BASE_URL` is still required, and the custom model adds nothing. A model picker step is not needed either, because AM fuzzy-matches agy's built-in Gemini model IDs. Re-check this if agy's `customModelsConfig` changes.
