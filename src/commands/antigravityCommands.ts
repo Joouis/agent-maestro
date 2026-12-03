@@ -296,7 +296,7 @@ export function registerAntigravityCommands(
         }
 
         vscode.window.showInformationMessage(
-          'Antigravity CLI configured. New VS Code terminals work now; restart other terminals and apps before running agy. To undo, run "Agent Maestro: Remove Antigravity CLI Environment".',
+          'Antigravity CLI configured. Open a new terminal to run agy. To undo, run "Agent Maestro: Remove Antigravity CLI Environment".',
         );
       }, "Failed to configure Antigravity CLI"),
     ),
