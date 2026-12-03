@@ -8,7 +8,7 @@ export type EnvVars = Record<string, string>;
 
 export const BLOCK_START = "# >>> agent-maestro >>>";
 export const BLOCK_END = "# <<< agent-maestro <<<";
-export const LAUNCH_AGENT_LABEL = "com.agent-maestro.env";
+const LAUNCH_AGENT_LABEL = "com.agent-maestro.env";
 
 /**
  * `block` upserts a marked block into a file the user already owns.
@@ -75,7 +75,7 @@ const xmlEscape = (v: string) =>
     .replace(/"/g, "&quot;");
 
 const HEADER =
-  "# Managed by Agent Maestro. Remove with the Agent Maestro command.";
+  '# Managed by Agent Maestro. Remove with "Agent Maestro: Remove Antigravity CLI Environment".';
 
 /** POSIX shell config files that exist. */
 function posixTargets(ctx: PlanContext): string[] {
@@ -350,14 +350,10 @@ export function upsertBlock(text: string, body: string): string {
   return [...prefix, ...block, ""].join(eol);
 }
 
-export function hasBlock(text: string): boolean {
-  return text.split(/\r?\n/).includes(BLOCK_START);
-}
-
 export type CommandRunner = (file: string, args: string[]) => Promise<void>;
 
 const execFileAsync = promisify(execFile);
-export const defaultCommandRunner: CommandRunner = async (file, args) => {
+const defaultCommandRunner: CommandRunner = async (file, args) => {
   await execFileAsync(file, args, { windowsHide: true });
 };
 
@@ -414,7 +410,7 @@ function tildify(p: string, home: string): string {
   return p.startsWith(home + path.sep) ? `~${p.slice(home.length)}` : p;
 }
 
-/** Describes the plan for the user, one line per file, without values. */
+/** Describes each change for the log, without values. */
 export function describePlan(plan: PersistPlan, home: string): string[] {
   const lines = plan.edits.map((e) => {
     const p = tildify(e.path, home);
@@ -437,7 +433,7 @@ export function describePlan(plan: PersistPlan, home: string): string[] {
   return lines;
 }
 
-/** Lists the files or registry location a plan touches, for dialogs. */
+/** Lists what a plan touches, for dialogs: paths, plus a Windows label. */
 export function planTargets(plan: PersistPlan, home: string): string[] {
   const targets = plan.edits.map((e) => tildify(e.path, home));
   if (plan.commands.some((c) => c.file === "setx" || c.file === "reg")) {

@@ -59,13 +59,15 @@ For Claude Code, Codex, Gemini CLI, or Grok Build, choose a model from the picke
 
 #### Antigravity CLI Environment
 
-Antigravity CLI reads its API key and base URL only from environment variables, not from a config file. The configurator sets `modelProvider` to `gemini` in its settings, then persists `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL` for your user account. Before writing, it lists every file and command and asks for confirmation:
+Antigravity CLI reads its API key and base URL only from environment variables, not from a config file. The configurator sets `modelProvider` to `gemini` in its settings, then persists `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL` for your user account. Before writing, it lists everything it will change and asks for confirmation:
 
 - **Windows:** user environment variables via `setx`.
 - **macOS:** a `com.agent-maestro.env` LaunchAgent, which macOS reports as a new login item, plus the shell files below.
 - **macOS and Linux shells:** an Agent Maestro section (between `# >>> agent-maestro >>>` markers) in shell files that already exist (`~/.bashrc`, the bash login file, `~/.profile`, zsh, nushell `env.nu`, PowerShell profiles), and `agent-maestro.fish` in an existing fish `conf.d`. Agent Maestro never creates shell profiles; if none exist, it shows lines to add yourself.
 
-New VS Code terminals get the variables at once. Restart other terminals and apps. If you have set an Agent Maestro LLM API Key, the configurator offers to write it, since agy needs it to authenticate; if `GEMINI_API_KEY` is already set, you choose whether to keep it. Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation names any `.env` file that would be overridden. If you change the API server port, the variables are updated the next time the extension starts. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo; it leaves `settings.json` unchanged.
+Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator offers to write it, since agy needs it to authenticate; with only an Admin API Key set, it asks you to set an LLM API Key first. If `GEMINI_API_KEY` is already set, you choose whether to keep it.
+
+Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation names any `.env` file that would be overridden. If you change the API server port, the variables are updated the next time the extension starts. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo; it leaves `settings.json` unchanged.
 
 Claude Code also offers an optional model for its client-side auto mode classifier (`CLAUDE_CODE_AUTO_MODE_MODEL`, Claude Code 2.1.301+). Choose **Skip** to let Claude Code use its default.
 

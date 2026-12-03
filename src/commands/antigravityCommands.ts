@@ -31,15 +31,20 @@ interface PersistedState {
   paths: string[];
 }
 
-export function getAntigravitySettingsPath(): string {
+function getAntigravitySettingsPath(): string {
   return path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
+}
+
+function tildify(p: string): string {
+  const home = os.homedir();
+  return p.startsWith(home) ? `~${p.slice(home.length)}` : p;
 }
 
 function baseUrl(port: number): string {
   return `http://${LOOPBACK_HOST}:${port}/api/gemini`;
 }
 
-export function maskKey(key: string): string {
+function maskKey(key: string): string {
   return key.length <= 10 ? "****" : `${key.slice(0, 4)}…${key.slice(-4)}`;
 }
 
@@ -117,13 +122,10 @@ function setTerminalEnv(context: vscode.ExtensionContext, vars: EnvVars) {
   }
 }
 
+// Only reached on Linux: Windows always has setx and macOS a LaunchAgent.
 function manualInstructions(vars: EnvVars): string {
   return Object.entries(vars)
-    .map(([k, v]) =>
-      process.platform === "win32"
-        ? `setx ${k} "${v}"`
-        : `export ${k}='${v.replace(/'/g, `'\\''`)}'`,
-    )
+    .map(([k, v]) => `export ${k}='${v.replace(/'/g, `'\\''`)}'`)
     .join("\n");
 }
 
@@ -132,30 +134,30 @@ function plannedPaths(plan: PersistPlan): string[] {
 }
 
 function confirmationDetail(vars: EnvVars, plan: PersistPlan): string {
-  const home = os.homedir();
   const lines = [
     "Agent Maestro will update:",
-    ...[getAntigravitySettingsPath(), ...planTargets(plan, home)].map(
-      (l) => `  ${l.replace(home, "~")}`,
-    ),
+    ...[
+      tildify(getAntigravitySettingsPath()),
+      ...planTargets(plan, os.homedir()),
+    ].map((l) => `  ${l}`),
   ];
   if (process.platform === "darwin") {
     lines.push(
       "",
-      'macOS will show a "Background Items Added" notification for this login item.',
+      'macOS will report the .plist file as a new login item ("Background Items Added").',
     );
   }
   if (vars[API_KEY] !== PLACEHOLDER_API_KEY) {
     lines.push(
       "",
-      "Your API key will be stored in plain text. Take care if you sync dotfiles.",
+      "Your API key will be stored in plain text in these locations.",
     );
   }
   const shadowed = shadowedGeminiEnvFiles(vars);
   if (shadowed.length > 0) {
     lines.push(
       "",
-      `Gemini CLI settings in ${shadowed.map((f) => f.replace(home, "~")).join(", ")} will be overridden, because environment variables take precedence over .env files.`,
+      `Gemini CLI settings in ${shadowed.map(tildify).join(", ")} will be overridden, because environment variables take precedence over .env files.`,
     );
   }
   return lines.join("\n");
@@ -203,7 +205,6 @@ async function chooseApiKey(
     amKey !== null
       ? [
           "Agent Maestro requires its LLM API Key, so agy needs it to authenticate.",
-          "The key will be stored in plain text in your user environment.",
           ...(existing
             ? [
                 `An existing ${API_KEY} was found (${maskKey(existing.value)}, from: ${existing.source}).`,
@@ -314,7 +315,7 @@ export function registerAntigravityCommands(
                     "",
                     manualInstructions(vars),
                     "",
-                    `Copy Commands also updates ${getAntigravitySettingsPath().replace(os.homedir(), "~")} and the VS Code terminal environment.`,
+                    `Copy Commands also updates ${tildify(getAntigravitySettingsPath())} and the VS Code terminal environment.`,
                   ].join("\n"),
                 },
                 copy,
@@ -376,9 +377,12 @@ export function registerAntigravityCommands(
             modal: true,
             detail: [
               "Agent Maestro will clean up:",
-              ...planTargets(plan, os.homedir()).map((l) => `  ${l}`),
+              ...[
+                ...planTargets(plan, os.homedir()),
+                "VS Code terminal environment",
+              ].map((l) => `  ${l}`),
               "",
-              `${getAntigravitySettingsPath()} is left unchanged.`,
+              `${tildify(getAntigravitySettingsPath())} is left unchanged.`,
             ].join("\n"),
           },
           remove,
@@ -394,7 +398,7 @@ export function registerAntigravityCommands(
           logger.info(`Antigravity CLI environment: ${line}`);
         }
         vscode.window.showInformationMessage(
-          "Antigravity CLI environment removed. Restart open terminals and apps to apply.",
+          "Antigravity CLI environment removed. Open a new terminal to apply.",
         );
       }, "Failed to remove Antigravity CLI environment"),
     ),
