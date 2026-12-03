@@ -122,15 +122,15 @@ Planning and applying are separate steps. `planPersistence()` returns the exact 
 Example modal (Linux). The variables themselves go to the output log, not the modal:
 
 ```text
-Agent Maestro will make these changes for your user account:
-  - Append an Agent Maestro section to ~/.bashrc
-  - Append an Agent Maestro section to ~/.profile
-  - Create ~/.config/fish/conf.d/agent-maestro.fish
+Agent Maestro will update:
+  ~/.bashrc
+  ~/.profile
+  ~/.config/fish/conf.d/agent-maestro.fish
 
 [Continue]  [VS Code Terminals Only]  [Cancel]
 ```
 
-The list depends on the platform. macOS adds `Add login item ~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows shows a single line, `Set user environment variables (HKCU\Environment)`. The restart and undo hints appear in the success notification, after the write.
+The modal lists paths only; the per-file action is logged. The list depends on the platform. macOS adds `~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows shows a single line, `HKCU\Environment`. The restart and undo hints appear in the success notification, after the write.
 
 **Gemini CLI override warning.** Gemini CLI loads `.env` files without overriding variables that are already set (checked in 0.68.0: `if (!Object.hasOwn(process.env, key))`). So global variables take precedence over `~/.gemini/.env` and the workspace `.gemini/.env` or `.env`. When one of those files sets `GEMINI_API_KEY` or `GOOGLE_GEMINI_BASE_URL` to a different value, the modal names the file and says its settings will be overridden. A generic "Gemini CLI and GenAI SDKs also read these variables" line was dropped: it was noise for users without a conflicting setup.
 

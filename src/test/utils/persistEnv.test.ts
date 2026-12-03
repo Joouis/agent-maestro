@@ -12,6 +12,7 @@ import {
   launchAgentPath,
   planPersistence,
   planRemoval,
+  planTargets,
   upsertBlock,
 } from "../../utils/persistEnv";
 
@@ -210,6 +211,18 @@ suite("persistEnv Test Suite", () => {
       touch(".bashrc");
       const plan = planPersistence({ K: "a'b $HOME" }, ctx("linux"));
       assert.strictEqual(plan.edits[0].content, `export K='a'\\''b $HOME'`);
+    });
+
+    test("plan targets list paths only", () => {
+      touch(".bashrc");
+      assert.deepStrictEqual(
+        planTargets(planPersistence(VARS, ctx("darwin")), home),
+        ["~/.bashrc", "~/Library/LaunchAgents/com.agent-maestro.env.plist"],
+      );
+      assert.deepStrictEqual(
+        planTargets(planPersistence(VARS, ctx("win32")), home),
+        ["HKCU\\Environment"],
+      );
     });
 
     test("plan descriptions differ per platform and hide values", () => {

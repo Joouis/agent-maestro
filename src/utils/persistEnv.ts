@@ -405,3 +405,12 @@ export function describePlan(plan: PersistPlan, home: string): string[] {
   }
   return lines;
 }
+
+/** Lists the files or registry location a plan touches, for dialogs. */
+export function planTargets(plan: PersistPlan, home: string): string[] {
+  const targets = plan.edits.map((e) => tildify(e.path, home));
+  if (plan.commands.some((c) => c.file === "setx" || c.file === "reg")) {
+    targets.push("HKCU\\Environment");
+  }
+  return targets;
+}

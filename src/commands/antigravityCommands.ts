@@ -13,6 +13,7 @@ import {
   describePlan,
   planPersistence,
   planRemoval,
+  planTargets,
 } from "../utils/persistEnv";
 import { createCommandHandler } from "./commandHandler";
 
@@ -131,8 +132,8 @@ function plannedPaths(plan: PersistPlan): string[] {
 function confirmationDetail(vars: EnvVars, plan: PersistPlan): string {
   const home = os.homedir();
   const lines = [
-    "Agent Maestro will make these changes for your user account:",
-    ...describePlan(plan, home).map((l) => `  - ${l}`),
+    "Agent Maestro will update:",
+    ...planTargets(plan, home).map((l) => `  ${l}`),
   ];
   if (process.platform === "darwin") {
     lines.push(
@@ -317,8 +318,8 @@ export function registerAntigravityCommands(
           {
             modal: true,
             detail: [
-              ...changes.map((l) => `- ${l}`),
-              "- Clear the VS Code terminal environment",
+              "Agent Maestro will clean up:",
+              ...planTargets(plan, os.homedir()).map((l) => `  ${l}`),
               "",
               `${getAntigravitySettingsPath()} is left unchanged.`,
             ].join("\n"),
