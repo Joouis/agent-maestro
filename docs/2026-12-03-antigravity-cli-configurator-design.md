@@ -16,7 +16,7 @@ We do not know how users start agy: from a VS Code terminal, another terminal ap
 
 Goals:
 
-- One command, **Configure Antigravity CLI**, that makes agy work from any newly started shell.
+- One command, **Configure Antigravity CLI Settings**, that makes agy work from any newly started shell.
 - Every write outside VS Code is shown to the user first and needs explicit consent.
 - Writes are idempotent, update automatically when the port changes, and can be fully undone by a **Remove** command.
 - No administrator or root rights.
@@ -102,7 +102,7 @@ Rules:
 
 ```mermaid
 flowchart TD
-  A[Configure Antigravity CLI] --> K{AM API keys}
+  A[Configure Antigravity CLI Settings] --> K{AM API keys}
   K -->|only Admin key| X[Stop: run Set LLM API Key first]
   K -->|LLM key or none| Q[AM LLM key or placeholder<br/>see API key choice]
   Q --> P[Plan targets for this platform]
@@ -119,7 +119,7 @@ flowchart TD
 
 Planning and applying are separate steps. `planPersistence()` returns the exact list of files to create or modify and commands to run, without side effects. The modal shows that list, and `applyPlan(plan)` runs exactly that list.
 
-Example modal (Linux). The variables themselves go to the output log, not the modal:
+Example modal (Linux). Values are not shown; the log records the base URL and the key source:
 
 ```text
 Agent Maestro will update:

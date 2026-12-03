@@ -14,6 +14,7 @@ import {
   planPersistence,
   planRemoval,
   planTargets,
+  tildify,
 } from "../utils/persistEnv";
 import { createCommandHandler } from "./commandHandler";
 
@@ -33,11 +34,6 @@ interface PersistedState {
 
 function getAntigravitySettingsPath(): string {
   return path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
-}
-
-function tildify(p: string): string {
-  const home = os.homedir();
-  return p.startsWith(home) ? `~${p.slice(home.length)}` : p;
 }
 
 function baseUrl(port: number): string {
@@ -130,7 +126,7 @@ function confirmationDetail(
   const lines = [
     "Agent Maestro will update:",
     ...[
-      tildify(getAntigravitySettingsPath()),
+      tildify(getAntigravitySettingsPath(), os.homedir()),
       ...planTargets(plan, os.homedir()),
     ].map((l) => `  ${l}`),
   ];
@@ -153,7 +149,7 @@ function confirmationDetail(
   if (shadowed.length > 0) {
     lines.push(
       "",
-      `Gemini CLI settings in ${shadowed.map(tildify).join(", ")} will be overridden, because environment variables take precedence over .env files.`,
+      `Gemini CLI settings in ${shadowed.map((f) => tildify(f, os.homedir())).join(", ")} will be overridden, because environment variables take precedence over .env files.`,
     );
   }
   return lines.join("\n");
@@ -172,7 +168,7 @@ async function chooseApiKey(
     await vscode.window.showWarningMessage(message, {
       modal: true,
       detail:
-        'Run "Agent Maestro: Set LLM API Key" first, then configure Antigravity CLI again.',
+        'Run "Agent Maestro: Set LLM API Key" to set a key different from the Admin API Key, then configure Antigravity CLI again.',
     });
     return undefined;
   };
@@ -213,7 +209,7 @@ export async function syncAntigravityEnv(
       : PLACEHOLDER_API_KEY;
   if (!key) {
     logger.warn(
-      "Antigravity CLI environment not updated for the new port: the Agent Maestro LLM API Key is no longer set. Run Configure Antigravity CLI again.",
+      'Antigravity CLI environment not updated for the new port: the Agent Maestro LLM API Key is no longer set. Run "Agent Maestro: Configure Antigravity CLI Settings" again.',
     );
     return;
   }
@@ -273,7 +269,7 @@ export function registerAntigravityCommands(
                     "",
                     manualInstructions(vars),
                     "",
-                    `Copy Commands also updates ${tildify(getAntigravitySettingsPath())} and the VS Code terminal environment.`,
+                    `Copy Commands also updates ${tildify(getAntigravitySettingsPath(), os.homedir())} and the VS Code terminal environment.`,
                   ].join("\n"),
                 },
                 copy,
@@ -340,7 +336,7 @@ export function registerAntigravityCommands(
                 "VS Code terminal environment",
               ].map((l) => `  ${l}`),
               "",
-              `${tildify(getAntigravitySettingsPath())} is left unchanged.`,
+              `${tildify(getAntigravitySettingsPath(), os.homedir())} is left unchanged.`,
             ].join("\n"),
           },
           remove,

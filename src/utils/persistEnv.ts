@@ -433,7 +433,7 @@ export async function applyPlan(
   }
 }
 
-function tildify(p: string, home: string): string {
+export function tildify(p: string, home: string): string {
   return p.startsWith(home + path.sep) ? `~${p.slice(home.length)}` : p;
 }
 
