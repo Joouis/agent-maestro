@@ -89,6 +89,18 @@ suite("persistEnv Test Suite", () => {
       );
     });
 
+    test("rejects unmatched or repeated markers", () => {
+      for (const bad of [
+        `a\n${BLOCK_START}\nuser line\n`,
+        `a\n${BLOCK_END}\n`,
+        `${BLOCK_END}\n${BLOCK_START}\n`,
+        `${BLOCK_START}\n${BLOCK_END}\n${BLOCK_START}\n${BLOCK_END}\n`,
+      ]) {
+        assert.throws(() => upsertBlock(bad, "X=1"), /Unmatched/);
+        assert.throws(() => upsertBlock(bad, ""), /Unmatched/);
+      }
+    });
+
     test("removal leaves files without a block unchanged", () => {
       assert.strictEqual(upsertBlock("a\nb", ""), "a\nb");
     });
@@ -361,6 +373,33 @@ suite("persistEnv Test Suite", () => {
       );
       assert.strictEqual(fs.readFileSync(oldZsh, "utf8"), "setopt x\n");
       assert.ok(!fs.existsSync(oldFish));
+    });
+
+    test("a bad marker in one file leaves every file untouched", async () => {
+      const bashrc = touch(".bashrc", "keep\n");
+      const profile = touch(".profile", `${BLOCK_START}\nuser line\n`);
+      await assert.rejects(
+        applyPlan(planPersistence(VARS, ctx("linux"))),
+        /\.profile: Unmatched/,
+      );
+      assert.strictEqual(fs.readFileSync(bashrc, "utf8"), "keep\n");
+      assert.strictEqual(
+        fs.readFileSync(profile, "utf8"),
+        `${BLOCK_START}\nuser line\n`,
+      );
+    });
+
+    test("explicit paths without the plist skip the LaunchAgent", () => {
+      const zshrc = touch(".zshrc");
+      const plan = planPersistence(VARS, ctx("darwin"), [zshrc]);
+      assert.deepStrictEqual(edited(plan), [".zshrc"]);
+      assert.deepStrictEqual(plan.commands, []);
+
+      const withPlist = planPersistence(VARS, ctx("darwin"), [
+        zshrc,
+        launchAgentPath(home),
+      ]);
+      assert.strictEqual(withPlist.commands.length, 4);
     });
   });
 });

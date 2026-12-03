@@ -222,8 +222,9 @@ export function planPersistence(
   const edits = (paths ?? detectTargets(ctx)).map((p) => editFor(p, vars));
   const commands: CommandStep[] = [];
 
-  if (ctx.platform === "darwin") {
-    const plist = launchAgentPath(ctx.home);
+  const plist = launchAgentPath(ctx.home);
+  // An explicit list without the plist means the user removed the login item.
+  if (ctx.platform === "darwin" && (!paths || paths.includes(plist))) {
     if (!edits.some((e) => e.path === plist)) {
       edits.push(editFor(plist, vars));
     }
@@ -320,17 +321,29 @@ export function planRemoval(
 
 /**
  * Inserts, replaces, or (with an empty body) removes the Agent Maestro marked
- * block, keeping the file's line endings.
+ * block, keeping the file's line endings. Throws on unmatched or repeated
+ * markers rather than guessing, since a wrong pairing would delete user lines.
  */
 export function upsertBlock(text: string, body: string): string {
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(/\r?\n/);
-  const start = lines.indexOf(BLOCK_START);
-  const end = start >= 0 ? lines.indexOf(BLOCK_END, start) : -1;
+  const starts = lines.flatMap((l, i) => (l === BLOCK_START ? [i] : []));
+  const ends = lines.flatMap((l, i) => (l === BLOCK_END ? [i] : []));
+  if (
+    starts.length > 1 ||
+    ends.length > 1 ||
+    starts.length !== ends.length ||
+    (starts.length === 1 && ends[0] < starts[0])
+  ) {
+    throw new Error(
+      `Unmatched Agent Maestro markers; fix or remove the lines between "${BLOCK_START}" and "${BLOCK_END}" by hand`,
+    );
+  }
 
   const block = body ? [BLOCK_START, ...body.split("\n"), BLOCK_END] : [];
 
-  if (start >= 0 && end >= 0) {
+  if (starts.length === 1) {
+    const [start, end] = [starts[0], ends[0]];
     lines.splice(start, end - start + 1, ...block);
     // Drop the blank separator line left behind by a removal.
     if (!body && start > 0 && lines[start - 1] === "" && lines[start] === "") {
@@ -373,6 +386,21 @@ export async function applyPlan(
   plan: PersistPlan,
   run: CommandRunner = defaultCommandRunner,
 ): Promise<void> {
+  // Compute every block edit first, so a bad marker leaves all files untouched.
+  const blockResults = new Map<string, string>();
+  for (const edit of plan.edits) {
+    if (edit.action === "block") {
+      try {
+        blockResults.set(
+          edit.path,
+          upsertBlock(fs.readFileSync(edit.path, "utf8"), edit.content),
+        );
+      } catch (error) {
+        throw new Error(`${edit.path}: ${(error as Error).message}`);
+      }
+    }
+  }
+
   for (const edit of plan.edits) {
     if (edit.action === "create") {
       if (!edit.content) {
@@ -386,9 +414,8 @@ export async function applyPlan(
       continue;
     }
 
-    const current = fs.readFileSync(edit.path, "utf8");
-    const next = upsertBlock(current, edit.content);
-    if (next !== current) {
+    const next = blockResults.get(edit.path)!;
+    if (next !== fs.readFileSync(edit.path, "utf8")) {
       fs.writeFileSync(edit.path, next);
     }
   }

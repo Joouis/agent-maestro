@@ -37,10 +37,10 @@ These variables also have side effects. Gemini CLI and the Google GenAI SDKs rea
 
 ### Variables
 
-| Name                     | Value                                                                                                                 |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| `GEMINI_API_KEY`         | AM LLM API Key, an existing key, or the placeholder `Powered by Agent Maestro`; see [API key choice](#api-key-choice) |
-| `GOOGLE_GEMINI_BASE_URL` | `http://${LOOPBACK_HOST}:${proxyPort}/api/gemini`                                                                     |
+| Name                     | Value                                                                                                              |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `GEMINI_API_KEY`         | AM LLM API Key if set, otherwise the placeholder `Powered by Agent Maestro`; see [API key choice](#api-key-choice) |
+| `GOOGLE_GEMINI_BASE_URL` | `http://${LOOPBACK_HOST}:${proxyPort}/api/gemini`                                                                  |
 
 Every layer below writes the same two values.
 
@@ -96,6 +96,7 @@ Rules:
 - Values are quoted per shell syntax. Both values are under AM's control, but escaping is still applied.
 - tcsh, csh, elvish, and xonsh are not supported; users set the variables by hand.
 - Writes keep the file's existing line endings and permissions, and add a final newline. Files AM creates (fish, plist) are mode `0600`, since they may hold a key.
+- Unmatched or repeated markers abort the whole write before any file changes, since a wrong pairing would delete user lines. The error names the file to fix by hand.
 
 ### Command flow
 
@@ -103,12 +104,11 @@ Rules:
 flowchart TD
   A[Configure Antigravity CLI] --> K{AM API keys}
   K -->|only Admin key| X[Stop: run Set LLM API Key first]
-  K -->|LLM key or none| Q[Choose API key<br/>see API key choice table]
-  Q -->|Cancel| Z[No changes]
+  K -->|LLM key or none| Q[AM LLM key or placeholder<br/>see API key choice]
   Q --> P[Plan targets for this platform]
   P -->|targets found| F{Consent: list settings.json + targets}
   P -->|none| N{No shell profile: show export lines}
-  F -->|Cancel| Z
+  F -->|Cancel| Z[No changes]
   F -->|Continue| W[Write settings.json and VS Code terminal env<br/>apply plan, log every path]
   N -->|Cancel| Z
   N -->|Copy Commands| C[Write settings.json and VS Code terminal env<br/>copy commands]
@@ -139,25 +139,23 @@ If no target is found (Linux only; Windows always has `setx` and macOS a LaunchA
 
 ### API key choice
 
-The key written depends on AM's authentication state and any existing `GEMINI_API_KEY` (from `process.env`, then the current `environmentVariableCollection`):
+The key depends only on AM's own authentication state:
 
-| AM keys            | Existing key  | Result                                                                       |
-| ------------------ | ------------- | ---------------------------------------------------------------------------- |
-| none               | none          | Placeholder, no prompt                                                       |
-| none               | found         | Ask: **Keep existing key** / **Replace with placeholder**                    |
-| LLM key set        | none or other | Ask: **Use Agent Maestro LLM API Key** (plus **Keep existing key** if found) |
-| LLM key set        | equals it     | Use it, no prompt                                                            |
-| only Admin key set | any           | Stop and ask the user to run **Set LLM API Key** first                       |
+| AM keys                          | Key written                                               |
+| -------------------------------- | --------------------------------------------------------- |
+| none                             | Placeholder                                               |
+| LLM key set, distinct from Admin | AM LLM API Key                                            |
+| only Admin key, or LLM = Admin   | None: stop and ask the user to set a distinct LLM API Key |
 
-- Without the LLM key, a placeholder would be rejected with 401, so it is never written silently.
-- The Admin key also opens LLM routes, but it guards control routes too, so it is never copied into dotfiles.
-- Keys are masked to the first and last 4 characters in dialogs and logs. A real key is stored in plain text, and the consent dialog says so.
-- `globalState` records which source was used (`agentMaestro`, `existing`, `placeholder`). Port-change rewrites read the key from that source again and do not ask.
+- An existing `GEMINI_API_KEY` is never kept. The consent dialog shows it masked (first and last 4 characters) and says it will be replaced. Users of AM point agy at the proxy, so a real Google key has no role there, and never keeping it means no other credential can reach the user environment.
+- The Admin key also opens LLM routes, but it guards control routes too, so it is never written.
+- When the AM LLM API Key is written, the consent dialog says it is stored in plain text. Shell profiles keep their existing permissions, so on a system where the home directory is readable by others, other local users could read it. Modern defaults (Ubuntu 21.04+ `0750` homes, macOS) prevent this, and the placeholder is not a secret.
+- `globalState` records the source (`agentMaestro` or `placeholder`). Port-change rewrites read the current LLM key again and stop with a log warning if it was cleared.
 - An existing `GOOGLE_GEMINI_BASE_URL` that differs from AM's URL is always replaced.
 
 ### Port changes
 
-The proxy port is read only at activation, so the check runs then: if `globalState` records persistence with a different port, AM rewrites exactly the recorded paths that still exist, using each file's own syntax, instead of re-detecting targets; otherwise a newly created `.zshenv` could leave an older `.zshrc` section stale. It also re-runs the Windows `setx` or macOS `launchctl` steps and updates the VS Code terminal environment. The **Copy Commands** path records an empty path list, so its terminal environment is resynced too. No new targets are added without asking again.
+The proxy port is read only at activation, so the check runs then: if `globalState` records persistence with a different port, AM rewrites exactly the recorded paths that still exist, using each file's own syntax, instead of re-detecting targets, because a newly created `.zshenv` could leave an older `.zshrc` section stale. It also re-runs the Windows `setx` steps, the macOS `launchctl` steps if the plist is still recorded and present (a login item the user deleted is not recreated), and updates the VS Code terminal environment. The **Copy Commands** path records an empty path list, so its terminal environment is resynced too. No new targets are added without asking again.
 
 ### Removal
 
@@ -174,13 +172,13 @@ The proxy port is read only at activation, so the check runs then: if `globalSta
 
 Unit tests (Mocha, temp home directory):
 
-- Marker blocks: insert, replace in place, remove; CRLF files; idempotence.
+- Marker blocks: insert, replace in place, remove; CRLF files; idempotence; unmatched markers abort all writes.
 - Planning: only existing targets are selected; bash login file precedence; `ZDOTDIR`; fish `conf.d` present vs. absent; nushell XDG vs. macOS path; empty plan; recorded paths keep their syntax.
 - Content per shell and per platform, including quoting; a real `/bin/sh` sources the result.
-- Removal round trip, including recorded paths outside current locations.
+- Removal round trip, including recorded paths outside current locations; recorded paths without the plist skip the LaunchAgent.
 - Windows and macOS command sequences with a fake command runner; command errors do not leak values.
 
-The API key choice and dialogs run in the extension host and are verified manually: configure and remove on Linux (WSL), Windows, and macOS, then run agy through AM.
+The key choice and dialogs run in the extension host and are verified manually: configure and remove on Linux (WSL), Windows, and macOS, then run agy through AM.
 
 ## Rejected: base URL in `customModelsConfig`
 
