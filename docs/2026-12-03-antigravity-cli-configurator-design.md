@@ -135,31 +135,33 @@ The modal lists paths only; the per-file action is logged. The list depends on t
 
 If no target is found, the modal offers no Continue button. It shows the `export` lines to copy instead.
 
-### Existing API key
+### API key choice
 
-Before planning, AM looks for an existing `GEMINI_API_KEY`, in this order: `process.env`, and the current `environmentVariableCollection`. If a value other than the placeholder is found, a modal asks:
+The key written depends on AM's authentication state and any existing `GEMINI_API_KEY` (from `process.env`, then the current `environmentVariableCollection`):
 
-```text
-An existing GEMINI_API_KEY was found (AIza…x9Q2, from: process environment).
-If you set an Agent Maestro LLM API Key, keep it so agy can authenticate.
-If it is a real Google key, replace it so agy uses Agent Maestro instead.
+| AM keys            | Existing key  | Result                                                                       |
+| ------------------ | ------------- | ---------------------------------------------------------------------------- |
+| none               | none          | Placeholder, no prompt                                                       |
+| none               | found         | Ask: **Keep existing key** / **Replace with placeholder**                    |
+| LLM key set        | none or other | Ask: **Use Agent Maestro LLM API Key** (plus **Keep existing key** if found) |
+| LLM key set        | equals it     | Use it, no prompt                                                            |
+| only Admin key set | any           | Stop and ask the user to run **Set LLM API Key** first                       |
 
-[Keep existing key]  [Replace with placeholder]  [Cancel]
-```
-
-- The key is masked: first 4 and last 4 characters only. It is never logged.
-- **Keep** writes the existing value into every layer. The consent dialog then states that the key will be stored **in plain text** in the listed files, which may be synced with dotfile repositories.
-- **Replace** writes the placeholder. If the user has set an AM LLM API Key, the dialog warns that requests will be rejected until the real AM key is used.
+- Without the LLM key, a placeholder would be rejected with 401, so it is never written silently.
+- The Admin key also opens LLM routes, but it guards control routes too, so it is never copied into dotfiles.
+- Keys are masked to the first and last 4 characters in dialogs and never logged. A real key is stored in plain text, and the dialogs say so.
+- `globalState` records which source was used (`agentMaestro`, `existing`, `placeholder`). Port-change rewrites read the key from that source again and do not ask.
 - An existing `GOOGLE_GEMINI_BASE_URL` that differs from AM's URL is always replaced.
-- Port-change rewrites reuse the value chosen last time and do not ask again.
+
+The confirmation lists `~/.gemini/antigravity-cli/settings.json` alongside the environment targets. The no-profile **Copy Commands** dialog states that it also updates `settings.json` and the VS Code terminal environment.
 
 ### Port changes
 
-The proxy port is read only at activation, so the check runs then: if `globalState` records persistence with a different port, AM rewrites the targets it wrote last time: the shell sections, the fish file, the Windows variables, and the LaunchAgent plist (plus `setenv`). No new targets are added without asking again.
+The proxy port is read only at activation, so the check runs then: if `globalState` records persistence with a different port, AM rewrites exactly the recorded paths that still exist, using each file's own syntax, instead of re-detecting targets; otherwise a newly created `.zshenv` could leave an older `.zshrc` section stale. It also re-runs the Windows `setx` or macOS `launchctl` steps and updates the VS Code terminal environment. The terminals-only **Copy Commands** path records an empty path list, so its terminal environment is resynced too. No new targets are added without asking again.
 
 ### Removal
 
-**Remove Antigravity CLI Environment** deletes every marked block, every file AM created, and the Windows registry values; runs `bootout` and `unsetenv` on macOS; clears `environmentVariableCollection`; and clears the `globalState` flag. It leaves `settings.json` alone. The cleanup scans all known targets, not only the recorded ones, so it also cleans up after a lost `globalState`.
+**Remove Antigravity CLI Environment** deletes every marked block, every file AM created, and the Windows registry values; runs `bootout` and `unsetenv` on macOS; clears `environmentVariableCollection`; and clears the `globalState` flag. It leaves `settings.json` alone. The cleanup covers both the current candidate locations and the recorded paths, so it works after a lost `globalState` and after `ZDOTDIR` or `XDG_CONFIG_HOME` changed. The state is cleared only after every step succeeds. `execFile` errors are redacted before they reach notifications or logs, because Node embeds the full command line, including any key.
 
 ## Implementation outline
 

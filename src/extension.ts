@@ -74,7 +74,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   await vscode.commands.executeCommand("agent-maestro.startProxyServer");
   await vscode.commands.executeCommand("agent-maestro.startMcpServer");
-  void syncAntigravityEnv(context, proxy.getStatus().port);
+  void syncAntigravityEnv(context, proxy);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((event) => {

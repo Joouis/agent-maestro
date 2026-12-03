@@ -23,9 +23,11 @@ const API_KEY = "GEMINI_API_KEY";
 const BASE_URL = "GOOGLE_GEMINI_BASE_URL";
 const STATE_KEY = "antigravityCli.persistedEnv";
 
+type KeySource = "agentMaestro" | "existing" | "placeholder";
+
 interface PersistedState {
   port: number;
-  keepExistingKey: boolean;
+  keySource: KeySource;
   paths: string[];
 }
 
@@ -133,7 +135,9 @@ function confirmationDetail(vars: EnvVars, plan: PersistPlan): string {
   const home = os.homedir();
   const lines = [
     "Agent Maestro will update:",
-    ...planTargets(plan, home).map((l) => `  ${l}`),
+    ...[getAntigravitySettingsPath(), ...planTargets(plan, home)].map(
+      (l) => `  ${l.replace(home, "~")}`,
+    ),
   ];
   if (process.platform === "darwin") {
     lines.push(
@@ -160,36 +164,72 @@ function confirmationDetail(vars: EnvVars, plan: PersistPlan): string {
 async function chooseApiKey(
   context: vscode.ExtensionContext,
   proxy: ProxyServer,
-): Promise<{ value: string; keep: boolean } | undefined> {
-  const existing = findExistingKey(context);
-  if (!existing) {
-    return { value: PLACEHOLDER_API_KEY, keep: false };
-  }
-
-  const keep = "Keep existing key";
-  const replace = "Replace with placeholder";
-  const amKeySet = proxy.getLlmApiKey() !== null;
-  const choice = await vscode.window.showWarningMessage(
-    `An existing ${API_KEY} was found (${maskKey(existing.value)}, from: ${existing.source}).`,
-    {
-      modal: true,
-      detail: [
-        "Keep it if it is your Agent Maestro LLM API Key, so agy can authenticate.",
-        "Replace it if it is a real Google key, so agy uses Agent Maestro instead.",
-        amKeySet
-          ? "\nAn Agent Maestro LLM API Key is set: requests with the placeholder will be rejected."
-          : "",
-      ].join("\n"),
-    },
-    keep,
-    replace,
-  );
-  if (!choice) {
+): Promise<{ value: string; source: KeySource } | undefined> {
+  const amKey = proxy.getLlmApiKey();
+  const keys = proxy.getApiKeys();
+  if (amKey === null && keys.admin.status !== "unset") {
+    // The Admin key also opens LLM routes, but it guards control routes too
+    // and must not be copied into dotfiles.
+    await vscode.window.showWarningMessage(
+      "Agent Maestro requires an API key for LLM requests.",
+      {
+        modal: true,
+        detail:
+          'Run "Agent Maestro: Set LLM API Key" first, then configure Antigravity CLI again.',
+      },
+    );
     return undefined;
   }
-  return choice === keep
-    ? { value: existing.value, keep: true }
-    : { value: PLACEHOLDER_API_KEY, keep: false };
+
+  const existing = findExistingKey(context);
+  if (amKey !== null && existing?.value === amKey) {
+    return { value: amKey, source: "agentMaestro" };
+  }
+
+  const useAm = "Use Agent Maestro LLM API Key";
+  const keep = "Keep existing key";
+  const replace = "Replace with placeholder";
+  const buttons =
+    amKey !== null
+      ? [useAm, ...(existing ? [keep] : [])]
+      : existing
+        ? [keep, replace]
+        : [];
+  if (buttons.length === 0) {
+    return { value: PLACEHOLDER_API_KEY, source: "placeholder" };
+  }
+
+  const detail =
+    amKey !== null
+      ? [
+          "Agent Maestro requires its LLM API Key, so agy needs it to authenticate.",
+          "The key will be stored in plain text in your user environment.",
+          ...(existing
+            ? [
+                `An existing ${API_KEY} was found (${maskKey(existing.value)}, from: ${existing.source}).`,
+              ]
+            : []),
+        ]
+      : [
+          `An existing ${API_KEY} was found (${maskKey(existing!.value)}, from: ${existing!.source}).`,
+          "Keep it if it is your Agent Maestro LLM API Key, so agy can authenticate.",
+          "Replace it if it is a real Google key, so agy uses Agent Maestro instead.",
+        ];
+  const choice = await vscode.window.showWarningMessage(
+    "Choose the API key for Antigravity CLI",
+    { modal: true, detail: detail.join("\n") },
+    ...buttons,
+  );
+  if (choice === useAm) {
+    return { value: amKey!, source: "agentMaestro" };
+  }
+  if (choice === keep) {
+    return { value: existing!.value, source: "existing" };
+  }
+  if (choice === replace) {
+    return { value: PLACEHOLDER_API_KEY, source: "placeholder" };
+  }
+  return undefined;
 }
 
 /**
@@ -198,26 +238,34 @@ async function chooseApiKey(
  */
 export async function syncAntigravityEnv(
   context: vscode.ExtensionContext,
-  port: number,
+  proxy: ProxyServer,
 ): Promise<void> {
+  const port = proxy.getStatus().port;
   const state = context.globalState.get<PersistedState>(STATE_KEY);
   if (!state || state.port === port) {
     return;
   }
 
-  const key = state.keepExistingKey
-    ? findExistingKey(context)?.value
-    : PLACEHOLDER_API_KEY;
+  const key =
+    state.keySource === "agentMaestro"
+      ? (proxy.getLlmApiKey() ?? undefined)
+      : state.keySource === "existing"
+        ? findExistingKey(context)?.value
+        : PLACEHOLDER_API_KEY;
   if (!key) {
     logger.warn(
-      "Antigravity CLI environment not updated for the new port: the kept API key was not found. Run Configure Antigravity CLI again.",
+      "Antigravity CLI environment not updated for the new port: the API key used last time was not found. Run Configure Antigravity CLI again.",
     );
     return;
   }
 
   const vars = { [API_KEY]: key, [BASE_URL]: baseUrl(port) };
-  const plan = planPersistence(vars, defaultPlanContext());
-  plan.edits = plan.edits.filter((e) => state.paths.includes(e.path));
+  // Rewrite exactly what the user approved, not today's detected targets.
+  const plan = planPersistence(
+    vars,
+    defaultPlanContext(),
+    state.paths.filter((p) => fs.existsSync(p)),
+  );
   try {
     await applyPlan(plan);
     setTerminalEnv(context, vars);
@@ -261,7 +309,13 @@ export function registerAntigravityCommands(
                 "No existing shell configuration file was found.",
                 {
                   modal: true,
-                  detail: `Agent Maestro does not create shell profiles. Add these lines to your shell configuration:\n\n${manualInstructions(vars)}`,
+                  detail: [
+                    "Agent Maestro does not create shell profiles. Add these lines to your shell configuration:",
+                    "",
+                    manualInstructions(vars),
+                    "",
+                    `Copy Commands also updates ${getAntigravitySettingsPath().replace(os.homedir(), "~")} and the VS Code terminal environment.`,
+                  ].join("\n"),
                 },
                 copy,
               );
@@ -275,6 +329,11 @@ export function registerAntigravityCommands(
         setTerminalEnv(context, vars);
 
         if (choice === copy) {
+          await context.globalState.update(STATE_KEY, {
+            port,
+            keySource: apiKey.source,
+            paths: [],
+          } satisfies PersistedState);
           await vscode.env.clipboard.writeText(manualInstructions(vars));
           vscode.window.showInformationMessage(
             "Commands copied. Add them to your shell configuration; new VS Code terminals already work.",
@@ -285,7 +344,7 @@ export function registerAntigravityCommands(
         await applyPlan(plan);
         await context.globalState.update(STATE_KEY, {
           port,
-          keepExistingKey: apiKey.keep,
+          keySource: apiKey.source,
           paths: plannedPaths(plan),
         } satisfies PersistedState);
         logger.info(
@@ -304,7 +363,11 @@ export function registerAntigravityCommands(
     vscode.commands.registerCommand(
       "agent-maestro.removeAntigravityCliEnv",
       createCommandHandler(async () => {
-        const plan = planRemoval([API_KEY, BASE_URL], defaultPlanContext());
+        const plan = planRemoval(
+          [API_KEY, BASE_URL],
+          defaultPlanContext(),
+          context.globalState.get<PersistedState>(STATE_KEY)?.paths,
+        );
         const changes = describePlan(plan, os.homedir());
         const remove = "Remove";
         const choice = await vscode.window.showWarningMessage(

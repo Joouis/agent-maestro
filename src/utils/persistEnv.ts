@@ -154,12 +154,58 @@ function launchAgentPlist(vars: EnvVars): string {
 `;
 }
 
+function isOwnedFile(p: string): boolean {
+  return p.endsWith(".plist") || path.basename(p) === "agent-maestro.fish";
+}
+
+function detectTargets(ctx: PlanContext): string[] {
+  const fish = fishFile(ctx);
+  return [
+    ...posixTargets(ctx),
+    ...(ctx.exists(path.dirname(fish)) ? [fish] : []),
+    ...nuCandidates(ctx).filter(ctx.exists),
+    ...pwshCandidates(ctx).filter(ctx.exists),
+  ];
+}
+
+/** Builds the write for one path; the syntax follows the file type. */
+function editFor(p: string, vars: EnvVars): FileEdit {
+  const entries = Object.entries(vars);
+  if (p.endsWith(".plist")) {
+    return { path: p, action: "create", content: launchAgentPlist(vars) };
+  }
+  if (path.basename(p) === "agent-maestro.fish") {
+    return {
+      path: p,
+      action: "create",
+      content: [
+        HEADER,
+        ...entries.map(([k, v]) => `set -gx ${k} ${fishQuote(v)}`),
+      ].join("\n"),
+    };
+  }
+  let lines: string[];
+  if (p.endsWith(".nu")) {
+    lines = entries.map(([k, v]) => `$env.${k} = ${JSON.stringify(v)}`);
+  } else if (p.endsWith(".ps1")) {
+    lines = entries.map(([k, v]) => `$env:${k} = ${psQuote(v)}`);
+  } else {
+    lines = entries.map(([k, v]) => `export ${k}=${shQuote(v)}`);
+  }
+  return { path: p, action: "block", content: lines.join("\n") };
+}
+
 /**
  * Computes every file write and command needed to persist `vars` for the
  * current user, without side effects. Shell config files are only touched
- * when they already exist.
+ * when they already exist. Pass `paths` to rewrite exactly the files from an
+ * earlier run instead of detecting targets again.
  */
-export function planPersistence(vars: EnvVars, ctx: PlanContext): PersistPlan {
+export function planPersistence(
+  vars: EnvVars,
+  ctx: PlanContext,
+  paths?: string[],
+): PersistPlan {
   const entries = Object.entries(vars);
 
   if (ctx.platform === "win32") {
@@ -173,53 +219,14 @@ export function planPersistence(vars: EnvVars, ctx: PlanContext): PersistPlan {
     };
   }
 
-  const edits: FileEdit[] = [];
+  const edits = (paths ?? detectTargets(ctx)).map((p) => editFor(p, vars));
   const commands: CommandStep[] = [];
-
-  const exports = entries
-    .map(([k, v]) => `export ${k}=${shQuote(v)}`)
-    .join("\n");
-  for (const p of posixTargets(ctx)) {
-    edits.push({ path: p, action: "block", content: exports });
-  }
-
-  const fish = fishFile(ctx);
-  if (ctx.exists(path.dirname(fish))) {
-    edits.push({
-      path: fish,
-      action: "create",
-      content: [
-        HEADER,
-        ...entries.map(([k, v]) => `set -gx ${k} ${fishQuote(v)}`),
-      ].join("\n"),
-    });
-  }
-
-  for (const p of nuCandidates(ctx).filter(ctx.exists)) {
-    edits.push({
-      path: p,
-      action: "block",
-      content: entries
-        .map(([k, v]) => `$env.${k} = ${JSON.stringify(v)}`)
-        .join("\n"),
-    });
-  }
-
-  for (const p of pwshCandidates(ctx).filter(ctx.exists)) {
-    edits.push({
-      path: p,
-      action: "block",
-      content: entries.map(([k, v]) => `$env:${k} = ${psQuote(v)}`).join("\n"),
-    });
-  }
 
   if (ctx.platform === "darwin") {
     const plist = launchAgentPath(ctx.home);
-    edits.push({
-      path: plist,
-      action: "create",
-      content: launchAgentPlist(vars),
-    });
+    if (!edits.some((e) => e.path === plist)) {
+      edits.push(editFor(plist, vars));
+    }
     for (const [k, v] of entries) {
       commands.push({
         file: "launchctl",
@@ -245,8 +252,16 @@ export function planPersistence(vars: EnvVars, ctx: PlanContext): PersistPlan {
   return { edits, commands };
 }
 
-/** Plans removal of everything {@link planPersistence} could have written. */
-export function planRemoval(keys: string[], ctx: PlanContext): PersistPlan {
+/**
+ * Plans removal of everything {@link planPersistence} could have written:
+ * the current candidate locations plus `recordedPaths` from earlier runs,
+ * which may differ if `ZDOTDIR` or `XDG_CONFIG_HOME` changed since.
+ */
+export function planRemoval(
+  keys: string[],
+  ctx: PlanContext,
+  recordedPaths: string[] = [],
+): PersistPlan {
   if (ctx.platform === "win32") {
     return {
       edits: [],
@@ -268,6 +283,9 @@ export function planRemoval(keys: string[], ctx: PlanContext): PersistPlan {
     ...pwshCandidates(ctx),
   ];
   const ownedFiles = [fishFile(ctx)];
+  for (const p of recordedPaths) {
+    (isOwnedFile(p) ? ownedFiles : blockFiles).push(p);
+  }
 
   const commands: CommandStep[] = [];
   if (ctx.platform === "darwin") {
@@ -293,7 +311,7 @@ export function planRemoval(keys: string[], ctx: PlanContext): PersistPlan {
     ...[...new Set(blockFiles)]
       .filter(ctx.exists)
       .map((p) => ({ path: p, action: "block" as const, content: "" })),
-    ...ownedFiles
+    ...[...new Set(ownedFiles)]
       .filter(ctx.exists)
       .map((p) => ({ path: p, action: "create" as const, content: "" })),
   ];
@@ -343,6 +361,17 @@ export const defaultCommandRunner: CommandRunner = async (file, args) => {
   await execFileAsync(file, args, { windowsHide: true });
 };
 
+/**
+ * Node's `execFile` errors embed the full command line, which can include an
+ * API key. Replace every argument the display text does not already show.
+ */
+function redactArgs(message: string, step: CommandStep): string {
+  return step.args
+    .filter((a) => a && !step.display.includes(a))
+    .sort((a, b) => b.length - a.length)
+    .reduce((m, a) => m.split(a).join("<redacted>"), message);
+}
+
 /** Applies a plan produced by {@link planPersistence} or {@link planRemoval}. */
 export async function applyPlan(
   plan: PersistPlan,
@@ -373,7 +402,9 @@ export async function applyPlan(
       await run(step.file, step.args);
     } catch (error) {
       if (!step.ignoreFailure) {
-        throw new Error(`${step.display} failed: ${(error as Error).message}`);
+        throw new Error(
+          `${step.display} failed: ${redactArgs((error as Error).message, step)}`,
+        );
       }
     }
   }

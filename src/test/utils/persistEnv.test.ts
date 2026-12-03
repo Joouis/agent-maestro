@@ -322,5 +322,45 @@ suite("persistEnv Test Suite", () => {
         /setx GEMINI_API_KEY .* failed: denied/,
       );
     });
+
+    test("command errors do not leak argument values", async () => {
+      const secret = { GEMINI_API_KEY: "sk-secret-value" };
+      await assert.rejects(
+        applyPlan(planPersistence(secret, ctx("win32")), async (file, args) => {
+          throw new Error(`Command failed: ${file} ${args.join(" ")}`);
+        }),
+        (error: Error) =>
+          !error.message.includes("sk-secret-value") &&
+          error.message.includes("<redacted>"),
+      );
+    });
+
+    test("recorded paths are rewritten even if detection changed", () => {
+      const zshrc = touch(".zshrc");
+      touch(".zshenv");
+      const plan = planPersistence(VARS, ctx("linux"), [zshrc]);
+      assert.deepStrictEqual(edited(plan), [".zshrc"]);
+      assert.ok(plan.edits[0].content.startsWith("export GEMINI_API_KEY="));
+    });
+
+    test("recorded paths keep their file syntax", () => {
+      const fish = touch("old/fish/conf.d/agent-maestro.fish");
+      const nu = touch("old/nushell/env.nu");
+      const plan = planPersistence(VARS, ctx("linux"), [fish, nu]);
+      assert.strictEqual(plan.edits[0].action, "create");
+      assert.ok(plan.edits[0].content.includes("set -gx GEMINI_API_KEY"));
+      assert.ok(plan.edits[1].content.startsWith("$env.GEMINI_API_KEY"));
+    });
+
+    test("removal covers recorded paths outside current locations", async () => {
+      const oldZsh = touch("oldzdot/.zshenv", "setopt x\n");
+      const oldFish = touch("oldxdg/fish/conf.d/agent-maestro.fish");
+      await applyPlan(planPersistence(VARS, ctx("linux"), [oldZsh]));
+      await applyPlan(
+        planRemoval(Object.keys(VARS), ctx("linux"), [oldZsh, oldFish]),
+      );
+      assert.strictEqual(fs.readFileSync(oldZsh, "utf8"), "setopt x\n");
+      assert.ok(!fs.existsSync(oldFish));
+    });
   });
 });
