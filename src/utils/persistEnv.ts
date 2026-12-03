@@ -451,7 +451,13 @@ export function describePlan(plan: PersistPlan, home: string): string[] {
   if (plan.commands.some((c) => c.file === "setx")) {
     lines.push("Set user environment variables");
   }
-  if (plan.commands.some((c) => c.file === "powershell.exe")) {
+  if (
+    plan.commands.some(
+      (c) =>
+        c.file === "powershell.exe" ||
+        (c.file === "launchctl" && c.args[0] === "unsetenv"),
+    )
+  ) {
     lines.push("Remove user environment variables");
   }
   return lines;
@@ -461,7 +467,12 @@ export function describePlan(plan: PersistPlan, home: string): string[] {
 export function planTargets(plan: PersistPlan, home: string): string[] {
   const targets = plan.edits.map((e) => tildify(e.path, home));
   if (
-    plan.commands.some((c) => c.file === "setx" || c.file === "powershell.exe")
+    plan.commands.some(
+      (c) =>
+        c.file === "setx" ||
+        c.file === "powershell.exe" ||
+        (c.file === "launchctl" && c.args[0] === "unsetenv"),
+    )
   ) {
     targets.push("User environment variables");
   }

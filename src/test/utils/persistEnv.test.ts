@@ -326,6 +326,18 @@ suite("persistEnv Test Suite", () => {
       ]);
     });
 
+    test("macOS removal lists unsetenv even without files", () => {
+      const plan = planRemoval(Object.keys(VARS), ctx("darwin"), true);
+      assert.deepStrictEqual(plan.edits, []);
+      assert.deepStrictEqual(planTargets(plan, home), [
+        "User environment variables",
+      ]);
+      assert.deepStrictEqual(
+        planTargets(planRemoval(Object.keys(VARS), ctx("darwin"), false), home),
+        [],
+      );
+    });
+
     test("removal leaves system variables alone unless AM set them", () => {
       for (const platform of ["win32", "darwin"] as const) {
         const plan = planRemoval(Object.keys(VARS), ctx(platform), false);

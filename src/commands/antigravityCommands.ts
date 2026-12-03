@@ -54,8 +54,8 @@ function readDotEnv(file: string): Record<string, string> {
 /** Whether a Gemini CLI `.env` file sets a value the new variables override. */
 function overridesGeminiEnvFile(vars: EnvVars): boolean {
   const files = [path.join(os.homedir(), ".gemini", ".env")];
-  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  if (root) {
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    const root = folder.uri.fsPath;
     files.push(path.join(root, ".gemini", ".env"), path.join(root, ".env"));
   }
   return files.some((f) => {
@@ -258,10 +258,12 @@ export function registerAntigravityCommands(
         // Parse first and write last, so a failed plan changes nothing else.
         const settings = readSettings(settingsPath);
         if (choice === proceed) {
-          await applyPlan(plan);
+          // Set before writing: if a later step fails, Remove still
+          // cleans up the variables already written.
           if (plan.commands.length > 0) {
             await context.globalState.update(SYSTEM_VARS_KEY, true);
           }
+          await applyPlan(plan);
         }
         writeSettings(settingsPath, settings);
         setTerminalEnv(context, vars);
@@ -325,7 +327,7 @@ export function registerAntigravityCommands(
           logger.info(`Antigravity CLI environment: ${line}`);
         }
         vscode.window.showInformationMessage(
-          "Antigravity CLI environment removed. Open a new terminal to apply.",
+          "Antigravity CLI environment removed. Restart VS Code and any open terminals to apply.",
         );
       }, "Failed to remove Antigravity CLI environment"),
     ),
