@@ -102,18 +102,20 @@ Rules:
 
 ```mermaid
 flowchart TD
-  A[Configure Antigravity CLI] --> B[Start]
-  B --> K{Existing GEMINI_API_KEY?}
-  K -->|none| C
-  K -->|found| L[Ask: keep or replace with placeholder]
-  L --> C[Merge modelProvider: gemini into<br/>~/.gemini/antigravity-cli/settings.json]
-  C --> D[Set environmentVariableCollection]
-  D --> E[Plan: detect targets for this platform]
-  E --> F{Modal consent}
-  F -->|Continue| G[Apply plan, log every path]
-  F -->|Cancel| H
-  G --> I[Remember persisted=true in globalState]
-  I --> J[Done: restart terminals/apps to apply]
+  A[Configure Antigravity CLI] --> K{AM API keys}
+  K -->|only Admin key| X[Stop: run Set LLM API Key first]
+  K -->|LLM key or none| Q[Choose API key<br/>see API key choice table]
+  Q -->|Cancel| Z[No changes]
+  Q --> P[Plan targets for this platform]
+  P -->|targets found| F{Consent: list settings.json + targets}
+  P -->|none| N{No shell profile: show export lines}
+  F -->|Cancel| Z
+  F -->|Continue| W[Write settings.json and VS Code terminal env<br/>apply plan, log every path]
+  N -->|Cancel| Z
+  N -->|Copy Commands| C[Write settings.json and VS Code terminal env<br/>copy commands]
+  W --> S[Record port, key source, paths in globalState]
+  C --> S2[Record port, key source, empty paths]
+  S --> D[Notify: open a new terminal to run agy]
 ```
 
 Planning and applying are separate steps. `planPersistence()` returns the exact list of files to create or modify and commands to run, without side effects. The modal shows that list, and `applyPlan(plan)` runs exactly that list. What the user approves is what gets written.
@@ -129,7 +131,7 @@ Agent Maestro will update:
 [Continue]  [Cancel]
 ```
 
-The modal lists paths only; the per-file action is logged. The list depends on the platform. macOS adds `~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows shows a single line, `HKCU\Environment`. The restart and undo hints appear in the success notification, after the write.
+The modal lists paths only; the per-file action is logged. The list depends on the platform. macOS adds `~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows adds `User environment variables`; the registry path `HKCU\Environment` is too technical for the dialog. The restart and undo hints appear in the success notification, after the write.
 
 **Gemini CLI override warning.** Gemini CLI loads `.env` files without overriding variables that are already set (checked in 0.68.0: `if (!Object.hasOwn(process.env, key))`). So global variables take precedence over `~/.gemini/.env` and the workspace `.gemini/.env` or `.env`. When one of those files sets `GEMINI_API_KEY` or `GOOGLE_GEMINI_BASE_URL` to a different value, the modal names the file and says its settings will be overridden. A generic "Gemini CLI and GenAI SDKs also read these variables" line was dropped: it was noise for users without a conflicting setup.
 

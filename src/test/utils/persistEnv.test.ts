@@ -221,7 +221,7 @@ suite("persistEnv Test Suite", () => {
       );
       assert.deepStrictEqual(
         planTargets(planPersistence(VARS, ctx("win32")), home),
-        ["HKCU\\Environment"],
+        ["User environment variables"],
       );
     });
 

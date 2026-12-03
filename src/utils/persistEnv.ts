@@ -441,7 +441,7 @@ export function describePlan(plan: PersistPlan, home: string): string[] {
 export function planTargets(plan: PersistPlan, home: string): string[] {
   const targets = plan.edits.map((e) => tildify(e.path, home));
   if (plan.commands.some((c) => c.file === "setx" || c.file === "reg")) {
-    targets.push("HKCU\\Environment");
+    targets.push("User environment variables");
   }
   return targets;
 }
