@@ -31,7 +31,7 @@ Non-goals:
 
 Unix has no single, shell-independent store for per-user environment variables. A process inherits its environment from its parent, so a variable has to be injected wherever a session starts, and each kind of session has a different entry point. Windows has one store (`HKCU\Environment`), and macOS has `launchd`, so those platforms need only one write. Linux, and terminal sessions on macOS, need writes into each shell's startup files.
 
-These variables also have side effects. Gemini CLI and the Google GenAI SDKs read the same names, so after configuration they also point at AM. The consent dialog names any Gemini CLI `.env` file that would be overridden; see [Gemini CLI override warning](#command-flow).
+These variables also have side effects. Gemini CLI and the Google GenAI SDKs read the same names, so after configuration they also point at AM. The consent dialog warns when a Gemini CLI `.env` setting would be overridden; see [Gemini CLI override warning](#command-flow).
 
 ## Design
 
@@ -133,7 +133,7 @@ Agent Maestro will update:
 
 The modal lists paths only; the per-file action is logged. The list depends on the platform. macOS adds `~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows adds `User environment variables`; the registry path `HKCU\Environment` is too technical for the dialog. The restart and undo hints appear in the success notification, after the write.
 
-**Gemini CLI override warning.** Gemini CLI loads `.env` files without overriding variables that are already set (checked in 0.68.0: `if (!Object.hasOwn(process.env, key))`). So global variables take precedence over `~/.gemini/.env` and the workspace `.gemini/.env` or `.env`. When one of those files sets `GEMINI_API_KEY` or `GOOGLE_GEMINI_BASE_URL` to a different value, the modal names the file and says its settings will be overridden. A generic "Gemini CLI and GenAI SDKs also read these variables" line was dropped: it was noise for users without a conflicting setup.
+**Gemini CLI override warning.** Gemini CLI loads `.env` files without overriding variables that are already set (checked in 0.68.0: `if (!Object.hasOwn(process.env, key))`). So global variables take precedence over `~/.gemini/.env` and the workspace `.gemini/.env` or `.env`. When one of those files sets `GEMINI_API_KEY` or `GOOGLE_GEMINI_BASE_URL` to a different value, the modal says Gemini CLI `.env` settings will be overridden, without naming files. A generic "Gemini CLI and GenAI SDKs also read these variables" line was dropped: it was noise for users without a conflicting setup.
 
 If no target is found (Linux only; Windows always has `setx` and macOS a LaunchAgent), the modal offers **Copy Commands** instead of **Continue** and shows the `export` lines.
 

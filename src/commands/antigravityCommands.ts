@@ -57,14 +57,14 @@ function readDotEnv(file: string): Record<string, string> {
   }
 }
 
-/** Gemini CLI `.env` files whose values the new variables would override. */
-function shadowedGeminiEnvFiles(vars: EnvVars): string[] {
+/** Whether a Gemini CLI `.env` file sets a value the new variables override. */
+function overridesGeminiEnvFile(vars: EnvVars): boolean {
   const files = [path.join(os.homedir(), ".gemini", ".env")];
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (root) {
     files.push(path.join(root, ".gemini", ".env"), path.join(root, ".env"));
   }
-  return files.filter((f) => {
+  return files.some((f) => {
     const env = readDotEnv(f);
     return [API_KEY, BASE_URL].some(
       (k) => env[k] !== undefined && env[k] !== vars[k],
@@ -145,11 +145,10 @@ function confirmationDetail(
       "Your Agent Maestro LLM API Key will be stored in plain text in these locations.",
     );
   }
-  const shadowed = shadowedGeminiEnvFiles(vars);
-  if (shadowed.length > 0) {
+  if (overridesGeminiEnvFile(vars)) {
     lines.push(
       "",
-      `Gemini CLI settings in ${shadowed.map((f) => tildify(f, os.homedir())).join(", ")} will be overridden, because environment variables take precedence over .env files.`,
+      "Gemini CLI .env settings will be overridden, because environment variables take precedence over .env files.",
     );
   }
   return lines.join("\n");
