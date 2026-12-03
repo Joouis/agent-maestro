@@ -54,14 +54,14 @@ Every layer below writes the same two values.
 
 **VS Code layer.** `context.environmentVariableCollection` with `persistent = false`. VS Code's own environment is a snapshot from launch, so without this its new integrated terminals would miss the variables until VS Code restarts (mainly on Windows, where nothing re-reads `setx` values). After a restart VS Code inherits the persisted values itself, so the collection is session-only: persisting it would let a stale copy mask newer system values.
 
-**Windows.** Run `setx NAME value` for each variable. It writes `HKCU\Environment` and broadcasts `WM_SETTINGCHANGE`, so newly started cmd, PowerShell, pwsh, and Git Bash processes inherit the variables. No admin rights are needed. To remove, run `reg delete HKCU\Environment /v NAME /f`. Under WSL, the extension host runs on Linux, so only the Linux path applies.
+**Windows.** Run `setx NAME value` for each variable. It writes `HKCU\Environment` and broadcasts `WM_SETTINGCHANGE`, so newly started cmd, PowerShell, pwsh, and Git Bash processes inherit the variables. No admin rights are needed. Removal is described under [Removal](#removal). Under WSL, the extension host runs on Linux, so only the Linux path applies.
 
 **macOS system layer.** Create **only our own file**, `~/Library/LaunchAgents/com.agent-maestro.env.plist`, with `RunAtLoad` running `launchctl setenv` for each variable. Then:
 
 1. Run `launchctl setenv` directly so it applies right away.
 2. Run `launchctl bootout gui/$UID/com.agent-maestro.env`, ignoring errors, then `launchctl bootstrap gui/$UID <plist>`.
 
-This covers every app launched by launchd after it restarts, including terminal apps, whatever shell they run. It needs no sudo. Since macOS 13, adding the agent shows a "Background Items Added" notification and a Login Items entry. The consent dialog says so in advance. To remove: `bootout`, delete the plist, and `launchctl unsetenv`.
+This covers every app launched by launchd after it restarts, including terminal apps, whatever shell they run. It needs no sudo. Since macOS 13, adding the agent shows a "Background Items Added" notification and a Login Items entry. The consent dialog says so in advance. Removal runs `bootout` and deletes the plist; see [Removal](#removal) for when `launchctl unsetenv` runs.
 
 **Linux has no system layer.** `~/.config/environment.d` was considered and rejected: it only covers systemd graphical sessions, while agy is started from terminals, which the shell layer covers.
 
@@ -112,13 +112,14 @@ flowchart TD
   F -->|Continue| W[Apply plan, then write settings.json<br/>and VS Code terminal env, log every path]
   N -->|Cancel| Z
   N -->|Copy Commands| C[Write settings.json and VS Code terminal env<br/>copy commands with the real key]
+  C --> D2[Notify: commands copied]
   W --> S[Record that system variables were set]
   S --> D[Notify: open a new terminal to run agy]
 ```
 
 Planning and applying are separate steps. `planPersistence()` returns the exact list of files to create or modify and commands to run, without side effects. The modal shows that list, and `applyPlan(plan)` runs exactly that list.
 
-Example modal (Linux). Values are not shown; the log records the base URL and the key source:
+Example modal (Linux). Values are not shown; the log records the base URL and each change:
 
 ```text
 Agent Maestro will update:
@@ -130,7 +131,7 @@ Agent Maestro will update:
 [Continue]  [Cancel]
 ```
 
-The modal lists paths only; the per-file action is logged. The list depends on the platform. macOS adds `~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows adds `User environment variables`; the registry path `HKCU\Environment` is too technical for the dialog. The restart and undo hints appear in the success notification, after the write.
+The list depends on the platform. macOS adds `~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows adds `User environment variables`; the registry path `HKCU\Environment` is too technical for the dialog. The restart and undo hints appear in the success notification, after the write.
 
 **Gemini CLI override warning.** Gemini CLI loads `.env` files without overriding variables that are already set (checked in 0.68.0: `if (!Object.hasOwn(process.env, key))`). So global variables take precedence over `~/.gemini/.env` and the workspace `.gemini/.env` or `.env`. When one of those files sets `GEMINI_API_KEY` or `GOOGLE_GEMINI_BASE_URL` to a different value, the modal says Gemini CLI `.env` settings will be overridden, without naming files. A generic "Gemini CLI and GenAI SDKs also read these variables" line was dropped: it was noise for users without a conflicting setup.
 
@@ -149,7 +150,7 @@ The key depends only on AM's own authentication state:
 | only Admin key, or LLM = Admin   | None: stop and ask the user to set a distinct LLM API Key    |
 | either key locked                | None: stop; LLM routes return 503 until the key is set again |
 
-- An existing `GEMINI_API_KEY` is never kept. The consent dialog says it will be replaced, without showing its value; the log records only the key source, never a value. Users of AM point agy at the proxy, so a real Google key has no role there, and never keeping it means no other credential can reach the user environment.
+- An existing `GEMINI_API_KEY` is never kept. The consent dialog says it will be replaced, without showing its value; no key value is ever logged. Users of AM point agy at the proxy, so a real Google key has no role there, and never keeping it means no other credential can reach the user environment.
 - The Admin key also opens LLM routes, but it guards control routes too, so it is never written.
 - When the AM LLM API Key is written, the consent dialog says it is stored in plain text. Shell profiles keep their existing permissions, so on a system where the home directory is readable by others, other local users could read it. Modern defaults (Ubuntu 21.04+ `0750` homes, macOS) prevent this, and the placeholder is not a secret.
 - An existing `GOOGLE_GEMINI_BASE_URL` that differs from AM's URL is always replaced.
@@ -160,7 +161,7 @@ There is no automatic resync. An earlier version rewrote the variables on activa
 
 ### Removal
 
-**Remove Antigravity CLI Environment** deletes every marked block in the current candidate files and every file AM created, and clears the session terminal environment. It removes the user-level system variables (Windows user environment, macOS `launchctl unsetenv`) only if `globalState` records that AM set them, so same-named values set by the user or another tool survive. On Windows it uses `[Environment]::SetEnvironmentVariable(name, $null, 'User')`, which broadcasts `WM_SETTINGCHANGE` (unlike `reg delete`) and is a no-op for missing names, so its failures are reported. Only `launchctl bootout` of a possibly unloaded agent ignores failure. `settings.json` is left alone; the dialog lists only what will be removed, and says nothing was found when the list is empty. `execFile` errors are redacted before they reach notifications or logs, because Node embeds the full command line, including any key.
+**Remove Antigravity CLI Environment** deletes every marked block in the current candidate files and every file AM created, and clears the session terminal environment. It removes the user-level system variables (Windows user environment, macOS `launchctl unsetenv`) only if `globalState` records that AM set them, so same-named values set by the user or another tool survive. On Windows it uses `[Environment]::SetEnvironmentVariable(name, $null, 'User')`, which broadcasts `WM_SETTINGCHANGE` (unlike `reg delete`) and is a no-op for missing names, so its failures are reported. Only `launchctl bootout` of a possibly unloaded agent ignores failure. `settings.json` is left alone. The dialog lists only what will be removed; when nothing is found, it says so instead of asking. `execFile` errors are redacted before they reach notifications or logs, because Node embeds the full command line, including any key.
 
 ## Implementation outline
 

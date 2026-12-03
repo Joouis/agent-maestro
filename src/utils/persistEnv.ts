@@ -266,7 +266,7 @@ export function planRemoval(
             {
               file: "powershell.exe",
               args: ["-NoProfile", "-NonInteractive", "-Command", script],
-              display: "remove user environment variables",
+              display: "Remove user environment variables",
             },
           ]
         : [],
