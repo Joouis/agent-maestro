@@ -65,7 +65,7 @@ Antigravity CLI reads its API key and base URL only from environment variables, 
 - **macOS:** a `com.agent-maestro.env` LaunchAgent, which macOS reports as a new login item, plus the shell files below.
 - **macOS and Linux shells:** an Agent Maestro section (between `# >>> agent-maestro >>>` markers) in shell files that already exist (`~/.bashrc`, the bash login file, `~/.profile`, zsh, nushell `env.nu`, PowerShell profiles), and `agent-maestro.fish` in an existing fish `conf.d`. Agent Maestro never creates shell profiles; if none exist, it shows lines to add yourself.
 
-Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. With only an Admin API Key set, it asks you to set a separate LLM API Key first. An existing `GEMINI_API_KEY` is replaced; the confirmation shows it masked.
+Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. With only an Admin API Key set, it asks you to set a separate LLM API Key first. An existing `GEMINI_API_KEY` is replaced; the confirmation says so.
 
 Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation names any `.env` file that would be overridden. If you change the API server port, the variables are updated the next time the extension starts. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo; it leaves `settings.json` unchanged.
 

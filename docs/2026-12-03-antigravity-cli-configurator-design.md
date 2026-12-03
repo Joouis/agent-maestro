@@ -147,7 +147,7 @@ The key depends only on AM's own authentication state:
 | LLM key set, distinct from Admin | AM LLM API Key                                            |
 | only Admin key, or LLM = Admin   | None: stop and ask the user to set a distinct LLM API Key |
 
-- An existing `GEMINI_API_KEY` is never kept. The consent dialog shows it masked (first and last 4 characters) and says it will be replaced. Users of AM point agy at the proxy, so a real Google key has no role there, and never keeping it means no other credential can reach the user environment.
+- An existing `GEMINI_API_KEY` is never kept. The consent dialog says it will be replaced, without showing its value; the log records only the key source, never a value. Users of AM point agy at the proxy, so a real Google key has no role there, and never keeping it means no other credential can reach the user environment.
 - The Admin key also opens LLM routes, but it guards control routes too, so it is never written.
 - When the AM LLM API Key is written, the consent dialog says it is stored in plain text. Shell profiles keep their existing permissions, so on a system where the home directory is readable by others, other local users could read it. Modern defaults (Ubuntu 21.04+ `0750` homes, macOS) prevent this, and the placeholder is not a secret.
 - `globalState` records the source (`agentMaestro` or `placeholder`). Port-change rewrites read the current LLM key again and stop with a log warning if it was cleared.

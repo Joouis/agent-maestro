@@ -44,10 +44,6 @@ function baseUrl(port: number): string {
   return `http://${LOOPBACK_HOST}:${port}/api/gemini`;
 }
 
-function maskKey(key: string): string {
-  return key.length <= 10 ? "****" : `${key.slice(0, 4)}…${key.slice(-4)}`;
-}
-
 function readDotEnv(file: string): Record<string, string> {
   try {
     const out: Record<string, string> = {};
@@ -80,22 +76,15 @@ function shadowedGeminiEnvFiles(vars: EnvVars): string[] {
   });
 }
 
-function findExistingKey(
+/** Whether a different GEMINI_API_KEY is already set and would be replaced. */
+function replacesExistingKey(
   context: vscode.ExtensionContext,
-): { value: string; source: string } | undefined {
-  const candidates: [string | undefined, string][] = [
-    [process.env[API_KEY], "process environment"],
-    [
-      context.environmentVariableCollection.get(API_KEY)?.value,
-      "VS Code terminal environment",
-    ],
-  ];
-  for (const [value, source] of candidates) {
-    if (value && value !== PLACEHOLDER_API_KEY) {
-      return { value, source };
-    }
-  }
-  return undefined;
+  value: string,
+): boolean {
+  return [
+    process.env[API_KEY],
+    context.environmentVariableCollection.get(API_KEY)?.value,
+  ].some((v) => v && v !== PLACEHOLDER_API_KEY && v !== value);
 }
 
 function mergeSettings(settingsPath: string): void {
@@ -151,12 +140,8 @@ function confirmationDetail(
       'macOS will report the .plist file as a new login item ("Background Items Added").',
     );
   }
-  const existing = findExistingKey(context);
-  if (existing && existing.value !== vars[API_KEY]) {
-    lines.push(
-      "",
-      `Your existing ${API_KEY} (${maskKey(existing.value)}, from: ${existing.source}) will be replaced.`,
-    );
+  if (replacesExistingKey(context, vars[API_KEY])) {
+    lines.push("", `Your existing ${API_KEY} will be replaced.`);
   }
   if (vars[API_KEY] !== PLACEHOLDER_API_KEY) {
     lines.push(
@@ -322,7 +307,7 @@ export function registerAntigravityCommands(
           paths: plannedPaths(plan),
         } satisfies PersistedState);
         logger.info(
-          `Antigravity CLI environment: ${API_KEY}=${vars[API_KEY] === PLACEHOLDER_API_KEY ? PLACEHOLDER_API_KEY : maskKey(vars[API_KEY])}, ${BASE_URL}=${vars[BASE_URL]}`,
+          `Antigravity CLI environment: ${API_KEY} (${apiKey.source}), ${BASE_URL}=${vars[BASE_URL]}`,
         );
         for (const line of describePlan(plan, os.homedir())) {
           logger.info(`Antigravity CLI environment: ${line}`);
