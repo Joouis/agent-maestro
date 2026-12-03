@@ -122,10 +122,10 @@ Example modal (Linux). Values are not shown; the log records the base URL and th
 
 ```text
 Agent Maestro will update:
-  ~/.gemini/antigravity-cli/settings.json
-  ~/.bashrc
-  ~/.profile
-  ~/.config/fish/conf.d/agent-maestro.fish
+• ~/.gemini/antigravity-cli/settings.json
+• ~/.bashrc
+• ~/.profile
+• ~/.config/fish/conf.d/agent-maestro.fish
 
 [Continue]  [Cancel]
 ```

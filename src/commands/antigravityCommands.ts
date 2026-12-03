@@ -137,7 +137,7 @@ function confirmationDetail(
     ...[
       tildify(getAntigravitySettingsPath(), os.homedir()),
       ...planTargets(plan, os.homedir()),
-    ].map((l) => `  ${l}`),
+    ].map((l) => `• ${l}`),
   ];
   if (process.platform === "darwin") {
     lines.push(
@@ -309,7 +309,7 @@ export function registerAntigravityCommands(
             modal: true,
             detail: [
               "Agent Maestro will clean up:",
-              ...targets.map((l) => `  ${l}`),
+              ...targets.map((l) => `• ${l}`),
             ].join("\n"),
           },
           remove,
