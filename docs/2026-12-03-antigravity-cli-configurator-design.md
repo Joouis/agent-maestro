@@ -18,7 +18,7 @@ Goals:
 
 - One command, **Configure Antigravity CLI Settings**, that makes agy work from any newly started shell.
 - Every write outside VS Code is shown to the user first and needs explicit consent.
-- Writes are idempotent, update automatically when the port changes, and can be fully undone by a **Remove** command.
+- Writes are idempotent and can be fully undone by a **Remove** command. After a port change, the user runs the command again, as with the other configurators.
 - No administrator or root rights.
 
 Non-goals:
@@ -52,7 +52,7 @@ Every layer below writes the same two values.
 | System  | `setx` (`HKCU\Environment`)     | LaunchAgent + `launchctl setenv` | none (shell layer only)            |
 | Shell   | not needed                      | shell table below                | shell table below (main mechanism) |
 
-**VS Code layer.** `context.environmentVariableCollection` with `persistent = true`. New integrated terminals get the variables at once, without touching the system. It is always set alongside the system writes; there is no separate terminals-only option, since users who decline system changes can cancel and set the variables themselves.
+**VS Code layer.** `context.environmentVariableCollection` with `persistent = false`. VS Code's own environment is a snapshot from launch, so without this its new integrated terminals would miss the variables until VS Code restarts (mainly on Windows, where nothing re-reads `setx` values). After a restart VS Code inherits the persisted values itself, so the collection is session-only: persisting it would let a stale copy mask newer system values.
 
 **Windows.** Run `setx NAME value` for each variable. It writes `HKCU\Environment` and broadcasts `WM_SETTINGCHANGE`, so newly started cmd, PowerShell, pwsh, and Git Bash processes inherit the variables. No admin rights are needed. To remove, run `reg delete HKCU\Environment /v NAME /f`. Under WSL, the extension host runs on Linux, so only the Linux path applies.
 
@@ -85,7 +85,7 @@ An earlier draft had every rc file source a shared `~/.agent-maestro/env.sh`. Wi
 | bash        | `~/.bashrc`                                                                                                | `export` block                                      |
 | bash login  | the first existing of `~/.bash_profile`, `~/.bash_login`, `~/.profile` (bash reads only that one)          | `export` block                                      |
 | sh/dash/ksh | `~/.profile`                                                                                               | `export` block                                      |
-| zsh         | `${ZDOTDIR:-$HOME}/.zshenv`; if missing, whichever of `.zprofile` and `.zshrc` exist                       | `export` block                                      |
+| zsh         | each existing of `.zshenv`, `.zprofile`, `.zshrc` under `${ZDOTDIR:-$HOME}` (later files could override)   | `export` block                                      |
 | fish        | `~/.config/fish/conf.d/` (directory)                                                                       | new `agent-maestro.fish` with `set -gx KEY "VALUE"` |
 | nushell     | `env.nu` under `$XDG_CONFIG_HOME/nushell`, `~/.config/nushell`, or `~/Library/Application Support/nushell` | block with `$env.KEY = "VALUE"`                     |
 | pwsh        | `~/.config/powershell/Microsoft.PowerShell_profile.ps1`, `profile.ps1`                                     | block with `$env:KEY = "VALUE"`                     |
@@ -103,17 +103,16 @@ Rules:
 ```mermaid
 flowchart TD
   A[Configure Antigravity CLI Settings] --> K{AM API keys}
-  K -->|only Admin key| X[Stop: run Set LLM API Key first]
+  K -->|locked, only Admin, or LLM = Admin| X[Stop with a fix-it message]
   K -->|LLM key or none| Q[AM LLM key or placeholder<br/>see API key choice]
   Q --> P[Plan targets for this platform]
   P -->|targets found| F{Consent: list settings.json + targets}
   P -->|none| N{No shell profile: show export lines}
   F -->|Cancel| Z[No changes]
-  F -->|Continue| W[Write settings.json and VS Code terminal env<br/>apply plan, log every path]
+  F -->|Continue| W[Apply plan, then write settings.json<br/>and VS Code terminal env, log every path]
   N -->|Cancel| Z
-  N -->|Copy Commands| C[Write settings.json and VS Code terminal env<br/>copy commands]
-  W --> S[Record port, key source, paths in globalState]
-  C --> S2[Record port, key source, empty paths]
+  N -->|Copy Commands| C[Write settings.json and VS Code terminal env<br/>copy commands with the real key]
+  W --> S[Record that system variables were set]
   S --> D[Notify: open a new terminal to run agy]
 ```
 
@@ -135,37 +134,38 @@ The modal lists paths only; the per-file action is logged. The list depends on t
 
 **Gemini CLI override warning.** Gemini CLI loads `.env` files without overriding variables that are already set (checked in 0.68.0: `if (!Object.hasOwn(process.env, key))`). So global variables take precedence over `~/.gemini/.env` and the workspace `.gemini/.env` or `.env`. When one of those files sets `GEMINI_API_KEY` or `GOOGLE_GEMINI_BASE_URL` to a different value, the modal says Gemini CLI `.env` settings will be overridden, without naming files. A generic "Gemini CLI and GenAI SDKs also read these variables" line was dropped: it was noise for users without a conflicting setup.
 
-If no target is found (Linux only; Windows always has `setx` and macOS a LaunchAgent), the modal offers **Copy Commands** instead of **Continue** and shows the `export` lines.
+If no target is found (Linux only; Windows always has `setx` and macOS a LaunchAgent), the modal offers **Copy Commands** instead of **Continue** and shows the `export` lines, with a real key replaced by a placeholder; only the copied text contains it.
+
+`settings.json` is parsed before anything is written and written only after the plan succeeds, so a bad marker or failed command leaves agy's settings and the terminal environment unchanged.
 
 ### API key choice
 
 The key depends only on AM's own authentication state:
 
-| AM keys                          | Key written                                               |
-| -------------------------------- | --------------------------------------------------------- |
-| none                             | Placeholder                                               |
-| LLM key set, distinct from Admin | AM LLM API Key                                            |
-| only Admin key, or LLM = Admin   | None: stop and ask the user to set a distinct LLM API Key |
+| AM keys                          | Key written                                                  |
+| -------------------------------- | ------------------------------------------------------------ |
+| none                             | Placeholder                                                  |
+| LLM key set, distinct from Admin | AM LLM API Key                                               |
+| only Admin key, or LLM = Admin   | None: stop and ask the user to set a distinct LLM API Key    |
+| either key locked                | None: stop; LLM routes return 503 until the key is set again |
 
 - An existing `GEMINI_API_KEY` is never kept. The consent dialog says it will be replaced, without showing its value; the log records only the key source, never a value. Users of AM point agy at the proxy, so a real Google key has no role there, and never keeping it means no other credential can reach the user environment.
 - The Admin key also opens LLM routes, but it guards control routes too, so it is never written.
 - When the AM LLM API Key is written, the consent dialog says it is stored in plain text. Shell profiles keep their existing permissions, so on a system where the home directory is readable by others, other local users could read it. Modern defaults (Ubuntu 21.04+ `0750` homes, macOS) prevent this, and the placeholder is not a secret.
-- `globalState` records the source (`agentMaestro` or `placeholder`). Port-change rewrites read the current LLM key again and stop with a log warning if it was cleared.
 - An existing `GOOGLE_GEMINI_BASE_URL` that differs from AM's URL is always replaced.
 
 ### Port changes
 
-The proxy port is read only at activation, so the check runs then: if `globalState` records persistence with a different port, AM rewrites exactly the recorded paths that still exist, using each file's own syntax, instead of re-detecting targets, because a newly created `.zshenv` could leave an older `.zshrc` section stale. It also re-runs the Windows `setx` steps, the macOS `launchctl` steps if the plist is still recorded and present (a login item the user deleted is not recreated), and updates the VS Code terminal environment. The **Copy Commands** path records an empty path list, so its terminal environment is resynced too. No new targets are added without asking again.
+There is no automatic resync. An earlier version rewrote the variables on activation when the port changed, but that ran without consent, followed temporary overrides such as `AGENT_MAESTRO_PROXY_PORT` in a development host, and needed per-path tracking. Like the other configurators, the user runs the command again after changing the port.
 
 ### Removal
 
-**Remove Antigravity CLI Environment** deletes every marked block, every file AM created, and the Windows registry values; runs `bootout` and `unsetenv` on macOS; clears `environmentVariableCollection`; and clears the `globalState` record. It leaves `settings.json` alone. The cleanup covers both the current candidate locations and the recorded paths, so it works after a lost `globalState` and after `ZDOTDIR` or `XDG_CONFIG_HOME` changed. The state is cleared only after every step succeeds. `execFile` errors are redacted before they reach notifications or logs, because Node embeds the full command line, including any key.
+**Remove Antigravity CLI Environment** deletes every marked block in the current candidate files and every file AM created, and clears the session terminal environment. It removes the user-level system variables (Windows user environment, macOS `launchctl unsetenv`) only if `globalState` records that AM set them, so same-named values set by the user or another tool survive. On Windows it uses `[Environment]::SetEnvironmentVariable(name, $null, 'User')`, which broadcasts `WM_SETTINGCHANGE` (unlike `reg delete`) and is a no-op for missing names, so its failures are reported. Only `launchctl bootout` of a possibly unloaded agent ignores failure. `settings.json` is left alone. `execFile` errors are redacted before they reach notifications or logs, because Node embeds the full command line, including any key.
 
 ## Implementation outline
 
-- `src/utils/persistEnv.ts` — `planPersistence(vars, ctx, paths?)`, `planRemoval(keys, ctx, recordedPaths?)`, `applyPlan(plan, run?)`, `describePlan` (log), and `planTargets` (dialogs). Platform, home directory, and command runner are injectable for tests. Marker-block helpers live here.
-- `src/commands/antigravityCommands.ts` — `agent-maestro.configureAntigravityCli`, `agent-maestro.removeAntigravityCliEnv`, and `syncAntigravityEnv`.
-- `src/extension.ts` — calls `syncAntigravityEnv` on activation.
+- `src/utils/persistEnv.ts` — `planPersistence(vars, ctx)`, `planRemoval(keys, ctx, removeSystemVars)`, `applyPlan(plan, run?)`, `describePlan` (log), and `planTargets` (dialogs). Platform, home directory, and command runner are injectable for tests. Marker-block helpers live here.
+- `src/commands/antigravityCommands.ts` — `agent-maestro.configureAntigravityCli` and `agent-maestro.removeAntigravityCliEnv`.
 - `package.json` — the two commands. `README.md` — an agy section listing what is written and how to undo it. Changeset: `minor`.
 
 ## Testing
@@ -173,9 +173,9 @@ The proxy port is read only at activation, so the check runs then: if `globalSta
 Unit tests (Mocha, temp home directory):
 
 - Marker blocks: insert, replace in place, remove; CRLF files; idempotence; unmatched markers abort all writes.
-- Planning: only existing targets are selected; bash login file precedence; `ZDOTDIR`; fish `conf.d` present vs. absent; nushell XDG vs. macOS path; empty plan; recorded paths keep their syntax.
+- Planning: only existing targets are selected; bash login file precedence; `ZDOTDIR`; fish `conf.d` present vs. absent; nushell XDG vs. macOS path; empty plan; every existing zsh file.
 - Content per shell and per platform, including quoting; a real `/bin/sh` sources the result.
-- Removal round trip, including recorded paths outside current locations; recorded paths without the plist skip the LaunchAgent.
+- Removal round trip; system variables are removed only when AM set them; Windows removal uses the broadcasting API and reports failures.
 - Windows and macOS command sequences with a fake command runner; command errors do not leak values.
 
 The key choice and dialogs run in the extension host and are verified manually: configure and remove on Linux (WSL), Windows, and macOS, then run agy through AM.

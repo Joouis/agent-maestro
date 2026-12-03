@@ -67,7 +67,7 @@ Antigravity CLI reads its API key and base URL only from environment variables, 
 
 Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. With only an Admin API Key set, it asks you to set a separate LLM API Key first. An existing `GEMINI_API_KEY` is replaced; the confirmation says so.
 
-Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation warns when a `.env` setting would be overridden. If you change the API server port, the variables are updated the next time the extension starts. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo; it leaves `settings.json` unchanged.
+Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation warns when a `.env` setting would be overridden. If you change the API server port, run the command again. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo; it leaves `settings.json` unchanged.
 
 Claude Code also offers an optional model for its client-side auto mode classifier (`CLAUDE_CODE_AUTO_MODE_MODEL`, Claude Code 2.1.301+). Choose **Skip** to let Claude Code use its default.
 

@@ -92,13 +92,11 @@ function posixTargets(ctx: PlanContext): string[] {
   add([".bash_profile", ".bash_login", ".profile"].map(h).find(ctx.exists));
   add(h(".profile"));
 
+  // zsh reads all of these in order, so a later one could override an
+  // earlier value; write every one that exists.
   const zdot = ctx.env.ZDOTDIR || ctx.home;
-  const zshenv = path.join(zdot, ".zshenv");
-  if (ctx.exists(zshenv)) {
-    add(zshenv);
-  } else {
-    add(path.join(zdot, ".zprofile"));
-    add(path.join(zdot, ".zshrc"));
+  for (const f of [".zshenv", ".zprofile", ".zshrc"]) {
+    add(path.join(zdot, f));
   }
   return targets;
 }
@@ -154,10 +152,6 @@ function launchAgentPlist(vars: EnvVars): string {
 `;
 }
 
-function isOwnedFile(p: string): boolean {
-  return p.endsWith(".plist") || path.basename(p) === "agent-maestro.fish";
-}
-
 function detectTargets(ctx: PlanContext): string[] {
   const fish = fishFile(ctx);
   return [
@@ -198,14 +192,9 @@ function editFor(p: string, vars: EnvVars): FileEdit {
 /**
  * Computes every file write and command needed to persist `vars` for the
  * current user, without side effects. Shell config files are only touched
- * when they already exist. Pass `paths` to rewrite exactly the files from an
- * earlier run instead of detecting targets again.
+ * when they already exist.
  */
-export function planPersistence(
-  vars: EnvVars,
-  ctx: PlanContext,
-  paths?: string[],
-): PersistPlan {
+export function planPersistence(vars: EnvVars, ctx: PlanContext): PersistPlan {
   const entries = Object.entries(vars);
 
   if (ctx.platform === "win32") {
@@ -214,20 +203,17 @@ export function planPersistence(
       commands: entries.map(([k, v]) => ({
         file: "setx",
         args: [k, v],
-        display: `setx ${k} (user environment variable)`,
+        display: `setx ${k}`,
       })),
     };
   }
 
-  const edits = (paths ?? detectTargets(ctx)).map((p) => editFor(p, vars));
+  const edits = detectTargets(ctx).map((p) => editFor(p, vars));
   const commands: CommandStep[] = [];
 
-  const plist = launchAgentPath(ctx.home);
-  // An explicit list without the plist means the user removed the login item.
-  if (ctx.platform === "darwin" && (!paths || paths.includes(plist))) {
-    if (!edits.some((e) => e.path === plist)) {
-      edits.push(editFor(plist, vars));
-    }
+  if (ctx.platform === "darwin") {
+    const plist = launchAgentPath(ctx.home);
+    edits.push(editFor(plist, vars));
     for (const [k, v] of entries) {
       commands.push({
         file: "launchctl",
@@ -254,24 +240,36 @@ export function planPersistence(
 }
 
 /**
- * Plans removal of everything {@link planPersistence} could have written:
- * the current candidate locations plus `recordedPaths` from earlier runs,
- * which may differ if `ZDOTDIR` or `XDG_CONFIG_HOME` changed since.
+ * Plans removal of everything {@link planPersistence} could have written.
+ * Shell sections are always found by their markers. The user-level system
+ * variables are removed only with `removeSystemVars`, when Agent Maestro is
+ * known to have set them, so unrelated values with the same names survive.
  */
 export function planRemoval(
   keys: string[],
   ctx: PlanContext,
-  recordedPaths: string[] = [],
+  removeSystemVars: boolean,
 ): PersistPlan {
   if (ctx.platform === "win32") {
+    // Unlike `reg delete`, this broadcasts WM_SETTINGCHANGE so Explorer stops
+    // passing the old values to new processes. Removing a missing variable is
+    // a no-op, so failures are real errors.
+    const script = keys
+      .map(
+        (k) => `[Environment]::SetEnvironmentVariable('${k}', $null, 'User')`,
+      )
+      .join("; ");
     return {
       edits: [],
-      commands: keys.map((k) => ({
-        file: "reg",
-        args: ["delete", "HKCU\\Environment", "/v", k, "/f"],
-        display: `reg delete HKCU\\Environment /v ${k}`,
-        ignoreFailure: true,
-      })),
+      commands: removeSystemVars
+        ? [
+            {
+              file: "powershell.exe",
+              args: ["-NoProfile", "-NonInteractive", "-Command", script],
+              display: "remove user environment variables",
+            },
+          ]
+        : [],
     };
   }
 
@@ -284,9 +282,6 @@ export function planRemoval(
     ...pwshCandidates(ctx),
   ];
   const ownedFiles = [fishFile(ctx)];
-  for (const p of recordedPaths) {
-    (isOwnedFile(p) ? ownedFiles : blockFiles).push(p);
-  }
 
   const commands: CommandStep[] = [];
   if (ctx.platform === "darwin") {
@@ -297,13 +292,15 @@ export function planRemoval(
       display: `launchctl bootout ${LAUNCH_AGENT_LABEL}`,
       ignoreFailure: true,
     });
-    for (const k of keys) {
-      commands.push({
-        file: "launchctl",
-        args: ["unsetenv", k],
-        display: `launchctl unsetenv ${k}`,
-        ignoreFailure: true,
-      });
+    if (removeSystemVars) {
+      // unsetenv succeeds for missing names, so failures are real errors.
+      for (const k of keys) {
+        commands.push({
+          file: "launchctl",
+          args: ["unsetenv", k],
+          display: `launchctl unsetenv ${k}`,
+        });
+      }
     }
   }
 
@@ -312,7 +309,7 @@ export function planRemoval(
     ...[...new Set(blockFiles)]
       .filter(ctx.exists)
       .map((p) => ({ path: p, action: "block" as const, content: "" })),
-    ...[...new Set(ownedFiles)]
+    ...ownedFiles
       .filter(ctx.exists)
       .map((p) => ({ path: p, action: "create" as const, content: "" })),
   ];
@@ -452,10 +449,10 @@ export function describePlan(plan: PersistPlan, home: string): string[] {
     return e.content ? `Create ${p}` : `Delete ${p}`;
   });
   if (plan.commands.some((c) => c.file === "setx")) {
-    lines.push("Set user environment variables (HKCU\\Environment)");
+    lines.push("Set user environment variables");
   }
-  if (plan.commands.some((c) => c.file === "reg")) {
-    lines.push("Remove user environment variables (HKCU\\Environment)");
+  if (plan.commands.some((c) => c.file === "powershell.exe")) {
+    lines.push("Remove user environment variables");
   }
   return lines;
 }
@@ -463,7 +460,9 @@ export function describePlan(plan: PersistPlan, home: string): string[] {
 /** Lists what a plan touches, for dialogs: paths, plus a Windows label. */
 export function planTargets(plan: PersistPlan, home: string): string[] {
   const targets = plan.edits.map((e) => tildify(e.path, home));
-  if (plan.commands.some((c) => c.file === "setx" || c.file === "reg")) {
+  if (
+    plan.commands.some((c) => c.file === "setx" || c.file === "powershell.exe")
+  ) {
     targets.push("User environment variables");
   }
   return targets;

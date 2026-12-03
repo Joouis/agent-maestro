@@ -40,8 +40,12 @@ suite("persistEnv Test Suite", () => {
     fs.writeFileSync(p, content);
     return p;
   };
+  // Slash-separated so expectations read the same on every OS.
   const edited = (plan: ReturnType<typeof planPersistence>) =>
-    plan.edits.map((e) => path.relative(home, e.path)).sort();
+    plan.edits
+      .map((e) => path.relative(home, e.path).split(path.sep).join("/"))
+      .sort();
+  const tilde = (rel: string) => `~${path.sep}${path.join(...rel.split("/"))}`;
 
   setup(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "persistEnv-"));
@@ -140,20 +144,13 @@ suite("persistEnv Test Suite", () => {
       assert.ok(edited(plan).includes(".profile"));
     });
 
-    test("zsh prefers .zshenv under ZDOTDIR", () => {
+    test("zsh writes every existing startup file under ZDOTDIR", () => {
       const zdot = path.join(home, "zdot");
       touch("zdot/.zshenv");
       touch("zdot/.zshrc");
       touch(".zshrc");
       const plan = planPersistence(VARS, ctx("linux", { ZDOTDIR: zdot }));
-      assert.deepStrictEqual(edited(plan), ["zdot/.zshenv"]);
-    });
-
-    test("zsh falls back to existing .zprofile and .zshrc", () => {
-      touch(".zprofile");
-      touch(".zshrc");
-      const plan = planPersistence(VARS, ctx("linux"));
-      assert.deepStrictEqual(edited(plan), [".zprofile", ".zshrc"]);
+      assert.deepStrictEqual(edited(plan), ["zdot/.zshenv", "zdot/.zshrc"]);
     });
 
     test("fish needs an existing conf.d directory", () => {
@@ -229,7 +226,10 @@ suite("persistEnv Test Suite", () => {
       touch(".bashrc");
       assert.deepStrictEqual(
         planTargets(planPersistence(VARS, ctx("darwin")), home),
-        ["~/.bashrc", "~/Library/LaunchAgents/com.agent-maestro.env.plist"],
+        [
+          tilde(".bashrc"),
+          tilde("Library/LaunchAgents/com.agent-maestro.env.plist"),
+        ],
       );
       assert.deepStrictEqual(
         planTargets(planPersistence(VARS, ctx("win32")), home),
@@ -244,15 +244,13 @@ suite("persistEnv Test Suite", () => {
       const mac = describePlan(planPersistence(secret, ctx("darwin")), home);
       const win = describePlan(planPersistence(secret, ctx("win32")), home);
       assert.deepStrictEqual(linux, [
-        "Append an Agent Maestro section to ~/.bashrc",
+        `Append an Agent Maestro section to ${tilde(".bashrc")}`,
       ]);
       assert.deepStrictEqual(mac, [
-        "Append an Agent Maestro section to ~/.bashrc",
-        "Add login item ~/Library/LaunchAgents/com.agent-maestro.env.plist",
+        `Append an Agent Maestro section to ${tilde(".bashrc")}`,
+        `Add login item ${tilde("Library/LaunchAgents/com.agent-maestro.env.plist")}`,
       ]);
-      assert.deepStrictEqual(win, [
-        "Set user environment variables (HKCU\\Environment)",
-      ]);
+      assert.deepStrictEqual(win, ["Set user environment variables"]);
       for (const line of [...linux, ...mac, ...win]) {
         assert.ok(!line.includes("sk-secret-value"));
       }
@@ -279,7 +277,7 @@ suite("persistEnv Test Suite", () => {
       await applyPlan(planPersistence(VARS, ctx("linux")));
       assert.ok(fs.readFileSync(bashrc, "utf8").includes(BLOCK_START));
 
-      await applyPlan(planRemoval(Object.keys(VARS), ctx("linux")));
+      await applyPlan(planRemoval(Object.keys(VARS), ctx("linux"), true));
       assert.strictEqual(
         fs.readFileSync(bashrc, "utf8"),
         "export PATH=$PATH:~/bin\n",
@@ -312,10 +310,12 @@ suite("persistEnv Test Suite", () => {
 
       const calls: string[] = [];
       await applyPlan(
-        planRemoval(Object.keys(VARS), ctx("darwin")),
+        planRemoval(Object.keys(VARS), ctx("darwin"), true),
         async (file, args) => {
           calls.push(`${file} ${args.join(" ")}`);
-          throw new Error("not loaded");
+          if (args[0] === "bootout") {
+            throw new Error("not loaded");
+          }
         },
       );
       assert.ok(!fs.existsSync(launchAgentPath(home)));
@@ -326,12 +326,40 @@ suite("persistEnv Test Suite", () => {
       ]);
     });
 
+    test("removal leaves system variables alone unless AM set them", () => {
+      for (const platform of ["win32", "darwin"] as const) {
+        const plan = planRemoval(Object.keys(VARS), ctx(platform), false);
+        assert.ok(
+          plan.commands.every(
+            (c) => c.args[0] === "bootout" && c.ignoreFailure,
+          ),
+        );
+      }
+    });
+
+    test("Windows removal uses the broadcasting API and reports failures", async () => {
+      const plan = planRemoval(Object.keys(VARS), ctx("win32"), true);
+      assert.strictEqual(plan.commands.length, 1);
+      assert.strictEqual(plan.commands[0].file, "powershell.exe");
+      assert.ok(
+        plan.commands[0].args[3].includes(
+          "[Environment]::SetEnvironmentVariable('GEMINI_API_KEY', $null, 'User')",
+        ),
+      );
+      await assert.rejects(
+        applyPlan(plan, async () => {
+          throw new Error("denied");
+        }),
+        /failed: denied/,
+      );
+    });
+
     test("a required command failure is reported", async () => {
       await assert.rejects(
         applyPlan(planPersistence(VARS, ctx("win32")), async () => {
           throw new Error("denied");
         }),
-        /setx GEMINI_API_KEY .* failed: denied/,
+        /setx GEMINI_API_KEY failed: denied/,
       );
     });
 
@@ -347,34 +375,6 @@ suite("persistEnv Test Suite", () => {
       );
     });
 
-    test("recorded paths are rewritten even if detection changed", () => {
-      const zshrc = touch(".zshrc");
-      touch(".zshenv");
-      const plan = planPersistence(VARS, ctx("linux"), [zshrc]);
-      assert.deepStrictEqual(edited(plan), [".zshrc"]);
-      assert.ok(plan.edits[0].content.startsWith("export GEMINI_API_KEY="));
-    });
-
-    test("recorded paths keep their file syntax", () => {
-      const fish = touch("old/fish/conf.d/agent-maestro.fish");
-      const nu = touch("old/nushell/env.nu");
-      const plan = planPersistence(VARS, ctx("linux"), [fish, nu]);
-      assert.strictEqual(plan.edits[0].action, "create");
-      assert.ok(plan.edits[0].content.includes("set -gx GEMINI_API_KEY"));
-      assert.ok(plan.edits[1].content.startsWith("$env.GEMINI_API_KEY"));
-    });
-
-    test("removal covers recorded paths outside current locations", async () => {
-      const oldZsh = touch("oldzdot/.zshenv", "setopt x\n");
-      const oldFish = touch("oldxdg/fish/conf.d/agent-maestro.fish");
-      await applyPlan(planPersistence(VARS, ctx("linux"), [oldZsh]));
-      await applyPlan(
-        planRemoval(Object.keys(VARS), ctx("linux"), [oldZsh, oldFish]),
-      );
-      assert.strictEqual(fs.readFileSync(oldZsh, "utf8"), "setopt x\n");
-      assert.ok(!fs.existsSync(oldFish));
-    });
-
     test("a bad marker in one file leaves every file untouched", async () => {
       const bashrc = touch(".bashrc", "keep\n");
       const profile = touch(".profile", `${BLOCK_START}\nuser line\n`);
@@ -387,19 +387,6 @@ suite("persistEnv Test Suite", () => {
         fs.readFileSync(profile, "utf8"),
         `${BLOCK_START}\nuser line\n`,
       );
-    });
-
-    test("explicit paths without the plist skip the LaunchAgent", () => {
-      const zshrc = touch(".zshrc");
-      const plan = planPersistence(VARS, ctx("darwin"), [zshrc]);
-      assert.deepStrictEqual(edited(plan), [".zshrc"]);
-      assert.deepStrictEqual(plan.commands, []);
-
-      const withPlist = planPersistence(VARS, ctx("darwin"), [
-        zshrc,
-        launchAgentPath(home),
-      ]);
-      assert.strictEqual(withPlist.commands.length, 4);
     });
   });
 });

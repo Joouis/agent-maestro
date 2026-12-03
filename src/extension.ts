@@ -1,7 +1,6 @@
 import * as vscode from "vscode";
 
 import { registerAllCommands } from "./commands";
-import { syncAntigravityEnv } from "./commands/antigravityCommands";
 import { ExtensionController } from "./core/controller";
 import { McpServer } from "./server/McpServer";
 import { ProxyServer } from "./server/ProxyServer";
@@ -74,7 +73,6 @@ export async function activate(context: vscode.ExtensionContext) {
 
   await vscode.commands.executeCommand("agent-maestro.startProxyServer");
   await vscode.commands.executeCommand("agent-maestro.startMcpServer");
-  void syncAntigravityEnv(context, proxy);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((event) => {

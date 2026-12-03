@@ -22,15 +22,9 @@ const LOOPBACK_HOST = "127.0.0.1";
 const PLACEHOLDER_API_KEY = "Powered by Agent Maestro";
 const API_KEY = "GEMINI_API_KEY";
 const BASE_URL = "GOOGLE_GEMINI_BASE_URL";
-const STATE_KEY = "antigravityCli.persistedEnv";
-
-type KeySource = "agentMaestro" | "placeholder";
-
-interface PersistedState {
-  port: number;
-  keySource: KeySource;
-  paths: string[];
-}
+// Set once Agent Maestro has written the user-level system variables, so
+// removal never deletes same-named values it did not set.
+const SYSTEM_VARS_KEY = "antigravityCli.setSystemVars";
 
 function getAntigravitySettingsPath(): string {
   return path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
@@ -83,7 +77,8 @@ function replacesExistingKey(
   ].some((v) => v && v !== PLACEHOLDER_API_KEY && v !== value);
 }
 
-function mergeSettings(settingsPath: string): void {
+/** Reads settings.json up front, so a parse error stops before any write. */
+function readSettings(settingsPath: string): Record<string, unknown> {
   let settings: Record<string, unknown> = {};
   try {
     settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
@@ -94,28 +89,42 @@ function mergeSettings(settingsPath: string): void {
       );
     }
   }
-  settings.modelProvider = "gemini";
+  return settings;
+}
+
+function writeSettings(
+  settingsPath: string,
+  settings: Record<string, unknown>,
+): void {
   fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-  fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 4)}\n`);
+  fs.writeFileSync(
+    settingsPath,
+    `${JSON.stringify({ ...settings, modelProvider: "gemini" }, null, 4)}\n`,
+  );
 }
 
 function setTerminalEnv(context: vscode.ExtensionContext, vars: EnvVars) {
+  // Session only: VS Code's own environment is a snapshot from launch, so
+  // new integrated terminals need this until VS Code restarts and picks up
+  // the persisted values itself. Persisting it could later mask them.
   const collection = context.environmentVariableCollection;
-  collection.persistent = true;
+  collection.persistent = false;
   for (const [k, v] of Object.entries(vars)) {
     collection.replace(k, v);
   }
 }
 
 // Only reached on Linux: Windows always has setx and macOS a LaunchAgent.
-function manualInstructions(vars: EnvVars): string {
+function manualInstructions(vars: EnvVars, maskKey = false): string {
   return Object.entries(vars)
-    .map(([k, v]) => `export ${k}='${v.replace(/'/g, `'\\''`)}'`)
+    .map(([k, v]) => {
+      const shown =
+        maskKey && k === API_KEY && v !== PLACEHOLDER_API_KEY
+          ? "<your Agent Maestro LLM API Key>"
+          : v;
+      return `export ${k}='${shown.replace(/'/g, `'\\''`)}'`;
+    })
     .join("\n");
-}
-
-function plannedPaths(plan: PersistPlan): string[] {
-  return plan.edits.map((e) => e.path);
 }
 
 function confirmationDetail(
@@ -159,75 +168,40 @@ function confirmationDetail(
  * An existing GEMINI_API_KEY is replaced after confirmation, never kept, so
  * no other credential can end up in the user environment.
  */
-async function chooseApiKey(
-  proxy: ProxyServer,
-): Promise<{ value: string; source: KeySource } | undefined> {
+async function chooseApiKey(proxy: ProxyServer): Promise<string | undefined> {
   const { llm, admin } = proxy.getApiKeys();
-  const stop = async (message: string) => {
-    await vscode.window.showWarningMessage(message, {
-      modal: true,
-      detail:
-        'Run "Agent Maestro: Set LLM API Key" to set a key different from the Admin API Key, then configure Antigravity CLI again.',
-    });
+  const stop = async (message: string, detail: string) => {
+    await vscode.window.showWarningMessage(message, { modal: true, detail });
     return undefined;
   };
+  const setLlmKey =
+    'Run "Agent Maestro: Set LLM API Key" to set a key different from the Admin API Key, then configure Antigravity CLI again.';
 
-  if (llm.status !== "set") {
-    if (llm.status === "unset" && admin.status === "unset") {
-      return { value: PLACEHOLDER_API_KEY, source: "placeholder" };
+  // LLM routes return 503 while either key cannot be read.
+  if (llm.status === "locked" || admin.status === "locked") {
+    return stop(
+      "Agent Maestro cannot read a stored API key.",
+      "LLM requests fail until it is readable. Set the key again, then configure Antigravity CLI again.",
+    );
+  }
+  if (llm.status === "unset") {
+    if (admin.status === "unset") {
+      return PLACEHOLDER_API_KEY;
     }
     // The Admin key also opens LLM routes, but it guards control routes too
     // and must not be copied into the user environment.
-    return stop("Agent Maestro requires an LLM API Key for Antigravity CLI.");
+    return stop(
+      "Agent Maestro requires an LLM API Key for Antigravity CLI.",
+      setLlmKey,
+    );
   }
   if (admin.status === "set" && admin.value === llm.value) {
     return stop(
       "The Agent Maestro LLM API Key is the same as the Admin API Key.",
+      setLlmKey,
     );
   }
-  return { value: llm.value, source: "agentMaestro" };
-}
-
-/**
- * Rewrites previously persisted variables when the proxy port has changed,
- * limited to the files the user approved last time.
- */
-export async function syncAntigravityEnv(
-  context: vscode.ExtensionContext,
-  proxy: ProxyServer,
-): Promise<void> {
-  const port = proxy.getStatus().port;
-  const state = context.globalState.get<PersistedState>(STATE_KEY);
-  if (!state || state.port === port) {
-    return;
-  }
-
-  const key =
-    state.keySource === "agentMaestro"
-      ? (proxy.getLlmApiKey() ?? undefined)
-      : PLACEHOLDER_API_KEY;
-  if (!key) {
-    logger.warn(
-      'Antigravity CLI environment not updated for the new port: the Agent Maestro LLM API Key is no longer set. Run "Agent Maestro: Configure Antigravity CLI Settings" again.',
-    );
-    return;
-  }
-
-  const vars = { [API_KEY]: key, [BASE_URL]: baseUrl(port) };
-  // Rewrite exactly what the user approved, not today's detected targets.
-  const plan = planPersistence(
-    vars,
-    defaultPlanContext(),
-    state.paths.filter((p) => fs.existsSync(p)),
-  );
-  try {
-    await applyPlan(plan);
-    setTerminalEnv(context, vars);
-    await context.globalState.update(STATE_KEY, { ...state, port });
-    logger.info(`Antigravity CLI environment updated for port ${port}`);
-  } catch (error) {
-    logger.error("Failed to update Antigravity CLI environment", error);
-  }
+  return llm.value;
 }
 
 export function registerAntigravityCommands(
@@ -243,9 +217,13 @@ export function registerAntigravityCommands(
           return;
         }
 
-        const port = proxy.getStatus().port;
-        const vars = { [API_KEY]: apiKey.value, [BASE_URL]: baseUrl(port) };
+        const vars = {
+          [API_KEY]: apiKey,
+          [BASE_URL]: baseUrl(proxy.getStatus().port),
+        };
         const plan = planPersistence(vars, defaultPlanContext());
+        const settingsPath = getAntigravitySettingsPath();
+        const shownSettingsPath = tildify(settingsPath, os.homedir());
 
         const proceed = "Continue";
         const copy = "Copy Commands";
@@ -266,9 +244,9 @@ export function registerAntigravityCommands(
                   detail: [
                     "Agent Maestro does not create shell profiles. Add these lines to your shell configuration:",
                     "",
-                    manualInstructions(vars),
+                    manualInstructions(vars, true),
                     "",
-                    `Copy Commands also updates ${tildify(getAntigravitySettingsPath(), os.homedir())} and the VS Code terminal environment.`,
+                    `Copy Commands also updates ${shownSettingsPath} and the VS Code terminal environment.`,
                   ].join("\n"),
                 },
                 copy,
@@ -277,37 +255,31 @@ export function registerAntigravityCommands(
           return;
         }
 
-        const settingsPath = getAntigravitySettingsPath();
-        mergeSettings(settingsPath);
-        logger.info(`Antigravity CLI settings updated: ${settingsPath}`);
+        // Parse first and write last, so a failed plan changes nothing else.
+        const settings = readSettings(settingsPath);
+        if (choice === proceed) {
+          await applyPlan(plan);
+          if (plan.commands.length > 0) {
+            await context.globalState.update(SYSTEM_VARS_KEY, true);
+          }
+        }
+        writeSettings(settingsPath, settings);
         setTerminalEnv(context, vars);
+        logger.info(`Antigravity CLI settings updated: ${settingsPath}`);
+        logger.info(
+          `Antigravity CLI environment: ${BASE_URL}=${vars[BASE_URL]}`,
+        );
+        for (const line of describePlan(plan, os.homedir())) {
+          logger.info(`Antigravity CLI environment: ${line}`);
+        }
 
         if (choice === copy) {
-          await context.globalState.update(STATE_KEY, {
-            port,
-            keySource: apiKey.source,
-            paths: [],
-          } satisfies PersistedState);
           await vscode.env.clipboard.writeText(manualInstructions(vars));
           vscode.window.showInformationMessage(
             "Commands copied. Add them to your shell configuration; new VS Code terminals already work.",
           );
           return;
         }
-
-        await applyPlan(plan);
-        await context.globalState.update(STATE_KEY, {
-          port,
-          keySource: apiKey.source,
-          paths: plannedPaths(plan),
-        } satisfies PersistedState);
-        logger.info(
-          `Antigravity CLI environment: ${API_KEY} (${apiKey.source}), ${BASE_URL}=${vars[BASE_URL]}`,
-        );
-        for (const line of describePlan(plan, os.homedir())) {
-          logger.info(`Antigravity CLI environment: ${line}`);
-        }
-
         vscode.window.showInformationMessage(
           'Antigravity CLI configured. Open a new terminal to run agy. To undo, run "Agent Maestro: Remove Antigravity CLI Environment".',
         );
@@ -320,9 +292,8 @@ export function registerAntigravityCommands(
         const plan = planRemoval(
           [API_KEY, BASE_URL],
           defaultPlanContext(),
-          context.globalState.get<PersistedState>(STATE_KEY)?.paths,
+          context.globalState.get<boolean>(SYSTEM_VARS_KEY) === true,
         );
-        const changes = describePlan(plan, os.homedir());
         const remove = "Remove";
         const choice = await vscode.window.showWarningMessage(
           "Remove the Antigravity CLI environment written by Agent Maestro?",
@@ -346,8 +317,8 @@ export function registerAntigravityCommands(
 
         await applyPlan(plan);
         context.environmentVariableCollection.clear();
-        await context.globalState.update(STATE_KEY, undefined);
-        for (const line of changes) {
+        await context.globalState.update(SYSTEM_VARS_KEY, undefined);
+        for (const line of describePlan(plan, os.homedir())) {
           logger.info(`Antigravity CLI environment: ${line}`);
         }
         vscode.window.showInformationMessage(
