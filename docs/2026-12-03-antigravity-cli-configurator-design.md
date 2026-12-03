@@ -52,7 +52,7 @@ Both are built by one function, so every layer below writes the same data.
 | System  | `setx` (`HKCU\Environment`)     | LaunchAgent + `launchctl setenv` | none (shell layer only)            |
 | Shell   | not needed                      | shell table below                | shell table below (main mechanism) |
 
-**VS Code layer.** `context.environmentVariableCollection` with `persistent = true`. New integrated terminals get the variables at once, without touching the system. This is also what the "VS Code terminals only" choice does.
+**VS Code layer.** `context.environmentVariableCollection` with `persistent = true`. New integrated terminals get the variables at once, without touching the system. It is always set alongside the system writes; there is no separate terminals-only option, since users who decline system changes can cancel and set the variables themselves.
 
 **Windows.** Run `setx NAME value` for each variable. It writes `HKCU\Environment` and broadcasts `WM_SETTINGCHANGE`, so newly started cmd, PowerShell, pwsh, and Git Bash processes inherit the variables. No admin rights are needed. To remove, run `reg delete HKCU\Environment /v NAME /f`. Under WSL, the extension host runs on Linux, so only the Linux path applies.
 
@@ -111,7 +111,6 @@ flowchart TD
   D --> E[Plan: detect targets for this platform]
   E --> F{Modal consent}
   F -->|Continue| G[Apply plan, log every path]
-  F -->|VS Code terminals only| H[Done]
   F -->|Cancel| H
   G --> I[Remember persisted=true in globalState]
   I --> J[Done: restart terminals/apps to apply]
@@ -127,7 +126,7 @@ Agent Maestro will update:
   ~/.profile
   ~/.config/fish/conf.d/agent-maestro.fish
 
-[Continue]  [VS Code Terminals Only]  [Cancel]
+[Continue]  [Cancel]
 ```
 
 The modal lists paths only; the per-file action is logged. The list depends on the platform. macOS adds `~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows shows a single line, `HKCU\Environment`. The restart and undo hints appear in the success notification, after the write.

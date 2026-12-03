@@ -245,8 +245,7 @@ export function registerAntigravityCommands(
         const vars = { [API_KEY]: apiKey.value, [BASE_URL]: baseUrl(port) };
         const plan = planPersistence(vars, defaultPlanContext());
 
-        const systemWide = "Continue";
-        const terminalsOnly = "VS Code Terminals Only";
+        const proceed = "Continue";
         const copy = "Copy Commands";
         const choice =
           plan.edits.length + plan.commands.length > 0
@@ -256,8 +255,7 @@ export function registerAntigravityCommands(
                   modal: true,
                   detail: confirmationDetail(vars, plan),
                 },
-                systemWide,
-                terminalsOnly,
+                proceed,
               )
             : await vscode.window.showWarningMessage(
                 "No existing shell configuration file was found.",
@@ -266,7 +264,6 @@ export function registerAntigravityCommands(
                   detail: `Agent Maestro does not create shell profiles. Add these lines to your shell configuration:\n\n${manualInstructions(vars)}`,
                 },
                 copy,
-                terminalsOnly,
               );
         if (!choice) {
           return;
@@ -279,11 +276,8 @@ export function registerAntigravityCommands(
 
         if (choice === copy) {
           await vscode.env.clipboard.writeText(manualInstructions(vars));
-        }
-
-        if (choice !== systemWide) {
           vscode.window.showInformationMessage(
-            "Antigravity CLI configured for new VS Code terminals. Open a new terminal and run agy.",
+            "Commands copied. Add them to your shell configuration; new VS Code terminals already work.",
           );
           return;
         }
