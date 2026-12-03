@@ -51,10 +51,6 @@ export function defaultPlanContext(): PlanContext {
   };
 }
 
-export function amEnvShPath(home: string): string {
-  return path.join(home, ".agent-maestro", "env.sh");
-}
-
 export function launchAgentPath(home: string): string {
   return path.join(
     home,
@@ -81,12 +77,7 @@ const xmlEscape = (v: string) =>
 const HEADER =
   "# Managed by Agent Maestro. Remove with the Agent Maestro command.";
 
-function posixSourceLine(): string {
-  const file = '"$HOME/.agent-maestro/env.sh"';
-  return `if [ -f ${file} ]; then . ${file}; fi`;
-}
-
-/** POSIX shell config files that exist and should source env.sh. */
+/** POSIX shell config files that exist. */
 function posixTargets(ctx: PlanContext): string[] {
   const h = (f: string) => path.join(ctx.home, f);
   const targets: string[] = [];
@@ -185,19 +176,11 @@ export function planPersistence(vars: EnvVars, ctx: PlanContext): PersistPlan {
   const edits: FileEdit[] = [];
   const commands: CommandStep[] = [];
 
-  const posix = posixTargets(ctx);
-  if (posix.length > 0) {
-    edits.push({
-      path: amEnvShPath(ctx.home),
-      action: "create",
-      content: [
-        HEADER,
-        ...entries.map(([k, v]) => `export ${k}=${shQuote(v)}`),
-      ].join("\n"),
-    });
-    for (const p of posix) {
-      edits.push({ path: p, action: "block", content: posixSourceLine() });
-    }
+  const exports = entries
+    .map(([k, v]) => `export ${k}=${shQuote(v)}`)
+    .join("\n");
+  for (const p of posixTargets(ctx)) {
+    edits.push({ path: p, action: "block", content: exports });
   }
 
   const fish = fishFile(ctx);
@@ -284,7 +267,7 @@ export function planRemoval(keys: string[], ctx: PlanContext): PersistPlan {
     ...nuCandidates(ctx),
     ...pwshCandidates(ctx),
   ];
-  const ownedFiles = [amEnvShPath(ctx.home), fishFile(ctx)];
+  const ownedFiles = [fishFile(ctx)];
 
   const commands: CommandStep[] = [];
   if (ctx.platform === "darwin") {
@@ -396,22 +379,29 @@ export async function applyPlan(
   }
 }
 
-/** Renders the plan as human-readable lines, hiding command values. */
-export function describePlan(plan: PersistPlan): string[] {
-  const lines: string[] = [];
-  for (const e of plan.edits) {
+function tildify(p: string, home: string): string {
+  return p.startsWith(home + path.sep) ? `~${p.slice(home.length)}` : p;
+}
+
+/** Describes the plan for the user, one line per file, without values. */
+export function describePlan(plan: PersistPlan, home: string): string[] {
+  const lines = plan.edits.map((e) => {
+    const p = tildify(e.path, home);
     if (e.action === "block") {
-      lines.push(
-        e.content
-          ? `Add a marked block to ${e.path}`
-          : `Remove the marked block from ${e.path}`,
-      );
-    } else {
-      lines.push(e.content ? `Write ${e.path}` : `Delete ${e.path}`);
+      return e.content
+        ? `Append an Agent Maestro section to ${p}`
+        : `Remove the Agent Maestro section from ${p}`;
     }
+    if (e.path.endsWith(".plist")) {
+      return e.content ? `Add login item ${p}` : `Remove login item ${p}`;
+    }
+    return e.content ? `Create ${p}` : `Delete ${p}`;
+  });
+  if (plan.commands.some((c) => c.file === "setx")) {
+    lines.push("Set user environment variables (HKCU\\Environment)");
   }
-  for (const c of plan.commands) {
-    lines.push(`Run ${c.display}`);
+  if (plan.commands.some((c) => c.file === "reg")) {
+    lines.push("Remove user environment variables (HKCU\\Environment)");
   }
   return lines;
 }

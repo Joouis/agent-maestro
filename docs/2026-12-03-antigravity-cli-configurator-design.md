@@ -67,15 +67,18 @@ This covers every app launched by launchd after it restarts, including terminal 
 
 ### Shell layer (macOS and Linux)
 
-POSIX-family shells source one file that AM owns, `~/.agent-maestro/env.sh` (`export KEY="VALUE"`). Each shell config gets a marked, guarded block:
+Each existing shell config gets an Agent Maestro section: a block between marker comments, so AM can replace or remove it without touching the user's own lines (the same approach conda and nvm use). POSIX shells get `export` lines directly:
 
 ```sh
 # >>> agent-maestro >>>
-[ -f "$HOME/.agent-maestro/env.sh" ] && . "$HOME/.agent-maestro/env.sh"
+export GEMINI_API_KEY='Powered by Agent Maestro'
+export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:23333/api/gemini'
 # <<< agent-maestro <<<
 ```
 
-**Write only what exists.** If a file or directory in the table below is missing, skip it. The only files AM creates are `~/.agent-maestro/env.sh`, and `agent-maestro.fish` inside a fish `conf.d/` directory that already exists.
+An earlier draft had every rc file source a shared `~/.agent-maestro/env.sh`. With only two variables, that indirection added a file users would not recognize, for no real gain, so it was dropped.
+
+**Write only what exists.** If a file or directory in the table below is missing, skip it. The only shell file AM creates is `agent-maestro.fish` inside a fish `conf.d/` directory that already exists.
 
 | Shell       | Target (only if it exists)                                                                                 | Content                                             |
 | ----------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
@@ -114,30 +117,28 @@ flowchart TD
   I --> J[Done: restart terminals/apps to apply]
 ```
 
-Planning and applying are separate steps. `planPersistence()` returns the exact list of files to create or modify and commands to run, without side effects. The modal shows that list, and `applyPersistence(plan)` runs exactly that list. What the user approves is what gets written.
+Planning and applying are separate steps. `planPersistence()` returns the exact list of files to create or modify and commands to run, without side effects. The modal shows that list, and `applyPlan(plan)` runs exactly that list. What the user approves is what gets written.
 
-Example modal (Linux):
+Example modal (Linux). The variables themselves go to the output log, not the modal:
 
 ```text
-Agent Maestro will persist these variables for your user account:
-  GEMINI_API_KEY=Powered by Agent Maestro
-  GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:23333/api/gemini
+Agent Maestro will make these changes for your user account:
+  - Append an Agent Maestro section to ~/.bashrc
+  - Append an Agent Maestro section to ~/.profile
+  - Create ~/.config/fish/conf.d/agent-maestro.fish
 
-Append a marked source line to: ~/.bashrc, ~/.profile, ~/.zshenv
-Create: ~/.agent-maestro/env.sh, ~/.config/fish/conf.d/agent-maestro.fish
-
-Gemini CLI and Google GenAI SDKs read the same variables and will also use Agent Maestro.
-Already-open terminals and apps must be restarted. Undo any time with
-"Agent Maestro: Remove Antigravity CLI Environment".
-
-[Continue]  [VS Code terminals only]  [Cancel]
+[Continue]  [VS Code Terminals Only]  [Cancel]
 ```
+
+The list depends on the platform. macOS adds `Add login item ~/Library/LaunchAgents/com.agent-maestro.env.plist` and a note about the "Background Items Added" notification. Windows shows a single line, `Set user environment variables (HKCU\Environment)`. The restart and undo hints appear in the success notification, after the write.
+
+**Gemini CLI override warning.** Gemini CLI loads `.env` files without overriding variables that are already set (checked in 0.68.0: `if (!Object.hasOwn(process.env, key))`). So global variables take precedence over `~/.gemini/.env` and the workspace `.gemini/.env` or `.env`. When one of those files sets `GEMINI_API_KEY` or `GOOGLE_GEMINI_BASE_URL` to a different value, the modal names the file and says its settings will be overridden. A generic "Gemini CLI and GenAI SDKs also read these variables" line was dropped: it was noise for users without a conflicting setup.
 
 If no target is found, the modal offers no Continue button. It shows the `export` lines to copy instead.
 
 ### Existing API key
 
-Before planning, AM looks for an existing `GEMINI_API_KEY`, in this order: `process.env`, a previous AM-written value (`env.sh` or the Windows user variable), and the current `environmentVariableCollection`. If a value other than the placeholder is found, a modal asks:
+Before planning, AM looks for an existing `GEMINI_API_KEY`, in this order: `process.env`, and the current `environmentVariableCollection`. If a value other than the placeholder is found, a modal asks:
 
 ```text
 An existing GEMINI_API_KEY was found (AIza…x9Q2, from: process environment).
@@ -150,12 +151,12 @@ If it is a real Google key, replace it so agy uses Agent Maestro instead.
 - The key is masked: first 4 and last 4 characters only. It is never logged.
 - **Keep** writes the existing value into every layer. The consent dialog then states that the key will be stored **in plain text** in the listed files, which may be synced with dotfile repositories.
 - **Replace** writes the placeholder. If the user has set an AM LLM API Key, the dialog warns that requests will be rejected until the real AM key is used.
-- An existing `GOOGLE_GEMINI_BASE_URL` that differs from AM's URL is always replaced; the consent dialog shows the old value.
+- An existing `GOOGLE_GEMINI_BASE_URL` that differs from AM's URL is always replaced.
 - Port-change rewrites reuse the value chosen last time and do not ask again.
 
 ### Port changes
 
-The proxy port is read only at activation, so the check runs then: if `globalState` records persistence with a different port, AM rewrites the targets it wrote last time: `env.sh`, the fish/nu/pwsh blocks, the Windows variables, and the LaunchAgent plist (plus `setenv`). The POSIX rc blocks never change. No new targets are added without asking again.
+The proxy port is read only at activation, so the check runs then: if `globalState` records persistence with a different port, AM rewrites the targets it wrote last time: the shell sections, the fish file, the Windows variables, and the LaunchAgent plist (plus `setenv`). No new targets are added without asking again.
 
 ### Removal
 
@@ -163,7 +164,7 @@ The proxy port is read only at activation, so the check runs then: if `globalSta
 
 ## Implementation outline
 
-- `src/utils/persistEnv.ts` — `planPersistence(vars, platform, home)`, `applyPersistence(plan)`, and `removePersistence()`. Platform, home directory, and command runner are injectable for tests. Marker-block helpers live here.
+- `src/utils/persistEnv.ts` — `planPersistence(vars, ctx)`, `planRemoval(keys, ctx)`, `applyPlan(plan)`, and `describePlan(plan, home)`. Platform, home directory, and command runner are injectable for tests. Marker-block helpers live here.
 - `src/commands/configuratorCommands.ts` — `agent-maestro.configureAntigravityCli` and `agent-maestro.removeAntigravityCliEnv`.
 - `src/extension.ts` — the port-change hook in the existing `onDidChangeConfiguration` handler.
 - `package.json` — the two commands. `README.md` — an agy section listing what is written and how to undo it. Changeset: `minor`.

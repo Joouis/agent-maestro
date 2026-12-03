@@ -7,8 +7,8 @@ import {
   BLOCK_END,
   BLOCK_START,
   type PlanContext,
-  amEnvShPath,
   applyPlan,
+  describePlan,
   launchAgentPath,
   planPersistence,
   planRemoval,
@@ -115,11 +115,7 @@ suite("persistEnv Test Suite", () => {
       touch(".bashrc");
       touch(".profile");
       const plan = planPersistence(VARS, ctx("linux"));
-      assert.deepStrictEqual(edited(plan), [
-        ".agent-maestro/env.sh",
-        ".bashrc",
-        ".profile",
-      ]);
+      assert.deepStrictEqual(edited(plan), [".bashrc", ".profile"]);
     });
 
     test("bash login uses the first existing login file", () => {
@@ -137,21 +133,14 @@ suite("persistEnv Test Suite", () => {
       touch("zdot/.zshrc");
       touch(".zshrc");
       const plan = planPersistence(VARS, ctx("linux", { ZDOTDIR: zdot }));
-      assert.deepStrictEqual(edited(plan), [
-        ".agent-maestro/env.sh",
-        "zdot/.zshenv",
-      ]);
+      assert.deepStrictEqual(edited(plan), ["zdot/.zshenv"]);
     });
 
     test("zsh falls back to existing .zprofile and .zshrc", () => {
       touch(".zprofile");
       touch(".zshrc");
       const plan = planPersistence(VARS, ctx("linux"));
-      assert.deepStrictEqual(edited(plan), [
-        ".agent-maestro/env.sh",
-        ".zprofile",
-        ".zshrc",
-      ]);
+      assert.deepStrictEqual(edited(plan), [".zprofile", ".zshrc"]);
     });
 
     test("fish needs an existing conf.d directory", () => {
@@ -220,8 +209,28 @@ suite("persistEnv Test Suite", () => {
     test("values are quoted for the shell", () => {
       touch(".bashrc");
       const plan = planPersistence({ K: "a'b $HOME" }, ctx("linux"));
-      const envSh = plan.edits.find((e) => e.path === amEnvShPath(home));
-      assert.ok(envSh?.content.includes(`export K='a'\\''b $HOME'`));
+      assert.strictEqual(plan.edits[0].content, `export K='a'\\''b $HOME'`);
+    });
+
+    test("plan descriptions differ per platform and hide values", () => {
+      touch(".bashrc");
+      const secret = { GEMINI_API_KEY: "sk-secret-value" };
+      const linux = describePlan(planPersistence(secret, ctx("linux")), home);
+      const mac = describePlan(planPersistence(secret, ctx("darwin")), home);
+      const win = describePlan(planPersistence(secret, ctx("win32")), home);
+      assert.deepStrictEqual(linux, [
+        "Append an Agent Maestro section to ~/.bashrc",
+      ]);
+      assert.deepStrictEqual(mac, [
+        "Append an Agent Maestro section to ~/.bashrc",
+        "Add login item ~/Library/LaunchAgents/com.agent-maestro.env.plist",
+      ]);
+      assert.deepStrictEqual(win, [
+        "Set user environment variables (HKCU\\Environment)",
+      ]);
+      for (const line of [...linux, ...mac, ...win]) {
+        assert.ok(!line.includes("sk-secret-value"));
+      }
     });
 
     test("command descriptions do not reveal values", () => {
@@ -244,17 +253,12 @@ suite("persistEnv Test Suite", () => {
 
       await applyPlan(planPersistence(VARS, ctx("linux")));
       assert.ok(fs.readFileSync(bashrc, "utf8").includes(BLOCK_START));
-      assert.ok(fs.existsSync(amEnvShPath(home)));
-      if (process.platform !== "win32") {
-        assert.strictEqual(fs.statSync(amEnvShPath(home)).mode & 0o777, 0o600);
-      }
 
       await applyPlan(planRemoval(Object.keys(VARS), ctx("linux")));
       assert.strictEqual(
         fs.readFileSync(bashrc, "utf8"),
         "export PATH=$PATH:~/bin\n",
       );
-      assert.ok(!fs.existsSync(amEnvShPath(home)));
       assert.ok(
         !fs.existsSync(
           path.join(home, ".config", "fish", "conf.d", "agent-maestro.fish"),
@@ -262,7 +266,7 @@ suite("persistEnv Test Suite", () => {
       );
     });
 
-    test("sourcing env.sh exports the values", async function () {
+    test("sourcing the profile exports the values", async function () {
       if (process.platform === "win32") {
         this.skip();
       }

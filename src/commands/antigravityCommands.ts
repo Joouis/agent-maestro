@@ -7,9 +7,7 @@ import { ProxyServer } from "../server/ProxyServer";
 import { logger } from "../utils/logger";
 import {
   type EnvVars,
-  LAUNCH_AGENT_LABEL,
   type PersistPlan,
-  amEnvShPath,
   applyPlan,
   defaultPlanContext,
   describePlan,
@@ -42,16 +40,36 @@ export function maskKey(key: string): string {
   return key.length <= 10 ? "****" : `${key.slice(0, 4)}…${key.slice(-4)}`;
 }
 
-function readEnvShValue(name: string): string | undefined {
+function readDotEnv(file: string): Record<string, string> {
   try {
-    const text = fs.readFileSync(amEnvShPath(os.homedir()), "utf8");
-    const m = text.match(
-      new RegExp(`^export ${name}='((?:[^']|'\\\\'')*)'$`, "m"),
-    );
-    return m?.[1].replace(/'\\''/g, "'");
+    const out: Record<string, string> = {};
+    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const m = line.match(
+        /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/,
+      );
+      if (m) {
+        out[m[1]] = m[2].trim().replace(/^(['"])(.*)\1$/, "$2");
+      }
+    }
+    return out;
   } catch {
-    return undefined;
+    return {};
   }
+}
+
+/** Gemini CLI `.env` files whose values the new variables would override. */
+function shadowedGeminiEnvFiles(vars: EnvVars): string[] {
+  const files = [path.join(os.homedir(), ".gemini", ".env")];
+  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (root) {
+    files.push(path.join(root, ".gemini", ".env"), path.join(root, ".env"));
+  }
+  return files.filter((f) => {
+    const env = readDotEnv(f);
+    return [API_KEY, BASE_URL].some(
+      (k) => env[k] !== undefined && env[k] !== vars[k],
+    );
+  });
 }
 
 function findExistingKey(
@@ -59,7 +77,6 @@ function findExistingKey(
 ): { value: string; source: string } | undefined {
   const candidates: [string | undefined, string][] = [
     [process.env[API_KEY], "process environment"],
-    [readEnvShValue(API_KEY), "~/.agent-maestro/env.sh"],
     [
       context.environmentVariableCollection.get(API_KEY)?.value,
       "VS Code terminal environment",
@@ -111,41 +128,31 @@ function plannedPaths(plan: PersistPlan): string[] {
   return plan.edits.map((e) => e.path);
 }
 
-function confirmationDetail(
-  vars: EnvVars,
-  plan: PersistPlan,
-  previousBaseUrl: string | undefined,
-): string {
-  const shown = Object.entries(vars).map(([k, v]) =>
-    k === API_KEY && v !== PLACEHOLDER_API_KEY
-      ? `  ${k}=${maskKey(v)}`
-      : `  ${k}=${v}`,
-  );
+function confirmationDetail(vars: EnvVars, plan: PersistPlan): string {
+  const home = os.homedir();
   const lines = [
-    "Agent Maestro will persist these variables for your user account:",
-    ...shown,
+    "Agent Maestro will make these changes for your user account:",
+    ...describePlan(plan, home).map((l) => `  - ${l}`),
   ];
-  if (previousBaseUrl && previousBaseUrl !== vars[BASE_URL]) {
-    lines.push(`  (replaces ${BASE_URL}=${previousBaseUrl})`);
-  }
-  lines.push("", "Changes:", ...describePlan(plan).map((l) => `  - ${l}`));
   if (process.platform === "darwin") {
     lines.push(
       "",
-      `macOS will show a "Background Items Added" notification for the login item ${LAUNCH_AGENT_LABEL}.`,
+      'macOS will show a "Background Items Added" notification for this login item.',
     );
   }
   if (vars[API_KEY] !== PLACEHOLDER_API_KEY) {
     lines.push(
       "",
-      "Your API key will be stored in plain text in these files. Take care if you sync dotfiles.",
+      "Your API key will be stored in plain text. Take care if you sync dotfiles.",
     );
   }
-  lines.push(
-    "",
-    "Gemini CLI and Google GenAI SDKs read the same variables and will also use Agent Maestro.",
-    'Restart already-open terminals and apps to apply. Undo with "Agent Maestro: Remove Antigravity CLI Environment".',
-  );
+  const shadowed = shadowedGeminiEnvFiles(vars);
+  if (shadowed.length > 0) {
+    lines.push(
+      "",
+      `Gemini CLI settings in ${shadowed.map((f) => f.replace(home, "~")).join(", ")} will be overridden, because environment variables take precedence over .env files.`,
+    );
+  }
   return lines.join("\n");
 }
 
@@ -246,7 +253,7 @@ export function registerAntigravityCommands(
                 "Configure Antigravity CLI to use Agent Maestro?",
                 {
                   modal: true,
-                  detail: confirmationDetail(vars, plan, process.env[BASE_URL]),
+                  detail: confirmationDetail(vars, plan),
                 },
                 systemWide,
                 terminalsOnly,
@@ -286,12 +293,15 @@ export function registerAntigravityCommands(
           keepExistingKey: apiKey.keep,
           paths: plannedPaths(plan),
         } satisfies PersistedState);
-        for (const line of describePlan(plan)) {
+        logger.info(
+          `Antigravity CLI environment: ${API_KEY}=${vars[API_KEY] === PLACEHOLDER_API_KEY ? PLACEHOLDER_API_KEY : maskKey(vars[API_KEY])}, ${BASE_URL}=${vars[BASE_URL]}`,
+        );
+        for (const line of describePlan(plan, os.homedir())) {
           logger.info(`Antigravity CLI environment: ${line}`);
         }
 
         vscode.window.showInformationMessage(
-          "Antigravity CLI configured. Restart open terminals and apps, then run agy. New VS Code terminals work now.",
+          'Antigravity CLI configured. New VS Code terminals work now; restart other terminals and apps before running agy. To undo, run "Agent Maestro: Remove Antigravity CLI Environment".',
         );
       }, "Failed to configure Antigravity CLI"),
     ),
@@ -300,7 +310,7 @@ export function registerAntigravityCommands(
       "agent-maestro.removeAntigravityCliEnv",
       createCommandHandler(async () => {
         const plan = planRemoval([API_KEY, BASE_URL], defaultPlanContext());
-        const changes = describePlan(plan);
+        const changes = describePlan(plan, os.homedir());
         const remove = "Remove";
         const choice = await vscode.window.showWarningMessage(
           "Remove the Antigravity CLI environment written by Agent Maestro?",
