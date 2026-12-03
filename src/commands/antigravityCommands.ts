@@ -294,6 +294,14 @@ export function registerAntigravityCommands(
           defaultPlanContext(),
           context.globalState.get<boolean>(SYSTEM_VARS_KEY) === true,
         );
+        const targets = planTargets(plan, os.homedir());
+        if (targets.length === 0) {
+          context.environmentVariableCollection.clear();
+          vscode.window.showInformationMessage(
+            "No Antigravity CLI environment written by Agent Maestro was found.",
+          );
+          return;
+        }
         const remove = "Remove";
         const choice = await vscode.window.showWarningMessage(
           "Remove the Antigravity CLI environment written by Agent Maestro?",
@@ -301,12 +309,7 @@ export function registerAntigravityCommands(
             modal: true,
             detail: [
               "Agent Maestro will clean up:",
-              ...[
-                ...planTargets(plan, os.homedir()),
-                "VS Code terminal environment",
-              ].map((l) => `  ${l}`),
-              "",
-              `${tildify(getAntigravitySettingsPath(), os.homedir())} is left unchanged.`,
+              ...targets.map((l) => `  ${l}`),
             ].join("\n"),
           },
           remove,
