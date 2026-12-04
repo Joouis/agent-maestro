@@ -77,8 +77,9 @@ const prepareGeminiRequest = ({
 };
 
 /**
- * Maps `thinkingConfig.thinkingLevel` (`LOW`/`MEDIUM`/`HIGH`, sent by Gemini
- * CLI and Antigravity CLI) to a Copilot reasoning effort. The installed
+ * Maps `thinkingConfig.thinkingLevel` (`MINIMAL` to `XHIGH`, sent by Gemini
+ * CLI and Antigravity CLI) to a Copilot reasoning effort. Levels pass through
+ * lowercased; `withCopilotConfiguration` fits them to the model. The installed
  * `@google/genai` types predate the field, so it is read loosely.
  * `thinkingBudget` is a token count with model-specific ranges and has no
  * reliable mapping, so it is not translated.
@@ -93,10 +94,9 @@ export const geminiThinkingLevelToEffort = (
     return undefined;
   }
   const effort = level.trim().toLowerCase();
-  return ["minimal", "low", "medium", "high"].includes(effort)
-    ? effort === "minimal"
-      ? "low"
-      : effort
+  // MODEL_DEFAULT and UNSPECIFIED mean "let the model decide".
+  return ["minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)
+    ? effort
     : undefined;
 };
 

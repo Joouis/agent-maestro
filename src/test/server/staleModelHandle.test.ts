@@ -384,6 +384,8 @@ suite("Stale model handle recovery", () => {
         ["MEDIUM", "medium"],
         ["HIGH", "high"],
         ["MINIMAL", "low"],
+        ["XHIGH", "high"],
+        ["MODEL_DEFAULT", undefined],
         ["UNKNOWN", undefined],
       ] as const) {
         efforts.length = 0;
