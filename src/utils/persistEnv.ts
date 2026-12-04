@@ -292,7 +292,9 @@ export function planRemoval(
       display: `launchctl bootout ${LAUNCH_AGENT_LABEL}`,
       ignoreFailure: true,
     });
-    if (removeSystemVars) {
+    // An existing plist also proves ownership: it sets the variables at
+    // login even if the original setenv failed before the flag was saved.
+    if (removeSystemVars || ctx.exists(launchAgentPath(ctx.home))) {
       // unsetenv succeeds for missing names, so failures are real errors.
       for (const k of keys) {
         commands.push({

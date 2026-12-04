@@ -338,6 +338,15 @@ suite("persistEnv Test Suite", () => {
       );
     });
 
+    test("macOS removal unsets variables when the plist remains", () => {
+      touch("Library/LaunchAgents/com.agent-maestro.env.plist");
+      const plan = planRemoval(Object.keys(VARS), ctx("darwin"), false);
+      assert.deepStrictEqual(
+        plan.commands.map((c) => c.args[0]),
+        ["bootout", "unsetenv", "unsetenv"],
+      );
+    });
+
     test("removal leaves system variables alone unless AM set them", () => {
       for (const platform of ["win32", "darwin"] as const) {
         const plan = planRemoval(Object.keys(VARS), ctx(platform), false);
