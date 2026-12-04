@@ -135,7 +135,7 @@ The list depends on the platform. macOS adds `~/Library/LaunchAgents/com.agent-m
 
 **Gemini CLI override warning.** Gemini CLI loads `.env` files without overriding variables that are already set (checked in 0.68.0: `if (!Object.hasOwn(process.env, key))`). So global variables take precedence over `~/.gemini/.env` and each workspace folder's `.gemini/.env` or `.env`. When one of those files, in any workspace folder, sets `GEMINI_API_KEY` or `GOOGLE_GEMINI_BASE_URL` to a different value, the modal says Gemini CLI `.env` settings will be overridden, without naming files. A generic "Gemini CLI and GenAI SDKs also read these variables" line was dropped: it was noise for users without a conflicting setup.
 
-If no target is found (Linux only; Windows always has `setx` and macOS a LaunchAgent), the modal offers **Copy Commands** instead of **Continue** and shows the `export` lines, with a real key replaced by a placeholder; only the copied text contains it. The lines are wrapped in the same markers, so Remove finds them wherever the user pastes them.
+If no target is found (Linux only; Windows always has `setx` and macOS a LaunchAgent), the modal offers **Copy Commands** instead of **Continue** and shows the `export` lines, with a real key replaced by a placeholder; only the copied text contains it. The dialog asks the user to create `~/.profile` or `~/.bashrc`, and the lines are wrapped in the same markers, so Remove finds them in any file it scans.
 
 `settings.json` is parsed before anything is written and written only after the plan succeeds, so a bad marker or failed command leaves agy's settings and the terminal environment unchanged.
 

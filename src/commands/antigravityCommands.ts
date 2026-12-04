@@ -245,7 +245,7 @@ export function registerAntigravityCommands(
                 {
                   modal: true,
                   detail: [
-                    "Agent Maestro does not create shell profiles. Add these lines to your shell configuration:",
+                    "Agent Maestro does not create shell profiles. Create ~/.profile or ~/.bashrc and add these lines:",
                     "",
                     manualInstructions(vars, true),
                     "",
