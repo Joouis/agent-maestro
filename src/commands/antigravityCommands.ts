@@ -258,12 +258,12 @@ export function registerAntigravityCommands(
         // Parse first and write last, so a failed plan changes nothing else.
         const settings = readSettings(settingsPath);
         if (choice === proceed) {
-          // Set before writing: if a later step fails, Remove still
-          // cleans up the variables already written.
-          if (plan.commands.length > 0) {
-            await context.globalState.update(SYSTEM_VARS_KEY, true);
-          }
-          await applyPlan(plan);
+          // Record ownership once a system write has succeeded: a failure
+          // before any write must not let Remove delete the user's own
+          // values, and a failure after one must keep it removable.
+          await applyPlan(plan, undefined, () =>
+            context.globalState.update(SYSTEM_VARS_KEY, true),
+          );
         }
         writeSettings(settingsPath, settings);
         setTerminalEnv(context, vars);

@@ -375,6 +375,51 @@ suite("persistEnv Test Suite", () => {
       );
     });
 
+    test("onFirstCommand runs only after a command succeeds", async () => {
+      let calls = 0;
+      const onFirst = async () => {
+        calls++;
+      };
+
+      // A bad marker aborts before any command.
+      touch(".zshrc", `${BLOCK_START}\n`);
+      await assert.rejects(
+        applyPlan(
+          planPersistence(VARS, ctx("darwin")),
+          async () => {},
+          onFirst,
+        ),
+      );
+      assert.strictEqual(calls, 0);
+
+      // The first command fails.
+      await assert.rejects(
+        applyPlan(
+          planPersistence(VARS, ctx("win32")),
+          async () => {
+            throw new Error("denied");
+          },
+          onFirst,
+        ),
+      );
+      assert.strictEqual(calls, 0);
+
+      // The second command fails after the first succeeded.
+      let n = 0;
+      await assert.rejects(
+        applyPlan(
+          planPersistence(VARS, ctx("win32")),
+          async () => {
+            if (n++ > 0) {
+              throw new Error("denied");
+            }
+          },
+          onFirst,
+        ),
+      );
+      assert.strictEqual(calls, 1);
+    });
+
     test("command errors do not leak argument values", async () => {
       const secret = { GEMINI_API_KEY: "sk-secret-value" };
       await assert.rejects(

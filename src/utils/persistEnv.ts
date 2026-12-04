@@ -378,10 +378,15 @@ function redactArgs(message: string, step: CommandStep): string {
     .reduce((m, a) => m.split(a).join("<redacted>"), message);
 }
 
-/** Applies a plan produced by {@link planPersistence} or {@link planRemoval}. */
+/**
+ * Applies a plan produced by {@link planPersistence} or {@link planRemoval}.
+ * `onFirstCommand` runs once, right after the first command succeeds, so a
+ * caller can record that system state changed only when it actually did.
+ */
 export async function applyPlan(
   plan: PersistPlan,
   run: CommandRunner = defaultCommandRunner,
+  onFirstCommand?: () => PromiseLike<void>,
 ): Promise<void> {
   // Compute every block edit first, so a bad marker leaves all files untouched.
   const blockResults = new Map<string, string>();
@@ -417,6 +422,7 @@ export async function applyPlan(
     }
   }
 
+  let ranCommand = false;
   for (const step of plan.commands) {
     try {
       await run(step.file, step.args);
@@ -426,6 +432,11 @@ export async function applyPlan(
           `${step.display} failed: ${redactArgs((error as Error).message, step)}`,
         );
       }
+      continue;
+    }
+    if (!ranCommand) {
+      ranCommand = true;
+      await onFirstCommand?.();
     }
   }
 }
