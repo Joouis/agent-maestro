@@ -185,6 +185,16 @@
         "category": "Agent Maestro"
       },
       {
+        "command": "agent-maestro.configureAntigravityCli",
+        "title": "Configure Antigravity CLI Settings",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.removeAntigravityCliEnv",
+        "title": "Remove Antigravity CLI Environment",
+        "category": "Agent Maestro"
+      },
+      {
         "command": "agent-maestro.selectFallbackModel",
         "title": "Select Fallback Model",
         "category": "Agent Maestro"

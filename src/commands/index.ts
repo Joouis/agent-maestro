@@ -4,6 +4,7 @@ import { ExtensionController } from "../core/controller";
 import { McpServer } from "../server/McpServer";
 import { ProxyServer } from "../server/ProxyServer";
 import { registerAdminApiKeyCommands } from "./adminApiKeyCommands";
+import { registerAntigravityCommands } from "./antigravityCommands";
 import { registerConfiguratorCommands } from "./configuratorCommands";
 import { registerLlmApiKeyCommands } from "./llmApiKeyCommands";
 import { registerMcpCommands } from "./mcpCommands";
@@ -26,4 +27,5 @@ export function registerAllCommands(
   registerLlmApiKeyCommands(proxy, context);
   registerAdminApiKeyCommands(proxy, context);
   registerWebSearchCommands(context);
+  context.subscriptions.push(...registerAntigravityCommands(proxy, context));
 }
