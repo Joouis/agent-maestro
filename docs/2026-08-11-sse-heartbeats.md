@@ -26,7 +26,7 @@ Each route uses its protocol's wire format:
 | Anthropic Messages           | `event: ping` with `{"type":"ping"}` |
 | OpenAI Chat                  | SSE comment `: keep-alive`           |
 | OpenAI Responses             | `keepalive` JSON event               |
-| Gemini streamGenerateContent | Blank line `\n`                      |
+| Gemini streamGenerateContent | Empty event `\n\n`                   |
 
 SSE comments produce network traffic but are ignored by compliant parsers, so
 they do not introduce data events into Chat Completions streams.
@@ -41,6 +41,12 @@ and reports `Incomplete JSON segment at the end`. Gemini therefore sends blank
 lines, which the SDK accepts as whitespace before the next `data:` frame. Unlike
 `data: {}`, blank lines do not yield extra response chunks or trigger additional
 per-chunk processing such as Gemini CLI `AfterModel` hooks.
+
+Each heartbeat is a whole empty event (`\n\n`), not a single newline. The Go
+Google Gen AI SDK used by Antigravity CLI splits the stream on `\n\n`; a single
+`\n` left the next event as `\ndata: …`, which it rejects with
+`iterateResponseStream: invalid stream chunk`. An empty event yields an empty
+segment that both SDKs skip.
 
 Responses heartbeats track downstream writes independently of upstream chunks.
 They cover model startup, ignored model data, the buffered search loop, and final

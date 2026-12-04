@@ -330,6 +330,141 @@ suite("Gemini Conversion Utils Test Suite", () => {
         "id-less response must drain to call_B, not stale call_A",
       );
     });
+
+    suite("functionResponse in model-role contents (Antigravity CLI)", () => {
+      const calls = {
+        role: "model",
+        parts: [
+          {
+            functionCall: {
+              id: "call_1",
+              name: "run_command",
+              args: { c: "a" },
+            },
+          },
+          {
+            functionCall: {
+              id: "call_2",
+              name: "run_command",
+              args: { c: "b" },
+            },
+          },
+        ],
+      };
+      const modelRoleResults = {
+        role: "model",
+        parts: [
+          {
+            functionResponse: {
+              id: "call_1",
+              name: "run_command",
+              response: { output: "A" },
+            },
+          },
+          {
+            functionResponse: {
+              id: "call_2",
+              name: "run_command",
+              response: { output: "B" },
+            },
+          },
+        ],
+      };
+      const isUser = (m: vscode.LanguageModelChatMessage) =>
+        m.role === vscode.LanguageModelChatMessageRole.User;
+
+      test("pairs the results and ends on a user message", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "review PR" }] },
+          calls,
+          modelRoleResults,
+        ]);
+
+        assert.strictEqual(result.length, 3);
+        assert.ok(isUser(result.at(-1)!));
+        const ids = (
+          result[2].content as vscode.LanguageModelToolResultPart[]
+        ).map(
+          (p) => (
+            assert.ok(p instanceof vscode.LanguageModelToolResultPart), p.callId
+          ),
+        );
+        assert.deepStrictEqual(ids, ["call_1", "call_2"]);
+      });
+
+      test("keeps a later turn after model-role results", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "review PR" }] },
+          calls,
+          modelRoleResults,
+          { role: "model", parts: [{ text: "Done." }] },
+          { role: "user", parts: [{ text: "thanks" }] },
+        ]);
+
+        assert.ok(isUser(result.at(-1)!));
+        assert.ok(
+          result.some((m) =>
+            m.content.some(
+              (p) => p instanceof vscode.LanguageModelToolResultPart,
+            ),
+          ),
+        );
+        const text = (m: vscode.LanguageModelChatMessage) =>
+          m.content
+            .filter((p) => p instanceof vscode.LanguageModelTextPart)
+            .map((p) => (p as vscode.LanguageModelTextPart).value)
+            .join("");
+        assert.ok(result.some((m) => !isUser(m) && text(m) === "Done."));
+      });
+
+      test("pairs a call and its result sent in one model content", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "go" }] },
+          {
+            role: "model",
+            parts: [
+              { functionCall: { id: "call_A", name: "f", args: {} } },
+              { functionResponse: { id: "call_A", name: "f", response: {} } },
+            ],
+          },
+        ]);
+
+        const call = result[1].content[0];
+        const response = result[2].content[0];
+        assert.ok(!isUser(result[1]));
+        assert.ok(isUser(result[2]));
+        assert.ok(call instanceof vscode.LanguageModelToolCallPart);
+        assert.ok(response instanceof vscode.LanguageModelToolResultPart);
+        assert.strictEqual(response.callId, call.callId);
+      });
+
+      test("pairs results followed by text in the middle of a conversation", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "go" }] },
+          calls,
+          {
+            role: "model",
+            parts: [
+              ...modelRoleResults.parts,
+              { text: "Both commands finished." },
+            ],
+          },
+          { role: "user", parts: [{ text: "next" }] },
+        ]);
+
+        const results = result.flatMap((m) =>
+          m.content.filter(
+            (p): p is vscode.LanguageModelToolResultPart =>
+              p instanceof vscode.LanguageModelToolResultPart,
+          ),
+        );
+        assert.deepStrictEqual(
+          results.map((p) => p.callId),
+          ["call_1", "call_2"],
+        );
+        assert.ok(isUser(result.at(-1)!));
+      });
+    });
   });
 
   suite("Gemini resume result deduplication", () => {

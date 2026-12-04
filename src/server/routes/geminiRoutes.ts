@@ -621,8 +621,11 @@ export function registerGeminiRoutes(
               options.heartbeatIntervalMs,
             )) {
               if (chunk === SSE_HEARTBEAT) {
-                // The Google Gen AI SDK ignores blank lines but stalls on SSE comments.
-                await requestLifecycle!.waitFor(stream.write("\n"));
+                // An empty SSE event. The JS Google Gen AI SDK stalls on SSE
+                // comments, and the Go SDK (Antigravity CLI) splits events on
+                // "\n\n", so a single "\n" left the next event prefixed with a
+                // newline it rejects as an invalid chunk.
+                await requestLifecycle!.waitFor(stream.write("\n\n"));
                 continue;
               }
 
