@@ -223,12 +223,37 @@ export const convertGeminiContentToVSCode = (
   );
 };
 
+/**
+ * Places each part by its type rather than the content's role: a
+ * `functionResponse` always belongs to a user turn. Antigravity CLI sends tool
+ * results in `role: "model"` contents, which Google accepts; leaving them in
+ * an assistant turn would drop every result and end the request on an
+ * assistant message, which Copilot rejects. Mixed contents are split in order.
+ */
+const splitGeminiContentsByPartType = (contents: Content[]): Content[] =>
+  contents.flatMap((content) => {
+    if (content.role !== "model") {
+      return [content];
+    }
+    const segments: Content[] = [];
+    for (const part of content.parts || []) {
+      const role = part.functionResponse ? "user" : "model";
+      const last = segments.at(-1);
+      if (last?.role === role) {
+        last.parts!.push(part);
+      } else {
+        segments.push({ role, parts: [part] });
+      }
+    }
+    return segments.length > 0 ? segments : [content];
+  });
+
 /** Normalize complete inbound Gemini history before producing VS Code parts. */
 export const convertGeminiContentsToVSCode = (
   contents: Content[],
 ): vscode.LanguageModelChatMessage[] =>
   toolHistoryToVSCode(
-    contents.map((content) => ({
+    splitGeminiContentsByPartType(contents).map((content) => ({
       role: content.role === "model" ? "assistant" : "user",
       parts: (content.parts || []).map((part): ToolHistoryPart => {
         if (part.functionCall && content.role === "model") {
