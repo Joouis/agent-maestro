@@ -214,11 +214,15 @@ export function planPersistence(vars: EnvVars, ctx: PlanContext): PersistPlan {
   if (ctx.platform === "darwin") {
     const plist = launchAgentPath(ctx.home);
     edits.push(editFor(plist, vars));
+    // launchctl needs a GUI login session (gui/<uid>), which a headless Mac
+    // reached over Remote-SSH lacks. Its steps are best effort there; the
+    // shell layer still applies.
     for (const [k, v] of entries) {
       commands.push({
         file: "launchctl",
         args: ["setenv", k, v],
         display: `launchctl setenv ${k}`,
+        ignoreFailure: true,
       });
     }
     commands.push(
@@ -232,11 +236,17 @@ export function planPersistence(vars: EnvVars, ctx: PlanContext): PersistPlan {
         file: "launchctl",
         args: ["bootstrap", `gui/${ctx.uid}`, plist],
         display: `launchctl bootstrap ${LAUNCH_AGENT_LABEL}`,
+        ignoreFailure: true,
       },
     );
   }
 
   return { edits, commands };
+}
+
+function hasMarker(p: string): boolean {
+  const lines = fs.readFileSync(p, "utf8").split(/\r?\n/);
+  return lines.includes(BLOCK_START) || lines.includes(BLOCK_END);
 }
 
 /**
@@ -295,21 +305,25 @@ export function planRemoval(
     // An existing plist also proves ownership: it sets the variables at
     // login even if the original setenv failed before the flag was saved.
     if (removeSystemVars || ctx.exists(launchAgentPath(ctx.home))) {
-      // unsetenv succeeds for missing names, so failures are real errors.
+      // Best effort, like the persistence steps: a headless session has no
+      // GUI domain to clean up.
       for (const k of keys) {
         commands.push({
           file: "launchctl",
           args: ["unsetenv", k],
           display: `launchctl unsetenv ${k}`,
+          ignoreFailure: true,
         });
       }
     }
   }
 
   // An empty `content` means "remove": blocks are stripped, owned files deleted.
+  // Only files with a marker are listed; an unmatched one still reaches
+  // validation in applyPlan, which reports it.
   const edits: FileEdit[] = [
     ...[...new Set(blockFiles)]
-      .filter(ctx.exists)
+      .filter((p) => ctx.exists(p) && hasMarker(p))
       .map((p) => ({ path: p, action: "block" as const, content: "" })),
     ...ownedFiles
       .filter(ctx.exists)

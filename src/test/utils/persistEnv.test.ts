@@ -338,6 +338,29 @@ suite("persistEnv Test Suite", () => {
       );
     });
 
+    test("removal lists only profiles with a marker", () => {
+      touch(".bashrc", "alias ll='ls -l'\n");
+      const profile = touch(
+        ".profile",
+        `${BLOCK_START}\nexport X=1\n${BLOCK_END}\n`,
+      );
+      const plan = planRemoval(Object.keys(VARS), ctx("linux"), false);
+      assert.deepStrictEqual(
+        plan.edits.map((e) => e.path),
+        [profile],
+      );
+    });
+
+    test("macOS launchctl steps are best effort", async () => {
+      const zshrc = touch(".zshrc");
+      await applyPlan(planPersistence(VARS, ctx("darwin")), async () => {
+        throw new Error(
+          "Bootstrap failed: 125: Domain does not support specified action",
+        );
+      });
+      assert.ok(fs.readFileSync(zshrc, "utf8").includes(BLOCK_START));
+    });
+
     test("macOS removal unsets variables when the plist remains", () => {
       touch("Library/LaunchAgents/com.agent-maestro.env.plist");
       const plan = planRemoval(Object.keys(VARS), ctx("darwin"), false);

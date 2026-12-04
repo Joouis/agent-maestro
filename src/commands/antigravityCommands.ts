@@ -6,6 +6,8 @@ import * as vscode from "vscode";
 import { ProxyServer } from "../server/ProxyServer";
 import { logger } from "../utils/logger";
 import {
+  BLOCK_END,
+  BLOCK_START,
   type EnvVars,
   type PersistPlan,
   applyPlan,
@@ -23,8 +25,9 @@ const PLACEHOLDER_API_KEY = "Powered by Agent Maestro";
 const API_KEY = "GEMINI_API_KEY";
 const BASE_URL = "GOOGLE_GEMINI_BASE_URL";
 // Set once Agent Maestro has written the user-level system variables, so
-// removal never deletes same-named values it did not set.
-const SYSTEM_VARS_KEY = "antigravityCli.setSystemVars";
+// removal never deletes same-named values it did not set. globalState is
+// shared across local and remote windows, so the key names the host.
+const SYSTEM_VARS_KEY = `antigravityCli.setSystemVars:${os.hostname()}:${process.platform}`;
 
 function getAntigravitySettingsPath(): string {
   return path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
@@ -115,16 +118,16 @@ function setTerminalEnv(context: vscode.ExtensionContext, vars: EnvVars) {
 }
 
 // Only reached on Linux: Windows always has setx and macOS a LaunchAgent.
+// Wrapped in the same markers, so Remove finds the pasted lines.
 function manualInstructions(vars: EnvVars, maskKey = false): string {
-  return Object.entries(vars)
-    .map(([k, v]) => {
-      const shown =
-        maskKey && k === API_KEY && v !== PLACEHOLDER_API_KEY
-          ? "<your Agent Maestro LLM API Key>"
-          : v;
-      return `export ${k}='${shown.replace(/'/g, `'\\''`)}'`;
-    })
-    .join("\n");
+  const exports = Object.entries(vars).map(([k, v]) => {
+    const shown =
+      maskKey && k === API_KEY && v !== PLACEHOLDER_API_KEY
+        ? "<your Agent Maestro LLM API Key>"
+        : v;
+    return `export ${k}='${shown.replace(/'/g, `'\\''`)}'`;
+  });
+  return [BLOCK_START, ...exports, BLOCK_END].join("\n");
 }
 
 function confirmationDetail(
