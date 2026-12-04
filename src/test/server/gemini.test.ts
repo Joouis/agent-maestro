@@ -417,7 +417,28 @@ suite("Gemini Conversion Utils Test Suite", () => {
         assert.ok(result.some((m) => !isUser(m) && text(m) === "Done."));
       });
 
-      test("splits mixed model contents in order", () => {
+      test("pairs a call and its result sent in one model content", () => {
+        const result = convertGeminiContentsToVSCode([
+          { role: "user", parts: [{ text: "go" }] },
+          {
+            role: "model",
+            parts: [
+              { functionCall: { id: "call_A", name: "f", args: {} } },
+              { functionResponse: { id: "call_A", name: "f", response: {} } },
+            ],
+          },
+        ]);
+
+        const call = result[1].content[0];
+        const response = result[2].content[0];
+        assert.ok(!isUser(result[1]));
+        assert.ok(isUser(result[2]));
+        assert.ok(call instanceof vscode.LanguageModelToolCallPart);
+        assert.ok(response instanceof vscode.LanguageModelToolResultPart);
+        assert.strictEqual(response.callId, call.callId);
+      });
+
+      test("pairs results followed by text in the middle of a conversation", () => {
         const result = convertGeminiContentsToVSCode([
           { role: "user", parts: [{ text: "go" }] },
           calls,
@@ -428,16 +449,20 @@ suite("Gemini Conversion Utils Test Suite", () => {
               { text: "Both commands finished." },
             ],
           },
+          { role: "user", parts: [{ text: "next" }] },
         ]);
 
-        const resultIndex = result.findIndex((m) =>
-          m.content.some(
-            (p) => p instanceof vscode.LanguageModelToolResultPart,
+        const results = result.flatMap((m) =>
+          m.content.filter(
+            (p): p is vscode.LanguageModelToolResultPart =>
+              p instanceof vscode.LanguageModelToolResultPart,
           ),
         );
-        assert.ok(resultIndex > 0);
-        assert.ok(isUser(result[resultIndex]));
-        assert.ok(!isUser(result.at(-1)!));
+        assert.deepStrictEqual(
+          results.map((p) => p.callId),
+          ["call_1", "call_2"],
+        );
+        assert.ok(isUser(result.at(-1)!));
       });
     });
   });
