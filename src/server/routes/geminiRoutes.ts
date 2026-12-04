@@ -4,7 +4,10 @@ import { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import * as vscode from "vscode";
 
-import { getChatModelClient } from "../../utils/chatModels";
+import {
+  getChatModelClient,
+  getCopilotModelConfiguration,
+} from "../../utils/chatModels";
 import { logger } from "../../utils/logger";
 import {
   GeminiErrorResponseSchema,
@@ -67,7 +70,34 @@ const prepareGeminiRequest = ({
   return {
     vsCodeLmMessages,
     lmRequestOptions,
+    copilotConfiguration: getCopilotModelConfiguration({
+      reasoningEffort: geminiThinkingLevelToEffort(generationConfig),
+    }),
   };
+};
+
+/**
+ * Maps `thinkingConfig.thinkingLevel` (`MINIMAL` to `XHIGH`, sent by Gemini
+ * CLI and Antigravity CLI) to a Copilot reasoning effort. Levels pass through
+ * lowercased; `withCopilotConfiguration` fits them to the model. The installed
+ * `@google/genai` types predate the field, so it is read loosely.
+ * `thinkingBudget` is a token count with model-specific ranges and has no
+ * reliable mapping, so it is not translated.
+ */
+export const geminiThinkingLevelToEffort = (
+  generationConfig: GenerateContentRequest["generationConfig"],
+): string | undefined => {
+  const level = (
+    generationConfig?.thinkingConfig as { thinkingLevel?: unknown } | undefined
+  )?.thinkingLevel;
+  if (typeof level !== "string") {
+    return undefined;
+  }
+  const effort = level.trim().toLowerCase();
+  // MODEL_DEFAULT and UNSPECIFIED mean "let the model decide".
+  return ["minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)
+    ? effort
+    : undefined;
 };
 
 const getFallbackGeminiUsage = async ({
@@ -372,9 +402,10 @@ export function registerGeminiRoutes(
         c.req.raw.signal,
         options.requestTimeoutMs,
       );
-      const { vsCodeLmMessages, lmRequestOptions } = prepareGeminiRequest({
-        requestBody,
-      });
+      const { vsCodeLmMessages, lmRequestOptions, copilotConfiguration } =
+        prepareGeminiRequest({
+          requestBody,
+        });
       lmChatMessages = vsCodeLmMessages;
 
       logger.info(
@@ -390,6 +421,7 @@ export function registerGeminiRoutes(
         client,
         messages: vsCodeLmMessages,
         options: lmRequestOptions,
+        copilotConfiguration,
         lifecycle: requestLifecycle,
         resolve: resolveChatModelClient,
       });
@@ -548,9 +580,10 @@ export function registerGeminiRoutes(
           c.req.raw.signal,
           options.requestTimeoutMs,
         );
-        const { vsCodeLmMessages, lmRequestOptions } = prepareGeminiRequest({
-          requestBody,
-        });
+        const { vsCodeLmMessages, lmRequestOptions, copilotConfiguration } =
+          prepareGeminiRequest({
+            requestBody,
+          });
         lmChatMessages = vsCodeLmMessages;
 
         logger.info(
@@ -566,6 +599,7 @@ export function registerGeminiRoutes(
           client,
           messages: vsCodeLmMessages,
           options: lmRequestOptions,
+          copilotConfiguration,
           lifecycle: requestLifecycle,
           resolve: resolveChatModelClient,
         });
@@ -587,8 +621,11 @@ export function registerGeminiRoutes(
               options.heartbeatIntervalMs,
             )) {
               if (chunk === SSE_HEARTBEAT) {
-                // The Google Gen AI SDK ignores blank lines but stalls on SSE comments.
-                await requestLifecycle!.waitFor(stream.write("\n"));
+                // An empty SSE event. The JS Google Gen AI SDK stalls on SSE
+                // comments, and the Go SDK (Antigravity CLI) splits events on
+                // "\n\n", so a single "\n" left the next event prefixed with a
+                // newline it rejects as an invalid chunk.
+                await requestLifecycle!.waitFor(stream.write("\n\n"));
                 continue;
               }
 

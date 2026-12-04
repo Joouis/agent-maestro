@@ -433,9 +433,11 @@ export function registerAnthropicRoutes(
         tools: preparedTools.tools,
         toolMode: preparedTools.toolMode,
       };
-      // Forwarded to Copilot, but Copilot's Anthropic Messages path does not yet
-      // apply reasoning effort to the outgoing request, so this is a no-op until
-      // upstream support lands. Keep forwarding so it works once it does.
+      // Forwarded to Copilot, which adds `output_config.effort` to Anthropic
+      // Messages requests only when thinking is enabled. Copilot decides that
+      // itself, and LM API requests do not get thinking today (also tried
+      // `modelOptions._enableThinking`), so this has no effect yet. Keep
+      // forwarding so it works once Copilot enables thinking here.
       const copilotConfiguration = getCopilotModelConfiguration({
         reasoningEffort: output_config?.effort,
       });

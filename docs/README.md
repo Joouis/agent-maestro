@@ -35,6 +35,7 @@ These explain why a feature was built or deferred. Their status blocks identify 
 | [Codex standalone search, 2026-08-31](2026-08-31-codex-standalone-web-search-design.md)            | Implemented in #247, including open/find and configuration gate                   |
 | [Tool-history normalization, 2026-09-04](2026-09-04-tool-history-normalization-design.md)          | Implemented in #252; current-checkout history rules                               |
 | [API authentication, 2026-11-15](2026-11-15-api-authentication-design.md)                          | Implemented; MCP parts no longer apply after v3 removed the MCP server            |
+| [Antigravity CLI configurator, 2026-12-03](2026-12-03-antigravity-cli-configurator-design.md)      | Implemented; cross-platform user env persistence                                  |
 
 ## Maintaining Documentation
 

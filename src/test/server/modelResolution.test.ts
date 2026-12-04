@@ -244,6 +244,49 @@ suite("Model Resolution Test Suite", () => {
       assert.strictEqual(result.configuration?.contextSize, 936000);
       assert.strictEqual(result.configuration?.reasoningEffort, "medium");
     });
+
+    test("fits Gemini reasoningEffort to each model's supported levels", () => {
+      const effortFor = (family: string, effort: string) =>
+        (
+          withCopilotConfiguration(
+            createMockModel({
+              id: family,
+              name: family,
+              family,
+              maxInputTokens: 935793,
+            }),
+            { justification: "test" },
+            { reasoningEffort: effort },
+          ) as vscode.LanguageModelChatRequestOptions & {
+            configuration?: CopilotModelConfiguration;
+          }
+        ).configuration?.reasoningEffort;
+
+      for (const [family, effort, expected] of [
+        // Neon and Hydrogen support xhigh; max steps down to it.
+        ["gemini-4-neon", "xhigh", "xhigh"],
+        ["gemini-4-neon", "max", "xhigh"],
+        ["gemini-4-hydrogen", "xhigh", "xhigh"],
+        // Other Gemini 4 models stop at high.
+        ["gemini-4-carbon", "xhigh", "high"],
+        ["gemini-4-argon", "max", "high"],
+        // minimal is unsupported on Gemini 4 and steps up to low.
+        ["gemini-4-neon", "minimal", "low"],
+        ["gemini-3.6-flash", "minimal", "minimal"],
+        ["gemini-3.8-flash", "minimal", "low"],
+        // Supported levels and unknown values pass through.
+        ["gemini-4-carbon", "medium", "medium"],
+        ["gemini-4-neon", "turbo", "turbo"],
+        // Non-Gemini models are left to Copilot.
+        ["gpt-6.2-astra", "xhigh", "xhigh"],
+      ] as const) {
+        assert.strictEqual(
+          effortFor(family, effort),
+          expected,
+          `${family} ${effort}`,
+        );
+      }
+    });
   });
 
   suite("getCopilotModelConfiguration", () => {

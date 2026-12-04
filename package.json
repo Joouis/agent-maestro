@@ -2,7 +2,7 @@
   "name": "agent-maestro",
   "displayName": "Agent Maestro",
   "description": "Turn VS Code into your compliant AI playground! Plug Claude Code, Codex, Gemini CLI, or Grok Build straight into GitHub Copilot models through OpenAI-, Anthropic-, and Gemini-compatible APIs.",
-  "version": "2.17.0",
+  "version": "2.18.0",
   "icon": "assets/icons/icon.png",
   "publisher": "Joouis",
   "repository": "https://github.com/Joouis/agent-maestro",
@@ -123,6 +123,16 @@
       {
         "command": "agent-maestro.configureGeminiCli",
         "title": "Configure Gemini CLI Settings",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.configureAntigravityCli",
+        "title": "Configure Antigravity CLI Settings",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.removeAntigravityCliEnv",
+        "title": "Remove Antigravity CLI Environment",
         "category": "Agent Maestro"
       },
       {

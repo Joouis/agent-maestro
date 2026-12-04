@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 
 import { ProxyServer } from "../server/ProxyServer";
 import { registerAdminApiKeyCommands } from "./adminApiKeyCommands";
+import { registerAntigravityCommands } from "./antigravityCommands";
 import { registerConfiguratorCommands } from "./configuratorCommands";
 import { registerLlmApiKeyCommands } from "./llmApiKeyCommands";
 import { registerModelCommands } from "./modelCommands";
@@ -18,4 +19,5 @@ export function registerAllCommands(
   registerLlmApiKeyCommands(proxy, context);
   registerAdminApiKeyCommands(proxy, context);
   registerWebSearchCommands(context);
+  context.subscriptions.push(...registerAntigravityCommands(proxy, context));
 }

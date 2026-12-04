@@ -56,6 +56,8 @@ suite("Extension Test Suite", () => {
         "agent-maestro.configureCodex",
         "agent-maestro.configureGrokBuild",
         "agent-maestro.configureGeminiCli",
+        "agent-maestro.configureAntigravityCli",
+        "agent-maestro.removeAntigravityCliEnv",
         "agent-maestro.selectFallbackModel",
         "agent-maestro.configureCopilotPromptCache",
       ];

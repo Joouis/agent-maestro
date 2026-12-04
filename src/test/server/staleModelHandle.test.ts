@@ -355,6 +355,53 @@ suite("Stale model handle recovery", () => {
       } as unknown as vscode.LanguageModelChatResponse;
     };
 
+    test("maps thinkingLevel to Copilot reasoning effort", async () => {
+      const efforts: unknown[] = [];
+      const app = new OpenAPIHono();
+      registerGeminiRoutes(app, {
+        resolveChatModelClient: async () => ({
+          client: model(async (_messages, options) => {
+            efforts.push(
+              (options as { configuration?: { reasoningEffort?: string } })
+                .configuration?.reasoningEffort,
+            );
+            return textResponse("OK");
+          }, "gemini-3.5-flash"),
+        }),
+      });
+      const send = (generationConfig?: object) =>
+        app.request("/v1beta/models/gemini-3.5-flash:generateContent", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: "hi" }] }],
+            generationConfig,
+          }),
+        });
+
+      for (const [level, expected] of [
+        ["LOW", "low"],
+        ["MEDIUM", "medium"],
+        ["HIGH", "high"],
+        ["MINIMAL", "low"],
+        ["XHIGH", "high"],
+        ["MODEL_DEFAULT", undefined],
+        ["UNKNOWN", undefined],
+      ] as const) {
+        efforts.length = 0;
+        const response = await send({
+          thinkingConfig: { includeThoughts: true, thinkingLevel: level },
+        });
+        assert.strictEqual(response.status, 200);
+        assert.deepStrictEqual(efforts, [expected], level);
+      }
+
+      efforts.length = 0;
+      await send({ thinkingConfig: { thinkingBudget: 1024 } });
+      await send();
+      assert.deepStrictEqual(efforts, [undefined, undefined]);
+    });
+
     test("times out a hung model with 504 and cancels it", async () => {
       let cancelled = false;
       const app = geminiApp(async (_messages, _options, token) => {

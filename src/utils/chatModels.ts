@@ -356,8 +356,15 @@ export function withCopilotConfiguration(
   // Copilot treats contextSize as the prompt/input budget; response tokens stay
   // controlled separately by max_tokens/max_output_tokens in modelOptions.
   const contextSize = client.maxInputTokens;
+  const normalizedEffort = normalizeCopilotReasoningEffort(
+    client,
+    configuration.reasoningEffort,
+  );
   const copilotConfiguration: CopilotModelConfiguration = {
     ...configuration,
+    ...(normalizedEffort !== undefined
+      ? { reasoningEffort: normalizedEffort }
+      : {}),
     contextSize,
   };
 
@@ -369,6 +376,55 @@ export function withCopilotConfiguration(
     ...options,
     configuration: copilotConfiguration,
   } as ChatRequestOptionsWithConfig;
+}
+
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/**
+ * Reasoning effort levels Copilot accepts per Gemini model family, matching
+ * Google's thinking-level table. Copilot drops an unsupported level instead
+ * of clamping it, which falls back to the model default (often below what was
+ * asked), and the VS Code LM API does not expose the declared levels. Checked
+ * order matters: the first matching prefix wins.
+ */
+const GEMINI_EFFORT_LEVELS: [prefix: string, levels: string[]][] = [
+  ["gemini-4-neon", ["low", "medium", "high", "xhigh"]],
+  ["gemini-4-hydrogen", ["low", "medium", "high", "xhigh"]],
+  ["gemini-4", ["low", "medium", "high"]],
+  ["gemini-3.8-flash", ["low", "medium", "high"]],
+  ["gemini-3.6-flash", ["minimal", "low", "medium", "high"]],
+  ["gemini-3.1-pro", ["low", "medium", "high"]],
+  ["gemini", ["low", "medium", "high"]],
+];
+
+/**
+ * Moves a Gemini effort to the nearest level the model supports: down first,
+ * so `xhigh` on a high-only model becomes `high`, then up for `minimal`.
+ * Non-Gemini models are left for Copilot to validate.
+ */
+function normalizeCopilotReasoningEffort(
+  client: vscode.LanguageModelChat,
+  effort: CopilotReasoningEffort | undefined,
+): CopilotReasoningEffort | undefined {
+  if (!effort) {
+    return effort;
+  }
+  const family = client.family.toLowerCase();
+  const id = client.id.toLowerCase();
+  const levels = GEMINI_EFFORT_LEVELS.find(
+    ([prefix]) => family.startsWith(prefix) || id.startsWith(prefix),
+  )?.[1];
+  const requested = EFFORT_ORDER.indexOf(effort);
+  if (!levels || requested < 0 || levels.includes(effort)) {
+    return effort;
+  }
+  const below = EFFORT_ORDER.slice(0, requested)
+    .reverse()
+    .find((level) => levels.includes(level));
+  return (
+    below ??
+    EFFORT_ORDER.slice(requested + 1).find((level) => levels.includes(level))
+  );
 }
 
 /**
