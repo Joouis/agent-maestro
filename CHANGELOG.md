@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.18.0 - 2026.12.04
+
+- Add **Configure Antigravity CLI Settings** to point Antigravity CLI at Agent Maestro on Windows, macOS, and Linux. **Remove Antigravity CLI Environment** undoes it.
+- Fix Gemini route compatibility with Antigravity CLI tool results and streaming.
+- Apply Gemini CLI and Antigravity CLI reasoning effort, including `xhigh` on Gemini 4 Neon and Hydrogen.
+- Fix Gemini reasoning replay, drop empty pre-tool messages, and mark Responses message phases.
+
 ## v2.17.1 - 2026.11.22
 
 - Fix images returned by tools (for example Codex `view_image`): Gemini models now see them, and large images no longer fail the request (`400 invalid_request_body` / 413) or go unseen by Claude.
