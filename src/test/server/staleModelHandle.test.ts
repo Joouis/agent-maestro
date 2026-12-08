@@ -216,6 +216,44 @@ suite("Stale model handle recovery", () => {
       assert.strictEqual(resolves, 0);
     });
 
+    test("orders parallel tool results for Gemini models only", async () => {
+      const firstCall = new vscode.LanguageModelToolCallPart("a", "lookup", {
+        side: "left",
+      });
+      const secondCall = new vscode.LanguageModelToolCallPart("b", "lookup", {
+        side: "right",
+      });
+      const firstResult = new vscode.LanguageModelToolResultPart("a", [
+        new vscode.LanguageModelTextPart("LEFT"),
+      ]);
+      const secondResult = new vscode.LanguageModelToolResultPart("b", [
+        new vscode.LanguageModelTextPart("RIGHT"),
+      ]);
+      const messages = [
+        vscode.LanguageModelChatMessage.Assistant([firstCall, secondCall]),
+        vscode.LanguageModelChatMessage.User([secondResult, firstResult]),
+      ];
+
+      let geminiReceived: vscode.LanguageModelChatMessage[] = [];
+      const geminiClient = model(async (sent) => {
+        geminiReceived = sent;
+        return textResponse("OK");
+      }, "gemini-4-neon");
+      await send(geminiClient, { messages });
+      assert.deepStrictEqual(geminiReceived[1].content, [
+        firstResult,
+        secondResult,
+      ]);
+
+      let gptReceived: vscode.LanguageModelChatMessage[] = [];
+      const gptClient = model(async (sent) => {
+        gptReceived = sent;
+        return textResponse("OK");
+      }, "gpt-6.2-astra");
+      await send(gptClient, { messages });
+      assert.strictEqual(gptReceived, messages);
+    });
+
     test("does not retry when the request is cancelled during re-resolution", async () => {
       const source = new vscode.CancellationTokenSource();
       let freshCalls = 0;
