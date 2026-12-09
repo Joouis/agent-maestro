@@ -160,7 +160,7 @@ function normalizeSource(source: unknown, originator: unknown): string {
 
 function extractNativeIdFromFilename(filePath: string): string {
   const base = path.basename(filePath, ".jsonl");
-  // rollout-2026-12-04T17-27-14-01a24061-17d2-7c91-960c-e5aa75b63aee
+  // rollout-2026-12-04T17-27-14-00000000-0000-4000-8000-000000000001
   const uuidMatch = base.match(
     /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i,
   );

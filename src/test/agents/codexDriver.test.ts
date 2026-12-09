@@ -38,9 +38,9 @@ suite("CodexDriver Test Suite", () => {
           timestamp: "2026-12-09T01:00:00.000Z",
           type: "session_meta",
           payload: {
-            id: "01a24061-17d2-7c91-960c-e5aa75b63aee",
+            id: "00000000-0000-4000-8000-000000000001",
             timestamp: "2026-12-09T01:00:00.000Z",
-            cwd: "/home/john/vscode",
+            cwd: "/workspace/demo-repo",
             source: "vscode",
             originator: "codex-tui",
           },
@@ -69,7 +69,7 @@ suite("CodexDriver Test Suite", () => {
             content: [
               {
                 type: "input_text",
-                text: "# AGENTS.md instructions for /home/john/vscode\n...",
+                text: "# AGENTS.md instructions for /workspace/demo-repo\n...",
               },
             ],
           },
@@ -135,7 +135,7 @@ suite("CodexDriver Test Suite", () => {
               type: "CommandExecution",
               id: "call_shell_1",
               command: ["/usr/bin/bash", "-lc", "pnpm test"],
-              cwd: "file:///home/john/vscode",
+              cwd: "file:///workspace/demo-repo",
               status: "completed",
               exit_code: 0,
               aggregated_output: "all passed\n",
@@ -156,7 +156,7 @@ suite("CodexDriver Test Suite", () => {
               parsed_cmd: [
                 { type: "read", path: "src/app.ts", name: "app.ts" },
               ],
-              cwd: "file:///home/john/vscode",
+              cwd: "file:///workspace/demo-repo",
               status: "completed",
               exit_code: 0,
               aggregated_output: "export const ok = true;\n",
@@ -175,7 +175,7 @@ suite("CodexDriver Test Suite", () => {
               id: "call_search_1",
               command: ["/usr/bin/bash", "-lc", "rg -n foo src/"],
               parsed_cmd: [{ type: "search", query: "foo", path: "src/" }],
-              cwd: "file:///home/john/vscode",
+              cwd: "file:///workspace/demo-repo",
               status: "completed",
               exit_code: 0,
               aggregated_output: "src/app.ts:1:foo\n",
@@ -311,7 +311,7 @@ suite("CodexDriver Test Suite", () => {
       assert.strictEqual(shellCall.turnId, "turn_1");
       assert.deepStrictEqual(shellCall.input, {
         command: "pnpm test",
-        cwd: "/home/john/vscode",
+        cwd: "/workspace/demo-repo",
       });
       assert.strictEqual(shellCall.status, "done");
 
@@ -348,10 +348,10 @@ suite("CodexDriver Test Suite", () => {
       const session = normalizer.buildSession(nowMs - 1000, nowMs);
       assert.strictEqual(
         session.id,
-        "codex:01a24061-17d2-7c91-960c-e5aa75b63aee",
+        "codex:00000000-0000-4000-8000-000000000001",
       );
       assert.strictEqual(session.title, "Fix the failing unit test");
-      assert.strictEqual(session.cwd, "/home/john/vscode");
+      assert.strictEqual(session.cwd, "/workspace/demo-repo");
       assert.strictEqual(session.source, "vscode");
       assert.strictEqual(session.status, "idle");
     });
