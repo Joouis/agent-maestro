@@ -9,6 +9,7 @@ import {
 } from "../../utils/chatModels";
 import { logger } from "../../utils/logger";
 import type { LanguageModelRequestLifecycle } from "./languageModelRequestLifecycle";
+import { orderGeminiToolResults } from "./toolResultPairing";
 
 type ResolveChatModelClient = (
   modelId: string,
@@ -65,6 +66,10 @@ export async function sendLanguageModelRequest(
   return lifecycle.waitFor(sendWithStaleModelRetry(params));
 }
 
+const isGeminiClient = (client: vscode.LanguageModelChat): boolean =>
+  client.family?.toLowerCase().includes("gemini") ||
+  client.id?.toLowerCase().includes("gemini");
+
 async function sendWithStaleModelRetry({
   client,
   messages,
@@ -78,7 +83,7 @@ async function sendWithStaleModelRetry({
     lmClient: vscode.LanguageModelChat,
   ): Promise<SentLanguageModelRequest> => ({
     response: await lmClient.sendRequest(
-      messages,
+      isGeminiClient(lmClient) ? orderGeminiToolResults(messages) : messages,
       copilotConfiguration === false
         ? options
         : withCopilotConfiguration(lmClient, options, copilotConfiguration),
