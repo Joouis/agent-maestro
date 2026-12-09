@@ -1496,4 +1496,705 @@ suite("Normalized history through official SDKs", () => {
       );
     }
   });
+
+  test("Gemini drops whitespace-only turns and preserves leading whitespace once real text arrives", async () => {
+    const scenarios = [
+      {
+        name: "whitespace-only newline turn is dropped",
+        chunks: () => [new vscode.LanguageModelTextPart("\n")],
+        expectedTexts: [] as string[],
+      },
+      {
+        name: "multi-chunk whitespace-only turn is dropped",
+        chunks: () => [
+          new vscode.LanguageModelTextPart(" "),
+          new vscode.LanguageModelTextPart("\n\t"),
+        ],
+        expectedTexts: [] as string[],
+      },
+      {
+        name: "leading whitespace before real text is preserved",
+        chunks: () => [
+          new vscode.LanguageModelTextPart("\n"),
+          new vscode.LanguageModelTextPart("Hello"),
+          new vscode.LanguageModelTextPart(" world"),
+        ],
+        expectedTexts: ["\nHello", " world"],
+      },
+      {
+        name: "pre-tool whitespace filler is dropped",
+        chunks: () => [
+          new vscode.LanguageModelTextPart("\n "),
+          new vscode.LanguageModelToolCallPart("call_1", "lookup", { q: "x" }),
+        ],
+        expectedTexts: [] as string[],
+        expectedCalls: ["call_1"],
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const model = {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        vendor: "copilot",
+        family: "gemini-4-neon",
+        version: "1",
+        maxInputTokens: 64000,
+        sendRequest: async () => ({
+          stream: (async function* () {
+            for (const chunk of scenario.chunks()) {
+              yield chunk;
+            }
+          })(),
+          text: (async function* () {})(),
+        }),
+        countTokens: async () => 1,
+      } as unknown as vscode.LanguageModelChat;
+
+      const app = new OpenAPIHono();
+      registerGeminiRoutes(app, {
+        resolveChatModelClient: async () => ({ client: model }),
+      });
+
+      // Non-streaming
+      const jsonRes = await app.request(
+        "/v1beta/models/gemini-4-neon:generateContent",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: "hi" }] }],
+          }),
+        },
+      );
+      assert.strictEqual(jsonRes.status, 200, scenario.name);
+      const jsonBody = (await jsonRes.json()) as {
+        candidates: Array<{
+          content: {
+            parts: Array<{ text?: string; functionCall?: { id?: string } }>;
+          };
+          finishReason: string;
+        }>;
+      };
+      const jsonParts = jsonBody.candidates[0].content.parts;
+      assert.deepStrictEqual(
+        jsonParts.filter((p) => p.text !== undefined).map((p) => p.text),
+        scenario.expectedTexts,
+        `${scenario.name} (JSON texts)`,
+      );
+      if (scenario.expectedCalls) {
+        assert.deepStrictEqual(
+          jsonParts
+            .filter((p) => p.functionCall !== undefined)
+            .map((p) => p.functionCall?.id),
+          scenario.expectedCalls,
+          `${scenario.name} (JSON calls)`,
+        );
+      }
+
+      // Streaming
+      const sseRes = await app.request(
+        "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: "hi" }] }],
+          }),
+        },
+      );
+      assert.strictEqual(sseRes.status, 200, scenario.name);
+      const sseText = await sseRes.text();
+      const events = sseText
+        .split("\n\n")
+        .filter((block) => block.startsWith("data: "))
+        .map(
+          (block) =>
+            JSON.parse(block.slice(6)) as {
+              candidates?: Array<{
+                content?: {
+                  parts?: Array<{
+                    text?: string;
+                    functionCall?: { id?: string };
+                  }>;
+                };
+                finishReason?: string;
+              }>;
+            },
+        );
+      const sseParts = events.flatMap(
+        (ev) => ev.candidates?.[0]?.content?.parts ?? [],
+      );
+      assert.deepStrictEqual(
+        sseParts.filter((p) => p.text !== undefined).map((p) => p.text),
+        scenario.expectedTexts,
+        `${scenario.name} (SSE texts)`,
+      );
+      if (scenario.expectedCalls) {
+        assert.deepStrictEqual(
+          sseParts
+            .filter((p) => p.functionCall !== undefined)
+            .map((p) => p.functionCall?.id),
+          scenario.expectedCalls,
+          `${scenario.name} (SSE calls)`,
+        );
+      }
+      assert.strictEqual(events.at(-1)?.candidates?.[0]?.finishReason, "STOP");
+    }
+  });
+
+  test("Gemini round-trips chatCompletions thoughtSignature on tool calls and text turns", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    const capturedMessages: vscode.LanguageModelChatMessage[][] = [];
+    const capturedOptions: Array<
+      vscode.LanguageModelChatRequestOptions & {
+        includeEncryptedThinking?: boolean;
+      }
+    > = [];
+    let callCount = 0;
+
+    const model = {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      vendor: "copilot",
+      family: "gemini-4-neon",
+      version: "1",
+      maxInputTokens: 64000,
+      sendRequest: async (
+        messages: vscode.LanguageModelChatMessage[],
+        options?: vscode.LanguageModelChatRequestOptions,
+      ) => {
+        capturedMessages.push(messages);
+        capturedOptions.push(
+          (options ?? {}) as vscode.LanguageModelChatRequestOptions & {
+            includeEncryptedThinking?: boolean;
+          },
+        );
+        const turn = callCount++;
+        return {
+          stream: (async function* () {
+            if (turn % 2 === 0) {
+              // Tool call turn: reasoning_opaque arrives before tool calls
+              yield new runtime.Thinking("", "c2lnLXRvb2wtMQ==", {
+                encrypted_content: "c2lnLXRvb2wtMQ==",
+                vscode_thinking_origin_api: "chatCompletions",
+              });
+              yield new vscode.LanguageModelToolCallPart("call_1", "lookup", {
+                q: "a",
+              });
+              yield new vscode.LanguageModelToolCallPart("call_2", "lookup", {
+                q: "b",
+              });
+            } else {
+              // Text turn: reasoning_opaque arrives after text
+              yield new vscode.LanguageModelTextPart("All done.");
+              yield new runtime.Thinking("", "c2lnLXRleHQtMg==", {
+                encrypted_content: "c2lnLXRleHQtMg==",
+                vscode_thinking_origin_api: "chatCompletions",
+              });
+            }
+          })(),
+          text: (async function* () {})(),
+        };
+      },
+      countTokens: async () => 1,
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = new OpenAPIHono();
+    registerGeminiRoutes(app, {
+      resolveChatModelClient: async () => ({ client: model }),
+    });
+
+    for (const streaming of [false, true]) {
+      const endpoint = streaming
+        ? "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+        : "/v1beta/models/gemini-4-neon:generateContent";
+
+      const getParts = async (res: Response) => {
+        if (!streaming) {
+          const body = (await res.json()) as {
+            candidates: Array<{
+              content: {
+                parts: Array<{
+                  text?: string;
+                  thoughtSignature?: string;
+                  functionCall?: { id?: string; name?: string; args?: object };
+                }>;
+              };
+            }>;
+          };
+          return body.candidates[0].content.parts;
+        }
+        const raw = await res.text();
+        return raw
+          .split("\n\n")
+          .filter((b) => b.startsWith("data: "))
+          .flatMap((b) => {
+            const ev = JSON.parse(b.slice(6)) as {
+              candidates?: Array<{
+                content?: {
+                  parts?: Array<{
+                    text?: string;
+                    thoughtSignature?: string;
+                    functionCall?: {
+                      id?: string;
+                      name?: string;
+                      args?: object;
+                    };
+                  }>;
+                };
+              }>;
+            };
+            return ev.candidates?.[0]?.content?.parts ?? [];
+          });
+      };
+
+      // Turn 1: tool call turn attaches thoughtSignature to the first functionCall only
+      const res1 = await app.request(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "run tools" }] }],
+        }),
+      });
+      assert.strictEqual(res1.status, 200);
+      const parts1 = await getParts(res1);
+      assert.strictEqual(parts1.length, 2);
+      assert.strictEqual(parts1[0].functionCall?.id, "call_1");
+      assert.strictEqual(parts1[0].thoughtSignature, "c2lnLXRvb2wtMQ==");
+      assert.strictEqual(parts1[1].functionCall?.id, "call_2");
+      assert.strictEqual(parts1[1].thoughtSignature, undefined);
+
+      // Turn 2: replay Turn 1 parts + tool results, verify ThinkingPart reaches upstream
+      const res2 = await app.request(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            { role: "user", parts: [{ text: "run tools" }] },
+            { role: "model", parts: parts1 },
+            {
+              role: "user",
+              parts: [
+                {
+                  functionResponse: {
+                    id: "call_1",
+                    name: "lookup",
+                    response: { ok: true },
+                  },
+                },
+                {
+                  functionResponse: {
+                    id: "call_2",
+                    name: "lookup",
+                    response: { ok: true },
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(res2.status, 200);
+      const parts2 = await getParts(res2);
+      assert.deepStrictEqual(parts2, [
+        { text: "All done." },
+        { text: "", thoughtSignature: "c2lnLXRleHQtMg==" },
+      ]);
+
+      const replayedAssistant = capturedMessages
+        .at(-1)!
+        .find((msg) =>
+          msg.content.some(
+            (p) => p instanceof vscode.LanguageModelToolCallPart,
+          ),
+        )!;
+      const replayedThinking = replayedAssistant.content.find(
+        (p) => p instanceof runtime.Thinking,
+      ) as { id?: string; metadata?: Record<string, unknown> } | undefined;
+      assert.ok(replayedThinking);
+      assert.strictEqual(replayedThinking.id, "c2lnLXRvb2wtMQ==");
+      assert.strictEqual(
+        replayedThinking.metadata?.encrypted_content,
+        "c2lnLXRvb2wtMQ==",
+      );
+      assert.strictEqual(
+        replayedThinking.metadata?.vscode_thinking_origin_api,
+        "chatCompletions",
+      );
+      assert.strictEqual(
+        capturedOptions.at(-1)?.includeEncryptedThinking,
+        true,
+      );
+    }
+  });
+
+  test("Gemini drops trailing thoughtSignature on whitespace-only empty turns", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    const model = {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      vendor: "copilot",
+      family: "gemini-4-neon",
+      version: "1",
+      maxInputTokens: 64000,
+      sendRequest: async () => ({
+        stream: (async function* () {
+          yield new vscode.LanguageModelTextPart("\n");
+          yield new runtime.Thinking("", "c2lnLWVtcHR5", {
+            encrypted_content: "c2lnLWVtcHR5",
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+        })(),
+        text: (async function* () {})(),
+      }),
+      countTokens: async () => 1,
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = new OpenAPIHono();
+    registerGeminiRoutes(app, {
+      resolveChatModelClient: async () => ({ client: model }),
+    });
+
+    const sseRes = await app.request(
+      "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        }),
+      },
+    );
+    assert.strictEqual(sseRes.status, 200);
+    const events = (await sseRes.text())
+      .split("\n\n")
+      .filter((b) => b.startsWith("data: "))
+      .map(
+        (b) =>
+          JSON.parse(b.slice(6)) as {
+            candidates?: Array<{
+              content?: { parts?: unknown[] };
+              finishReason?: string;
+            }>;
+          },
+      );
+    assert.strictEqual(events.length, 1);
+    assert.deepStrictEqual(events[0].candidates?.[0]?.content, {
+      parts: [],
+      role: "model",
+    });
+    assert.strictEqual(events[0].candidates?.[0]?.finishReason, "STOP");
+  });
+
+  test("Gemini attaches post-tool-call thoughtSignature to first functionCall in JSON and trailing carrier in SSE", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    const model = {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      vendor: "copilot",
+      family: "gemini-4-neon",
+      version: "1",
+      maxInputTokens: 64000,
+      sendRequest: async () => ({
+        stream: (async function* () {
+          yield new vscode.LanguageModelToolCallPart("call_1", "lookup", {
+            q: "a",
+          });
+          yield new vscode.LanguageModelToolCallPart("call_2", "lookup", {
+            q: "b",
+          });
+          yield new runtime.Thinking("", "c2lnLWFmdGVyLXRvb2xz", {
+            encrypted_content: "c2lnLWFmdGVyLXRvb2xz",
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+        })(),
+        text: (async function* () {})(),
+      }),
+      countTokens: async () => 1,
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = new OpenAPIHono();
+    registerGeminiRoutes(app, {
+      resolveChatModelClient: async () => ({ client: model }),
+    });
+
+    const jsonRes = await app.request(
+      "/v1beta/models/gemini-4-neon:generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "run tools" }] }],
+        }),
+      },
+    );
+    assert.strictEqual(jsonRes.status, 200);
+    const jsonBody = (await jsonRes.json()) as {
+      candidates: Array<{
+        content: {
+          parts: Array<{
+            text?: string;
+            thoughtSignature?: string;
+            functionCall?: { id?: string };
+          }>;
+        };
+      }>;
+    };
+    const jsonParts = jsonBody.candidates[0].content.parts;
+    assert.strictEqual(jsonParts.length, 2);
+    assert.strictEqual(jsonParts[0].functionCall?.id, "call_1");
+    assert.strictEqual(jsonParts[0].thoughtSignature, "c2lnLWFmdGVyLXRvb2xz");
+    assert.strictEqual(jsonParts[1].functionCall?.id, "call_2");
+    assert.strictEqual(jsonParts[1].thoughtSignature, undefined);
+
+    const sseRes = await app.request(
+      "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "run tools" }] }],
+        }),
+      },
+    );
+    assert.strictEqual(sseRes.status, 200);
+    const sseParts = (await sseRes.text())
+      .split("\n\n")
+      .filter((b) => b.startsWith("data: "))
+      .flatMap((b) => {
+        const ev = JSON.parse(b.slice(6)) as {
+          candidates?: Array<{
+            content?: {
+              parts?: Array<{
+                text?: string;
+                thoughtSignature?: string;
+                functionCall?: { id?: string };
+              }>;
+            };
+          }>;
+        };
+        return ev.candidates?.[0]?.content?.parts ?? [];
+      });
+    assert.strictEqual(sseParts.length, 3);
+    assert.strictEqual(sseParts[0].functionCall?.id, "call_1");
+    assert.strictEqual(sseParts[1].functionCall?.id, "call_2");
+    assert.deepStrictEqual(sseParts[2], {
+      text: "",
+      thoughtSignature: "c2lnLWFmdGVyLXRvb2xz",
+    });
+  });
+
+  test("Gemini route does not enable encrypted thinking or replay thoughtSignatures for non-Gemini models", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    const capturedMessages: vscode.LanguageModelChatMessage[][] = [];
+    const capturedOptions: Array<
+      vscode.LanguageModelChatRequestOptions & {
+        includeEncryptedThinking?: boolean;
+      }
+    > = [];
+
+    const claudeModel = {
+      id: "claude-opus-5.5",
+      name: "Claude Opus 5.5",
+      vendor: "copilot",
+      family: "claude-opus-5.5",
+      version: "1",
+      maxInputTokens: 64000,
+      sendRequest: async (
+        messages: vscode.LanguageModelChatMessage[],
+        options?: vscode.LanguageModelChatRequestOptions,
+      ) => {
+        capturedMessages.push(messages);
+        capturedOptions.push(
+          (options ?? {}) as vscode.LanguageModelChatRequestOptions & {
+            includeEncryptedThinking?: boolean;
+          },
+        );
+        return {
+          stream: (async function* () {
+            yield new vscode.LanguageModelTextPart("Done.");
+          })(),
+          text: (async function* () {})(),
+        };
+      },
+      countTokens: async () => 1,
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = new OpenAPIHono();
+    registerGeminiRoutes(app, {
+      resolveChatModelClient: async () => ({ client: claudeModel }),
+    });
+
+    const res = await app.request(
+      "/v1beta/models/claude-opus-5.5:generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            { role: "user", parts: [{ text: "hi" }] },
+            {
+              role: "model",
+              parts: [
+                { text: "secret thought", thought: true },
+                { text: "hello", thoughtSignature: "Z2VtaW5pLXNpZw==" },
+              ],
+            },
+            { role: "user", parts: [{ text: "next" }] },
+          ],
+        }),
+      },
+    );
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(capturedOptions[0].includeEncryptedThinking, undefined);
+    for (const msg of capturedMessages[0]) {
+      assert.strictEqual(
+        msg.content.some((p) => p instanceof runtime.Thinking),
+        false,
+      );
+      assert.strictEqual(
+        msg.content.some(
+          (p) =>
+            p instanceof vscode.LanguageModelTextPart &&
+            p.value.includes("secret thought"),
+        ),
+        false,
+      );
+    }
+  });
+
+  test("Gemini retries once without replayed thoughtSignatures on upstream 400 rejection", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    const attempts: vscode.LanguageModelChatMessage[][] = [];
+    const model = {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      vendor: "copilot",
+      family: "gemini-4-neon",
+      version: "1",
+      maxInputTokens: 64000,
+      sendRequest: async (messages: vscode.LanguageModelChatMessage[]) => {
+        attempts.push(messages);
+        if (attempts.length === 1) {
+          throw new Error("Request failed with status 400: invalid signature");
+        }
+        return {
+          stream: (async function* () {
+            yield new vscode.LanguageModelTextPart("Recovered.");
+          })(),
+          text: (async function* () {})(),
+        };
+      },
+      countTokens: async () => 1,
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = new OpenAPIHono();
+    registerGeminiRoutes(app, {
+      resolveChatModelClient: async () => ({ client: model }),
+    });
+
+    const res = await app.request(
+      "/v1beta/models/gemini-4-neon:generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            { role: "user", parts: [{ text: "hi" }] },
+            {
+              role: "model",
+              parts: [{ text: "prior", thoughtSignature: "Zm9yZWlnbi1zaWc=" }],
+            },
+            { role: "user", parts: [{ text: "continue" }] },
+          ],
+        }),
+      },
+    );
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(attempts.length, 2);
+    assert.strictEqual(
+      attempts[0][1].content.some((p) => p instanceof runtime.Thinking),
+      true,
+    );
+    assert.strictEqual(
+      attempts[1][1].content.some((p) => p instanceof runtime.Thinking),
+      false,
+    );
+    const body = (await res.json()) as {
+      candidates: Array<{ content: { parts: Array<{ text?: string }> } }>;
+    };
+    assert.deepStrictEqual(body.candidates[0].content.parts, [
+      { text: "Recovered." },
+    ]);
+  });
+
+  test("Gemini does not retry without thoughtSignatures on context-length 400 errors", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    let attempts = 0;
+    const model = {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      vendor: "copilot",
+      family: "gemini-4-neon",
+      version: "1",
+      maxInputTokens: 64000,
+      sendRequest: async () => {
+        attempts++;
+        throw new Error(
+          "Request failed with status 400: context_length_exceeded",
+        );
+      },
+      countTokens: async () => 1,
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = new OpenAPIHono();
+    registerGeminiRoutes(app, {
+      resolveChatModelClient: async () => ({ client: model }),
+    });
+
+    const res = await app.request(
+      "/v1beta/models/gemini-4-neon:generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            { role: "user", parts: [{ text: "hi" }] },
+            {
+              role: "model",
+              parts: [{ text: "prior", thoughtSignature: "cmVhbC1zaWc=" }],
+            },
+            { role: "user", parts: [{ text: "continue" }] },
+          ],
+        }),
+      },
+    );
+    assert.strictEqual(res.status, 500);
+    assert.strictEqual(attempts, 1);
+  });
 });

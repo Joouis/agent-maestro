@@ -11,6 +11,12 @@ import * as vscode from "vscode";
 import { logger } from "../../utils/logger";
 import { extractCopilotUsagePayload } from "./copilotUsage";
 import { mimeForVscodeLm } from "./imageMime";
+import {
+  type ThinkingPart,
+  getThinkingRuntime,
+  hasEncryptedThinking,
+  isThinkingPart,
+} from "./languageModelThinking";
 import { type ToolHistoryPart, toolHistoryToVSCode } from "./toolResultPairing";
 
 /**
@@ -110,6 +116,132 @@ export const normalizeSchemaTypes = (
   return normalized;
 };
 
+// Synthetic Gemini thought-signature sentinels used by clients when replaying
+// history without a real provider signature (raw string or base64-encoded by
+// Go's `[]byte` JSON marshaler). Never replay these to Copilot as
+// `reasoning_opaque`.
+const SYNTHETIC_THOUGHT_SIGNATURES = new Set([
+  "skip_thought_signature_validator",
+  Buffer.from("skip_thought_signature_validator", "utf8").toString("base64"),
+]);
+
+const isReplayableThoughtSignature = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  !SYNTHETIC_THOUGHT_SIGNATURES.has(value);
+
+/**
+ * Strips `LanguageModelThinkingPart` entries from messages so a Gemini request
+ * that fails upstream due to a rejected/foreign replayed `thoughtSignature` can
+ * retry once without replayed signatures. Returns `undefined` when no message
+ * carried a thinking part (nothing to strip).
+ */
+export const stripThinkingPartsFromMessages = (
+  messages: readonly vscode.LanguageModelChatMessage[],
+): vscode.LanguageModelChatMessage[] | undefined => {
+  let stripped = false;
+  const next = messages.map((message) => {
+    const filtered = message.content.filter((part) => !isThinkingPart(part));
+    if (filtered.length === message.content.length) {
+      return message;
+    }
+    stripped = true;
+    const copy = new vscode.LanguageModelChatMessage(
+      message.role,
+      filtered as vscode.LanguageModelInputPart[],
+    );
+    copy.name = message.name;
+    return copy;
+  });
+  return stripped ? next : undefined;
+};
+
+const NON_SIGNATURE_BAD_REQUEST_PATTERNS = [
+  "context_length_exceeded",
+  "context length",
+  "context window",
+  "token limit",
+  "maximum context",
+  "too many tokens",
+  "exceeds the maximum",
+  "prompt is too long",
+  "content_filter",
+  "content filter",
+];
+
+/**
+ * True when an upstream error looks like a client-side 400 / invalid-request /
+ * signature rejection that might be resolved by stripping replayed
+ * `thoughtSignature` parts. Excludes known unrelated 400 causes (such as
+ * context/token-limit overflows and content filters) as well as disconnects,
+ * timeouts, rate limits, and server errors.
+ */
+export const isBadRequestLikeError = (error: unknown): boolean => {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const message = error.message.toLowerCase();
+  const rawCode = (error as { code?: unknown }).code;
+  const code = typeof rawCode === "string" ? rawCode.toLowerCase() : "";
+  const combined = code ? `${code} ${message}` : message;
+
+  if (
+    NON_SIGNATURE_BAD_REQUEST_PATTERNS.some((pattern) =>
+      combined.includes(pattern),
+    )
+  ) {
+    return false;
+  }
+
+  return (
+    combined.includes("thought_signature") ||
+    combined.includes("thought signature") ||
+    combined.includes("reasoning_opaque") ||
+    combined.includes("invalid_request") ||
+    combined.includes("bad_request") ||
+    combined.includes("badrequest") ||
+    combined.includes("bad request") ||
+    /\b(?:http|status(?:\s+code)?)\s*:?\s*400\b/.test(combined) ||
+    /\b400\s+bad\s+request\b/.test(combined)
+  );
+};
+
+/**
+ * Extracts a Gemini `thoughtSignature` from a VS Code LM thinking part.
+ * Only `chatCompletions`-origin encrypted thinking (`reasoning_opaque`) is
+ * returned; Responses (`rs_...`) and Anthropic Messages signatures belong to
+ * other providers and must not be exposed as Gemini thought signatures.
+ */
+export const thinkingToGeminiThoughtSignature = (
+  part: ThinkingPart,
+): string | undefined => {
+  if (
+    !hasEncryptedThinking(part) ||
+    part.metadata.vscode_thinking_origin_api !== "chatCompletions"
+  ) {
+    return undefined;
+  }
+  return part.metadata.encrypted_content;
+};
+
+const createGeminiThinkingPart = (
+  signature: string,
+  thoughtText = "",
+): ThinkingPart | undefined => {
+  const runtime = getThinkingRuntime();
+  if (!runtime) {
+    logger.debug(
+      "Skipping Gemini thoughtSignature replay: VS Code thinking runtime unavailable",
+    );
+    return undefined;
+  }
+  const part = new runtime.Thinking(thoughtText, signature, {
+    encrypted_content: signature,
+    vscode_thinking_origin_api: "chatCompletions",
+  });
+  return hasEncryptedThinking(part) ? part : undefined;
+};
+
 /**
  * Convert a single Gemini Part to VSCode LanguageModelChatMessage parts
  */
@@ -128,7 +260,6 @@ const convertGeminiPartToVSCodePart = (
 
   // Function call (tool use)
   if (part.functionCall?.name) {
-    // [Question] How to handle thoughtSignature? (https://ai.google.dev/gemini-api/docs/thought-signatures)
     return new vscode.LanguageModelToolCallPart(
       part.functionCall.id || `function_call_${Date.now()}`,
       part.functionCall.name,
@@ -256,14 +387,52 @@ const splitGeminiContentsByPartType = (contents: Content[]): Content[] =>
 /** Normalize complete inbound Gemini history before producing VS Code parts. */
 export const convertGeminiContentsToVSCode = (
   contents: Content[],
-): vscode.LanguageModelChatMessage[] =>
-  toolHistoryToVSCode(
-    splitGeminiContentsByPartType(contents).map((content) => ({
-      role: content.role === "model" ? "assistant" : "user",
-      parts: (content.parts || []).map((part): ToolHistoryPart => {
-        if (part.functionCall && content.role === "model") {
+  options: { preserveThoughtSignatures?: boolean } = {},
+): vscode.LanguageModelChatMessage[] => {
+  const preserveThoughtSignatures = options.preserveThoughtSignatures ?? false;
+  return toolHistoryToVSCode(
+    splitGeminiContentsByPartType(contents).flatMap((content) => {
+      const isModel = content.role === "model";
+      const parts: ToolHistoryPart[] = [];
+      let thoughtText = "";
+      let replaySignature: string | undefined;
+
+      for (const part of content.parts || []) {
+        if (
+          isModel &&
+          preserveThoughtSignatures &&
+          !replaySignature &&
+          isReplayableThoughtSignature(part.thoughtSignature)
+        ) {
+          replaySignature = part.thoughtSignature;
+        }
+
+        // Model thought text is internal reasoning, not visible assistant text.
+        // Fold it into the restored ThinkingPart when replaying signatures, and
+        // never leak it as a regular assistant text part.
+        if (isModel && part.thought) {
+          if (typeof part.text === "string" && part.text.length > 0) {
+            thoughtText += part.text;
+          }
+          continue;
+        }
+
+        // Signature-only carrier parts (e.g. `{ text: "", thoughtSignature }`)
+        // carry no visible text; omit the empty text part after capturing the
+        // signature above.
+        if (
+          isModel &&
+          part.thoughtSignature !== undefined &&
+          !part.functionCall &&
+          !part.inlineData &&
+          (part.text === undefined || part.text === "")
+        ) {
+          continue;
+        }
+
+        if (part.functionCall && isModel) {
           const call = part.functionCall;
-          return {
+          parts.push({
             kind: "call",
             id: call.id,
             name: call.name || "",
@@ -271,11 +440,12 @@ export const convertGeminiContentsToVSCode = (
             input: (call.args || {}) as object,
             value: call.args || {},
             allowMissingId: true,
-          };
+          });
+          continue;
         }
-        if (part.functionResponse && content.role !== "model") {
+        if (part.functionResponse && !isModel) {
           const result = part.functionResponse;
-          return {
+          parts.push({
             kind: "result",
             id: result.id,
             name: result.name,
@@ -287,21 +457,48 @@ export const convertGeminiContentsToVSCode = (
             ],
             value: result.response ?? {},
             allowMissingId: true,
-          };
+          });
+          continue;
         }
         const converted = convertGeminiPartToVSCodePart(part);
-        return {
+        parts.push({
           kind: "content",
           parts:
             converted instanceof vscode.LanguageModelTextPart ||
             converted instanceof vscode.LanguageModelDataPart
               ? [converted]
               : [],
-        };
-      }),
-    })),
+        });
+      }
+
+      // Drop model contents that had only thought/signature metadata and no
+      // visible content or tool calls. Emitting a reasoning-only message would
+      // merge it into a preceding tool-call turn, and emitting an empty
+      // message would falsely close a pending call/result turn.
+      if (isModel && parts.length === 0) {
+        return [];
+      }
+
+      if (isModel && replaySignature) {
+        const thinkingPart = createGeminiThinkingPart(
+          replaySignature,
+          thoughtText,
+        );
+        if (thinkingPart) {
+          parts.unshift({ kind: "reasoning", part: thinkingPart });
+        }
+      }
+
+      return [
+        {
+          role: isModel ? "assistant" : "user",
+          parts,
+        },
+      ];
+    }),
     "Gemini",
   );
+};
 
 /**
  * Convert Gemini systemInstruction to VSCode LanguageModelChatMessages
@@ -466,15 +663,32 @@ export const extractGeminiUsage = (
     ) ??
     0;
   const totalTokens = asNonNegativeFiniteNumber(usage.total_tokens);
-  const promptTokenCount = Math.max(0, usage.prompt_tokens - cachedTokens);
+  // In Gemini's UsageMetadata spec, `promptTokenCount` includes cached tokens
+  // (clients such as Gemini CLI and Antigravity CLI compute uncached input as
+  // `promptTokenCount - cachedContentTokenCount`), while `candidatesTokenCount`
+  // excludes `thoughtsTokenCount` (clients add them for total output).
+  // Current Copilot backends (ChatCompletions, Responses, Messages) all report
+  // OpenAI-style `completion_tokens` inclusive of `reasoning_tokens`. When
+  // `total_tokens` is present, we distinguish legacy payloads that already
+  // excluded reasoning (`prompt + completion < total`); when `total_tokens` is
+  // absent, we assume current Copilot semantics as a best effort when
+  // `completion_tokens >= reasoningTokens`.
+  const reasoningIncludedInCompletion =
+    reasoningTokens > 0 &&
+    (totalTokens === undefined
+      ? usage.completion_tokens >= reasoningTokens
+      : usage.prompt_tokens + usage.completion_tokens >= totalTokens);
+  const candidatesTokenCount = reasoningIncludedInCompletion
+    ? Math.max(0, usage.completion_tokens - reasoningTokens)
+    : usage.completion_tokens;
 
   return {
     cachedContentTokenCount: cachedTokens,
-    candidatesTokenCount: usage.completion_tokens,
-    promptTokenCount,
+    candidatesTokenCount,
+    promptTokenCount: usage.prompt_tokens,
     thoughtsTokenCount: reasoningTokens,
     totalTokenCount:
       totalTokens ??
-      usage.prompt_tokens + usage.completion_tokens + reasoningTokens,
+      usage.prompt_tokens + candidatesTokenCount + reasoningTokens,
   };
 };
