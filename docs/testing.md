@@ -60,14 +60,17 @@ Use loopback URLs and per-process configuration. If AM authentication is enabled
 
 Use an available model from the appropriate family for each protocol:
 
-| Client      | AM base URL                             | Expected inference endpoint                                    |
-| ----------- | --------------------------------------- | -------------------------------------------------------------- |
-| Codex CLI   | `http://127.0.0.1:<port>/api/openai/v1` | `POST /api/openai/v1/responses`                                |
-| Claude Code | `http://127.0.0.1:<port>/api/anthropic` | `POST /api/anthropic/v1/messages`                              |
-| Gemini CLI  | `http://127.0.0.1:<port>/api/gemini`    | `POST /api/gemini/v1beta/models/<model>:streamGenerateContent` |
-| Grok Build  | `http://127.0.0.1:<port>/api/openai/v1` | `POST /api/openai/v1/chat/completions`                         |
+| Client          | AM base URL                             | Expected inference endpoint                                    |
+| --------------- | --------------------------------------- | -------------------------------------------------------------- |
+| Codex CLI       | `http://127.0.0.1:<port>/api/openai/v1` | `POST /api/openai/v1/responses`                                |
+| Claude Code     | `http://127.0.0.1:<port>/api/anthropic` | `POST /api/anthropic/v1/messages`                              |
+| Antigravity CLI | `http://127.0.0.1:<port>/api/gemini`    | `POST /api/gemini/v1beta/models/<model>:streamGenerateContent` |
+| Gemini CLI      | `http://127.0.0.1:<port>/api/gemini`    | `POST /api/gemini/v1beta/models/<model>:streamGenerateContent` |
+| Grok Build      | `http://127.0.0.1:<port>/api/openai/v1` | `POST /api/openai/v1/chat/completions`                         |
 
-For Codex, use a temporary Responses provider or `--config` overrides, `--ignore-user-config`, `--ephemeral`, `--sandbox read-only`, and `--json`. For Claude Code, set `ANTHROPIC_BASE_URL` and the test authentication variables; use read-only tools such as `Read,Grep,Glob` and streaming JSON output. Where supported, `--bare`, `--restricted`, and `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` avoid unrelated hooks, plugins, and MCP servers. Do not use approval-bypass modes.
+For Codex, use a temporary Responses provider or `--config` overrides, `--ignore-user-config`, `--ephemeral`, `--sandbox read-only` (or `--sandbox workspace-write` in the write/refactor smoke mode), and `--json`. For Claude Code, set `ANTHROPIC_BASE_URL` and the test authentication variables; point `CLAUDE_CONFIG_DIR` to an isolated temporary directory and pass `--settings '{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:<port>/api/anthropic"}}'` so user `~/.claude/settings.json` cannot redirect requests back to port `23333`. Use read-only tools such as `Read,Grep,Glob` (or add `Edit,Bash` in the write/refactor smoke mode) and streaming JSON output. Where supported, `--bare`, `--restricted`, and `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` avoid unrelated hooks, plugins, and MCP servers. Do not use approval-bypass modes unless running inside an isolated disposable fixture repo.
+
+For Antigravity CLI (`agy`), set `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:<port>/api/gemini` and `GEMINI_API_KEY`, pass `--model <model> --output-format stream-json --mode plan` (or `--mode accept-edits` in the write/refactor smoke mode), and place `-p "$PROMPT"` with the prompt directly after `-p` (since `-p` consumes the next argument as the prompt). When launching `agy` from inside an existing `agy` session, unset inherited `ANTIGRAVITY_*` environment variables so the child run does not bind to the parent session.
 
 For Grok Build, point a custom model at the OpenAI Chat Completions base URL with `api_key` set to the temporary test key, then start with `grok -m <catalog-key>`. Leave `supports_backend_search` unset so Grok Build keeps its own client web search. Use an isolated `GROK_HOME` so the run does not rewrite `~/.grok/config.toml`.
 
@@ -88,6 +91,8 @@ was established within this inspection. Return the report without writing a file
 ```
 
 Aim for a few minutes of real work, with an externally enforced limit of five minutes per client. Allow independent read-only runs in parallel, but do not create artificial waits or extra model calls merely to reach a duration. Preserve failed attempts separately from retries.
+
+**Write/refactor smoke variant (optional):** To also exercise file-editing tool calls and multi-turn tool-result continuation, run **Codex → Claude Code → Antigravity CLI** sequentially against a clean sibling fixture repository (by convention `../vscode`) on a bounded module: review the module, apply a small behavior-preserving refactor on disk, verify AM logs and diff, and reset the fixture (`git checkout -- . && git clean -fd`) before starting the next client. For an executable agent runbook, see the [E2E smoke skill](../.github/skills/e2e-smoke/SKILL.md).
 
 ### Inspect protocol and cache evidence
 

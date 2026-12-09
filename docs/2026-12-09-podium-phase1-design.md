@@ -1,0 +1,290 @@
+# Podium Phase 1 Design (Live Watch MVP), 2026-12-09
+
+> **Status:** Proposed (Phase 1 MVP). Baseline: `v3` (`1971524`). See [v3 Requirements](v3-requirements.md) for overall scope and Phases 2–4 roadmap.
+
+## Problem & Phase 1 Goal
+
+When working on a dev machine with **Codex Desktop** or **Codex CLI**, the user wants to open AM's web page (`/podium`) from a phone or another computer (directly or over VS Code Dev Tunnel) and watch conversations update in real time — without refreshing the page or changing how they launch Codex.
+
+Phase 1 delivers this read-only MVP while locking in the **multi-agent architecture** (`AgentDriver`, `SessionHub`, normalized event stream, SSE/auth/static-hosting infrastructure, and the `web/` SPA) so Phases 2–4 plug in writes, approvals, Claude Code, and GitHub Copilot without rewriting the core or UI shell.
+
+## Goals & Non-goals (Phase 1)
+
+Goals:
+
+- **Live watch for Codex Desktop & CLI:** Discover local Codex sessions and stream new turns, messages, reasoning summaries, and tool calls/outputs to `/podium` automatically.
+- **Multi-agent foundation:** Route handlers, SSE transport, and `/podium` UI consume only agent-agnostic schemas (`UnifiedSession`, `UnifiedEvent`, `AgentInfo`).
+- **Low-overhead watching on large histories:** Handle months of historical sessions (`~/.codex/sessions/YYYY/MM/DD/`) without watching every old directory or reparsing whole files.
+- **Zero-deployment Web UI:** Serve bundled static assets from AM's existing Hono server at `/podium` (with `/` redirecting to `/podium`), using same-origin requests and `HttpOnly` cookie sessions when Admin API Key is set.
+- **Cross-platform:** macOS and Windows primary, Linux supported; zero native C++ addons.
+
+Non-goals (deferred to Phase 2+):
+
+- Sending messages, steering, interrupting, or answering approval prompts (all Phase 1 sessions report write capabilities as `false`).
+- Connecting to `codex app-server` daemon / spawning managed agent processes.
+- Claude Code and GitHub Copilot drivers.
+- WSL cross-filesystem discovery.
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    Browser["Phone / Desktop Browser<br/>(/podium SPA)"] <-->|"HTTPS (Dev Tunnel) or HTTP localhost<br/>REST + SSE + HttpOnly Cookie"| Server["ProxyServer (Hono :23333)<br/>Origin Guard + Auth + Conditional Compress"]
+
+    Server --> Static["Static Assets<br/>dist/web/ (/podium)"]
+    Server --> Routes["/api/v1/auth/session<br/>/api/v1/agents<br/>/api/v1/events (Global SSE)<br/>/api/v1/sessions/* (REST + SSE)"]
+
+    Routes --> Hub["SessionHub<br/>(Index, Fan-out, Capabilities)"]
+    Hub --> Codex["CodexDriver (Phase 1)<br/>Bounded Dir Watcher + Rollout Parser"]
+    Hub -.-> Future["Phase 2–4 Drivers<br/>(Codex RPC, Claude, Copilot)"]
+    Codex --> Tailer["Shared JsonlTailer<br/>(Byte-offset incremental read, no held fd)"]
+```
+
+## Core Domain Model (`src/agents/types.ts`)
+
+All API responses are defined with Zod (`@hono/zod-openapi`) so `/openapi.json` stays authoritative.
+
+### Agent Identity & Capabilities
+
+```ts
+export type AgentId = "codex" | "claude" | "copilot";
+
+export interface AgentCapabilities {
+  discoverSessions: boolean;
+  liveTail: boolean;
+  sendMessage: boolean;
+  steerTurn: boolean;
+  approveInteraction: boolean;
+  interruptTurn: boolean;
+  forkSession: boolean;
+}
+
+export interface AgentInfo {
+  id: AgentId;
+  displayName: string;
+  installed: boolean;
+  storagePath?: string;
+  storageReadable: boolean;
+  sessionCount: number;
+  capabilities: AgentCapabilities;
+  warnings: string[];
+}
+```
+
+### Unified Session & Events
+
+```ts
+export type SessionControlMode = "discovered" | "attached" | "managed";
+export type SessionStatus =
+  "idle" | "running" | "waiting_approval" | "waiting_question" | "error";
+
+export interface UnifiedSession {
+  /** Globally unique within AM: `${agentId}:${nativeId}` */
+  id: string;
+  agentId: AgentId;
+  nativeId: string;
+  title: string;
+  cwd: string;
+  source: string; // e.g. "cli", "desktop", "vscode", "exec"
+  controlMode: SessionControlMode;
+  status: SessionStatus;
+  capabilities: AgentCapabilities;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type UnifiedEvent =
+  | { seq: number; ts: string; type: "user_message"; id: string; text: string }
+  | {
+      seq: number;
+      ts: string;
+      type: "assistant_text";
+      id: string;
+      text: string;
+      delta?: boolean;
+    }
+  | {
+      seq: number;
+      ts: string;
+      type: "assistant_thinking";
+      id: string;
+      text: string;
+      delta?: boolean;
+    }
+  | {
+      seq: number;
+      ts: string;
+      type: "tool_call";
+      callId: string;
+      name: string;
+      input?: unknown;
+      status: "running" | "done" | "error";
+    }
+  | {
+      seq: number;
+      ts: string;
+      type: "tool_result";
+      callId: string;
+      output: string;
+      isError?: boolean;
+      exitCode?: number;
+    }
+  | {
+      seq: number;
+      ts: string;
+      type: "turn_status";
+      status: SessionStatus;
+      error?: string;
+    };
+// Phase 2 adds: "interaction_request" | "interaction_resolved"
+```
+
+### `AgentDriver` Contract (`src/agents/driver.ts`)
+
+```ts
+export interface SessionDelta {
+  type: "session_upsert" | "session_removed";
+  session?: UnifiedSession;
+  sessionId: string;
+}
+
+export interface AgentDriver {
+  readonly id: AgentId;
+  probe(): Promise<AgentInfo>;
+  listSessions(limit?: number): Promise<UnifiedSession[]>;
+  getSession(nativeId: string): Promise<UnifiedSession | undefined>;
+  getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;
+  /** Start background observation; only active while at least one client or warm window needs it. */
+  startWatching(
+    onSession: (d: SessionDelta) => void,
+    onEvent: (nativeId: string, e: UnifiedEvent) => void,
+  ): void;
+  stopWatching(): void;
+}
+```
+
+**On-demand watching:** `SessionHub` starts drivers' watchers lazily when the first SSE client connects and stops them after a short idle grace period (e.g., 60s) once the last SSE client disconnects. When Podium is not open, AM does zero background file-watching work.
+
+## Scaling Strategy for Directory & File Watching
+
+A busy developer accumulates hundreds or thousands of rollout files across many `YYYY/MM/DD/` subdirectories. Watching the entire tree recursively or scanning all files would waste file descriptors and CPU. We bound cost strictly:
+
+1. **Bounded directory watch (Codex date layout):**
+   - Codex writes sessions to `<codexHome>/sessions/YYYY/MM/DD/rollout-*.jsonl` (default `<codexHome>` = `process.env.CODEX_HOME || path.join(os.homedir(), ".codex")`, overridable via VS Code setting).
+   - Never register recursive watchers over historical date folders. Watch only:
+     - the top-level `sessions/` dir (detects new year),
+     - current year & month dirs,
+     - **today's and yesterday's `DD/` dirs** (handles midnight rollover and sessions started before midnight).
+   - On startup / `listSessions`, traverse `YYYY` → `MM` → `DD` in **reverse lexicographical order** and stop once the top `N` most recent sessions (default `N = 50`, configurable via `?limit=`) are indexed. Old years/months are never opened unless paged.
+2. **Metadata-only indexing for list view:**
+   - For each discovered rollout file not yet opened in chat view, read only the first ~8 KB (enough for `session_meta` + the first `UserMessage` title) plus `fs.stat().mtimeMs`. Never parse full multi-megabyte JSONL files just to render the sidebar.
+3. **Byte-offset incremental tailing without held fds (`JsonlTailer`):**
+   - Only sessions currently viewed by an SSE subscriber (plus files modified in the watched today/yesterday dirs) are tailed.
+   - Each tailed file keeps `{ byteOffset, partialLine, nextSeq }` in memory.
+   - On a `fs.watch` change event (debounced ~150 ms) — or a lightweight 2 s fallback `stat` check _only on currently active/viewed files_ (protects against missed Windows/macOS `fs.watch` events) — open the file, read `[byteOffset, size)`, **immediately close the fd**, split on `\n`, retain any trailing incomplete line in `partialLine`, and emit parsed events.
+   - Closing the fd after each read prevents file-locking issues on Windows and keeps open fd count near zero regardless of session count.
+   - If `size < byteOffset` (truncation/rewrite), reset offset to `0` and emit a `reset` event so clients re-fetch cleanly.
+
+## Codex Rollout Normalization (`CodexDriver`)
+
+Verified against real `codex-cli 0.172.0` rollout files under `~/.codex/sessions/`:
+
+| Rollout record                                                                                                                                      | Mapping to `UnifiedEvent` / Session state                                                                                                                                                                                                    |
+| --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session_meta`                                                                                                                                      | Populates `nativeId` (`id`), `cwd`, `source` (normalized from `source` / `originator`), `createdAt`.                                                                                                                                         |
+| `event_msg` (`task_started`)                                                                                                                        | Emits `turn_status: "running"`.                                                                                                                                                                                                              |
+| `event_msg` (`task_complete` / `turn_aborted`)                                                                                                      | Emits `turn_status: "idle"`.                                                                                                                                                                                                                 |
+| `event_msg` (`item_completed`: `UserMessage`)                                                                                                       | Emits `user_message` (and sets session `title` from the first user message, truncated).                                                                                                                                                      |
+| `event_msg` (`item_completed`: `AgentMessage`)                                                                                                      | Emits `assistant_text` (concatenating `content[].text`).                                                                                                                                                                                     |
+| `event_msg` (`item_completed`: `Reasoning`)                                                                                                         | Emits `assistant_thinking` when `summary_text` or `raw_content` is non-empty (skips empty encrypted-only reasoning items).                                                                                                                   |
+| `event_msg` (`item_completed`: `CommandExecution`)                                                                                                  | Emits `tool_call` (`name: "shell"`, `input: { command, cwd }`, `status: status === "failed" ? "error" : "done"`) + `tool_result` (`output: aggregated_output`, `exitCode`, `isError`).                                                       |
+| `response_item` (`function_call` / `custom_tool_call`)                                                                                              | Emits `tool_call` (`status: "running"`) keyed by `call_id`, skipped if superseded by a `CommandExecution` for the same turn/call; paired with `function_call_output` / `custom_tool_call_output` to emit `tool_result` and mark done.        |
+| `response_item` (`message` with `role: "developer"` / `"user"` / `"assistant"`), `world_state`, `turn_context`, `token_usage_record`, `token_count` | Filtered from chat transcript (prevents duplicate messages and hides system prompt boilerplate). Fallback: if an older Codex rollout lacks `event_msg:item_completed`, fall back to `response_item:message` (`role: "user" \| "assistant"`). |
+
+**Status inference on initial load:** If the last `turn_status` record is `task_started` with no matching `task_complete` / `turn_aborted` and file `mtime` is recent (< 2 min), report `status: "running"`; otherwise report `idle` (prevents crashed sessions from appearing stuck forever).
+
+## HTTP, SSE, Auth & Origin Changes (`ProxyServer`)
+
+### 1. Endpoints
+
+| Method   | Path                          | Auth                               | Purpose                                                                                                                                                  |
+| -------- | ----------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/`                           | None                               | Redirect `302` to `/podium`                                                                                                                              |
+| `GET`    | `/podium`, `/podium/*`        | None (static shell)                | Serve bundled SPA from `dist/web/` (SPA fallback to `index.html`); API calls carry auth                                                                  |
+| `GET`    | `/api/v1/auth/status`         | None                               | Returns `{ authRequired: boolean, authenticated: boolean, adminKeyConfigured: boolean }` so the SPA knows whether to show login or an info banner        |
+| `POST`   | `/api/v1/auth/session`        | Admin Key (JSON body `{ apiKey }`) | Validates Admin Key via `constantTimeEqual`, sets `HttpOnly; SameSite=Strict; Path=/` session cookie (`Secure` when `X-Forwarded-Proto: https` or HTTPS) |
+| `DELETE` | `/api/v1/auth/session`        | Cookie / Admin Key                 | Invalidates cookie session                                                                                                                               |
+| `GET`    | `/api/v1/agents`              | Admin policy                       | Returns `AgentInfo[]` across registered drivers                                                                                                          |
+| `GET`    | `/api/v1/events`              | Admin policy                       | Global SSE stream: `session_upsert`, `session_removed`, plus periodic `: keep-alive` comments                                                            |
+| `GET`    | `/api/v1/sessions`            | Admin policy                       | Lists `UnifiedSession[]` (`?agentId=&limit=50`) sorted by `updatedAt` desc                                                                               |
+| `GET`    | `/api/v1/sessions/:id`        | Admin policy                       | Single `UnifiedSession` metadata                                                                                                                         |
+| `GET`    | `/api/v1/sessions/:id/events` | Admin policy                       | JSON array (`?afterSeq=0`) or SSE stream (`Accept: text/event-stream` or `?stream=1`, supports `Last-Event-ID`)                                          |
+
+### 2. Three Required Fixes in Existing `ProxyServer` Middleware
+
+1. **Same-origin pass-through in `originMiddleware.ts`:**
+   - Currently, any request with an `Origin` header fails with `403` unless `proxyServerCorsOrigins` lists it. Browsers send `Origin` on same-origin `POST` requests (like `POST /api/v1/auth/session`).
+   - Fix: compute the request's effective origin from `X-Forwarded-Proto` + `X-Forwarded-Host` (falling back to request URL scheme + `Host`). Allow when `origin === requestOrigin` **in addition to** `proxyServerCorsOrigins`. Cross-origin browser pages remain blocked by default.
+2. **Cookie session support in `authMiddleware.ts`:**
+   - Browser `EventSource` cannot attach `Authorization` headers.
+   - Maintain an in-memory `SessionTokenStore` (`Map<token, { expiresAt }>` using 32-byte `crypto.randomBytes`, 24h sliding TTL, cleared immediately whenever the Admin API Key changes or is cleared).
+   - `readAdminCredentials` checks `Authorization: Bearer`, `x-api-key`, and the `am_session` cookie (the cookie is accepted only when `apiKeys.admin.status === "set"`).
+   - Existing keyless policy stays intact: when **no keys are configured**, local and Private Dev Tunnel (AAD-gated) users access `/podium` directly without a second login; the UI displays a dismissible banner reminding users to set an Admin API Key before using a Public Dev Tunnel. When only LLM Key is set, `/api/v1/*` continues returning `403`.
+3. **Bypass `compress()` on SSE responses:**
+   - `ProxyServer.ts` applies `compress()` globally, which buffers small SSE frames.
+   - Apply `compress()` conditionally so requests with `Accept: text/event-stream` or `?stream=1` (and `/api/v1/events`) skip compression.
+   - Emit `: keep-alive\n\n` every 15 s on Podium SSE streams to keep Dev Tunnel and mobile cellular connections alive (consistent with [SSE heartbeats](2026-08-11-sse-heartbeats.md)).
+
+## Frontend Design (`web/` → `dist/web/`)
+
+- **Stack:** Independent package in `web/` using **React 19 + Vite + TypeScript + Tailwind CSS v4** (plus lightweight icons `lucide-react` and Markdown rendering `react-markdown` / `marked` + `DOMPurify` or safe AST renderer). Completely isolated from VS Code extension Node/CJS dependencies.
+- **Build & Packaging:**
+  - Dev: `pnpm --dir web dev` runs Vite HMR with `/api` proxied to `http://127.0.0.1:23333`.
+  - Build: root `pnpm build` / `build:prod` builds `web/` into `dist/web/` alongside `dist/extension.cjs`; `.vscodeignore` includes `dist/web/**`.
+- **Responsive Layout:**
+  - **Desktop (`>= 768px`):** Two-pane split — left session list sidebar (280–320 px), right live transcript pane.
+  - **Mobile (`< 768px`):** Single-column navigation — session list view ↔ full-screen transcript view with back button (or slide-over drawer), touch-friendly targets.
+- **UX Details:**
+  - Auto-scroll to bottom when live events arrive, **pausing** auto-scroll if the user scrolls up (with a floating "Jump to latest" pill).
+  - Collapsible cards for `assistant_thinking` and `tool_call` / `tool_result` (showing command summary + exit code badge when collapsed, full output on tap).
+  - Live connection badge (`Connected` / `Reconnecting...`) + automatic `EventSource` reconnect with `afterSeq` cursor so nothing duplicates or drops.
+  - Auth flow: on load, call `GET /api/v1/auth/status`; if `authRequired && !authenticated`, render a clean Admin API Key login screen.
+
+## Codebase Layout
+
+```text
+src/
+├── agents/
+│   ├── types.ts              # AgentId, Capabilities, UnifiedSession, UnifiedEvent
+│   ├── driver.ts             # AgentDriver interface
+│   ├── jsonlTailer.ts        # Shared byte-offset incremental JSONL reader
+│   ├── sessionHub.ts         # Multi-driver registry, on-demand watching, SSE fan-out
+│   └── drivers/
+│       └── codexDriver.ts    # Bounded ~/.codex/sessions discovery + rollout normalizer
+├── server/
+│   ├── middleware/
+│   │   ├── authMiddleware.ts # + HttpOnly cookie session support
+│   │   └── originMiddleware.ts # + same-origin pass-through
+│   ├── routes/
+│   │   ├── authRoutes.ts     # /api/v1/auth/{status,session}
+│   │   ├── podiumRoutes.ts   # /api/v1/{agents,events,sessions/*}
+│   │   └── staticRoutes.ts   # / -> /podium, /podium/* static serving
+│   └── schemas/
+│       └── podium.ts         # Zod OpenAPI schemas
+web/                          # Independent React + Vite + Tailwind v4 SPA -> dist/web/
+```
+
+New VS Code setting (optional override):
+
+- `agent-maestro.codexHome` (`string`, default `""` → uses `CODEX_HOME` env or `~/.codex`).
+
+## Verification Plan
+
+- **Unit tests (Mocha, temp fixtures, no live Codex required):**
+  - `jsonlTailer.test.ts`: incremental appends, partial UTF-8/JSON lines split across writes, truncation reset, fd closed after read.
+  - `codexDriver.test.ts`: reverse-date bounded scanning (verifies old date folders beyond `limit` are not read), golden fixtures from real Codex CLI/Desktop rollouts (deduplication of `event_msg` vs `response_item`, filtering developer prompts, running vs idle inference).
+  - `sessionHub.test.ts`: lazy watcher start/stop lifecycle, global + per-session SSE fan-out, `afterSeq` replay.
+  - `authAndOrigin.test.ts`: same-origin POST allowed (including `X-Forwarded-Proto/Host`), cross-origin still 403, cookie login/logout, cookie invalidated on Admin Key change, SSE skips `compress()`.
+- **Manual E2E verification:**
+  - Start AM in VS Code on macOS/Windows, expose `:23333` via VS Code Dev Tunnel (both Private and Public + Admin Key).
+  - Run a multi-step task in Codex CLI and Codex Desktop; verify `/podium` on phone and another desktop updates the session list and chat transcript automatically in real time.
