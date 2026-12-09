@@ -1,11 +1,11 @@
 ---
-name: e2e-smoke
-description: Run a pre-release live CLI E2E smoke test of Agent Maestro across Codex CLI, Claude Code, and Antigravity CLI (agy) on an isolated port (33333) using a sibling ../vscode checkout. Each client performs a bounded code review and behavior-preserving refactor on a selected module, followed by a clean reset before the next client. Opt-in only — consumes live Copilot model quota.
+name: proxy-e2e
+description: Run a pre-release live LLM proxy E2E smoke test of Agent Maestro across Codex CLI, Claude Code, and Antigravity CLI (agy) on an isolated port (33333) using a sibling ../vscode checkout. Each client performs a bounded code review and behavior-preserving refactor on a selected module, followed by a clean reset before the next client. Opt-in only — consumes live Copilot model quota.
 ---
 
-# Agent Maestro Live CLI E2E Smoke Test
+# Agent Maestro Live LLM Proxy E2E Smoke Test
 
-Run this workflow only when the user explicitly requests a live E2E smoke test (it consumes live Copilot model quota and launches VS Code Insiders). Follow the safety and privacy rules in `docs/testing.md#pre-release-live-cli-regression`.
+Run this workflow only when the user explicitly requests a live LLM proxy E2E smoke test (it consumes live Copilot model quota and launches VS Code Insiders). Follow the safety and privacy rules in `docs/testing.md#pre-release-live-cli-regression`.
 
 ## Defaults
 
