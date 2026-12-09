@@ -1,11 +1,11 @@
 ---
 name: podium-e2e
-description: Run an automated browser E2E test of Agent Maestro Podium (/podium) using @playwright/cli against a VS Code Insiders development host on port 33333 while executing a real Codex CLI task. Verifies initial session discovery, zero-refresh real-time session & transcript streaming (user message, tool calls, assistant reply), mobile responsiveness, and clean teardown. Opt-in only — consumes live Copilot model quota and writes a real Codex rollout under ~/.codex/sessions.
+description: Run an automated browser E2E test of Agent Maestro Podium (/podium) using @playwright/cli against a VS Code Insiders development host on port 33333 while executing a real Codex CLI task. Verifies initial session discovery, zero-refresh real-time session & transcript streaming (user message, tool calls, assistant reply), Phase 2 interactive control (Composer send/steer, Stop interrupt, writer-lock conflict busy state & Retry recovery), mobile responsiveness, and clean teardown. Opt-in only — consumes live Copilot model quota and writes a real Codex rollout under ~/.codex/sessions.
 ---
 
 # Agent Maestro Podium Live Browser E2E Test
 
-Run this workflow when explicitly requested to verify Podium's real-time web UI end to end. It launches VS Code Insiders with the candidate extension on port `33333` (never disturbing `:23333`), opens `http://127.0.0.1:33333/podium` in a real browser via `@playwright/cli`, runs a real **persistent** `codex exec` task (no `--ephemeral`), and asserts that the page updates live **without refreshing**.
+Run this workflow when explicitly requested to verify Podium's real-time web UI and Phase 2 interactive control end to end. It launches VS Code Insiders with the candidate extension on port `33333` (never disturbing `:23333`), opens `http://127.0.0.1:33333/podium` in a real browser via `@playwright/cli`, runs a real **persistent** `codex exec` task (no `--ephemeral`), exercises live streaming + Composer follow-up / Stop / lock-conflict recovery, and asserts that the page updates live **without refreshing**.
 
 ## Defaults
 
@@ -95,9 +95,32 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
    - The final assistant Markdown reply appears in the transcript pane.
    - The **Running** status transitions back to idle (`task_complete`).
    - `$PW console error` remains empty.
-4. _(Recommended)_ Verify live streaming onto an **already-open** transcript tab by running a quick follow-up `codex exec resume <session-id> "Tag <FOLLOWUP>: ..."` against `:33333` while the browser stays on `/podium?session=codex:<session-id>` without clicking or reloading, and confirm the new user message, tool card, and final reply stream into the open transcript automatically.
+4. _(Phase 2 — Interactive Control: Mode A `attached`, Mode B `managed`, Interrupt, Approval & Lock Conflict)_ Verify all Phase 2 control paths directly from the browser UI (without reloading):
+   - **Mode B (`managed`) — Follow-up via Composer on an unlocked session**:
+     - Type a follow-up prompt (e.g., `Tag <FOLLOWUP>: reply with just the word PONG`) into the Podium Composer textarea and click **Send**. Confirm:
+       - `POST /api/v1/sessions/<id>/messages` returns `200` (`action: "started"`).
+       - Header mode badge transitions to **Managed**, status shows **Running**, and the new user message + assistant `PONG` reply stream into the transcript automatically.
+       - Status returns to idle once the turn completes.
+   - **Mode B (`managed`) — Interrupt via Stop button**:
+     - Send a prompt instructing Codex to run a shell command `sleep 30`, wait until status shows **Running** and the **Stop** button appears, click **Stop**, and verify `POST /api/v1/sessions/<id>/interrupt` returns `200` and the turn aborts cleanly back to idle.
+   - **Mode A (`attached`, Unix/macOS) — Shared `codex app-server daemon` co-control**:
+     - Start the official local daemon (`codex app-server daemon start`), or use it if already running (remember whether it was started by the test so Step 5 stops it only if the test started it).
+     - Load a persistent Codex thread into the daemon from a peer client (e.g., connect over the daemon Unix WebSocket `<codexHome>/app-server-control/app-server-control.sock` and call `initialize` -> `initialized` -> `thread/resume` for that `threadId`, verifying it appears in `thread/loaded/list`).
+     - Select that thread in `/podium`, send a follow-up message from the Composer, and confirm:
+       - Header mode badge transitions to **Attached** (not `Managed` and not `Busy`).
+       - Both `/podium` and the peer daemon client receive the turn live without any writer-lock conflict (`409`).
+     - Also select a **second unloaded** thread (NOT in the daemon's `thread/loaded/list`), send a follow-up from `/podium`, and verify it uses **Managed** (NOT `Attached`) — confirming AM never leaks permanent locks into the shared daemon for unloaded threads.
+   - **Writer-lock conflict (`409 session_busy`) & Retry recovery**:
+     - Spawn a separate private `codex app-server --stdio` holding a fresh thread open (`initialize` -> `initialized` -> `thread/resume` for that `threadId`). Attempt to send a message from Podium's Composer and confirm:
+       - `POST /api/v1/sessions/<id>/messages` returns `409`.
+       - Composer becomes disabled with lock icon, busy placeholder, **Busy · live watch** badge, and a **Retry** button while preserving the user's draft text.
+       - Terminate the external lock holder, click **Retry**, click **Send** again, and confirm the message succeeds (`200`) and streams normally.
+   - **Approval card (`item/commandExecution/requestApproval`)**:
+     - Note: `codex exec` always persists `approval_policy: "never"`. To seed a thread that asks for approvals, start a fresh thread via `codex app-server --stdio` calling `thread/start` with `{ cwd, approvalPolicy: "on-request", sandbox: "read-only" }`, run one short harmless turn so the rollout exists on disk, then exit the seed child so the lock releases.
+     - Open that thread in `/podium` and send a prompt requesting an escalated shell command (e.g., `Run a shell command with elevated permissions (sandbox_permissions: require_escalated) to run 'echo PODIUM_APPROVED_CMD_OK' and return its stdout.`).
+     - Confirm the amber approval card appears in the tray above Composer (`Approval needed` header badge + sidebar amber dot + `Accept` / `Accept for session` / `Decline` / `Cancel` buttons), click **Accept**, and verify the card dismisses cleanly and the command output streams into the transcript.
 5. Test responsive mobile viewport:
-   - `$PW resize 390 844`, verify single-column transcript view + Back button (`aria-label="Back to sessions"`), click Back, and confirm the sidebar returns.
+   - `$PW resize 390 844`, verify single-column transcript view + Composer + Back button (`aria-label="Back to sessions"`), click Back, and confirm the sidebar returns.
 
 ### 5. Cleanup and report
 
@@ -105,10 +128,12 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
    ```bash
    pnpm dlx @playwright/cli -s=podium-e2e close
    ```
-2. Stop only the test-owned VS Code Insiders server on `:33333` and verify port `33333` is no longer listening while `:23333` remains untouched.
-3. Remove temporary screenshot/log directories created for the run (keep or report the generated `~/.codex/sessions/.../rollout-*.jsonl` path).
-4. Report a concise verification table covering:
+2. Stop the `codex app-server daemon` (`codex app-server daemon stop`) **only if this test started it**, and confirm no leftover `codex app-server` (including `pid-update-loop` updater helpers from temp/test runs) remain.
+3. Stop only the test-owned VS Code Insiders server on `:33333` and verify port `33333` is no longer listening while `:23333` remains untouched.
+4. Remove temporary screenshot/log directories created for the run (keep or report the generated `~/.codex/sessions/.../rollout-*.jsonl` paths).
+5. Report a concise verification table covering:
    - Browser engine used, Insiders version & port, Codex model & version
    - Baseline checks (`/` redirect, `/podium`, console errors, SSE `/api/v1/events`)
-   - Live update timeline (session auto-appeared without reload, tool card streamed & expanded, final reply streamed, status `running -> idle`, mobile layout check)
-   - Rollout file path created under `~/.codex/sessions/`.
+   - Live update timeline (session auto-appeared without reload, tool card streamed & expanded, final reply streamed, status `running -> idle`)
+   - Phase 2 interactive checks: Mode A (`Attached` co-control on daemon-loaded thread + unloaded thread staying `Managed`), Mode B (`Managed` Send + `Stop` interrupt), writer-lock `409` busy UI + Retry recovery, approval card (if triggered), mobile layout check
+   - Rollout file paths created under `~/.codex/sessions/`.

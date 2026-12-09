@@ -39,6 +39,53 @@ export const SessionStatusSchema = z.enum([
   "error",
 ]);
 
+export const SessionLockStateSchema = z.enum(["available", "busy"]);
+
+export const InteractionKindSchema = z.enum([
+  "command_approval",
+  "file_change_approval",
+  "user_input",
+]);
+
+export const ApprovalActionSchema = z.enum([
+  "accept",
+  "accept_session",
+  "decline",
+  "cancel",
+]);
+
+export const InteractionOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().optional(),
+});
+
+export const InteractionQuestionSchema = z.object({
+  id: z.string(),
+  header: z.string(),
+  question: z.string(),
+  options: z.array(InteractionOptionSchema),
+  allowCustomAnswer: z.boolean().optional(),
+  isSecret: z.boolean().optional(),
+});
+
+export const PendingInteractionSchema = z
+  .object({
+    requestId: z.string(),
+    sessionId: z.string(),
+    turnId: z.string().optional(),
+    ts: z.string(),
+    kind: InteractionKindSchema,
+    title: z.string(),
+    detail: z.string().optional(),
+    command: z.string().optional(),
+    cwd: z.string().optional(),
+    reason: z.string().optional(),
+    actions: z.array(ApprovalActionSchema).optional(),
+    questions: z.array(InteractionQuestionSchema).optional(),
+  })
+  .openapi("PendingInteraction");
+
 export const UnifiedSessionSchema = z
   .object({
     id: z.string(),
@@ -50,10 +97,52 @@ export const UnifiedSessionSchema = z
     controlMode: SessionControlModeSchema,
     status: SessionStatusSchema,
     capabilities: AgentCapabilitiesSchema,
+    lockState: SessionLockStateSchema.optional(),
+    lockReason: z.string().optional(),
+    pendingInteractions: z.array(PendingInteractionSchema).optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
   })
   .openapi("UnifiedSession");
+
+export const SendMessageRequestSchema = z
+  .object({
+    text: z.string().trim().min(1).max(65_536),
+    mode: z.enum(["auto", "start", "steer"]).optional(),
+  })
+  .openapi("SendMessageRequest");
+
+export const SendMessageResponseSchema = z
+  .object({
+    action: z.enum(["started", "steered"]),
+    turnId: z.string().optional(),
+  })
+  .openapi("SendMessageResponse");
+
+export const InterruptTurnResponseSchema = z
+  .object({
+    interrupted: z.boolean(),
+  })
+  .openapi("InterruptTurnResponse");
+
+export const InteractionReplyRequestSchema = z
+  .discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("approval"),
+      decision: ApprovalActionSchema,
+    }),
+    z.object({
+      kind: z.literal("user_input"),
+      answers: z.record(z.string(), z.array(z.string())),
+    }),
+  ])
+  .openapi("InteractionReplyRequest");
+
+export const InteractionReplyResponseSchema = z
+  .object({
+    resolved: z.boolean(),
+  })
+  .openapi("InteractionReplyResponse");
 
 export const ToolKindSchema = z.enum([
   "command",

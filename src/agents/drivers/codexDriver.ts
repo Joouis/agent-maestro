@@ -8,9 +8,20 @@ import type { AgentDriver } from "../driver";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
+  AgentControlError,
   type AgentInfo,
+  type ApprovalAction,
   type AssistantMessagePhase,
+  type InteractionOption,
+  type InteractionOutcome,
+  type InteractionQuestion,
+  type InteractionReply,
+  type PendingInteraction,
+  type SendMessageInput,
+  type SendMessageResult,
+  type SessionControlMode,
   type SessionDelta,
+  type SessionLockState,
   type SessionStatus,
   type SessionStreamEvent,
   type ToolKind,
@@ -18,8 +29,19 @@ import {
   type UnifiedSession,
   makeSessionId,
 } from "../types";
+import {
+  CodexAppServerClient,
+  type CodexAppServerClientOptions,
+  CodexRpcError,
+  type CodexServerRequestMessage,
+  JSON_RPC_ERROR_INVALID_PARAMS,
+  JSON_RPC_ERROR_METHOD_NOT_FOUND,
+  getCodexDaemonSocketPath,
+  hasCodexDaemonSocket,
+  isCodexCliAvailable,
+} from "./codexAppServerClient";
 
-const PHASE1_CODEX_CAPABILITIES: AgentCapabilities = {
+const READ_ONLY_CODEX_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
   liveTail: true,
   sendMessage: false,
@@ -29,10 +51,23 @@ const PHASE1_CODEX_CAPABILITIES: AgentCapabilities = {
   forkSession: false,
 };
 
+const INTERACTIVE_CODEX_CAPABILITIES: AgentCapabilities = {
+  discoverSessions: true,
+  liveTail: true,
+  sendMessage: true,
+  steerTurn: true,
+  approveInteraction: true,
+  interruptTurn: true,
+  forkSession: false,
+};
+
 const DEFAULT_LIST_LIMIT = 50;
 const RUNNING_RECENCY_MS = 2 * 60 * 1000;
 const WATCH_DEBOUNCE_MS = 150;
 const FALLBACK_POLL_MS = 2_000;
+const DEFAULT_MANAGED_IDLE_TIMEOUT_MS = 60_000;
+const BUSY_LOCK_REASON = "Open in another Codex window — live watch only";
+const CLI_MISSING_REASON = "Codex CLI not found in PATH";
 const TITLE_MAX_LENGTH = 140;
 /**
  * Upper bound when reading prefix metadata from a rollout file for the session
@@ -55,6 +90,43 @@ export interface CodexDriverOptions {
   watchDebounceMs?: number;
   /** Fallback stat poll interval for actively watched files (ms). */
   fallbackPollMs?: number;
+  /** Idle timeout (ms) before terminating a managed app-server child and releasing its writer lock. */
+  managedIdleTimeoutMs?: number;
+  /** Override `codex` CLI executable name/path. */
+  codexCommand?: string;
+  /** Override CLI availability probe (primarily for deterministic unit tests). */
+  checkCliAvailable?: () => Promise<boolean>;
+  /** Override daemon socket existence probe (primarily for deterministic unit tests). */
+  checkDaemonSocket?: (codexHome: string) => Promise<boolean>;
+  /** Factory override for creating CodexAppServerClient instances (for unit tests). */
+  createAppServerClient?: (
+    options: CodexAppServerClientOptions,
+  ) => CodexAppServerClient;
+}
+
+interface ThreadRuntimeState {
+  nativeId: string;
+  mode: "attached" | "managed";
+  client: CodexAppServerClient;
+  connSeq: number;
+  status: SessionStatus;
+  activeTurnId?: string;
+  idleTimer?: NodeJS.Timeout;
+  /** File paths cached from `item/started` / `item/fileChange/patchUpdated` keyed by itemId. */
+  fileChangePathsByItemId: Map<string, string[]>;
+}
+
+interface PendingInteractionEntry {
+  pending: PendingInteraction;
+  nativeId: string;
+  client: CodexAppServerClient;
+  rpcId: string | number;
+  method: string;
+}
+
+interface LockInfo {
+  state: SessionLockState;
+  reason?: string;
 }
 
 interface RolloutMeta {
@@ -589,7 +661,7 @@ export class CodexRolloutNormalizer {
       source: this.source,
       controlMode: "discovered",
       status,
-      capabilities: { ...PHASE1_CODEX_CAPABILITIES },
+      capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
       createdAt: this.createdAt,
       updatedAt: updatedIso,
     };
@@ -1114,6 +1186,118 @@ async function listRolloutFilesDesc(dirPath: string): Promise<string[]> {
   }
 }
 
+function isActiveWriterError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /already has an active writer/i.test(msg);
+}
+
+function isTurnNotRunningError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    /no active turn/i.test(msg) ||
+    /turn.*not.*running/i.test(msg) ||
+    /expectedTurnId/i.test(msg) ||
+    /turn.*completed/i.test(msg) ||
+    /turn.*not found/i.test(msg)
+  );
+}
+
+function isUnsupportedMethodError(error: unknown): boolean {
+  return (
+    error instanceof CodexRpcError &&
+    error.code === JSON_RPC_ERROR_METHOD_NOT_FOUND
+  );
+}
+
+function extractFilePathsFromChanges(changes: unknown): string[] {
+  if (!Array.isArray(changes)) {
+    return [];
+  }
+  const paths: string[] = [];
+  for (const entry of changes) {
+    const rec = asRecord(entry);
+    const p =
+      asString(rec?.path) ?? asString(rec?.filePath) ?? asString(rec?.file);
+    if (p && !paths.includes(p)) {
+      paths.push(p);
+    }
+  }
+  return paths;
+}
+
+function parseUserInputQuestions(raw: unknown): InteractionQuestion[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const questions: InteractionQuestion[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const rec = asRecord(raw[i]);
+    if (!rec) {
+      continue;
+    }
+    const id = asString(rec.id) ?? `q_${i}`;
+    const header = asString(rec.header) ?? "Question";
+    const question = asString(rec.question) ?? "";
+    const options: InteractionOption[] = [];
+    if (Array.isArray(rec.options)) {
+      for (let j = 0; j < rec.options.length; j++) {
+        const opt = asRecord(rec.options[j]);
+        if (!opt) {
+          continue;
+        }
+        const label = asString(opt.label) ?? `Option ${j + 1}`;
+        const optId = asString(opt.value) ?? asString(opt.id) ?? label;
+        const description = asString(opt.description);
+        options.push({
+          id: optId,
+          label,
+          ...(description ? { description } : {}),
+        });
+      }
+    }
+    questions.push({
+      id,
+      header,
+      question,
+      options,
+      ...(typeof rec.isOther === "boolean"
+        ? { allowCustomAnswer: rec.isOther }
+        : typeof rec.allowCustomAnswer === "boolean"
+          ? { allowCustomAnswer: rec.allowCustomAnswer }
+          : {}),
+      ...(typeof rec.isSecret === "boolean" ? { isSecret: rec.isSecret } : {}),
+    });
+  }
+  return questions;
+}
+
+function mapApprovalDecisionToWire(decision: ApprovalAction): string {
+  switch (decision) {
+    case "accept":
+      return "accept";
+    case "accept_session":
+      return "acceptForSession";
+    case "decline":
+      return "decline";
+    case "cancel":
+      return "cancel";
+  }
+}
+
+function mapApprovalDecisionToOutcome(
+  decision: ApprovalAction,
+): InteractionOutcome {
+  switch (decision) {
+    case "accept":
+    case "accept_session":
+      return "accepted";
+    case "decline":
+      return "declined";
+    case "cancel":
+      return "cancelled";
+  }
+}
+
 export class CodexDriver implements AgentDriver {
   readonly id = "codex" as const;
 
@@ -1121,6 +1305,13 @@ export class CodexDriver implements AgentDriver {
   private readonly now: () => number;
   private readonly watchDebounceMs: number;
   private readonly fallbackPollMs: number;
+  private readonly managedIdleTimeoutMs: number;
+  private readonly codexCommand: string;
+  private readonly checkCliAvailableFn: () => Promise<boolean>;
+  private readonly checkDaemonSocketFn: (codexHome: string) => Promise<boolean>;
+  private readonly createClientFn: (
+    options: CodexAppServerClientOptions,
+  ) => CodexAppServerClient;
 
   /** Metadata cache keyed by filePath for list view. */
   private readonly metaCache = new Map<string, IndexedFile>();
@@ -1130,6 +1321,29 @@ export class CodexDriver implements AgentDriver {
   private readonly activeTails = new Map<string, ActiveTailState>();
   /** Sessions explicitly watched by an SSE subscriber (also polled via fallback timer). */
   private readonly viewedNativeIds = new Set<string>();
+
+  /** Interactive runtimes keyed by nativeId (decoupled from file-watcher lifecycle). */
+  private readonly runtimes = new Map<string, ThreadRuntimeState>();
+  /** In-flight runtime acquisitions keyed by nativeId to prevent concurrent double-spawns. */
+  private readonly pendingRuntimes = new Map<
+    string,
+    Promise<ThreadRuntimeState>
+  >();
+  /** Shared daemon client (Unix/macOS only, only used for already-loaded daemon threads). */
+  private daemonClient?: CodexAppServerClient;
+  private daemonConnectPromise?: Promise<CodexAppServerClient | undefined>;
+  private daemonConnSeq = 0;
+  private nextConnSeq = 1;
+  /** Globally unique pending interactive requests keyed by `requestId`. */
+  private readonly pendingInteractions = new Map<
+    string,
+    PendingInteractionEntry
+  >();
+  /** Per-thread writer lock observations. */
+  private readonly lockStates = new Map<string, LockInfo>();
+  /** Cached CLI availability (refreshed on probe or first write). */
+  private cliAvailable: boolean | undefined;
+  private disposed = false;
 
   private watching = false;
   private onSessionCb?: (delta: SessionDelta) => void;
@@ -1146,16 +1360,105 @@ export class CodexDriver implements AgentDriver {
     this.now = options.now ?? Date.now;
     this.watchDebounceMs = options.watchDebounceMs ?? WATCH_DEBOUNCE_MS;
     this.fallbackPollMs = options.fallbackPollMs ?? FALLBACK_POLL_MS;
+    this.managedIdleTimeoutMs =
+      options.managedIdleTimeoutMs ?? DEFAULT_MANAGED_IDLE_TIMEOUT_MS;
+    this.codexCommand = options.codexCommand ?? "codex";
+    this.checkCliAvailableFn =
+      options.checkCliAvailable ??
+      (() => isCodexCliAvailable(this.codexCommand));
+    this.checkDaemonSocketFn =
+      options.checkDaemonSocket ?? ((home) => hasCodexDaemonSocket(home));
+    this.createClientFn =
+      options.createAppServerClient ??
+      ((opts) => new CodexAppServerClient(opts));
   }
 
   private getSessionsRoot(): string {
     return path.join(this.getCodexHome(), "sessions");
   }
 
+  private async ensureCliAvailable(): Promise<boolean> {
+    if (this.cliAvailable === undefined) {
+      this.cliAvailable = await this.checkCliAvailableFn();
+    }
+    return this.cliAvailable;
+  }
+
+  /**
+   * Projects live runtime state (controlMode, authoritative status, pending
+   * interactions, lockState, capabilities) onto a base JSONL-derived session.
+   */
+  private decorateSession(base: UnifiedSession): UnifiedSession {
+    const runtime = this.runtimes.get(base.nativeId);
+    const pending = this.getPendingInteractions(base.nativeId);
+    const lock = this.lockStates.get(base.nativeId);
+
+    const controlMode: SessionControlMode = runtime
+      ? runtime.mode
+      : "discovered";
+
+    let status: SessionStatus = runtime ? runtime.status : base.status;
+    if (pending.some((p) => p.kind === "user_input")) {
+      status = "waiting_question";
+    } else if (pending.length > 0) {
+      status = "waiting_approval";
+    }
+
+    const canWrite = this.cliAvailable !== false && lock?.state !== "busy";
+    const capabilities: AgentCapabilities = canWrite
+      ? { ...INTERACTIVE_CODEX_CAPABILITIES }
+      : { ...READ_ONLY_CODEX_CAPABILITIES };
+
+    return {
+      ...base,
+      controlMode,
+      status,
+      capabilities,
+      ...(lock
+        ? {
+            lockState: lock.state,
+            ...(lock.reason ? { lockReason: lock.reason } : {}),
+          }
+        : {}),
+      ...(pending.length > 0 ? { pendingInteractions: pending } : {}),
+    };
+  }
+
+  private async emitSessionUpdateForThread(nativeId: string): Promise<void> {
+    if (!this.onSessionCb) {
+      return;
+    }
+    const active = this.activeTails.get(nativeId);
+    let base = active?.session;
+    if (!base) {
+      const filePath = this.idToPath.get(nativeId);
+      if (filePath) {
+        base = this.metaCache.get(filePath)?.session;
+      }
+    }
+    if (!base) {
+      base = await this.getSession(nativeId);
+    }
+    if (!base) {
+      return;
+    }
+    const decorated = this.decorateSession(base);
+    this.onSessionCb({
+      type: "session_upsert",
+      sessionId: decorated.id,
+      session: decorated,
+    });
+  }
+
   async probe(): Promise<AgentInfo> {
     const codexHome = this.getCodexHome();
     const sessionsRoot = this.getSessionsRoot();
     const warnings: string[] = [];
+
+    this.cliAvailable = await this.checkCliAvailableFn();
+    if (!this.cliAvailable) {
+      warnings.push(CLI_MISSING_REASON);
+    }
 
     let homeExists = false;
     try {
@@ -1186,16 +1489,19 @@ export class CodexDriver implements AgentDriver {
     return {
       id: "codex",
       displayName: "Codex",
-      installed: homeExists || storageReadable,
+      installed: this.cliAvailable || homeExists || storageReadable,
       storagePath: sessionsRoot,
       storageReadable,
       sessionCount,
-      capabilities: { ...PHASE1_CODEX_CAPABILITIES },
+      capabilities: this.cliAvailable
+        ? { ...INTERACTIVE_CODEX_CAPABILITIES }
+        : { ...READ_ONLY_CODEX_CAPABILITIES },
       warnings,
     };
   }
 
   async listSessions(limit = DEFAULT_LIST_LIMIT): Promise<UnifiedSession[]> {
+    await this.ensureCliAvailable();
     const boundedLimit = Math.max(1, Math.min(limit, 500));
     const sessionsRoot = this.getSessionsRoot();
     const discoveredFiles = await this.collectRecentRolloutFiles(
@@ -1209,7 +1515,9 @@ export class CodexDriver implements AgentDriver {
       if (indexed) {
         // Prefer live state from an active tailer if already open.
         const active = this.activeTails.get(indexed.nativeId);
-        results.push(active ? active.session : indexed.session);
+        results.push(
+          this.decorateSession(active ? active.session : indexed.session),
+        );
       }
     }
 
@@ -1218,10 +1526,11 @@ export class CodexDriver implements AgentDriver {
   }
 
   async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
+    await this.ensureCliAvailable();
     const active = this.activeTails.get(nativeId);
     if (active) {
       await this.pollActiveTail(active, false);
-      return active.session;
+      return this.decorateSession(active.session);
     }
 
     const filePath = await this.resolveFilePath(nativeId);
@@ -1229,7 +1538,7 @@ export class CodexDriver implements AgentDriver {
       return undefined;
     }
     const indexed = await this.indexFileMetadata(filePath);
-    return indexed?.session;
+    return indexed ? this.decorateSession(indexed.session) : undefined;
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
@@ -1244,33 +1553,234 @@ export class CodexDriver implements AgentDriver {
     return active.events.filter((event) => event.seq > afterSeq);
   }
 
-  watchSession(nativeId: string): void {
-    this.viewedNativeIds.add(nativeId);
-    void this.ensureActiveTail(nativeId);
-  }
-
-  unwatchSession(nativeId: string): void {
-    this.viewedNativeIds.delete(nativeId);
-  }
-
-  startWatching(
-    onSession: (delta: SessionDelta) => void,
-    onEvent: (nativeId: string, event: SessionStreamEvent) => void,
-  ): void {
-    this.onSessionCb = onSession;
-    this.onEventCb = onEvent;
-    if (this.watching) {
-      return;
+  getPendingInteractions(nativeId: string): PendingInteraction[] {
+    const out: PendingInteraction[] = [];
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.nativeId === nativeId) {
+        out.push(entry.pending);
+      }
     }
-    this.watching = true;
-    this.refreshBoundedDirWatchers();
-
-    this.fallbackPollTimer = setInterval(() => {
-      void this.runFallbackPoll();
-    }, this.fallbackPollMs);
-    this.fallbackPollTimer.unref();
+    return out;
   }
 
+  async sendMessage(
+    nativeId: string,
+    input: SendMessageInput,
+  ): Promise<SendMessageResult> {
+    const text = input.text.trim();
+    if (!text) {
+      throw new AgentControlError(
+        "unsupported",
+        "Message text cannot be empty",
+      );
+    }
+
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    const runtime = await this.ensureThreadRuntime(nativeId);
+    this.clearIdleTimer(runtime);
+
+    // Ensure the JSONL tailer is initialized so newly written events stream promptly.
+    void this.ensureActiveTail(nativeId);
+
+    const mode = input.mode ?? "auto";
+    const wireInput = [{ type: "text", text }];
+
+    if (runtime.activeTurnId && mode !== "start") {
+      try {
+        const res = asRecord(
+          await runtime.client.request("turn/steer", {
+            threadId: nativeId,
+            expectedTurnId: runtime.activeTurnId,
+            input: wireInput,
+          }),
+        );
+        const turnId = asString(res?.turnId) ?? runtime.activeTurnId;
+        runtime.status = "running";
+        runtime.activeTurnId = turnId;
+        void this.emitSessionUpdateForThread(nativeId);
+        return { action: "steered", turnId };
+      } catch (error) {
+        if (isUnsupportedMethodError(error)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Installed Codex CLI does not support turn/steer",
+          );
+        }
+        if (mode === "steer" || !isTurnNotRunningError(error)) {
+          throw this.translateRpcError(error);
+        }
+        // Turn ended just before steer arrived; fall through to turn/start in auto mode.
+        runtime.activeTurnId = undefined;
+      }
+    }
+
+    if (mode === "steer" && !runtime.activeTurnId) {
+      throw new AgentControlError(
+        "turn_not_running",
+        "No active turn to steer",
+      );
+    }
+
+    try {
+      const res = asRecord(
+        await runtime.client.request("turn/start", {
+          threadId: nativeId,
+          input: wireInput,
+        }),
+      );
+      const turnRec = asRecord(res?.turn);
+      const turnId = asString(turnRec?.id) ?? asString(res?.turnId);
+      runtime.status = "running";
+      if (turnId) {
+        runtime.activeTurnId = turnId;
+      }
+      void this.emitSessionUpdateForThread(nativeId);
+      return { action: "started", ...(turnId ? { turnId } : {}) };
+    } catch (error) {
+      if (!runtime.activeTurnId) {
+        runtime.status = "idle";
+      }
+      this.scheduleIdleRelease(runtime);
+      throw this.translateRpcError(error);
+    }
+  }
+
+  async interruptTurn(nativeId: string): Promise<void> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    let runtime = this.runtimes.get(nativeId);
+    if (!runtime || !runtime.client.isOpen) {
+      const inflight = this.pendingRuntimes.get(nativeId);
+      if (inflight) {
+        runtime = await inflight.catch(() => undefined);
+      }
+    }
+    if (!runtime || !runtime.client.isOpen) {
+      // If the thread is already loaded in the shared local daemon (e.g. started
+      // from Codex TUI), attach on demand so Stop works without a prior send.
+      runtime = await this.tryAttachDaemonThread(nativeId);
+    }
+    if (!runtime || !runtime.client.isOpen) {
+      throw new AgentControlError(
+        "turn_not_running",
+        "No active Codex turn controlled by Agent Maestro",
+      );
+    }
+    let turnId = runtime.activeTurnId;
+    if (!turnId && runtime.status === "running") {
+      turnId = await this.backfillActiveTurnId(runtime.client, nativeId);
+      if (turnId) {
+        runtime.activeTurnId = turnId;
+      }
+    }
+    if (!turnId) {
+      throw new AgentControlError(
+        "turn_not_running",
+        "No active turn ID available to interrupt",
+      );
+    }
+
+    try {
+      await runtime.client.request("turn/interrupt", {
+        threadId: nativeId,
+        turnId,
+      });
+    } catch (error) {
+      if (isTurnNotRunningError(error)) {
+        throw new AgentControlError("turn_not_running", "Turn is not running");
+      }
+      throw this.translateRpcError(error);
+    }
+  }
+
+  async respondInteraction(
+    nativeId: string,
+    requestId: string,
+    reply: InteractionReply,
+  ): Promise<void> {
+    const entry = this.pendingInteractions.get(requestId);
+    if (!entry || entry.nativeId !== nativeId) {
+      throw new AgentControlError(
+        "interaction_not_found",
+        "Pending interaction not found or already resolved",
+      );
+    }
+
+    if (!entry.client.isOpen) {
+      this.pendingInteractions.delete(requestId);
+      this.emitInteractionResolved(nativeId, requestId, "expired");
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex app-server runtime is no longer connected",
+      );
+    }
+
+    let wireResult: Record<string, unknown>;
+    let outcome: InteractionOutcome;
+
+    if (entry.pending.kind === "user_input") {
+      if (reply.kind !== "user_input") {
+        throw new AgentControlError(
+          "unsupported",
+          "Expected user_input reply for question request",
+        );
+      }
+      const answers: Record<string, { answers: string[] }> = {};
+      for (const [qId, values] of Object.entries(reply.answers)) {
+        answers[qId] = { answers: values };
+      }
+      wireResult = { answers };
+      outcome = "answered";
+    } else {
+      if (reply.kind !== "approval") {
+        throw new AgentControlError(
+          "unsupported",
+          "Expected approval reply for approval request",
+        );
+      }
+      wireResult = { decision: mapApprovalDecisionToWire(reply.decision) };
+      outcome = mapApprovalDecisionToOutcome(reply.decision);
+    }
+
+    try {
+      entry.client.respond(entry.rpcId, wireResult);
+    } catch (error) {
+      this.pendingInteractions.delete(requestId);
+      this.emitInteractionResolved(nativeId, requestId, "expired");
+      throw new AgentControlError(
+        "runtime_unavailable",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+
+    this.pendingInteractions.delete(requestId);
+    this.emitInteractionResolved(nativeId, requestId, outcome);
+
+    const runtime = this.runtimes.get(nativeId);
+    if (runtime) {
+      if (
+        runtime.status === "idle" &&
+        this.getPendingInteractions(nativeId).length === 0
+      ) {
+        this.scheduleIdleRelease(runtime);
+      }
+    }
+    void this.emitSessionUpdateForThread(nativeId);
+  }
+
+  /**
+   * Stops file watchers only. Intentionally does NOT close active managed or
+   * attached app-server runtimes so in-flight turns and pending approvals stay
+   * alive even when all browser tabs close temporarily.
+   */
   stopWatching(): void {
     this.watching = false;
     this.onSessionCb = undefined;
@@ -1299,6 +1809,744 @@ export class CodexDriver implements AgentDriver {
     this.activeTails.clear();
     this.viewedNativeIds.clear();
     this.watchedDayKey = "";
+  }
+
+  /** Terminates all managed and proxy app-server clients on server shutdown. */
+  dispose(): void {
+    this.disposed = true;
+    this.stopWatching();
+
+    for (const runtime of Array.from(this.runtimes.values())) {
+      this.clearIdleTimer(runtime);
+      if (runtime.mode === "managed") {
+        runtime.client.close();
+      }
+    }
+    this.runtimes.clear();
+    this.pendingRuntimes.clear();
+
+    if (this.daemonClient) {
+      this.daemonClient.close();
+      this.daemonClient = undefined;
+    }
+    this.daemonConnectPromise = undefined;
+
+    this.pendingInteractions.clear();
+    this.lockStates.clear();
+  }
+
+  private ensureThreadRuntime(nativeId: string): Promise<ThreadRuntimeState> {
+    if (this.disposed) {
+      return Promise.reject(
+        new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+        ),
+      );
+    }
+    const existing = this.runtimes.get(nativeId);
+    if (existing && existing.client.isOpen) {
+      return Promise.resolve(existing);
+    }
+    if (existing) {
+      this.runtimes.delete(nativeId);
+    }
+
+    const inflight = this.pendingRuntimes.get(nativeId);
+    if (inflight) {
+      return inflight;
+    }
+
+    const acquisition = this.acquireThreadRuntime(nativeId).finally(() => {
+      if (this.pendingRuntimes.get(nativeId) === acquisition) {
+        this.pendingRuntimes.delete(nativeId);
+      }
+    });
+    this.pendingRuntimes.set(nativeId, acquisition);
+    return acquisition;
+  }
+
+  private async acquireThreadRuntime(
+    nativeId: string,
+  ): Promise<ThreadRuntimeState> {
+    // Mode A (attached): only use the shared daemon if this thread is ALREADY
+    // loaded in the daemon's `thread/loaded/list`. Never load an unloaded idle
+    // thread into a persistent daemon (which would hold its writer lock forever).
+    const attached = await this.tryAttachDaemonThread(nativeId);
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    if (attached) {
+      this.lockStates.delete(nativeId);
+      return attached;
+    }
+
+    // Mode B (managed): spawn a short-lived `codex app-server --stdio` for this thread.
+    const connSeq = this.nextConnSeq++;
+    const codexHome = this.getCodexHome();
+    const client = this.createClientFn({
+      mode: "managed",
+      codexHome,
+      codexCommand: this.codexCommand,
+      onNotification: (method, params) =>
+        this.handleRuntimeNotification(client, method, params),
+      onServerRequest: (req) =>
+        this.handleRuntimeServerRequest(client, connSeq, nativeId, req),
+      onClose: (reason) => this.handleClientClosed(client, reason),
+    });
+
+    try {
+      await client.connect();
+    } catch (error) {
+      client.close();
+      throw new AgentControlError(
+        "runtime_unavailable",
+        error instanceof Error
+          ? error.message
+          : "Failed to start codex app-server",
+      );
+    }
+
+    if (this.disposed) {
+      client.close();
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+
+    let resumeRes: unknown;
+    try {
+      resumeRes = await this.resumeThread(client, nativeId);
+    } catch (error) {
+      client.close();
+      if (isActiveWriterError(error)) {
+        this.lockStates.set(nativeId, {
+          state: "busy",
+          reason: BUSY_LOCK_REASON,
+        });
+        void this.emitSessionUpdateForThread(nativeId);
+        throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+      }
+      throw this.translateRpcError(error);
+    }
+
+    if (this.disposed) {
+      client.close();
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+
+    this.lockStates.delete(nativeId);
+    const runtime: ThreadRuntimeState = {
+      nativeId,
+      mode: "managed",
+      client,
+      connSeq,
+      status: this.extractInitialRuntimeStatus(resumeRes),
+      fileChangePathsByItemId: new Map(),
+    };
+    this.runtimes.set(nativeId, runtime);
+    void this.emitSessionUpdateForThread(nativeId);
+    return runtime;
+  }
+
+  private async ensureDaemonClient(
+    codexHome: string,
+  ): Promise<CodexAppServerClient | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    if (this.daemonClient?.isOpen) {
+      return this.daemonClient;
+    }
+    if (this.daemonConnectPromise) {
+      return this.daemonConnectPromise;
+    }
+
+    const connectTask = (async (): Promise<
+      CodexAppServerClient | undefined
+    > => {
+      const connSeq = this.nextConnSeq++;
+      const proxy = this.createClientFn({
+        mode: "daemon",
+        codexHome,
+        socketPath: getCodexDaemonSocketPath(codexHome),
+        codexCommand: this.codexCommand,
+        onNotification: (method, params) =>
+          this.handleRuntimeNotification(proxy, method, params),
+        onServerRequest: (req) =>
+          this.handleRuntimeServerRequest(proxy, connSeq, undefined, req),
+        onClose: (reason) => this.handleClientClosed(proxy, reason),
+      });
+      try {
+        await proxy.connect();
+        if (this.disposed) {
+          proxy.close();
+          return undefined;
+        }
+        this.daemonClient = proxy;
+        this.daemonConnSeq = connSeq;
+        return proxy;
+      } catch (error) {
+        logger.debug("Shared Codex daemon connect failed:", error);
+        proxy.close();
+        return undefined;
+      }
+    })().finally(() => {
+      if (this.daemonConnectPromise === connectTask) {
+        this.daemonConnectPromise = undefined;
+      }
+    });
+
+    this.daemonConnectPromise = connectTask;
+    return connectTask;
+  }
+
+  private async tryAttachDaemonThread(
+    nativeId: string,
+  ): Promise<ThreadRuntimeState | undefined> {
+    if (this.disposed) {
+      return undefined;
+    }
+    const existing = this.runtimes.get(nativeId);
+    if (existing && existing.client.isOpen) {
+      return existing;
+    }
+
+    const codexHome = this.getCodexHome();
+    const hasSocket = await this.checkDaemonSocketFn(codexHome);
+    if (!hasSocket) {
+      return undefined;
+    }
+
+    const client = await this.ensureDaemonClient(codexHome);
+    if (!client) {
+      return undefined;
+    }
+
+    try {
+      const loaded = asRecord(await client.request("thread/loaded/list", {}));
+      const ids = Array.isArray(loaded?.data)
+        ? loaded.data.filter((x): x is string => typeof x === "string")
+        : [];
+      if (!ids.includes(nativeId)) {
+        return undefined;
+      }
+
+      const resumeRes = await this.resumeThread(client, nativeId);
+      const status = this.extractInitialRuntimeStatus(resumeRes);
+      let activeTurnId: string | undefined;
+
+      if (status === "running") {
+        activeTurnId = await this.backfillActiveTurnId(client, nativeId);
+      }
+
+      if (this.disposed || !client.isOpen) {
+        return undefined;
+      }
+
+      const runtime: ThreadRuntimeState = {
+        nativeId,
+        mode: "attached",
+        client,
+        connSeq: this.daemonConnSeq,
+        status,
+        ...(activeTurnId ? { activeTurnId } : {}),
+        fileChangePathsByItemId: new Map(),
+      };
+      this.runtimes.set(nativeId, runtime);
+      void this.emitSessionUpdateForThread(nativeId);
+      return runtime;
+    } catch (error) {
+      logger.debug(
+        `Unable to attach to daemon thread ${nativeId}, falling back to managed:`,
+        error,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Calls `thread/resume` without overriding approval/sandbox policy.
+   * Falls back to omitting `excludeTurns` ONLY on JSON-RPC `-32602` invalid params
+   * so writer-lock errors (`-32600`) are never retried.
+   */
+  private async resumeThread(
+    client: CodexAppServerClient,
+    nativeId: string,
+  ): Promise<unknown> {
+    try {
+      return await client.request("thread/resume", {
+        threadId: nativeId,
+        excludeTurns: true,
+      });
+    } catch (error) {
+      if (
+        error instanceof CodexRpcError &&
+        error.code === JSON_RPC_ERROR_INVALID_PARAMS
+      ) {
+        return client.request("thread/resume", { threadId: nativeId });
+      }
+      throw error;
+    }
+  }
+
+  private extractInitialRuntimeStatus(resumeRes: unknown): SessionStatus {
+    const rec = asRecord(resumeRes);
+    const thread = asRecord(rec?.thread);
+    const statusObj = asRecord(thread?.status);
+    const statusType = asString(statusObj?.type);
+    if (statusType === "active") {
+      return "running";
+    }
+    if (statusType === "systemError") {
+      return "error";
+    }
+    return "idle";
+  }
+
+  private async backfillActiveTurnId(
+    client: CodexAppServerClient,
+    nativeId: string,
+  ): Promise<string | undefined> {
+    try {
+      const turnsRes = asRecord(
+        await client.request("thread/turns/list", {
+          threadId: nativeId,
+          limit: 1,
+          sortDirection: "desc",
+        }),
+      );
+      const data = Array.isArray(turnsRes?.data) ? turnsRes.data : [];
+      for (const item of data) {
+        const turn = asRecord(item);
+        if (asString(turn?.status) === "inProgress") {
+          const id = asString(turn?.id);
+          if (id) {
+            return id;
+          }
+        }
+      }
+      const latestStatus =
+        asString(asRecord(data[0])?.status) ??
+        (data.length === 0 ? "empty" : "unknown");
+      logger.debug(
+        `No inProgress turn found in thread/turns/list for ${nativeId} (latest=${latestStatus})`,
+      );
+    } catch (error) {
+      logger.debug(
+        `Failed to backfill activeTurnId via thread/turns/list for ${nativeId}:`,
+        error,
+      );
+    }
+    return undefined;
+  }
+
+  private handleRuntimeNotification(
+    client: CodexAppServerClient,
+    method: string,
+    params: unknown,
+  ): void {
+    const rec = asRecord(params);
+    if (!rec) {
+      return;
+    }
+    const threadId = asString(rec.threadId);
+    if (!threadId) {
+      return;
+    }
+    const runtime = this.runtimes.get(threadId);
+    if (!runtime || runtime.client !== client) {
+      return;
+    }
+
+    const notificationTurnId = asString(rec.turnId);
+    if (
+      notificationTurnId &&
+      !runtime.activeTurnId &&
+      runtime.status === "running" &&
+      (method === "item/started" ||
+        method === "item/fileChange/patchUpdated" ||
+        method === "item/completed")
+    ) {
+      runtime.activeTurnId = notificationTurnId;
+    }
+
+    switch (method) {
+      case "turn/started": {
+        const turn = asRecord(rec.turn);
+        const turnId = asString(turn?.id) ?? notificationTurnId;
+        if (turnId) {
+          runtime.activeTurnId = turnId;
+        }
+        runtime.status = "running";
+        this.clearIdleTimer(runtime);
+        void this.emitSessionUpdateForThread(threadId);
+        break;
+      }
+
+      case "turn/completed": {
+        const turn = asRecord(rec.turn);
+        const turnStatus = asString(turn?.status);
+        runtime.activeTurnId = undefined;
+        runtime.status = turnStatus === "failed" ? "error" : "idle";
+        runtime.fileChangePathsByItemId.clear();
+        if (this.getPendingInteractions(threadId).length === 0) {
+          this.scheduleIdleRelease(runtime);
+        }
+        this.triggerImmediateTailPoll(threadId);
+        void this.emitSessionUpdateForThread(threadId);
+        break;
+      }
+
+      case "thread/status/changed": {
+        const statusObj = asRecord(rec.status);
+        const type = asString(statusObj?.type);
+        if (type === "active") {
+          runtime.status = "running";
+          this.clearIdleTimer(runtime);
+        } else if (type === "idle" || type === "notLoaded") {
+          runtime.status = "idle";
+          runtime.activeTurnId = undefined;
+          if (this.getPendingInteractions(threadId).length === 0) {
+            this.scheduleIdleRelease(runtime);
+          }
+        } else if (type === "systemError") {
+          runtime.status = "error";
+          runtime.activeTurnId = undefined;
+          if (this.getPendingInteractions(threadId).length === 0) {
+            this.scheduleIdleRelease(runtime);
+          }
+        }
+        void this.emitSessionUpdateForThread(threadId);
+        break;
+      }
+
+      case "item/started": {
+        const item = asRecord(rec.item);
+        const itemId = asString(item?.id);
+        const itemType = asString(item?.type)?.toLowerCase();
+        if (itemId && itemType === "filechange") {
+          const paths = extractFilePathsFromChanges(item?.changes);
+          if (paths.length > 0) {
+            runtime.fileChangePathsByItemId.set(itemId, paths);
+          }
+        }
+        break;
+      }
+
+      case "item/fileChange/patchUpdated": {
+        const itemId = asString(rec.itemId);
+        if (itemId) {
+          const paths = extractFilePathsFromChanges(rec.changes);
+          if (paths.length > 0) {
+            runtime.fileChangePathsByItemId.set(itemId, paths);
+          }
+        }
+        break;
+      }
+
+      case "item/completed": {
+        this.triggerImmediateTailPoll(threadId);
+        break;
+      }
+
+      case "serverRequest/resolved": {
+        const resolvedRpcId = rec.requestId;
+        if (
+          typeof resolvedRpcId === "string" ||
+          typeof resolvedRpcId === "number"
+        ) {
+          for (const [reqId, entry] of this.pendingInteractions) {
+            if (
+              entry.client === client &&
+              entry.nativeId === threadId &&
+              entry.rpcId === resolvedRpcId
+            ) {
+              this.pendingInteractions.delete(reqId);
+              this.emitInteractionResolved(
+                threadId,
+                reqId,
+                "resolved_elsewhere",
+              );
+              if (
+                runtime.status !== "running" &&
+                this.getPendingInteractions(threadId).length === 0
+              ) {
+                this.scheduleIdleRelease(runtime);
+              }
+              void this.emitSessionUpdateForThread(threadId);
+              break;
+            }
+          }
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private handleRuntimeServerRequest(
+    client: CodexAppServerClient,
+    connSeq: number,
+    defaultNativeId: string | undefined,
+    req: CodexServerRequestMessage,
+  ): void {
+    const rec = asRecord(req.params);
+    const nativeId = asString(rec?.threadId) ?? defaultNativeId;
+
+    if (
+      !nativeId ||
+      (req.method !== "item/commandExecution/requestApproval" &&
+        req.method !== "item/fileChange/requestApproval" &&
+        req.method !== "item/tool/requestUserInput")
+    ) {
+      logger.warn(
+        `Unsupported Codex server request "${req.method}" (id=${String(req.id)}); replying with JSON-RPC error`,
+      );
+      client.respondError(
+        req.id,
+        JSON_RPC_ERROR_METHOD_NOT_FOUND,
+        `Agent Maestro Podium does not support server request: ${req.method}`,
+      );
+      return;
+    }
+
+    const runtime = this.runtimes.get(nativeId);
+    const turnId = asString(rec?.turnId);
+    if (runtime) {
+      this.clearIdleTimer(runtime);
+      if (turnId && !runtime.activeTurnId) {
+        runtime.activeTurnId = turnId;
+      }
+    }
+
+    const requestId = `${nativeId}:${connSeq}:${String(req.id)}`;
+    const sessionId = makeSessionId("codex", nativeId);
+    const ts = new Date(this.now()).toISOString();
+
+    let pending: PendingInteraction;
+
+    if (req.method === "item/commandExecution/requestApproval") {
+      const command = asString(rec?.command);
+      const cwd = asString(rec?.cwd);
+      const reason = asString(rec?.reason);
+      const kindFlag = asString(rec?.kind);
+      // Human checkpoints only permit accept / decline / cancel (no session grant).
+      const actions: ApprovalAction[] =
+        kindFlag === "humanCommand"
+          ? ["accept", "decline", "cancel"]
+          : ["accept", "accept_session", "decline", "cancel"];
+
+      pending = {
+        requestId,
+        sessionId,
+        ...(turnId ? { turnId } : {}),
+        ts,
+        kind: "command_approval",
+        title: "Approve command execution",
+        ...(command ? { command } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(reason ? { reason } : {}),
+        actions,
+      };
+    } else if (req.method === "item/fileChange/requestApproval") {
+      const itemId = asString(rec?.itemId);
+      const reason = asString(rec?.reason);
+      const grantRoot = asString(rec?.grantRoot);
+      const cachedPaths = itemId
+        ? runtime?.fileChangePathsByItemId.get(itemId)
+        : undefined;
+      const detail = cachedPaths?.length
+        ? cachedPaths.join("\n")
+        : grantRoot
+          ? `Directory: ${grantRoot}`
+          : undefined;
+
+      pending = {
+        requestId,
+        sessionId,
+        ...(turnId ? { turnId } : {}),
+        ts,
+        kind: "file_change_approval",
+        title: "Approve file changes",
+        ...(detail ? { detail } : {}),
+        ...(reason ? { reason } : {}),
+        actions: ["accept", "accept_session", "decline", "cancel"],
+      };
+    } else {
+      const questions = parseUserInputQuestions(rec?.questions);
+      pending = {
+        requestId,
+        sessionId,
+        ...(turnId ? { turnId } : {}),
+        ts,
+        kind: "user_input",
+        title: questions[0]?.header || "Input requested",
+        questions,
+      };
+    }
+
+    this.pendingInteractions.set(requestId, {
+      pending,
+      nativeId,
+      client,
+      rpcId: req.id,
+      method: req.method,
+    });
+
+    this.onEventCb?.(nativeId, {
+      kind: "interaction_request",
+      interaction: pending,
+    });
+    void this.emitSessionUpdateForThread(nativeId);
+  }
+
+  private handleClientClosed(
+    client: CodexAppServerClient,
+    reason?: string,
+  ): void {
+    logger.debug(`Codex app-server client closed (${reason ?? "normal"})`);
+
+    if (this.daemonClient === client) {
+      this.daemonClient = undefined;
+    }
+
+    const affectedThreads = new Set<string>();
+    for (const [nativeId, runtime] of this.runtimes) {
+      if (runtime.client === client) {
+        this.clearIdleTimer(runtime);
+        this.runtimes.delete(nativeId);
+        affectedThreads.add(nativeId);
+      }
+    }
+
+    for (const [reqId, entry] of Array.from(
+      this.pendingInteractions.entries(),
+    )) {
+      if (entry.client === client) {
+        this.pendingInteractions.delete(reqId);
+        this.emitInteractionResolved(entry.nativeId, reqId, "expired");
+        affectedThreads.add(entry.nativeId);
+      }
+    }
+
+    for (const nativeId of affectedThreads) {
+      void this.emitSessionUpdateForThread(nativeId);
+    }
+  }
+
+  private emitInteractionResolved(
+    nativeId: string,
+    requestId: string,
+    outcome: InteractionOutcome,
+  ): void {
+    this.onEventCb?.(nativeId, {
+      kind: "interaction_resolved",
+      resolution: {
+        requestId,
+        sessionId: makeSessionId("codex", nativeId),
+        outcome,
+      },
+    });
+  }
+
+  private triggerImmediateTailPoll(nativeId: string): void {
+    const active = this.activeTails.get(nativeId);
+    if (active) {
+      void this.pollActiveTail(active, true);
+    }
+  }
+
+  private clearIdleTimer(runtime: ThreadRuntimeState): void {
+    if (runtime.idleTimer) {
+      clearTimeout(runtime.idleTimer);
+      runtime.idleTimer = undefined;
+    }
+  }
+
+  private scheduleIdleRelease(runtime: ThreadRuntimeState): void {
+    if (runtime.mode !== "managed") {
+      return;
+    }
+    this.clearIdleTimer(runtime);
+    const release = () => {
+      runtime.idleTimer = undefined;
+      if (
+        runtime.status === "running" ||
+        this.getPendingInteractions(runtime.nativeId).length > 0
+      ) {
+        return;
+      }
+      logger.debug(
+        `Releasing idle managed Codex app-server for thread ${runtime.nativeId}`,
+      );
+      this.runtimes.delete(runtime.nativeId);
+      runtime.client.close();
+      void this.emitSessionUpdateForThread(runtime.nativeId);
+    };
+
+    if (this.managedIdleTimeoutMs <= 0) {
+      release();
+      return;
+    }
+
+    runtime.idleTimer = setTimeout(release, this.managedIdleTimeoutMs);
+    runtime.idleTimer.unref();
+  }
+
+  private translateRpcError(error: unknown): AgentControlError {
+    if (error instanceof AgentControlError) {
+      return error;
+    }
+    if (isActiveWriterError(error)) {
+      return new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+    if (isUnsupportedMethodError(error)) {
+      return new AgentControlError(
+        "unsupported",
+        error instanceof Error ? error.message : "Unsupported operation",
+      );
+    }
+    return new AgentControlError(
+      "runtime_unavailable",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+
+  watchSession(nativeId: string): void {
+    this.viewedNativeIds.add(nativeId);
+    void this.ensureActiveTail(nativeId);
+  }
+
+  unwatchSession(nativeId: string): void {
+    this.viewedNativeIds.delete(nativeId);
+  }
+
+  startWatching(
+    onSession: (delta: SessionDelta) => void,
+    onEvent: (nativeId: string, event: SessionStreamEvent) => void,
+  ): void {
+    this.onSessionCb = onSession;
+    this.onEventCb = onEvent;
+    if (this.watching) {
+      return;
+    }
+    this.watching = true;
+    this.refreshBoundedDirWatchers();
+
+    this.fallbackPollTimer = setInterval(() => {
+      void this.runFallbackPoll();
+    }, this.fallbackPollMs);
+    this.fallbackPollTimer.unref();
   }
 
   /**
@@ -1381,7 +2629,7 @@ export class CodexDriver implements AgentDriver {
         source: meta.source,
         controlMode: "discovered",
         status: inferSessionStatus(meta.lastTurnSignal, stat.mtimeMs, nowMs),
-        capabilities: { ...PHASE1_CODEX_CAPABILITIES },
+        capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
         createdAt: meta.createdAt,
         updatedAt: new Date(stat.mtimeMs).toISOString(),
       };
@@ -1543,10 +2791,11 @@ export class CodexDriver implements AgentDriver {
             prevSession.title !== nextSession.title ||
             prevSession.updatedAt !== nextSession.updatedAt
           ) {
+            const decorated = this.decorateSession(nextSession);
             this.onSessionCb?.({
               type: "session_upsert",
-              sessionId: nextSession.id,
-              session: nextSession,
+              sessionId: decorated.id,
+              session: decorated,
             });
           }
         }
@@ -1721,10 +2970,11 @@ export class CodexDriver implements AgentDriver {
       return;
     }
 
+    const decorated = this.decorateSession(indexed.session);
     this.onSessionCb?.({
       type: "session_upsert",
-      sessionId: indexed.session.id,
-      session: indexed.session,
+      sessionId: decorated.id,
+      session: decorated,
     });
   }
 

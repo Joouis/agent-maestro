@@ -1,0 +1,326 @@
+import {
+  FilePenLine,
+  HelpCircle,
+  Loader2,
+  ShieldAlert,
+  Terminal,
+} from "lucide-react";
+import { useState } from "react";
+
+import type {
+  ApprovalAction,
+  InteractionQuestion,
+  InteractionReply,
+  PendingInteraction,
+} from "../types";
+
+interface InteractionCardProps {
+  interaction: PendingInteraction;
+  onRespond: (requestId: string, reply: InteractionReply) => Promise<void>;
+}
+
+const APPROVAL_META: Record<
+  ApprovalAction,
+  { label: string; className: string }
+> = {
+  accept: {
+    label: "Accept",
+    className:
+      "bg-emerald-600 text-white hover:bg-emerald-700 dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400",
+  },
+  accept_session: {
+    label: "Accept for session",
+    className:
+      "border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60",
+  },
+  decline: {
+    label: "Decline",
+    className:
+      "border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800",
+  },
+  cancel: {
+    label: "Cancel",
+    className:
+      "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300 dark:hover:bg-red-900/50",
+  },
+};
+
+function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
+  const [submitting, setSubmitting] = useState<ApprovalAction | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const actions: ApprovalAction[] =
+    interaction.actions && interaction.actions.length > 0
+      ? interaction.actions
+      : ["accept", "accept_session", "decline", "cancel"];
+
+  const handleDecision = async (decision: ApprovalAction) => {
+    setSubmitting(decision);
+    setError(null);
+    try {
+      await onRespond(interaction.requestId, { kind: "approval", decision });
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to submit decision",
+      );
+      setSubmitting(null);
+    }
+  };
+
+  const isCommand = interaction.kind === "command_approval";
+  const Icon = isCommand ? Terminal : FilePenLine;
+
+  return (
+    <div
+      role="region"
+      aria-label={interaction.title}
+      className="rounded-xl border border-amber-300 bg-amber-50/95 p-3 shadow-xs dark:border-amber-800/80 dark:bg-amber-950/50"
+    >
+      <div className="flex items-start gap-2.5">
+        <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-200/80 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
+          <Icon className="h-3.5 w-3.5" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-950 dark:text-amber-100">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>{interaction.title}</span>
+          </div>
+
+          {interaction.reason && (
+            <p className="mt-1 text-xs leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+              {interaction.reason}
+            </p>
+          )}
+
+          {interaction.command && (
+            <pre className="mt-2 max-h-32 overflow-auto rounded-lg bg-zinc-900 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-zinc-100 dark:bg-black/70">
+              {interaction.command}
+            </pre>
+          )}
+
+          {interaction.cwd && (
+            <p className="mt-1 truncate font-mono text-[11px] text-amber-800/80 dark:text-amber-300/80">
+              cwd: {interaction.cwd}
+            </p>
+          )}
+
+          {interaction.detail && (
+            <pre className="mt-2 max-h-32 overflow-auto rounded-lg border border-amber-200/80 bg-white/80 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-zinc-800 dark:border-amber-900/60 dark:bg-zinc-900/80 dark:text-zinc-200">
+              {interaction.detail}
+            </pre>
+          )}
+
+          {error && (
+            <p className="mt-2 text-xs text-red-700 dark:text-red-300">
+              {error}
+            </p>
+          )}
+
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            {actions.map((action) => {
+              const meta = APPROVAL_META[action];
+              const isBusy = submitting !== null;
+              return (
+                <button
+                  key={action}
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleDecision(action)}
+                  className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${meta.className}`}
+                >
+                  {submitting === action && (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  )}
+                  {meta.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function QuestionBlock({
+  question,
+  selectedOption,
+  customText,
+  disabled,
+  onSelectOption,
+  onChangeCustom,
+}: {
+  question: InteractionQuestion;
+  selectedOption: string;
+  customText: string;
+  disabled: boolean;
+  onSelectOption: (value: string) => void;
+  onChangeCustom: (value: string) => void;
+}) {
+  const showCustom =
+    question.allowCustomAnswer !== false || question.options.length === 0;
+
+  return (
+    <div className="space-y-1.5">
+      {question.header && (
+        <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300">
+          {question.header}
+        </div>
+      )}
+      <p className="text-xs font-medium text-amber-950 dark:text-amber-100">
+        {question.question}
+      </p>
+
+      {question.options.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {question.options.map((opt) => {
+            const active = selectedOption === opt.id && !customText.trim();
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={disabled}
+                onClick={() => {
+                  onSelectOption(opt.id);
+                  onChangeCustom("");
+                }}
+                className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition disabled:opacity-60 ${
+                  active
+                    ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
+                    : "border-amber-300 bg-white text-zinc-800 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-amber-900/40"
+                }`}
+              >
+                <div className="font-medium">{opt.label}</div>
+                {opt.description && (
+                  <div
+                    className={`mt-0.5 text-[11px] ${
+                      active
+                        ? "text-zinc-300 dark:text-zinc-600"
+                        : "text-zinc-500 dark:text-zinc-400"
+                    }`}
+                  >
+                    {opt.description}
+                  </div>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {showCustom && (
+        <input
+          type={question.isSecret ? "password" : "text"}
+          value={customText}
+          disabled={disabled}
+          onChange={(e) => onChangeCustom(e.target.value)}
+          placeholder={
+            question.options.length > 0
+              ? "Or type a custom answer..."
+              : "Type your answer..."
+          }
+          className="w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-zinc-500 dark:border-amber-800 dark:bg-zinc-900 dark:text-zinc-100 dark:focus:border-zinc-400"
+        />
+      )}
+    </div>
+  );
+}
+
+function UserInputCard({ interaction, onRespond }: InteractionCardProps) {
+  const questions = interaction.questions ?? [];
+  const [selectedByQ, setSelectedByQ] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const q of questions) {
+      if (q.options.length > 0) {
+        initial[q.id] = q.options[0].id;
+      }
+    }
+    return initial;
+  });
+  const [customByQ, setCustomByQ] = useState<Record<string, string>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const canSubmit = questions.every((q) => {
+    const custom = (customByQ[q.id] ?? "").trim();
+    const selected = (selectedByQ[q.id] ?? "").trim();
+    return Boolean(custom || selected);
+  });
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSubmit || submitting) {
+      return;
+    }
+    const answers: Record<string, string[]> = {};
+    for (const q of questions) {
+      const custom = (customByQ[q.id] ?? "").trim();
+      const value = custom || (selectedByQ[q.id] ?? "").trim();
+      answers[q.id] = value ? [value] : [];
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onRespond(interaction.requestId, { kind: "user_input", answers });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to submit answer");
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      className="rounded-xl border border-amber-300 bg-amber-50/95 p-3 shadow-xs dark:border-amber-800/80 dark:bg-amber-950/50"
+    >
+      <div className="flex items-start gap-2.5">
+        <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-200/80 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
+          <HelpCircle className="h-3.5 w-3.5" />
+        </div>
+        <div className="min-w-0 flex-1 space-y-3">
+          {questions.map((q) => (
+            <QuestionBlock
+              key={q.id}
+              question={q}
+              selectedOption={selectedByQ[q.id] ?? ""}
+              customText={customByQ[q.id] ?? ""}
+              disabled={submitting}
+              onSelectOption={(val) =>
+                setSelectedByQ((prev) => ({ ...prev, [q.id]: val }))
+              }
+              onChangeCustom={(val) =>
+                setCustomByQ((prev) => ({ ...prev, [q.id]: val }))
+              }
+            />
+          ))}
+
+          {error && (
+            <p className="text-xs text-red-700 dark:text-red-300">{error}</p>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={!canSubmit || submitting}
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+            >
+              {submitting && <Loader2 className="h-3 w-3 animate-spin" />}
+              Submit
+            </button>
+          </div>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+export function InteractionCard({
+  interaction,
+  onRespond,
+}: InteractionCardProps) {
+  if (interaction.kind === "user_input") {
+    return <UserInputCard interaction={interaction} onRespond={onRespond} />;
+  }
+  return <ApprovalCard interaction={interaction} onRespond={onRespond} />;
+}

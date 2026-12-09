@@ -26,6 +26,93 @@ export type SessionControlMode = "discovered" | "attached" | "managed";
 export type SessionStatus =
   "idle" | "running" | "waiting_approval" | "waiting_question" | "error";
 
+export type SessionLockState = "available" | "busy";
+
+export type InteractionKind =
+  "command_approval" | "file_change_approval" | "user_input";
+
+export type ApprovalAction = "accept" | "accept_session" | "decline" | "cancel";
+
+export interface InteractionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface InteractionQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: InteractionOption[];
+  allowCustomAnswer?: boolean;
+  isSecret?: boolean;
+}
+
+export interface PendingInteraction {
+  /** Globally unique across child processes/threads (e.g. `${nativeId}:${connSeq}:${rpcId}`). */
+  requestId: string;
+  sessionId: string;
+  turnId?: string;
+  ts: string;
+  kind: InteractionKind;
+  title: string;
+  detail?: string;
+  command?: string;
+  cwd?: string;
+  reason?: string;
+  actions?: ApprovalAction[];
+  questions?: InteractionQuestion[];
+}
+
+export type InteractionOutcome =
+  | "accepted"
+  | "declined"
+  | "cancelled"
+  | "answered"
+  | "resolved_elsewhere"
+  | "expired";
+
+export interface InteractionResolution {
+  requestId: string;
+  sessionId: string;
+  outcome: InteractionOutcome;
+}
+
+export type SendMessageMode = "auto" | "start" | "steer";
+
+export interface SendMessageInput {
+  text: string;
+  /** Default "auto": steer if a turn is currently running, otherwise start a new turn. */
+  mode?: SendMessageMode;
+}
+
+export interface SendMessageResult {
+  action: "started" | "steered";
+  turnId?: string;
+}
+
+export type InteractionReply =
+  | { kind: "approval"; decision: ApprovalAction }
+  | { kind: "user_input"; answers: Record<string, string[]> };
+
+export type AgentControlErrorCode =
+  | "session_not_found"
+  | "unsupported"
+  | "session_busy"
+  | "interaction_not_found"
+  | "turn_not_running"
+  | "runtime_unavailable";
+
+export class AgentControlError extends Error {
+  readonly code: AgentControlErrorCode;
+
+  constructor(code: AgentControlErrorCode, message: string) {
+    super(message);
+    this.name = "AgentControlError";
+    this.code = code;
+  }
+}
+
 export interface UnifiedSession {
   /** Globally unique within AM: `${agentId}:${nativeId}` */
   id: string;
@@ -37,6 +124,9 @@ export interface UnifiedSession {
   controlMode: SessionControlMode;
   status: SessionStatus;
   capabilities: AgentCapabilities;
+  lockState?: SessionLockState;
+  lockReason?: string;
+  pendingInteractions?: PendingInteraction[];
   createdAt: string;
   updatedAt: string;
 }
@@ -120,7 +210,10 @@ export interface SessionDelta {
 }
 
 export type SessionStreamEvent =
-  { kind: "event"; event: UnifiedEvent } | { kind: "reset" };
+  | { kind: "event"; event: UnifiedEvent }
+  | { kind: "reset" }
+  | { kind: "interaction_request"; interaction: PendingInteraction }
+  | { kind: "interaction_resolved"; resolution: InteractionResolution };
 
 export function makeSessionId(agentId: AgentId, nativeId: string): string {
   return `${agentId}:${nativeId}`;

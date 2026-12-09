@@ -1,0 +1,493 @@
+import { OpenAPIHono } from "@hono/zod-openapi";
+import * as assert from "assert";
+import * as fs from "fs/promises";
+import * as os from "os";
+import * as path from "path";
+import * as vscode from "vscode";
+
+import type { AgentDriver } from "../../agents/driver";
+import { SessionHub } from "../../agents/sessionHub";
+import {
+  AgentControlError,
+  type InteractionReply,
+  type PendingInteraction,
+  type SendMessageInput,
+  type SendMessageResult,
+  type SessionStreamEvent,
+  type UnifiedEvent,
+  type UnifiedSession,
+} from "../../agents/types";
+import { ProxyServer } from "../../server/ProxyServer";
+import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
+
+const ADMIN = "admin-key-control-0123456789";
+
+function createControllableHub() {
+  let emitEventCb:
+    ((nativeId: string, ev: SessionStreamEvent) => void) | undefined;
+
+  const events: UnifiedEvent[] = [
+    {
+      seq: 1,
+      ts: "2026-12-09T00:00:01.000Z",
+      type: "user_message",
+      id: "u1",
+      text: "Initial prompt",
+    },
+  ];
+  const pending: PendingInteraction[] = [];
+  const calls = {
+    sentMessages: [] as Array<{ nativeId: string; input: SendMessageInput }>,
+    interrupts: [] as string[],
+    replies: [] as Array<{
+      nativeId: string;
+      requestId: string;
+      reply: InteractionReply;
+    }>,
+    disposed: false,
+  };
+
+  let sendError: Error | undefined;
+  let interruptError: Error | undefined;
+  let replyError: Error | undefined;
+
+  const session: UnifiedSession = {
+    id: "codex:demo",
+    agentId: "codex",
+    nativeId: "demo",
+    title: "Control demo",
+    cwd: "/workspace/demo",
+    source: "cli",
+    controlMode: "discovered",
+    status: "idle",
+    capabilities: {
+      discoverSessions: true,
+      liveTail: true,
+      sendMessage: true,
+      steerTurn: true,
+      approveInteraction: true,
+      interruptTurn: true,
+      forkSession: false,
+    },
+    createdAt: "2026-12-09T00:00:00.000Z",
+    updatedAt: "2026-12-09T00:01:00.000Z",
+  };
+
+  const driver: AgentDriver = {
+    id: "codex",
+    async probe() {
+      return {
+        id: "codex",
+        displayName: "Codex",
+        installed: true,
+        storageReadable: true,
+        sessionCount: 1,
+        capabilities: session.capabilities,
+        warnings: [],
+      };
+    },
+    async listSessions() {
+      return [session];
+    },
+    async getSession(nativeId) {
+      return nativeId === "demo"
+        ? {
+            ...session,
+            ...(pending.length > 0
+              ? { pendingInteractions: [...pending] }
+              : {}),
+          }
+        : undefined;
+    },
+    async getEvents(nativeId, afterSeq = 0) {
+      if (nativeId !== "demo") {
+        return [];
+      }
+      return events.filter((e) => e.seq > afterSeq);
+    },
+    getPendingInteractions(nativeId) {
+      return nativeId === "demo" ? [...pending] : [];
+    },
+    async sendMessage(nativeId, input): Promise<SendMessageResult> {
+      calls.sentMessages.push({ nativeId, input });
+      if (sendError) {
+        throw sendError;
+      }
+      return { action: "started", turnId: "turn_99" };
+    },
+    async interruptTurn(nativeId) {
+      calls.interrupts.push(nativeId);
+      if (interruptError) {
+        throw interruptError;
+      }
+    },
+    async respondInteraction(nativeId, requestId, reply) {
+      calls.replies.push({ nativeId, requestId, reply });
+      if (replyError) {
+        throw replyError;
+      }
+      const idx = pending.findIndex((p) => p.requestId === requestId);
+      if (idx >= 0) {
+        pending.splice(idx, 1);
+      }
+    },
+    startWatching(_onSession, onEvent) {
+      emitEventCb = onEvent;
+    },
+    stopWatching() {
+      emitEventCb = undefined;
+    },
+    dispose() {
+      calls.disposed = true;
+    },
+  };
+
+  return {
+    hub: new SessionHub([driver], { idleGraceMs: 0 }),
+    calls,
+    pending,
+    setSendError(err: Error | undefined) {
+      sendError = err;
+    },
+    setInterruptError(err: Error | undefined) {
+      interruptError = err;
+    },
+    setReplyError(err: Error | undefined) {
+      replyError = err;
+    },
+    emitEvent(ev: SessionStreamEvent) {
+      emitEventCb?.("demo", ev);
+    },
+  };
+}
+
+function createServer(webDistDir: string, hub: SessionHub) {
+  const proxy = new ProxyServer(
+    23333,
+    { extensionPath: process.cwd() } as vscode.ExtensionContext,
+    { webDistDir, sessionHub: hub },
+  );
+  const app = (proxy as unknown as { app: OpenAPIHono }).app;
+  return { proxy, app };
+}
+
+suite(
+  "Podium Phase 2 Control Routes & Cursorless Interaction SSE Test Suite",
+  () => {
+    let webDir: string;
+
+    setup(async () => {
+      webDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-podium-ctrl-web-"));
+      await fs.writeFile(
+        path.join(webDir, "index.html"),
+        "<!doctype html><html><body>Podium</body></html>",
+        "utf8",
+      );
+    });
+
+    teardown(async () => {
+      await fs.rm(webDir, { recursive: true, force: true });
+    });
+
+    test("POST /messages, /interrupt, /interactions validate payloads, require admin auth, and map AgentControlError codes", async () => {
+      const { hub, calls, setSendError, setInterruptError, setReplyError } =
+        createControllableHub();
+      const { proxy, app } = createServer(webDir, hub);
+      proxy.setAdminApiKey(ADMIN);
+
+      try {
+        // Unauthenticated POST is rejected with 401.
+        const unauth = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/messages",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: "Hi" }),
+          },
+        );
+        assert.strictEqual(unauth.status, 401);
+
+        // Login via session cookie and verify cookie auth works for control routes.
+        const loginRes = await app.request(
+          "http://localhost:23333/api/v1/auth/session",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ apiKey: ADMIN }),
+          },
+        );
+        assert.strictEqual(loginRes.status, 200);
+        const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+        assert.ok(cookie.startsWith(`${SESSION_COOKIE_NAME}=`));
+
+        // Cross-origin POST with cookie is rejected by Origin guard (403).
+        const crossOrigin = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/messages",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "https://evil.example",
+            },
+            body: JSON.stringify({ text: "Cross site" }),
+          },
+        );
+        assert.strictEqual(crossOrigin.status, 403);
+
+        // Blank text rejected by Zod schema (400).
+        const blank = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/messages",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ text: "   " }),
+          },
+        );
+        assert.strictEqual(blank.status, 400);
+
+        // Valid message succeeds (200).
+        const okSend = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/messages",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ text: "Run tests", mode: "auto" }),
+          },
+        );
+        assert.strictEqual(okSend.status, 200);
+        assert.deepStrictEqual(await okSend.json(), {
+          action: "started",
+          turnId: "turn_99",
+        });
+        assert.strictEqual(calls.sentMessages.length, 1);
+
+        // Writer lock busy -> 409.
+        setSendError(new AgentControlError("session_busy", "Busy elsewhere"));
+        const busyRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/messages",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ text: "Retry" }),
+          },
+        );
+        assert.strictEqual(busyRes.status, 409);
+        setSendError(undefined);
+
+        // Unknown session -> 404.
+        const notFound = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Aunknown/messages",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ text: "Hi" }),
+          },
+        );
+        assert.strictEqual(notFound.status, 404);
+
+        // Interrupt 200 and 409 when not running.
+        const okInterrupt = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/interrupt",
+          {
+            method: "POST",
+            headers: {
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+          },
+        );
+        assert.strictEqual(okInterrupt.status, 200);
+
+        setInterruptError(
+          new AgentControlError("turn_not_running", "No active turn"),
+        );
+        const conflictInterrupt = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/interrupt",
+          {
+            method: "POST",
+            headers: {
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+          },
+        );
+        assert.strictEqual(conflictInterrupt.status, 409);
+        setInterruptError(undefined);
+
+        // Interaction reply 200 and runtime_unavailable -> 503.
+        const okReply = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/interactions/demo%3A1%3A7",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ kind: "approval", decision: "accept" }),
+          },
+        );
+        assert.strictEqual(okReply.status, 200);
+        assert.strictEqual(calls.replies[0].requestId, "demo:1:7");
+
+        setReplyError(
+          new AgentControlError("runtime_unavailable", "Child exited"),
+        );
+        const goneReply = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/interactions/demo%3A1%3A8",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({
+              kind: "user_input",
+              answers: { q1: ["yes"] },
+            }),
+          },
+        );
+        assert.strictEqual(goneReply.status, 503);
+
+        // Unexpected non-AgentControlError returns 500 with generic message (no internal detail leak).
+        setSendError(new Error("EACCES /secret/internal/path"));
+        const internalErr = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/messages",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ text: "Trigger internal error" }),
+          },
+        );
+        assert.strictEqual(internalErr.status, 500);
+        assert.deepStrictEqual(await internalErr.json(), {
+          message: "Failed to send message",
+        });
+        setSendError(undefined);
+      } finally {
+        hub.dispose();
+        assert.strictEqual(calls.disposed, true);
+      }
+    });
+
+    test("SSE replays pending interactions and emits cursorless interaction frames without advancing highestSentSeq", async () => {
+      const { hub, pending, emitEvent } = createControllableHub();
+      const { app } = createServer(webDir, hub);
+
+      const existingInteraction: PendingInteraction = {
+        requestId: "demo:1:5",
+        sessionId: "codex:demo",
+        ts: "2026-12-09T00:00:02.000Z",
+        kind: "command_approval",
+        title: "Approve command execution",
+        command: "pnpm test",
+        actions: ["accept", "decline", "cancel"],
+      };
+      pending.push(existingInteraction);
+
+      const ac = new AbortController();
+      try {
+        const res = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/events?stream=1&afterSeq=0",
+          { signal: ac.signal },
+        );
+        assert.strictEqual(res.status, 200);
+        assert.ok(res.body);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let received = "";
+
+        const readUntil = async (needle: string): Promise<void> => {
+          const deadline = Date.now() + 2000;
+          while (!received.includes(needle) && Date.now() < deadline) {
+            const { value, done } = await reader.read();
+            if (done) {
+              break;
+            }
+            received += decoder.decode(value, { stream: true });
+          }
+          assert.ok(
+            received.includes(needle),
+            `expected SSE stream to contain "${needle}", got:\n${received}`,
+          );
+        };
+
+        // Initial seq=1 event + initial pending interaction replay.
+        await readUntil("demo:1:5");
+
+        // Emit a live interaction_resolved followed by seq=2 UnifiedEvent.
+        emitEvent({
+          kind: "interaction_resolved",
+          resolution: {
+            requestId: "demo:1:5",
+            sessionId: "codex:demo",
+            outcome: "accepted",
+          },
+        });
+        emitEvent({
+          kind: "event",
+          event: {
+            seq: 2,
+            ts: "2026-12-09T00:00:03.000Z",
+            type: "assistant_text",
+            id: "a2",
+            text: "All tests passed",
+            phase: "final",
+          },
+        });
+
+        await readUntil("All tests passed");
+
+        // Verify interaction frames have NO `id:` line while UnifiedEvents retain `id: 1` and `id: 2`.
+        const frames = received.split("\n\n").filter(Boolean);
+        const interactionFrames = frames.filter(
+          (f) =>
+            f.includes("event: interaction_request") ||
+            f.includes("event: interaction_resolved"),
+        );
+        assert.strictEqual(interactionFrames.length, 2);
+        for (const frame of interactionFrames) {
+          assert.strictEqual(
+            frame.includes("id:"),
+            false,
+            `interaction SSE frame must not emit id: line, got:\n${frame}`,
+          );
+        }
+
+        const eventFrames = frames.filter((f) => f.includes("event: event"));
+        assert.strictEqual(eventFrames.length, 2);
+        assert.ok(eventFrames[0].startsWith("id: 1\n"));
+        assert.ok(eventFrames[1].startsWith("id: 2\n"));
+      } finally {
+        ac.abort();
+        hub.dispose();
+      }
+    });
+  },
+);

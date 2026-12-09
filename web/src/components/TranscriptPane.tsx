@@ -1,33 +1,80 @@
-import { ArrowDown, ArrowLeft, Folder, Loader2, Radio } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  Folder,
+  Loader2,
+  Radio,
+  ShieldAlert,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { ConnectionState, UnifiedEvent, UnifiedSession } from "../types";
+import type {
+  ConnectionState,
+  InteractionReply,
+  PendingInteraction,
+  SendMessageMode,
+  UnifiedEvent,
+  UnifiedSession,
+} from "../types";
+import { Composer } from "./Composer";
+import { InteractionCard } from "./InteractionCard";
 import { TranscriptBlockView, buildTranscriptBlocks } from "./TranscriptItem";
 
 interface TranscriptPaneProps {
   session: UnifiedSession | null;
   events: UnifiedEvent[];
+  pendingInteractions: PendingInteraction[];
   loading: boolean;
   connectionState: ConnectionState;
   onBackMobile: () => void;
+  onSendMessage: (text: string, mode?: SendMessageMode) => Promise<void>;
+  onInterruptTurn: () => Promise<void>;
+  onRespondInteraction: (
+    requestId: string,
+    reply: InteractionReply,
+  ) => Promise<void>;
 }
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96;
 
+function controlModeLabel(session: UnifiedSession): string {
+  if (session.lockState === "busy") {
+    return "Busy · live watch";
+  }
+  if (session.controlMode === "attached") {
+    return "Attached";
+  }
+  if (session.controlMode === "managed") {
+    return "Managed";
+  }
+  return session.capabilities.sendMessage
+    ? "Live watch · interactive"
+    : "Read-only live watch";
+}
+
 export function TranscriptPane({
   session,
   events,
+  pendingInteractions,
   loading,
   connectionState,
   onBackMobile,
+  onSendMessage,
+  onInterruptTurn,
+  onRespondInteraction,
 }: TranscriptPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
   const [showJumpButton, setShowJumpButton] = useState(false);
 
+  const isSessionActive =
+    session?.status === "running" ||
+    session?.status === "waiting_approval" ||
+    session?.status === "waiting_question";
+
   const blocks = useMemo(
-    () => buildTranscriptBlocks(events, session?.status === "running"),
-    [events, session?.status],
+    () => buildTranscriptBlocks(events, isSessionActive),
+    [events, isSessionActive],
   );
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
@@ -46,12 +93,12 @@ export function TranscriptPane({
     setShowJumpButton(false);
   }, [session?.id]);
 
-  // Auto-scroll when new events arrive while pinned near the bottom.
+  // Auto-scroll when new events or pending interactions arrive while pinned near the bottom.
   useEffect(() => {
     if (pinnedRef.current) {
       scrollToBottom("auto");
     }
-  }, [events.length, scrollToBottom]);
+  }, [events.length, pendingInteractions.length, scrollToBottom]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -81,6 +128,13 @@ export function TranscriptPane({
     );
   }
 
+  const waitingForApproval =
+    session.status === "waiting_approval" ||
+    pendingInteractions.some((p) => p.kind !== "user_input");
+  const waitingForQuestion =
+    !waitingForApproval &&
+    (session.status === "waiting_question" || pendingInteractions.length > 0);
+
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-zinc-50 dark:bg-zinc-950">
       <header className="flex items-center gap-2.5 border-b border-zinc-200 bg-white px-3 py-2.5 md:px-5 dark:border-zinc-800 dark:bg-zinc-900">
@@ -98,12 +152,22 @@ export function TranscriptPane({
             <h2 className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
               {session.title}
             </h2>
-            {session.status === "running" && (
+            {waitingForApproval ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                <ShieldAlert className="h-3 w-3" />
+                Approval needed
+              </span>
+            ) : waitingForQuestion ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                <ShieldAlert className="h-3 w-3" />
+                Input needed
+              </span>
+            ) : session.status === "running" ? (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 Running
               </span>
-            )}
+            ) : null}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
             <span className="uppercase tracking-wide">
@@ -116,7 +180,7 @@ export function TranscriptPane({
               </span>
             )}
             <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] dark:bg-zinc-800">
-              Read-only live watch
+              {controlModeLabel(session)}
             </span>
           </div>
         </div>
@@ -142,46 +206,68 @@ export function TranscriptPane({
         </div>
       </header>
 
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-3 py-4 md:px-6"
-      >
-        <div className="mx-auto max-w-3xl space-y-3 pb-10">
-          {loading && blocks.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 py-16 text-xs text-zinc-500 dark:text-zinc-400">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              Loading transcript...
-            </div>
-          ) : blocks.length === 0 ? (
-            <div className="py-16 text-center text-xs text-zinc-500 dark:text-zinc-400">
-              Waiting for messages in this session...
-            </div>
-          ) : (
-            blocks.map((block) => (
-              <TranscriptBlockView
-                key={
-                  block.kind === "work_log"
-                    ? block.key
-                    : `${block.kind}-${block.seq}`
-                }
-                block={block}
-              />
-            ))
-          )}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="flex-1 overflow-y-auto px-3 py-4 md:px-6"
+        >
+          <div className="mx-auto max-w-3xl space-y-3 pb-10">
+            {loading && blocks.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-16 text-xs text-zinc-500 dark:text-zinc-400">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Loading transcript...
+              </div>
+            ) : blocks.length === 0 ? (
+              <div className="py-16 text-center text-xs text-zinc-500 dark:text-zinc-400">
+                Waiting for messages in this session...
+              </div>
+            ) : (
+              blocks.map((block) => (
+                <TranscriptBlockView
+                  key={
+                    block.kind === "work_log"
+                      ? block.key
+                      : `${block.kind}-${block.seq}`
+                  }
+                  block={block}
+                />
+              ))
+            )}
+          </div>
         </div>
+
+        {showJumpButton && (
+          <button
+            type="button"
+            onClick={() => scrollToBottom("smooth")}
+            className="absolute right-4 bottom-4 flex items-center gap-1.5 rounded-full bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white shadow-lg transition hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+            Jump to latest
+          </button>
+        )}
       </div>
 
-      {showJumpButton && (
-        <button
-          type="button"
-          onClick={() => scrollToBottom("smooth")}
-          className="absolute right-4 bottom-5 flex items-center gap-1.5 rounded-full bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white shadow-lg transition hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
-        >
-          <ArrowDown className="h-3.5 w-3.5" />
-          Jump to latest
-        </button>
+      {pendingInteractions.length > 0 && (
+        <div className="max-h-[45vh] overflow-y-auto border-t border-amber-200/80 bg-zinc-50/95 px-3 py-2.5 md:px-6 dark:border-amber-900/50 dark:bg-zinc-950/95">
+          <div className="mx-auto max-w-3xl space-y-2">
+            {pendingInteractions.map((interaction) => (
+              <InteractionCard
+                key={interaction.requestId}
+                interaction={interaction}
+                onRespond={onRespondInteraction}
+              />
+            ))}
+          </div>
+        </div>
       )}
+
+      <Composer
+        session={session}
+        onSendMessage={onSendMessage}
+        onInterruptTurn={onInterruptTurn}
+      />
     </main>
   );
 }

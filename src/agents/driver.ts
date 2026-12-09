@@ -1,6 +1,10 @@
 import type {
   AgentId,
   AgentInfo,
+  InteractionReply,
+  PendingInteraction,
+  SendMessageInput,
+  SendMessageResult,
   SessionDelta,
   SessionStreamEvent,
   UnifiedEvent,
@@ -13,6 +17,17 @@ export interface AgentDriver {
   listSessions(limit?: number): Promise<UnifiedSession[]>;
   getSession(nativeId: string): Promise<UnifiedSession | undefined>;
   getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;
+  getPendingInteractions?(nativeId: string): PendingInteraction[];
+  sendMessage?(
+    nativeId: string,
+    input: SendMessageInput,
+  ): Promise<SendMessageResult>;
+  interruptTurn?(nativeId: string): Promise<void>;
+  respondInteraction?(
+    nativeId: string,
+    requestId: string,
+    reply: InteractionReply,
+  ): Promise<void>;
   /**
    * Hint that a viewer is actively watching this session so the driver can
    * keep a lightweight incremental tail on files outside the default hot
@@ -25,5 +40,8 @@ export interface AgentDriver {
     onSession: (delta: SessionDelta) => void,
     onEvent: (nativeId: string, streamEvent: SessionStreamEvent) => void,
   ): void;
+  /** Stop background file watching. Does not terminate active interactive runtimes. */
   stopWatching(): void;
+  /** Terminate any managed/proxy runtimes on server shutdown. */
+  dispose?(): void;
 }

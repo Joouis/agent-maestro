@@ -44,30 +44,150 @@ export function getRequestOrigin(c: Context): string | undefined {
   return `${proto.toLowerCase()}://${host.toLowerCase()}`;
 }
 
+function isTrustedSameOriginUrl(urlStr: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return false;
+  }
+
+  const protocol = parsed.protocol;
+  const hostname = parsed.hostname.toLowerCase();
+
+  if (
+    (protocol === "http:" || protocol === "https:") &&
+    (hostname === "localhost" ||
+      hostname.endsWith(".localhost") ||
+      hostname === "127.0.0.1" ||
+      hostname === "[::1]" ||
+      hostname === "::1")
+  ) {
+    return true;
+  }
+
+  // VS Code Dev Tunnels / GitHub Codespaces reverse proxies always use HTTPS.
+  if (
+    protocol === "https:" &&
+    ((hostname.endsWith(".devtunnels.ms") &&
+      hostname.length > ".devtunnels.ms".length) ||
+      (hostname.endsWith(".github.dev") &&
+        hostname.length > ".github.dev".length))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function isHostGuardedPath(reqPath: string): boolean {
+  return (
+    reqPath === "/api/v1" ||
+    reqPath.startsWith("/api/v1/") ||
+    reqPath === "/podium" ||
+    reqPath.startsWith("/podium/")
+  );
+}
+
+function isOriginTrustedOrAllowed(
+  origin: string,
+  allowlist: string[],
+): boolean {
+  return isTrustedSameOriginUrl(origin) || isOriginAllowed(origin, allowlist);
+}
+
+/**
+ * Validates both the real `Host` header (which browser JS cannot spoof) and any
+ * `X-Forwarded-Host` header against trusted local/tunnel hosts or the explicit
+ * CORS allowlist, blocking DNS rebinding even on `Origin`-less same-origin GETs.
+ */
+export function isRequestHostTrusted(c: Context, allowlist: string[]): boolean {
+  let urlProto: string | undefined;
+  let urlHost: string | undefined;
+  try {
+    const parsed = new URL(c.req.url);
+    urlProto = parsed.protocol.replace(/:$/, "");
+    urlHost = parsed.host;
+  } catch {
+    // Fall back to headers below.
+  }
+
+  const forwardedProto = normalizeHeaderValue(
+    c.req.header("x-forwarded-proto"),
+  );
+  const proto = (forwardedProto ?? urlProto)?.toLowerCase();
+  const rawHost = (
+    normalizeHeaderValue(c.req.header("host")) ?? urlHost
+  )?.toLowerCase();
+  const forwardedHost = normalizeHeaderValue(
+    c.req.header("x-forwarded-host"),
+  )?.toLowerCase();
+
+  if (!proto || !rawHost) {
+    return false;
+  }
+
+  const rawHostAllowed =
+    isOriginTrustedOrAllowed(`${proto}://${rawHost}`, allowlist) ||
+    (urlProto !== undefined &&
+      isOriginTrustedOrAllowed(
+        `${urlProto.toLowerCase()}://${rawHost}`,
+        allowlist,
+      ));
+  if (!rawHostAllowed) {
+    return false;
+  }
+
+  if (forwardedHost) {
+    if (!isOriginTrustedOrAllowed(`${proto}://${forwardedHost}`, allowlist)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function isSameOrigin(origin: string, c: Context): boolean {
   const requestOrigin = getRequestOrigin(c);
-  return requestOrigin !== undefined && origin.toLowerCase() === requestOrigin;
+  if (requestOrigin === undefined) {
+    return false;
+  }
+  const normalizedOrigin = origin.toLowerCase();
+  return (
+    normalizedOrigin === requestOrigin && isTrustedSameOriginUrl(requestOrigin)
+  );
 }
 
 /**
  * Rejects browser requests from origins outside the allowlist before any
- * handler runs. Same-origin requests (including behind reverse proxies such
- * as VS Code Dev Tunnels) pass through so built-in web UI routes work without
- * manual CORS configuration. CORS headers alone are not enough: a "simple"
- * request (e.g. `POST` with `text/plain`) skips preflight and would still
- * execute. Requests without `Origin` (CLIs, SDKs) are unaffected.
+ * handler runs, and validates `Host` on `/api/v1/*` and `/podium*` even when
+ * `Origin` is absent (blocking DNS rebinding on same-origin `GET` / `EventSource`
+ * without affecting LAN CLI calls to LLM proxy routes). Same-origin requests
+ * from trusted local/tunnel hosts pass through so built-in web UI routes work
+ * without manual CORS configuration.
  */
 export function createOriginGuardMiddleware(
   getAllowlist: () => string[],
   exemptPaths: string[],
 ): (c: Context, next: Next) => Promise<Response | void> {
   return async (c: Context, next: Next) => {
+    if (exemptPaths.includes(c.req.path)) {
+      return next();
+    }
+
+    const allowlist = getAllowlist();
+    if (isHostGuardedPath(c.req.path) && !isRequestHostTrusted(c, allowlist)) {
+      logger.warn(
+        `Rejected request to ${c.req.path} with untrusted Host: ${c.req.header("host") ?? "unknown"}`,
+      );
+      return c.json({ message: "Host not allowed" }, 403);
+    }
+
     const origin = c.req.header("origin");
     if (
       origin === undefined ||
-      exemptPaths.includes(c.req.path) ||
       isSameOrigin(origin, c) ||
-      isOriginAllowed(origin, getAllowlist())
+      isOriginAllowed(origin, allowlist)
     ) {
       return next();
     }

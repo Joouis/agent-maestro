@@ -183,6 +183,92 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       },
     );
     assert.strictEqual(crossOrigin.status, 403);
+
+    // DNS rebinding attempt (Origin matches attacker-controlled Host / X-Forwarded-Host)
+    // must be rejected with 403 even in keyless mode.
+    const { app: keylessApp } = createServer(webDir);
+    const dnsRebindHost = await keylessApp.request(
+      "http://evil.com:23333/api/v1/sessions",
+      {
+        method: "GET",
+        headers: {
+          host: "evil.com:23333",
+          origin: "http://evil.com:23333",
+        },
+      },
+    );
+    assert.strictEqual(dnsRebindHost.status, 403);
+
+    const dnsRebindForwarded = await keylessApp.request(
+      "http://127.0.0.1:23333/api/v1/sessions",
+      {
+        method: "GET",
+        headers: {
+          host: "127.0.0.1:23333",
+          "x-forwarded-proto": "http",
+          "x-forwarded-host": "evil.com",
+          origin: "http://evil.com",
+        },
+      },
+    );
+    assert.strictEqual(dnsRebindForwarded.status, 403);
+
+    // HTTP (non-HTTPS) spoofed Dev Tunnel host must also be rejected.
+    const httpTunnel = await keylessApp.request(
+      "http://127.0.0.1:23333/api/v1/sessions",
+      {
+        method: "GET",
+        headers: {
+          "x-forwarded-proto": "http",
+          "x-forwarded-host": "abc-23333.asse.devtunnels.ms",
+          origin: "http://abc-23333.asse.devtunnels.ms",
+        },
+      },
+    );
+    assert.strictEqual(httpTunnel.status, 403);
+
+    // Same-origin GET / EventSource carries NO Origin header; untrusted Host
+    // (including attempts to spoof X-Forwarded-Host) must still be blocked with 403.
+    const noOriginRebindApi = await keylessApp.request(
+      "http://evil.com:23333/api/v1/sessions",
+      {
+        method: "GET",
+        headers: { host: "evil.com:23333" },
+      },
+    );
+    assert.strictEqual(noOriginRebindApi.status, 403);
+
+    const noOriginRebindSpoofedFwd = await keylessApp.request(
+      "http://evil.com:23333/api/v1/sessions",
+      {
+        method: "GET",
+        headers: {
+          host: "evil.com:23333",
+          "x-forwarded-host": "localhost:23333",
+          "x-forwarded-proto": "http",
+        },
+      },
+    );
+    assert.strictEqual(noOriginRebindSpoofedFwd.status, 403);
+
+    const noOriginRebindPodium = await keylessApp.request(
+      "http://evil.com:23333/podium",
+      {
+        method: "GET",
+        headers: { host: "evil.com:23333" },
+      },
+    );
+    assert.strictEqual(noOriginRebindPodium.status, 403);
+
+    // Non-control routes (e.g. /health) remain accessible without Host restriction.
+    const lanHealth = await keylessApp.request(
+      "http://192.168.1.50:23333/health",
+      {
+        method: "GET",
+        headers: { host: "192.168.1.50:23333" },
+      },
+    );
+    assert.strictEqual(lanHealth.status, 200);
   });
 
   test("cookie session login, access, logout, and automatic invalidation on Admin Key change", async () => {

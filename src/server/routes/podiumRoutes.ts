@@ -2,12 +2,22 @@ import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import { stream } from "hono/streaming";
 
 import type { SessionHub } from "../../agents/sessionHub";
-import type { SessionDelta, SessionStreamEvent } from "../../agents/types";
+import {
+  AgentControlError,
+  type AgentControlErrorCode,
+  type SessionDelta,
+  type SessionStreamEvent,
+} from "../../agents/types";
 import { logger } from "../../utils/logger";
 import { ErrorResponseSchema } from "../schemas/common";
 import {
   AgentIdSchema,
   AgentInfoSchema,
+  InteractionReplyRequestSchema,
+  InteractionReplyResponseSchema,
+  InterruptTurnResponseSchema,
+  SendMessageRequestSchema,
+  SendMessageResponseSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
 } from "../schemas/podium";
@@ -142,6 +152,244 @@ const globalEventsRoute = createRoute({
     },
   },
 });
+
+const sendMessageRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/messages",
+  tags: ["Podium"],
+  summary: "Send a follow-up or steering message to an agent session",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: SendMessageRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: SendMessageResponseSchema,
+        },
+      },
+      description: "Message sent or steered",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Invalid request or unsupported operation",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session not found",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session writer lock held elsewhere or turn state conflict",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent runtime unavailable",
+    },
+  },
+});
+
+const interruptTurnRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/interrupt",
+  tags: ["Podium"],
+  summary: "Interrupt the currently running turn for an agent session",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: InterruptTurnResponseSchema,
+        },
+      },
+      description: "Turn interrupted",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unsupported operation",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session not found",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Turn is not currently running",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent runtime unavailable",
+    },
+  },
+});
+
+const respondInteractionRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/interactions/{requestId}",
+  tags: ["Podium"],
+  summary: "Respond to a pending approval or user-input request",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+      requestId: z.string().min(1),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: InteractionReplyRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: InteractionReplyResponseSchema,
+        },
+      },
+      description: "Interaction response delivered",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Invalid reply for interaction kind",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session not found",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Pending interaction not found or already resolved",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent runtime disconnected or unavailable",
+    },
+  },
+});
+
+function controlErrorStatus(
+  code: AgentControlErrorCode,
+): 400 | 404 | 409 | 503 {
+  switch (code) {
+    case "session_not_found":
+      return 404;
+    case "unsupported":
+      return 400;
+    case "session_busy":
+    case "interaction_not_found":
+    case "turn_not_running":
+      return 409;
+    case "runtime_unavailable":
+      return 503;
+  }
+}
+
+function toControlErrorResponse(
+  error: unknown,
+  logContext: string,
+  fallbackMessage: string,
+): { status: 400 | 404 | 409 | 500 | 503; body: { message: string } } {
+  if (error instanceof AgentControlError) {
+    return {
+      status: controlErrorStatus(error.code),
+      body: { message: error.message },
+    };
+  }
+  logger.error(`${logContext}:`, error);
+  return {
+    status: 500,
+    body: { message: fallbackMessage },
+  };
+}
 
 function formatSseFrame(
   eventName: string,
@@ -308,6 +556,16 @@ export function registerPodiumRoutes(
           enqueue(formatSseFrame("reset", { sessionId: id }));
           return;
         }
+        if (item.kind === "interaction_request") {
+          // Intentionally omit SSE `id:` so ephemeral interactions never advance
+          // the JSONL `highestSentSeq` / `Last-Event-ID` cursor.
+          enqueue(formatSseFrame("interaction_request", item.interaction));
+          return;
+        }
+        if (item.kind === "interaction_resolved") {
+          enqueue(formatSseFrame("interaction_resolved", item.resolution));
+          return;
+        }
         if (item.event.seq <= highestSentSeq) {
           return;
         }
@@ -362,10 +620,27 @@ export function registerPodiumRoutes(
         }
       }
 
+      // Replay any currently pending interactions without advancing `highestSentSeq`.
+      const initialPending = hub.getPendingInteractions(id);
+      const replayedPendingIds = new Set<string>();
+      for (const interaction of initialPending) {
+        if (closed) {
+          break;
+        }
+        replayedPendingIds.add(interaction.requestId);
+        enqueue(formatSseFrame("interaction_request", interaction));
+      }
+
       buffering = false;
       for (const buffered of liveBuffer) {
         if (closed) {
           break;
+        }
+        if (
+          buffered.kind === "interaction_request" &&
+          replayedPendingIds.has(buffered.interaction.requestId)
+        ) {
+          continue;
         }
         emitStreamEvent(buffered);
       }
@@ -374,5 +649,52 @@ export function registerPodiumRoutes(
       await finishPromise;
       await writeChain;
     }) as never;
+  });
+
+  app.openapi(sendMessageRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const body = c.req.valid("json");
+    try {
+      const result = await hub.sendMessage(id, body);
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to send message to session ${id}`,
+        "Failed to send message",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(interruptTurnRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    try {
+      await hub.interruptTurn(id);
+      return c.json({ interrupted: true }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to interrupt turn for session ${id}`,
+        "Failed to interrupt turn",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(respondInteractionRoute, async (c) => {
+    const { id, requestId } = c.req.valid("param");
+    const body = c.req.valid("json");
+    try {
+      await hub.respondInteraction(id, requestId, body);
+      return c.json({ resolved: true }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to respond to interaction ${requestId} for session ${id}`,
+        "Failed to respond to interaction",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 }

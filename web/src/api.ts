@@ -1,6 +1,9 @@
 import type {
   AgentInfo,
   AuthStatus,
+  InteractionReply,
+  SendMessageMode,
+  SendMessageResult,
   UnifiedEvent,
   UnifiedSession,
 } from "./types";
@@ -88,4 +91,47 @@ export function getSessionEventsStreamUrl(
 ): string {
   const encodedId = encodeURIComponent(sessionId);
   return `/api/v1/sessions/${encodedId}/events?stream=1&afterSeq=${afterSeq}`;
+}
+
+export function sendSessionMessage(
+  sessionId: string,
+  text: string,
+  mode: SendMessageMode = "auto",
+): Promise<SendMessageResult> {
+  const encodedId = encodeURIComponent(sessionId);
+  return requestJson<SendMessageResult>(
+    `/api/v1/sessions/${encodedId}/messages`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, mode }),
+    },
+  );
+}
+
+export function interruptSessionTurn(
+  sessionId: string,
+): Promise<{ interrupted: boolean }> {
+  const encodedId = encodeURIComponent(sessionId);
+  return requestJson<{ interrupted: boolean }>(
+    `/api/v1/sessions/${encodedId}/interrupt`,
+    { method: "POST" },
+  );
+}
+
+export function respondToInteraction(
+  sessionId: string,
+  requestId: string,
+  reply: InteractionReply,
+): Promise<{ resolved: boolean }> {
+  const encodedId = encodeURIComponent(sessionId);
+  const encodedRequestId = encodeURIComponent(requestId);
+  return requestJson<{ resolved: boolean }>(
+    `/api/v1/sessions/${encodedId}/interactions/${encodedRequestId}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(reply),
+    },
+  );
 }

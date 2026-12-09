@@ -1,8 +1,13 @@
 import { logger } from "../utils/logger";
 import type { AgentDriver } from "./driver";
 import {
+  AgentControlError,
   type AgentId,
   type AgentInfo,
+  type InteractionReply,
+  type PendingInteraction,
+  type SendMessageInput,
+  type SendMessageResult,
   type SessionDelta,
   type SessionStreamEvent,
   type UnifiedEvent,
@@ -145,6 +150,76 @@ export class SessionHub {
     return driver.getEvents(parsed.nativeId, afterSeq);
   }
 
+  getPendingInteractions(sessionId: string): PendingInteraction[] {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return [];
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (!driver?.getPendingInteractions) {
+      return [];
+    }
+    return driver.getPendingInteractions(parsed.nativeId);
+  }
+
+  async sendMessage(
+    sessionId: string,
+    input: SendMessageInput,
+  ): Promise<SendMessageResult> {
+    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    if (!driver.sendMessage) {
+      throw new AgentControlError(
+        "unsupported",
+        `Agent "${driver.id}" does not support sending messages`,
+      );
+    }
+    return driver.sendMessage(nativeId, input);
+  }
+
+  async interruptTurn(sessionId: string): Promise<void> {
+    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    if (!driver.interruptTurn) {
+      throw new AgentControlError(
+        "unsupported",
+        `Agent "${driver.id}" does not support interrupting turns`,
+      );
+    }
+    return driver.interruptTurn(nativeId);
+  }
+
+  async respondInteraction(
+    sessionId: string,
+    requestId: string,
+    reply: InteractionReply,
+  ): Promise<void> {
+    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    if (!driver.respondInteraction) {
+      throw new AgentControlError(
+        "unsupported",
+        `Agent "${driver.id}" does not support responding to interactions`,
+      );
+    }
+    return driver.respondInteraction(nativeId, requestId, reply);
+  }
+
+  private async requireSessionDriver(
+    sessionId: string,
+  ): Promise<{ driver: AgentDriver; nativeId: string }> {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (!driver) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const session = await driver.getSession(parsed.nativeId);
+    if (!session) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    return { driver, nativeId: parsed.nativeId };
+  }
+
   subscribeGlobal(listener: GlobalListener): () => void {
     this.globalListeners.add(listener);
     this.ensureWatching();
@@ -194,7 +269,7 @@ export class SessionHub {
     };
   }
 
-  /** Immediately stop all watchers and clear pending timers (e.g., server shutdown). */
+  /** Immediately stop all watchers, clear pending timers, and dispose driver runtimes. */
   dispose(): void {
     if (this.stopTimer) {
       clearTimeout(this.stopTimer);
@@ -207,6 +282,9 @@ export class SessionHub {
       for (const driver of this.drivers.values()) {
         driver.stopWatching();
       }
+    }
+    for (const driver of this.drivers.values()) {
+      driver.dispose?.();
     }
   }
 

@@ -26,6 +26,68 @@ export type SessionControlMode = "discovered" | "attached" | "managed";
 export type SessionStatus =
   "idle" | "running" | "waiting_approval" | "waiting_question" | "error";
 
+export type SessionLockState = "available" | "busy";
+
+export type InteractionKind =
+  "command_approval" | "file_change_approval" | "user_input";
+
+export type ApprovalAction = "accept" | "accept_session" | "decline" | "cancel";
+
+export interface InteractionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface InteractionQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: InteractionOption[];
+  allowCustomAnswer?: boolean;
+  isSecret?: boolean;
+}
+
+export interface PendingInteraction {
+  requestId: string;
+  sessionId: string;
+  turnId?: string;
+  ts: string;
+  kind: InteractionKind;
+  title: string;
+  detail?: string;
+  command?: string;
+  cwd?: string;
+  reason?: string;
+  actions?: ApprovalAction[];
+  questions?: InteractionQuestion[];
+}
+
+export type InteractionOutcome =
+  | "accepted"
+  | "declined"
+  | "cancelled"
+  | "answered"
+  | "resolved_elsewhere"
+  | "expired";
+
+export interface InteractionResolution {
+  requestId: string;
+  sessionId: string;
+  outcome: InteractionOutcome;
+}
+
+export type SendMessageMode = "auto" | "start" | "steer";
+
+export interface SendMessageResult {
+  action: "started" | "steered";
+  turnId?: string;
+}
+
+export type InteractionReply =
+  | { kind: "approval"; decision: ApprovalAction }
+  | { kind: "user_input"; answers: Record<string, string[]> };
+
 export interface UnifiedSession {
   id: string;
   agentId: AgentId;
@@ -36,6 +98,9 @@ export interface UnifiedSession {
   controlMode: SessionControlMode;
   status: SessionStatus;
   capabilities: AgentCapabilities;
+  lockState?: SessionLockState;
+  lockReason?: string;
+  pendingInteractions?: PendingInteraction[];
   createdAt: string;
   updatedAt: string;
 }

@@ -9,7 +9,10 @@ import {
   fetchSessions,
   getGlobalEventsUrl,
   getSessionEventsStreamUrl,
+  interruptSessionTurn,
   logoutSession,
+  respondToInteraction,
+  sendSessionMessage,
 } from "./api";
 import { LoginScreen } from "./components/LoginScreen";
 import { SessionSidebar } from "./components/SessionSidebar";
@@ -18,6 +21,10 @@ import type {
   AgentInfo,
   AuthStatus,
   ConnectionState,
+  InteractionReply,
+  InteractionResolution,
+  PendingInteraction,
+  SendMessageMode,
   SessionDelta,
   UnifiedEvent,
   UnifiedSession,
@@ -56,6 +63,22 @@ function mergeSessionList(
   return next;
 }
 
+function mergeEventsBySeq(
+  fresh: UnifiedEvent[],
+  existing: UnifiedEvent[],
+): UnifiedEvent[] {
+  const bySeq = new Map<number, UnifiedEvent>();
+  for (const ev of fresh) {
+    bySeq.set(ev.seq, ev);
+  }
+  for (const ev of existing) {
+    if (!bySeq.has(ev.seq)) {
+      bySeq.set(ev.seq, ev);
+    }
+  }
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
 export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
@@ -65,6 +88,9 @@ export function App() {
     () => readSelectedSessionFromUrl(),
   );
   const [events, setEvents] = useState<UnifiedEvent[]>([]);
+  const [pendingInteractions, setPendingInteractions] = useState<
+    PendingInteraction[]
+  >([]);
   const [eventsLoading, setEventsLoading] = useState(false);
   const [globalConn, setGlobalConn] = useState<ConnectionState>("offline");
   const [sessionConn, setSessionConn] = useState<ConnectionState>("offline");
@@ -132,6 +158,7 @@ export function App() {
     let closed = false;
     let source: EventSource | null = null;
     let reconnectTimer: number | undefined;
+    let hasConnectedOnce = false;
 
     const connect = () => {
       if (closed) {
@@ -144,6 +171,10 @@ export function App() {
       source.onopen = () => {
         if (!closed) {
           setGlobalConn("connected");
+          if (hasConnectedOnce) {
+            void loadInitialData();
+          }
+          hasConnectedOnce = true;
         }
       };
 
@@ -184,10 +215,14 @@ export function App() {
     };
   }, [isAuthorized, loadInitialData, checkAuth]);
 
+  const sessionsRef = useRef<UnifiedSession[]>(sessions);
+  sessionsRef.current = sessions;
+
   // Per-session SSE stream with automatic reconnect from highest received seq.
   useEffect(() => {
     if (!isAuthorized || !selectedSessionId) {
       setEvents([]);
+      setPendingInteractions([]);
       highestSeqRef.current = 0;
       setSessionConn("offline");
       return;
@@ -198,13 +233,21 @@ export function App() {
     let reconnectTimer: number | undefined;
 
     setEvents([]);
+    const initialSnapshot = sessionsRef.current.find(
+      (s) => s.id === selectedSessionId,
+    );
+    setPendingInteractions(initialSnapshot?.pendingInteractions ?? []);
     highestSeqRef.current = 0;
     setEventsLoading(true);
     setSessionConn("reconnecting");
 
-    const openStream = (afterSeq: number) => {
+    const openStream = (afterSeq: number, isReconnect: boolean) => {
       if (closed) {
         return;
+      }
+      if (isReconnect) {
+        // Clear stale cards before the fresh stream replays currently pending interactions.
+        setPendingInteractions([]);
       }
       source = new EventSource(
         getSessionEventsStreamUrl(selectedSessionId, afterSeq),
@@ -233,12 +276,45 @@ export function App() {
           if (ev.type === "turn_status") {
             setSessions((prev) =>
               prev.map((s) =>
-                s.id === selectedSessionId ? { ...s, status: ev.status } : s,
+                s.id === selectedSessionId && s.controlMode === "discovered"
+                  ? { ...s, status: ev.status }
+                  : s,
               ),
             );
           }
         } catch {
           // Ignore malformed event.
+        }
+      });
+
+      source.addEventListener("interaction_request", (raw: MessageEvent) => {
+        if (closed) {
+          return;
+        }
+        try {
+          const interaction = JSON.parse(raw.data) as PendingInteraction;
+          setPendingInteractions((prev) => {
+            if (prev.some((p) => p.requestId === interaction.requestId)) {
+              return prev;
+            }
+            return [...prev, interaction];
+          });
+        } catch {
+          // Ignore malformed interaction payload.
+        }
+      });
+
+      source.addEventListener("interaction_resolved", (raw: MessageEvent) => {
+        if (closed) {
+          return;
+        }
+        try {
+          const resolution = JSON.parse(raw.data) as InteractionResolution;
+          setPendingInteractions((prev) =>
+            prev.filter((p) => p.requestId !== resolution.requestId),
+          );
+        } catch {
+          // Ignore malformed interaction resolution payload.
         }
       });
 
@@ -248,14 +324,33 @@ export function App() {
         }
         highestSeqRef.current = 0;
         setEvents([]);
-        void fetchSessionEvents(selectedSessionId, 0).then((fresh) => {
-          if (closed) {
-            return;
-          }
-          setEvents(fresh);
-          highestSeqRef.current =
-            fresh.length > 0 ? fresh[fresh.length - 1].seq : 0;
-        });
+        void fetchSessionEvents(selectedSessionId, 0)
+          .then((fresh) => {
+            if (closed) {
+              return;
+            }
+            setEvents((prev) => {
+              const merged = mergeEventsBySeq(fresh, prev);
+              if (merged.length > 0) {
+                highestSeqRef.current = Math.max(
+                  highestSeqRef.current,
+                  merged[merged.length - 1].seq,
+                );
+              }
+              return merged;
+            });
+          })
+          .catch((err) => {
+            if (closed) {
+              return;
+            }
+            if (
+              err instanceof ApiError &&
+              (err.status === 401 || err.status === 403)
+            ) {
+              void checkAuth();
+            }
+          });
       });
 
       source.onerror = () => {
@@ -266,12 +361,12 @@ export function App() {
         source?.close();
         source = null;
         reconnectTimer = window.setTimeout(() => {
-          openStream(highestSeqRef.current);
+          openStream(highestSeqRef.current, true);
         }, 2000);
       };
     };
 
-    openStream(0);
+    openStream(0, false);
 
     return () => {
       closed = true;
@@ -280,7 +375,7 @@ export function App() {
       }
       source?.close();
     };
-  }, [isAuthorized, selectedSessionId]);
+  }, [isAuthorized, selectedSessionId, checkAuth]);
 
   const handleSelectSession = (sessionId: string) => {
     setSelectedSessionId(sessionId);
@@ -298,8 +393,69 @@ export function App() {
     writeSelectedSessionToUrl(null);
     setSessions([]);
     setEvents([]);
+    setPendingInteractions([]);
     await checkAuth();
   };
+
+  const handleControlError = useCallback(
+    (err: unknown) => {
+      if (
+        err instanceof ApiError &&
+        (err.status === 401 || err.status === 403)
+      ) {
+        void checkAuth();
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        void loadInitialData();
+      }
+    },
+    [checkAuth, loadInitialData],
+  );
+
+  const handleSendMessage = useCallback(
+    async (text: string, mode: SendMessageMode = "auto") => {
+      if (!selectedSessionId) {
+        return;
+      }
+      try {
+        await sendSessionMessage(selectedSessionId, text, mode);
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      }
+    },
+    [selectedSessionId, handleControlError],
+  );
+
+  const handleInterruptTurn = useCallback(async () => {
+    if (!selectedSessionId) {
+      return;
+    }
+    try {
+      await interruptSessionTurn(selectedSessionId);
+    } catch (err) {
+      handleControlError(err);
+      throw err;
+    }
+  }, [selectedSessionId, handleControlError]);
+
+  const handleRespondInteraction = useCallback(
+    async (requestId: string, reply: InteractionReply) => {
+      if (!selectedSessionId) {
+        return;
+      }
+      try {
+        await respondToInteraction(selectedSessionId, requestId, reply);
+        setPendingInteractions((prev) =>
+          prev.filter((p) => p.requestId !== requestId),
+        );
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      }
+    },
+    [selectedSessionId, handleControlError],
+  );
 
   const dismissBanner = () => {
     setBannerDismissed(true);
@@ -391,9 +547,13 @@ export function App() {
           <TranscriptPane
             session={selectedSession}
             events={events}
+            pendingInteractions={pendingInteractions}
             loading={eventsLoading}
             connectionState={selectedSessionId ? sessionConn : globalConn}
             onBackMobile={handleBackMobile}
+            onSendMessage={handleSendMessage}
+            onInterruptTurn={handleInterruptTurn}
+            onRespondInteraction={handleRespondInteraction}
           />
         </div>
       </div>

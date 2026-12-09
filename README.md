@@ -182,7 +182,7 @@ To reach AM from another machine with VS Code port forwarding, forward port `233
 
 ### Browser Origins
 
-Requests that carry an `Origin` header (browsers) are rejected with 403 unless the origin is allowed. CLIs and SDKs send no `Origin` and are unaffected. To allow a web app, add its exact origin (`scheme://host[:port]`, such as `http://localhost:5173` or `https://xxxx.devtunnels.ms`) to `agent-maestro.proxyServerCorsOrigins`. Changes apply without a restart. `*` allows any origin; combine it with keys, because AM logs a warning when `*` is used without any key. Origin checks stop drive-by web pages but are not authentication, and they do not cover DNS rebinding when no key is set.
+Requests that carry an `Origin` header (browsers) are rejected with 403 unless the origin is same-origin on a trusted local/tunnel host (`localhost`, `127.0.0.1`, `[::1]`, or HTTPS `*.devtunnels.ms` / `*.github.dev`) or listed in `agent-maestro.proxyServerCorsOrigins`. To protect against DNS rebinding, `/api/v1/*` and `/podium*` also validate the `Host` (and `X-Forwarded-Host`) header even when `Origin` is absent, while LLM proxy routes and `/health` remain unaffected for CLIs and SDKs. If you open `/podium` or call `/api/v1/*` over a LAN IP (such as `http://192.168.x.x:23333`), add that exact origin (`scheme://host[:port]`) to `agent-maestro.proxyServerCorsOrigins`. Changes apply without a restart. `*` allows any origin; combine it with keys, because AM logs a warning when `*` is used without any key. Origin and Host checks stop drive-by web pages and DNS rebinding, but are not a substitute for setting an Admin API Key when exposing the port beyond localhost.
 
 ## API and Commands
 

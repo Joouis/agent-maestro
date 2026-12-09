@@ -1,6 +1,6 @@
 # Podium Phase 2 Design (Codex Interactive Control), 2026-12-09
 
-> **Status:** Proposed (Phase 2, rev 2). Baseline: `v3` (`95fbd5d`, Phase 1 Live Watch MVP implemented). See [v3 Requirements](v3-requirements.md) and [Phase 1 Design](2026-12-09-podium-phase1-design.md).
+> **Status:** Implemented on `v3` (Phase 2). Baseline: `v3` (`95fbd5d`, Phase 1 Live Watch MVP implemented). See [v3 Requirements](v3-requirements.md) and [Phase 1 Design](2026-12-09-podium-phase1-design.md).
 
 ## Problem & Phase 2 Goal
 
@@ -16,7 +16,7 @@ Phase 2 adds full interactive control for Codex on top of the Phase 1 multi-agen
 
 In scope:
 
-- **Shared Daemon attach (`attached`, only for already-loaded daemon threads):** On Unix/macOS, if a local `codex app-server daemon` socket (`<codexHome>/app-server-control/app-server-control.sock`) is active and the target `threadId` is **already present in the daemon's `thread/loaded/list`**, connect via official `codex app-server proxy` for true multi-client co-control.
+- **Shared Daemon attach (`attached`, only for already-loaded daemon threads):** On Unix/macOS, if a local `codex app-server daemon` socket (`<codexHome>/app-server-control/app-server-control.sock`) is active and the target `threadId` is **already present in the daemon's `thread/loaded/list`**, connect directly to the daemon Unix socket over WebSocket JSON-RPC for true multi-client co-control.
 - **On-demand Managed `app-server` (`managed`, zero-config default):** For all other unlocked threads, lazily spawn `codex app-server --stdio` when the user sends a message, supporting `thread/resume`, `turn/start`, `turn/steer`, `turn/interrupt`, and interactive approvals/questions; automatically release the child process after an idle grace period so local Codex Desktop is never locked out.
 - **Graceful writer-lock handling (`session_busy`):** Never preempt or hijack another active Codex writer; detect `already has an active writer`, keep read-only live watch active, disable the composer with a concise placeholder explanation, and allow retry when the user clicks Retry or sends again.
 - **Agent-agnostic interactive API & UI:** Extend `AgentDriver`, `SessionHub`, `UnifiedSession`, REST endpoints, SSE transport, and `/podium` UI with approval/question cards and a bottom composer so Phase 3 (Claude Code) and Phase 4 (Copilot / ACP) plug into the exact same API and UI.
@@ -48,7 +48,7 @@ flowchart LR
     Routes --> Hub["SessionHub"]
     Hub --> Codex["CodexDriver"]
 
-    Codex -->|"Unix daemon has thread<br/>in thread/loaded/list"| Proxy["Mode A (attached)<br/>codex app-server proxy"]
+    Codex -->|"Unix daemon has thread<br/>in thread/loaded/list"| Proxy["Mode A (attached)<br/>Unix socket WebSocket RPC"]
     Codex -->|"Unloaded thread;<br/>lazy on send"| Managed["Mode B (managed)<br/>codex app-server --stdio<br/>(auto-released after idle)"]
     Codex -->|"Read-only watch / busy"| Tailer["Phase 1 JsonlTailer<br/>(zero lock acquisition)"]
 
@@ -106,7 +106,13 @@ export interface PendingInteraction {
 export interface InteractionResolution {
   requestId: string;
   sessionId: string;
-  outcome: "accepted" | "declined" | "cancelled" | "answered" | "expired";
+  outcome:
+    | "accepted"
+    | "declined"
+    | "cancelled"
+    | "answered"
+    | "resolved_elsewhere"
+    | "expired";
 }
 ```
 
@@ -181,24 +187,24 @@ Typed domain errors (`AgentControlError`) map cleanly to HTTP status codes in ro
 
 All new routes sit under `/api/v1/sessions/*` and inherit existing Admin API Key / `HttpOnly` cookie auth and same-origin guard:
 
-| Method | Path                                           | Request Body                                                               | Responses                                                              |
-| ------ | ---------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `POST` | `/api/v1/sessions/:id/messages`                | `{ text: string (trimmed 1..65536), mode?: "auto" \| "start" \| "steer" }` | `200 { action, turnId? }`, `400`, `404`, `409` (`session_busy`), `503` |
-| `POST` | `/api/v1/sessions/:id/interrupt`               | `{}` (optional)                                                            | `200 { interrupted: true }`, `404`, `409`, `503`                       |
-| `POST` | `/api/v1/sessions/:id/interactions/:requestId` | `{ kind: "approval", decision }` or `{ kind: "user_input", answers }`      | `200 { resolved: true }`, `400`, `404`, `409`, `503`                   |
+| Method | Path                                           | Request Body                                                               | Responses                                                                     |
+| ------ | ---------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `POST` | `/api/v1/sessions/:id/messages`                | `{ text: string (trimmed 1..65536), mode?: "auto" \| "start" \| "steer" }` | `200 { action, turnId? }`, `400`, `404`, `409` (`session_busy`), `500`, `503` |
+| `POST` | `/api/v1/sessions/:id/interrupt`               | `{}` (optional)                                                            | `200 { interrupted: true }`, `404`, `409`, `500`, `503`                       |
+| `POST` | `/api/v1/sessions/:id/interactions/:requestId` | `{ kind: "approval", decision }` or `{ kind: "user_input", answers }`      | `200 { resolved: true }`, `400`, `404`, `409`, `500`, `503`                   |
 
 Note: `POST /messages` does not short-circuit on cached `lockState === "busy"` — it always delegates to the driver to re-probe `thread/resume`, so clicking Retry in the UI recovers as soon as the competing Codex window closes.
 
 ## `CodexAppServerClient` (`src/agents/drivers/codexAppServerClient.ts`)
 
-Zero external dependencies — uses Node's built-in `child_process.spawn` with newline-delimited JSON-RPC framing (Codex's wire format omits `"jsonrpc": "2.0"`):
+Zero external dependencies — uses Node's built-in `child_process.spawn` (for `managed` stdio children) and built-in `net` + RFC 6455 WebSocket framing over Unix domain sockets (for `daemon` mode, since `codex app-server daemon` listens via `--listen unix://` WebSocket JSON-RPC; Codex's wire format omits `"jsonrpc": "2.0"`):
 
 1. **Cross-platform spawn (macOS / Linux / Windows):**
    - Resolve `codex` executable safely. On Windows (`process.platform === "win32"`), handle npm-installed `codex.cmd` wrappers cleanly (Node 22+ throws `EINVAL` on direct `.cmd` spawn without shell) by resolving a native `.exe` if present or spawning `.cmd`/`.bat` via `cmd.exe /d /s /c` (or `shell: true`).
    - Strip `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` from child env so managed sessions are never misattributed as Desktop.
 2. **Handshake:** Send `{ id: 1, method: "initialize", params: { clientInfo: { name: "agent-maestro-podium", version } } }`, wait for response, then send notification `{ method: "initialized" }`.
 3. **Two transports behind one client:**
-   - **Attached daemon (`mode: "daemon"`):** Unix/macOS only (skipped on `win32`). When `<codexHome>/app-server-control/app-server-control.sock` exists, connect via `codex app-server proxy` and query `thread/loaded/list`. Use this client **only for threads already in `thread/loaded/list`** (subscribe via `thread/resume` with `{ threadId, excludeTurns: true }` only for those loaded threads). Closing the client terminates only the proxy, never the daemon.
+   - **Attached daemon (`mode: "daemon"`):** Unix/macOS only (skipped on `win32`). When `<codexHome>/app-server-control/app-server-control.sock` exists, connect directly to the Unix socket via WebSocket JSON-RPC and query `thread/loaded/list`. Use this client **only for threads already in `thread/loaded/list`** (subscribe via `thread/resume` with `{ threadId, excludeTurns: true }` only for those loaded threads). Closing the client closes only AM's WebSocket connection, never the daemon.
    - **Managed child (`mode: "managed"`):** For any thread not already loaded in the daemon, spawn one lightweight `codex app-server --stdio` per actively controlled thread on first write. Closing that thread's child after idle timeout guarantees deterministic OS lock release without affecting any other running thread.
 4. **Request & Notification Handling:**
    - `sendMessage(nativeId, { text, mode })`:
@@ -255,7 +261,7 @@ src/
 │   ├── driver.ts                     # + optional getPendingInteractions, sendMessage, interruptTurn, respondInteraction
 │   ├── sessionHub.ts                 # + write delegation & error propagation
 │   └── drivers/
-│       ├── codexAppServerClient.ts   # NEW: stdio JSON-RPC client (proxy & managed modes, Windows .cmd safe)
+│       ├── codexAppServerClient.ts   # NEW: JSON-RPC client (Unix WebSocket daemon & stdio managed, Windows .cmd safe)
 │       └── codexDriver.ts            # + loaded-only daemon attach, lazy managed runner, pending interaction map
 ├── server/
 │   ├── schemas/podium.ts             # + interaction & message/interrupt Zod OpenAPI schemas

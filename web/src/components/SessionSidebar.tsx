@@ -183,6 +183,10 @@ export function SessionSidebar({
           <ul className="space-y-1">
             {filtered.map((session) => {
               const isSelected = session.id === selectedSessionId;
+              const isWaiting =
+                session.status === "waiting_approval" ||
+                session.status === "waiting_question" ||
+                (session.pendingInteractions?.length ?? 0) > 0;
               const isRunning = session.status === "running";
               return (
                 <li key={session.id}>
@@ -199,12 +203,21 @@ export function SessionSidebar({
                       <span className="line-clamp-2 text-[13px] font-medium leading-snug">
                         {session.title}
                       </span>
-                      {isRunning && (
+                      {isWaiting ? (
+                        <span
+                          title={
+                            session.status === "waiting_question"
+                              ? "Waiting for input"
+                              : "Waiting for approval"
+                          }
+                          className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-400"
+                        />
+                      ) : isRunning ? (
                         <span
                           title="Running"
                           className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400"
                         />
-                      )}
+                      ) : null}
                     </div>
 
                     <div
