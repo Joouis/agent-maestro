@@ -1,16 +1,107 @@
+import { randomBytes } from "crypto";
 import type { Context, Next } from "hono";
 
 import { constantTimeEqual } from "../../utils/crypto";
 import { logger } from "../../utils/logger";
+
+export const SESSION_COOKIE_NAME = "am_session";
+export const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface SessionRecord {
+  expiresAt: number;
+}
+
+/**
+ * In-memory browser session store for `HttpOnly` cookie auth (used by Podium's
+ * browser requests and `EventSource` streams, which cannot send `Authorization`
+ * headers). Cleared immediately whenever the Admin API Key changes or is unset.
+ */
+export class SessionTokenStore {
+  private readonly tokens = new Map<string, SessionRecord>();
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+
+  constructor(ttlMs = SESSION_TTL_MS, now: () => number = Date.now) {
+    this.ttlMs = ttlMs;
+    this.now = now;
+  }
+
+  create(): string {
+    this.pruneExpired();
+    const token = randomBytes(32).toString("base64url");
+    this.tokens.set(token, { expiresAt: this.now() + this.ttlMs });
+    return token;
+  }
+
+  validate(token: string | undefined): boolean {
+    if (!token) {
+      return false;
+    }
+    const record = this.tokens.get(token);
+    if (!record) {
+      return false;
+    }
+    const current = this.now();
+    if (record.expiresAt <= current) {
+      this.tokens.delete(token);
+      return false;
+    }
+    // Sliding TTL keeps an active browser tab signed in.
+    record.expiresAt = current + this.ttlMs;
+    return true;
+  }
+
+  revoke(token: string | undefined): void {
+    if (token) {
+      this.tokens.delete(token);
+    }
+  }
+
+  clear(): void {
+    this.tokens.clear();
+  }
+
+  get size(): number {
+    this.pruneExpired();
+    return this.tokens.size;
+  }
+
+  private pruneExpired(): void {
+    const current = this.now();
+    for (const [token, record] of this.tokens) {
+      if (record.expiresAt <= current) {
+        this.tokens.delete(token);
+      }
+    }
+  }
+}
+
+export function parseCookieHeader(
+  cookieHeader: string | undefined,
+  name: string,
+): string | undefined {
+  if (!cookieHeader) {
+    return undefined;
+  }
+  for (const part of cookieHeader.split(";")) {
+    const eqIndex = part.indexOf("=");
+    if (eqIndex === -1) {
+      continue;
+    }
+    const key = part.slice(0, eqIndex).trim();
+    if (key === name) {
+      return part.slice(eqIndex + 1).trim();
+    }
+  }
+  return undefined;
+}
 
 /**
  * `locked` means the key exists in secret storage but could not be read.
  * Routes the key would grant must fail closed instead of treating it as unset.
  */
 export type ApiKeyState =
-  | { status: "unset" }
-  | { status: "set"; value: string }
-  | { status: "locked" };
+  { status: "unset" } | { status: "set"; value: string } | { status: "locked" };
 
 export interface ApiKeys {
   llm: ApiKeyState;
@@ -76,12 +167,16 @@ export function checkLlmAccess(
 export function checkAdminAccess(
   keys: ApiKeys,
   provided: (string | undefined)[],
+  hasValidSessionCookie = false,
 ): AccessResult {
   if (keys.admin.status === "locked") {
     return { ok: false, status: 503, reason: "locked" };
   }
   if (keys.admin.status === "set") {
-    return matches(provided, keys.admin) ? ALLOW : rejectCredentials(provided);
+    if (hasValidSessionCookie || matches(provided, keys.admin)) {
+      return ALLOW;
+    }
+    return rejectCredentials(provided);
   }
   if (keys.llm.status === "locked") {
     return { ok: false, status: 503, reason: "locked" };
@@ -101,8 +196,14 @@ function readBearerToken(
 }
 
 /** Credentials accepted on control routes. */
-function readAdminCredentials(header: HeaderReader): (string | undefined)[] {
+export function readAdminCredentials(
+  header: HeaderReader,
+): (string | undefined)[] {
   return [readBearerToken(header("authorization")), header("x-api-key")];
+}
+
+export function readSessionCookie(header: HeaderReader): string | undefined {
+  return parseCookieHeader(header("cookie"), SESSION_COOKIE_NAME);
 }
 
 const LOCKED_MESSAGE =
@@ -206,14 +307,28 @@ function adminAccessMessage(
   }
 }
 
-/** Validates the Admin key on `/api/v1/*` and `/openapi.json`. */
+/** Validates the Admin key or browser session cookie on `/api/v1/*` and `/openapi.json`. */
 export function createAdminAuthMiddleware(
   getKeys: () => ApiKeys,
+  sessionStore?: SessionTokenStore,
+  exemptPaths: string[] = [],
 ): (c: Context, next: Next) => Promise<Response | void> {
   return async (c: Context, next: Next) => {
+    if (exemptPaths.includes(c.req.path)) {
+      return next();
+    }
+    const headerReader: HeaderReader = (name) => c.req.header(name);
+    const keys = getKeys();
+    const sessionToken = readSessionCookie(headerReader);
+    const hasValidSession =
+      keys.admin.status === "set" &&
+      sessionStore !== undefined &&
+      sessionStore.validate(sessionToken);
+
     const result = checkAdminAccess(
-      getKeys(),
-      readAdminCredentials((name) => c.req.header(name)),
+      keys,
+      readAdminCredentials(headerReader),
+      hasValidSession,
     );
     if (result.ok) {
       return next();

@@ -1,0 +1,152 @@
+import { z } from "@hono/zod-openapi";
+
+export const AgentIdSchema = z.enum(["codex", "claude", "copilot"]);
+
+export const AgentCapabilitiesSchema = z.object({
+  discoverSessions: z.boolean(),
+  liveTail: z.boolean(),
+  sendMessage: z.boolean(),
+  steerTurn: z.boolean(),
+  approveInteraction: z.boolean(),
+  interruptTurn: z.boolean(),
+  forkSession: z.boolean(),
+});
+
+export const AgentInfoSchema = z
+  .object({
+    id: AgentIdSchema,
+    displayName: z.string(),
+    installed: z.boolean(),
+    storagePath: z.string().optional(),
+    storageReadable: z.boolean(),
+    sessionCount: z.number().int().nonnegative(),
+    capabilities: AgentCapabilitiesSchema,
+    warnings: z.array(z.string()),
+  })
+  .openapi("AgentInfo");
+
+export const SessionControlModeSchema = z.enum([
+  "discovered",
+  "attached",
+  "managed",
+]);
+
+export const SessionStatusSchema = z.enum([
+  "idle",
+  "running",
+  "waiting_approval",
+  "waiting_question",
+  "error",
+]);
+
+export const UnifiedSessionSchema = z
+  .object({
+    id: z.string(),
+    agentId: AgentIdSchema,
+    nativeId: z.string(),
+    title: z.string(),
+    cwd: z.string(),
+    source: z.string(),
+    controlMode: SessionControlModeSchema,
+    status: SessionStatusSchema,
+    capabilities: AgentCapabilitiesSchema,
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("UnifiedSession");
+
+export const ToolKindSchema = z.enum([
+  "command",
+  "file_read",
+  "file_edit",
+  "search",
+  "web",
+  "mcp",
+  "subagent",
+  "other",
+]);
+
+export const AssistantMessagePhaseSchema = z.enum(["commentary", "final"]);
+
+export const UnifiedEventSchema = z
+  .discriminatedUnion("type", [
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("user_message"),
+      id: z.string(),
+      text: z.string(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("assistant_text"),
+      id: z.string(),
+      text: z.string(),
+      phase: AssistantMessagePhaseSchema.optional(),
+      delta: z.boolean().optional(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("assistant_thinking"),
+      id: z.string(),
+      text: z.string(),
+      delta: z.boolean().optional(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("tool_call"),
+      callId: z.string(),
+      name: z.string(),
+      kind: ToolKindSchema,
+      summary: z.string().optional(),
+      input: z.unknown().optional(),
+      meta: z.record(z.string(), z.unknown()).optional(),
+      status: z.enum(["running", "done", "error"]),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("tool_result"),
+      callId: z.string(),
+      output: z.string(),
+      isError: z.boolean().optional(),
+      exitCode: z.number().int().optional(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("turn_status"),
+      status: SessionStatusSchema,
+      error: z.string().optional(),
+    }),
+  ])
+  .openapi("UnifiedEvent");
+
+export const AuthStatusResponseSchema = z
+  .object({
+    authRequired: z.boolean(),
+    authenticated: z.boolean(),
+    adminKeyConfigured: z.boolean(),
+  })
+  .openapi("AuthStatusResponse");
+
+export const AuthSessionLoginRequestSchema = z
+  .object({
+    apiKey: z.string().min(1),
+  })
+  .openapi("AuthSessionLoginRequest");
+
+export const AuthSessionResponseSchema = z
+  .object({
+    authenticated: z.boolean(),
+  })
+  .openapi("AuthSessionResponse");

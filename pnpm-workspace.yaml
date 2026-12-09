@@ -1,5 +1,12 @@
+packages:
+  - "."
+  - "web"
+
 allowBuilds:
   "@vscode/vsce-sign": true
   esbuild: true
   keytar: true
   protobufjs: false
+
+minimumReleaseAgeExclude:
+  - vite@8.4.2

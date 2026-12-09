@@ -1,0 +1,29 @@
+import type {
+  AgentId,
+  AgentInfo,
+  SessionDelta,
+  SessionStreamEvent,
+  UnifiedEvent,
+  UnifiedSession,
+} from "./types";
+
+export interface AgentDriver {
+  readonly id: AgentId;
+  probe(): Promise<AgentInfo>;
+  listSessions(limit?: number): Promise<UnifiedSession[]>;
+  getSession(nativeId: string): Promise<UnifiedSession | undefined>;
+  getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;
+  /**
+   * Hint that a viewer is actively watching this session so the driver can
+   * keep a lightweight incremental tail on files outside the default hot
+   * directory window (e.g. an older session opened from the sidebar).
+   */
+  watchSession?(nativeId: string): void;
+  unwatchSession?(nativeId: string): void;
+  /** Start background observation; active while at least one client or warm window needs it. */
+  startWatching(
+    onSession: (delta: SessionDelta) => void,
+    onEvent: (nativeId: string, streamEvent: SessionStreamEvent) => void,
+  ): void;
+  stopWatching(): void;
+}

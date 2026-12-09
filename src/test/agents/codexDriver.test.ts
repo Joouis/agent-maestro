@@ -1,0 +1,633 @@
+import * as assert from "assert";
+import * as fs from "fs/promises";
+import * as os from "os";
+import * as path from "path";
+
+import {
+  CodexDriver,
+  CodexRolloutNormalizer,
+  inferSessionStatus,
+} from "../../agents/drivers/codexDriver";
+
+async function writeJsonl(filePath: string, records: unknown[]): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const content = `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
+  await fs.writeFile(filePath, content, "utf8");
+}
+
+suite("CodexDriver Test Suite", () => {
+  let tmpDir: string;
+
+  setup(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-codex-driver-"));
+  });
+
+  teardown(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  suite("CodexRolloutNormalizer", () => {
+    test("normalizes modern Codex rollout records and deduplicates response_item mirrors", () => {
+      const normalizer = new CodexRolloutNormalizer(
+        "fallback-id",
+        "2026-12-09T00:00:00.000Z",
+      );
+
+      const records = [
+        {
+          timestamp: "2026-12-09T01:00:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: "01a24061-17d2-7c91-960c-e5aa75b63aee",
+            timestamp: "2026-12-09T01:00:00.000Z",
+            cwd: "/home/john/vscode",
+            source: "vscode",
+            originator: "codex-tui",
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:01.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "turn_1" },
+        },
+        // Developer & AGENTS.md boilerplate must be filtered.
+        {
+          timestamp: "2026-12-09T01:00:01.100Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "developer",
+            content: [{ type: "input_text", text: "System prompt" }],
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:01.200Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: "# AGENTS.md instructions for /home/john/vscode\n...",
+              },
+            ],
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:02.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "UserMessage",
+              id: "u1",
+              content: [{ type: "text", text: "Fix the failing unit test" }],
+            },
+          },
+        },
+        // Empty encrypted-only reasoning must be skipped.
+        {
+          timestamp: "2026-12-09T01:00:03.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "Reasoning",
+              id: "r-empty",
+              summary_text: [],
+              raw_content: [],
+            },
+          },
+        },
+        // Non-empty reasoning summary is emitted.
+        {
+          timestamp: "2026-12-09T01:00:04.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "Reasoning",
+              id: "r1",
+              summary_text: ["Checking test failures"],
+              raw_content: [],
+            },
+          },
+        },
+        // exec_command function_call + CommandExecution + function_call_output -> only 1 shell tool_call + 1 tool_result.
+        {
+          timestamp: "2026-12-09T01:00:05.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "exec_command",
+            call_id: "call_shell_1",
+            arguments: '{"cmd":"pnpm test"}',
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:06.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            turn_id: "turn_1",
+            item: {
+              type: "CommandExecution",
+              id: "call_shell_1",
+              command: ["/usr/bin/bash", "-lc", "pnpm test"],
+              cwd: "file:///home/john/vscode",
+              status: "completed",
+              exit_code: 0,
+              aggregated_output: "all passed\n",
+            },
+          },
+        },
+        // CommandExecution whose parsed_cmd is purely "read" classifies as file_read.
+        {
+          timestamp: "2026-12-09T01:00:06.200Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            turn_id: "turn_1",
+            item: {
+              type: "CommandExecution",
+              id: "call_read_1",
+              command: ["/usr/bin/bash", "-lc", "sed -n '1,40p' src/app.ts"],
+              parsed_cmd: [
+                { type: "read", path: "src/app.ts", name: "app.ts" },
+              ],
+              cwd: "file:///home/john/vscode",
+              status: "completed",
+              exit_code: 0,
+              aggregated_output: "export const ok = true;\n",
+            },
+          },
+        },
+        // CommandExecution whose parsed_cmd is "search" classifies as search.
+        {
+          timestamp: "2026-12-09T01:00:06.300Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            turn_id: "turn_1",
+            item: {
+              type: "CommandExecution",
+              id: "call_search_1",
+              command: ["/usr/bin/bash", "-lc", "rg -n foo src/"],
+              parsed_cmd: [{ type: "search", query: "foo", path: "src/" }],
+              cwd: "file:///home/john/vscode",
+              status: "completed",
+              exit_code: 0,
+              aggregated_output: "src/app.ts:1:foo\n",
+            },
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:06.100Z",
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call_shell_1",
+            output: "Process exited with code 0",
+          },
+        },
+        // Non-shell function_call + output is emitted normally.
+        {
+          timestamp: "2026-12-09T01:00:06.500Z",
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call",
+            name: "exec",
+            namespace: "functions",
+            call_id: "call_exec_wrapper_1",
+            input:
+              'const r = await tools.exec_command({cmd:"ls"}); text(r.output);',
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:06.600Z",
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call_output",
+            call_id: "call_exec_wrapper_1",
+            output: "Script completed",
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:07.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "list_agents",
+            namespace: "collaboration",
+            call_id: "call_collab_1",
+            arguments: "{}",
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:07.500Z",
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call_collab_1",
+            output: '{"agents":[]}',
+          },
+        },
+        // Commentary preamble + final AgentMessage + mirrored assistant response_item.
+        {
+          timestamp: "2026-12-09T01:00:07.800Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            turn_id: "turn_1",
+            item: {
+              type: "AgentMessage",
+              id: "a-pre",
+              phase: "commentary",
+              content: [{ type: "Text", text: "Checking the test suite." }],
+            },
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:08.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            turn_id: "turn_1",
+            item: {
+              type: "AgentMessage",
+              id: "a1",
+              phase: "final_answer",
+              content: [{ type: "Text", text: "All tests pass now." }],
+            },
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:08.100Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "All tests pass now." }],
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:09.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete" },
+        },
+      ];
+
+      const events = records.flatMap((r) =>
+        normalizer.feedLine(JSON.stringify(r)),
+      );
+      events.push(...normalizer.flushFallbackMessages());
+
+      assert.deepStrictEqual(
+        events.map((e) => e.type),
+        [
+          "turn_status",
+          "user_message",
+          "assistant_thinking",
+          "tool_call",
+          "tool_result",
+          "tool_call",
+          "tool_result",
+          "tool_call",
+          "tool_result",
+          "tool_call",
+          "tool_result",
+          "assistant_text",
+          "assistant_text",
+          "turn_status",
+        ],
+      );
+
+      const shellCall = events[3];
+      assert.strictEqual(shellCall.type, "tool_call");
+      assert.strictEqual(shellCall.name, "shell");
+      assert.strictEqual(shellCall.kind, "command");
+      assert.strictEqual(shellCall.summary, "pnpm test");
+      assert.strictEqual(shellCall.turnId, "turn_1");
+      assert.deepStrictEqual(shellCall.input, {
+        command: "pnpm test",
+        cwd: "/home/john/vscode",
+      });
+      assert.strictEqual(shellCall.status, "done");
+
+      const shellResult = events[4];
+      assert.strictEqual(shellResult.type, "tool_result");
+      assert.strictEqual(shellResult.exitCode, 0);
+      assert.strictEqual(shellResult.isError, false);
+      assert.strictEqual(shellResult.output, "all passed\n");
+
+      const readCall = events[5];
+      assert.strictEqual(readCall.type, "tool_call");
+      assert.strictEqual(readCall.kind, "file_read");
+      assert.strictEqual(readCall.summary, "Read src/app.ts");
+
+      const searchCall = events[7];
+      assert.strictEqual(searchCall.type, "tool_call");
+      assert.strictEqual(searchCall.kind, "search");
+      assert.strictEqual(searchCall.summary, 'Search "foo" in src/');
+
+      const collabCall = events[9];
+      assert.strictEqual(collabCall.type, "tool_call");
+      assert.strictEqual(collabCall.name, "collaboration.list_agents");
+      assert.strictEqual(collabCall.kind, "subagent");
+
+      const commentaryMsg = events[11];
+      assert.strictEqual(commentaryMsg.type, "assistant_text");
+      assert.strictEqual(commentaryMsg.phase, "commentary");
+
+      const finalMsg = events[12];
+      assert.strictEqual(finalMsg.type, "assistant_text");
+      assert.strictEqual(finalMsg.phase, "final");
+
+      const nowMs = Date.parse("2026-12-09T01:00:10.000Z");
+      const session = normalizer.buildSession(nowMs - 1000, nowMs);
+      assert.strictEqual(
+        session.id,
+        "codex:01a24061-17d2-7c91-960c-e5aa75b63aee",
+      );
+      assert.strictEqual(session.title, "Fix the failing unit test");
+      assert.strictEqual(session.cwd, "/home/john/vscode");
+      assert.strictEqual(session.source, "vscode");
+      assert.strictEqual(session.status, "idle");
+    });
+
+    test("falls back to response_item user/assistant messages when item_completed is absent", () => {
+      const normalizer = new CodexRolloutNormalizer(
+        "legacy-1",
+        "2026-12-09T00:00:00.000Z",
+      );
+      const records = [
+        {
+          timestamp: "2026-12-09T01:00:00.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "<environment_context>..." }],
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            id: "m1",
+            role: "user",
+            content: [{ type: "input_text", text: "Legacy question" }],
+          },
+        },
+        {
+          timestamp: "2026-12-09T01:00:02.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            id: "m2",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Legacy answer" }],
+          },
+        },
+      ];
+      const events = [
+        ...records.flatMap((r) => normalizer.feedLine(JSON.stringify(r))),
+        ...normalizer.flushFallbackMessages(),
+      ];
+      assert.strictEqual(events.length, 2);
+      assert.strictEqual(events[0].type, "user_message");
+      assert.strictEqual(events[1].type, "assistant_text");
+      assert.strictEqual(normalizer.meta.title, "Legacy question");
+    });
+
+    test("infers running only when task_started is active and mtime is recent", () => {
+      const now = 1_000_000;
+      assert.strictEqual(
+        inferSessionStatus("running", now - 30_000, now),
+        "running",
+      );
+      assert.strictEqual(
+        inferSessionStatus("running", now - 5 * 60_000, now),
+        "idle",
+      );
+      assert.strictEqual(inferSessionStatus("idle", now - 1_000, now), "idle");
+    });
+  });
+
+  suite("Bounded discovery and live tailing", () => {
+    test("traverses YYYY/MM/DD in reverse order and stops at limit without reading old folders", async () => {
+      const sessionsRoot = path.join(tmpDir, "sessions");
+      const newFile = path.join(
+        sessionsRoot,
+        "2026",
+        "12",
+        "09",
+        "rollout-2026-12-09T12-00-00-11111111-1111-1111-1111-111111111111.jsonl",
+      );
+      const midFile = path.join(
+        sessionsRoot,
+        "2026",
+        "12",
+        "08",
+        "rollout-2026-12-08T10-00-00-22222222-2222-2222-2222-222222222222.jsonl",
+      );
+      const oldFile = path.join(
+        sessionsRoot,
+        "2025",
+        "01",
+        "01",
+        "rollout-2025-01-01T08-00-00-33333333-3333-3333-3333-333333333333.jsonl",
+      );
+
+      await writeJsonl(newFile, [
+        {
+          timestamp: "2026-12-09T12:00:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: "11111111-1111-1111-1111-111111111111",
+            cwd: "/repo/new",
+            source: "desktop",
+          },
+        },
+        {
+          timestamp: "2026-12-09T12:00:01.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "UserMessage",
+              id: "u1",
+              content: [{ type: "text", text: "Newest prompt" }],
+            },
+          },
+        },
+      ]);
+      await writeJsonl(midFile, [
+        {
+          timestamp: "2026-12-08T10:00:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: "22222222-2222-2222-2222-222222222222",
+            cwd: "/repo/mid",
+            source: "cli",
+          },
+        },
+        {
+          timestamp: "2026-12-08T10:00:01.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "UserMessage",
+              id: "u1",
+              content: [{ type: "text", text: "Middle prompt" }],
+            },
+          },
+        },
+      ]);
+      await writeJsonl(oldFile, [
+        {
+          timestamp: "2025-01-01T08:00:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: "33333333-3333-3333-3333-333333333333",
+            cwd: "/repo/old",
+            source: "cli",
+          },
+        },
+      ]);
+
+      // Set deterministic mtimes.
+      await fs.utimes(
+        oldFile,
+        new Date("2025-01-01T08:00:00Z"),
+        new Date("2025-01-01T08:00:00Z"),
+      );
+      await fs.utimes(
+        midFile,
+        new Date("2026-12-08T10:00:00Z"),
+        new Date("2026-12-08T10:00:00Z"),
+      );
+      await fs.utimes(
+        newFile,
+        new Date("2026-12-09T12:00:00Z"),
+        new Date("2026-12-09T12:00:00Z"),
+      );
+
+      const driver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        now: () => Date.parse("2026-12-09T12:01:00.000Z"),
+      });
+
+      const topTwo = await driver.listSessions(2);
+      assert.strictEqual(topTwo.length, 2);
+      assert.strictEqual(
+        topTwo[0].nativeId,
+        "11111111-1111-1111-1111-111111111111",
+      );
+      assert.strictEqual(topTwo[0].title, "Newest prompt");
+      assert.strictEqual(topTwo[0].source, "desktop");
+      assert.strictEqual(
+        topTwo[1].nativeId,
+        "22222222-2222-2222-2222-222222222222",
+      );
+      assert.strictEqual(topTwo[1].title, "Middle prompt");
+    });
+
+    test("streams newly appended events live when watching today's rollout", async () => {
+      const nowDate = new Date();
+      const yyyy = String(nowDate.getFullYear());
+      const mm = String(nowDate.getMonth() + 1).padStart(2, "0");
+      const dd = String(nowDate.getDate()).padStart(2, "0");
+      const nativeId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+      const rolloutPath = path.join(
+        tmpDir,
+        "sessions",
+        yyyy,
+        mm,
+        dd,
+        `rollout-${yyyy}-${mm}-${dd}T10-00-00-${nativeId}.jsonl`,
+      );
+
+      await writeJsonl(rolloutPath, [
+        {
+          timestamp: nowDate.toISOString(),
+          type: "session_meta",
+          payload: { id: nativeId, cwd: "/repo/live", source: "cli" },
+        },
+        {
+          timestamp: nowDate.toISOString(),
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "UserMessage",
+              id: "u1",
+              content: [{ type: "text", text: "Hello live" }],
+            },
+          },
+        },
+      ]);
+
+      const driver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        watchDebounceMs: 30,
+        fallbackPollMs: 120,
+      });
+
+      const receivedEvents: string[] = [];
+      const receivedSessionDeltas: string[] = [];
+
+      driver.startWatching(
+        (delta) => receivedSessionDeltas.push(delta.sessionId),
+        (id, ev) => {
+          if (id === nativeId && ev.kind === "event") {
+            receivedEvents.push(ev.event.type);
+          }
+        },
+      );
+
+      try {
+        const initial = await driver.getEvents(nativeId);
+        assert.strictEqual(initial.length, 1);
+        assert.strictEqual(initial[0].type, "user_message");
+        driver.watchSession(nativeId);
+
+        await fs.appendFile(
+          rolloutPath,
+          `${JSON.stringify({
+            timestamp: new Date().toISOString(),
+            type: "event_msg",
+            payload: {
+              type: "item_completed",
+              item: {
+                type: "AgentMessage",
+                id: "a1",
+                content: [{ type: "Text", text: "Live reply" }],
+              },
+            },
+          })}\n`,
+          "utf8",
+        );
+
+        const deadline = Date.now() + 2000;
+        while (
+          !receivedEvents.includes("assistant_text") &&
+          Date.now() < deadline
+        ) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+
+        assert.ok(
+          receivedEvents.includes("assistant_text"),
+          `expected assistant_text, got ${JSON.stringify(receivedEvents)}`,
+        );
+        assert.ok(receivedSessionDeltas.includes(`codex:${nativeId}`));
+      } finally {
+        driver.stopWatching();
+      }
+    });
+  });
+});

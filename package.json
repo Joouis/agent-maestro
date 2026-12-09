@@ -76,6 +76,12 @@
           "default": [],
           "markdownDescription": "Browser origins allowed to call the API server, as exact `scheme://host[:port]` values (e.g. `http://localhost:5173`, `https://xxxx.devtunnels.ms`). `*` allows any origin; combine it with API keys. Requests from other origins are rejected with 403. Clients that send no `Origin` header (CLIs, SDKs) are unaffected.",
           "scope": "application"
+        },
+        "agent-maestro.codexHome": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the Codex home directory (defaults to CODEX_HOME environment variable or ~/.codex).",
+          "scope": "application"
         }
       }
     },
@@ -203,8 +209,10 @@
     "vscode:package": "vsce package --no-dependencies",
     "publish:vs-marketplace": "vsce publish --no-dependencies",
     "publish:open-vsx": "ovsx publish --no-dependencies",
-    "build": "pnpm run check-types && pnpm run lint && node esbuild.js",
-    "build:prod": "rimraf dist && pnpm run check-types && pnpm run lint && node esbuild.js --production",
+    "build": "pnpm run check-types && pnpm run lint && node esbuild.js && pnpm --filter @agent-maestro/podium-web build",
+    "build:prod": "rimraf dist && pnpm run check-types && pnpm run lint && node esbuild.js --production && pnpm --filter @agent-maestro/podium-web build",
+    "build:web": "pnpm --filter @agent-maestro/podium-web build",
+    "dev:web": "pnpm --filter @agent-maestro/podium-web dev",
     "build-tests": "tsc -p tsconfig.test.json && node -e \"require('fs').writeFileSync('out/package.json','{\\\"type\\\":\\\"commonjs\\\"}')\"",
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",

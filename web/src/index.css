@@ -1,0 +1,125 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  body {
+    font-family:
+      Inter,
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      "Helvetica Neue",
+      sans-serif;
+  }
+}
+
+/* Lightweight markdown styling for assistant replies */
+.podium-markdown {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.podium-markdown > * + * {
+  margin-top: 0.65rem;
+}
+
+.podium-markdown h1,
+.podium-markdown h2,
+.podium-markdown h3,
+.podium-markdown h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 1rem;
+}
+
+.podium-markdown h1 {
+  font-size: 1.25rem;
+}
+
+.podium-markdown h2 {
+  font-size: 1.125rem;
+}
+
+.podium-markdown h3 {
+  font-size: 1rem;
+}
+
+.podium-markdown ul,
+.podium-markdown ol {
+  padding-left: 1.35rem;
+}
+
+.podium-markdown ul {
+  list-style-type: disc;
+}
+
+.podium-markdown ol {
+  list-style-type: decimal;
+}
+
+.podium-markdown li + li {
+  margin-top: 0.25rem;
+}
+
+.podium-markdown code {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 0.85em;
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.3rem;
+  background-color: rgba(113, 113, 122, 0.14);
+}
+
+.podium-markdown pre {
+  margin-top: 0.65rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+  background-color: rgba(24, 24, 27, 0.92);
+  color: #f4f4f5;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.podium-markdown pre code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+}
+
+.podium-markdown blockquote {
+  border-left: 3px solid rgba(113, 113, 122, 0.4);
+  padding-left: 0.75rem;
+  color: inherit;
+  opacity: 0.85;
+}
+
+.podium-markdown a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.podium-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  display: block;
+  overflow-x: auto;
+}
+
+.podium-markdown th,
+.podium-markdown td {
+  border: 1px solid rgba(113, 113, 122, 0.28);
+  padding: 0.35rem 0.6rem;
+  text-align: left;
+}

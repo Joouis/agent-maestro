@@ -1,8 +1,13 @@
 import { ServerType, serve } from "@hono/node-server";
 import { OpenAPIHono } from "@hono/zod-openapi";
+import type { Context, Next } from "hono";
 import { compress } from "hono/compress";
+import * as os from "os";
+import * as path from "path";
 import * as vscode from "vscode";
 
+import { CodexDriver } from "../agents/drivers/codexDriver";
+import { SessionHub } from "../agents/sessionHub";
 import { DEFAULT_CONFIG, readConfiguration } from "../utils/config";
 import {
   ADMIN_API_KEY_SECRET_KEY,
@@ -16,6 +21,7 @@ import { analyzePortUsage } from "../utils/portUtils";
 import {
   type ApiKeyState,
   type ApiKeys,
+  SessionTokenStore,
   createAdminAuthMiddleware,
   createAnthropicAuthMiddleware,
   createGeminiAuthMiddleware,
@@ -26,17 +32,54 @@ import {
   createOriginGuardMiddleware,
 } from "./middleware/originMiddleware";
 import { registerAnthropicRoutes } from "./routes/anthropicRoutes";
+import { registerAuthRoutes } from "./routes/authRoutes";
 import { registerFsRoutes } from "./routes/fsRoutes";
 import { registerGeminiRoutes } from "./routes/geminiRoutes";
 import { registerInfoRoutes } from "./routes/infoRoutes";
 import { registerLmRoutes } from "./routes/lmRoutes";
 import { registerOpenaiRoutes } from "./routes/openai/openaiRoutes";
+import { registerPodiumRoutes } from "./routes/podiumRoutes";
+import { registerStaticRoutes } from "./routes/staticRoutes";
 import { registerWorkspaceRoutes } from "./routes/workspaceRoutes";
 import { CodexStandaloneWebSearch } from "./webSearch/codexStandaloneWebSearch";
 import { EXA_CODEX_TOOLS, ExaMcpClient } from "./webSearch/exaMcpClient";
 import { ExaMcpWebSearchProvider } from "./webSearch/exaMcpWebSearchProvider";
 
 export const HEALTH_PATH = "/health";
+
+const AUTH_EXEMPT_V1_PATHS = ["/api/v1/auth/status", "/api/v1/auth/session"];
+
+export interface ProxyServerOptions {
+  /** Override the SessionHub instance (useful in tests). */
+  sessionHub?: SessionHub;
+  /** Override the built Podium web assets directory (useful in tests). */
+  webDistDir?: string;
+}
+
+function shouldBypassCompression(c: Context): boolean {
+  if (c.req.path === "/api/v1/events") {
+    return true;
+  }
+  const streamParam = c.req.query("stream");
+  if (streamParam === "1" || streamParam === "true") {
+    return true;
+  }
+  const accept = c.req.header("accept") ?? "";
+  return accept.includes("text/event-stream");
+}
+
+function createConditionalCompressMiddleware(): (
+  c: Context,
+  next: Next,
+) => Promise<Response | void> {
+  const compressMiddleware = compress();
+  return async (c: Context, next: Next) => {
+    if (shouldBypassCompression(c)) {
+      return next();
+    }
+    return compressMiddleware(c, next);
+  };
+}
 
 const SECRET_KEYS: Record<keyof ApiKeys, string> = {
   llm: LLM_API_KEY_SECRET_KEY,
@@ -73,13 +116,29 @@ export class ProxyServer {
   private pendingRefreshes: Promise<void> = Promise.resolve();
   private readonly codexSearch: CodexStandaloneWebSearch;
   private readonly webSearchProvider: ExaMcpWebSearchProvider;
+  private readonly sessionStore = new SessionTokenStore();
+  private readonly sessionHub: SessionHub;
 
   constructor(
     port = DEFAULT_CONFIG.proxyServerPort,
     context: vscode.ExtensionContext,
+    options: ProxyServerOptions = {},
   ) {
     this.context = context;
     this.port = port;
+    this.sessionHub =
+      options.sessionHub ??
+      new SessionHub([
+        new CodexDriver({
+          getCodexHome: () => {
+            const configured = readConfiguration().codexHome.trim();
+            if (configured) {
+              return configured;
+            }
+            return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+          },
+        }),
+      ]);
     const exaMcpClient = new ExaMcpClient({
       getApiKey: () =>
         Promise.resolve(this.context.secrets.get(EXA_API_KEY_SECRET_KEY)),
@@ -104,7 +163,7 @@ export class ProxyServer {
     const getCorsOrigins = () => readConfiguration().proxyServerCorsOrigins;
     this.app.use(createOriginGuardMiddleware(getCorsOrigins, [HEALTH_PATH]));
     this.app.use(createCorsMiddleware(getCorsOrigins));
-    this.app.use(compress());
+    this.app.use(createConditionalCompressMiddleware());
 
     // Port-conflict detection probes this route, so it needs no key.
     this.app.get(HEALTH_PATH, (c) => c.json({ name: "Agent Maestro" }));
@@ -113,8 +172,18 @@ export class ProxyServer {
     this.app.use("/api/anthropic/*", createAnthropicAuthMiddleware(getApiKeys));
     this.app.use("/api/openai/*", createOpenAIAuthMiddleware(getApiKeys));
     this.app.use("/api/gemini/*", createGeminiAuthMiddleware(getApiKeys));
-    this.app.use("/api/v1/*", createAdminAuthMiddleware(getApiKeys));
-    this.app.use("/openapi.json", createAdminAuthMiddleware(getApiKeys));
+    this.app.use(
+      "/api/v1/*",
+      createAdminAuthMiddleware(
+        getApiKeys,
+        this.sessionStore,
+        AUTH_EXEMPT_V1_PATHS,
+      ),
+    );
+    this.app.use(
+      "/openapi.json",
+      createAdminAuthMiddleware(getApiKeys, this.sessionStore),
+    );
 
     // Register routes under the /api/v1 namespace
     this.app.route("/api/v1", this.getApiV1Routes());
@@ -130,11 +199,22 @@ export class ProxyServer {
 
     // GET /openapi.json - OpenAPI specification
     this.app.doc("/openapi.json", this.getOpenApiDocTpl());
+
+    // Built-in Podium web UI (/ -> /podium, /podium/* static SPA)
+    const webDistDir =
+      options.webDistDir ??
+      path.join(this.context.extensionPath ?? process.cwd(), "dist", "web");
+    registerStaticRoutes(this.app, { webDistDir });
   }
 
   private getApiV1Routes(): OpenAPIHono {
     const routes = new OpenAPIHono();
 
+    registerAuthRoutes(routes, {
+      getApiKeys: () => this.apiKeys,
+      sessionStore: this.sessionStore,
+    });
+    registerPodiumRoutes(routes, { hub: this.sessionHub });
     registerInfoRoutes(routes);
     registerLmRoutes(routes);
     registerWorkspaceRoutes(routes);
@@ -219,6 +299,11 @@ export class ProxyServer {
             "Gemini-compatible API endpoints using VSCode Language Models",
         },
         {
+          name: "Podium",
+          description:
+            "Remote live-watch web UI sessions, agents, and browser auth",
+        },
+        {
           name: "Documentation",
           description: "API documentation",
         },
@@ -289,6 +374,7 @@ export class ProxyServer {
   async stop(): Promise<void> {
     // Stop port monitoring if active
     this.stopPortMonitoring();
+    this.sessionHub.dispose();
 
     if (!this.isRunning) {
       logger.warn("Server is not running");
@@ -419,6 +505,11 @@ export class ProxyServer {
     }
     for (const kind of changed) {
       logger.info(`${KEY_LABELS[kind]} API key is now ${next[kind].status}`);
+      if (kind === "admin") {
+        // Invalidate existing browser session cookies whenever the Admin key
+        // is rotated, cleared, or locked.
+        this.sessionStore.clear();
+      }
     }
     this.warnIfWildcardWithoutKeys();
   }

@@ -5,6 +5,7 @@ export interface AgentMaestroConfiguration {
   allowOutsideWorkspaceAccess: boolean;
   fallbackModelId: string;
   proxyServerCorsOrigins: string[];
+  codexHome: string;
 }
 
 /**
@@ -15,6 +16,7 @@ export const CONFIG_KEYS = {
   ALLOW_OUTSIDE_WORKSPACE_ACCESS: "agent-maestro.allowOutsideWorkspaceAccess",
   FALLBACK_MODEL_ID: "agent-maestro.fallbackModelId",
   PROXY_SERVER_CORS_ORIGINS: "agent-maestro.proxyServerCorsOrigins",
+  CODEX_HOME: "agent-maestro.codexHome",
 } as const;
 
 /**
@@ -25,6 +27,7 @@ export const DEFAULT_CONFIG: AgentMaestroConfiguration = {
   allowOutsideWorkspaceAccess: false,
   fallbackModelId: "",
   proxyServerCorsOrigins: [],
+  codexHome: "",
 };
 
 /**
@@ -49,6 +52,10 @@ export const readConfiguration = (): AgentMaestroConfiguration => {
     proxyServerCorsOrigins: config.get<string[]>(
       CONFIG_KEYS.PROXY_SERVER_CORS_ORIGINS,
       DEFAULT_CONFIG.proxyServerCorsOrigins,
+    ),
+    codexHome: config.get<string>(
+      CONFIG_KEYS.CODEX_HOME,
+      DEFAULT_CONFIG.codexHome,
     ),
   };
 };
