@@ -6,6 +6,7 @@ import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 
+import { ClaudeDriver } from "../agents/drivers/claudeDriver";
 import { CodexDriver } from "../agents/drivers/codexDriver";
 import { SessionHub } from "../agents/sessionHub";
 import { DEFAULT_CONFIG, readConfiguration } from "../utils/config";
@@ -117,7 +118,9 @@ export class ProxyServer {
   private readonly codexSearch: CodexStandaloneWebSearch;
   private readonly webSearchProvider: ExaMcpWebSearchProvider;
   private readonly sessionStore = new SessionTokenStore();
-  private readonly sessionHub: SessionHub;
+  private readonly customSessionHub: boolean;
+  private sessionHub: SessionHub;
+  private hubDisposed = false;
 
   constructor(
     port = DEFAULT_CONFIG.proxyServerPort,
@@ -126,19 +129,8 @@ export class ProxyServer {
   ) {
     this.context = context;
     this.port = port;
-    this.sessionHub =
-      options.sessionHub ??
-      new SessionHub([
-        new CodexDriver({
-          getCodexHome: () => {
-            const configured = readConfiguration().codexHome.trim();
-            if (configured) {
-              return configured;
-            }
-            return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-          },
-        }),
-      ]);
+    this.customSessionHub = options.sessionHub !== undefined;
+    this.sessionHub = options.sessionHub ?? this.createDefaultSessionHub();
     const exaMcpClient = new ExaMcpClient({
       getApiKey: () =>
         Promise.resolve(this.context.secrets.get(EXA_API_KEY_SECRET_KEY)),
@@ -207,6 +199,31 @@ export class ProxyServer {
     registerStaticRoutes(this.app, { webDistDir });
   }
 
+  private createDefaultSessionHub(): SessionHub {
+    return new SessionHub([
+      new CodexDriver({
+        getCodexHome: () => {
+          const configured = readConfiguration().codexHome.trim();
+          if (configured) {
+            return configured;
+          }
+          return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+        },
+      }),
+      new ClaudeDriver({
+        getClaudeHome: () => {
+          const configured = readConfiguration().claudeHome.trim();
+          if (configured) {
+            return configured;
+          }
+          return (
+            process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")
+          );
+        },
+      }),
+    ]);
+  }
+
   private getApiV1Routes(): OpenAPIHono {
     const routes = new OpenAPIHono();
 
@@ -214,7 +231,7 @@ export class ProxyServer {
       getApiKeys: () => this.apiKeys,
       sessionStore: this.sessionStore,
     });
-    registerPodiumRoutes(routes, { hub: this.sessionHub });
+    registerPodiumRoutes(routes, { getHub: () => this.sessionHub });
     registerInfoRoutes(routes);
     registerLmRoutes(routes);
     registerWorkspaceRoutes(routes);
@@ -315,6 +332,10 @@ export class ProxyServer {
     if (this.isRunning) {
       return { started: false, reason: "Proxy server is already running" };
     }
+    if (this.hubDisposed && !this.customSessionHub) {
+      this.sessionHub = this.createDefaultSessionHub();
+      this.hubDisposed = false;
+    }
 
     // Analyze the current port usage
     const analysis = await analyzePortUsage(this.port);
@@ -375,6 +396,7 @@ export class ProxyServer {
     // Stop port monitoring if active
     this.stopPortMonitoring();
     this.sessionHub.dispose();
+    this.hubDisposed = true;
 
     if (!this.isRunning) {
       logger.warn("Server is not running");

@@ -6,6 +6,7 @@ export interface AgentMaestroConfiguration {
   fallbackModelId: string;
   proxyServerCorsOrigins: string[];
   codexHome: string;
+  claudeHome: string;
 }
 
 /**
@@ -17,6 +18,7 @@ export const CONFIG_KEYS = {
   FALLBACK_MODEL_ID: "agent-maestro.fallbackModelId",
   PROXY_SERVER_CORS_ORIGINS: "agent-maestro.proxyServerCorsOrigins",
   CODEX_HOME: "agent-maestro.codexHome",
+  CLAUDE_HOME: "agent-maestro.claudeHome",
 } as const;
 
 /**
@@ -28,6 +30,7 @@ export const DEFAULT_CONFIG: AgentMaestroConfiguration = {
   fallbackModelId: "",
   proxyServerCorsOrigins: [],
   codexHome: "",
+  claudeHome: "",
 };
 
 /**
@@ -56,6 +59,10 @@ export const readConfiguration = (): AgentMaestroConfiguration => {
     codexHome: config.get<string>(
       CONFIG_KEYS.CODEX_HOME,
       DEFAULT_CONFIG.codexHome,
+    ),
+    claudeHome: config.get<string>(
+      CONFIG_KEYS.CLAUDE_HOME,
+      DEFAULT_CONFIG.claudeHome,
     ),
   };
 };

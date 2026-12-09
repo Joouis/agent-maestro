@@ -40,6 +40,7 @@ export class SessionHub {
     string,
     Set<SessionEventListener>
   >();
+  private readonly disposeListeners = new Set<() => void>();
   private readonly idleGraceMs: number;
   private watching = false;
   private stopTimer?: NodeJS.Timeout;
@@ -269,22 +270,40 @@ export class SessionHub {
     };
   }
 
+  /** Registers a callback invoked when this hub is disposed (e.g. to close open SSE streams). */
+  onDispose(listener: () => void): () => void {
+    this.disposeListeners.add(listener);
+    return () => {
+      this.disposeListeners.delete(listener);
+    };
+  }
+
   /** Immediately stop all watchers, clear pending timers, and dispose driver runtimes. */
   dispose(): void {
     if (this.stopTimer) {
       clearTimeout(this.stopTimer);
       this.stopTimer = undefined;
     }
-    this.globalListeners.clear();
-    this.sessionListeners.clear();
+    // Dispose drivers BEFORE clearing listeners/callbacks so drivers can notify
+    // connected SSE subscribers (e.g. expiring pending interactions) cleanly.
+    for (const driver of this.drivers.values()) {
+      driver.dispose?.();
+    }
     if (this.watching) {
       this.watching = false;
       for (const driver of this.drivers.values()) {
         driver.stopWatching();
       }
     }
-    for (const driver of this.drivers.values()) {
-      driver.dispose?.();
+    this.globalListeners.clear();
+    this.sessionListeners.clear();
+    for (const cb of Array.from(this.disposeListeners)) {
+      this.disposeListeners.delete(cb);
+      try {
+        cb();
+      } catch {
+        // Ignore teardown listener errors.
+      }
     }
   }
 

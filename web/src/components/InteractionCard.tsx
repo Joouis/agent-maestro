@@ -144,21 +144,22 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
 
 function QuestionBlock({
   question,
-  selectedOption,
+  selectedOptions,
   customText,
   disabled,
-  onSelectOption,
+  onToggleOption,
   onChangeCustom,
 }: {
   question: InteractionQuestion;
-  selectedOption: string;
+  selectedOptions: string[];
   customText: string;
   disabled: boolean;
-  onSelectOption: (value: string) => void;
+  onToggleOption: (value: string) => void;
   onChangeCustom: (value: string) => void;
 }) {
   const showCustom =
     question.allowCustomAnswer !== false || question.options.length === 0;
+  const isMulti = Boolean(question.multiSelect);
 
   return (
     <div className="space-y-1.5">
@@ -174,15 +175,20 @@ function QuestionBlock({
       {question.options.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {question.options.map((opt) => {
-            const active = selectedOption === opt.id && !customText.trim();
+            const active = isMulti
+              ? selectedOptions.includes(opt.id)
+              : selectedOptions[0] === opt.id && !customText.trim();
             return (
               <button
                 key={opt.id}
                 type="button"
                 disabled={disabled}
+                aria-pressed={active}
                 onClick={() => {
-                  onSelectOption(opt.id);
-                  onChangeCustom("");
+                  onToggleOption(opt.id);
+                  if (!isMulti) {
+                    onChangeCustom("");
+                  }
                 }}
                 className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition disabled:opacity-60 ${
                   active
@@ -216,7 +222,9 @@ function QuestionBlock({
           onChange={(e) => onChangeCustom(e.target.value)}
           placeholder={
             question.options.length > 0
-              ? "Or type a custom answer..."
+              ? isMulti
+                ? "Add a custom answer (optional)..."
+                : "Or type a custom answer..."
               : "Type your answer..."
           }
           className="w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-zinc-500 dark:border-amber-800 dark:bg-zinc-900 dark:text-zinc-100 dark:focus:border-zinc-400"
@@ -228,44 +236,95 @@ function QuestionBlock({
 
 function UserInputCard({ interaction, onRespond }: InteractionCardProps) {
   const questions = interaction.questions ?? [];
-  const [selectedByQ, setSelectedByQ] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = {};
-    for (const q of questions) {
-      if (q.options.length > 0) {
-        initial[q.id] = q.options[0].id;
+  const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>(
+    () => {
+      const initial: Record<string, string[]> = {};
+      for (const q of questions) {
+        if (!q.multiSelect && q.options.length > 0) {
+          initial[q.id] = [q.options[0].id];
+        } else {
+          initial[q.id] = [];
+        }
       }
-    }
-    return initial;
-  });
+      return initial;
+    },
+  );
   const [customByQ, setCustomByQ] = useState<Record<string, string>>({});
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingAction, setSubmittingAction] = useState<
+    "submit" | "cancel" | null
+  >(null);
   const [error, setError] = useState<string | null>(null);
+
+  const allowCancel = Boolean(interaction.actions?.includes("cancel"));
+  const isBusy = submittingAction !== null;
 
   const canSubmit = questions.every((q) => {
     const custom = (customByQ[q.id] ?? "").trim();
-    const selected = (selectedByQ[q.id] ?? "").trim();
-    return Boolean(custom || selected);
+    const selected = (selectedByQ[q.id] ?? []).filter(
+      (v) => v.trim().length > 0,
+    );
+    return Boolean(custom || selected.length > 0);
   });
+
+  const handleToggleOption = (q: InteractionQuestion, optionId: string) => {
+    setSelectedByQ((prev) => {
+      const current = prev[q.id] ?? [];
+      if (q.multiSelect) {
+        const next = current.includes(optionId)
+          ? current.filter((v) => v !== optionId)
+          : [...current, optionId];
+        return { ...prev, [q.id]: next };
+      }
+      return { ...prev, [q.id]: [optionId] };
+    });
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canSubmit || submitting) {
+    if (!canSubmit || isBusy) {
       return;
     }
     const answers: Record<string, string[]> = {};
     for (const q of questions) {
       const custom = (customByQ[q.id] ?? "").trim();
-      const value = custom || (selectedByQ[q.id] ?? "").trim();
-      answers[q.id] = value ? [value] : [];
+      const selected = (selectedByQ[q.id] ?? [])
+        .map((v) => v.trim())
+        .filter(Boolean);
+      if (q.multiSelect) {
+        const combined =
+          custom && !selected.includes(custom)
+            ? [...selected, custom]
+            : selected;
+        answers[q.id] = combined;
+      } else {
+        const value = custom || selected[0] || "";
+        answers[q.id] = value ? [value] : [];
+      }
     }
 
-    setSubmitting(true);
+    setSubmittingAction("submit");
     setError(null);
     try {
       await onRespond(interaction.requestId, { kind: "user_input", answers });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to submit answer");
-      setSubmitting(false);
+      setSubmittingAction(null);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (!allowCancel || isBusy) {
+      return;
+    }
+    setSubmittingAction("cancel");
+    setError(null);
+    try {
+      await onRespond(interaction.requestId, { kind: "cancel" });
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to cancel question",
+      );
+      setSubmittingAction(null);
     }
   };
 
@@ -283,12 +342,10 @@ function UserInputCard({ interaction, onRespond }: InteractionCardProps) {
             <QuestionBlock
               key={q.id}
               question={q}
-              selectedOption={selectedByQ[q.id] ?? ""}
+              selectedOptions={selectedByQ[q.id] ?? []}
               customText={customByQ[q.id] ?? ""}
-              disabled={submitting}
-              onSelectOption={(val) =>
-                setSelectedByQ((prev) => ({ ...prev, [q.id]: val }))
-              }
+              disabled={isBusy}
+              onToggleOption={(val) => handleToggleOption(q, val)}
               onChangeCustom={(val) =>
                 setCustomByQ((prev) => ({ ...prev, [q.id]: val }))
               }
@@ -299,13 +356,28 @@ function UserInputCard({ interaction, onRespond }: InteractionCardProps) {
             <p className="text-xs text-red-700 dark:text-red-300">{error}</p>
           )}
 
-          <div className="flex justify-end">
+          <div className="flex justify-end gap-2">
+            {allowCancel && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleCancel()}
+                className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${APPROVAL_META.cancel.className}`}
+              >
+                {submittingAction === "cancel" && (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                )}
+                Cancel
+              </button>
+            )}
             <button
               type="submit"
-              disabled={!canSubmit || submitting}
+              disabled={!canSubmit || isBusy}
               className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
             >
-              {submitting && <Loader2 className="h-3 w-3 animate-spin" />}
+              {submittingAction === "submit" && (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              )}
               Submit
             </button>
           </div>

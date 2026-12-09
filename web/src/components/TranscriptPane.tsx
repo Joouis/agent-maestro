@@ -121,7 +121,7 @@ export function TranscriptPane({
           Select a session to watch live
         </h2>
         <p className="mt-1 max-w-xs text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-          Pick any Codex Desktop or CLI session from the sidebar. Messages,
+          Pick any Codex or Claude Code session from the sidebar. Messages,
           reasoning, and tool executions stream automatically.
         </p>
       </main>

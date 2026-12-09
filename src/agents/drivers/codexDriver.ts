@@ -1727,6 +1727,12 @@ export class CodexDriver implements AgentDriver {
     let outcome: InteractionOutcome;
 
     if (entry.pending.kind === "user_input") {
+      if (reply.kind === "cancel") {
+        throw new AgentControlError(
+          "unsupported",
+          "Codex user_input requests cannot be cancelled directly; interrupt the turn instead",
+        );
+      }
       if (reply.kind !== "user_input") {
         throw new AgentControlError(
           "unsupported",
@@ -1739,6 +1745,9 @@ export class CodexDriver implements AgentDriver {
       }
       wireResult = { answers };
       outcome = "answered";
+    } else if (reply.kind === "cancel") {
+      wireResult = { decision: "cancel" };
+      outcome = "cancelled";
     } else {
       if (reply.kind !== "approval") {
         throw new AgentControlError(

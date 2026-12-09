@@ -5,6 +5,7 @@ import {
   ApiError,
   fetchAgents,
   fetchAuthStatus,
+  fetchSession,
   fetchSessionEvents,
   fetchSessions,
   getGlobalEventsUrl,
@@ -125,6 +126,9 @@ export function App() {
     authStatus && (!authStatus.authRequired || authStatus.authenticated),
   );
 
+  const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
+  selectedSessionIdRef.current = selectedSessionId;
+
   const loadInitialData = useCallback(async () => {
     setSessionsLoading(true);
     try {
@@ -133,7 +137,24 @@ export function App() {
         fetchSessions(50),
       ]);
       setAgents(agentList);
-      setSessions(sessionList);
+      const currentSelected = selectedSessionIdRef.current;
+      let merged = sessionList;
+      if (
+        currentSelected &&
+        !sessionList.some((s) => s.id === currentSelected)
+      ) {
+        const fetched = await fetchSession(currentSelected).catch(
+          () => undefined,
+        );
+        if (fetched) {
+          merged = mergeSessionList(sessionList, {
+            type: "session_upsert",
+            sessionId: fetched.id,
+            session: fetched,
+          });
+        }
+      }
+      setSessions(merged);
     } catch (err) {
       if (
         err instanceof ApiError &&
@@ -217,6 +238,42 @@ export function App() {
 
   const sessionsRef = useRef<UnifiedSession[]>(sessions);
   sessionsRef.current = sessions;
+
+  // Hydrate deep-linked sessions that fall outside the initial top-50 sidebar list.
+  useEffect(() => {
+    if (!isAuthorized || !selectedSessionId) {
+      return;
+    }
+    if (sessionsRef.current.some((s) => s.id === selectedSessionId)) {
+      return;
+    }
+    let cancelled = false;
+    void fetchSession(selectedSessionId)
+      .then((session) => {
+        if (cancelled) {
+          return;
+        }
+        setSessions((prev) =>
+          mergeSessionList(prev, {
+            type: "session_upsert",
+            sessionId: session.id,
+            session,
+          }),
+        );
+      })
+      .catch((err) => {
+        if (
+          !cancelled &&
+          err instanceof ApiError &&
+          (err.status === 401 || err.status === 403)
+        ) {
+          void checkAuth();
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthorized, selectedSessionId, checkAuth]);
 
   // Per-session SSE stream with automatic reconnect from highest received seq.
   useEffect(() => {

@@ -82,6 +82,12 @@
           "default": "",
           "description": "Optional override for the Codex home directory (defaults to CODEX_HOME environment variable or ~/.codex).",
           "scope": "application"
+        },
+        "agent-maestro.claudeHome": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the Claude Code home directory (defaults to CLAUDE_CONFIG_DIR environment variable or ~/.claude).",
+          "scope": "application"
         }
       }
     },

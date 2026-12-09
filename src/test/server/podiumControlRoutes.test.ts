@@ -273,7 +273,7 @@ suite(
         });
         assert.strictEqual(calls.sentMessages.length, 1);
 
-        // Writer lock busy -> 409.
+        // Writer lock busy -> 409, and turn_in_progress -> 409.
         setSendError(new AgentControlError("session_busy", "Busy elsewhere"));
         const busyRes = await app.request(
           "http://localhost:23333/api/v1/sessions/codex%3Ademo/messages",
@@ -288,6 +288,23 @@ suite(
           },
         );
         assert.strictEqual(busyRes.status, 409);
+
+        setSendError(
+          new AgentControlError("turn_in_progress", "Turn still running"),
+        );
+        const turnInProgressRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/messages",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ text: "Wait" }),
+          },
+        );
+        assert.strictEqual(turnInProgressRes.status, 409);
         setSendError(undefined);
 
         // Unknown session -> 404.
@@ -349,6 +366,26 @@ suite(
         );
         assert.strictEqual(okReply.status, 200);
         assert.strictEqual(calls.replies[0].requestId, "demo:1:7");
+
+        // Cancel interaction reply validates and forwards { kind: "cancel" }.
+        const okCancelReply = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/interactions/demo%3A1%3A9",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ kind: "cancel" }),
+          },
+        );
+        assert.strictEqual(okCancelReply.status, 200);
+        assert.deepStrictEqual(calls.replies[1], {
+          nativeId: "demo",
+          requestId: "demo:1:9",
+          reply: { kind: "cancel" },
+        });
 
         setReplyError(
           new AgentControlError("runtime_unavailable", "Child exited"),

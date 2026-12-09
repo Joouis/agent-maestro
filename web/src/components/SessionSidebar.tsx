@@ -174,8 +174,8 @@ export function SessionSidebar({
             </p>
             {!loading && !query.trim() && (
               <p className="mt-1 leading-relaxed">
-                Start a conversation in Codex Desktop or Codex CLI — it will
-                appear here automatically.
+                Start a conversation in Codex or Claude Code — it will appear
+                here automatically.
               </p>
             )}
           </div>

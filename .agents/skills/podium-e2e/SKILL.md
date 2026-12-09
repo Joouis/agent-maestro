@@ -1,6 +1,6 @@
 ---
 name: podium-e2e
-description: Run an automated browser E2E test of Agent Maestro Podium (/podium) using @playwright/cli against a VS Code Insiders development host on port 33333 while executing a real Codex CLI task. Verifies initial session discovery, zero-refresh real-time session & transcript streaming (user message, tool calls, assistant reply), Phase 2 interactive control (Composer send/steer, Stop interrupt, writer-lock conflict busy state & Retry recovery), mobile responsiveness, and clean teardown. Opt-in only — consumes live Copilot model quota and writes a real Codex rollout under ~/.codex/sessions.
+description: Run an automated browser E2E test of Agent Maestro Podium (/podium) using @playwright/cli against a VS Code Insiders development host on port 33333 while executing real Codex CLI and Claude Code tasks. Verifies initial session discovery, zero-refresh real-time session & transcript streaming (user message, tool calls, assistant reply), Phase 2 Codex interactive control (Composer send/steer, Stop interrupt, daemon attach, writer-lock conflict busy state & Retry recovery), Phase 3a Claude Code integration (live watch, managed follow-up, session-scoped approval card, unified Stop interrupt, external PID conflict & Retry recovery), mobile responsiveness, and clean teardown. Opt-in only — consumes live Copilot model quota.
 ---
 
 # Agent Maestro Podium Live Browser E2E Test
@@ -119,7 +119,20 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
      - Note: `codex exec` always persists `approval_policy: "never"`. To seed a thread that asks for approvals, start a fresh thread via `codex app-server --stdio` calling `thread/start` with `{ cwd, approvalPolicy: "on-request", sandbox: "read-only" }`, run one short harmless turn so the rollout exists on disk, then exit the seed child so the lock releases.
      - Open that thread in `/podium` and send a prompt requesting an escalated shell command (e.g., `Run a shell command with elevated permissions (sandbox_permissions: require_escalated) to run 'echo PODIUM_APPROVED_CMD_OK' and return its stdout.`).
      - Confirm the amber approval card appears in the tray above Composer (`Approval needed` header badge + sidebar amber dot + `Accept` / `Accept for session` / `Decline` / `Cancel` buttons), click **Accept**, and verify the card dismisses cleanly and the command output streams into the transcript.
-5. Test responsive mobile viewport:
+5. _(Phase 3a — Claude Code Live Watch & Managed Control)_ Verify Claude Code integration directly from the browser UI (without reloading), using an isolated temp `CLAUDE_CONFIG_DIR` (configured temporarily via Insiders `agent-maestro.claudeHome` so `~/.claude` stays clean, and restored in Step 5) pointing `ANTHROPIC_BASE_URL=http://127.0.0.1:33333/api/anthropic` and `ANTHROPIC_API_KEY=dummy`:
+   - **Discovery & Live Watch**:
+     - Run a real `claude -p "<MARKER>: inspect package.json and reply briefly"` task in the background with `CLAUDE_CONFIG_DIR=<tmpClaudeHome>`.
+     - Confirm the new Claude session (`claude · cli` badge) appears automatically in the left sidebar alongside Codex sessions, and its user message, tool calls (e.g., `Read`), and final reply stream into the transcript without reloading.
+   - **Managed Follow-up (`claude -p --resume <id>` stdio `stream-json`)**:
+     - Send a follow-up from Podium's Composer (`reply with just the word CLAUDE_PONG`). Confirm `POST /api/v1/sessions/<id>/messages` returns `200` (`action: "started"`), header badge transitions to **Managed**, button stays **Send** (no Steer while running), and the reply streams cleanly back to idle.
+   - **Inline Permission Approval Card (session-only actions)**:
+     - Send a prompt that invokes a permission-gated tool (e.g., `Run bash command 'echo PODIUM_CLAUDE_APPROVED'`).
+     - Confirm the amber approval card appears above Composer (`Approval needed`, `Accept` / `Decline` / `Cancel` — and `Accept for session` only when `destination: "session"` suggestions exist), click **Accept**, and confirm the card dismisses cleanly and the tool output streams in.
+   - **Unified Stop Interrupt (`interrupt` control_request)**:
+     - Send a prompt instructing Claude to run `sleep 20` via Bash; once approved/running, click **Stop**, confirm `POST /api/v1/sessions/<id>/interrupt` returns `200`, the turn transitions cleanly to **idle** (not `error`), and a subsequent follow-up still succeeds on the same session.
+   - **External PID Conflict (`409 session_busy`) & Retry Recovery**:
+     - Hold the session open with an external `claude` process (or live PID record in `<tmpClaudeHome>/sessions/<pid>.json` backed by a live process). Confirm Podium shows **Busy · live watch** and disables Composer with Lock + **Retry** (`409` on send); stop the external process, click **Retry**, send again, and confirm `200` recovery.
+6. Test responsive mobile viewport:
    - `$PW resize 390 844`, verify single-column transcript view + Composer + Back button (`aria-label="Back to sessions"`), click Back, and confirm the sidebar returns.
 
 ### 5. Cleanup and report
@@ -128,12 +141,13 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
    ```bash
    pnpm dlx @playwright/cli -s=podium-e2e close
    ```
-2. Stop the `codex app-server daemon` (`codex app-server daemon stop`) **only if this test started it**, and confirm no leftover `codex app-server` (including `pid-update-loop` updater helpers from temp/test runs) remain.
+2. Stop the `codex app-server daemon` (`codex app-server daemon stop`) **only if this test started it**, and confirm no leftover `codex app-server` (including `pid-update-loop` updater helpers from temp/test runs) or test `claude` child processes remain.
 3. Stop only the test-owned VS Code Insiders server on `:33333` and verify port `33333` is no longer listening while `:23333` remains untouched.
-4. Remove temporary screenshot/log directories created for the run (keep or report the generated `~/.codex/sessions/.../rollout-*.jsonl` paths).
+4. Restore Insiders `settings.json` (removing any temporary `agent-maestro.claudeHome` override) and remove temporary screenshot/log/Claude-home directories created for the run (keep or report any generated `~/.codex/sessions/.../rollout-*.jsonl` paths).
 5. Report a concise verification table covering:
-   - Browser engine used, Insiders version & port, Codex model & version
+   - Browser engine used, Insiders version & port, Codex & Claude versions/models
    - Baseline checks (`/` redirect, `/podium`, console errors, SSE `/api/v1/events`)
    - Live update timeline (session auto-appeared without reload, tool card streamed & expanded, final reply streamed, status `running -> idle`)
-   - Phase 2 interactive checks: Mode A (`Attached` co-control on daemon-loaded thread + unloaded thread staying `Managed`), Mode B (`Managed` Send + `Stop` interrupt), writer-lock `409` busy UI + Retry recovery, approval card (if triggered), mobile layout check
-   - Rollout file paths created under `~/.codex/sessions/`.
+   - Phase 2 Codex interactive checks: Mode A (`Attached` co-control on daemon-loaded thread + unloaded thread staying `Managed`), Mode B (`Managed` Send + `Stop` interrupt), writer-lock `409` busy UI + Retry recovery, approval card
+   - Phase 3a Claude Code checks: discovery & live watch, `Managed` follow-up, inline approval card, unified `Stop` interrupt + post-stop follow-up, external PID `409` busy UI + Retry recovery
+   - Mobile layout check and cleanup confirmation.

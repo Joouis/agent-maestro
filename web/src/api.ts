@@ -71,6 +71,11 @@ export function fetchSessions(limit = 50): Promise<UnifiedSession[]> {
   return requestJson<UnifiedSession[]>(`/api/v1/sessions?limit=${limit}`);
 }
 
+export function fetchSession(sessionId: string): Promise<UnifiedSession> {
+  const encodedId = encodeURIComponent(sessionId);
+  return requestJson<UnifiedSession>(`/api/v1/sessions/${encodedId}`);
+}
+
 export function fetchSessionEvents(
   sessionId: string,
   afterSeq = 0,

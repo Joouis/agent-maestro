@@ -44,6 +44,7 @@ export interface InteractionQuestion {
   header: string;
   question: string;
   options: InteractionOption[];
+  multiSelect?: boolean;
   allowCustomAnswer?: boolean;
   isSecret?: boolean;
 }
@@ -93,12 +94,14 @@ export interface SendMessageResult {
 
 export type InteractionReply =
   | { kind: "approval"; decision: ApprovalAction }
-  | { kind: "user_input"; answers: Record<string, string[]> };
+  | { kind: "user_input"; answers: Record<string, string[]> }
+  | { kind: "cancel" };
 
 export type AgentControlErrorCode =
   | "session_not_found"
   | "unsupported"
   | "session_busy"
+  | "turn_in_progress"
   | "interaction_not_found"
   | "turn_not_running"
   | "runtime_unavailable";

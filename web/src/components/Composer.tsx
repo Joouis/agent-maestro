@@ -17,8 +17,7 @@ interface ComposerProps {
   onInterruptTurn: () => Promise<void>;
 }
 
-const DEFAULT_BUSY_PLACEHOLDER =
-  "Open in another Codex window — live watch only";
+const DEFAULT_BUSY_PLACEHOLDER = "Open in another window — live watch only";
 
 export function Composer({
   session,
@@ -60,19 +59,32 @@ export function Composer({
     ? false
     : session.capabilities.sendMessage || retryUnlocked;
   const isRunning = session.status === "running";
-  const canInterrupt = isRunning && session.capabilities.interruptTurn;
+  const isWaitingInteraction =
+    session.status === "waiting_approval" ||
+    session.status === "waiting_question";
+  const canSteer = isRunning && session.capabilities.steerTurn;
+  const canSubmitNow =
+    canSend &&
+    !isWaitingInteraction &&
+    (!isRunning || session.capabilities.steerTurn);
+  const canInterrupt =
+    session.capabilities.interruptTurn && (isRunning || isWaitingInteraction);
 
   const placeholder = isBusyLocked
     ? session.lockReason || DEFAULT_BUSY_PLACEHOLDER
     : !canSend
       ? "Interactive control unavailable for this session"
-      : isRunning
-        ? "Steer this running turn... (Ctrl/Cmd+Enter to send)"
-        : "Send a follow-up message... (Ctrl/Cmd+Enter to send)";
+      : isWaitingInteraction
+        ? "Respond to the pending prompt above or click Stop"
+        : isRunning
+          ? canSteer
+            ? "Steer this running turn... (Ctrl/Cmd+Enter to send)"
+            : "Running — wait for completion or click Stop"
+          : "Send a follow-up message... (Ctrl/Cmd+Enter to send)";
 
   const submitMessage = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || !canSend || sending) {
+    if (!trimmed || !canSubmitNow || sending) {
       return;
     }
 
@@ -140,7 +152,7 @@ export function Composer({
             ref={textareaRef}
             rows={1}
             value={draft}
-            disabled={!canSend || sending}
+            disabled={!canSubmitNow || sending}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
@@ -184,9 +196,9 @@ export function Composer({
 
             <button
               type="button"
-              disabled={!canSend || sending || !draft.trim()}
+              disabled={!canSubmitNow || sending || !draft.trim()}
               onClick={() => void submitMessage()}
-              aria-label={isRunning ? "Steer turn" : "Send message"}
+              aria-label={canSteer ? "Steer turn" : "Send message"}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
             >
               {sending ? (
@@ -194,7 +206,7 @@ export function Composer({
               ) : (
                 <Send className="h-3.5 w-3.5" />
               )}
-              <span>{isRunning ? "Steer" : "Send"}</span>
+              <span>{canSteer ? "Steer" : "Send"}</span>
             </button>
           </div>
         </div>

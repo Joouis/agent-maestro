@@ -25,7 +25,8 @@ import {
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
 
 export interface PodiumRoutesOptions {
-  hub: SessionHub;
+  hub?: SessionHub;
+  getHub?: () => SessionHub;
   keepAliveMs?: number;
 }
 
@@ -367,6 +368,7 @@ function controlErrorStatus(
     case "session_busy":
     case "interaction_not_found":
     case "turn_not_running":
+    case "turn_in_progress":
       return 409;
     case "runtime_unavailable":
       return 503;
@@ -417,22 +419,29 @@ export function registerPodiumRoutes(
   app: OpenAPIHono,
   options: PodiumRoutesOptions,
 ): void {
-  const { hub, keepAliveMs = PODIUM_SSE_KEEPALIVE_MS } = options;
+  const { keepAliveMs = PODIUM_SSE_KEEPALIVE_MS } = options;
+  const resolveHub = (): SessionHub => {
+    const resolved = options.getHub ? options.getHub() : options.hub;
+    if (!resolved) {
+      throw new Error("SessionHub is not configured");
+    }
+    return resolved;
+  };
 
   app.openapi(listAgentsRoute, async (c) => {
-    const agents = await hub.probeAgents();
+    const agents = await resolveHub().probeAgents();
     return c.json(agents, 200);
   });
 
   app.openapi(listSessionsRoute, async (c) => {
     const { agentId, limit } = c.req.valid("query");
-    const sessions = await hub.listSessions({ agentId, limit });
+    const sessions = await resolveHub().listSessions({ agentId, limit });
     return c.json(sessions, 200);
   });
 
   app.openapi(getSessionRoute, async (c) => {
     const { id } = c.req.valid("param");
-    const session = await hub.getSession(id);
+    const session = await resolveHub().getSession(id);
     if (!session) {
       return c.json({ message: "Session not found" }, 404);
     }
@@ -440,6 +449,7 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(globalEventsRoute, (c) => {
+    const hub = resolveHub();
     c.header("Content-Type", "text/event-stream; charset=utf-8");
     c.header("Cache-Control", "no-cache, no-transform");
     c.header("Connection", "keep-alive");
@@ -478,16 +488,19 @@ export function registerPodiumRoutes(
       enqueue(": connected\n\n");
 
       await new Promise<void>((resolve) => {
+        let offDispose: (() => void) | undefined;
         const done = () => {
           if (closed) {
             return;
           }
           closed = true;
           clearInterval(keepAliveTimer);
+          offDispose?.();
           unsubscribe();
           resolve();
         };
 
+        offDispose = hub.onDispose(done);
         sseStream.onAbort(done);
         c.req.raw.signal.addEventListener("abort", done, { once: true });
       });
@@ -497,6 +510,7 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(getSessionEventsRoute, async (c) => {
+    const hub = resolveHub();
     const { id } = c.req.valid("param");
     const { afterSeq: queryAfterSeq, stream: streamParam } =
       c.req.valid("query");
@@ -593,16 +607,19 @@ export function registerPodiumRoutes(
       keepAliveTimer.unref();
 
       const finishPromise = new Promise<void>((resolve) => {
+        let offDispose: (() => void) | undefined;
         const done = () => {
           if (closed) {
             return;
           }
           closed = true;
           clearInterval(keepAliveTimer);
+          offDispose?.();
           unsubscribe();
           resolve();
         };
 
+        offDispose = hub.onDispose(done);
         sseStream.onAbort(done);
         c.req.raw.signal.addEventListener("abort", done, { once: true });
       });
@@ -655,7 +672,7 @@ export function registerPodiumRoutes(
     const { id } = c.req.valid("param");
     const body = c.req.valid("json");
     try {
-      const result = await hub.sendMessage(id, body);
+      const result = await resolveHub().sendMessage(id, body);
       return c.json(result, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -670,7 +687,7 @@ export function registerPodiumRoutes(
   app.openapi(interruptTurnRoute, async (c) => {
     const { id } = c.req.valid("param");
     try {
-      await hub.interruptTurn(id);
+      await resolveHub().interruptTurn(id);
       return c.json({ interrupted: true }, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -686,7 +703,7 @@ export function registerPodiumRoutes(
     const { id, requestId } = c.req.valid("param");
     const body = c.req.valid("json");
     try {
-      await hub.respondInteraction(id, requestId, body);
+      await resolveHub().respondInteraction(id, requestId, body);
       return c.json({ resolved: true }, 200);
     } catch (error) {
       const err = toControlErrorResponse(

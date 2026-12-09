@@ -44,6 +44,7 @@ export interface InteractionQuestion {
   header: string;
   question: string;
   options: InteractionOption[];
+  multiSelect?: boolean;
   allowCustomAnswer?: boolean;
   isSecret?: boolean;
 }
@@ -86,7 +87,8 @@ export interface SendMessageResult {
 
 export type InteractionReply =
   | { kind: "approval"; decision: ApprovalAction }
-  | { kind: "user_input"; answers: Record<string, string[]> };
+  | { kind: "user_input"; answers: Record<string, string[]> }
+  | { kind: "cancel" };
 
 export interface UnifiedSession {
   id: string;

@@ -65,6 +65,7 @@ export const InteractionQuestionSchema = z.object({
   header: z.string(),
   question: z.string(),
   options: z.array(InteractionOptionSchema),
+  multiSelect: z.boolean().optional(),
   allowCustomAnswer: z.boolean().optional(),
   isSecret: z.boolean().optional(),
 });
@@ -134,6 +135,9 @@ export const InteractionReplyRequestSchema = z
     z.object({
       kind: z.literal("user_input"),
       answers: z.record(z.string(), z.array(z.string())),
+    }),
+    z.object({
+      kind: z.literal("cancel"),
     }),
   ])
   .openapi("InteractionReplyRequest");

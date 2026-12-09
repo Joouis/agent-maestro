@@ -1,11 +1,19 @@
 import { type ChildProcess, spawn } from "child_process";
 import * as crypto from "crypto";
-import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as net from "net";
 import * as path from "path";
+import { StringDecoder } from "string_decoder";
 
+import {
+  type ResolvedSpawnSpec,
+  buildCliSpawnSpec,
+  isCliAvailable,
+  terminateChildProcess,
+} from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
+
+export type { ResolvedSpawnSpec };
 
 export type CodexAppServerMode = "daemon" | "managed";
 
@@ -53,13 +61,6 @@ export interface CodexAppServerClientOptions {
   onClose?: (reason?: string) => void;
 }
 
-export interface ResolvedSpawnSpec {
-  command: string;
-  args: string[];
-  env: NodeJS.ProcessEnv;
-  windowsVerbatimArguments?: boolean;
-}
-
 export const JSON_RPC_ERROR_TRANSPORT_CLOSED = -32000;
 export const JSON_RPC_ERROR_TIMEOUT = -32001;
 export const JSON_RPC_ERROR_METHOD_NOT_FOUND = -32601;
@@ -75,52 +76,6 @@ const WS_OPCODE_BINARY = 0x2;
 const WS_OPCODE_CLOSE = 0x8;
 const WS_OPCODE_PING = 0x9;
 const WS_OPCODE_PONG = 0xa;
-
-function isWindowsBatchFile(filePath: string): boolean {
-  const lower = filePath.toLowerCase();
-  return lower.endsWith(".cmd") || lower.endsWith(".bat");
-}
-
-function quoteCmdArg(arg: string): string {
-  if (/^[A-Za-z0-9_./:\\=-]+$/.test(arg)) {
-    return arg;
-  }
-  return `"${arg.replace(/"/g, '""')}"`;
-}
-
-/**
- * Resolves a bare command name on Windows `PATH`, preferring native `.exe`
- * executables over npm `.cmd` wrappers when both exist.
- */
-function findExecutableOnWindowsPath(
-  command: string,
-  env: NodeJS.ProcessEnv,
-): string | undefined {
-  if (
-    path.isAbsolute(command) ||
-    command.includes("\\") ||
-    command.includes("/")
-  ) {
-    return command;
-  }
-  const pathEnv = env.PATH ?? env.Path ?? "";
-  const dirs = pathEnv.split(";").filter(Boolean);
-  const exts = [".exe", ".cmd", ".bat"];
-
-  for (const ext of exts) {
-    for (const dir of dirs) {
-      const candidate = path.join(dir, `${command}${ext}`);
-      try {
-        if (fs.statSync(candidate).isFile()) {
-          return candidate;
-        }
-      } catch {
-        // Continue searching PATH.
-      }
-    }
-  }
-  return undefined;
-}
 
 /**
  * Builds a cross-platform `spawn` spec for `codex app-server`.
@@ -138,69 +93,20 @@ export function buildCodexSpawnSpec(
     platform?: NodeJS.Platform;
   } = {},
 ): ResolvedSpawnSpec {
-  const platform = options.platform ?? process.platform;
-  const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) };
-  delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE;
-  if (options.codexHome) {
-    env.CODEX_HOME = options.codexHome;
-  }
-
-  if (platform !== "win32") {
-    return { command, args, env };
-  }
-
-  const resolved = isWindowsBatchFile(command)
-    ? command
-    : command.toLowerCase().endsWith(".exe")
-      ? command
-      : (findExecutableOnWindowsPath(command, env) ?? `${command}.cmd`);
-
-  if (isWindowsBatchFile(resolved)) {
-    const comspec = env.ComSpec ?? env.COMSPEC ?? "cmd.exe";
-    const cmdLine = [resolved, ...args].map(quoteCmdArg).join(" ");
-    return {
-      command: comspec,
-      args: ["/d", "/s", "/c", `"${cmdLine}"`],
-      env,
-      windowsVerbatimArguments: true,
-    };
-  }
-
-  return { command: resolved, args, env };
+  return buildCliSpawnSpec(command, args, {
+    baseEnv: options.baseEnv,
+    platform: options.platform,
+    stripEnv: ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"],
+    setEnv: options.codexHome ? { CODEX_HOME: options.codexHome } : undefined,
+  });
 }
 
 /** Checks whether the `codex` CLI binary is discoverable on `PATH` (or at an explicit path). */
-export async function isCodexCliAvailable(
+export function isCodexCliAvailable(
   command = "codex",
   platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
-  if (path.isAbsolute(command) || command.includes(path.sep)) {
-    try {
-      await fsPromises.access(command, fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  if (platform === "win32") {
-    return findExecutableOnWindowsPath(command, process.env) !== undefined;
-  }
-
-  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    const candidate = path.join(dir, command);
-    try {
-      const st = await fsPromises.stat(candidate);
-      if (st.isFile()) {
-        await fsPromises.access(candidate, fs.constants.X_OK);
-        return true;
-      }
-    } catch {
-      // Keep scanning PATH.
-    }
-  }
-  return false;
+  return isCliAvailable(command, platform);
 }
 
 export function getCodexDaemonSocketPath(codexHome: string): string {
@@ -229,23 +135,32 @@ export async function hasCodexDaemonSocket(
 
 class StdioChildTransport implements CodexRpcTransport {
   private readonly child: ChildProcess;
+  private readonly usesWindowsCmdWrapper: boolean;
   private lineHandler?: (line: string) => void;
   private closeHandler?: (reason?: string) => void;
   private stdoutBuffer = "";
+  private readonly stdoutDecoder = new StringDecoder("utf8");
+  private readonly stderrDecoder = new StringDecoder("utf8");
   private stderrTail = "";
   private closed = false;
   private killTimer?: NodeJS.Timeout;
 
   constructor(spec: ResolvedSpawnSpec) {
+    this.usesWindowsCmdWrapper = Boolean(spec.usesWindowsCmdWrapper);
     this.child = spawn(spec.command, spec.args, {
       env: spec.env,
+      cwd: spec.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       windowsVerbatimArguments: spec.windowsVerbatimArguments,
     });
 
+    this.child.stdin?.on("error", (err) => {
+      this.closeWithReason(`stdin error: ${err.message}`);
+    });
+
     this.child.stdout?.on("data", (chunk: Buffer) => {
-      this.stdoutBuffer += chunk.toString("utf8");
+      this.stdoutBuffer += this.stdoutDecoder.write(chunk);
       const lines = this.stdoutBuffer.split("\n");
       this.stdoutBuffer = lines.pop() ?? "";
       for (const raw of lines) {
@@ -257,7 +172,7 @@ class StdioChildTransport implements CodexRpcTransport {
     });
 
     this.child.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
+      const text = this.stderrDecoder.write(chunk);
       this.stderrTail = (this.stderrTail + text).slice(-1024);
       logger.debug(`codex app-server stderr: ${text.trim()}`);
     });
@@ -290,28 +205,23 @@ class StdioChildTransport implements CodexRpcTransport {
       return;
     }
     this.closed = true;
-    try {
-      this.child.stdin?.end();
-    } catch {
-      // Ignore already-closed stdin.
+    this.killTimer = terminateChildProcess(this.child, {
+      usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
+      graceMs: CHILD_KILL_GRACE_MS,
+    });
+  }
+
+  private closeWithReason(reason: string): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.killTimer = terminateChildProcess(this.child, {
+        usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
+        graceMs: CHILD_KILL_GRACE_MS,
+      });
     }
-    if (this.child.exitCode === null && !this.child.killed) {
-      try {
-        this.child.kill("SIGTERM");
-      } catch {
-        // Ignore kill error.
-      }
-      this.killTimer = setTimeout(() => {
-        if (this.child.exitCode === null) {
-          try {
-            this.child.kill("SIGKILL");
-          } catch {
-            // Ignore kill error.
-          }
-        }
-      }, CHILD_KILL_GRACE_MS);
-      this.killTimer.unref();
-    }
+    const cb = this.closeHandler;
+    this.closeHandler = undefined;
+    cb?.(reason);
   }
 
   onLine(handler: (line: string) => void): void {
@@ -327,13 +237,10 @@ class StdioChildTransport implements CodexRpcTransport {
       clearTimeout(this.killTimer);
       this.killTimer = undefined;
     }
-    const alreadyClosed = this.closed;
     this.closed = true;
-    if (!alreadyClosed || this.closeHandler) {
-      const cb = this.closeHandler;
-      this.closeHandler = undefined;
-      cb?.(reason);
-    }
+    const cb = this.closeHandler;
+    this.closeHandler = undefined;
+    cb?.(reason);
   }
 }
 

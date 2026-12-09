@@ -942,4 +942,67 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       "in-flight managed child must be closed after dispose()",
     );
   });
+
+  test("respondInteraction handles { kind: 'cancel' } for approval and rejects it with 400 unsupported for user_input", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000902";
+    await writeRollout(tmpDir, threadId, "Cancel reply semantics");
+
+    let transportRef: ScriptedTransport | undefined;
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        transportRef = new ScriptedTransport((method) => {
+          if (method === "thread/resume") {
+            return { result: { thread: { status: { type: "idle" } } } };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_c1" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport: transportRef });
+      },
+    });
+
+    try {
+      await driver.sendMessage(threadId, { text: "Trigger both requests" });
+      assert.ok(transportRef);
+
+      transportRef.emitServerRequest(
+        51,
+        "item/commandExecution/requestApproval",
+        { threadId, turnId: "turn_c1", command: "rm -rf build" },
+      );
+      const approvalPending = driver.getPendingInteractions(threadId)[0];
+      assert.ok(approvalPending);
+
+      await driver.respondInteraction(threadId, approvalPending.requestId, {
+        kind: "cancel",
+      });
+      assert.deepStrictEqual(transportRef.serverResponses[0], {
+        id: 51,
+        result: { decision: "cancel" },
+      });
+
+      transportRef.emitServerRequest(52, "item/tool/requestUserInput", {
+        threadId,
+        turnId: "turn_c1",
+        questions: [{ id: "q1", header: "Choice", question: "Pick?" }],
+      });
+      const questionPending = driver.getPendingInteractions(threadId)[0];
+      assert.ok(questionPending);
+
+      await assert.rejects(
+        driver.respondInteraction(threadId, questionPending.requestId, {
+          kind: "cancel",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
 });
