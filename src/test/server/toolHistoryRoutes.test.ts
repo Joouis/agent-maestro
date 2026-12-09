@@ -2197,4 +2197,188 @@ suite("Normalized history through official SDKs", () => {
     assert.strictEqual(res.status, 500);
     assert.strictEqual(attempts, 1);
   });
+
+  test("Gemini retries once without thoughtSignatures when 400 rejection occurs on first stream iteration in JSON and SSE", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    const requestBody = JSON.stringify({
+      contents: [
+        { role: "user", parts: [{ text: "hi" }] },
+        {
+          role: "model",
+          parts: [{ text: "prior", thoughtSignature: "Zm9yZWlnbi1zaWc=" }],
+        },
+        { role: "user", parts: [{ text: "continue" }] },
+      ],
+    });
+
+    for (const streaming of [false, true]) {
+      const attempts: vscode.LanguageModelChatMessage[][] = [];
+      const model = {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        vendor: "copilot",
+        family: "gemini-4-neon",
+        version: "1",
+        maxInputTokens: 64000,
+        sendRequest: async (messages: vscode.LanguageModelChatMessage[]) => {
+          attempts.push(messages);
+          const attemptIndex = attempts.length;
+          return {
+            stream: (async function* () {
+              if (attemptIndex === 1) {
+                throw new Error(
+                  "Request failed with status 400: invalid thought_signature",
+                );
+              }
+              yield new vscode.LanguageModelTextPart("Recovered from stream.");
+            })(),
+            text: (async function* () {})(),
+          };
+        },
+        countTokens: async () => 1,
+      } as unknown as vscode.LanguageModelChat;
+
+      const app = new OpenAPIHono();
+      registerGeminiRoutes(app, {
+        resolveChatModelClient: async () => ({ client: model }),
+      });
+
+      const endpoint = streaming
+        ? "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+        : "/v1beta/models/gemini-4-neon:generateContent";
+      const res = await app.request(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: requestBody,
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(attempts.length, 2);
+      assert.strictEqual(
+        attempts[0][1].content.some((p) => p instanceof runtime.Thinking),
+        true,
+      );
+      assert.strictEqual(
+        attempts[1][1].content.some((p) => p instanceof runtime.Thinking),
+        false,
+      );
+
+      if (!streaming) {
+        const body = (await res.json()) as {
+          candidates: Array<{
+            content: { parts: Array<{ text?: string }> };
+            finishReason: string;
+          }>;
+        };
+        assert.deepStrictEqual(body.candidates[0].content.parts, [
+          { text: "Recovered from stream." },
+        ]);
+        assert.strictEqual(body.candidates[0].finishReason, "STOP");
+      } else {
+        const events = (await res.text())
+          .split("\n\n")
+          .filter((b) => b.startsWith("data: "))
+          .map(
+            (b) =>
+              JSON.parse(b.slice(6)) as {
+                candidates?: Array<{
+                  content?: { parts?: Array<{ text?: string }> };
+                  finishReason?: string;
+                }>;
+              },
+          );
+        const texts = events.flatMap(
+          (ev) =>
+            ev.candidates?.[0]?.content?.parts
+              ?.map((p) => p.text)
+              .filter((t): t is string => t !== undefined) ?? [],
+        );
+        assert.deepStrictEqual(texts, ["Recovered from stream."]);
+        assert.strictEqual(
+          events.at(-1)?.candidates?.[0]?.finishReason,
+          "STOP",
+        );
+      }
+    }
+  });
+
+  test("Gemini does not retry without thoughtSignatures if stream fails after yielding a chunk", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    const requestBody = JSON.stringify({
+      contents: [
+        { role: "user", parts: [{ text: "hi" }] },
+        {
+          role: "model",
+          parts: [{ text: "prior", thoughtSignature: "Zm9yZWlnbi1zaWc=" }],
+        },
+        { role: "user", parts: [{ text: "continue" }] },
+      ],
+    });
+
+    for (const streaming of [false, true]) {
+      let attempts = 0;
+      const model = {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        vendor: "copilot",
+        family: "gemini-4-neon",
+        version: "1",
+        maxInputTokens: 64000,
+        sendRequest: async () => {
+          attempts++;
+          return {
+            stream: (async function* () {
+              yield new vscode.LanguageModelTextPart("partial");
+              throw new Error(
+                "Request failed with status 400: invalid thought_signature",
+              );
+            })(),
+            text: (async function* () {})(),
+          };
+        },
+        countTokens: async () => 1,
+      } as unknown as vscode.LanguageModelChat;
+
+      const app = new OpenAPIHono();
+      registerGeminiRoutes(app, {
+        resolveChatModelClient: async () => ({ client: model }),
+      });
+
+      const endpoint = streaming
+        ? "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+        : "/v1beta/models/gemini-4-neon:generateContent";
+      const res = await app.request(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: requestBody,
+      });
+
+      if (!streaming) {
+        assert.strictEqual(res.status, 500);
+      } else {
+        assert.strictEqual(res.status, 200);
+        const events = (await res.text())
+          .split("\n\n")
+          .filter((b) => b.startsWith("data: "))
+          .map(
+            (b) =>
+              JSON.parse(b.slice(6)) as {
+                candidates?: Array<{ finishReason?: string }>;
+              },
+          );
+        assert.strictEqual(
+          events.at(-1)?.candidates?.[0]?.finishReason,
+          "OTHER",
+        );
+      }
+      assert.strictEqual(attempts, 1);
+    }
+  });
 });

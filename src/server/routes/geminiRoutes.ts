@@ -145,6 +145,11 @@ const getFallbackGeminiUsage = async ({
   };
 };
 
+const isRetryableSignatureError = (error: unknown): boolean =>
+  !(error instanceof LanguageModelRequestTimeoutError) &&
+  !(error instanceof LanguageModelClientDisconnectedError) &&
+  isBadRequestLikeError(error);
+
 const sendGeminiRequestWithSignatureFallback = async ({
   client,
   messages,
@@ -152,6 +157,8 @@ const sendGeminiRequestWithSignatureFallback = async ({
   copilotConfiguration,
   lifecycle,
   resolve,
+  onFallbackMessages,
+  onFallbackClient,
 }: {
   client: vscode.LanguageModelChat;
   messages: vscode.LanguageModelChatMessage[];
@@ -159,12 +166,17 @@ const sendGeminiRequestWithSignatureFallback = async ({
   copilotConfiguration: ReturnType<typeof getCopilotModelConfiguration>;
   lifecycle: LanguageModelRequestLifecycle;
   resolve: typeof getChatModelClient;
+  onFallbackMessages?: (messages: vscode.LanguageModelChatMessage[]) => void;
+  onFallbackClient?: (client: vscode.LanguageModelChat) => void;
 }): Promise<{
-  sent: SentLanguageModelRequest;
+  stream: AsyncIterable<unknown>;
+  client: vscode.LanguageModelChat;
   dispatchedMessages: vscode.LanguageModelChatMessage[];
 }> => {
+  const stripped = stripThinkingPartsFromMessages(messages);
+  let sent: SentLanguageModelRequest;
   try {
-    const sent = await sendLanguageModelRequest({
+    sent = await sendLanguageModelRequest({
       client,
       messages,
       options,
@@ -172,23 +184,15 @@ const sendGeminiRequestWithSignatureFallback = async ({
       lifecycle,
       resolve,
     });
-    return { sent, dispatchedMessages: messages };
   } catch (error) {
-    if (
-      error instanceof LanguageModelRequestTimeoutError ||
-      error instanceof LanguageModelClientDisconnectedError ||
-      !isBadRequestLikeError(error)
-    ) {
-      throw error;
-    }
-    const stripped = stripThinkingPartsFromMessages(messages);
-    if (!stripped) {
+    if (!stripped || !isRetryableSignatureError(error)) {
       throw error;
     }
     logger.warn(
       `Gemini request rejected with replayed thoughtSignature; retrying once without thoughtSignatures (${error instanceof Error ? error.message : String(error)})`,
     );
-    const sent = await sendLanguageModelRequest({
+    onFallbackMessages?.(stripped);
+    const retried = await sendLanguageModelRequest({
       client,
       messages: stripped,
       options,
@@ -196,8 +200,64 @@ const sendGeminiRequestWithSignatureFallback = async ({
       lifecycle,
       resolve,
     });
-    return { sent, dispatchedMessages: stripped };
+    return {
+      stream: retried.response.stream,
+      client: retried.client,
+      dispatchedMessages: stripped,
+    };
   }
+
+  if (!stripped) {
+    return {
+      stream: sent.response.stream,
+      client: sent.client,
+      dispatchedMessages: messages,
+    };
+  }
+
+  // VS Code LM providers can resolve sendRequest and surface HTTP 400 errors on
+  // the first stream iteration. Keep the one-shot fallback active until the
+  // first chunk is yielded so JSON and SSE both recover cleanly without
+  // retrying after any output has started.
+  async function* streamWithStartupFallback(): AsyncGenerator<unknown> {
+    let yieldedAnyChunk = false;
+    try {
+      for await (const chunk of sent.response.stream) {
+        yieldedAnyChunk = true;
+        yield chunk;
+      }
+      return;
+    } catch (error) {
+      if (
+        yieldedAnyChunk ||
+        lifecycle.signal.aborted ||
+        !isRetryableSignatureError(error)
+      ) {
+        throw error;
+      }
+      logger.warn(
+        `Gemini stream rejected with replayed thoughtSignature before first chunk; retrying once without thoughtSignatures (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+
+    onFallbackMessages?.(stripped!);
+    const retried = await sendLanguageModelRequest({
+      client: sent.client,
+      messages: stripped!,
+      options,
+      copilotConfiguration,
+      lifecycle,
+      resolve,
+    });
+    onFallbackClient?.(retried.client);
+    yield* retried.response.stream;
+  }
+
+  return {
+    stream: streamWithStartupFallback(),
+    client: sent.client,
+    dispatchedMessages: messages,
+  };
 };
 
 // ============================================================================
@@ -494,18 +554,26 @@ export function registerGeminiRoutes(
 
       // 3. Send request to VSCode LM API
       const cancellationToken = requestLifecycle.token;
-      const { sent, dispatchedMessages } =
-        await sendGeminiRequestWithSignatureFallback({
-          client,
-          messages: preparedMessages,
-          options: lmRequestOptions,
-          copilotConfiguration,
-          lifecycle: requestLifecycle,
-          resolve: resolveChatModelClient,
-        });
+      const {
+        stream: responseStream,
+        client: activeClient,
+        dispatchedMessages,
+      } = await sendGeminiRequestWithSignatureFallback({
+        client,
+        messages: preparedMessages,
+        options: lmRequestOptions,
+        copilotConfiguration,
+        lifecycle: requestLifecycle,
+        resolve: resolveChatModelClient,
+        onFallbackMessages: (messages) => {
+          lmChatMessages = messages;
+        },
+        onFallbackClient: (nextClient) => {
+          client = nextClient;
+        },
+      });
       lmChatMessages = dispatchedMessages;
-      const response = sent.response;
-      client = sent.client;
+      client = activeClient;
 
       // 4. Process response (always non-streaming for generateContent)
       const parts: Part[] = [];
@@ -516,7 +584,7 @@ export function registerGeminiRoutes(
       let pendingThoughtSignature: string | undefined;
 
       for await (const chunk of interruptibleLanguageModelStream(
-        response.stream,
+        responseStream,
         requestLifecycle,
       )) {
         if (chunk instanceof vscode.LanguageModelTextPart) {
@@ -734,18 +802,26 @@ export function registerGeminiRoutes(
 
         // 3. Send request to VSCode LM API
         const cancellationToken = requestLifecycle.token;
-        const { sent, dispatchedMessages } =
-          await sendGeminiRequestWithSignatureFallback({
-            client,
-            messages: preparedMessages,
-            options: lmRequestOptions,
-            copilotConfiguration,
-            lifecycle: requestLifecycle,
-            resolve: resolveChatModelClient,
-          });
+        const {
+          stream: responseStream,
+          client: activeClient,
+          dispatchedMessages,
+        } = await sendGeminiRequestWithSignatureFallback({
+          client,
+          messages: preparedMessages,
+          options: lmRequestOptions,
+          copilotConfiguration,
+          lifecycle: requestLifecycle,
+          resolve: resolveChatModelClient,
+          onFallbackMessages: (messages) => {
+            lmChatMessages = messages;
+          },
+          onFallbackClient: (nextClient) => {
+            client = nextClient;
+          },
+        });
         lmChatMessages = dispatchedMessages;
-        const response = sent.response;
-        client = sent.client;
+        client = activeClient;
 
         // 4. Always stream the response
         return streamSSE(
@@ -759,7 +835,7 @@ export function registerGeminiRoutes(
 
             for await (const chunk of withSseHeartbeat(
               interruptibleLanguageModelStream(
-                response.stream,
+                responseStream,
                 requestLifecycle!,
               ),
               options.heartbeatIntervalMs,
