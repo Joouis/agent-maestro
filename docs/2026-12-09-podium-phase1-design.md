@@ -1,6 +1,6 @@
 # Podium Phase 1 Design (Live Watch MVP), 2026-12-09
 
-> **Status:** Proposed (Phase 1 MVP). Baseline: `v3` (`1971524`). See [v3 Requirements](v3-requirements.md) for overall scope and Phases 2–4 roadmap.
+> **Status:** Implemented (Phase 1 MVP). Baseline: `v3` (`1971524`). See [v3 Requirements](v3-requirements.md) for overall scope and Phases 2–4 roadmap.
 
 ## Problem & Phase 1 Goal
 
@@ -93,19 +93,41 @@ export interface UnifiedSession {
   updatedAt: string;
 }
 
+export type ToolKind =
+  | "command"
+  | "file_read"
+  | "file_edit"
+  | "search"
+  | "web"
+  | "mcp"
+  | "subagent"
+  | "other";
+
+export type AssistantMessagePhase = "commentary" | "final";
+
 export type UnifiedEvent =
-  | { seq: number; ts: string; type: "user_message"; id: string; text: string }
   | {
       seq: number;
       ts: string;
+      turnId?: string;
+      type: "user_message";
+      id: string;
+      text: string;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
       type: "assistant_text";
       id: string;
       text: string;
+      phase?: AssistantMessagePhase;
       delta?: boolean;
     }
   | {
       seq: number;
       ts: string;
+      turnId?: string;
       type: "assistant_thinking";
       id: string;
       text: string;
@@ -114,15 +136,20 @@ export type UnifiedEvent =
   | {
       seq: number;
       ts: string;
+      turnId?: string;
       type: "tool_call";
       callId: string;
       name: string;
+      kind: ToolKind;
+      summary?: string;
       input?: unknown;
+      meta?: Record<string, unknown>;
       status: "running" | "done" | "error";
     }
   | {
       seq: number;
       ts: string;
+      turnId?: string;
       type: "tool_result";
       callId: string;
       output: string;
@@ -132,6 +159,7 @@ export type UnifiedEvent =
   | {
       seq: number;
       ts: string;
+      turnId?: string;
       type: "turn_status";
       status: SessionStatus;
       error?: string;
@@ -246,7 +274,8 @@ Verified against real `codex-cli 0.172.0` rollout files under `~/.codex/sessions
   - **Mobile (`< 768px`):** Single-column navigation — session list view ↔ full-screen transcript view with back button (or slide-over drawer), touch-friendly targets.
 - **UX Details:**
   - Auto-scroll to bottom when live events arrive, **pausing** auto-scroll if the user scrolls up (with a floating "Jump to latest" pill).
-  - Collapsible cards for `assistant_thinking` and `tool_call` / `tool_result` (showing command summary + exit code badge when collapsed, full output on tap).
+  - Collapsible **Turn Work Log** groups: intermediate reasoning (`assistant_thinking`), preamble updates (`phase: "commentary"`), and semantically classified tool cards (`command`, `file_read`, `file_edit`, `search`, `web`, `mcp`, `subagent`, `other`) stay expanded while a turn is running and auto-collapse into a single summary bar (e.g., `Worked · 4 steps · 2 commands, 2 reads`) once the final reply arrives, keeping mobile transcripts scannable.
+  - Individual tool cards inside a work log show their semantic badge, one-line `summary`, and `exitCode` badge when collapsed, expanding to full `Input` / `Output` on tap.
   - Live connection badge (`Connected` / `Reconnecting...`) + automatic `EventSource` reconnect with `afterSeq` cursor so nothing duplicates or drops.
   - Auth flow: on load, call `GET /api/v1/auth/status`; if `authRequired && !authenticated`, render a clean Admin API Key login screen.
 
@@ -277,6 +306,28 @@ web/                          # Independent React + Vite + Tailwind v4 SPA -> di
 New VS Code setting (optional override):
 
 - `agent-maestro.codexHome` (`string`, default `""` → uses `CODEX_HOME` env or `~/.codex`).
+
+## Build vs. Adopt: Multi-Agent Hub Ecosystem Survey
+
+Before locking in AM's `UnifiedEvent` contract and built-in `web/` SPA, we evaluated adopting or adapting existing open-source multi-agent web hubs rather than maintaining our own UI and event model:
+
+| Project (2026-12)                                                                                                       | License      | Architecture & Focus                                                                                                                                  | Fit for Agent Maestro Podium                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **[T3 Code](https://github.com/pingdotgg/t3code)** (~94k stars)                                                         | MIT          | Standalone full control plane: Effect RPC, Orchestration V2, 100+ contract modules, 400+ web components, Ghostty WASM, Git worktrees/PRs, Clerk/Relay | **Not a fit to embed.** Emulating its RPC contracts inside a VS Code extension would turn AM into a heavy server reimplementation and inflate the VSIX by tens of MB.                                                                        |
+| **[Vibe Kanban](https://github.com/BloopAI/vibe-kanban)** (~29k stars)                                                  | Apache-2.0   | Rust server + SQLite + Kanban/worktree task orchestration + ts-rs WebSocket patches                                                                   | **Not a fit.** Task-board centric rather than live-watching existing Desktop/CLI sessions; tightly coupled to Rust server types.                                                                                                             |
+| **[CloudCLI / claudecodeui](https://github.com/siteboon/claudecodeui)** (~15k stars)                                    | **AGPL-3.0** | Express + WebSocket + managed CLI sessions                                                                                                            | **License incompatible** with AM's MIT license; primarily manages its own spawned sessions.                                                                                                                                                  |
+| **[HAPI](https://github.com/tiann/hapi)** (~5.6k stars)                                                                 | **AGPL-3.0** | Bun + custom Relay + mobile/web clients                                                                                                               | **License incompatible** with AM's MIT license; relies on proprietary relay/socket protocol.                                                                                                                                                 |
+| **[ACP UI](https://github.com/formulahendry/acp-ui)** / **[acp-components](https://github.com/zvzuola/acp-components)** | MIT          | Thin clients for Agent Client Protocol (`acp`)                                                                                                        | **Scope gap.** ACP covers managed subprocess execution, not passive discovery/live-tailing of already-running Codex/Claude Desktop apps or HTTP `PermissionRequest` hooks (though AM plans an `AcpDriver` in Phase 4 for ACP-native agents). |
+
+### Architectural Decision & AM's Differentiated Value
+
+1. **Why AM builds its own lightweight contract + SPA:**
+   - **Zero extra runtime or relay:** Users who already run VS Code + Agent Maestro get `/podium` inside the existing ~500 KB VSIX over VS Code's built-in Dev Tunnel — no standalone daemon, database, or third-party cloud relay required.
+   - **Non-invasive workflow:** Unlike full IDE replacements (T3 Code, Vibe Kanban) that ask users to move into a new desktop app and worktree workflow, Podium **co-exists with the user's normal Codex/Claude/Copilot Desktop & CLI sessions** and acts as a lightweight remote companion when stepping away from the desk.
+   - **License & maintainability:** Keeps the entire extension and `web/` SPA MIT-licensed and decoupled from upstream hub churn.
+2. **What we intentionally adopt from mature hubs:**
+   - **Semantic tool classification (`ToolKind`)** (inspired by Vibe Kanban's `ActionType` and T3 Code's `ToolLifecycleItemType`): each `AgentDriver` maps vendor-specific tool names (`CommandExecution` + `parsed_cmd`, Claude `Read`/`Edit`/`Bash`/`Grep`, ACP tools) into a small semantic enum (`command`, `file_read`, `file_edit`, `search`, `web`, `mcp`, `subagent`, `other`) plus a human `summary` and optional `meta` escape hatch.
+   - **Turn-scoped Work Log grouping** (matching Codex Desktop, Claude Desktop, and T3 Code): group `assistant_thinking`, `phase: "commentary"`, and tool calls per turn into a collapsible step summary that stays open while active and collapses once the final reply lands.
 
 ## Verification Plan
 

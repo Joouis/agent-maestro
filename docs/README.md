@@ -20,22 +20,23 @@ The running `/openapi.json` supplies route schemas. It complements these guides;
 - [Testing](testing.md): local checks, suite locations, manual validation, and pre-release live CLI regression.
 - [Codex collaboration E2E](codex-multi-agent-e2e.md): authenticated manual test.
 - [Contributor instructions](../AGENTS.md), [release procedure](../.claude/commands/release.md), and [issue tracker](agents/issue-tracker.md).
-- [Code-review workflow](../.github/skills/code-review/SKILL.md) and [E2E smoke workflow](../.github/skills/e2e-smoke/SKILL.md).
+- [Code-review workflow](../.github/skills/code-review/SKILL.md), [E2E smoke workflow](../.github/skills/e2e-smoke/SKILL.md), and [Podium live browser E2E workflow](../.github/skills/podium-e2e/SKILL.md).
 
 ## Design Records
 
 These explain why a feature was built or deferred. Their status blocks identify the baseline and current guide; historical proposals are not instructions to restore old code.
 
-| Record                                                                                             | Status                                                                            |
-| -------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| [Gemini routes, 2025-11-15](2025-11-15-gemini-routes-design.md)                                    | Historical proposal; generation shipped in v2.4.0, counting/history later changed |
-| [Native VS Code proxy survey, 2026-07-10](2026-07-10-vscode-openai-language-model-proxy-survey.md) | Dated upstream survey; proposed v2 integration, not implemented                   |
-| [Anthropic search, 2026-08-26](2026-08-26-anthropic-server-web-search-design.md)                   | Implemented; released in v2.13.0                                                  |
-| [Responses search, 2026-08-30](2026-08-30-openai-responses-web-search-design.md)                   | Implemented in #243; consult release notes for availability                       |
-| [Codex standalone search, 2026-08-31](2026-08-31-codex-standalone-web-search-design.md)            | Implemented in #247, including open/find and configuration gate                   |
-| [Tool-history normalization, 2026-09-04](2026-09-04-tool-history-normalization-design.md)          | Implemented in #252; current-checkout history rules                               |
-| [API authentication, 2026-11-15](2026-11-15-api-authentication-design.md)                          | Implemented; MCP parts no longer apply after v3 removed the MCP server            |
-| [Antigravity CLI configurator, 2026-12-03](2026-12-03-antigravity-cli-configurator-design.md)      | Implemented; cross-platform user env persistence                                  |
+| Record                                                                                             | Status                                                                                    |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [Gemini routes, 2025-11-15](2025-11-15-gemini-routes-design.md)                                    | Historical proposal; generation shipped in v2.4.0, counting/history later changed         |
+| [Native VS Code proxy survey, 2026-07-10](2026-07-10-vscode-openai-language-model-proxy-survey.md) | Dated upstream survey; proposed v2 integration, not implemented                           |
+| [Anthropic search, 2026-08-26](2026-08-26-anthropic-server-web-search-design.md)                   | Implemented; released in v2.13.0                                                          |
+| [Responses search, 2026-08-30](2026-08-30-openai-responses-web-search-design.md)                   | Implemented in #243; consult release notes for availability                               |
+| [Codex standalone search, 2026-08-31](2026-08-31-codex-standalone-web-search-design.md)            | Implemented in #247, including open/find and configuration gate                           |
+| [Tool-history normalization, 2026-09-04](2026-09-04-tool-history-normalization-design.md)          | Implemented in #252; current-checkout history rules                                       |
+| [API authentication, 2026-11-15](2026-11-15-api-authentication-design.md)                          | Implemented; MCP parts no longer apply after v3 removed the MCP server                    |
+| [Antigravity CLI configurator, 2026-12-03](2026-12-03-antigravity-cli-configurator-design.md)      | Implemented; cross-platform user env persistence                                          |
+| [Podium Phase 1 (Live Watch MVP), 2026-12-09](2026-12-09-podium-phase1-design.md)                  | Implemented on `v3`; includes multi-agent hub ecosystem survey & build-vs-adopt rationale |
 
 ## Maintaining Documentation
 
