@@ -460,6 +460,7 @@ export function registerOpenaiResponsesRoutes(
         // Build response
         const responseObj: NonStreamingResponse = {
           id: generateResponseId(),
+          access_programs: null,
           object: "response",
           status: "completed",
           created_at: getCurrentTimestamp(),

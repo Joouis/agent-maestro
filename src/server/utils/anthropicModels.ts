@@ -55,11 +55,18 @@ function convertVSCodeCapabilitiesToAnthropic(
     },
     image_input: supportsImageInput ? supported : unsupported,
     pdf_input: unsupported,
+    server_tools: {
+      code_execution: unsupported,
+      supported: false,
+      web_search: unsupported,
+    },
     structured_outputs: supportsToolCalling ? supported : unsupported,
     thinking: {
       supported: false,
       types: {
         adaptive: unsupported,
+        between_tools: unsupported,
+        disabled: supported,
         enabled: unsupported,
       },
     },
@@ -73,9 +80,13 @@ export function convertVSCodeModelToAnthropicModel(
     id: model.id,
     capabilities: convertVSCodeCapabilitiesToAnthropic(model),
     created_at: UNKNOWN_MODEL_CREATED_AT,
+    deprecated_at: null,
     display_name: model.name,
+    lifecycle: "active",
+    line: null,
     max_input_tokens: model.maxInputTokens,
     max_tokens: null,
+    retires_at: null,
     type: "model",
   };
 }

@@ -2,6 +2,4 @@ allowBuilds:
   "@vscode/vsce-sign": true
   esbuild: true
   keytar: true
-
-minimumReleaseAgeExclude:
-  - openai@6.46.0
+  protobufjs: false
