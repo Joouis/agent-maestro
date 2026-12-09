@@ -21,8 +21,11 @@ Primary language: **TypeScript** (ESM). Runtime and package-manager requirements
   - `routes/anthropicRoutes.ts`, `routes/openai/` — API-compatible endpoints.
   - `schemas/` — Zod request/response schemas (also drive OpenAPI).
   - `utils/` — request conversion helpers between Anthropic/OpenAI and the VS Code LM API.
+- `src/agents/` — multi-agent Podium session hub, `JsonlTailer`, and agent drivers (`drivers/codexDriver.ts`).
 - `src/utils/` — shared utilities (logger, config, chat-model resolution, Claude Code helpers).
 - `src/test/` — Mocha tests run via `@vscode/test-electron`.
+- `web/` — bundled Podium SPA (React + Vite + Tailwind v4, pnpm workspace member built into `dist/web/`).
+- `.agents/skills/` — repo skills (`code-review`, `e2e-smoke`, `podium-e2e`).
 - `docs/README.md` — index of current guides, runbooks, and historical designs; `website/` contains the landing page.
 - `.changeset/` — pending release notes (Changesets).
 

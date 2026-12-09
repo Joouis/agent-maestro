@@ -20,7 +20,7 @@ The running `/openapi.json` supplies route schemas. It complements these guides;
 - [Testing](testing.md): local checks, suite locations, manual validation, and pre-release live CLI regression.
 - [Codex collaboration E2E](codex-multi-agent-e2e.md): authenticated manual test.
 - [Contributor instructions](../AGENTS.md), [release procedure](../.claude/commands/release.md), and [issue tracker](agents/issue-tracker.md).
-- [Code-review workflow](../.github/skills/code-review/SKILL.md), [E2E smoke workflow](../.github/skills/e2e-smoke/SKILL.md), and [Podium live browser E2E workflow](../.github/skills/podium-e2e/SKILL.md).
+- [Code-review workflow](../.agents/skills/code-review/SKILL.md), [E2E smoke workflow](../.agents/skills/e2e-smoke/SKILL.md), and [Podium live browser E2E workflow](../.agents/skills/podium-e2e/SKILL.md).
 
 ## Design Records
 

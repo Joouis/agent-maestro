@@ -39,7 +39,7 @@ Follow existing `suite` / `test` conventions with Node `assert`. Cover the obser
 Unit tests do not prove UI behavior or live provider compatibility. Record the AM revision, VS Code/client versions, model, isolated ports, expected output, and relevant AM logs for manual runs. Avoid sharing raw request/session logs without applying the [logging guidance](llm-compatibility.md#diagnostic-logs).
 
 - Use the [Codex collaboration runbook](codex-multi-agent-e2e.md) for Responses namespace/plaintext collaboration changes.
-- Use the [Podium browser E2E skill](../.github/skills/podium-e2e/SKILL.md) to verify `/podium` live session & transcript streaming in a real browser against VS Code Insiders + Codex CLI.
+- Use the [Podium browser E2E skill](../.agents/skills/podium-e2e/SKILL.md) to verify `/podium` live session & transcript streaming in a real browser against VS Code Insiders + Codex CLI.
 - Recheck [image MIME behavior](vscode-image-mime-defect.md) when changing the VS Code engine.
 - For documentation-only edits, check links, anchors, examples, and diagrams. Build the website if its source changes; model requests and a full extension-host run are unnecessary unless behavior also changes.
 
@@ -93,7 +93,7 @@ was established within this inspection. Return the report without writing a file
 
 Aim for a few minutes of real work, with an externally enforced limit of five minutes per client. Allow independent read-only runs in parallel, but do not create artificial waits or extra model calls merely to reach a duration. Preserve failed attempts separately from retries.
 
-**Write/refactor smoke variant (optional):** To also exercise file-editing tool calls and multi-turn tool-result continuation, run **Codex → Claude Code → Antigravity CLI** sequentially against a clean sibling fixture repository (by convention `../vscode`) on a bounded module: review the module, apply a small behavior-preserving refactor on disk, verify AM logs and diff, and reset the fixture (`git checkout -- . && git clean -fd`) before starting the next client. For an executable agent runbook, see the [E2E smoke skill](../.github/skills/e2e-smoke/SKILL.md).
+**Write/refactor smoke variant (optional):** To also exercise file-editing tool calls and multi-turn tool-result continuation, run **Codex → Claude Code → Antigravity CLI** sequentially against a clean sibling fixture repository (by convention `../vscode`) on a bounded module: review the module, apply a small behavior-preserving refactor on disk, verify AM logs and diff, and reset the fixture (`git checkout -- . && git clean -fd`) before starting the next client. For an executable agent runbook, see the [E2E smoke skill](../.agents/skills/e2e-smoke/SKILL.md).
 
 ### Inspect protocol and cache evidence
 
