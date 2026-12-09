@@ -1,6 +1,6 @@
 # Podium Phase 1 Design (Live Watch MVP), 2026-12-09
 
-> **Status:** Implemented (Phase 1 MVP). Baseline: `v3` (`1971524`). See [v3 Requirements](v3-requirements.md) for overall scope and Phases 2–4 roadmap.
+> **Status:** Implemented (Phase 1 MVP, commit `b3b6d00`). Baseline: `v3` (`1971524`). See [v3 Requirements](v3-requirements.md) and [Phase 2 Design](2026-12-09-podium-phase2-design.md).
 
 ## Problem & Phase 1 Goal
 
@@ -164,7 +164,7 @@ export type UnifiedEvent =
       status: SessionStatus;
       error?: string;
     };
-// Phase 2 adds: "interaction_request" | "interaction_resolved"
+// Interactive prompts in Phase 2 use separate cursorless SSE events (`interaction_request` / `interaction_resolved`); see Phase 2 Design.
 ```
 
 ### `AgentDriver` Contract (`src/agents/driver.ts`)
@@ -176,16 +176,21 @@ export interface SessionDelta {
   sessionId: string;
 }
 
+export type SessionStreamEvent =
+  { kind: "event"; event: UnifiedEvent } | { kind: "reset" };
+
 export interface AgentDriver {
   readonly id: AgentId;
   probe(): Promise<AgentInfo>;
   listSessions(limit?: number): Promise<UnifiedSession[]>;
   getSession(nativeId: string): Promise<UnifiedSession | undefined>;
   getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;
+  watchSession?(nativeId: string): void;
+  unwatchSession?(nativeId: string): void;
   /** Start background observation; only active while at least one client or warm window needs it. */
   startWatching(
-    onSession: (d: SessionDelta) => void,
-    onEvent: (nativeId: string, e: UnifiedEvent) => void,
+    onSession: (delta: SessionDelta) => void,
+    onEvent: (nativeId: string, streamEvent: SessionStreamEvent) => void,
   ): void;
   stopWatching(): void;
 }
@@ -205,7 +210,7 @@ A busy developer accumulates hundreds or thousands of rollout files across many 
      - **today's and yesterday's `DD/` dirs** (handles midnight rollover and sessions started before midnight).
    - On startup / `listSessions`, traverse `YYYY` → `MM` → `DD` in **reverse lexicographical order** and stop once the top `N` most recent sessions (default `N = 50`, configurable via `?limit=`) are indexed. Old years/months are never opened unless paged.
 2. **Metadata-only indexing for list view:**
-   - For each discovered rollout file not yet opened in chat view, read only the first ~8 KB (enough for `session_meta` + the first `UserMessage` title) plus `fs.stat().mtimeMs`. Never parse full multi-megabyte JSONL files just to render the sidebar.
+   - For each discovered rollout file not yet opened in chat view, stream prefix chunks (32 KB chunks, capped at 256 KB to accommodate `base_instructions` + `AGENTS.md` before the first `UserMessage`) plus `fs.stat().mtimeMs` and a 16 KB tail slice when recently modified. Never parse full multi-megabyte JSONL files just to render the sidebar.
 3. **Byte-offset incremental tailing without held fds (`JsonlTailer`):**
    - Only sessions currently viewed by an SSE subscriber (plus files modified in the watched today/yesterday dirs) are tailed.
    - Each tailed file keeps `{ byteOffset, partialLine, nextSeq }` in memory.
@@ -229,7 +234,7 @@ Verified against real `codex-cli 0.172.0` rollout files under `~/.codex/sessions
 | `response_item` (`function_call` / `custom_tool_call`)                                                                                              | Emits `tool_call` (`status: "running"`) keyed by `call_id`, skipped if superseded by a `CommandExecution` for the same turn/call; paired with `function_call_output` / `custom_tool_call_output` to emit `tool_result` and mark done.        |
 | `response_item` (`message` with `role: "developer"` / `"user"` / `"assistant"`), `world_state`, `turn_context`, `token_usage_record`, `token_count` | Filtered from chat transcript (prevents duplicate messages and hides system prompt boilerplate). Fallback: if an older Codex rollout lacks `event_msg:item_completed`, fall back to `response_item:message` (`role: "user" \| "assistant"`). |
 
-**Status inference on initial load:** If the last `turn_status` record is `task_started` with no matching `task_complete` / `turn_aborted` and file `mtime` is recent (< 2 min), report `status: "running"`; otherwise report `idle` (prevents crashed sessions from appearing stuck forever).
+**Status inference on initial load:** If the last `turn_status` record is `task_started` with no matching `task_complete` / `turn_aborted` and file `mtime` is recent (< 2 min), report `status: "running"`; otherwise report `idle` (prevents crashed sessions from appearing stuck forever). When Phase 2's live runtime connection is active for a thread, runtime notifications take precedence over this heuristic (see [Phase 2 Design](2026-12-09-podium-phase2-design.md#1-separating-pending-interactions-from-jsonl-seq-srcagentstypests)).
 
 ## HTTP, SSE, Auth & Origin Changes (`ProxyServer`)
 
@@ -265,7 +270,7 @@ Verified against real `codex-cli 0.172.0` rollout files under `~/.codex/sessions
 
 ## Frontend Design (`web/` → `dist/web/`)
 
-- **Stack:** Independent package in `web/` using **React 19 + Vite + TypeScript + Tailwind CSS v4** (plus lightweight icons `lucide-react` and Markdown rendering `react-markdown` / `marked` + `DOMPurify` or safe AST renderer). Completely isolated from VS Code extension Node/CJS dependencies.
+- **Stack:** Independent pnpm workspace package in `web/` using **React 19 + Vite 8 + TypeScript + Tailwind CSS v4**, with `lucide-react` icons and `react-markdown` + `remark-gfm` for safe Markdown rendering. Completely isolated from VS Code extension Node/CJS dependencies.
 - **Build & Packaging:**
   - Dev: `pnpm --dir web dev` runs Vite HMR with `/api` proxied to `http://127.0.0.1:23333`.
   - Build: root `pnpm build` / `build:prod` builds `web/` into `dist/web/` alongside `dist/extension.cjs`; `.vscodeignore` includes `dist/web/**`.
@@ -335,7 +340,7 @@ Before locking in AM's `UnifiedEvent` contract and built-in `web/` SPA, we evalu
   - `jsonlTailer.test.ts`: incremental appends, partial UTF-8/JSON lines split across writes, truncation reset, fd closed after read.
   - `codexDriver.test.ts`: reverse-date bounded scanning (verifies old date folders beyond `limit` are not read), golden fixtures from real Codex CLI/Desktop rollouts (deduplication of `event_msg` vs `response_item`, filtering developer prompts, running vs idle inference).
   - `sessionHub.test.ts`: lazy watcher start/stop lifecycle, global + per-session SSE fan-out, `afterSeq` replay.
-  - `authAndOrigin.test.ts`: same-origin POST allowed (including `X-Forwarded-Proto/Host`), cross-origin still 403, cookie login/logout, cookie invalidated on Admin Key change, SSE skips `compress()`.
+  - `src/test/server/podiumAuthAndSse.test.ts`: same-origin POST allowed (including `X-Forwarded-Proto/Host`), cross-origin still 403, cookie login/logout, cookie invalidated on Admin Key change, SSE skips `compress()`.
 - **Manual E2E verification:**
   - Start AM in VS Code on macOS/Windows, expose `:23333` via VS Code Dev Tunnel (both Private and Public + Admin Key).
   - Run a multi-step task in Codex CLI and Codex Desktop; verify `/podium` on phone and another desktop updates the session list and chat transcript automatically in real time.
