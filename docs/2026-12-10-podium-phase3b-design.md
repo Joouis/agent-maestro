@@ -1,6 +1,6 @@
 # Podium Phase 3b Design (Claude Code External Approval Hook & Away Mode), 2026-12-10
 
-> **Status:** Draft, 2026-12-10. Baseline: `v3` (`40a9811`, Phase 3a Claude Code Live Watch + Managed Interactive Control implemented). See [v3 Requirements](v3-requirements.md) and [Phase 3a Design](2026-12-10-podium-phase3-design.md).
+> **Status:** Implemented on `v3` (Phase 3b). Baseline: `v3` (`40a9811`, Phase 3a Claude Code Live Watch + Managed Interactive Control implemented). See [v3 Requirements](v3-requirements.md) and [Phase 3a Design](2026-12-10-podium-phase3-design.md).
 
 ## Problem & Goals
 

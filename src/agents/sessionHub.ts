@@ -6,6 +6,7 @@ import {
   type AgentInfo,
   type InteractionReply,
   type PendingInteraction,
+  type PodiumSettings,
   type SendMessageInput,
   type SendMessageResult,
   type SessionDelta,
@@ -24,18 +25,23 @@ export interface SessionHubOptions {
 }
 
 type GlobalListener = (delta: SessionDelta) => void;
+type PodiumStateListener = (settings: PodiumSettings) => void;
+type GlobalClientCountListener = (count: number) => void;
 type SessionEventListener = (event: SessionStreamEvent) => void;
 
 /**
  * Multi-agent session registry and SSE fan-out coordinator.
  *
  * Drivers are started lazily on the first SSE subscriber and stopped after an
- * idle grace period once all subscribers disconnect, keeping background I/O at
- * zero when Podium is closed.
+ * idle grace period once all subscribers disconnect (and no driver holds
+ * pending interactions), keeping background I/O at zero when Podium is closed.
  */
 export class SessionHub {
   private readonly drivers = new Map<AgentId, AgentDriver>();
   private readonly globalListeners = new Set<GlobalListener>();
+  private readonly podiumStateListeners = new Set<PodiumStateListener>();
+  private readonly globalClientCountListeners =
+    new Set<GlobalClientCountListener>();
   private readonly sessionListeners = new Map<
     string,
     Set<SessionEventListener>
@@ -43,6 +49,7 @@ export class SessionHub {
   private readonly disposeListeners = new Set<() => void>();
   private readonly idleGraceMs: number;
   private watching = false;
+  private disposed = false;
   private stopTimer?: NodeJS.Timeout;
 
   constructor(drivers: AgentDriver[] = [], options: SessionHubOptions = {}) {
@@ -59,8 +66,17 @@ export class SessionHub {
     }
   }
 
+  getDriver(agentId: AgentId): AgentDriver | undefined {
+    return this.drivers.get(agentId);
+  }
+
   get isWatching(): boolean {
     return this.watching;
+  }
+
+  /** Number of active Podium browser tabs subscribed to `/api/v1/events`. */
+  get globalClientCount(): number {
+    return this.globalListeners.size;
   }
 
   async probeAgents(): Promise<AgentInfo[]> {
@@ -222,19 +238,73 @@ export class SessionHub {
   }
 
   subscribeGlobal(listener: GlobalListener): () => void {
+    if (this.disposed) {
+      return () => undefined;
+    }
     this.globalListeners.add(listener);
     this.ensureWatching();
+    this.notifyGlobalClientCountChanged();
 
     return () => {
-      this.globalListeners.delete(listener);
+      const removed = this.globalListeners.delete(listener);
+      if (removed && !this.disposed) {
+        this.notifyGlobalClientCountChanged();
+      }
       this.maybeScheduleStop();
     };
+  }
+
+  /** Subscribes to `podium_state` broadcasts on the global SSE channel. */
+  subscribePodiumState(listener: PodiumStateListener): () => void {
+    if (this.disposed) {
+      return () => undefined;
+    }
+    this.podiumStateListeners.add(listener);
+    return () => {
+      this.podiumStateListeners.delete(listener);
+    };
+  }
+
+  /** Broadcasts a `podium_state` snapshot to all connected global SSE listeners. */
+  broadcastPodiumState(settings: PodiumSettings): void {
+    for (const listener of Array.from(this.podiumStateListeners)) {
+      try {
+        listener(settings);
+      } catch (error) {
+        logger.debug("SessionHub podium_state listener error:", error);
+      }
+    }
+  }
+
+  /**
+   * Registers a callback invoked whenever `globalClientCount` changes during
+   * normal operation (not invoked during `dispose()`).
+   */
+  onGlobalClientCountChange(listener: GlobalClientCountListener): () => void {
+    this.globalClientCountListeners.add(listener);
+    return () => {
+      this.globalClientCountListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Called by drivers when pending interactions settle so watchers that stayed
+   * active after the last SSE subscriber disconnected can wind down cleanly.
+   */
+  notifyPendingInteractionsChanged(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.maybeScheduleStop();
   }
 
   subscribeSession(
     sessionId: string,
     listener: SessionEventListener,
   ): (() => void) | undefined {
+    if (this.disposed) {
+      return undefined;
+    }
     const parsed = parseSessionId(sessionId);
     if (!parsed) {
       return undefined;
@@ -272,6 +342,14 @@ export class SessionHub {
 
   /** Registers a callback invoked when this hub is disposed (e.g. to close open SSE streams). */
   onDispose(listener: () => void): () => void {
+    if (this.disposed) {
+      try {
+        listener();
+      } catch {
+        // Ignore teardown listener errors.
+      }
+      return () => undefined;
+    }
     this.disposeListeners.add(listener);
     return () => {
       this.disposeListeners.delete(listener);
@@ -280,6 +358,7 @@ export class SessionHub {
 
   /** Immediately stop all watchers, clear pending timers, and dispose driver runtimes. */
   dispose(): void {
+    this.disposed = true;
     if (this.stopTimer) {
       clearTimeout(this.stopTimer);
       this.stopTimer = undefined;
@@ -296,6 +375,8 @@ export class SessionHub {
       }
     }
     this.globalListeners.clear();
+    this.podiumStateListeners.clear();
+    this.globalClientCountListeners.clear();
     this.sessionListeners.clear();
     for (const cb of Array.from(this.disposeListeners)) {
       this.disposeListeners.delete(cb);
@@ -303,6 +384,26 @@ export class SessionHub {
         cb();
       } catch {
         // Ignore teardown listener errors.
+      }
+    }
+  }
+
+  private hasAnyPendingInteractions(): boolean {
+    for (const driver of this.drivers.values()) {
+      if (driver.hasPendingInteractions?.()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private notifyGlobalClientCountChanged(): void {
+    const count = this.globalListeners.size;
+    for (const listener of Array.from(this.globalClientCountListeners)) {
+      try {
+        listener(count);
+      } catch (error) {
+        logger.debug("SessionHub global client count listener error:", error);
       }
     }
   }
@@ -339,7 +440,11 @@ export class SessionHub {
   }
 
   private maybeScheduleStop(): void {
-    if (!this.watching || this.totalSubscribers > 0) {
+    if (
+      !this.watching ||
+      this.totalSubscribers > 0 ||
+      this.hasAnyPendingInteractions()
+    ) {
       return;
     }
     if (this.stopTimer) {
@@ -351,7 +456,7 @@ export class SessionHub {
     }
     this.stopTimer = setTimeout(() => {
       this.stopTimer = undefined;
-      if (this.totalSubscribers === 0) {
+      if (this.totalSubscribers === 0 && !this.hasAnyPendingInteractions()) {
         this.stopAllWatchers();
       }
     }, this.idleGraceMs);

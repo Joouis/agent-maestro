@@ -1,6 +1,6 @@
 ---
 name: podium-e2e
-description: Run an automated browser E2E test of Agent Maestro Podium (/podium) using @playwright/cli against a VS Code Insiders development host on port 33333 while executing real Codex CLI and Claude Code tasks. Verifies initial session discovery, zero-refresh real-time session & transcript streaming (user message, tool calls, assistant reply), Phase 2 Codex interactive control (Composer send/steer, Stop interrupt, daemon attach, writer-lock conflict busy state & Retry recovery), Phase 3a Claude Code integration (live watch, managed follow-up, session-scoped approval card, unified Stop interrupt, external PID conflict & Retry recovery), mobile responsiveness, and clean teardown. Opt-in only — consumes live Copilot model quota.
+description: Run an automated browser E2E test of Agent Maestro Podium (/podium) using @playwright/cli against a VS Code Insiders development host on port 33333 while executing real Codex CLI and Claude Code tasks. Verifies initial session discovery, zero-refresh real-time session & transcript streaming (user message, tool calls, assistant reply), Phase 2 Codex interactive control (Composer send/steer, Stop interrupt, daemon attach, writer-lock conflict busy state & Retry recovery), Phase 3a Claude Code integration (live watch, managed follow-up, session-scoped approval card, unified Stop interrupt, external PID conflict & Retry recovery), Phase 3b opt-in Claude PermissionRequest HTTP hook & Away Mode (one-click install/uninstall, Away OFF pass-through, Away ON remote approval/decline/cancel, return-to-desk local resolution clearing card, tunnel-header rejection, restart rebind), mobile responsiveness, and clean teardown. Opt-in only — consumes live Copilot model quota.
 ---
 
 # Agent Maestro Podium Live Browser E2E Test
@@ -132,7 +132,19 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
      - Send a prompt instructing Claude to run `sleep 20` via Bash; once approved/running, click **Stop**, confirm `POST /api/v1/sessions/<id>/interrupt` returns `200`, the turn transitions cleanly to **idle** (not `error`), and a subsequent follow-up still succeeds on the same session.
    - **External PID Conflict (`409 session_busy`) & Retry Recovery**:
      - Hold the session open with an external `claude` process (or live PID record in `<tmpClaudeHome>/sessions/<pid>.json` backed by a live process). Confirm Podium shows **Busy · live watch** and disables Composer with Lock + **Retry** (`409` on send); stop the external process, click **Retry**, send again, and confirm `200` recovery.
-6. Test responsive mobile viewport:
+6. _(Phase 3b — Opt-in Claude PermissionRequest HTTP Hook & Away Mode)_ Using the same isolated temp `CLAUDE_CONFIG_DIR` (`agent-maestro.claudeHome`), verify remote external approvals directly in `/podium` (without reloading):
+   - **Baseline & One-Click Install**:
+     - Confirm the sidebar shows **Remote** (hook `not_installed`) and Away Mode is OFF by default.
+     - Click **Remote** → **Enable Remote Approvals**; verify `<tmpClaudeHome>/settings.json` is written (`0o600` on POSIX) with `hooks.PermissionRequest` pointing at `http://127.0.0.1:33333/api/v1/hooks/claude/permission-request`, `X-Agent-Maestro-Hook-Secret`, and `allowedEnvVars: ["AGENT_MAESTRO_MANAGED_SESSION"]`.
+   - **Away Mode OFF Pass-Through vs Away Mode ON Remote Decisions**:
+     - Launch an external `claude -p` (no `--permission-prompt-tool`, same `CLAUDE_CONFIG_DIR`) requesting a gated `Bash` tool call while Away Mode is **OFF** → verify no card appears in `/podium` (hook returns `200 {}` immediately).
+     - Toggle **Away: On** in `/podium` → launch external `claude -p` requesting a gated `Bash` command (`touch` / `echo`) → verify amber badge, **Attached** header label, and `InteractionCard` appear live → click **Accept** → verify tool executes and session finishes cleanly. Repeat to verify **Decline** (`interrupt: false`).
+   - **Return-to-Desk Local Resolution (`resolved_elsewhere`)**:
+     - Launch an external `claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` (simulating an interactive CLI/Desktop host alongside the HTTP hook) with Away Mode **ON**. Wait for the approval card to appear in `/podium`, then answer `allow` directly on the external host's stdin → confirm the `/podium` card dismisses automatically within ≤2 s without clicking in the browser.
+   - **Tunnel-Header Rejection & Clean Removal**:
+     - Verify a loopback `POST /api/v1/hooks/claude/permission-request` carrying `X-Forwarded-For` / `X-Forwarded-Host: test.devtunnels.ms` / `X-Forwarded-Port: 443` is rejected with `403`.
+     - Open hook settings → click **Remove Hook** → verify `<tmpClaudeHome>/settings.json` has `hooks` cleanly removed, Away Mode resets to OFF, and replaying the old secret returns `401`.
+7. Test responsive mobile viewport:
    - `$PW resize 390 844`, verify single-column transcript view + Composer + Back button (`aria-label="Back to sessions"`), click Back, and confirm the sidebar returns.
 
 ### 5. Cleanup and report
@@ -150,4 +162,5 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
    - Live update timeline (session auto-appeared without reload, tool card streamed & expanded, final reply streamed, status `running -> idle`)
    - Phase 2 Codex interactive checks: Mode A (`Attached` co-control on daemon-loaded thread + unloaded thread staying `Managed`), Mode B (`Managed` Send + `Stop` interrupt), writer-lock `409` busy UI + Retry recovery, approval card
    - Phase 3a Claude Code checks: discovery & live watch, `Managed` follow-up, inline approval card, unified `Stop` interrupt + post-stop follow-up, external PID `409` busy UI + Retry recovery
+   - Phase 3b Claude Hook & Away Mode checks: one-click install (`0o600`), Away OFF pass-through, Away ON live Accept/Decline, return-to-desk local answer auto-clearing card (`resolved_elsewhere`), Dev Tunnel `X-Forwarded-*` `403` rejection, Remove Hook cleanup & `401` secret revocation
    - Mobile layout check and cleanup confirmation.

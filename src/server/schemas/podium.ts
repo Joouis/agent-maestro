@@ -82,6 +82,7 @@ export const PendingInteractionSchema = z
     command: z.string().optional(),
     cwd: z.string().optional(),
     reason: z.string().optional(),
+    sessionScopeSummary: z.string().optional(),
     actions: z.array(ApprovalActionSchema).optional(),
     questions: z.array(InteractionQuestionSchema).optional(),
   })
@@ -243,3 +244,53 @@ export const AuthSessionResponseSchema = z
     authenticated: z.boolean(),
   })
   .openapi("AuthSessionResponse");
+
+export const ClaudeHookStateSchema = z.enum([
+  "not_installed",
+  "installed",
+  "port_mismatch",
+  "secret_mismatch",
+  "secret_locked",
+  "invalid_settings",
+  "unsupported",
+]);
+
+export const ClaudeHookStatusSchema = z
+  .object({
+    installed: z.boolean(),
+    state: ClaudeHookStateSchema,
+    settingsPath: z.string(),
+    configuredUrl: z.string().optional(),
+    expectedUrl: z.string(),
+    warning: z.string().optional(),
+  })
+  .openapi("ClaudeHookStatus");
+
+export const PodiumSettingsSchema = z
+  .object({
+    serverInstanceId: z.string(),
+    version: z.number().int().nonnegative(),
+    awayMode: z.boolean(),
+    awayModeEffective: z.boolean(),
+    activeClients: z.number().int().nonnegative(),
+    claudeHook: ClaudeHookStatusSchema,
+  })
+  .openapi("PodiumSettings");
+
+export const UpdatePodiumSettingsRequestSchema = z
+  .object({
+    awayMode: z.boolean(),
+  })
+  .openapi("UpdatePodiumSettingsRequest");
+
+export const ClaudePermissionHookPayloadSchema = z.object({
+  session_id: z.string().min(1),
+  transcript_path: z.string().optional(),
+  cwd: z.string().optional(),
+  prompt_id: z.string().optional(),
+  permission_mode: z.string().optional(),
+  hook_event_name: z.literal("PermissionRequest"),
+  tool_name: z.string().min(1),
+  tool_input: z.record(z.string(), z.unknown()).optional(),
+  permission_suggestions: z.array(z.unknown()).optional(),
+});

@@ -16,6 +16,7 @@ Use your preferred coding client with the GitHub Copilot models available in VS 
 - **Replay Responses reasoning on compatible hosts.** Agent Maestro detects the host's optional thinking runtime and preserves encrypted state across tool continuations without enabling proposed APIs. See [reasoning compatibility](docs/openai-responses-api-design.md#reasoning-state).
 - **Search for current information.** Exa-backed search supports declared Anthropic/Responses web-search tools and experimental Codex standalone search, with source links and protocol-specific limits.
 - **Configure longer conversations.** Claude Code, Codex, and Grok Build setup uses the selected model's advertised context window. Streaming heartbeats keep supported clients connected while a response is pending.
+- **Monitor and approve local agents remotely with Podium (`/podium`).** Open `http://127.0.0.1:23333/podium` (or over VS Code Port Forwarding / Dev Tunnels) to live-watch local Codex and Claude Code sessions, continue idle sessions, and optionally enable **Remote Approvals + Away Mode** for already-running external Claude CLI and Desktop sessions.
 
 This README and the [documentation index](docs/README.md) describe this checkout. Features in pending `.changeset/` entries may not yet be available in the installed Marketplace release; check the [changelog](CHANGELOG.md) for released versions.
 
@@ -126,12 +127,14 @@ Run **Agent Maestro: Select Fallback Model** to choose a model for requests whos
 
 Use VS Code settings for the following options. The port can be set per workspace; the other settings have application scope.
 
-| Setting                                     | Default | Purpose                                                          |
-| ------------------------------------------- | ------- | ---------------------------------------------------------------- |
-| `agent-maestro.proxyServerPort`             | `23333` | Proxy HTTP port                                                  |
-| `agent-maestro.fallbackModelId`             | `""`    | Fallback model; configure through the command above              |
-| `agent-maestro.allowOutsideWorkspaceAccess` | `false` | Permit filesystem access outside the workspace                   |
-| `agent-maestro.proxyServerCorsOrigins`      | `[]`    | Browser origins allowed; see [Browser Origins](#browser-origins) |
+| Setting                                     | Default | Purpose                                                                                           |
+| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------- |
+| `agent-maestro.proxyServerPort`             | `23333` | Proxy HTTP port                                                                                   |
+| `agent-maestro.fallbackModelId`             | `""`    | Fallback model; configure through the command above                                               |
+| `agent-maestro.allowOutsideWorkspaceAccess` | `false` | Permit filesystem access outside the workspace                                                    |
+| `agent-maestro.proxyServerCorsOrigins`      | `[]`    | Browser origins allowed; see [Browser Origins](#browser-origins)                                  |
+| `agent-maestro.codexHome`                   | `""`    | Optional override for Codex home directory (defaults to `CODEX_HOME` or `~/.codex`)               |
+| `agent-maestro.claudeHome`                  | `""`    | Optional override for Claude Code home directory (defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`) |
 
 The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. Restart the extension host after changing the port.
 
@@ -140,6 +143,24 @@ The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. 
 The configurator writes `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, and `GEMINI_TELEMETRY_ENABLED=false` to the chosen `.gemini/.env`, preserving an existing API key. It also sets `security.auth.selectedType` to `gemini-api-key` in the adjacent `settings.json`.
 
 The configurator warns about a workspace-root `.env` that can override user settings. If Gemini still connects to an old endpoint, check that file and the launching environment as well as `.gemini/.env`.
+
+## Podium (Remote Companion UI)
+
+Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port Forwarding / Dev Tunnels) to live-watch local **Codex** and **Claude Code** sessions from a desktop or mobile browser. Set an **Admin API Key** before exposing a public Dev Tunnel; `/podium` uses an `HttpOnly` session cookie after sign-in.
+
+### Opt-in Claude Code Remote Approvals & Away Mode
+
+Proxy-only users are completely unaffected on upgrade — Agent Maestro never edits Claude `hooks` automatically and adds no extra VS Code status bar or Command Palette items.
+
+To approve blocked permission prompts or `AskUserQuestion` dialogs from already-running external Claude CLI or Desktop sessions while away from your desk:
+
+1. In `/podium`, click **Remote** in the sidebar header (or **Enable remote approvals** on a busy external Claude session) and click **Enable Remote Approvals**.
+   - Agent Maestro stores a dedicated random hook secret in VS Code `SecretStorage` (isolated from your Admin API Key) and atomically merges a loopback `PermissionRequest` HTTP hook into `<claudeHome>/settings.json` (`0o600` on POSIX, preserving all other settings and hooks; symlinked or cross-OS WSL-mounted settings files are refused safely).
+   - Start a new Claude Code session (or restart existing sessions) so Claude loads the hook.
+2. Toggle **Away: On** in `/podium` when stepping away from your desk:
+   - **Away Mode OFF** (the default), or whenever **no Podium browser tab is connected**, external Claude hooks receive an immediate `200 {}` pass-through so desktop terminal/Desktop prompts behave identically to having no hook installed.
+   - **Away Mode ON with Podium connected** surfaces external Claude tool approvals and `AskUserQuestion` cards directly in `/podium` (with `Attached` badge). If you return to your desk and answer locally in Claude, Podium automatically clears the card once the tool result or turn completion lands in the transcript.
+3. Click the settings icon next to **Away** → **Remove Hook** at any time to cleanly remove the hook entry from `<claudeHome>/settings.json`, delete the secret from `SecretStorage`, and reset Away Mode to OFF.
 
 ## Access and Authentication
 

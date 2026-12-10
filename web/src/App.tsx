@@ -5,17 +5,22 @@ import {
   ApiError,
   fetchAgents,
   fetchAuthStatus,
+  fetchPodiumSettings,
   fetchSession,
   fetchSessionEvents,
   fetchSessions,
   getGlobalEventsUrl,
   getSessionEventsStreamUrl,
+  installClaudeHook,
   interruptSessionTurn,
   logoutSession,
   respondToInteraction,
   sendSessionMessage,
+  uninstallClaudeHook,
+  updatePodiumSettings,
 } from "./api";
 import { LoginScreen } from "./components/LoginScreen";
+import { RemoteApprovalModal } from "./components/RemoteApprovalModal";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
 import type {
@@ -25,6 +30,7 @@ import type {
   InteractionReply,
   InteractionResolution,
   PendingInteraction,
+  PodiumSettings,
   SendMessageMode,
   SessionDelta,
   UnifiedEvent,
@@ -95,6 +101,11 @@ export function App() {
   const [eventsLoading, setEventsLoading] = useState(false);
   const [globalConn, setGlobalConn] = useState<ConnectionState>("offline");
   const [sessionConn, setSessionConn] = useState<ConnectionState>("offline");
+  const [podiumSettings, setPodiumSettings] = useState<PodiumSettings | null>(
+    null,
+  );
+  const [awayToggling, setAwayToggling] = useState(false);
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(() => {
     try {
       return window.localStorage.getItem(BANNER_DISMISSED_KEY) === "1";
@@ -104,6 +115,26 @@ export function App() {
   });
 
   const highestSeqRef = useRef(0);
+  const lastSettingsRef = useRef<{
+    serverInstanceId: string;
+    version: number;
+  } | null>(null);
+
+  const applyPodiumSettings = useCallback((incoming: PodiumSettings) => {
+    const prev = lastSettingsRef.current;
+    if (
+      prev &&
+      prev.serverInstanceId === incoming.serverInstanceId &&
+      incoming.version < prev.version
+    ) {
+      return;
+    }
+    lastSettingsRef.current = {
+      serverInstanceId: incoming.serverInstanceId,
+      version: incoming.version,
+    };
+    setPodiumSettings(incoming);
+  }, []);
 
   const checkAuth = useCallback(async () => {
     try {
@@ -132,11 +163,15 @@ export function App() {
   const loadInitialData = useCallback(async () => {
     setSessionsLoading(true);
     try {
-      const [agentList, sessionList] = await Promise.all([
+      const [agentList, sessionList, settings] = await Promise.all([
         fetchAgents(),
         fetchSessions(50),
+        fetchPodiumSettings().catch(() => null),
       ]);
       setAgents(agentList);
+      if (settings) {
+        applyPodiumSettings(settings);
+      }
       const currentSelected = selectedSessionIdRef.current;
       let merged = sessionList;
       if (
@@ -165,12 +200,14 @@ export function App() {
     } finally {
       setSessionsLoading(false);
     }
-  }, [checkAuth]);
+  }, [checkAuth, applyPodiumSettings]);
 
   // Initial fetch + global SSE stream for session list updates.
   useEffect(() => {
     if (!isAuthorized) {
       setGlobalConn("offline");
+      lastSettingsRef.current = null;
+      setPodiumSettings(null);
       return;
     }
 
@@ -208,14 +245,30 @@ export function App() {
         }
       };
 
+      const handlePodiumState = (raw: MessageEvent) => {
+        try {
+          const nextSettings = JSON.parse(raw.data) as PodiumSettings;
+          applyPodiumSettings(nextSettings);
+        } catch {
+          // Ignore malformed podium_state payload.
+        }
+      };
+
       source.addEventListener("session_upsert", handleDelta as EventListener);
       source.addEventListener("session_removed", handleDelta as EventListener);
+      source.addEventListener(
+        "podium_state",
+        handlePodiumState as EventListener,
+      );
 
       source.onerror = () => {
         if (closed) {
           return;
         }
         setGlobalConn("reconnecting");
+        // Reset settings version cursor before reconnect so a replacement
+        // server instance with a lower version is never discarded.
+        lastSettingsRef.current = null;
         source?.close();
         source = null;
         reconnectTimer = window.setTimeout(() => {
@@ -234,7 +287,7 @@ export function App() {
       }
       source?.close();
     };
-  }, [isAuthorized, loadInitialData, checkAuth]);
+  }, [isAuthorized, loadInitialData, checkAuth, applyPodiumSettings]);
 
   const sessionsRef = useRef<UnifiedSession[]>(sessions);
   sessionsRef.current = sessions;
@@ -469,6 +522,27 @@ export function App() {
     [checkAuth, loadInitialData],
   );
 
+  const handleRefreshSelectedSession = useCallback(async () => {
+    if (!selectedSessionId) {
+      return undefined;
+    }
+    try {
+      const fresh = await fetchSession(selectedSessionId);
+      setSessions((prev) =>
+        mergeSessionList(prev, {
+          type: "session_upsert",
+          sessionId: fresh.id,
+          session: fresh,
+        }),
+      );
+      setPendingInteractions(fresh.pendingInteractions ?? []);
+      return fresh;
+    } catch (err) {
+      handleControlError(err);
+      throw err;
+    }
+  }, [selectedSessionId, handleControlError]);
+
   const handleSendMessage = useCallback(
     async (text: string, mode: SendMessageMode = "auto") => {
       if (!selectedSessionId) {
@@ -513,6 +587,42 @@ export function App() {
     },
     [selectedSessionId, handleControlError],
   );
+
+  const handleToggleAwayMode = useCallback(
+    async (nextAwayMode: boolean) => {
+      setAwayToggling(true);
+      try {
+        const updated = await updatePodiumSettings(nextAwayMode);
+        applyPodiumSettings(updated);
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      } finally {
+        setAwayToggling(false);
+      }
+    },
+    [applyPodiumSettings, handleControlError],
+  );
+
+  const handleInstallClaudeHook = useCallback(async () => {
+    try {
+      const updated = await installClaudeHook();
+      applyPodiumSettings(updated);
+    } catch (err) {
+      handleControlError(err);
+      throw err;
+    }
+  }, [applyPodiumSettings, handleControlError]);
+
+  const handleUninstallClaudeHook = useCallback(async () => {
+    try {
+      const updated = await uninstallClaudeHook();
+      applyPodiumSettings(updated);
+    } catch (err) {
+      handleControlError(err);
+      throw err;
+    }
+  }, [applyPodiumSettings, handleControlError]);
 
   const dismissBanner = () => {
     setBannerDismissed(true);
@@ -586,6 +696,8 @@ export function App() {
             connectionState={globalConn}
             loading={sessionsLoading}
             canLogout={authStatus.authRequired && authStatus.authenticated}
+            podiumSettings={podiumSettings}
+            awayToggling={awayToggling}
             onSelectSession={handleSelectSession}
             onRefresh={() => {
               void loadInitialData();
@@ -593,6 +705,10 @@ export function App() {
             onLogout={() => {
               void handleLogout();
             }}
+            onToggleAwayMode={(nextAwayMode) => {
+              void handleToggleAwayMode(nextAwayMode).catch(() => undefined);
+            }}
+            onOpenRemoteApprovalModal={() => setRemoteModalOpen(true)}
           />
         </div>
 
@@ -607,13 +723,27 @@ export function App() {
             pendingInteractions={pendingInteractions}
             loading={eventsLoading}
             connectionState={selectedSessionId ? sessionConn : globalConn}
+            globalConnectionState={globalConn}
+            podiumSettings={podiumSettings}
             onBackMobile={handleBackMobile}
+            onRefreshSession={handleRefreshSelectedSession}
             onSendMessage={handleSendMessage}
             onInterruptTurn={handleInterruptTurn}
             onRespondInteraction={handleRespondInteraction}
+            onToggleAwayMode={handleToggleAwayMode}
+            onOpenRemoteApprovalModal={() => setRemoteModalOpen(true)}
           />
         </div>
       </div>
+
+      <RemoteApprovalModal
+        open={remoteModalOpen}
+        settings={podiumSettings}
+        onClose={() => setRemoteModalOpen(false)}
+        onInstallHook={handleInstallClaudeHook}
+        onUninstallHook={handleUninstallClaudeHook}
+        onToggleAwayMode={handleToggleAwayMode}
+      />
     </div>
   );
 }

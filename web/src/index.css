@@ -17,6 +17,18 @@
       Roboto,
       "Helvetica Neue",
       sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="switch"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="switch"]:disabled {
+    cursor: not-allowed;
   }
 }
 
@@ -73,21 +85,21 @@
   font-family:
     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
     monospace;
-  font-size: 0.85em;
-  padding: 0.12rem 0.35rem;
-  border-radius: 0.3rem;
-  background-color: rgba(113, 113, 122, 0.14);
+  font-size: 0.84em;
+  padding: 0.14rem 0.38rem;
+  border-radius: 0.35rem;
+  background-color: rgba(99, 102, 241, 0.08);
 }
 
 .podium-markdown pre {
   margin-top: 0.65rem;
-  padding: 0.75rem 0.9rem;
-  border-radius: 0.5rem;
+  padding: 0.8rem 0.95rem;
+  border-radius: 0.625rem;
   overflow-x: auto;
-  background-color: rgba(24, 24, 27, 0.92);
-  color: #f4f4f5;
+  background-color: #0f172a;
+  color: #e2e8f0;
   font-size: 0.8125rem;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .podium-markdown pre code {

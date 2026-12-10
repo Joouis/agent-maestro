@@ -73,6 +73,8 @@ const CLAUDE_STRIPPED_ENV_VARS = [
   "CLAUDE_CODE_SSE_PORT",
 ];
 
+export const CLAUDE_MANAGED_SESSION_ENV_VAR = "AGENT_MAESTRO_MANAGED_SESSION";
+
 /**
  * Builds a cross-platform `spawn` spec for `claude -p --resume <id>` in
  * bidirectional SDK `stream-json` mode.
@@ -100,14 +102,17 @@ export function buildClaudeSpawnSpec(
     "stdio",
   ];
 
+  const setEnv: Record<string, string> = {
+    [CLAUDE_MANAGED_SESSION_ENV_VAR]: "1",
+    ...(options.claudeHome ? { CLAUDE_CONFIG_DIR: options.claudeHome } : {}),
+  };
+
   return buildCliSpawnSpec(command, args, {
     cwd: options.cwd,
     baseEnv: options.baseEnv,
     platform: options.platform,
     stripEnv: CLAUDE_STRIPPED_ENV_VARS,
-    setEnv: options.claudeHome
-      ? { CLAUDE_CONFIG_DIR: options.claudeHome }
-      : undefined,
+    setEnv,
   });
 }
 

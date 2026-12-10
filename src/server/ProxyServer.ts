@@ -1,22 +1,38 @@
 import { ServerType, serve } from "@hono/node-server";
 import { OpenAPIHono } from "@hono/zod-openapi";
+import { randomBytes, randomUUID } from "crypto";
 import type { Context, Next } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { compress } from "hono/compress";
+import type { Server as HttpServer } from "http";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 
 import { ClaudeDriver } from "../agents/drivers/claudeDriver";
+import {
+  CLAUDE_HOOK_SECRET_HEADER,
+  CLAUDE_PERMISSION_HOOK_PATH,
+  getClaudeSettingsPath,
+  inspectClaudePermissionHookStatus,
+  installClaudePermissionHook,
+  uninstallClaudePermissionHook,
+  withClaudeSettingsLock,
+} from "../agents/drivers/claudeHookConfig";
 import { CodexDriver } from "../agents/drivers/codexDriver";
 import { SessionHub } from "../agents/sessionHub";
+import { AgentControlError, type PodiumSettings } from "../agents/types";
 import { DEFAULT_CONFIG, readConfiguration } from "../utils/config";
 import {
   ADMIN_API_KEY_SECRET_KEY,
   ANOTHER_INSTANCE_RUNNING_MESSAGE,
+  CLAUDE_HOOK_SECRET_KEY,
   EXA_API_KEY_SECRET_KEY,
   LLM_API_KEY_SECRET_KEY,
+  PODIUM_AWAY_MODE_STATE_KEY,
   PORT_MONITOR_INTERVAL_MS,
 } from "../utils/constant";
+import { constantTimeEqual } from "../utils/crypto";
 import { logger } from "../utils/logger";
 import { analyzePortUsage } from "../utils/portUtils";
 import {
@@ -48,13 +64,78 @@ import { ExaMcpWebSearchProvider } from "./webSearch/exaMcpWebSearchProvider";
 
 export const HEALTH_PATH = "/health";
 
-const AUTH_EXEMPT_V1_PATHS = ["/api/v1/auth/status", "/api/v1/auth/session"];
+const AUTH_EXEMPT_V1_PATHS = [
+  "/api/v1/auth/status",
+  "/api/v1/auth/session",
+  CLAUDE_PERMISSION_HOOK_PATH,
+];
+
+const HOOK_MAX_BODY_BYTES = 512 * 1024;
+const DEFAULT_AWAY_DISCONNECT_GRACE_MS = 15_000;
+const LOOPBACK_REMOTE_ADDRESSES = new Set([
+  "127.0.0.1",
+  "::1",
+  "::ffff:127.0.0.1",
+]);
+const STRICT_LOOPBACK_HOST_PATTERN =
+  /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 
 export interface ProxyServerOptions {
   /** Override the SessionHub instance (useful in tests). */
   sessionHub?: SessionHub;
   /** Override the built Podium web assets directory (useful in tests). */
   webDistDir?: string;
+  /** Override `<claudeHome>` resolution (useful in tests). */
+  getClaudeHome?: () => string;
+  /** Override disconnect grace period before releasing external hook prompts (default 15_000ms). */
+  awayDisconnectGraceMs?: number;
+  /** Override platform for cross-OS hook checks (useful in tests). */
+  platform?: NodeJS.Platform;
+}
+
+function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) {
+    return false;
+  }
+  return LOOPBACK_REMOTE_ADDRESSES.has(remoteAddress.trim().toLowerCase());
+}
+
+function hasProxyForwardingHeader(headers: Headers): boolean {
+  for (const [name] of headers.entries()) {
+    const lower = name.toLowerCase();
+    if (
+      lower.startsWith("x-forwarded-") ||
+      lower === "forwarded" ||
+      lower === "via"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isStrictLoopbackHostHeader(host: string | undefined): boolean {
+  if (!host) {
+    return false;
+  }
+  const trimmed = host.trim();
+  if (!STRICT_LOOPBACK_HOST_PATTERN.test(trimmed)) {
+    return false;
+  }
+  const colonIdx = trimmed.lastIndexOf(":");
+  if (colonIdx !== -1 && !(trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    const portNum = Number(trimmed.slice(colonIdx + 1));
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getIncomingRemoteAddress(c: Context): string | undefined {
+  const env = c.env as
+    { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  return env?.incoming?.socket?.remoteAddress;
 }
 
 function shouldBypassCompression(c: Context): boolean {
@@ -119,8 +200,27 @@ export class ProxyServer {
   private readonly webSearchProvider: ExaMcpWebSearchProvider;
   private readonly sessionStore = new SessionTokenStore();
   private readonly customSessionHub: boolean;
+  private readonly customGetClaudeHome?: () => string;
+  private readonly awayDisconnectGraceMs: number;
+  private readonly platformOverride?: NodeJS.Platform;
+  private readonly serverInstanceId = randomUUID();
   private sessionHub: SessionHub;
+  private offClientCountChange?: () => void;
   private hubDisposed = false;
+  private stopping = false;
+
+  private awayModePreference: boolean;
+  private settingsVersion = 0;
+  private disconnectEpoch = 0;
+  private disconnectGraceTimer?: NodeJS.Timeout;
+
+  private claudeHookSecret: ApiKeyState = { status: "unset" };
+  /** Monotonic auth-state generation; incremented ONLY when `claudeHookSecret` actually changes or is rotated/revoked. */
+  private claudeHookSecretGeneration = 0;
+  /** Sequencing token for async `refreshClaudeHookSecret` reads so stale reads never overwrite newer writes/refreshes. */
+  private hookSecretRefreshSeq = 0;
+  private pendingHookSecretRefresh: Promise<void> = Promise.resolve();
+  private podiumBroadcastPromise: Promise<void> = Promise.resolve();
 
   constructor(
     port = DEFAULT_CONFIG.proxyServerPort,
@@ -130,7 +230,17 @@ export class ProxyServer {
     this.context = context;
     this.port = port;
     this.customSessionHub = options.sessionHub !== undefined;
+    this.customGetClaudeHome = options.getClaudeHome;
+    this.awayDisconnectGraceMs =
+      options.awayDisconnectGraceMs ?? DEFAULT_AWAY_DISCONNECT_GRACE_MS;
+    this.platformOverride = options.platform;
+    this.awayModePreference =
+      this.context.globalState?.get<boolean>(
+        PODIUM_AWAY_MODE_STATE_KEY,
+        false,
+      ) ?? false;
     this.sessionHub = options.sessionHub ?? this.createDefaultSessionHub();
+    this.bindSessionHubListeners(this.sessionHub);
     const exaMcpClient = new ExaMcpClient({
       getApiKey: () =>
         Promise.resolve(this.context.secrets.get(EXA_API_KEY_SECRET_KEY)),
@@ -149,6 +259,26 @@ export class ProxyServer {
       logger.debug(`Incoming request: ${c.req.method} ${c.req.url}`);
       await next();
     });
+
+    // Pre-parse guard + streaming body size cap for the internal Claude
+    // `PermissionRequest` HTTP hook endpoint. Mounted BEFORE CORS, origin
+    // guard, and `/api/v1` routes so preflight `OPTIONS`, browser `Origin`,
+    // relayed tunnel headers, and oversized traffic are rejected directly by
+    // the hook guard without CORS returning 204 or parsing JSON.
+    this.app.use(
+      CLAUDE_PERMISSION_HOOK_PATH,
+      this.createClaudeHookGuardMiddleware(),
+      bodyLimit({
+        maxSize: HOOK_MAX_BODY_BYTES,
+        onError: (c) =>
+          c.json(
+            {
+              message: `Hook request body exceeds ${HOOK_MAX_BODY_BYTES} bytes`,
+            },
+            413,
+          ),
+      }),
+    );
 
     // Origin checks run before compression, auth, and handlers so a rejected
     // browser request never reaches route code.
@@ -199,8 +329,524 @@ export class ProxyServer {
     registerStaticRoutes(this.app, { webDistDir });
   }
 
+  private resolveClaudeHome(): string {
+    if (this.customGetClaudeHome) {
+      return this.customGetClaudeHome();
+    }
+    const configured = readConfiguration().claudeHome.trim();
+    if (configured) {
+      return configured;
+    }
+    return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  }
+
+  private createClaudeHookGuardMiddleware(): (
+    c: Context,
+    next: Next,
+  ) => Promise<Response | void> {
+    return async (c: Context, next: Next) => {
+      if (!isLoopbackRemoteAddress(getIncomingRemoteAddress(c))) {
+        logger.warn(
+          `Rejected Claude hook request from non-loopback peer: ${getIncomingRemoteAddress(c) ?? "unknown"}`,
+        );
+        return c.json({ message: "Hook endpoint is loopback-only" }, 403);
+      }
+      if (hasProxyForwardingHeader(c.req.raw.headers)) {
+        logger.warn(
+          "Rejected Claude hook request with proxy forwarding headers",
+        );
+        return c.json(
+          { message: "Proxy-forwarded hook requests are forbidden" },
+          403,
+        );
+      }
+      if (!isStrictLoopbackHostHeader(c.req.header("host"))) {
+        logger.warn(
+          `Rejected Claude hook request with non-loopback Host: ${c.req.header("host") ?? "missing"}`,
+        );
+        return c.json({ message: "Hook Host must be loopback" }, 403);
+      }
+      if (c.req.header("origin") !== undefined) {
+        logger.warn(
+          "Rejected Claude hook request carrying browser Origin header",
+        );
+        return c.json(
+          { message: "Browser requests to hook endpoint are forbidden" },
+          403,
+        );
+      }
+      if (c.req.method !== "POST") {
+        c.header("Allow", "POST");
+        return c.json({ message: "Method Not Allowed" }, 405);
+      }
+
+      if (this.claudeHookSecret.status === "locked") {
+        return c.json(
+          { message: "Claude hook secret is locked in SecretStorage" },
+          503,
+        );
+      }
+      const providedSecret = c.req.header(CLAUDE_HOOK_SECRET_HEADER);
+      if (
+        this.claudeHookSecret.status !== "set" ||
+        !providedSecret ||
+        !constantTimeEqual(providedSecret, this.claudeHookSecret.value)
+      ) {
+        return c.json(
+          { message: "Invalid or missing Claude hook secret" },
+          401,
+        );
+      }
+
+      c.set(
+        "claudeHookSecretGeneration" as never,
+        this.claudeHookSecretGeneration as never,
+      );
+      return next();
+    };
+  }
+
+  private isAwayModeEffective(): boolean {
+    return (
+      !this.stopping &&
+      this.awayModePreference &&
+      this.sessionHub.globalClientCount > 0
+    );
+  }
+
+  private getClaudeDriver(): ClaudeDriver | undefined {
+    const driver = this.sessionHub.getDriver("claude");
+    return driver instanceof ClaudeDriver ? driver : undefined;
+  }
+
+  private bindSessionHubListeners(hub: SessionHub): void {
+    this.offClientCountChange?.();
+    this.offClientCountChange = hub.onGlobalClientCountChange((count) => {
+      if (this.stopping || hub !== this.sessionHub) {
+        return;
+      }
+      if (count > 0) {
+        this.disconnectEpoch++;
+        this.clearDisconnectGraceTimer();
+      } else {
+        this.scheduleDisconnectGraceRelease();
+      }
+      this.settingsVersion++;
+      void this.broadcastCurrentPodiumState();
+    });
+
+    const claudeDriver = hub.getDriver("claude");
+    if (claudeDriver instanceof ClaudeDriver) {
+      claudeDriver.setOnPendingInteractionsChanged(() => {
+        hub.notifyPendingInteractionsChanged();
+      });
+    }
+  }
+
+  private clearDisconnectGraceTimer(): void {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = undefined;
+    }
+  }
+
+  private scheduleDisconnectGraceRelease(): void {
+    this.clearDisconnectGraceTimer();
+    if (this.stopping) {
+      return;
+    }
+    const claudeDriver = this.getClaudeDriver();
+    if (!claudeDriver?.hasPendingInteractions()) {
+      return;
+    }
+    const epoch = ++this.disconnectEpoch;
+    const release = () => {
+      this.disconnectGraceTimer = undefined;
+      if (
+        this.stopping ||
+        epoch !== this.disconnectEpoch ||
+        this.sessionHub.globalClientCount > 0
+      ) {
+        return;
+      }
+      this.getClaudeDriver()?.releasePendingHookInteractions({
+        outcome: "expired",
+      });
+    };
+
+    if (this.awayDisconnectGraceMs <= 0) {
+      release();
+      return;
+    }
+
+    this.disconnectGraceTimer = setTimeout(release, this.awayDisconnectGraceMs);
+    this.disconnectGraceTimer.unref();
+  }
+
+  private broadcastCurrentPodiumState(): Promise<void> {
+    if (this.stopping) {
+      return Promise.resolve();
+    }
+    const targetVersion = this.settingsVersion;
+    const run = async () => {
+      if (this.stopping || targetVersion !== this.settingsVersion) {
+        return;
+      }
+      try {
+        const settings = await this.getPodiumSettings();
+        // Discard stale disk inspection if a newer mutation bumped settingsVersion
+        // while `inspectClaudePermissionHookStatus` was in flight.
+        if (!this.stopping && settings.version === this.settingsVersion) {
+          this.sessionHub.broadcastPodiumState(settings);
+        }
+      } catch (error) {
+        logger.debug("Failed to broadcast podium_state:", error);
+      }
+    };
+    this.podiumBroadcastPromise = this.podiumBroadcastPromise
+      .then(run, run)
+      .catch(() => undefined);
+    return this.podiumBroadcastPromise;
+  }
+
+  private publishPodiumSettingsSnapshot(settings: PodiumSettings): void {
+    const run = () => {
+      if (!this.stopping && settings.version === this.settingsVersion) {
+        this.sessionHub.broadcastPodiumState(settings);
+      }
+    };
+    this.podiumBroadcastPromise = this.podiumBroadcastPromise
+      .then(run, run)
+      .catch(() => undefined);
+  }
+
+  async getPodiumSettings(): Promise<PodiumSettings> {
+    // Capture in-memory state (`version`, `awayMode`, `activeClients`)
+    // consistently BEFORE disk I/O so a slow inspection of an older
+    // `settings.json` can never be stamped with a newer `settingsVersion` or
+    // emit a torn snapshot.
+    const version = this.settingsVersion;
+    const awayMode = this.awayModePreference;
+    const activeClients = this.sessionHub.globalClientCount;
+    const stoppingAtStart = this.stopping;
+    const claudeHook = await inspectClaudePermissionHookStatus({
+      claudeHome: this.resolveClaudeHome(),
+      port: this.port,
+      secretState: this.claudeHookSecret,
+      platform: this.platformOverride,
+    });
+    return {
+      serverInstanceId: this.serverInstanceId,
+      version,
+      awayMode,
+      awayModeEffective: !stoppingAtStart && awayMode && activeClients > 0,
+      activeClients,
+      claudeHook,
+    };
+  }
+
+  async setAwayMode(awayMode: boolean): Promise<PodiumSettings> {
+    const nextAwayMode = Boolean(awayMode);
+    this.awayModePreference = nextAwayMode;
+    // Per spec §1, release all pending external hook prompts synchronously when
+    // toggling Away Mode OFF so no approval can sneak through while awaiting
+    // `globalState.update(...)` (and even if persistence fails).
+    if (!nextAwayMode) {
+      this.clearDisconnectGraceTimer();
+      this.getClaudeDriver()?.releasePendingHookInteractions({
+        outcome: "expired",
+      });
+    }
+    this.settingsVersion++;
+    try {
+      await this.context.globalState?.update(
+        PODIUM_AWAY_MODE_STATE_KEY,
+        nextAwayMode,
+      );
+    } catch (error) {
+      // Broadcast the already-applied in-memory toggle (and release) even if
+      // persistence failed, then surface the error to the caller.
+      void this.broadcastCurrentPodiumState();
+      throw error;
+    }
+    const settings = await this.getPodiumSettings();
+    this.publishPodiumSettingsSnapshot(settings);
+    return settings;
+  }
+
+  async installClaudeHook(): Promise<PodiumSettings> {
+    const secrets = this.context.secrets;
+    if (!secrets) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "VS Code SecretStorage is unavailable",
+      );
+    }
+
+    const claudeHome = this.resolveClaudeHome();
+    const settingsPath = getClaudeSettingsPath(claudeHome);
+    let mutatedSecret = false;
+
+    try {
+      await withClaudeSettingsLock(settingsPath, async () => {
+        const status = await inspectClaudePermissionHookStatus({
+          claudeHome,
+          port: this.port,
+          secretState: this.claudeHookSecret,
+          platform: this.platformOverride,
+        });
+        if (
+          status.state === "unsupported" ||
+          status.state === "invalid_settings"
+        ) {
+          throw new AgentControlError(
+            "unsupported",
+            status.warning ?? "Claude settings cannot be modified",
+          );
+        }
+
+        // Reuse the current stored secret only when already cleanly installed;
+        // always generate/rotate on fresh install or repair (port/secret mismatch).
+        const shouldRotate =
+          status.state !== "installed" ||
+          this.claudeHookSecret.status !== "set";
+        const secret = shouldRotate
+          ? randomBytes(32).toString("base64url")
+          : (this.claudeHookSecret as { status: "set"; value: string }).value;
+
+        const previousSecret = this.claudeHookSecret;
+
+        // Only write to SecretStorage when actually rotating/creating a secret
+        // (avoids spurious `onDidChange` self-echoes on idempotent installs).
+        if (shouldRotate) {
+          try {
+            await secrets.store(CLAUDE_HOOK_SECRET_KEY, secret);
+          } catch (error) {
+            logger.error("Failed to store Claude hook secret:", error);
+            throw new AgentControlError(
+              "runtime_unavailable",
+              "Could not save hook secret to VS Code SecretStorage",
+            );
+          }
+          // Invalidate any in-flight `refreshClaudeHookSecret` read so it cannot
+          // overwrite our rotated secret, then write settings.json.
+          this.hookSecretRefreshSeq++;
+          this.claudeHookSecretGeneration++;
+          this.claudeHookSecret = { status: "set", value: secret };
+          mutatedSecret = true;
+          this.getClaudeDriver()?.releasePendingHookInteractions({
+            outcome: "expired",
+            olderThanGeneration: this.claudeHookSecretGeneration,
+          });
+        }
+
+        try {
+          await installClaudePermissionHook({
+            claudeHome,
+            port: this.port,
+            secret,
+            platform: this.platformOverride,
+            lockAlreadyHeld: true,
+          });
+        } catch (writeError) {
+          // Best-effort rollback of SecretStorage + in-memory secret if writing
+          // settings.json failed after a rotation so state stays coherent.
+          if (shouldRotate) {
+            try {
+              if (previousSecret.status === "set") {
+                await secrets.store(
+                  CLAUDE_HOOK_SECRET_KEY,
+                  previousSecret.value,
+                );
+                this.claudeHookSecretGeneration++;
+                this.claudeHookSecret = previousSecret;
+              } else if (previousSecret.status === "unset") {
+                await secrets.delete(CLAUDE_HOOK_SECRET_KEY);
+                this.claudeHookSecretGeneration++;
+                this.claudeHookSecret = { status: "unset" };
+              }
+            } catch (rollbackError) {
+              logger.warn(
+                "Failed to roll back Claude hook secret after settings.json write failure:",
+                rollbackError,
+              );
+            } finally {
+              // Bump AFTER awaiting rollback storage I/O so any `onDidChange`
+              // fired during rollback cannot re-populate the aborted secret.
+              this.hookSecretRefreshSeq++;
+            }
+          }
+          throw writeError;
+        }
+      });
+    } catch (error) {
+      if (mutatedSecret) {
+        this.settingsVersion++;
+        void this.broadcastCurrentPodiumState();
+      }
+      throw error;
+    }
+
+    this.settingsVersion++;
+    const settings = await this.getPodiumSettings();
+    this.publishPodiumSettingsSnapshot(settings);
+    return settings;
+  }
+
+  async uninstallClaudeHook(): Promise<PodiumSettings> {
+    const claudeHome = this.resolveClaudeHome();
+    const settingsPath = getClaudeSettingsPath(claudeHome);
+    let mutatedState = false;
+
+    try {
+      await withClaudeSettingsLock(settingsPath, async () => {
+        await uninstallClaudePermissionHook({
+          claudeHome,
+          platform: this.platformOverride,
+          lockAlreadyHeld: true,
+        });
+
+        this.hookSecretRefreshSeq++;
+        this.claudeHookSecretGeneration++;
+        this.claudeHookSecret = { status: "unset" };
+        this.awayModePreference = false;
+        this.clearDisconnectGraceTimer();
+        mutatedState = true;
+        this.getClaudeDriver()?.releasePendingHookInteractions({
+          outcome: "expired",
+        });
+        let globalStateError: unknown;
+        try {
+          await this.context.globalState?.update(
+            PODIUM_AWAY_MODE_STATE_KEY,
+            false,
+          );
+        } catch (error) {
+          logger.error(
+            "Failed to persist Away Mode OFF during hook uninstall:",
+            error,
+          );
+          globalStateError = error;
+        }
+
+        // Always delete the hook secret from SecretStorage even if persisting
+        // `awayModePreference = false` failed, so a subsequent restart can never
+        // restore the revoked secret.
+        if (this.context.secrets) {
+          try {
+            await this.context.secrets.delete(CLAUDE_HOOK_SECRET_KEY);
+          } catch (error) {
+            logger.error("Failed to delete Claude hook secret:", error);
+            throw new AgentControlError(
+              "runtime_unavailable",
+              "Hook removed from settings.json, but failed to delete secret from SecretStorage",
+            );
+          } finally {
+            // Bump AFTER awaiting delete so any `onDidChange` fired before or
+            // during delete (including on delete failure) cannot repopulate the
+            // cleared in-memory secret.
+            this.hookSecretRefreshSeq++;
+          }
+        }
+
+        if (globalStateError) {
+          throw globalStateError;
+        }
+      });
+    } catch (error) {
+      // Per spec §1, if settings.json removal succeeded and in-memory state was
+      // cleared/reset before SecretStorage.delete failed, still bump version and
+      // broadcast podium_state so connected tabs reflect Away Mode OFF + removal.
+      if (mutatedState) {
+        this.settingsVersion++;
+        void this.broadcastCurrentPodiumState();
+      }
+      throw error;
+    }
+
+    this.settingsVersion++;
+    const settings = await this.getPodiumSettings();
+    this.publishPodiumSettingsSnapshot(settings);
+    return settings;
+  }
+
+  /**
+   * Restores any previously stored Claude hook secret from SecretStorage.
+   * Never creates a secret and never modifies `settings.json`.
+   */
+  restoreClaudeHookSecret(): Promise<void> {
+    return this.refreshClaudeHookSecret();
+  }
+
+  refreshClaudeHookSecret(): Promise<void> {
+    if (!this.context.secrets) {
+      return Promise.resolve();
+    }
+    const seq = ++this.hookSecretRefreshSeq;
+    const run = this.readStoredClaudeHookSecret().then((state) => {
+      if (seq !== this.hookSecretRefreshSeq) {
+        return;
+      }
+      const changed = !sameKeyState(this.claudeHookSecret, state);
+      this.claudeHookSecret = state;
+      if (changed) {
+        this.claudeHookSecretGeneration++;
+        this.getClaudeDriver()?.releasePendingHookInteractions({
+          outcome: "expired",
+          olderThanGeneration: this.claudeHookSecretGeneration,
+        });
+        this.settingsVersion++;
+        void this.broadcastCurrentPodiumState();
+      }
+    });
+    this.pendingHookSecretRefresh = Promise.all([
+      this.pendingHookSecretRefresh,
+      run,
+    ]).then(() => undefined);
+    return this.waitForPendingHookSecretRefresh();
+  }
+
+  private async waitForPendingHookSecretRefresh(): Promise<void> {
+    let current: Promise<void>;
+    do {
+      current = this.pendingHookSecretRefresh;
+      await current;
+    } while (current !== this.pendingHookSecretRefresh);
+  }
+
+  private async readStoredClaudeHookSecret(): Promise<ApiKeyState> {
+    try {
+      const stored = (
+        await this.context.secrets.get(CLAUDE_HOOK_SECRET_KEY)
+      )?.trim();
+      return stored ? { status: "set", value: stored } : { status: "unset" };
+    } catch (error) {
+      logger.error(
+        "Failed to restore Claude hook secret from secret storage:",
+        error,
+      );
+      return { status: "locked" };
+    }
+  }
+
+  /** Test/internal accessor for the current Claude hook secret state. */
+  getClaudeHookSecretState(): ApiKeyState {
+    return this.claudeHookSecret;
+  }
+
+  /** Test/internal mutator for setting Claude hook secret in unit tests. */
+  setClaudeHookSecretForTest(state: ApiKeyState): void {
+    this.hookSecretRefreshSeq++;
+    this.claudeHookSecretGeneration++;
+    this.claudeHookSecret = state;
+    this.getClaudeDriver()?.releasePendingHookInteractions({
+      outcome: "expired",
+      olderThanGeneration: this.claudeHookSecretGeneration,
+    });
+  }
+
   private createDefaultSessionHub(): SessionHub {
-    return new SessionHub([
+    const hub = new SessionHub([
       new CodexDriver({
         getCodexHome: () => {
           const configured = readConfiguration().codexHome.trim();
@@ -211,17 +857,13 @@ export class ProxyServer {
         },
       }),
       new ClaudeDriver({
-        getClaudeHome: () => {
-          const configured = readConfiguration().claudeHome.trim();
-          if (configured) {
-            return configured;
-          }
-          return (
-            process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")
-          );
-        },
+        getClaudeHome: () => this.resolveClaudeHome(),
+        platform: this.platformOverride,
+        isAwayModeActive: () => this.isAwayModeEffective(),
+        getHookSecretGeneration: () => this.claudeHookSecretGeneration,
       }),
     ]);
+    return hub;
   }
 
   private getApiV1Routes(): OpenAPIHono {
@@ -231,7 +873,15 @@ export class ProxyServer {
       getApiKeys: () => this.apiKeys,
       sessionStore: this.sessionStore,
     });
-    registerPodiumRoutes(routes, { getHub: () => this.sessionHub });
+    registerPodiumRoutes(routes, {
+      getHub: () => this.sessionHub,
+      settingsController: {
+        getPodiumSettings: () => this.getPodiumSettings(),
+        setAwayMode: (awayMode) => this.setAwayMode(awayMode),
+        installClaudeHook: () => this.installClaudeHook(),
+        uninstallClaudeHook: () => this.uninstallClaudeHook(),
+      },
+    });
     registerInfoRoutes(routes);
     registerLmRoutes(routes);
     registerWorkspaceRoutes(routes);
@@ -332,9 +982,17 @@ export class ProxyServer {
     if (this.isRunning) {
       return { started: false, reason: "Proxy server is already running" };
     }
-    if (this.hubDisposed && !this.customSessionHub) {
-      this.sessionHub = this.createDefaultSessionHub();
-      this.hubDisposed = false;
+    this.stopping = false;
+    if (this.hubDisposed) {
+      if (!this.customSessionHub) {
+        this.sessionHub = this.createDefaultSessionHub();
+        this.bindSessionHubListeners(this.sessionHub);
+        this.hubDisposed = false;
+      } else {
+        throw new Error(
+          "Cannot restart ProxyServer with a disposed custom sessionHub",
+        );
+      }
     }
 
     // Analyze the current port usage
@@ -393,6 +1051,12 @@ export class ProxyServer {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    this.disconnectEpoch++;
+    this.clearDisconnectGraceTimer();
+    this.offClientCountChange?.();
+    this.offClientCountChange = undefined;
+
     // Stop port monitoring if active
     this.stopPortMonitoring();
     this.sessionHub.dispose();
@@ -404,11 +1068,17 @@ export class ProxyServer {
     }
 
     try {
-      if (this.server) {
-        this.server.close();
-        this.server = undefined;
-      }
+      const server = this.server;
+      this.server = undefined;
       this.isRunning = false;
+      if (server) {
+        // Close idle keep-alive sockets so port rebinding on restart is
+        // immediate, while letting any active LLM inference streams drain.
+        (server as HttpServer).closeIdleConnections?.();
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        });
+      }
       logger.info("Server stopped");
     } catch (error) {
       logger.error("Failed to stop server:", error);
@@ -596,6 +1266,10 @@ export class ProxyServer {
   /** Keeps in-memory keys in sync with key changes made in other windows. */
   watchApiKeySecrets(): vscode.Disposable {
     return this.context.secrets.onDidChange((event) => {
+      if (event.key === CLAUDE_HOOK_SECRET_KEY) {
+        void this.refreshClaudeHookSecret();
+        return;
+      }
       for (const kind of Object.keys(SECRET_KEYS) as (keyof ApiKeys)[]) {
         if (SECRET_KEYS[kind] === event.key) {
           void this.refreshApiKey(kind);

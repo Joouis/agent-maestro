@@ -39,7 +39,7 @@ These explain why a feature was built or deferred. Their status blocks identify 
 | [Podium Phase 1 (Live Watch MVP), 2026-12-09](2026-12-09-podium-phase1-design.md)                     | Implemented on `v3`; includes multi-agent hub ecosystem survey & build-vs-adopt rationale                   |
 | [Podium Phase 2 (Codex Interactive Control), 2026-12-09](2026-12-09-podium-phase2-design.md)          | Implemented on `v3`; `codex app-server` (Unix WS daemon attach + lazy managed), approvals, steer, interrupt |
 | [Podium Phase 3 (Claude Code Integration), 2026-12-10](2026-12-10-podium-phase3-design.md)            | Implemented on `v3`; Phase 3a `~/.claude/projects` live tail, PID guard, and `stream-json` managed control  |
-| [Podium Phase 3b (Claude Approval Hook & Away Mode), 2026-12-10](2026-12-10-podium-phase3b-design.md) | Draft on `v3`; opt-in HTTP `PermissionRequest` hook, Away Mode, and remote external approvals               |
+| [Podium Phase 3b (Claude Approval Hook & Away Mode), 2026-12-10](2026-12-10-podium-phase3b-design.md) | Implemented on `v3`; opt-in HTTP `PermissionRequest` hook, Away Mode, and remote external approvals         |
 
 ## Maintaining Documentation
 

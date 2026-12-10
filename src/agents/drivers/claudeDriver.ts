@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "crypto";
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
@@ -30,6 +31,7 @@ import {
   type UnifiedSession,
   makeSessionId,
 } from "../types";
+import { defaultIsPidAlive, isCrossOsClaudeMount } from "./claudeHookConfig";
 import {
   type ClaudeControlRequestMessage,
   type ClaudePermissionSuggestion,
@@ -38,6 +40,8 @@ import {
   type ClaudeStreamClientOptions,
   isClaudeCliAvailable,
 } from "./claudeStreamClient";
+
+export { defaultIsPidAlive, isCrossOsClaudeMount };
 
 const READ_ONLY_CLAUDE_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
@@ -69,11 +73,24 @@ const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   forkSession: false,
 };
 
+const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
+  discoverSessions: true,
+  liveTail: true,
+  sendMessage: false,
+  steerTurn: false,
+  approveInteraction: true,
+  interruptTurn: false,
+  forkSession: false,
+};
+
 const RUNNING_RECENCY_MS = 2 * 60 * 1000;
 const WATCH_DEBOUNCE_MS = 150;
 const FALLBACK_POLL_MS = 2_000;
 const DEFAULT_LIST_LIMIT = 50;
 const DEFAULT_MANAGED_IDLE_TIMEOUT_MS = 60_000;
+const DEFAULT_HOOK_HOLD_TIMEOUT_MS = 290_000;
+const HOOK_FOLLOWUP_POLL_DELAY_MS = 200;
+const MAX_PENDING_HOOK_INTERACTIONS = 32;
 const MAX_WATCHED_PROJECT_DIRS = 16;
 const MAX_TITLE_LENGTH = 140;
 const HEAD_SCAN_CHUNK_BYTES = 64 * 1024;
@@ -83,11 +100,13 @@ const OWNED_SPAWN_WINDOW_MS = 2_000;
 const OWNED_SPAWN_UPPER_WINDOW_MS = 10_000;
 
 const BUSY_LOCK_REASON = "Open in another Claude Code window — live watch only";
+const ATTACHED_LOCK_REASON =
+  "External Claude session — approve prompts above, or close it to send messages";
 const CLI_MISSING_REASON = "Claude CLI not found on PATH — live watch only";
 const CROSS_OS_MOUNT_WARNING =
   "Claude home is on a cross-OS mount — interactive control disabled (live watch only)";
 
-const SAFE_NATIVE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const SAFE_NATIVE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const JSONL_FILE_PATTERN = /\.jsonl$/i;
 const LOCAL_COMMAND_TAG_PATTERN =
   /^<(?:local-command-[a-z-]+|command-(?:name|message|args))\b/i;
@@ -104,6 +123,20 @@ export interface ClaudeSessionPidRecord {
   pidDomain?: string;
 }
 
+export interface ClaudeExternalPermissionHookPayload {
+  session_id: string;
+  transcript_path?: string;
+  cwd?: string;
+  prompt_id?: string;
+  permission_mode?: string;
+  hook_event_name: "PermissionRequest";
+  tool_name: string;
+  tool_input?: Record<string, unknown>;
+  permission_suggestions?: unknown[];
+  /** True when `X-Agent-Maestro-Managed: 1` was sent by an AM-spawned child. */
+  isManagedByAgentMaestro?: boolean;
+}
+
 export interface ClaudeDriverOptions {
   /** Override `<claudeHome>` directory resolution (defaults to CLAUDE_CONFIG_DIR or ~/.claude). */
   getClaudeHome?: () => string;
@@ -117,6 +150,18 @@ export interface ClaudeDriverOptions {
   fallbackPollMs?: number;
   /** Override managed child idle timeout before releasing (default 60_000ms). */
   managedIdleTimeoutMs?: number;
+  /** Override server-side external hook hold timeout (default 290_000ms). */
+  hookHoldTimeoutMs?: number;
+  /** Override follow-up tail poll delay after hook admission (default 200ms). */
+  hookFollowUpPollDelayMs?: number;
+  /** Override maximum concurrent admitted + in-flight hooks (default 32). */
+  maxPendingHookInteractions?: number;
+  /** Callback returning whether Away Mode is effectively active (`preference && globalClients > 0`). */
+  isAwayModeActive?: () => boolean;
+  /** Callback returning the current monotonic hook secret generation. */
+  getHookSecretGeneration?: () => number;
+  /** Callback notifying SessionHub when pending interactions settle so idle watchers can wind down. */
+  onPendingInteractionsChanged?: () => void;
   /** Override `claude` executable path/name (default "claude"). */
   claudeCommand?: string;
   /** Override CLI availability probe (for unit tests). */
@@ -169,7 +214,8 @@ interface ClaudeRuntimeState {
   idleTimer?: NodeJS.Timeout;
 }
 
-interface PendingClaudeInteractionEntry {
+interface PendingManagedInteractionEntry {
+  source: "managed";
   pending: PendingInteraction;
   nativeId: string;
   client: ClaudeStreamClient;
@@ -178,6 +224,48 @@ interface PendingClaudeInteractionEntry {
   originalInput: Record<string, unknown>;
   sessionSuggestions: ClaudePermissionSuggestion[];
   questionTextById?: Map<string, string>;
+}
+
+interface PendingHookInteractionEntry {
+  source: "hook";
+  pending: PendingInteraction;
+  nativeId: string;
+  authSecretGeneration: number;
+  toolName: string;
+  /** Retained only for `AskUserQuestion` (needed for `updatedInput`). */
+  originalInput?: Record<string, unknown>;
+  inputFingerprint: string;
+  sessionSuggestions: ClaudePermissionSuggestion[];
+  questionTextById?: Map<string, string>;
+  matchedCallId?: string;
+  matchedTurnId?: string;
+  preExistingResultCallIds: Set<string>;
+  /** Number of identical-key sibling hooks settled via Podium while this hook remained pending. */
+  settledSiblingCount: number;
+  baselineSeq: number;
+  settle: (
+    decision: Record<string, unknown> | null,
+    outcome: InteractionOutcome,
+  ) => void;
+  deadlineTimer: NodeJS.Timeout;
+  followUpPollTimer?: NodeJS.Timeout;
+  cleanupAbort?: () => void;
+}
+
+type PendingClaudeInteractionEntry =
+  PendingManagedInteractionEntry | PendingHookInteractionEntry;
+
+interface InflightHookAdmission {
+  nativeId: string;
+  authSecretGeneration: number;
+  toolName: string;
+  inputFingerprint: string;
+  settledSiblingCount: number;
+  cancelled: boolean;
+  cancel: () => void;
+  deadlineTimer: NodeJS.Timeout;
+  cleanupAbort?: () => void;
+  resolveOuter: (response: Record<string, unknown> | null) => void;
 }
 
 interface LockInfo {
@@ -377,23 +465,6 @@ function isLocalCommandBoilerplate(text: string): boolean {
   return LOCAL_COMMAND_TAG_PATTERN.test(text.trim());
 }
 
-export function isCrossOsClaudeMount(
-  claudeHome: string,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  if (platform === "linux") {
-    const normalized = claudeHome.replace(/\\/g, "/");
-    return /^\/mnt\/[a-zA-Z]\//.test(normalized);
-  }
-  if (platform === "win32") {
-    const lower = claudeHome.toLowerCase();
-    return (
-      lower.startsWith("\\\\wsl$\\") || lower.startsWith("\\\\wsl.localhost\\")
-    );
-  }
-  return false;
-}
-
 export function isForeignPidDomain(
   pidDomain: string | undefined,
   platform: NodeJS.Platform = process.platform,
@@ -416,19 +487,6 @@ export function isForeignPidDomain(
     return prefix !== "win32" && prefix !== "windows";
   }
   return prefix !== platform;
-}
-
-export function defaultIsPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    return code === "EPERM";
-  }
 }
 
 export function inferDiscoveredClaudeStatus(
@@ -530,6 +588,88 @@ function filterSessionScopedSuggestions(
     }
   }
   return out;
+}
+
+function summarizeSessionSuggestions(
+  suggestions: ClaudePermissionSuggestion[],
+): string | undefined {
+  if (suggestions.length === 0) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  for (const s of suggestions) {
+    if (s.type === "setMode" && typeof s.mode === "string") {
+      parts.push(`setMode ${s.mode}`);
+      continue;
+    }
+    if (
+      (s.type === "addRules" || s.type === "replaceRules") &&
+      Array.isArray(s.rules)
+    ) {
+      for (const r of s.rules) {
+        const rec = asRecord(r);
+        const toolName = asString(rec?.toolName);
+        const ruleContent = asString(rec?.ruleContent);
+        if (toolName) {
+          parts.push(
+            ruleContent
+              ? `allow ${toolName}(${ruleContent})`
+              : `allow ${toolName}`,
+          );
+        }
+      }
+      continue;
+    }
+    if (s.type === "addDirectories" && Array.isArray(s.directories)) {
+      const dirs = s.directories.filter(
+        (d): d is string => typeof d === "string" && d.length > 0,
+      );
+      if (dirs.length > 0) {
+        parts.push(`allow dir ${dirs.join(", ")}`);
+      }
+      continue;
+    }
+    parts.push(s.type);
+  }
+  if (parts.length === 0) {
+    return undefined;
+  }
+  const joined = parts.join(" · ");
+  return joined.length > 140 ? `${joined.slice(0, 139)}…` : joined;
+}
+
+function canonicalizeValue(
+  value: unknown,
+  seen = new WeakSet<object>(),
+): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item, seen));
+  }
+  const rec = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(rec).sort()) {
+    const v = rec[key];
+    if (v !== undefined) {
+      sorted[key] = canonicalizeValue(v, seen);
+    }
+  }
+  return sorted;
+}
+
+function fingerprintToolInput(input: unknown): string {
+  try {
+    const canonical = JSON.stringify(canonicalizeValue(input ?? {}));
+    return createHash("sha256").update(canonical).digest("hex");
+  } catch {
+    return createHash("sha256").update(String(input)).digest("hex");
+  }
 }
 
 function parseAskUserQuestions(raw: unknown): {
@@ -1084,6 +1224,12 @@ export class ClaudeDriver implements AgentDriver {
   private readonly watchDebounceMs: number;
   private readonly fallbackPollMs: number;
   private readonly managedIdleTimeoutMs: number;
+  private readonly hookHoldTimeoutMs: number;
+  private readonly hookFollowUpPollDelayMs: number;
+  private readonly maxPendingHookInteractions: number;
+  private readonly isAwayModeActiveFn: () => boolean;
+  private readonly getHookSecretGenerationFn: () => number;
+  private onPendingInteractionsChangedFn?: () => void;
   private readonly claudeCommand: string;
   private readonly checkCliAvailableFn: () => Promise<boolean>;
   private readonly isPidAliveFn: (pid: number) => boolean;
@@ -1097,24 +1243,35 @@ export class ClaudeDriver implements AgentDriver {
   private readonly activeTails = new Map<string, ActiveTailState>();
   private readonly pendingActiveTails = new Map<
     string,
-    Promise<ActiveTailState | undefined>
+    { promise: Promise<ActiveTailState | undefined>; emitInitial: boolean }
   >();
   private readonly viewedNativeIds = new Set<string>();
+  private readonly transientSessions = new Map<string, UnifiedSession>();
 
   private readonly runtimes = new Map<string, ClaudeRuntimeState>();
   private readonly pendingRuntimes = new Map<
     string,
     Promise<ClaudeRuntimeState>
   >();
+  private readonly spawningRuntimes = new Set<string>();
   private readonly connectingClients = new Set<ClaudeStreamClient>();
   private nextConnSeq = 1;
   private readonly pendingInteractions = new Map<
     string,
     PendingClaudeInteractionEntry
   >();
+  private readonly inflightHookAdmissions = new Map<
+    string,
+    Set<InflightHookAdmission>
+  >();
   private readonly lastEmittedState = new Map<
     string,
-    { status: SessionStatus; lockState?: SessionLockState }
+    {
+      status: SessionStatus;
+      lockState?: SessionLockState;
+      controlMode: SessionControlMode;
+      pendingCount: number;
+    }
   >();
   private readonly crashedSessions = new Map<string, string>();
   private cliAvailable: boolean | undefined;
@@ -1139,6 +1296,16 @@ export class ClaudeDriver implements AgentDriver {
     this.fallbackPollMs = options.fallbackPollMs ?? FALLBACK_POLL_MS;
     this.managedIdleTimeoutMs =
       options.managedIdleTimeoutMs ?? DEFAULT_MANAGED_IDLE_TIMEOUT_MS;
+    this.hookHoldTimeoutMs =
+      options.hookHoldTimeoutMs ?? DEFAULT_HOOK_HOLD_TIMEOUT_MS;
+    this.hookFollowUpPollDelayMs =
+      options.hookFollowUpPollDelayMs ?? HOOK_FOLLOWUP_POLL_DELAY_MS;
+    this.maxPendingHookInteractions =
+      options.maxPendingHookInteractions ?? MAX_PENDING_HOOK_INTERACTIONS;
+    this.isAwayModeActiveFn = options.isAwayModeActive ?? (() => false);
+    this.getHookSecretGenerationFn =
+      options.getHookSecretGeneration ?? (() => 0);
+    this.onPendingInteractionsChangedFn = options.onPendingInteractionsChanged;
     this.claudeCommand = options.claudeCommand ?? "claude";
     this.checkCliAvailableFn =
       options.checkCliAvailable ??
@@ -1146,6 +1313,99 @@ export class ClaudeDriver implements AgentDriver {
     this.isPidAliveFn = options.isPidAlive ?? defaultIsPidAlive;
     this.createClientFn =
       options.createStreamClient ?? ((opts) => new ClaudeStreamClient(opts));
+  }
+
+  /** Wires a late-bound SessionHub notification callback after hub construction. */
+  setOnPendingInteractionsChanged(callback: () => void): void {
+    this.onPendingInteractionsChangedFn = callback;
+  }
+
+  hasPendingInteractions(): boolean {
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.source === "hook") {
+        return true;
+      }
+    }
+    return this.getTotalInflightHookAdmissions() > 0;
+  }
+
+  private getTotalInflightHookAdmissions(): number {
+    let count = 0;
+    for (const set of this.inflightHookAdmissions.values()) {
+      count += set.size;
+    }
+    return count;
+  }
+
+  private getActiveHookCount(): number {
+    let count = 0;
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.source === "hook") {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private hasPendingHookInteraction(nativeId: string): boolean {
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.source === "hook" && entry.nativeId === nativeId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasActiveOrInflightHook(nativeId: string): boolean {
+    if (this.hasPendingHookInteraction(nativeId)) {
+      return true;
+    }
+    const inflight = this.inflightHookAdmissions.get(nativeId);
+    return Boolean(inflight && inflight.size > 0);
+  }
+
+  private getHookPendingNativeIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.source === "hook") {
+        ids.add(entry.nativeId);
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Cancels in-flight hook admissions and expires pending hook interactions
+   * (optionally filtered to those authenticated under an older secret generation).
+   */
+  releasePendingHookInteractions(
+    options: {
+      outcome?: InteractionOutcome;
+      olderThanGeneration?: number;
+    } = {},
+  ): void {
+    const outcome = options.outcome ?? "expired";
+    const cutoffGen = options.olderThanGeneration;
+
+    for (const set of Array.from(this.inflightHookAdmissions.values())) {
+      for (const admission of Array.from(set)) {
+        if (
+          cutoffGen === undefined ||
+          admission.authSecretGeneration < cutoffGen
+        ) {
+          admission.cancel();
+        }
+      }
+    }
+
+    for (const entry of Array.from(this.pendingInteractions.values())) {
+      if (entry.source !== "hook") {
+        continue;
+      }
+      if (cutoffGen === undefined || entry.authSecretGeneration < cutoffGen) {
+        entry.settle(null, outcome);
+      }
+    }
   }
 
   private getProjectsRoot(): string {
@@ -1262,12 +1522,23 @@ export class ClaudeDriver implements AgentDriver {
   ): UnifiedSession {
     const runtime = this.runtimes.get(base.nativeId);
     const pending = this.getPendingInteractions(base.nativeId);
-    const lock: LockInfo | undefined = externalOwner
-      ? { state: "busy", reason: BUSY_LOCK_REASON }
+    const hasHookPending =
+      !runtime && this.hasPendingHookInteraction(base.nativeId);
+    const isExternallyLocked =
+      !runtime && (Boolean(externalOwner) || hasHookPending);
+    const lock: LockInfo | undefined = isExternallyLocked
+      ? {
+          state: "busy",
+          reason: hasHookPending ? ATTACHED_LOCK_REASON : BUSY_LOCK_REASON,
+        }
       : undefined;
     const crossOsMount = this.isCrossOsMount();
 
-    const controlMode: SessionControlMode = runtime ? "managed" : "discovered";
+    const controlMode: SessionControlMode = runtime
+      ? "managed"
+      : hasHookPending
+        ? "attached"
+        : "discovered";
     let status: SessionStatus = runtime
       ? runtime.status
       : this.crashedSessions.has(base.nativeId)
@@ -1286,7 +1557,13 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     let capabilities: AgentCapabilities;
-    if (this.cliAvailable === false || crossOsMount || lock?.state === "busy") {
+    if (hasHookPending) {
+      capabilities = { ...ATTACHED_CLAUDE_CAPABILITIES };
+    } else if (
+      this.cliAvailable === false ||
+      crossOsMount ||
+      lock?.state === "busy"
+    ) {
       capabilities = { ...READ_ONLY_CLAUDE_CAPABILITIES };
     } else if (runtime) {
       capabilities = { ...MANAGED_CLAUDE_CAPABILITIES };
@@ -1339,6 +1616,13 @@ export class ClaudeDriver implements AgentDriver {
       }
     }
     if (!base) {
+      const transient = this.transientSessions.get(nativeId);
+      if (transient) {
+        base = transient;
+        mtimeMs = Date.parse(transient.updatedAt) || this.now();
+      }
+    }
+    if (!base) {
       const fresh = await this.getSession(nativeId);
       if (!fresh) {
         return;
@@ -1346,6 +1630,8 @@ export class ClaudeDriver implements AgentDriver {
       this.lastEmittedState.set(nativeId, {
         status: fresh.status,
         lockState: fresh.lockState,
+        controlMode: fresh.controlMode,
+        pendingCount: fresh.pendingInteractions?.length ?? 0,
       });
       this.onSessionCb?.({
         type: "session_upsert",
@@ -1365,6 +1651,8 @@ export class ClaudeDriver implements AgentDriver {
     this.lastEmittedState.set(nativeId, {
       status: decorated.status,
       lockState: decorated.lockState,
+      controlMode: decorated.controlMode,
+      pendingCount: decorated.pendingInteractions?.length ?? 0,
     });
     this.onSessionCb?.({
       type: "session_upsert",
@@ -1438,11 +1726,13 @@ export class ClaudeDriver implements AgentDriver {
     ]);
 
     const results: UnifiedSession[] = [];
+    const seenNativeIds = new Set<string>();
     for (const filePath of candidates) {
       const indexed = await this.indexFileMetadata(filePath);
       if (!indexed) {
         continue;
       }
+      seenNativeIds.add(indexed.nativeId);
       const active = this.activeTails.get(indexed.nativeId);
       const base = active ? active.session : indexed.session;
       const turnSignal = active
@@ -1455,6 +1745,22 @@ export class ClaudeDriver implements AgentDriver {
           turnSignal,
           mtimeMs,
           owners.get(indexed.nativeId),
+        ),
+      );
+    }
+
+    for (const [nativeId, transient] of this.transientSessions.entries()) {
+      if (seenNativeIds.has(nativeId)) {
+        this.transientSessions.delete(nativeId);
+        continue;
+      }
+      const mtimeMs = Date.parse(transient.updatedAt) || this.now();
+      results.push(
+        this.decorateSession(
+          transient,
+          undefined,
+          mtimeMs,
+          owners.get(nativeId),
         ),
       );
     }
@@ -1479,17 +1785,28 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const filePath = await this.resolveFilePath(nativeId);
-    if (!filePath) {
+    if (filePath) {
+      const indexed = await this.indexFileMetadata(filePath);
+      if (indexed) {
+        this.transientSessions.delete(nativeId);
+        return this.decorateSession(
+          indexed.session,
+          indexed.lastTurnSignal,
+          indexed.mtimeMs,
+          owners.get(nativeId),
+        );
+      }
+    }
+
+    const transient = this.transientSessions.get(nativeId);
+    if (!transient) {
       return undefined;
     }
-    const indexed = await this.indexFileMetadata(filePath);
-    if (!indexed) {
-      return undefined;
-    }
+    const mtimeMs = Date.parse(transient.updatedAt) || this.now();
     return this.decorateSession(
-      indexed.session,
-      indexed.lastTurnSignal,
-      indexed.mtimeMs,
+      transient,
+      undefined,
+      mtimeMs,
       owners.get(nativeId),
     );
   }
@@ -1554,6 +1871,11 @@ export class ClaudeDriver implements AgentDriver {
     const available = await this.ensureCliAvailable();
     if (!available) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    if (this.hasActiveOrInflightHook(nativeId)) {
+      void this.emitSessionUpdateForThread(nativeId);
+      throw new AgentControlError("session_busy", ATTACHED_LOCK_REASON);
     }
 
     const runtime = await this.ensureSessionRuntime(nativeId);
@@ -1637,7 +1959,10 @@ export class ClaudeDriver implements AgentDriver {
       );
     }
 
-    const pending = this.getPendingEntriesForSession(nativeId);
+    const pending = this.getPendingEntriesForSession(nativeId).filter(
+      (entry): entry is PendingManagedInteractionEntry =>
+        entry.source === "managed",
+    );
     if (runtime.status !== "running" && pending.length === 0) {
       throw new AgentControlError("turn_not_running", "Turn is not running");
     }
@@ -1696,6 +2021,11 @@ export class ClaudeDriver implements AgentDriver {
       );
     }
 
+    if (entry.source === "hook") {
+      this.respondHookInteraction(entry, reply);
+      return;
+    }
+
     if (!entry.client.isOpen) {
       this.pendingInteractions.delete(requestId);
       this.emitInteractionResolved(nativeId, requestId, "expired");
@@ -1725,17 +2055,12 @@ export class ClaudeDriver implements AgentDriver {
           "Expected user_input or cancel reply for question request",
         );
       }
-      const answers: Record<string, string> = {};
-      for (const [qId, values] of Object.entries(reply.answers)) {
-        const questionText = entry.questionTextById?.get(qId);
-        if (questionText === undefined) {
-          throw new AgentControlError(
-            "unsupported",
-            `Unknown question id "${qId}" in user_input reply`,
-          );
-        }
-        answers[questionText] = values.join(", ");
-      }
+      const answers = this.buildValidatedQuestionAnswers(
+        entry.pending.questions ?? [],
+        entry.questionTextById,
+        reply.answers,
+        false,
+      );
       wireResponse = {
         behavior: "allow",
         updatedInput: {
@@ -1817,13 +2142,634 @@ export class ClaudeDriver implements AgentDriver {
     void this.emitSessionUpdateForThread(nativeId);
   }
 
+  private buildValidatedQuestionAnswers(
+    questions: InteractionQuestion[],
+    questionTextById: Map<string, string> | undefined,
+    rawAnswers: Record<string, string[]>,
+    strictRequired: boolean,
+  ): Record<string, string> {
+    const questionById = new Map<string, InteractionQuestion>();
+    for (const q of questions) {
+      questionById.set(q.id, q);
+    }
+
+    const answers: Record<string, string> = {};
+    for (const [qId, values] of Object.entries(rawAnswers)) {
+      const questionText = questionTextById?.get(qId);
+      if (questionText === undefined) {
+        throw new AgentControlError(
+          "unsupported",
+          `Unknown question id "${qId}" in user_input reply`,
+        );
+      }
+      const cleaned = values.map((v) => v.trim()).filter((v) => v.length > 0);
+      const q = questionById.get(qId);
+      if (strictRequired) {
+        if (cleaned.length === 0) {
+          throw new AgentControlError(
+            "unsupported",
+            `Question "${q?.header || qId}" requires at least one answer`,
+          );
+        }
+        if (q && !q.multiSelect && cleaned.length > 1) {
+          throw new AgentControlError(
+            "unsupported",
+            `Question "${q.header || qId}" accepts only a single selection`,
+          );
+        }
+      }
+      answers[questionText] = (strictRequired ? cleaned : values).join(", ");
+    }
+
+    if (strictRequired) {
+      for (const q of questions) {
+        if (!(q.id in rawAnswers)) {
+          throw new AgentControlError(
+            "unsupported",
+            `Missing answer for question "${q.header || q.id}"`,
+          );
+        }
+      }
+    }
+
+    return answers;
+  }
+
+  private respondHookInteraction(
+    entry: PendingHookInteractionEntry,
+    reply: InteractionReply,
+  ): void {
+    let decision: Record<string, unknown>;
+    let outcome: InteractionOutcome;
+
+    if (reply.kind === "cancel") {
+      decision = {
+        behavior: "deny",
+        message: "Cancelled via Agent Maestro Podium",
+        interrupt: true,
+      };
+      outcome = "cancelled";
+    } else if (entry.pending.kind === "user_input") {
+      if (reply.kind !== "user_input") {
+        throw new AgentControlError(
+          "unsupported",
+          "Expected user_input or cancel reply for question request",
+        );
+      }
+      const answers = this.buildValidatedQuestionAnswers(
+        entry.pending.questions ?? [],
+        entry.questionTextById,
+        reply.answers,
+        true,
+      );
+      decision = {
+        behavior: "allow",
+        updatedInput: {
+          ...(entry.originalInput ?? {}),
+          answers,
+        },
+      };
+      outcome = "answered";
+    } else {
+      if (reply.kind !== "approval") {
+        throw new AgentControlError(
+          "unsupported",
+          "Expected approval or cancel reply for approval request",
+        );
+      }
+      if (reply.decision === "accept") {
+        decision = {
+          behavior: "allow",
+        };
+        outcome = "accepted";
+      } else if (reply.decision === "accept_session") {
+        if (entry.sessionSuggestions.length === 0) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session-scoped approval is not available for this tool request",
+          );
+        }
+        decision = {
+          behavior: "allow",
+          updatedPermissions: entry.sessionSuggestions,
+        };
+        outcome = "accepted";
+      } else if (reply.decision === "decline") {
+        decision = {
+          behavior: "deny",
+          message: "Declined via Agent Maestro Podium",
+          interrupt: false,
+        };
+        outcome = "declined";
+      } else {
+        decision = {
+          behavior: "deny",
+          message: "Cancelled via Agent Maestro Podium",
+          interrupt: true,
+        };
+        outcome = "cancelled";
+      }
+    }
+
+    entry.settle(
+      {
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision,
+        },
+      },
+      outcome,
+    );
+  }
+
+  /**
+   * Handles an external Claude Code `PermissionRequest` HTTP hook invocation.
+   * Returns `null` when passing through (`200 {}`) so Claude falls back to
+   * local prompting, or a `hookSpecificOutput` JSON decision object.
+   */
+  handleExternalPermissionHook(
+    payload: ClaudeExternalPermissionHookPayload,
+    authSecretGeneration: number,
+    abortSignal: AbortSignal,
+  ): Promise<Record<string, unknown> | null> {
+    const sessionId = payload.session_id;
+    if (!this.isSafeNativeId(sessionId)) {
+      return Promise.resolve(null);
+    }
+
+    // 1. Synchronous fast-path pass-through guards.
+    if (
+      this.disposed ||
+      abortSignal.aborted ||
+      authSecretGeneration !== this.getHookSecretGenerationFn() ||
+      payload.isManagedByAgentMaestro ||
+      !this.isAwayModeActiveFn() ||
+      this.runtimes.has(sessionId) ||
+      this.spawningRuntimes.has(sessionId) ||
+      payload.tool_name === "ExitPlanMode" ||
+      this.getActiveHookCount() + this.getTotalInflightHookAdmissions() >=
+        this.maxPendingHookInteractions
+    ) {
+      return Promise.resolve(null);
+    }
+
+    const rawInput = asRecord(payload.tool_input) ?? {};
+    let parsedAskUser:
+      | {
+          questions: InteractionQuestion[];
+          questionTextById: Map<string, string>;
+        }
+      | undefined;
+    if (payload.tool_name === "AskUserQuestion") {
+      parsedAskUser = parseAskUserQuestions(rawInput.questions);
+      if (parsedAskUser.questions.length === 0) {
+        return Promise.resolve(null);
+      }
+    }
+
+    const inputFingerprint = fingerprintToolInput(rawInput);
+
+    // 2. Register cancellable admission BEFORE the first await so revocation,
+    // Away Mode OFF, dispose, abort, 290s deadline, and competing sendMessage
+    // checks all observe and can cancel it immediately during discovery.
+    const deadlineAtMs = this.now() + this.hookHoldTimeoutMs;
+    return new Promise<Record<string, unknown> | null>((resolveOuter) => {
+      let outerResolved = false;
+      const finishOuter = (value: Record<string, unknown> | null) => {
+        if (outerResolved) {
+          return;
+        }
+        outerResolved = true;
+        resolveOuter(value);
+      };
+
+      let admissionSet = this.inflightHookAdmissions.get(sessionId);
+      if (!admissionSet) {
+        admissionSet = new Set();
+        this.inflightHookAdmissions.set(sessionId, admissionSet);
+      }
+
+      const removeAdmission = () => {
+        const current = this.inflightHookAdmissions.get(sessionId);
+        if (current) {
+          current.delete(admission);
+          if (current.size === 0) {
+            this.inflightHookAdmissions.delete(sessionId);
+          }
+        }
+      };
+
+      const onAbortBeforePromote = () => {
+        admission.cancel();
+      };
+
+      const deadlineTimer = setTimeout(() => {
+        admission.cancel();
+      }, this.hookHoldTimeoutMs);
+      deadlineTimer.unref();
+
+      const admission: InflightHookAdmission = {
+        nativeId: sessionId,
+        authSecretGeneration,
+        toolName: payload.tool_name,
+        inputFingerprint,
+        settledSiblingCount: 0,
+        cancelled: false,
+        deadlineTimer,
+        resolveOuter: finishOuter,
+        cleanupAbort: () => {
+          abortSignal.removeEventListener("abort", onAbortBeforePromote);
+        },
+        cancel: () => {
+          if (admission.cancelled) {
+            return;
+          }
+          admission.cancelled = true;
+          clearTimeout(admission.deadlineTimer);
+          admission.cleanupAbort?.();
+          admission.cleanupAbort = undefined;
+          removeAdmission();
+          finishOuter(null);
+          this.onPendingInteractionsChangedFn?.();
+        },
+      };
+
+      abortSignal.addEventListener("abort", onAbortBeforePromote, {
+        once: true,
+      });
+      admissionSet.add(admission);
+
+      // 3. Async discovery & fresh baseline capture.
+      void this.admitHookAfterDiscovery(
+        payload,
+        rawInput,
+        inputFingerprint,
+        parsedAskUser,
+        admission,
+        deadlineAtMs,
+        abortSignal,
+        removeAdmission,
+        finishOuter,
+      );
+    });
+  }
+
+  private async admitHookAfterDiscovery(
+    payload: ClaudeExternalPermissionHookPayload,
+    rawInput: Record<string, unknown>,
+    inputFingerprint: string,
+    parsedAskUser:
+      | {
+          questions: InteractionQuestion[];
+          questionTextById: Map<string, string>;
+        }
+      | undefined,
+    admission: InflightHookAdmission,
+    deadlineAtMs: number,
+    abortSignal: AbortSignal,
+    removeAdmission: () => void,
+    finishOuter: (value: Record<string, unknown> | null) => void,
+  ): Promise<void> {
+    const sessionId = payload.session_id;
+    let openedNewTail = false;
+
+    const releaseUnusedTailIfNeeded = () => {
+      if (
+        openedNewTail &&
+        !this.viewedNativeIds.has(sessionId) &&
+        !this.hasActiveOrInflightHook(sessionId) &&
+        !this.runtimes.has(sessionId)
+      ) {
+        this.activeTails.delete(sessionId);
+      }
+    };
+
+    try {
+      let filePath = await this.resolveFilePath(sessionId);
+      if (!filePath && !admission.cancelled) {
+        this.projectDirCache.clear();
+        if (
+          payload.transcript_path &&
+          path.basename(payload.transcript_path) === `${sessionId}.jsonl` &&
+          (await this.isRegularFileWithinProjectsRoot(payload.transcript_path))
+        ) {
+          this.idToPath.set(sessionId, payload.transcript_path);
+          filePath = payload.transcript_path;
+        } else {
+          filePath = await this.resolveFilePath(sessionId);
+        }
+      }
+
+      if (admission.cancelled) {
+        return;
+      }
+
+      let baselineSeq = 0;
+      const preExistingResultCallIds = new Set<string>();
+
+      if (filePath) {
+        const existed = this.activeTails.has(sessionId);
+        const active = await this.ensureActiveTail(sessionId);
+        if (active) {
+          openedNewTail = !existed;
+          // Bring the tail current BEFORE capturing baseline so unread
+          // prior-turn `turn_duration` / `tool_result` entries (or concurrent
+          // pendingActiveTails reads) cannot mis-dismiss this prompt.
+          await this.pollActiveTail(
+            active,
+            this.viewedNativeIds.has(sessionId),
+          );
+          baselineSeq = active.events.at(-1)?.seq ?? 0;
+          for (const ev of active.events) {
+            if (ev.type === "tool_result") {
+              preExistingResultCallIds.add(ev.callId);
+            }
+          }
+        }
+      }
+
+      // 4. Post-await TOCTOU re-check before promoting into pendingInteractions.
+      removeAdmission();
+      const remainingMs = deadlineAtMs - this.now();
+      if (
+        admission.cancelled ||
+        this.disposed ||
+        abortSignal.aborted ||
+        remainingMs <= 0 ||
+        admission.authSecretGeneration !== this.getHookSecretGenerationFn() ||
+        !this.isAwayModeActiveFn() ||
+        this.runtimes.has(sessionId) ||
+        this.spawningRuntimes.has(sessionId)
+      ) {
+        admission.cancelled = true;
+        clearTimeout(admission.deadlineTimer);
+        admission.cleanupAbort?.();
+        admission.cleanupAbort = undefined;
+        releaseUnusedTailIfNeeded();
+        finishOuter(null);
+        this.onPendingInteractionsChangedFn?.();
+        return;
+      }
+
+      // Synthesize a transient session if the JSONL file has not flushed yet.
+      if (!filePath && !this.activeTails.has(sessionId)) {
+        const nowIso = new Date(this.now()).toISOString();
+        if (!this.transientSessions.has(sessionId)) {
+          this.transientSessions.set(sessionId, {
+            id: makeSessionId("claude", sessionId),
+            agentId: "claude",
+            nativeId: sessionId,
+            title: "Active Claude Session",
+            cwd: payload.cwd ?? "",
+            source: "cli",
+            controlMode: "attached",
+            status:
+              payload.tool_name === "AskUserQuestion"
+                ? "waiting_question"
+                : "waiting_approval",
+            capabilities: { ...ATTACHED_CLAUDE_CAPABILITIES },
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+      }
+
+      // 5. Promote admission into `pendingInteractions`.
+      const requestId = `${sessionId}:hook:${randomUUID()}`;
+      const fullSessionId = makeSessionId("claude", sessionId);
+      const ts = new Date(this.now()).toISOString();
+
+      let pending: PendingInteraction;
+      let sessionSuggestions: ClaudePermissionSuggestion[] = [];
+      let originalInput: Record<string, unknown> | undefined;
+      let questionTextById: Map<string, string> | undefined;
+
+      if (payload.tool_name === "AskUserQuestion" && parsedAskUser) {
+        originalInput = rawInput;
+        questionTextById = parsedAskUser.questionTextById;
+        pending = {
+          requestId,
+          sessionId: fullSessionId,
+          ts,
+          kind: "user_input",
+          title: parsedAskUser.questions[0]?.header || "Input requested",
+          actions: ["cancel"],
+          questions: parsedAskUser.questions,
+        };
+      } else {
+        sessionSuggestions = filterSessionScopedSuggestions(
+          payload.permission_suggestions,
+        );
+        const sessionScopeSummary =
+          summarizeSessionSuggestions(sessionSuggestions);
+        const actions: ApprovalAction[] =
+          sessionSuggestions.length > 0
+            ? ["accept", "accept_session", "decline", "cancel"]
+            : ["accept", "decline", "cancel"];
+        const kind = classifyApprovalKind(payload.tool_name);
+        const details = extractApprovalDetails(
+          payload.tool_name,
+          rawInput,
+          undefined,
+        );
+        pending = {
+          requestId,
+          sessionId: fullSessionId,
+          ts,
+          kind,
+          title: details.title,
+          ...(details.command ? { command: details.command } : {}),
+          ...(details.detail ? { detail: details.detail } : {}),
+          ...(details.reason ? { reason: details.reason } : {}),
+          ...(sessionScopeSummary ? { sessionScopeSummary } : {}),
+          ...(payload.cwd ? { cwd: payload.cwd } : {}),
+          actions,
+        };
+      }
+
+      // Transfer deadline timer & abort listener from admission to entry.
+      admission.cleanupAbort?.();
+      admission.cleanupAbort = undefined;
+      clearTimeout(admission.deadlineTimer);
+
+      let settled = false;
+      const onAbortAfterPromote = () => {
+        entry.settle(null, "expired");
+      };
+
+      const entry: PendingHookInteractionEntry = {
+        source: "hook",
+        pending,
+        nativeId: sessionId,
+        authSecretGeneration: admission.authSecretGeneration,
+        toolName: payload.tool_name,
+        ...(originalInput ? { originalInput } : {}),
+        inputFingerprint,
+        sessionSuggestions,
+        ...(questionTextById ? { questionTextById } : {}),
+        preExistingResultCallIds,
+        settledSiblingCount: admission.settledSiblingCount,
+        baselineSeq,
+        deadlineTimer: setTimeout(() => {
+          entry.settle(null, "expired");
+        }, remainingMs),
+        cleanupAbort: () => {
+          abortSignal.removeEventListener("abort", onAbortAfterPromote);
+        },
+        settle: (decision, outcome) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(entry.deadlineTimer);
+          if (entry.followUpPollTimer) {
+            clearTimeout(entry.followUpPollTimer);
+            entry.followUpPollTimer = undefined;
+          }
+          entry.cleanupAbort?.();
+          entry.cleanupAbort = undefined;
+          this.pendingInteractions.delete(requestId);
+          // If this hook was settled explicitly via Podium (not resolved_elsewhere)
+          // while sibling pending hooks with the same `(toolName, inputFingerprint)`
+          // remain open, increment their `settledSiblingCount` instead of guessing
+          // a specific `callId` — this works regardless of which sibling (1st or
+          // 2nd) was approved first or whether all identical `tool_use` blocks had
+          // already flushed to JSONL.
+          if (outcome !== "resolved_elsewhere") {
+            for (const sibling of this.pendingInteractions.values()) {
+              if (
+                sibling.source === "hook" &&
+                sibling.nativeId === sessionId &&
+                sibling.toolName === entry.toolName &&
+                sibling.inputFingerprint === entry.inputFingerprint
+              ) {
+                sibling.settledSiblingCount += 1;
+                sibling.matchedCallId = undefined;
+                sibling.matchedTurnId = undefined;
+              }
+            }
+            const inflight = this.inflightHookAdmissions.get(sessionId);
+            if (inflight) {
+              for (const waiting of inflight) {
+                if (
+                  !waiting.cancelled &&
+                  waiting.toolName === entry.toolName &&
+                  waiting.inputFingerprint === entry.inputFingerprint
+                ) {
+                  waiting.settledSiblingCount += 1;
+                }
+              }
+            }
+          }
+          this.emitInteractionResolved(sessionId, requestId, outcome);
+          finishOuter(decision);
+
+          // If this was the final pending hook on the session, clean up
+          // hook-only tails and fileless transient rows cleanly.
+          if (!this.hasActiveOrInflightHook(sessionId)) {
+            const hasTransient = this.transientSessions.has(sessionId);
+            const hasFile =
+              this.activeTails.has(sessionId) || this.idToPath.has(sessionId);
+            if (hasTransient && !hasFile) {
+              this.transientSessions.delete(sessionId);
+              this.lastEmittedState.delete(sessionId);
+              this.onSessionCb?.({
+                type: "session_removed",
+                sessionId: fullSessionId,
+              });
+            } else {
+              void this.emitSessionUpdateForThread(sessionId);
+            }
+            if (
+              !this.viewedNativeIds.has(sessionId) &&
+              !this.runtimes.has(sessionId)
+            ) {
+              this.activeTails.delete(sessionId);
+            }
+          } else {
+            void this.emitSessionUpdateForThread(sessionId);
+          }
+
+          this.onPendingInteractionsChangedFn?.();
+        },
+      };
+      entry.deadlineTimer.unref();
+      abortSignal.addEventListener("abort", onAbortAfterPromote, {
+        once: true,
+      });
+
+      this.pendingInteractions.set(requestId, entry);
+      this.onEventCb?.(sessionId, {
+        kind: "interaction_request",
+        interaction: pending,
+      });
+      void this.emitSessionUpdateForThread(sessionId);
+
+      if (this.watching) {
+        const knownPath = this.idToPath.get(sessionId);
+        if (knownPath) {
+          this.ensureDirWatched(path.dirname(knownPath));
+        } else {
+          void this.refreshProjectDirWatchers();
+        }
+      }
+
+      // Schedule a brief follow-up poll so Claude's asynchronously flushed
+      // `tool_use` (~100ms after PermissionRequest) appears above the card
+      // and binds `matchedCallId` promptly.
+      if (this.hookFollowUpPollDelayMs > 0) {
+        entry.followUpPollTimer = setTimeout(() => {
+          entry.followUpPollTimer = undefined;
+          if (settled || this.disposed) {
+            return;
+          }
+          void this.pollHookSessionNow(sessionId);
+        }, this.hookFollowUpPollDelayMs);
+        entry.followUpPollTimer.unref();
+      }
+    } catch (error) {
+      logger.debug(
+        `Error during Claude external hook admission for ${sessionId}:`,
+        error,
+      );
+      removeAdmission();
+      admission.cancelled = true;
+      clearTimeout(admission.deadlineTimer);
+      admission.cleanupAbort?.();
+      admission.cleanupAbort = undefined;
+      releaseUnusedTailIfNeeded();
+      finishOuter(null);
+      this.onPendingInteractionsChangedFn?.();
+    }
+  }
+
+  private async pollHookSessionNow(nativeId: string): Promise<void> {
+    if (this.disposed || !this.hasPendingHookInteraction(nativeId)) {
+      return;
+    }
+    const existing = this.activeTails.get(nativeId);
+    if (existing) {
+      await this.pollActiveTail(existing, this.viewedNativeIds.has(nativeId));
+      return;
+    }
+    this.projectDirCache.clear();
+    const attached = await this.ensureActiveTail(nativeId, {
+      emitInitial: this.viewedNativeIds.has(nativeId),
+    });
+    if (attached && this.watching) {
+      this.ensureDirWatched(path.dirname(attached.filePath));
+    }
+  }
+
   watchSession(nativeId: string): void {
     this.viewedNativeIds.add(nativeId);
-    void this.ensureActiveTail(nativeId).then((active) => {
-      if (active && this.watching) {
-        this.ensureDirWatched(path.dirname(active.filePath));
-      }
-    });
+    void this.ensureActiveTail(nativeId, { emitInitial: true }).then(
+      (active) => {
+        if (active && this.watching) {
+          this.ensureDirWatched(path.dirname(active.filePath));
+        }
+      },
+    );
   }
 
   unwatchSession(nativeId: string): void {
@@ -1876,22 +2822,44 @@ export class ClaudeDriver implements AgentDriver {
       this.fallbackPollTimer = undefined;
     }
 
-    this.activeTails.clear();
-    this.pendingActiveTails.clear();
+    // Preserve tails pinned by active/in-flight hooks during disconnect grace.
+    for (const nativeId of Array.from(this.activeTails.keys())) {
+      if (!this.hasActiveOrInflightHook(nativeId)) {
+        this.activeTails.delete(nativeId);
+      }
+    }
+    for (const nativeId of Array.from(this.pendingActiveTails.keys())) {
+      if (!this.hasActiveOrInflightHook(nativeId)) {
+        this.pendingActiveTails.delete(nativeId);
+      }
+    }
     this.viewedNativeIds.clear();
     this.lastEmittedState.clear();
   }
 
-  /** Closes all managed Claude children on server shutdown. */
+  /** Closes all managed Claude children and drains held hooks on server shutdown. */
   dispose(): void {
     this.disposed = true;
 
-    // Emit `expired` for all pending interactions before `stopWatching()` clears `onEventCb`.
+    // Cancel all in-flight hook admissions and settle all pending hook entries
+    // BEFORE `stopWatching()` clears `onEventCb`, so open HTTP requests receive
+    // `200 {}` immediately and SSE clients receive `expired`.
+    for (const set of Array.from(this.inflightHookAdmissions.values())) {
+      for (const admission of Array.from(set)) {
+        admission.cancel();
+      }
+    }
+    this.inflightHookAdmissions.clear();
+
     for (const [reqId, entry] of Array.from(
       this.pendingInteractions.entries(),
     )) {
-      this.pendingInteractions.delete(reqId);
-      this.emitInteractionResolved(entry.nativeId, reqId, "expired");
+      if (entry.source === "hook") {
+        entry.settle(null, "expired");
+      } else {
+        this.pendingInteractions.delete(reqId);
+        this.emitInteractionResolved(entry.nativeId, reqId, "expired");
+      }
     }
 
     this.stopWatching();
@@ -1908,7 +2876,11 @@ export class ClaudeDriver implements AgentDriver {
     }
     this.runtimes.clear();
     this.pendingRuntimes.clear();
+    this.spawningRuntimes.clear();
     this.pendingInteractions.clear();
+    this.transientSessions.clear();
+    this.activeTails.clear();
+    this.pendingActiveTails.clear();
     this.lastEmittedState.clear();
     this.crashedSessions.clear();
   }
@@ -1988,11 +2960,16 @@ export class ClaudeDriver implements AgentDriver {
       );
     }
 
-    // Conflict guard: refuse to spawn if another live Claude process owns this session.
+    // Conflict guard: refuse to spawn if another live Claude process or an
+    // active/in-flight external hook owns this session.
     const owners = await this.scanExternalSessionOwners();
     if (owners.has(nativeId)) {
       void this.emitSessionUpdateForThread(nativeId);
       throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+    if (this.hasActiveOrInflightHook(nativeId)) {
+      void this.emitSessionUpdateForThread(nativeId);
+      throw new AgentControlError("session_busy", ATTACHED_LOCK_REASON);
     }
 
     if (this.disposed) {
@@ -2019,6 +2996,7 @@ export class ClaudeDriver implements AgentDriver {
       onClose: (reason) => this.handleClientClosed(client, reason),
     });
 
+    this.spawningRuntimes.add(nativeId);
     this.connectingClients.add(client);
     try {
       await client.connect();
@@ -2032,6 +3010,7 @@ export class ClaudeDriver implements AgentDriver {
       );
     } finally {
       this.connectingClients.delete(client);
+      this.spawningRuntimes.delete(nativeId);
     }
 
     if (this.disposed || !client.isOpen) {
@@ -2064,7 +3043,7 @@ export class ClaudeDriver implements AgentDriver {
   ): void {
     const requestId = `${nativeId}:${connSeq}:${controlRequestId}`;
     const entry = this.pendingInteractions.get(requestId);
-    if (!entry || entry.client !== client) {
+    if (!entry || entry.source !== "managed" || entry.client !== client) {
       return;
     }
     this.pendingInteractions.delete(requestId);
@@ -2128,6 +3107,7 @@ export class ClaudeDriver implements AgentDriver {
         questions,
       };
       this.pendingInteractions.set(requestId, {
+        source: "managed",
         pending,
         nativeId,
         client,
@@ -2148,6 +3128,7 @@ export class ClaudeDriver implements AgentDriver {
     const sessionSuggestions = filterSessionScopedSuggestions(
       req.rawRequest.permission_suggestions,
     );
+    const sessionScopeSummary = summarizeSessionSuggestions(sessionSuggestions);
     const actions: ApprovalAction[] =
       sessionSuggestions.length > 0
         ? ["accept", "accept_session", "decline", "cancel"]
@@ -2169,11 +3150,13 @@ export class ClaudeDriver implements AgentDriver {
       ...(details.command ? { command: details.command } : {}),
       ...(details.detail ? { detail: details.detail } : {}),
       ...(details.reason ? { reason: details.reason } : {}),
+      ...(sessionScopeSummary ? { sessionScopeSummary } : {}),
       ...(runtime?.cwd ? { cwd: runtime.cwd } : {}),
       actions,
     };
 
     this.pendingInteractions.set(requestId, {
+      source: "managed",
       pending,
       nativeId,
       client,
@@ -2238,7 +3221,7 @@ export class ClaudeDriver implements AgentDriver {
     for (const [reqId, entry] of Array.from(
       this.pendingInteractions.entries(),
     )) {
-      if (entry.client === client) {
+      if (entry.source === "managed" && entry.client === client) {
         this.pendingInteractions.delete(reqId);
         this.emitInteractionResolved(entry.nativeId, reqId, "expired");
         affectedThreads.add(entry.nativeId);
@@ -2473,6 +3456,7 @@ export class ClaudeDriver implements AgentDriver {
       };
       this.metaCache.set(filePath, indexed);
       this.idToPath.set(meta.nativeId, filePath);
+      this.transientSessions.delete(meta.nativeId);
       return indexed;
     } catch (error) {
       logger.debug(`Failed to index Claude session ${filePath}:`, error);
@@ -2548,6 +3532,7 @@ export class ClaudeDriver implements AgentDriver {
 
   private async ensureActiveTail(
     nativeId: string,
+    options: { emitInitial?: boolean } = {},
   ): Promise<ActiveTailState | undefined> {
     const existing = this.activeTails.get(nativeId);
     if (existing) {
@@ -2556,10 +3541,18 @@ export class ClaudeDriver implements AgentDriver {
 
     const inflight = this.pendingActiveTails.get(nativeId);
     if (inflight) {
-      return inflight;
+      if (options.emitInitial) {
+        inflight.emitInitial = true;
+      }
+      return inflight.promise;
     }
 
-    const promise = (async () => {
+    const holder = {
+      promise: undefined as unknown as Promise<ActiveTailState | undefined>,
+      emitInitial: Boolean(options.emitInitial),
+    };
+
+    holder.promise = (async () => {
       const filePath = await this.resolveFilePath(nativeId);
       if (!filePath) {
         return undefined;
@@ -2582,16 +3575,189 @@ export class ClaudeDriver implements AgentDriver {
         pendingEmit: false,
       };
       this.activeTails.set(nativeId, state);
-      await this.pollActiveTail(state, false);
+      this.transientSessions.delete(nativeId);
+      await this.pollActiveTail(state, holder.emitInitial);
       return state;
     })().finally(() => {
-      if (this.pendingActiveTails.get(nativeId) === promise) {
+      if (this.pendingActiveTails.get(nativeId) === holder) {
         this.pendingActiveTails.delete(nativeId);
       }
     });
 
-    this.pendingActiveTails.set(nativeId, promise);
-    return promise;
+    this.pendingActiveTails.set(nativeId, holder);
+    return holder.promise;
+  }
+
+  private checkHookResolvedElsewhere(
+    state: ActiveTailState,
+    newEvents: UnifiedEvent[],
+    truncated: boolean,
+  ): void {
+    const hookEntries = this.getPendingEntriesForSession(state.nativeId).filter(
+      (entry): entry is PendingHookInteractionEntry => entry.source === "hook",
+    );
+    if (hookEntries.length === 0) {
+      return;
+    }
+
+    // On truncation, rebase every pending hook entry to the rebuilt snapshot so
+    // historical `turn_duration` (`idle`) records from earlier turns re-read
+    // from byte 0 can never dismiss a live prompt.
+    if (truncated) {
+      const rebuiltMaxSeq = state.events.at(-1)?.seq ?? 0;
+      const rebuiltResultCallIds = new Set<string>();
+      for (const ev of state.events) {
+        if (ev.type === "tool_result") {
+          rebuiltResultCallIds.add(ev.callId);
+        }
+      }
+      for (const entry of hookEntries) {
+        entry.baselineSeq = rebuiltMaxSeq;
+        entry.preExistingResultCallIds = new Set(rebuiltResultCallIds);
+        entry.settledSiblingCount = 0;
+        entry.matchedCallId = undefined;
+        entry.matchedTurnId = undefined;
+      }
+      return;
+    }
+
+    // Build lookup of all tool_calls and tool_results present in the tail.
+    const allResultCallIds = new Set<string>();
+    const toolCalls: Array<{
+      seq: number;
+      callId: string;
+      name: string;
+      turnId?: string;
+      inputFingerprint: string;
+    }> = [];
+    for (const ev of state.events) {
+      if (ev.type === "tool_result") {
+        allResultCallIds.add(ev.callId);
+      } else if (ev.type === "tool_call") {
+        toolCalls.push({
+          seq: ev.seq,
+          callId: ev.callId,
+          name: ev.name,
+          turnId: ev.turnId,
+          inputFingerprint: fingerprintToolInput(ev.input),
+        });
+      }
+    }
+
+    // Step A: Group ALL pending hook entries for this session (both previously
+    // matched and unmatched) by `(toolName, inputFingerprint)` so staggered
+    // identical calls invalidate any premature tentative single binding.
+    const groups = new Map<string, PendingHookInteractionEntry[]>();
+    for (const entry of hookEntries) {
+      const key = `${entry.toolName}\0${entry.inputFingerprint}`;
+      let list = groups.get(key);
+      if (!list) {
+        list = [];
+        groups.set(key, list);
+      }
+      list.push(entry);
+    }
+
+    const toResolve = new Set<PendingHookInteractionEntry>();
+
+    for (const group of groups.values()) {
+      const sample = group[0];
+      const matchingCalls = toolCalls.filter(
+        (tc) =>
+          tc.name === sample.toolName &&
+          tc.inputFingerprint === sample.inputFingerprint,
+      );
+
+      if (group.length === 1 && group[0].settledSiblingCount === 0) {
+        const entry = group[0];
+        const candidateCalls = matchingCalls.filter(
+          (tc) => !entry.preExistingResultCallIds.has(tc.callId),
+        );
+        if (candidateCalls.length === 1) {
+          entry.matchedCallId = candidateCalls[0].callId;
+          entry.matchedTurnId = candidateCalls[0].turnId;
+        } else if (candidateCalls.length > 1) {
+          // Ambiguous multiple candidate tool_calls: avoid binding the wrong one.
+          entry.matchedCallId = undefined;
+          entry.matchedTurnId = undefined;
+          // Only resolve when ALL candidates have a `tool_result` AND at least
+          // one candidate was appended after `entry.baselineSeq` — prevents
+          // resolving before `entry`'s own `tool_use` has even flushed when
+          // older identical calls finished.
+          const unresolvedCount = candidateCalls.filter(
+            (tc) => !allResultCallIds.has(tc.callId),
+          ).length;
+          const hasPostBaselineCandidate = candidateCalls.some(
+            (tc) => tc.seq > entry.baselineSeq,
+          );
+          if (unresolvedCount === 0 && hasPostBaselineCandidate) {
+            toResolve.add(entry);
+          }
+        }
+
+        if (
+          entry.matchedCallId &&
+          allResultCallIds.has(entry.matchedCallId) &&
+          !entry.preExistingResultCallIds.has(entry.matchedCallId)
+        ) {
+          toResolve.add(entry);
+        }
+      } else {
+        // Indistinguishable duplicate calls (either multiple currently pending
+        // siblings, or a remaining sibling after one or more identical siblings
+        // were already settled via Podium): clear tentative individual bindings
+        // and resolve only once EVERY entry's own post-arrival candidate set has
+        // zero unresolved calls AND contains at least
+        // `group.length + entry.settledSiblingCount` resolved candidates.
+        for (const entry of group) {
+          entry.matchedCallId = undefined;
+          entry.matchedTurnId = undefined;
+        }
+
+        const allEntriesSatisfied = group.every((entry) => {
+          const entryCandidates = matchingCalls.filter(
+            (tc) => !entry.preExistingResultCallIds.has(tc.callId),
+          );
+          const resolvedCount = entryCandidates.filter((tc) =>
+            allResultCallIds.has(tc.callId),
+          ).length;
+          const unresolvedCount = entryCandidates.length - resolvedCount;
+          const requiredCount = group.length + entry.settledSiblingCount;
+          return unresolvedCount === 0 && resolvedCount >= requiredCount;
+        });
+
+        if (allEntriesSatisfied) {
+          for (const entry of group) {
+            toResolve.add(entry);
+          }
+        }
+      }
+    }
+
+    // Step B: Check newly appended post-baseline `turn_status: "idle"` events
+    // (scoped to the entry's turn when known, ignoring queued `user_message`).
+    for (const ev of newEvents) {
+      if (ev.type !== "turn_status" || ev.status !== "idle") {
+        continue;
+      }
+      for (const entry of hookEntries) {
+        if (ev.seq <= entry.baselineSeq) {
+          continue;
+        }
+        if (
+          entry.matchedTurnId &&
+          ev.turnId &&
+          ev.turnId !== entry.matchedTurnId
+        ) {
+          continue;
+        }
+        toResolve.add(entry);
+      }
+    }
+
+    for (const entry of toResolve) {
+      entry.settle(null, "resolved_elsewhere");
+    }
   }
 
   private async pollActiveTail(
@@ -2677,24 +3843,47 @@ export class ClaudeDriver implements AgentDriver {
           session: nextSession,
         });
         this.idToPath.set(nextSession.nativeId, state.filePath);
+        this.transientSessions.delete(nextSession.nativeId);
+
+        // Always evaluate hook local-resolution progression (outside `if (emitBatch)`)
+        // so non-viewed hook-only tails still auto-clear locally answered prompts.
+        this.checkHookResolvedElsewhere(state, newEvents, result.truncated);
 
         if (emitBatch) {
           for (const ev of newEvents) {
             this.onEventCb?.(state.nativeId, { kind: "event", event: ev });
           }
+        }
+        if (
+          newEvents.length > 0 ||
+          result.truncated ||
+          prevSession.updatedAt !== nextSession.updatedAt ||
+          prevSession.title !== nextSession.title
+        ) {
+          const owners = await this.scanExternalSessionOwners();
+          const decorated = this.decorateSession(
+            nextSession,
+            state.lastTurnSignal,
+            state.lastMtimeMs,
+            owners.get(state.nativeId),
+          );
+          const prevEmitted = this.lastEmittedState.get(state.nativeId);
+          const pendingCount = decorated.pendingInteractions?.length ?? 0;
           if (
-            newEvents.length > 0 ||
-            result.truncated ||
-            prevSession.updatedAt !== nextSession.updatedAt ||
+            emitBatch ||
+            !prevEmitted ||
+            prevEmitted.status !== decorated.status ||
+            prevEmitted.lockState !== decorated.lockState ||
+            prevEmitted.controlMode !== decorated.controlMode ||
+            prevEmitted.pendingCount !== pendingCount ||
             prevSession.title !== nextSession.title
           ) {
-            const owners = await this.scanExternalSessionOwners();
-            const decorated = this.decorateSession(
-              nextSession,
-              state.lastTurnSignal,
-              state.lastMtimeMs,
-              owners.get(state.nativeId),
-            );
+            this.lastEmittedState.set(state.nativeId, {
+              status: decorated.status,
+              lockState: decorated.lockState,
+              controlMode: decorated.controlMode,
+              pendingCount,
+            });
             this.onSessionCb?.({
               type: "session_upsert",
               sessionId: decorated.id,
@@ -2731,6 +3920,15 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     for (const nativeId of this.viewedNativeIds) {
+      const filePath = this.idToPath.get(nativeId);
+      if (filePath) {
+        const dir = path.dirname(filePath);
+        desired.add(dir);
+        this.ensureDirWatched(dir);
+      }
+    }
+
+    for (const nativeId of this.getHookPendingNativeIds()) {
       const filePath = this.idToPath.get(nativeId);
       if (filePath) {
         const dir = path.dirname(filePath);
@@ -2822,6 +4020,16 @@ export class ClaudeDriver implements AgentDriver {
       return;
     }
 
+    if (
+      this.viewedNativeIds.has(indexed.nativeId) ||
+      this.hasPendingHookInteraction(indexed.nativeId)
+    ) {
+      await this.ensureActiveTail(indexed.nativeId, {
+        emitInitial: this.viewedNativeIds.has(indexed.nativeId),
+      });
+      return;
+    }
+
     const owners = await this.scanExternalSessionOwners();
     const decorated = this.decorateSession(
       indexed.session,
@@ -2829,6 +4037,12 @@ export class ClaudeDriver implements AgentDriver {
       indexed.mtimeMs,
       owners.get(indexed.nativeId),
     );
+    this.lastEmittedState.set(indexed.nativeId, {
+      status: decorated.status,
+      lockState: decorated.lockState,
+      controlMode: decorated.controlMode,
+      pendingCount: decorated.pendingInteractions?.length ?? 0,
+    });
     this.onSessionCb?.({
       type: "session_upsert",
       sessionId: decorated.id,
@@ -2842,8 +4056,13 @@ export class ClaudeDriver implements AgentDriver {
     }
     this.fallbackPolling = true;
     try {
-      // 1. Poll actively watched sessions directly (essential on WSL/Windows mounts).
-      for (const nativeId of Array.from(this.viewedNativeIds)) {
+      // 1. Poll actively viewed sessions AND sessions with pending hook
+      // interactions directly (independent of the top-12 recent file window).
+      const pinnedIds = new Set<string>([
+        ...this.viewedNativeIds,
+        ...this.getHookPendingNativeIds(),
+      ]);
+      for (const nativeId of pinnedIds) {
         const active = this.activeTails.get(nativeId);
         if (active) {
           try {
@@ -2852,10 +4071,22 @@ export class ClaudeDriver implements AgentDriver {
               st.mtimeMs !== active.lastMtimeMs ||
               st.size !== active.lastSize
             ) {
-              await this.pollActiveTail(active, true);
+              await this.pollActiveTail(
+                active,
+                this.viewedNativeIds.has(nativeId),
+              );
             }
           } catch {
             // Ignore vanished file; next scan cleans it up.
+          }
+        } else {
+          // Late-JSONL attachment for transient sessions whose file just appeared.
+          this.projectDirCache.clear();
+          const attached = await this.ensureActiveTail(nativeId, {
+            emitInitial: this.viewedNativeIds.has(nativeId),
+          });
+          if (attached && this.watching) {
+            this.ensureDirWatched(path.dirname(attached.filePath));
           }
         }
       }
@@ -2876,7 +4107,10 @@ export class ClaudeDriver implements AgentDriver {
           (indexed.mtimeMs !== active.lastMtimeMs ||
             indexed.size !== active.lastSize)
         ) {
-          await this.pollActiveTail(active, true);
+          await this.pollActiveTail(
+            active,
+            this.viewedNativeIds.has(indexed.nativeId),
+          );
           continue;
         }
 
@@ -2887,17 +4121,22 @@ export class ClaudeDriver implements AgentDriver {
           owners.get(indexed.nativeId),
         );
         const prevEmitted = this.lastEmittedState.get(indexed.nativeId);
+        const pendingCount = decorated.pendingInteractions?.length ?? 0;
         if (
           !prev ||
           prev.mtimeMs !== indexed.mtimeMs ||
           prev.size !== indexed.size ||
           !prevEmitted ||
           prevEmitted.status !== decorated.status ||
-          prevEmitted.lockState !== decorated.lockState
+          prevEmitted.lockState !== decorated.lockState ||
+          prevEmitted.controlMode !== decorated.controlMode ||
+          prevEmitted.pendingCount !== pendingCount
         ) {
           this.lastEmittedState.set(indexed.nativeId, {
             status: decorated.status,
             lockState: decorated.lockState,
+            controlMode: decorated.controlMode,
+            pendingCount,
           });
           this.onSessionCb?.({
             type: "session_upsert",

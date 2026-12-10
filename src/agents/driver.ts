@@ -18,6 +18,8 @@ export interface AgentDriver {
   getSession(nativeId: string): Promise<UnifiedSession | undefined>;
   getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;
   getPendingInteractions?(nativeId: string): PendingInteraction[];
+  /** Returns true while the driver holds any pending interactions that require watchers to stay active. */
+  hasPendingInteractions?(): boolean;
   sendMessage?(
     nativeId: string,
     input: SendMessageInput,

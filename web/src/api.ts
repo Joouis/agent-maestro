@@ -2,6 +2,7 @@ import type {
   AgentInfo,
   AuthStatus,
   InteractionReply,
+  PodiumSettings,
   SendMessageMode,
   SendMessageResult,
   UnifiedEvent,
@@ -139,4 +140,30 @@ export function respondToInteraction(
       body: JSON.stringify(reply),
     },
   );
+}
+
+export function fetchPodiumSettings(): Promise<PodiumSettings> {
+  return requestJson<PodiumSettings>("/api/v1/podium/settings");
+}
+
+export function updatePodiumSettings(
+  awayMode: boolean,
+): Promise<PodiumSettings> {
+  return requestJson<PodiumSettings>("/api/v1/podium/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ awayMode }),
+  });
+}
+
+export function installClaudeHook(): Promise<PodiumSettings> {
+  return requestJson<PodiumSettings>("/api/v1/podium/hooks/claude/install", {
+    method: "POST",
+  });
+}
+
+export function uninstallClaudeHook(): Promise<PodiumSettings> {
+  return requestJson<PodiumSettings>("/api/v1/podium/hooks/claude", {
+    method: "DELETE",
+  });
 }

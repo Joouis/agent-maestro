@@ -1,14 +1,22 @@
 import {
+  AlertTriangle,
   Folder,
   LogOut,
   Radio,
   RefreshCw,
   Search,
+  Settings2,
+  Shield,
   Terminal,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import type { AgentInfo, ConnectionState, UnifiedSession } from "../types";
+import type {
+  AgentInfo,
+  ConnectionState,
+  PodiumSettings,
+  UnifiedSession,
+} from "../types";
 
 interface SessionSidebarProps {
   sessions: UnifiedSession[];
@@ -17,9 +25,13 @@ interface SessionSidebarProps {
   connectionState: ConnectionState;
   loading: boolean;
   canLogout: boolean;
+  podiumSettings: PodiumSettings | null;
+  awayToggling: boolean;
   onSelectSession: (sessionId: string) => void;
   onRefresh: () => void;
   onLogout: () => void;
+  onToggleAwayMode: (awayMode: boolean) => void;
+  onOpenRemoteApprovalModal: () => void;
 }
 
 function formatRelativeTime(iso: string): string {
@@ -64,9 +76,13 @@ export function SessionSidebar({
   connectionState,
   loading,
   canLogout,
+  podiumSettings,
+  awayToggling,
   onSelectSession,
   onRefresh,
   onLogout,
+  onToggleAwayMode,
+  onOpenRemoteApprovalModal,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState("");
 
@@ -87,22 +103,24 @@ export function SessionSidebar({
   const warnings = useMemo(() => agents.flatMap((a) => a.warnings), [agents]);
 
   return (
-    <aside className="flex h-full w-full flex-col border-zinc-200 bg-white md:w-80 md:shrink-0 md:border-r dark:border-zinc-800 dark:bg-zinc-900">
-      <header className="flex items-center justify-between border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+    <aside className="flex h-full w-full flex-col border-slate-200/80 bg-white md:w-80 md:shrink-0 md:border-r dark:border-slate-800/80 dark:bg-slate-900">
+      <header className="flex items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-slate-800/80">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs shadow-indigo-500/20">
             <Radio className="h-4 w-4" />
           </div>
           <div>
-            <h1 className="text-sm font-semibold leading-tight">Podium</h1>
-            <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+            <h1 className="text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+              Podium
+            </h1>
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
               <span
                 className={`inline-block h-1.5 w-1.5 rounded-full ${
                   connectionState === "connected"
                     ? "bg-emerald-500"
                     : connectionState === "reconnecting"
                       ? "animate-pulse bg-amber-500"
-                      : "bg-zinc-400"
+                      : "bg-slate-400"
                 }`}
               />
               <span>
@@ -117,12 +135,81 @@ export function SessionSidebar({
         </div>
 
         <div className="flex items-center gap-1">
+          {podiumSettings && (
+            <div className="flex items-center gap-0.5">
+              {podiumSettings.claudeHook.state === "installed" ? (
+                <>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={podiumSettings.awayMode}
+                    disabled={awayToggling}
+                    onClick={() => onToggleAwayMode(!podiumSettings.awayMode)}
+                    title={
+                      podiumSettings.awayMode
+                        ? "Away Mode ON — click to turn off remote interception"
+                        : "Away Mode OFF — click to forward external Claude prompts here"
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                      podiumSettings.awayMode
+                        ? "bg-amber-500/15 text-amber-800 ring-1 ring-amber-400/40 hover:bg-amber-500/25 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30 dark:hover:bg-amber-500/30"
+                        : "border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        podiumSettings.awayMode
+                          ? "animate-pulse bg-amber-500"
+                          : "bg-slate-400"
+                      }`}
+                    />
+                    <span>
+                      {podiumSettings.awayMode ? "Away: On" : "Away: Off"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenRemoteApprovalModal}
+                    title="Remote approval hook settings"
+                    aria-label="Remote approval hook settings"
+                    className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              ) : podiumSettings.claudeHook.state === "not_installed" ? (
+                <button
+                  type="button"
+                  onClick={onOpenRemoteApprovalModal}
+                  title="Configure Claude remote approvals"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50/80 px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:border-indigo-200 hover:bg-indigo-50/70 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-950/50 dark:hover:text-indigo-300"
+                >
+                  <Shield className="h-3 w-3" />
+                  <span>Remote</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenRemoteApprovalModal}
+                  title={
+                    podiumSettings.claudeHook.warning ??
+                    "Remote approval hook needs attention"
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 transition hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60"
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  <span>Hook</span>
+                </button>
+              )}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={onRefresh}
             title="Refresh sessions"
             aria-label="Refresh sessions"
-            className="rounded-lg p-2 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
           </button>
@@ -132,7 +219,7 @@ export function SessionSidebar({
               onClick={onLogout}
               title="Sign out"
               aria-label="Sign out"
-              className="rounded-lg p-2 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
             >
               <LogOut className="h-4 w-4" />
             </button>
@@ -140,15 +227,15 @@ export function SessionSidebar({
         </div>
       </header>
 
-      <div className="border-b border-zinc-200 px-3 py-2.5 dark:border-zinc-800">
+      <div className="border-b border-slate-200/80 px-3 py-2.5 dark:border-slate-800/80">
         <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
           <input
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter sessions..."
-            className="w-full rounded-lg border border-zinc-200 bg-zinc-50 py-1.5 pr-3 pl-8 text-xs outline-none transition focus:border-zinc-400 focus:bg-white dark:border-zinc-700 dark:bg-zinc-950 dark:focus:border-zinc-500"
+            className="w-full rounded-lg border border-slate-200 bg-slate-50/80 py-1.5 pr-3 pl-8 text-xs text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100 dark:focus:border-indigo-400/70"
           />
         </div>
       </div>
@@ -163,9 +250,9 @@ export function SessionSidebar({
         )}
 
         {filtered.length === 0 ? (
-          <div className="flex flex-col items-center justify-center px-4 py-12 text-center text-xs text-zinc-500 dark:text-zinc-400">
+          <div className="flex flex-col items-center justify-center px-4 py-12 text-center text-xs text-slate-500 dark:text-slate-400">
             <Terminal className="mb-2 h-6 w-6 opacity-40" />
-            <p className="font-medium text-zinc-700 dark:text-zinc-300">
+            <p className="font-medium text-slate-700 dark:text-slate-300">
               {loading
                 ? "Scanning local sessions..."
                 : query.trim()
@@ -188,19 +275,32 @@ export function SessionSidebar({
                 session.status === "waiting_question" ||
                 (session.pendingInteractions?.length ?? 0) > 0;
               const isRunning = session.status === "running";
+              const isClaude = session.agentId === "claude";
               return (
                 <li key={session.id}>
                   <button
                     type="button"
                     onClick={() => onSelectSession(session.id)}
-                    className={`w-full rounded-xl px-3 py-2.5 text-left transition ${
+                    className={`relative w-full rounded-xl px-3 py-2.5 text-left transition ${
                       isSelected
-                        ? "bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-900"
-                        : "hover:bg-zinc-100 dark:hover:bg-zinc-800/70"
+                        ? "bg-indigo-50/90 text-slate-900 ring-1 ring-indigo-200/90 dark:bg-indigo-500/15 dark:text-slate-100 dark:ring-indigo-400/35"
+                        : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
                     }`}
                   >
+                    {isSelected && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
+                      />
+                    )}
                     <div className="flex items-start justify-between gap-2">
-                      <span className="line-clamp-2 text-[13px] font-medium leading-snug">
+                      <span
+                        className={`line-clamp-2 text-[13px] leading-snug ${
+                          isSelected
+                            ? "font-semibold text-indigo-950 dark:text-white"
+                            : "font-medium text-slate-800 dark:text-slate-200"
+                        }`}
+                      >
                         {session.title}
                       </span>
                       {isWaiting ? (
@@ -210,12 +310,12 @@ export function SessionSidebar({
                               ? "Waiting for input"
                               : "Waiting for approval"
                           }
-                          className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-400"
+                          className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500 ring-2 ring-amber-500/25"
                         />
                       ) : isRunning ? (
                         <span
                           title="Running"
-                          className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400"
+                          className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
                         />
                       ) : null}
                     </div>
@@ -223,30 +323,34 @@ export function SessionSidebar({
                     <div
                       className={`mt-1.5 flex items-center justify-between gap-2 text-[11px] ${
                         isSelected
-                          ? "text-zinc-300 dark:text-zinc-600"
-                          : "text-zinc-500 dark:text-zinc-400"
+                          ? "text-indigo-700/80 dark:text-indigo-200/75"
+                          : "text-slate-500 dark:text-slate-400"
                       }`}
                     >
-                      <span className="flex min-w-0 items-center gap-1 truncate">
+                      <span className="flex min-w-0 items-center gap-1.5 truncate">
                         <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
-                            isSelected
-                              ? "bg-white/15 text-white dark:bg-zinc-900/15 dark:text-zinc-900"
-                              : "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
+                            isClaude
+                              ? isSelected
+                                ? "bg-amber-100/90 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300"
+                                : "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                              : isSelected
+                                ? "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/25 dark:text-indigo-200"
+                                : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                           }`}
                         >
                           {session.agentId} · {session.source}
                         </span>
                         {session.cwd && (
                           <span className="flex min-w-0 items-center gap-0.5 truncate">
-                            <Folder className="h-3 w-3 shrink-0 opacity-70" />
+                            <Folder className="h-3 w-3 shrink-0 opacity-65" />
                             <span className="truncate">
                               {shortWorkspace(session.cwd)}
                             </span>
                           </span>
                         )}
                       </span>
-                      <span className="shrink-0">
+                      <span className="shrink-0 tabular-nums">
                         {formatRelativeTime(session.updatedAt)}
                       </span>
                     </div>

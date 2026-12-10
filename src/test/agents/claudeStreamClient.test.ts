@@ -97,6 +97,7 @@ suite("ClaudeStreamClient & cliSpawn Test Suite", () => {
       "stdio",
     ]);
     assert.strictEqual(linuxSpec.env.CLAUDE_CONFIG_DIR, "/custom/claude-home");
+    assert.strictEqual(linuxSpec.env.AGENT_MAESTRO_MANAGED_SESSION, "1");
     assert.strictEqual(linuxSpec.env.CLAUDECODE, undefined);
     assert.strictEqual(linuxSpec.env.CLAUDE_CODE_ENTRYPOINT, undefined);
     assert.strictEqual(linuxSpec.env.CLAUDE_CODE_SSE_PORT, undefined);

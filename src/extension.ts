@@ -37,7 +37,7 @@ export async function activate(context: vscode.ExtensionContext) {
   // Watch before the first read so a change made by another window during
   // the read is not missed. Keys must be loaded before the server starts.
   context.subscriptions.push(proxy.watchApiKeySecrets());
-  await proxy.restoreApiKeys();
+  await Promise.all([proxy.restoreApiKeys(), proxy.restoreClaudeHookSecret()]);
 
   registerAllCommands(context, proxy);
 

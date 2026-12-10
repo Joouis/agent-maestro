@@ -407,11 +407,12 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
     (step.output !== undefined && step.output !== "");
 
   return (
-    <div className="rounded-lg border border-zinc-200/80 bg-white dark:border-zinc-800 dark:bg-zinc-900/90">
+    <div className="rounded-lg border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900/90">
       <button
         type="button"
+        disabled={!hasDetails}
         onClick={() => hasDetails && setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs transition hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition hover:bg-slate-50 disabled:cursor-default disabled:hover:bg-transparent dark:hover:bg-slate-800/60"
       >
         {hasDetails ? (
           open ? (
@@ -542,12 +543,12 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
         : undefined;
 
   return (
-    <div className="rounded-xl border border-zinc-200/90 bg-zinc-100/60 dark:border-zinc-800 dark:bg-zinc-900/50">
+    <div className="rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/50">
       <button
         type="button"
         onClick={() => setUserToggled(!isOpen)}
         aria-expanded={isOpen}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition hover:bg-zinc-100 dark:hover:bg-zinc-800/50"
+        className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs transition hover:bg-slate-100/90 dark:hover:bg-slate-800/50"
       >
         {isOpen ? (
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
@@ -611,7 +612,7 @@ export function TranscriptBlockView({ block }: { block: TranscriptBlock }) {
     case "user_message":
       return (
         <div className="flex justify-end">
-          <div className="max-w-[88%] rounded-2xl rounded-br-md bg-zinc-900 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-white shadow-xs md:max-w-[78%] dark:bg-zinc-100 dark:text-zinc-900">
+          <div className="max-w-[88%] rounded-2xl rounded-br-sm border border-indigo-200/80 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-slate-900 shadow-2xs md:max-w-[78%] dark:border-indigo-400/25 dark:bg-indigo-500/20 dark:text-slate-100">
             {block.text}
           </div>
         </div>
@@ -622,8 +623,8 @@ export function TranscriptBlockView({ block }: { block: TranscriptBlock }) {
 
     case "assistant_final":
       return (
-        <div className="rounded-2xl border border-zinc-200/80 bg-white px-4 py-3 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900/90">
-          <div className="podium-markdown text-zinc-800 dark:text-zinc-100">
+        <div className="rounded-2xl border border-slate-200/80 bg-white px-4 py-3.5 shadow-2xs dark:border-slate-800/90 dark:bg-slate-900/85">
+          <div className="podium-markdown text-slate-800 dark:text-slate-100">
             <Markdown remarkPlugins={[remarkGfm]}>{block.text}</Markdown>
           </div>
         </div>

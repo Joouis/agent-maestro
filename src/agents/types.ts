@@ -61,8 +61,37 @@ export interface PendingInteraction {
   command?: string;
   cwd?: string;
   reason?: string;
+  /** Human-readable summary of the session-scoped rule applied when `accept_session` is chosen. */
+  sessionScopeSummary?: string;
   actions?: ApprovalAction[];
   questions?: InteractionQuestion[];
+}
+
+export type ClaudeHookState =
+  | "not_installed"
+  | "installed"
+  | "port_mismatch"
+  | "secret_mismatch"
+  | "secret_locked"
+  | "invalid_settings"
+  | "unsupported";
+
+export interface ClaudeHookStatus {
+  installed: boolean;
+  state: ClaudeHookState;
+  settingsPath: string;
+  configuredUrl?: string;
+  expectedUrl: string;
+  warning?: string;
+}
+
+export interface PodiumSettings {
+  serverInstanceId: string;
+  version: number;
+  awayMode: boolean;
+  awayModeEffective: boolean;
+  activeClients: number;
+  claudeHook: ClaudeHookStatus;
 }
 
 export type InteractionOutcome =

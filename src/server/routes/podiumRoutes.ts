@@ -1,10 +1,21 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
+import type { Context } from "hono";
 import { stream } from "hono/streaming";
 
+import {
+  ClaudeDriver,
+  type ClaudeExternalPermissionHookPayload,
+  SAFE_NATIVE_ID_PATTERN,
+} from "../../agents/drivers/claudeDriver";
+import {
+  CLAUDE_HOOK_MANAGED_HEADER,
+  ClaudeHookConfigError,
+} from "../../agents/drivers/claudeHookConfig";
 import type { SessionHub } from "../../agents/sessionHub";
 import {
   AgentControlError,
   type AgentControlErrorCode,
+  type PodiumSettings,
   type SessionDelta,
   type SessionStreamEvent,
 } from "../../agents/types";
@@ -13,20 +24,31 @@ import { ErrorResponseSchema } from "../schemas/common";
 import {
   AgentIdSchema,
   AgentInfoSchema,
+  ClaudePermissionHookPayloadSchema,
   InteractionReplyRequestSchema,
   InteractionReplyResponseSchema,
   InterruptTurnResponseSchema,
+  PodiumSettingsSchema,
   SendMessageRequestSchema,
   SendMessageResponseSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
+  UpdatePodiumSettingsRequestSchema,
 } from "../schemas/podium";
 
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
 
+export interface PodiumSettingsController {
+  getPodiumSettings(): Promise<PodiumSettings>;
+  setAwayMode(awayMode: boolean): Promise<PodiumSettings>;
+  installClaudeHook(): Promise<PodiumSettings>;
+  uninstallClaudeHook(): Promise<PodiumSettings>;
+}
+
 export interface PodiumRoutesOptions {
   hub?: SessionHub;
   getHub?: () => SessionHub;
+  settingsController?: PodiumSettingsController;
   keepAliveMs?: number;
 }
 
@@ -357,6 +379,165 @@ const respondInteractionRoute = createRoute({
   },
 });
 
+const getPodiumSettingsRoute = createRoute({
+  method: "get",
+  path: "/podium/settings",
+  tags: ["Podium"],
+  summary: "Get Podium Away Mode and Claude remote approval hook status",
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: PodiumSettingsSchema,
+        },
+      },
+      description: "Current Podium settings and Claude hook status",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Podium settings controller unavailable",
+    },
+  },
+});
+
+const updatePodiumSettingsRoute = createRoute({
+  method: "put",
+  path: "/podium/settings",
+  tags: ["Podium"],
+  summary: "Update Podium Away Mode preference",
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: UpdatePodiumSettingsRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: PodiumSettingsSchema,
+        },
+      },
+      description: "Updated Podium settings",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Podium settings controller unavailable",
+    },
+  },
+});
+
+const installClaudeHookRoute = createRoute({
+  method: "post",
+  path: "/podium/hooks/claude/install",
+  tags: ["Podium"],
+  summary: "Install or repair the Claude Code PermissionRequest HTTP hook",
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: PodiumSettingsSchema,
+        },
+      },
+      description: "Hook installed and updated Podium settings returned",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unsupported environment or invalid Claude settings.json",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Settings file lock conflict",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Failed to install Claude hook",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "SecretStorage or settings controller unavailable",
+    },
+  },
+});
+
+const uninstallClaudeHookRoute = createRoute({
+  method: "delete",
+  path: "/podium/hooks/claude",
+  tags: ["Podium"],
+  summary:
+    "Uninstall the Claude Code PermissionRequest HTTP hook and revoke secret",
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: PodiumSettingsSchema,
+        },
+      },
+      description: "Hook removed and updated Podium settings returned",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unsupported environment or invalid Claude settings.json",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Settings file lock conflict",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Failed to uninstall Claude hook",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "SecretStorage or settings controller unavailable",
+    },
+  },
+});
+
 function controlErrorStatus(
   code: AgentControlErrorCode,
 ): 400 | 404 | 409 | 503 {
@@ -415,11 +596,58 @@ function parseNonNegativeInt(raw: string | undefined): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+function getNodeOutgoingResponse(c: Context):
+  | {
+      once?: (ev: string, cb: () => void) => void;
+      off?: (ev: string, cb: () => void) => void;
+    }
+  | undefined {
+  const env = c.env as
+    | {
+        outgoing?: {
+          once?: (ev: string, cb: () => void) => void;
+          off?: (ev: string, cb: () => void) => void;
+        };
+      }
+    | undefined;
+  return env?.outgoing;
+}
+
+function toHookConfigErrorResponse(
+  error: unknown,
+  logContext: string,
+  fallbackMessage: string,
+): { status: 400 | 409 | 500 | 503; body: { message: string } } {
+  if (error instanceof AgentControlError) {
+    const status = controlErrorStatus(error.code);
+    return {
+      status: status === 404 ? 500 : status,
+      body: { message: error.message },
+    };
+  }
+  if (error instanceof ClaudeHookConfigError) {
+    switch (error.code) {
+      case "unsupported":
+      case "invalid_settings":
+        return { status: 400, body: { message: error.message } };
+      case "lock_timeout":
+        return { status: 409, body: { message: error.message } };
+      default:
+        return { status: 500, body: { message: error.message } };
+    }
+  }
+  logger.error(`${logContext}:`, error);
+  return {
+    status: 500,
+    body: { message: fallbackMessage },
+  };
+}
+
 export function registerPodiumRoutes(
   app: OpenAPIHono,
   options: PodiumRoutesOptions,
 ): void {
-  const { keepAliveMs = PODIUM_SSE_KEEPALIVE_MS } = options;
+  const { keepAliveMs = PODIUM_SSE_KEEPALIVE_MS, settingsController } = options;
   const resolveHub = (): SessionHub => {
     const resolved = options.getHub ? options.getHub() : options.hub;
     if (!resolved) {
@@ -458,54 +686,117 @@ export function registerPodiumRoutes(
     return stream(c, async (sseStream) => {
       let closed = false;
       let writeChain: Promise<void> = Promise.resolve();
+      let unsubscribePodiumState: (() => void) | undefined;
+      let unsubscribeGlobal: (() => void) | undefined;
+      let keepAliveTimer: NodeJS.Timeout | undefined;
+      let offDispose: (() => void) | undefined;
+      let resolveFinish: (() => void) | undefined;
+
+      const outgoing = getNodeOutgoingResponse(c);
+      const done = () => {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        if (keepAliveTimer) {
+          clearInterval(keepAliveTimer);
+          keepAliveTimer = undefined;
+        }
+        offDispose?.();
+        offDispose = undefined;
+        outgoing?.off?.("close", done);
+        c.req.raw.signal.removeEventListener("abort", done);
+        unsubscribePodiumState?.();
+        unsubscribePodiumState = undefined;
+        unsubscribeGlobal?.();
+        unsubscribeGlobal = undefined;
+        resolveFinish?.();
+      };
+
+      const finishPromise = new Promise<void>((resolve) => {
+        resolveFinish = resolve;
+      });
 
       const enqueue = (chunk: string) => {
-        if (closed) {
+        if (closed || sseStream.aborted) {
+          done();
           return;
         }
         writeChain = writeChain
           .then(async () => {
-            if (!closed) {
-              await sseStream.write(chunk);
+            if (closed || sseStream.aborted) {
+              done();
+              return;
+            }
+            await sseStream.write(chunk);
+            if (sseStream.aborted) {
+              done();
             }
           })
           .catch((error) => {
-            closed = true;
             logger.debug("Global SSE stream write failed:", error);
+            done();
           });
       };
 
-      const unsubscribe = hub.subscribeGlobal((delta: SessionDelta) => {
-        enqueue(formatSseFrame(delta.type, delta));
-      });
+      if (c.req.raw.signal.aborted || sseStream.aborted) {
+        done();
+        return;
+      }
 
-      const keepAliveTimer = setInterval(() => {
-        enqueue(": keep-alive\n\n");
-      }, keepAliveMs);
-      keepAliveTimer.unref();
-
-      // Send initial comment so proxies flush response headers immediately.
-      enqueue(": connected\n\n");
-
-      await new Promise<void>((resolve) => {
-        let offDispose: (() => void) | undefined;
-        const done = () => {
-          if (closed) {
-            return;
-          }
-          closed = true;
-          clearInterval(keepAliveTimer);
-          offDispose?.();
-          unsubscribe();
-          resolve();
-        };
-
+      try {
         offDispose = hub.onDispose(done);
         sseStream.onAbort(done);
+        // Bind Node ServerResponse `close` (never `incoming.close`, which fires
+        // immediately on zero-body GET requests in Node 22+).
+        outgoing?.once?.("close", done);
         c.req.raw.signal.addEventListener("abort", done, { once: true });
-      });
 
-      await writeChain;
+        keepAliveTimer = setInterval(() => {
+          enqueue(": keep-alive\n\n");
+        }, keepAliveMs);
+        keepAliveTimer.unref();
+
+        // Register listeners BEFORE calling `enqueue` so an immediate abort
+        // during `enqueue` cannot leak subscriptions registered afterwards.
+        unsubscribePodiumState = hub.subscribePodiumState(
+          (settings: PodiumSettings) => {
+            enqueue(formatSseFrame("podium_state", settings));
+          },
+        );
+
+        unsubscribeGlobal = hub.subscribeGlobal((delta: SessionDelta) => {
+          enqueue(formatSseFrame(delta.type, delta));
+        });
+
+        // Send initial comment so proxies flush response headers immediately.
+        enqueue(": connected\n\n");
+
+        if (c.req.raw.signal.aborted || sseStream.aborted) {
+          done();
+        } else if (settingsController && !closed) {
+          // Push an initial `podium_state` snapshot reflecting post-subscribe
+          // `activeClients` so slow startup GET responses cannot race ahead.
+          void settingsController
+            .getPodiumSettings()
+            .then((settings) => {
+              if (!closed) {
+                enqueue(formatSseFrame("podium_state", settings));
+              }
+            })
+            .catch((error) => {
+              logger.debug(
+                "Failed to send initial podium_state SSE frame:",
+                error,
+              );
+            });
+        }
+
+        await finishPromise;
+        await writeChain;
+      } finally {
+        done();
+      }
     }) as never;
   });
 
@@ -547,20 +838,53 @@ export function registerPodiumRoutes(
       let buffering = true;
       const liveBuffer: SessionStreamEvent[] = [];
       let writeChain: Promise<void> = Promise.resolve();
+      let unsubscribeSession: (() => void) | undefined;
+      let keepAliveTimer: NodeJS.Timeout | undefined;
+      let offDispose: (() => void) | undefined;
+      let resolveFinish: (() => void) | undefined;
+
+      const outgoing = getNodeOutgoingResponse(c);
+      const done = () => {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        if (keepAliveTimer) {
+          clearInterval(keepAliveTimer);
+          keepAliveTimer = undefined;
+        }
+        offDispose?.();
+        offDispose = undefined;
+        outgoing?.off?.("close", done);
+        c.req.raw.signal.removeEventListener("abort", done);
+        unsubscribeSession?.();
+        unsubscribeSession = undefined;
+        resolveFinish?.();
+      };
+
+      const finishPromise = new Promise<void>((resolve) => {
+        resolveFinish = resolve;
+      });
 
       const enqueue = (chunk: string) => {
-        if (closed) {
+        if (closed || sseStream.aborted) {
+          done();
           return;
         }
         writeChain = writeChain
           .then(async () => {
-            if (!closed) {
-              await sseStream.write(chunk);
+            if (closed || sseStream.aborted) {
+              done();
+              return;
+            }
+            await sseStream.write(chunk);
+            if (sseStream.aborted) {
+              done();
             }
           })
           .catch((error) => {
-            closed = true;
             logger.debug(`Session SSE stream write failed for ${id}:`, error);
+            done();
           });
       };
 
@@ -587,84 +911,88 @@ export function registerPodiumRoutes(
         enqueue(formatSseFrame("event", item.event, item.event.seq));
       };
 
-      // Subscribe before reading the snapshot so live appends during the async
-      // snapshot read are buffered and replayed in order without gaps.
-      const unsubscribe = hub.subscribeSession(id, (item) => {
-        if (buffering) {
-          liveBuffer.push(item);
-        } else {
-          emitStreamEvent(item);
-        }
-      });
-
-      if (!unsubscribe) {
+      if (c.req.raw.signal.aborted || sseStream.aborted) {
+        done();
         return;
       }
 
-      const keepAliveTimer = setInterval(() => {
-        enqueue(": keep-alive\n\n");
-      }, keepAliveMs);
-      keepAliveTimer.unref();
-
-      const finishPromise = new Promise<void>((resolve) => {
-        let offDispose: (() => void) | undefined;
-        const done = () => {
-          if (closed) {
-            return;
+      try {
+        // Subscribe before reading the snapshot so live appends during the async
+        // snapshot read are buffered and replayed in order without gaps.
+        unsubscribeSession = hub.subscribeSession(id, (item) => {
+          if (buffering) {
+            liveBuffer.push(item);
+          } else {
+            emitStreamEvent(item);
           }
-          closed = true;
-          clearInterval(keepAliveTimer);
-          offDispose?.();
-          unsubscribe();
-          resolve();
-        };
+        });
+
+        if (!unsubscribeSession) {
+          done();
+          return;
+        }
 
         offDispose = hub.onDispose(done);
         sseStream.onAbort(done);
+        outgoing?.once?.("close", done);
         c.req.raw.signal.addEventListener("abort", done, { once: true });
-      });
 
-      enqueue(": connected\n\n");
+        keepAliveTimer = setInterval(() => {
+          enqueue(": keep-alive\n\n");
+        }, keepAliveMs);
+        keepAliveTimer.unref();
 
-      const initialEvents = (await hub.getEvents(id, afterSeq)) ?? [];
-      for (const ev of initialEvents) {
-        if (closed) {
-          break;
+        if (c.req.raw.signal.aborted || sseStream.aborted) {
+          done();
+          await finishPromise;
+          await writeChain;
+          return;
         }
-        if (ev.seq > highestSentSeq) {
-          highestSentSeq = ev.seq;
-          enqueue(formatSseFrame("event", ev, ev.seq));
+
+        enqueue(": connected\n\n");
+
+        const initialEvents = (await hub.getEvents(id, afterSeq)) ?? [];
+        for (const ev of initialEvents) {
+          if (closed) {
+            break;
+          }
+          if (ev.seq > highestSentSeq) {
+            highestSentSeq = ev.seq;
+            enqueue(formatSseFrame("event", ev, ev.seq));
+          }
         }
+
+        // Replay any currently pending interactions without advancing `highestSentSeq`.
+        const initialPending = hub.getPendingInteractions(id);
+        const replayedPendingIds = new Set<string>();
+        for (const interaction of initialPending) {
+          if (closed) {
+            break;
+          }
+          replayedPendingIds.add(interaction.requestId);
+          enqueue(formatSseFrame("interaction_request", interaction));
+        }
+
+        buffering = false;
+        for (const buffered of liveBuffer) {
+          if (closed) {
+            break;
+          }
+          if (
+            buffered.kind === "interaction_request" &&
+            replayedPendingIds.has(buffered.interaction.requestId)
+          ) {
+            continue;
+          }
+          emitStreamEvent(buffered);
+        }
+        liveBuffer.length = 0;
+
+        await finishPromise;
+        await writeChain;
+      } finally {
+        done();
       }
-
-      // Replay any currently pending interactions without advancing `highestSentSeq`.
-      const initialPending = hub.getPendingInteractions(id);
-      const replayedPendingIds = new Set<string>();
-      for (const interaction of initialPending) {
-        if (closed) {
-          break;
-        }
-        replayedPendingIds.add(interaction.requestId);
-        enqueue(formatSseFrame("interaction_request", interaction));
-      }
-
-      buffering = false;
-      for (const buffered of liveBuffer) {
-        if (closed) {
-          break;
-        }
-        if (
-          buffered.kind === "interaction_request" &&
-          replayedPendingIds.has(buffered.interaction.requestId)
-        ) {
-          continue;
-        }
-        emitStreamEvent(buffered);
-      }
-      liveBuffer.length = 0;
-
-      await finishPromise;
-      await writeChain;
     }) as never;
   });
 
@@ -713,5 +1041,102 @@ export function registerPodiumRoutes(
       );
       return c.json(err.body, err.status);
     }
+  });
+
+  app.openapi(getPodiumSettingsRoute, async (c) => {
+    if (!settingsController) {
+      return c.json({ message: "Podium settings controller unavailable" }, 503);
+    }
+    const settings = await settingsController.getPodiumSettings();
+    return c.json(settings, 200);
+  });
+
+  app.openapi(updatePodiumSettingsRoute, async (c) => {
+    if (!settingsController) {
+      return c.json({ message: "Podium settings controller unavailable" }, 503);
+    }
+    const { awayMode } = c.req.valid("json");
+    const settings = await settingsController.setAwayMode(awayMode);
+    return c.json(settings, 200);
+  });
+
+  app.openapi(installClaudeHookRoute, async (c) => {
+    if (!settingsController) {
+      return c.json({ message: "Podium settings controller unavailable" }, 503);
+    }
+    try {
+      const settings = await settingsController.installClaudeHook();
+      return c.json(settings, 200);
+    } catch (error) {
+      const err = toHookConfigErrorResponse(
+        error,
+        "Failed to install Claude PermissionRequest hook",
+        "Failed to install Claude remote approval hook",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(uninstallClaudeHookRoute, async (c) => {
+    if (!settingsController) {
+      return c.json({ message: "Podium settings controller unavailable" }, 503);
+    }
+    try {
+      const settings = await settingsController.uninstallClaudeHook();
+      return c.json(settings, 200);
+    } catch (error) {
+      const err = toHookConfigErrorResponse(
+        error,
+        "Failed to uninstall Claude PermissionRequest hook",
+        "Failed to uninstall Claude remote approval hook",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  // Internal Claude Code HTTP `PermissionRequest` hook endpoint. Intentionally
+  // registered with plain `app.post` (omitted from `/openapi.json`) and
+  // protected by the app-level pre-parse hook guard + bodyLimit middleware.
+  app.post("/hooks/claude/permission-request", async (c) => {
+    const authSecretGeneration = c.get(
+      "claudeHookSecretGeneration" as never,
+    ) as number | undefined;
+    if (typeof authSecretGeneration !== "number") {
+      // Fail closed if the pre-parse hook guard did not authenticate this request.
+      return c.json({ message: "Unauthorized hook request" }, 401);
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ message: "Invalid JSON payload" }, 400);
+    }
+
+    const parsed = ClaudePermissionHookPayloadSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json({ message: "Invalid PermissionRequest hook payload" }, 400);
+    }
+    if (!SAFE_NATIVE_ID_PATTERN.test(parsed.data.session_id)) {
+      return c.json({ message: "Invalid session_id in hook payload" }, 400);
+    }
+
+    const driver = resolveHub().getDriver("claude");
+    if (!(driver instanceof ClaudeDriver)) {
+      return c.json({}, 200);
+    }
+
+    const payload: ClaudeExternalPermissionHookPayload = {
+      ...parsed.data,
+      isManagedByAgentMaestro:
+        c.req.header(CLAUDE_HOOK_MANAGED_HEADER)?.trim() === "1",
+    };
+
+    const decision = await driver.handleExternalPermissionHook(
+      payload,
+      authSecretGeneration,
+      c.req.raw.signal,
+    );
+    return c.json(decision ?? {}, 200);
   });
 }

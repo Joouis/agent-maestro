@@ -21,25 +21,29 @@ interface InteractionCardProps {
 
 const APPROVAL_META: Record<
   ApprovalAction,
-  { label: string; className: string }
+  { label: string; title: string; className: string }
 > = {
   accept: {
     label: "Accept",
+    title: "Allow this tool call once",
     className:
       "bg-emerald-600 text-white hover:bg-emerald-700 dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400",
   },
   accept_session: {
     label: "Accept for session",
+    title: "Allow and apply the session-scoped permission update shown above",
     className:
       "border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60",
   },
   decline: {
     label: "Decline",
+    title: "Deny this single tool call (Claude continues the turn)",
     className:
       "border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800",
   },
   cancel: {
-    label: "Cancel",
+    label: "Cancel turn",
+    title: "Deny this tool call and stop the current turn",
     className:
       "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300 dark:hover:bg-red-900/50",
   },
@@ -110,6 +114,16 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
             </pre>
           )}
 
+          {interaction.sessionScopeSummary &&
+            actions.includes("accept_session") && (
+              <p className="mt-2 text-[11px] text-amber-900/85 dark:text-amber-200/85">
+                <span className="font-medium">Session scope: </span>
+                <code className="font-mono">
+                  {interaction.sessionScopeSummary}
+                </code>
+              </p>
+            )}
+
           {error && (
             <p className="mt-2 text-xs text-red-700 dark:text-red-300">
               {error}
@@ -124,6 +138,7 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
                 <button
                   key={action}
                   type="button"
+                  title={meta.title}
                   disabled={isBusy}
                   onClick={() => void handleDecision(action)}
                   className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${meta.className}`}
@@ -192,8 +207,8 @@ function QuestionBlock({
                 }}
                 className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition disabled:opacity-60 ${
                   active
-                    ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
-                    : "border-amber-300 bg-white text-zinc-800 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-amber-900/40"
+                    ? "border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-500 dark:text-white"
+                    : "border-amber-300 bg-white text-slate-800 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-amber-900/40"
                 }`}
               >
                 <div className="font-medium">{opt.label}</div>
@@ -201,8 +216,8 @@ function QuestionBlock({
                   <div
                     className={`mt-0.5 text-[11px] ${
                       active
-                        ? "text-zinc-300 dark:text-zinc-600"
-                        : "text-zinc-500 dark:text-zinc-400"
+                        ? "text-indigo-100"
+                        : "text-slate-500 dark:text-slate-400"
                     }`}
                   >
                     {opt.description}
@@ -361,19 +376,20 @@ function UserInputCard({ interaction, onRespond }: InteractionCardProps) {
               <button
                 type="button"
                 disabled={isBusy}
+                title="Cancel this prompt and stop the current turn"
                 onClick={() => void handleCancel()}
                 className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${APPROVAL_META.cancel.className}`}
               >
                 {submittingAction === "cancel" && (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 )}
-                Cancel
+                Cancel turn
               </button>
             )}
             <button
               type="submit"
               disabled={!canSubmit || isBusy}
-              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
             >
               {submittingAction === "submit" && (
                 <Loader2 className="h-3 w-3 animate-spin" />
