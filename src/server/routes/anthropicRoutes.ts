@@ -28,7 +28,10 @@ import {
 } from "../utils/anthropicWebSearch";
 import { handleErrorWithLogging } from "../utils/errorDiagnostics";
 import { isResponseTooLongError } from "../utils/languageModelErrors";
-import { sendLanguageModelRequest } from "../utils/languageModelRequest";
+import {
+  prepareMessagesForLanguageModel,
+  sendLanguageModelRequest,
+} from "../utils/languageModelRequest";
 import {
   LANGUAGE_MODEL_REQUEST_TIMEOUT_MS,
   LanguageModelClientDisconnectedError,
@@ -413,7 +416,11 @@ export function registerAnthropicRoutes(
       const { vsCodeLmMessages } = await prepareAnthropicMessages({
         requestBody,
       });
-      lmChatMessages = vsCodeLmMessages;
+      const preparedMessages = prepareMessagesForLanguageModel(
+        client,
+        vsCodeLmMessages,
+      );
+      lmChatMessages = preparedMessages;
       requestLifecycle = new LanguageModelRequestLifecycle(
         c.req.raw.signal,
         requestTimeoutMs,
@@ -454,7 +461,7 @@ export function registerAnthropicRoutes(
           heartbeatIntervalMs: options.heartbeatIntervalMs,
           lifecycle: requestLifecycle,
           maxTokens: requestBody.max_tokens,
-          messages: vsCodeLmMessages,
+          messages: preparedMessages,
           model: client.id,
           preparedTools,
           provider: options.webSearchProvider!,
@@ -467,7 +474,7 @@ export function registerAnthropicRoutes(
       // 5. Send request to the VS Code LM API
       const sent = await sendLanguageModelRequest({
         client,
-        messages: vsCodeLmMessages,
+        messages: preparedMessages,
         options: lmRequestOptions,
         copilotConfiguration,
         lifecycle: requestLifecycle,

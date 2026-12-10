@@ -77,6 +77,8 @@ The proxy converts messages to VS Code LM parts. It does not execute ordinary cl
 
 Complete inbound snapshots are normalized before dispatch. Calls without results become short execution-status-unknown notes; orphaned results retain ordinary context. Identical same-turn duplicates are merged, while conflicting calls/results remain conflict context. Complete pairs across turns survive with unique upstream IDs when needed. Wrong-role Anthropic tool blocks also become context; results retain supported media and error status.
 
+For Gemini models, Agent Maestro groups a complete set of parallel results into one reply and orders them by the original calls' IDs. This preserves the association when repeated calls to the same tool finish out of order.
+
 Normalization does not execute tools, summarize result bodies, rewrite client sessions, or change newly generated response IDs. The [normalization design](2026-09-04-tool-history-normalization-design.md) specifies turn boundaries and conflict rules. Gemini Live/NON_BLOCKING incremental results are outside this finite-history contract.
 
 ## Usage, Context, and Reasoning

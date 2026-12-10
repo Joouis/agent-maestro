@@ -9,6 +9,7 @@ import {
   type ToolHistoryMessage,
   type ToolHistoryPart,
   normalizeToolHistory,
+  orderGeminiToolResults,
   toolHistoryToVSCode,
 } from "../../server/utils/toolResultPairing";
 import { logger } from "../../utils/logger";
@@ -185,6 +186,103 @@ function paired(messages: vscode.LanguageModelChatMessage[], count: number) {
 }
 
 suite("Unified tool history", () => {
+  test("Gemini preserves parallel call identity when same-name results finish in reverse order", () => {
+    const call = (id: string) =>
+      new vscode.LanguageModelToolCallPart(id, "lookup", { id });
+    const result = (id: string, value: string) =>
+      new vscode.LanguageModelToolResultPart(id, [
+        new vscode.LanguageModelTextPart(value),
+      ]);
+    const firstCall = call("one");
+    const secondCall = call("two");
+    const turn = vscode.LanguageModelChatMessage.Assistant([
+      firstCall,
+      secondCall,
+    ]);
+    const one = result("one", "alpha");
+    const two = result("two", "beta");
+    const note = new vscode.LanguageModelTextPart("Additional context");
+    const next = vscode.LanguageModelChatMessage.User("Next question");
+    for (const batch of [
+      [vscode.LanguageModelChatMessage.User([two, one, note])],
+      [
+        vscode.LanguageModelChatMessage.User([two]),
+        vscode.LanguageModelChatMessage.User([one, note]),
+      ],
+    ]) {
+      const actual = orderGeminiToolResults([turn, ...batch, next]);
+      assert.strictEqual(actual.length, 3);
+      assert.strictEqual(actual[0], turn);
+      assert.deepStrictEqual(actual[1].content, [one, two, note]);
+      assert.strictEqual(actual[2], next);
+      assert.strictEqual(batch[0].content[0], two);
+    }
+    const incomplete = [
+      turn,
+      vscode.LanguageModelChatMessage.User([two]),
+      next,
+      vscode.LanguageModelChatMessage.User([one]),
+    ];
+    assert.deepStrictEqual(orderGeminiToolResults(incomplete), incomplete);
+    const commentary = new vscode.LanguageModelTextPart(
+      "Checking the second value",
+    );
+    const split = orderGeminiToolResults([
+      vscode.LanguageModelChatMessage.Assistant([firstCall]),
+      vscode.LanguageModelChatMessage.Assistant([commentary]),
+      vscode.LanguageModelChatMessage.Assistant([secondCall]),
+      vscode.LanguageModelChatMessage.User([two]),
+      vscode.LanguageModelChatMessage.User([one]),
+      next,
+    ]);
+    assert.strictEqual(split.length, 3);
+    assert.deepStrictEqual(split[0].content, [
+      turn.content[0],
+      commentary,
+      turn.content[1],
+    ]);
+    assert.deepStrictEqual(split[1].content, [one, two]);
+    assert.strictEqual(split[2], next);
+    const splitInOrder = orderGeminiToolResults([
+      vscode.LanguageModelChatMessage.Assistant([firstCall]),
+      vscode.LanguageModelChatMessage.Assistant([commentary]),
+      vscode.LanguageModelChatMessage.Assistant([secondCall]),
+      vscode.LanguageModelChatMessage.User([one, two]),
+      next,
+    ]);
+    assert.strictEqual(splitInOrder.length, 3);
+    assert.deepStrictEqual(splitInOrder[0].content, [
+      firstCall,
+      commentary,
+      secondCall,
+    ]);
+    assert.deepStrictEqual(splitInOrder[1].content, [one, two]);
+    assert.strictEqual(splitInOrder[2], next);
+    const incompleteSplit = [
+      vscode.LanguageModelChatMessage.Assistant([firstCall]),
+      vscode.LanguageModelChatMessage.Assistant([secondCall, call("three")]),
+      vscode.LanguageModelChatMessage.User([result("three", "gamma"), two]),
+    ];
+    assert.deepStrictEqual(
+      orderGeminiToolResults(incompleteSplit),
+      incompleteSplit,
+    );
+    const trailingCalls = [turn];
+    assert.deepStrictEqual(
+      orderGeminiToolResults(trailingCalls),
+      trailingCalls,
+    );
+    const trailingSplitCalls = [
+      vscode.LanguageModelChatMessage.Assistant([firstCall]),
+      vscode.LanguageModelChatMessage.Assistant([commentary]),
+      vscode.LanguageModelChatMessage.Assistant([secondCall]),
+    ];
+    assert.deepStrictEqual(
+      orderGeminiToolResults(trailingSplitCalls),
+      trailingSplitCalls,
+    );
+    assert.deepStrictEqual(orderGeminiToolResults(split), split);
+  });
   for (const [name, convert] of Object.entries(adapters)) {
     suite(name, () => {
       test("preserves a valid pair and source input", () => {
