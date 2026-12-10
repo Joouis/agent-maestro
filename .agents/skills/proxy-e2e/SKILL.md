@@ -30,8 +30,11 @@ Launch VS Code Insiders against the fixture repo (or an empty window if keeping 
 
 - Set `AGENT_MAESTRO_PROXY_PORT=33333` and (when this branch includes the MCP server) `AGENT_MAESTRO_MCP_PORT=33334` (or verify `agent-maestro.proxyServerPort` / `agent-maestro.mcpServerPort` in the Insiders profile are `33333` / `33334`; never mutate shared user settings without approval).
 - Pass `--extensionDevelopmentPath <repo-root>`.
-- Wait until `http://127.0.0.1:33333/openapi.json` and `http://127.0.0.1:33333/api/v1/lm/chatModels` respond `200`, and locate the Insiders **Agent Maestro** extension output log file so every client round can be correlated by timestamp and path.
-- Pick an available model from `/api/v1/lm/chatModels` for each protocol family:
+- Wait until the public health endpoint `GET http://127.0.0.1:33333/health` responds `200`, and locate the Insiders **Agent Maestro** extension output log file so every client round can be correlated by timestamp and path.
+- Discover available models (respecting server authentication):
+  - When no Admin/LLM keys are configured, or when an **Admin API Key** is available (`Authorization: Bearer <admin-key>`), query `GET http://127.0.0.1:33333/api/v1/lm/chatModels` (and optionally verify `/openapi.json` responds `200`).
+  - When **only an LLM API Key** is configured (so `/api/v1/*` and `/openapi.json` return `403`), query the LLM-key-protected model endpoints instead — `GET /api/openai/v1/models` (`Authorization: Bearer <llm-key>`) and `GET /api/anthropic/v1/models` (`x-api-key: <llm-key>`) — or use user-supplied model IDs, so discovery auth never blocks smoke testing inference routes.
+- Pick an available model for each protocol family:
   - OpenAI Responses (Codex): a current GPT model (e.g., `gpt-*`).
   - Anthropic Messages (Claude Code): a current Claude model (e.g., `claude-sonnet-*`).
   - Gemini (Antigravity CLI): a current Gemini model (e.g., `gemini-*`).

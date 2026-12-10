@@ -52,10 +52,11 @@ Determine from the user request (ask only if truly ambiguous):
   3. **Antigravity CLI (`agy`)** — preferred invocation:
      ```bash
      agy --sandbox --disable-slash-commands \
+       --settings '{"permissions":{"deny":["write_file(*)","command(*)"]}}' \
        --model gemini-4-neon-xhigh --effort xhigh \
        -p "<PROMPT>"
      ```
-     _(Note: `-p` takes the prompt string as its immediate value, so place all flags **before** `-p "<PROMPT>"`. Pass `--add-dir <SCRATCH_DIR>` if the prompt references files outside the repo. Do not pass `--mode plan` together with `--disable-slash-commands`, as `agy` warns it has no effect in print mode. Omit `--model` / `--effort` only if unavailable in the local environment; if `agy` is unavailable or fails, fall back to a clean read-only subagent if supported by the host, or note the unavailable seat.)_
+     _(Note: `--settings '{"permissions":{"deny":["write_file(*)","command(*)"]}}'` enforces hard read-only isolation because `Deny` overrides `auto` / `allow` rules and prevents workspace writes or shell execution; `-p` takes the prompt string as its immediate value, so place all flags **before** `-p "<PROMPT>"`. Pass `--add-dir <SCRATCH_DIR>` if the prompt references files outside the repo. Do not pass `--mode plan` together with `--disable-slash-commands`, as `agy` warns it has no effect in print mode. Omit `--model` / `--effort` only if unavailable in the local environment; if `agy` is unavailable or fails, fall back to a clean read-only subagent if supported by the host, or note the unavailable seat.)_
   - **Graceful degradation:** Before Round 1, probe `command -v claude`, `command -v codex`, and `command -v agy` availability. Run all available members in parallel (minimum 2 distinct reviewers recommended). If any CLI is missing or fails (auth/quota/timeout), record the error in the report and proceed with the remaining reviewers rather than blocking indefinitely.
 - **Max rounds:** `3` (default; overridable if the user specifies fewer/more).
 
