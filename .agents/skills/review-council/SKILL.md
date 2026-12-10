@@ -19,8 +19,9 @@ Unlike `/code-review` (fast single-pass, same-model two-axis check), this workfl
    - Round 1 reviews the full scope (Spec + Standards/Smells + Bugs/Security/Lifecycle).
    - Rounds 2 and 3 pass the prior round's **Disposition Ledger** (`Accepted & Fixed` + `Pushed Back with Rationale`) and the **incremental diff since the previous round** to every reviewer.
    - Reviewers are explicitly instructed **not** to re-raise pushed-back items unless they present new counter-evidence, and **not** to flip-flop on stylistic choices fixed in an earlier round.
-4. **Hard convergence bound:** Stop automatically when either:
-   - **Converged:** Zero remaining `Critical` or `Important` accepted items across all active reviewers (only `Minor/Nitpick` or documented `Push-back`), OR
+4. **Hard convergence bound:** Stop automatically when any of the following holds:
+   - **Blocked / Incomplete:** **Zero** council members completed a valid review in the current round (all unavailable/errored/timed out) → do **not** declare convergence; stop immediately and report the incomplete review and errors to the human.
+   - **Converged:** At least one council member completed a valid review in the current round **and** zero remaining `Critical` or `Important` accepted items across all completed reviews (only `Minor/Nitpick` or documented `Push-back`), OR
    - **Cap reached:** **3 rounds** completed (remaining unresolved disputes are escalated to the human in the final report).
 
 ## Inputs & Defaults
@@ -109,7 +110,8 @@ Once all reviewers finish Round $k$:
    - `Push back` — false positive, intentional trade-off, out-of-scope, or contradicted by repo rules / verified runtime behavior (must state a clear technical reason).
    - `Nitpick (Defer)` — purely cosmetic/optional suggestion not worth code churn.
 4. **Check termination condition:**
-   - If **zero** `Critical` and **zero** `Important` items are classified as `Accept (Fix)` → **CONVERGED**. Stop the loop and jump to Step 4.
+   - First verify that **at least one** council member produced a complete, valid review for Round $k$. If **zero** reviewers succeeded (all unavailable, errored, or timed out), do **not** mark the round as converged — stop immediately, report status `Blocked / Incomplete`, and list each failure in Step 4.
+   - If at least one review succeeded and **zero** `Critical` and **zero** `Important` items are classified as `Accept (Fix)` → **CONVERGED**. Stop the loop and jump to Step 4.
    - If $k = \text{max\_rounds}$ (default 3) → Apply any clear `Accept (Fix)` items? **Policy:**
      - If remaining `Accept (Fix)` items exist in Round 3, either fix + validate them and stop (reporting them as fixed in Round 3 without a Round 4 review), OR if anything is high-risk/ambiguous, leave it for human decision and clearly flag it. Prefer fixing clear objective bugs in Round 3 and running full validation before closing.
 
@@ -126,7 +128,7 @@ Present a clear, concise, structured report for the human reviewer covering:
 
 1. **Executive Summary**
    - Target scope, spec source, active council members & models/harnesses used.
-   - Total rounds executed, final verdicts per reviewer, and convergence status (`Converged` vs `Max rounds reached`).
+   - Total rounds executed, final verdicts per reviewer, and convergence status (`Converged`, `Max rounds reached`, or `Blocked / Incomplete`).
    - Validation status (typecheck, lint, test counts, E2E if run).
 2. **Round-by-Round Progression**
    - For each round ($1 \dots N$):
