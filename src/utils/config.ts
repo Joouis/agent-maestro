@@ -7,6 +7,8 @@ export interface AgentMaestroConfiguration {
   proxyServerCorsOrigins: string[];
   codexHome: string;
   claudeHome: string;
+  copilotHome: string;
+  agyHome: string;
 }
 
 /**
@@ -19,6 +21,8 @@ export const CONFIG_KEYS = {
   PROXY_SERVER_CORS_ORIGINS: "agent-maestro.proxyServerCorsOrigins",
   CODEX_HOME: "agent-maestro.codexHome",
   CLAUDE_HOME: "agent-maestro.claudeHome",
+  COPILOT_HOME: "agent-maestro.copilotHome",
+  AGY_HOME: "agent-maestro.agyHome",
 } as const;
 
 /**
@@ -31,6 +35,8 @@ export const DEFAULT_CONFIG: AgentMaestroConfiguration = {
   proxyServerCorsOrigins: [],
   codexHome: "",
   claudeHome: "",
+  copilotHome: "",
+  agyHome: "",
 };
 
 /**
@@ -64,5 +70,10 @@ export const readConfiguration = (): AgentMaestroConfiguration => {
       CONFIG_KEYS.CLAUDE_HOME,
       DEFAULT_CONFIG.claudeHome,
     ),
+    copilotHome: config.get<string>(
+      CONFIG_KEYS.COPILOT_HOME,
+      DEFAULT_CONFIG.copilotHome,
+    ),
+    agyHome: config.get<string>(CONFIG_KEYS.AGY_HOME, DEFAULT_CONFIG.agyHome),
   };
 };

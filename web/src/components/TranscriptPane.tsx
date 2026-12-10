@@ -1,6 +1,7 @@
 import { ArrowDown, ArrowLeft, Loader2, ShieldAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { formatAgentSourceBadge } from "../agentMeta";
 import type {
   ConnectionState,
   InteractionReply,
@@ -195,11 +196,9 @@ export function TranscriptPane({
     const nearBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
     pinnedRef.current = nearBottom;
 
-    // Hide while actively scrolling; reveal once scrolling settles if away from bottom.
     clearJumpTimers();
-    setShowJumpButton(false);
-
     if (nearBottom) {
+      setShowJumpButton(false);
       return;
     }
 
@@ -223,8 +222,9 @@ export function TranscriptPane({
           Select a session to watch live
         </h2>
         <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-          Pick any Codex or Claude Code session from the sidebar. Messages,
-          reasoning, and tool executions stream automatically.
+          Pick any Codex, Claude Code, Copilot, or Antigravity session from the
+          sidebar. Messages, reasoning, and tool executions stream
+          automatically.
         </p>
       </main>
     );
@@ -274,7 +274,7 @@ export function TranscriptPane({
           </div>
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11px] leading-tight text-slate-500 dark:text-slate-400">
             <span className="shrink-0 font-medium uppercase tracking-wide text-slate-600 dark:text-slate-300">
-              {session.agentId} · {session.source}
+              {formatAgentSourceBadge(session.agentId, session.source)}
             </span>
             {session.cwd && (
               <>

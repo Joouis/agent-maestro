@@ -1,6 +1,8 @@
 import { z } from "@hono/zod-openapi";
 
-export const AgentIdSchema = z.enum(["codex", "claude", "copilot"]);
+import { AGENT_IDS } from "../../agents/types";
+
+export const AgentIdSchema = z.enum(AGENT_IDS);
 
 export const AgentCapabilitiesSchema = z.object({
   discoverSessions: z.boolean(),

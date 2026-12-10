@@ -88,6 +88,18 @@
           "default": "",
           "description": "Optional override for the Claude Code home directory (defaults to CLAUDE_CONFIG_DIR environment variable or ~/.claude).",
           "scope": "application"
+        },
+        "agent-maestro.copilotHome": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the GitHub Copilot CLI home directory (defaults to COPILOT_HOME environment variable or ~/.copilot).",
+          "scope": "application"
+        },
+        "agent-maestro.agyHome": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the Antigravity CLI data directory (defaults to ~/.gemini/antigravity-cli).",
+          "scope": "application"
         }
       }
     },

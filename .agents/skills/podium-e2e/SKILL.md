@@ -1,6 +1,6 @@
 ---
 name: podium-e2e
-description: Run an automated browser E2E test of Agent Maestro Podium (/podium) using @playwright/cli against a VS Code Insiders development host on port 33333 while executing real Codex CLI and Claude Code tasks. Verifies initial session discovery, zero-refresh real-time session & transcript streaming (user message, tool calls, assistant reply), Phase 2 Codex interactive control (Composer send/steer, Stop interrupt, daemon attach, writer-lock conflict busy state & Retry recovery), Phase 3a Claude Code integration (live watch, managed follow-up, session-scoped approval card, unified Stop interrupt, external PID conflict & Retry recovery), Phase 3b opt-in Claude PermissionRequest HTTP hook & Away Mode (one-click install/uninstall, Away OFF pass-through, Away ON remote approval/decline/cancel, return-to-desk local resolution clearing card, tunnel-header rejection, restart rebind), mobile responsiveness, and clean teardown. Opt-in only — consumes live Copilot model quota.
+description: Run an automated browser E2E test of Agent Maestro Podium (/podium) using @playwright/cli against a VS Code Insiders development host on port 33333 while executing real Codex CLI, Claude Code, GitHub Copilot CLI, and Antigravity CLI (agy) tasks. Verifies initial session discovery, zero-refresh real-time session & transcript streaming (user message, tool calls, assistant reply), Phase 2 Codex interactive control (Composer send/steer, Stop interrupt, daemon attach, writer-lock conflict busy state & Retry recovery), Phase 3a Claude Code integration (live watch, managed follow-up, session-scoped approval card, unified Stop interrupt, external PID conflict & Retry recovery), Phase 3b opt-in Claude PermissionRequest HTTP hook & Away Mode (contextual opt-in when not_installed, one-click install/uninstall, Away OFF pass-through, Away ON remote approval/decline/cancel, return-to-desk local resolution clearing card, tunnel-header rejection), Phase 4a GitHub Copilot CLI ACP integration (isolated COPILOT_HOME, live watch, managed ACP follow-up, inline ACP approval card, Stop cancel, external inuse.<pid>.lock conflict & Retry recovery), Phase 4b Antigravity CLI (agy) ACP integration (live watch unwrapped <USER_REQUEST>, managed ACP follow-up, inline ACP approval card, Stop cancel, external flock presence lock conflict & Retry recovery, clean probe deletion), multi-agent filter strip & Claude Remote header gating, mobile responsiveness, and clean teardown. Opt-in only — consumes live model quota.
 ---
 
 # Agent Maestro Podium Live Browser E2E Test
@@ -133,9 +133,9 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
    - **External PID Conflict (`409 session_busy`) & Retry Recovery**:
      - Hold the session open with an external `claude` process (or live PID record in `<tmpClaudeHome>/sessions/<pid>.json` backed by a live process). Confirm Podium shows **Busy · live watch** and disables Composer with Lock + **Retry** (`409` on send); stop the external process, click **Retry**, send again, and confirm `200` recovery.
 6. _(Phase 3b — Opt-in Claude PermissionRequest HTTP Hook & Away Mode)_ Using the same isolated temp `CLAUDE_CONFIG_DIR` (`agent-maestro.claudeHome`), verify remote external approvals directly in `/podium` (without reloading):
-   - **Baseline & One-Click Install**:
-     - Confirm the sidebar shows **Remote** (hook `not_installed`) and Away Mode is OFF by default.
-     - Click **Remote** → **Enable Remote Approvals**; verify `<tmpClaudeHome>/settings.json` is written (`0o600` on POSIX) with `hooks.PermissionRequest` pointing at `http://127.0.0.1:33333/api/v1/hooks/claude/permission-request`, `X-Agent-Maestro-Hook-Secret`, and `allowedEnvVars: ["AGENT_MAESTRO_MANAGED_SESSION"]`.
+   - **Baseline & Contextual Opt-In Install**:
+     - Confirm the sidebar header omits a permanent **Remote** button when `claudeHook.state === "not_installed"` and Away Mode is OFF by default.
+     - Open a busy external Claude session and click **Enable remote approvals** in the contextual Composer banner → **Enable Remote Approvals** in the modal; verify `<tmpClaudeHome>/settings.json` is written (`0o600` on POSIX) with `hooks.PermissionRequest` pointing at `http://127.0.0.1:33333/api/v1/hooks/claude/permission-request`, `X-Agent-Maestro-Hook-Secret`, and `allowedEnvVars: ["AGENT_MAESTRO_MANAGED_SESSION"]`, and confirm the sidebar header now displays **Away: Off** + settings gear.
    - **Away Mode OFF Pass-Through vs Away Mode ON Remote Decisions**:
      - Launch an external `claude -p` (no `--permission-prompt-tool`, same `CLAUDE_CONFIG_DIR`) requesting a gated `Bash` tool call while Away Mode is **OFF** → verify no card appears in `/podium` (hook returns `200 {}` immediately).
      - Toggle **Away: On** in `/podium` → launch external `claude -p` requesting a gated `Bash` command (`touch` / `echo`) → verify amber badge, **Attached** header label, and `InteractionCard` appear live → click **Accept** → verify tool executes and session finishes cleanly. Repeat to verify **Decline** (`interrupt: false`).
@@ -143,8 +143,34 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
      - Launch an external `claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` (simulating an interactive CLI/Desktop host alongside the HTTP hook) with Away Mode **ON**. Wait for the approval card to appear in `/podium`, then answer `allow` directly on the external host's stdin → confirm the `/podium` card dismisses automatically within ≤2 s without clicking in the browser.
    - **Tunnel-Header Rejection & Clean Removal**:
      - Verify a loopback `POST /api/v1/hooks/claude/permission-request` carrying `X-Forwarded-For` / `X-Forwarded-Host: test.devtunnels.ms` / `X-Forwarded-Port: 443` is rejected with `403`.
-     - Open hook settings → click **Remove Hook** → verify `<tmpClaudeHome>/settings.json` has `hooks` cleanly removed, Away Mode resets to OFF, and replaying the old secret returns `401`.
-7. Test responsive mobile viewport:
+     - Open hook settings → click **Remove Hook** → verify `<tmpClaudeHome>/settings.json` has `hooks` cleanly removed, Away Mode resets to OFF, sidebar header returns to hiding the Remote button, and replaying the old secret returns `401`.
+7. _(Phase 4a — GitHub Copilot CLI ACP Live Watch & Managed Control)_ Using an isolated temp `COPILOT_HOME` (configured temporarily via Insiders `agent-maestro.copilotHome` so `~/.copilot/session-state/` stays clean, and restored in Step 5):
+   - **Discovery & Live Watch**:
+     - Seed a real external `COPILOT_HOME=<tmpCopilotHome> copilot -p "<MARKER>: inspect package.json and reply briefly" --allow-all-tools` task (note: `--allow-all-tools` is only used on the non-interactive seed command; Podium's managed `copilot --acp` never passes it).
+     - Confirm the new session (`copilot · cli` badge) appears automatically in the left sidebar without reloading and its user prompt + reply stream cleanly.
+   - **Managed ACP Follow-up (`copilot --acp`)**:
+     - Send a follow-up from Podium's Composer (`reply with just the word COPILOT_PONG`). Confirm `POST /api/v1/sessions/<id>/messages` returns `200` (`action: "started"`), header mode badge transitions to **Managed**, and `COPILOT_PONG` streams back to idle.
+   - **Inline ACP Permission Card & Stop Interrupt**:
+     - Send a prompt requesting a permission-gated shell command (e.g., `Run bash command 'echo PODIUM_COPILOT_APPROVED' and reply with its output`). Confirm the amber approval card appears above Composer (`Approval needed`, `Accept` / `Accept for session` / `Decline` / `Cancel`), click **Accept**, and confirm the card dismisses cleanly and the output streams in.
+     - Send a prompt instructing Copilot to run `sleep 25` via shell; once approved/running, click **Stop**, confirm `POST /api/v1/sessions/<id>/interrupt` returns `200`, and the turn returns to **idle**.
+   - **External `inuse.<pid>.lock` Conflict (`409 session_busy`) & Retry Recovery**:
+     - Hold a live background process PID and create `<tmpCopilotHome>/session-state/<nativeId>/inuse.<pid>.lock`. Refresh / check session in `/podium` → confirm **Busy · live watch**, disabled Composer with Lock + **Retry**, clicking **Retry** while still alive keeps Composer disabled and displays the lock notice, and `POST /messages` returns `409`. Terminate the holder process, click **Retry**, send a quick follow-up, and confirm `200` recovery.
+8. _(Phase 4b — Antigravity CLI (`agy`) ACP Live Watch & Managed Control)_ Using the default `~/.gemini/antigravity-cli` (never disturbing any unrelated active `agy` sessions, and cleaning up only the dedicated probe session afterwards):
+   - **Discovery & Live Watch**:
+     - Seed a dedicated probe session via `agy -p "<MARKER>: reply with just AGY_SEED_OK"` (capture its conversation ID from the newly created `brain/<id>` / `agy conversations list`).
+     - Confirm the probe session (`agy · cli` badge) appears automatically in `/podium` without reloading, with `<USER_REQUEST>` cleanly unwrapped (no raw XML tags in the transcript) and `AGY_SEED_OK` rendered.
+   - **Managed ACP Follow-up (`agy acp --stdio`)**:
+     - Send a follow-up from Podium's Composer (`reply with just the word AGY_PONG`). Confirm `POST /api/v1/sessions/<id>/messages` returns `200` (`action: "started"`), header mode badge transitions to **Managed**, and `AGY_PONG` streams cleanly back to idle.
+   - **Inline ACP Permission Card & Stop Interrupt**:
+     - Send a prompt requesting a permission-gated shell command (e.g., `Run the shell command 'echo PODIUM_AGY_APPROVED' and return its stdout`). Confirm the amber approval card appears (`Accept` / `Decline` / `Cancel`, no `Accept for session` when only `allow_once`/`reject_once` are offered), click **Accept**, and verify execution completes.
+     - Send a prompt instructing `agy` to run `sleep 25`; once approved/running, click **Stop**, confirm `POST /api/v1/sessions/<id>/interrupt` returns `200`, and verify the turn returns to **idle**.
+   - **External `flock` Presence Lock Conflict (`409 session_busy`) & Retry Recovery**:
+     - Hold an OS `flock` on `~/.gemini/antigravity-cli/presence/<probeId>.lock` (e.g. `flock <lockPath> sleep 60 &`). Confirm `/podium` shows **Busy · live watch**, Composer disabled with Lock + **Retry**, clicking **Retry** while locked keeps Composer disabled with lock notice, and `POST /messages` returns `409`. Release the `flock` process, click **Retry**, send a follow-up, and confirm `200` recovery.
+   - **Multi-Agent Filter Strip & Claude Remote Gating**:
+     - With 2+ distinct agents visible in `/podium`, verify the compact filter pill strip (`All`, `Codex`, `Claude`, `Copilot`, `Agy`) renders under the search box, clicking a pill filters the session list accurately, typing `agy` in the search box matches `antigravity` sessions, and clicking `All` restores the full list.
+   - **Probe Cleanup**:
+     - Delete ONLY the test probe conversation via `agy conversations clean --yes <probeId>` (note `--yes` comes before `<probeId>`).
+9. Test responsive mobile viewport:
    - `$PW resize 390 844`, verify single-column transcript view + Composer + Back button (`aria-label="Back to sessions"`), click Back, and confirm the sidebar returns.
 
 ### 5. Cleanup and report
@@ -155,12 +181,14 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
    ```
 2. Stop the `codex app-server daemon` (`codex app-server daemon stop`) **only if this test started it**, and confirm no leftover `codex app-server` (including `pid-update-loop` updater helpers from temp/test runs) or test `claude` child processes remain.
 3. Stop only the test-owned VS Code Insiders server on `:33333` and verify port `33333` is no longer listening while `:23333` remains untouched.
-4. Restore Insiders `settings.json` (removing any temporary `agent-maestro.claudeHome` override) and remove temporary screenshot/log/Claude-home directories created for the run (keep or report any generated `~/.codex/sessions/.../rollout-*.jsonl` paths).
+4. Restore Insiders `settings.json` (removing any temporary `agent-maestro.claudeHome` / `agent-maestro.copilotHome` / `agent-maestro.agyHome` overrides), delete any probe `agy` session via `agy conversations clean --yes <probeId>`, and remove temporary screenshot/log/temp-home directories created for the run (keep or report any generated `~/.codex/sessions/.../rollout-*.jsonl` paths).
 5. Report a concise verification table covering:
-   - Browser engine used, Insiders version & port, Codex & Claude versions/models
-   - Baseline checks (`/` redirect, `/podium`, console errors, SSE `/api/v1/events`)
+   - Browser engine used, Insiders version & port, Codex, Claude, Copilot, & Antigravity versions/models
+   - Baseline checks (`/` redirect, `/podium`, console errors, SSE `/api/v1/events`, 4 registered agents)
    - Live update timeline (session auto-appeared without reload, tool card streamed & expanded, final reply streamed, status `running -> idle`)
    - Phase 2 Codex interactive checks: Mode A (`Attached` co-control on daemon-loaded thread + unloaded thread staying `Managed`), Mode B (`Managed` Send + `Stop` interrupt), writer-lock `409` busy UI + Retry recovery, approval card
    - Phase 3a Claude Code checks: discovery & live watch, `Managed` follow-up, inline approval card, unified `Stop` interrupt + post-stop follow-up, external PID `409` busy UI + Retry recovery
-   - Phase 3b Claude Hook & Away Mode checks: one-click install (`0o600`), Away OFF pass-through, Away ON live Accept/Decline, return-to-desk local answer auto-clearing card (`resolved_elsewhere`), Dev Tunnel `X-Forwarded-*` `403` rejection, Remove Hook cleanup & `401` secret revocation
+   - Phase 3b Claude Hook & Away Mode checks: sidebar hides `Remote` when `not_installed`, contextual banner opt-in install (`0o600`), Away OFF pass-through, Away ON live Accept/Decline, return-to-desk local answer auto-clearing card (`resolved_elsewhere`), Dev Tunnel `X-Forwarded-*` `403` rejection, Remove Hook cleanup & `401` secret revocation
+   - Phase 4a GitHub Copilot CLI checks: isolated `COPILOT_HOME` discovery & live watch, `Managed` ACP follow-up, inline ACP approval card, `Stop` cancel, external `inuse.<pid>.lock` `409` busy UI + Retry stays locked & recovers
+   - Phase 4b Antigravity CLI (`agy`) checks: discovery & live watch (`<USER_REQUEST>` unwrapped), `Managed` ACP follow-up, inline ACP approval card, `Stop` cancel, external `flock` presence lock `409` busy UI + Retry stays locked & recovers, multi-agent filter strip & search aliases, probe session cleaned up
    - Mobile layout check and cleanup confirmation.

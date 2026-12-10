@@ -526,5 +526,45 @@ suite(
         hub.dispose();
       }
     });
+
+    test("default ProxyServer SessionHub registers all 4 agents (codex, claude, copilot, antigravity) and accepts agent query filter", async () => {
+      const emptyHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-podium-4agents-"),
+      );
+      const proxy = new ProxyServer(
+        23333,
+        { extensionPath: process.cwd() } as vscode.ExtensionContext,
+        {
+          webDistDir: webDir,
+          getClaudeHome: () => path.join(emptyHome, "claude"),
+          getCopilotHome: () => path.join(emptyHome, "copilot"),
+          getAgyHome: () => path.join(emptyHome, "agy"),
+        },
+      );
+      const app = (proxy as unknown as { app: OpenAPIHono }).app;
+      try {
+        const agentsRes = await app.request(
+          "http://localhost:23333/api/v1/agents",
+        );
+        assert.strictEqual(agentsRes.status, 200);
+        const agentsBody = (await agentsRes.json()) as Array<{ id: string }>;
+        assert.deepStrictEqual(
+          agentsBody.map((a) => a.id),
+          ["codex", "claude", "copilot", "antigravity"],
+        );
+
+        const agySessions = await app.request(
+          "http://localhost:23333/api/v1/sessions?agentId=antigravity",
+        );
+        assert.strictEqual(agySessions.status, 200);
+        const cpSessions = await app.request(
+          "http://localhost:23333/api/v1/sessions?agentId=copilot",
+        );
+        assert.strictEqual(cpSessions.status, 200);
+      } finally {
+        await proxy.stop().catch(() => {});
+        await fs.rm(emptyHome, { recursive: true, force: true });
+      }
+    });
   },
 );

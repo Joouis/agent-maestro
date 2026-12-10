@@ -1,4 +1,4 @@
-export type AgentId = "codex" | "claude" | "copilot";
+export type AgentId = "codex" | "claude" | "copilot" | "antigravity";
 
 export interface AgentCapabilities {
   discoverSessions: boolean;

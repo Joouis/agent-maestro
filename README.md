@@ -16,7 +16,7 @@ Use your preferred coding client with the GitHub Copilot models available in VS 
 - **Replay Responses reasoning on compatible hosts.** Agent Maestro detects the host's optional thinking runtime and preserves encrypted state across tool continuations without enabling proposed APIs. See [reasoning compatibility](docs/openai-responses-api-design.md#reasoning-state).
 - **Search for current information.** Exa-backed search supports declared Anthropic/Responses web-search tools and experimental Codex standalone search, with source links and protocol-specific limits.
 - **Configure longer conversations.** Claude Code, Codex, and Grok Build setup uses the selected model's advertised context window. Streaming heartbeats keep supported clients connected while a response is pending.
-- **Monitor and approve local agents remotely with Podium (`/podium`).** Open `http://127.0.0.1:23333/podium` (or over VS Code Port Forwarding / Dev Tunnels) to live-watch local Codex and Claude Code sessions, continue idle sessions, and optionally enable **Remote Approvals + Away Mode** for already-running external Claude CLI and Desktop sessions.
+- **Monitor and approve local agents remotely with Podium (`/podium`).** Open `http://127.0.0.1:23333/podium` (or over VS Code Port Forwarding / Dev Tunnels) to live-watch local Codex, Claude Code, GitHub Copilot CLI, and Antigravity CLI sessions, continue idle sessions with inline tool approvals and turn cancellation, and optionally enable **Remote Approvals + Away Mode** for already-running external Claude CLI and Desktop sessions.
 
 This README and the [documentation index](docs/README.md) describe this checkout. Features in pending `.changeset/` entries may not yet be available in the installed Marketplace release; check the [changelog](CHANGELOG.md) for released versions.
 
@@ -127,14 +127,16 @@ Run **Agent Maestro: Select Fallback Model** to choose a model for requests whos
 
 Use VS Code settings for the following options. The port can be set per workspace; the other settings have application scope.
 
-| Setting                                     | Default | Purpose                                                                                           |
-| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------- |
-| `agent-maestro.proxyServerPort`             | `23333` | Proxy HTTP port                                                                                   |
-| `agent-maestro.fallbackModelId`             | `""`    | Fallback model; configure through the command above                                               |
-| `agent-maestro.allowOutsideWorkspaceAccess` | `false` | Permit filesystem access outside the workspace                                                    |
-| `agent-maestro.proxyServerCorsOrigins`      | `[]`    | Browser origins allowed; see [Browser Origins](#browser-origins)                                  |
-| `agent-maestro.codexHome`                   | `""`    | Optional override for Codex home directory (defaults to `CODEX_HOME` or `~/.codex`)               |
-| `agent-maestro.claudeHome`                  | `""`    | Optional override for Claude Code home directory (defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`) |
+| Setting                                     | Default | Purpose                                                                                              |
+| ------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------- |
+| `agent-maestro.proxyServerPort`             | `23333` | Proxy HTTP port                                                                                      |
+| `agent-maestro.fallbackModelId`             | `""`    | Fallback model; configure through the command above                                                  |
+| `agent-maestro.allowOutsideWorkspaceAccess` | `false` | Permit filesystem access outside the workspace                                                       |
+| `agent-maestro.proxyServerCorsOrigins`      | `[]`    | Browser origins allowed; see [Browser Origins](#browser-origins)                                     |
+| `agent-maestro.codexHome`                   | `""`    | Optional override for Codex home directory (defaults to `CODEX_HOME` or `~/.codex`)                  |
+| `agent-maestro.claudeHome`                  | `""`    | Optional override for Claude Code home directory (defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`)    |
+| `agent-maestro.copilotHome`                 | `""`    | Optional override for GitHub Copilot CLI home directory (defaults to `COPILOT_HOME` or `~/.copilot`) |
+| `agent-maestro.agyHome`                     | `""`    | Optional override for Antigravity CLI data directory (defaults to `~/.gemini/antigravity-cli`)       |
 
 The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. Restart the extension host after changing the port.
 
@@ -146,7 +148,7 @@ The configurator warns about a workspace-root `.env` that can override user sett
 
 ## Podium (Remote Companion UI)
 
-Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port Forwarding / Dev Tunnels) to live-watch local **Codex** and **Claude Code** sessions from a desktop or mobile browser. Set an **Admin API Key** before exposing a public Dev Tunnel; `/podium` uses an `HttpOnly` session cookie after sign-in.
+Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port Forwarding / Dev Tunnels) to live-watch and manage local **Codex**, **Claude Code**, **GitHub Copilot CLI** (`copilot --acp`), and **Antigravity CLI** (`agy acp --stdio`) sessions from a desktop or mobile browser. Set an **Admin API Key** before exposing a public Dev Tunnel; `/podium` uses an `HttpOnly` session cookie after sign-in.
 
 ### Opt-in Claude Code Remote Approvals & Away Mode
 
@@ -154,7 +156,7 @@ Proxy-only users are completely unaffected on upgrade — Agent Maestro never ed
 
 To approve blocked permission prompts or `AskUserQuestion` dialogs from already-running external Claude CLI or Desktop sessions while away from your desk:
 
-1. In `/podium`, click **Remote** in the sidebar header (or **Enable remote approvals** on a busy external Claude session) and click **Enable Remote Approvals**.
+1. In `/podium`, open any busy external Claude session and click **Enable remote approvals** in the banner above the composer, then click **Enable Remote Approvals** in the dialog.
    - Agent Maestro stores a dedicated random hook secret in VS Code `SecretStorage` (isolated from your Admin API Key) and atomically merges a loopback `PermissionRequest` HTTP hook into `<claudeHome>/settings.json` (`0o600` on POSIX, preserving all other settings and hooks; symlinked or cross-OS WSL-mounted settings files are refused safely).
    - Start a new Claude Code session (or restart existing sessions) so Claude loads the hook.
 2. Toggle **Away: On** in `/podium` when stepping away from your desk:

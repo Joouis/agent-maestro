@@ -20,6 +20,8 @@ export interface AgentDriver {
   getPendingInteractions?(nativeId: string): PendingInteraction[];
   /** Returns true while the driver holds any pending interactions that require watchers to stay active. */
   hasPendingInteractions?(): boolean;
+  /** Optional hook invoked when pending interactions settle so SessionHub can wind down idle watchers. */
+  setOnPendingInteractionsChanged?(cb: (() => void) | undefined): void;
   sendMessage?(
     nativeId: string,
     input: SendMessageInput,

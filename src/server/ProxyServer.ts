@@ -9,6 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 
+import { AgyDriver } from "../agents/drivers/agyDriver";
 import { ClaudeDriver } from "../agents/drivers/claudeDriver";
 import {
   CLAUDE_HOOK_SECRET_HEADER,
@@ -20,6 +21,7 @@ import {
   withClaudeSettingsLock,
 } from "../agents/drivers/claudeHookConfig";
 import { CodexDriver } from "../agents/drivers/codexDriver";
+import { CopilotDriver } from "../agents/drivers/copilotDriver";
 import { SessionHub } from "../agents/sessionHub";
 import { AgentControlError, type PodiumSettings } from "../agents/types";
 import { DEFAULT_CONFIG, readConfiguration } from "../utils/config";
@@ -87,6 +89,10 @@ export interface ProxyServerOptions {
   webDistDir?: string;
   /** Override `<claudeHome>` resolution (useful in tests). */
   getClaudeHome?: () => string;
+  /** Override `<copilotHome>` resolution (useful in tests). */
+  getCopilotHome?: () => string;
+  /** Override `<agyHome>` resolution (useful in tests). */
+  getAgyHome?: () => string;
   /** Override disconnect grace period before releasing external hook prompts (default 15_000ms). */
   awayDisconnectGraceMs?: number;
   /** Override platform for cross-OS hook checks (useful in tests). */
@@ -201,6 +207,8 @@ export class ProxyServer {
   private readonly sessionStore = new SessionTokenStore();
   private readonly customSessionHub: boolean;
   private readonly customGetClaudeHome?: () => string;
+  private readonly customGetCopilotHome?: () => string;
+  private readonly customGetAgyHome?: () => string;
   private readonly awayDisconnectGraceMs: number;
   private readonly platformOverride?: NodeJS.Platform;
   private readonly serverInstanceId = randomUUID();
@@ -231,6 +239,8 @@ export class ProxyServer {
     this.port = port;
     this.customSessionHub = options.sessionHub !== undefined;
     this.customGetClaudeHome = options.getClaudeHome;
+    this.customGetCopilotHome = options.getCopilotHome;
+    this.customGetAgyHome = options.getAgyHome;
     this.awayDisconnectGraceMs =
       options.awayDisconnectGraceMs ?? DEFAULT_AWAY_DISCONNECT_GRACE_MS;
     this.platformOverride = options.platform;
@@ -340,6 +350,28 @@ export class ProxyServer {
     return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
   }
 
+  private resolveCopilotHome(): string {
+    if (this.customGetCopilotHome) {
+      return this.customGetCopilotHome();
+    }
+    const configured = readConfiguration().copilotHome.trim();
+    if (configured) {
+      return configured;
+    }
+    return process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot");
+  }
+
+  private resolveAgyHome(): string {
+    if (this.customGetAgyHome) {
+      return this.customGetAgyHome();
+    }
+    const configured = readConfiguration().agyHome.trim();
+    if (configured) {
+      return configured;
+    }
+    return path.join(os.homedir(), ".gemini", "antigravity-cli");
+  }
+
   private createClaudeHookGuardMiddleware(): (
     c: Context,
     next: Next,
@@ -434,13 +466,6 @@ export class ProxyServer {
       this.settingsVersion++;
       void this.broadcastCurrentPodiumState();
     });
-
-    const claudeDriver = hub.getDriver("claude");
-    if (claudeDriver instanceof ClaudeDriver) {
-      claudeDriver.setOnPendingInteractionsChanged(() => {
-        hub.notifyPendingInteractionsChanged();
-      });
-    }
   }
 
   private clearDisconnectGraceTimer(): void {
@@ -861,6 +886,14 @@ export class ProxyServer {
         platform: this.platformOverride,
         isAwayModeActive: () => this.isAwayModeEffective(),
         getHookSecretGeneration: () => this.claudeHookSecretGeneration,
+      }),
+      new CopilotDriver({
+        getCopilotHome: () => this.resolveCopilotHome(),
+        platform: this.platformOverride,
+      }),
+      new AgyDriver({
+        getAgyHome: () => this.resolveAgyHome(),
+        platform: this.platformOverride,
       }),
     ]);
     return hub;

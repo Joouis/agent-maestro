@@ -1,15 +1,16 @@
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowUp,
   Loader2,
   Lock,
   RotateCw,
-  Send,
   Shield,
   Square,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { hasObservableExternalLock } from "../agentMeta";
 import { ApiError } from "../api";
 import type {
   ConnectionState,
@@ -122,7 +123,7 @@ export function Composer({
         : isRunning
           ? canSteer
             ? "Steer this running turn... (Ctrl/Cmd+Enter to send)"
-            : "Running — wait for completion or click Stop"
+            : "Running..."
           : "Send a follow-up message... (Ctrl/Cmd+Enter to send)";
 
   const showClaudeHookHint =
@@ -198,11 +199,12 @@ export function Composer({
       if (fresh.lockState !== "busy") {
         setRetryUnlocked(false);
         scheduleFocusTextarea();
-      } else if (fresh.agentId === "claude") {
-        // Claude's external PID lock is directly observable via `GET /sessions/{id}`.
-        // Keep the input disabled while the external CLI/Desktop process is still alive.
+      } else if (hasObservableExternalLock(fresh.agentId)) {
+        // Claude, Copilot, and Antigravity external locks are directly observable via
+        // `GET /sessions/{id}`. Keep the input disabled while the external client holds the lock.
         setLockNotice(
-          "Still open in another Claude Code window — close it to send messages here.",
+          fresh.lockReason ||
+            "Still open in another window — close it to send messages here.",
         );
       } else {
         // Codex writer locks cannot be probed without attempting a resume/send;
@@ -349,14 +351,16 @@ export function Composer({
           })()}
 
         <div
-          className={`flex items-end gap-2 rounded-2xl border px-3.5 py-2.5 backdrop-blur-xl transition ${
+          className={`flex items-end gap-2 rounded-2xl border px-3.5 py-2 backdrop-blur-xl transition ${
             isBusyLocked || !canSend
               ? "border-slate-200/90 bg-white/75 shadow-sm shadow-slate-900/5 dark:border-slate-800/90 dark:bg-slate-900/75 dark:shadow-lg dark:shadow-black/30"
               : "border-slate-200/95 bg-white/85 shadow-lg shadow-slate-900/8 focus-within:border-indigo-400 focus-within:bg-white/95 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-900/80 dark:shadow-xl dark:shadow-black/40 dark:ring-1 dark:ring-white/5 dark:focus-within:border-indigo-400/70 dark:focus-within:bg-slate-900/95 dark:focus-within:ring-indigo-400/20"
           }`}
         >
           {isBusyLocked && (
-            <Lock className="mb-1.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <span className="flex h-8 shrink-0 items-center">
+              <Lock className="h-3.5 w-3.5 text-slate-400" />
+            </span>
           )}
 
           <textarea
@@ -368,7 +372,7 @@ export function Composer({
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
             aria-label="Message input"
-            className="max-h-40 min-h-[24px] flex-1 resize-none bg-transparent text-base leading-relaxed text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
+            className="max-h-40 min-h-8 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -377,13 +381,13 @@ export function Composer({
                 type="button"
                 disabled={recheckingLock}
                 title="Re-check whether the external session has closed"
+                aria-label="Retry"
                 onClick={() => void handleRetryLockCheck()}
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 transition hover:border-slate-400 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-300 bg-white text-slate-700 transition hover:border-slate-400 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
               >
                 <RotateCw
-                  className={`h-3 w-3 ${recheckingLock ? "animate-spin" : ""}`}
+                  className={`h-3.5 w-3.5 ${recheckingLock ? "animate-spin" : ""}`}
                 />
-                Retry
               </button>
             )}
 
@@ -394,31 +398,36 @@ export function Composer({
                 onClick={() => void handleInterrupt()}
                 title="Stop current turn"
                 aria-label="Stop turn"
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 text-xs font-medium text-red-700 transition hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-300 dark:hover:bg-red-900/60"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-red-200 bg-red-50 text-red-600 shadow-2xs transition hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/70 dark:text-red-400 dark:hover:bg-red-900/70"
               >
                 {interrupting ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Square className="h-3 w-3 fill-current" />
                 )}
-                Stop
               </button>
             )}
 
-            <button
-              type="button"
-              disabled={!canSubmitNow || sending || !draft.trim()}
-              onClick={() => void submitMessage()}
-              aria-label={canSteer ? "Steer turn" : "Send message"}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white shadow-2xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-indigo-600 dark:hover:bg-indigo-500"
-            >
-              {sending ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Send className="h-3.5 w-3.5" />
-              )}
-              <span>{canSteer ? "Steer" : "Send"}</span>
-            </button>
+            {(!canInterrupt || canSteer) && (
+              <button
+                type="button"
+                disabled={!canSubmitNow || sending || !draft.trim()}
+                onClick={() => void submitMessage()}
+                title={
+                  canSteer
+                    ? "Steer turn (Ctrl/Cmd+Enter)"
+                    : "Send message (Ctrl/Cmd+Enter)"
+                }
+                aria-label={canSteer ? "Steer turn" : "Send message"}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-indigo-600 text-white shadow-2xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-35 dark:bg-indigo-600 dark:hover:bg-indigo-500"
+              >
+                {sending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+                )}
+              </button>
+            )}
           </div>
         </div>
       </div>

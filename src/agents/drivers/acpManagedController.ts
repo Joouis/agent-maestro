@@ -1,0 +1,952 @@
+import * as fsPromises from "fs/promises";
+
+import { logger } from "../../utils/logger";
+import {
+  AgentControlError,
+  type AgentId,
+  type ApprovalAction,
+  type InteractionKind,
+  type InteractionOutcome,
+  type InteractionReply,
+  type PendingInteraction,
+  type SendMessageInput,
+  type SendMessageResult,
+  type SessionStatus,
+  type SessionStreamEvent,
+  makeSessionId,
+} from "../types";
+import {
+  AcpClient,
+  type AcpClientOptions,
+  type AcpPermissionOption,
+  type AcpPermissionRequest,
+  AcpRpcError,
+} from "./acpClient";
+
+export interface ManagedAcpRuntimeInfo {
+  nativeId: string;
+  cwd: string;
+  status: SessionStatus;
+  pid?: number;
+  usesWindowsCmdWrapper: boolean;
+  turnInFlight: boolean;
+}
+
+export interface AcpManagedControllerOptions {
+  agentId: AgentId;
+  displayName: string;
+  busyLockReason: string;
+  idleTimeoutMs?: number;
+  /** Create an AcpClient bound to callbacks for a specific session and working directory. */
+  createClient: (
+    nativeId: string,
+    cwd: string,
+    callbacks: Pick<
+      AcpClientOptions,
+      | "onPermissionRequest"
+      | "onSessionUpdate"
+      | "onVendorNotification"
+      | "onClose"
+    >,
+  ) => AcpClient;
+  /** Optional pre-spawn/pre-send external lock check. Throw `AgentControlError("session_busy", ...)` if busy. */
+  assertNotExternallyLocked: (nativeId: string) => Promise<void>;
+  /** Optional hook called right before `createClient` + `session/load` (e.g. snapshot pre-spawn lock files). */
+  beforeSpawn?: (nativeId: string) => Promise<unknown>;
+  /** Optional hook called right after `session/load` succeeds (e.g. record Windows wrapper PID). */
+  afterLoad?: (
+    nativeId: string,
+    info: {
+      pid?: number;
+      usesWindowsCmdWrapper: boolean;
+      spawnStartedAtMs: number;
+      loadResolvedAtMs: number;
+      preSpawnContext: unknown;
+    },
+  ) => Promise<void>;
+  /** Optional hook called when a runtime closes (cleanly or crash) to release tracked PIDs. */
+  onRuntimeClosed?: (nativeId: string, pid?: number) => void;
+  /** Optional predicate returning true when a vendor notification should trigger a disk poll. */
+  shouldPollOnVendorNotification?: (
+    nativeId: string,
+    method: string,
+    params: Record<string, unknown>,
+  ) => boolean;
+  /** Trigger an immediate disk re-poll for canonical transcript events. */
+  onPollDisk: (nativeId: string) => Promise<void>;
+  /** Emit updated session metadata (`session_upsert`). */
+  onSessionChanged: (nativeId: string) => Promise<void>;
+  /** Emit a per-session stream event (`interaction_request` / `interaction_resolved` / `turn_status`). */
+  onStreamEvent: (nativeId: string, event: SessionStreamEvent) => void;
+  /** Optional callback when pending interaction count changes (for SessionHub watcher lifecycle). */
+  onPendingInteractionsChanged?: () => void;
+}
+
+interface PendingAcpInteractionEntry {
+  pending: PendingInteraction;
+  nativeId: string;
+  connSeq: number;
+  rpcId: string | number;
+  allowOnceOptionId?: string;
+  allowAlwaysOptionId?: string;
+  rejectOnceOptionId?: string;
+}
+
+interface ManagedAcpRuntime {
+  nativeId: string;
+  cwd: string;
+  connSeq: number;
+  client: AcpClient;
+  status: SessionStatus;
+  turnInFlight: boolean;
+  interruptRequested: boolean;
+  idleTimer?: NodeJS.Timeout;
+  pollDebounceTimer?: NodeJS.Timeout;
+}
+
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+const DISK_POLL_DEBOUNCE_MS = 120;
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value
+    : undefined;
+}
+
+function isBusyAcpLoadError(err: unknown): boolean {
+  if (!(err instanceof AcpRpcError)) {
+    return false;
+  }
+  // Empirically verified on `copilot --acp`: loading a session locked by
+  // another live Copilot process returns JSON-RPC error `-32002` ("Resource not found").
+  if (err.code === -32002) {
+    return true;
+  }
+  return /\b(in use|already open|busy|locked)\b/i.test(err.message);
+}
+
+function extractCommandText(
+  toolCall: AcpPermissionRequest["toolCall"],
+): string | undefined {
+  const rawInput = asRecord(toolCall?.rawInput);
+  const args = toolCall?.args;
+  return (
+    asString(rawInput?.command) ??
+    asString(rawInput?.CommandLine) ??
+    asString(rawInput?.cmd) ??
+    asString(args?.command) ??
+    asString(args?.CommandLine) ??
+    asString(args?.cmd)
+  );
+}
+
+function classifyAcpPermissionKind(
+  toolCall: AcpPermissionRequest["toolCall"],
+): InteractionKind {
+  const kind = toolCall?.kind?.toLowerCase() ?? "";
+  const name = toolCall?.name?.toLowerCase() ?? "";
+  if (
+    kind === "edit" ||
+    kind === "write" ||
+    kind === "delete" ||
+    kind === "move" ||
+    /^(write_file|edit_file|edit|create|apply_patch|replace_)/i.test(name)
+  ) {
+    return "file_change_approval";
+  }
+  return "command_approval";
+}
+
+function buildPermissionDetail(
+  toolCall: AcpPermissionRequest["toolCall"],
+  command?: string,
+): string | undefined {
+  const source = toolCall?.rawInput ?? toolCall?.args;
+  if (source === undefined || source === null) {
+    return undefined;
+  }
+  if (command) {
+    // Avoid duplicating a single-field command object when `command` is already rendered.
+    const rec = asRecord(source);
+    if (rec) {
+      const meaningfulKeys = Object.keys(rec).filter(
+        (k) =>
+          ![
+            "command",
+            "CommandLine",
+            "cmd",
+            "commands",
+            "description",
+            "toolSummary",
+            "WaitMsBeforeAsync",
+            "NotificationTimeoutSeconds",
+          ].includes(k),
+      );
+      if (meaningfulKeys.length === 0) {
+        return undefined;
+      }
+    }
+  }
+  try {
+    const serialized = JSON.stringify(source, null, 2);
+    if (!serialized || serialized === "{}") {
+      return undefined;
+    }
+    return serialized.length > 600
+      ? `${serialized.slice(0, 600)}\n…`
+      : serialized;
+  } catch {
+    return undefined;
+  }
+}
+
+function pickPermissionOption(
+  options: AcpPermissionOption[],
+  kinds: string[],
+): AcpPermissionOption | undefined {
+  for (const kind of kinds) {
+    const found = options.find((opt) => opt.kind === kind);
+    if (found) {
+      return found;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Shared managed-session coordinator for ACP-based drivers (`CopilotDriver`
+ * and `AgyDriver`). Owns lazy child spawn/load deduplication, pre-send external
+ * lock re-checks, non-blocking `session/prompt`, unified `interruptTurn`,
+ * permission card bridging, 60s idle release, and crash/dispose cleanup.
+ */
+export class AcpManagedSessionController {
+  private readonly opts: AcpManagedControllerOptions;
+  private readonly idleTimeoutMs: number;
+  private readonly runtimes = new Map<string, ManagedAcpRuntime>();
+  private readonly inFlightSpawns = new Map<
+    string,
+    Promise<ManagedAcpRuntime>
+  >();
+  private readonly closingRuntimes = new Map<string, Promise<void>>();
+  private readonly closingPids = new Set<number>();
+  private readonly pendingInteractions = new Map<
+    string,
+    PendingAcpInteractionEntry
+  >();
+  private onPendingChangedCb?: () => void;
+  private nextConnSeq = 1;
+  private disposed = false;
+
+  constructor(options: AcpManagedControllerOptions) {
+    this.opts = options;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.onPendingChangedCb = options.onPendingInteractionsChanged;
+  }
+
+  setOnPendingInteractionsChanged(cb: (() => void) | undefined): void {
+    this.onPendingChangedCb = cb;
+  }
+
+  getRuntime(nativeId: string): ManagedAcpRuntimeInfo | undefined {
+    const rt = this.runtimes.get(nativeId);
+    if (!rt) {
+      return undefined;
+    }
+    return {
+      nativeId: rt.nativeId,
+      cwd: rt.cwd,
+      status: rt.status,
+      pid: rt.client.pid,
+      usesWindowsCmdWrapper: rt.client.usesWindowsCmdWrapper,
+      turnInFlight: rt.turnInFlight,
+    };
+  }
+
+  hasRuntime(nativeId: string): boolean {
+    return this.runtimes.has(nativeId);
+  }
+
+  getOwnedPids(): Set<number> {
+    const pids = new Set<number>(this.closingPids);
+    for (const rt of this.runtimes.values()) {
+      if (rt.client.pid !== undefined) {
+        pids.add(rt.client.pid);
+      }
+    }
+    return pids;
+  }
+
+  getPendingInteractions(nativeId: string): PendingInteraction[] {
+    const out: PendingInteraction[] = [];
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.nativeId === nativeId) {
+        out.push(entry.pending);
+      }
+    }
+    return out;
+  }
+
+  hasPendingInteractions(): boolean {
+    return this.pendingInteractions.size > 0;
+  }
+
+  async sendMessage(
+    nativeId: string,
+    cwd: string,
+    input: SendMessageInput,
+  ): Promise<SendMessageResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `${this.opts.displayName} driver has been disposed`,
+      );
+    }
+    if (input.mode === "steer") {
+      throw new AgentControlError(
+        "unsupported",
+        `${this.opts.displayName} does not support mid-turn steering; wait for the turn to finish or click Stop`,
+      );
+    }
+
+    // Wait for any in-flight graceful teardown of this session so we never
+    // spawn a second child while the previous child is still releasing locks.
+    const closing = this.closingRuntimes.get(nativeId);
+    if (closing) {
+      await closing;
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} driver has been disposed`,
+        );
+      }
+    }
+
+    const existing = this.runtimes.get(nativeId);
+    if (existing?.turnInFlight) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "A turn is already running in this session; wait for completion or click Stop",
+      );
+    }
+
+    // Re-check external lock even when reusing an idle child (e.g. if the user
+    // opened the session in an external terminal while our ACP child sat idle).
+    try {
+      await this.opts.assertNotExternallyLocked(nativeId);
+    } catch (err) {
+      if (existing && !existing.turnInFlight) {
+        this.teardownRuntime(existing, false, true);
+      }
+      throw err;
+    }
+
+    const runtime = await this.ensureRuntime(nativeId, cwd);
+    if (this.disposed || this.runtimes.get(nativeId) !== runtime) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `${this.opts.displayName} session runtime closed before prompt could start`,
+      );
+    }
+    if (runtime.turnInFlight) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "A turn is already running in this session; wait for completion or click Stop",
+      );
+    }
+
+    this.clearIdleTimer(runtime);
+    runtime.turnInFlight = true;
+    runtime.interruptRequested = false;
+    runtime.status = "running";
+    void this.opts.onSessionChanged(nativeId);
+
+    // Fire `session/prompt` asynchronously without awaiting turn completion so
+    // HTTP `POST /messages` returns `{ action: "started" }` immediately while
+    // disk events and permission requests stream over SSE.
+    const promptPromise = runtime.client.prompt({
+      sessionId: nativeId,
+      text: input.text,
+    });
+
+    void promptPromise
+      .then(async (result) => {
+        if (this.runtimes.get(nativeId) !== runtime) {
+          return;
+        }
+        const wasInterrupted =
+          runtime.interruptRequested || result.stopReason === "cancelled";
+        runtime.turnInFlight = false;
+        runtime.interruptRequested = false;
+        this.resolvePendingForRuntime(
+          runtime,
+          wasInterrupted ? "cancelled" : "expired",
+        );
+        runtime.status = "idle";
+        await this.opts.onPollDisk(nativeId).catch(() => undefined);
+        if (this.runtimes.get(nativeId) === runtime) {
+          this.scheduleIdleRelease(runtime);
+          await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+        }
+      })
+      .catch(async (err) => {
+        if (this.runtimes.get(nativeId) !== runtime) {
+          return;
+        }
+        const wasInterrupted = runtime.interruptRequested;
+        runtime.turnInFlight = false;
+        runtime.interruptRequested = false;
+        this.resolvePendingForRuntime(
+          runtime,
+          wasInterrupted ? "cancelled" : "expired",
+        );
+        runtime.status = wasInterrupted ? "idle" : "error";
+        if (!wasInterrupted) {
+          logger.warn(
+            `[${this.opts.agentId}] ACP prompt failed for ${nativeId}:`,
+            err,
+          );
+        }
+        await this.opts.onPollDisk(nativeId).catch(() => undefined);
+        if (this.runtimes.get(nativeId) === runtime) {
+          if (runtime.client.isClosed) {
+            this.runtimes.delete(nativeId);
+          } else {
+            this.scheduleIdleRelease(runtime);
+          }
+          await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+        }
+      });
+
+    return { action: "started" };
+  }
+
+  async interruptTurn(nativeId: string): Promise<void> {
+    const runtime = this.runtimes.get(nativeId);
+    const pendingForSession = this.getPendingEntriesForSession(nativeId);
+    if (!runtime || (!runtime.turnInFlight && pendingForSession.length === 0)) {
+      throw new AgentControlError(
+        "turn_not_running",
+        "No active managed turn is running in this session",
+      );
+    }
+
+    runtime.interruptRequested = true;
+
+    for (const entry of pendingForSession) {
+      this.pendingInteractions.delete(entry.pending.requestId);
+      try {
+        runtime.client.respondPermission(entry.rpcId, { outcome: "cancelled" });
+      } catch {
+        // Ignore send errors on closing child.
+      }
+      this.emitInteractionResolved(entry, "cancelled");
+    }
+    if (pendingForSession.length > 0) {
+      this.onPendingChangedCb?.();
+    }
+
+    try {
+      runtime.client.cancel(nativeId);
+    } catch (err) {
+      runtime.interruptRequested = false;
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to cancel turn: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+  }
+
+  async respondInteraction(
+    nativeId: string,
+    requestId: string,
+    reply: InteractionReply,
+  ): Promise<void> {
+    const entry = this.pendingInteractions.get(requestId);
+    if (!entry || entry.nativeId !== nativeId) {
+      throw new AgentControlError(
+        "interaction_not_found",
+        `Pending interaction not found: ${requestId}`,
+      );
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (!runtime || runtime.connSeq !== entry.connSeq) {
+      this.pendingInteractions.delete(requestId);
+      this.emitInteractionResolved(entry, "expired");
+      this.onPendingChangedCb?.();
+      throw new AgentControlError(
+        "interaction_not_found",
+        `Pending interaction expired: ${requestId}`,
+      );
+    }
+
+    if (reply.kind === "user_input") {
+      throw new AgentControlError(
+        "unsupported",
+        `${this.opts.displayName} ACP permission prompts do not accept user_input replies`,
+      );
+    }
+
+    const decision: ApprovalAction =
+      reply.kind === "cancel" ? "cancel" : reply.decision;
+
+    let outcome: InteractionOutcome;
+    if (decision === "accept") {
+      if (!entry.allowOnceOptionId) {
+        throw new AgentControlError(
+          "unsupported",
+          "Allow-once approval option is not available for this request",
+        );
+      }
+      runtime.client.respondPermission(entry.rpcId, {
+        outcome: "selected",
+        optionId: entry.allowOnceOptionId,
+      });
+      outcome = "accepted";
+    } else if (decision === "accept_session") {
+      if (!entry.allowAlwaysOptionId) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session/always-allow option is not available for this request",
+        );
+      }
+      runtime.client.respondPermission(entry.rpcId, {
+        outcome: "selected",
+        optionId: entry.allowAlwaysOptionId,
+      });
+      outcome = "accepted";
+    } else if (decision === "decline") {
+      if (entry.rejectOnceOptionId) {
+        runtime.client.respondPermission(entry.rpcId, {
+          outcome: "selected",
+          optionId: entry.rejectOnceOptionId,
+        });
+      } else {
+        runtime.client.respondPermission(entry.rpcId, { outcome: "cancelled" });
+      }
+      outcome = "declined";
+    } else {
+      runtime.interruptRequested = true;
+      runtime.client.respondPermission(entry.rpcId, { outcome: "cancelled" });
+      try {
+        runtime.client.cancel(nativeId);
+      } catch {
+        // Ignore cancel send error if process already exiting.
+      }
+      outcome = "cancelled";
+    }
+
+    this.pendingInteractions.delete(requestId);
+    this.emitInteractionResolved(entry, outcome);
+    this.onPendingChangedCb?.();
+
+    const stillWaiting = this.getPendingEntriesForSession(nativeId).length > 0;
+    if (!stillWaiting && runtime.turnInFlight) {
+      runtime.status = "running";
+    }
+    await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const runtime of Array.from(this.runtimes.values())) {
+      this.teardownRuntime(runtime, true, true);
+    }
+    this.runtimes.clear();
+    this.inFlightSpawns.clear();
+  }
+
+  private async ensureRuntime(
+    nativeId: string,
+    cwd: string,
+  ): Promise<ManagedAcpRuntime> {
+    const existing = this.runtimes.get(nativeId);
+    if (existing && !existing.client.isClosed) {
+      return existing;
+    }
+
+    const pendingSpawn = this.inFlightSpawns.get(nativeId);
+    if (pendingSpawn) {
+      return pendingSpawn;
+    }
+
+    const spawnPromise = this.spawnAndLoadRuntime(nativeId, cwd);
+    this.inFlightSpawns.set(nativeId, spawnPromise);
+    try {
+      return await spawnPromise;
+    } finally {
+      if (this.inFlightSpawns.get(nativeId) === spawnPromise) {
+        this.inFlightSpawns.delete(nativeId);
+      }
+    }
+  }
+
+  private async spawnAndLoadRuntime(
+    nativeId: string,
+    cwd: string,
+  ): Promise<ManagedAcpRuntime> {
+    if (!cwd) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session working directory is unknown — cannot resume session",
+      );
+    }
+    try {
+      const st = await fsPromises.stat(cwd);
+      if (!st.isDirectory()) {
+        throw new Error("not a directory");
+      }
+    } catch {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Session working directory no longer exists: ${cwd}`,
+      );
+    }
+
+    await this.opts.assertNotExternallyLocked(nativeId);
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `${this.opts.displayName} driver has been disposed`,
+      );
+    }
+
+    const preSpawnContext = await this.opts.beforeSpawn?.(nativeId);
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `${this.opts.displayName} driver has been disposed`,
+      );
+    }
+
+    const connSeq = this.nextConnSeq++;
+    const spawnStartedAtMs = Date.now();
+    let runtimeRef: ManagedAcpRuntime | undefined;
+
+    const client = this.opts.createClient(nativeId, cwd, {
+      onPermissionRequest: (req) => {
+        if (runtimeRef) {
+          this.handlePermissionRequest(runtimeRef, req);
+        } else {
+          client.respondPermission(req.rpcId, { outcome: "cancelled" });
+        }
+      },
+      onSessionUpdate: (sid, update) => {
+        if (sid === nativeId && runtimeRef) {
+          this.handleSessionUpdate(runtimeRef, update);
+        }
+      },
+      onVendorNotification: (method, params) => {
+        if (
+          runtimeRef &&
+          this.opts.shouldPollOnVendorNotification?.(nativeId, method, params)
+        ) {
+          this.scheduleDiskPoll(runtimeRef);
+        }
+      },
+      onClose: () => {
+        if (runtimeRef) {
+          this.handleUnexpectedClose(runtimeRef);
+        }
+      },
+    });
+
+    try {
+      await client.initialize();
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} driver has been disposed`,
+        );
+      }
+
+      await client.loadSession({ sessionId: nativeId, cwd, mcpServers: [] });
+      const loadResolvedAtMs = Date.now();
+
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} driver has been disposed`,
+        );
+      }
+
+      await this.opts.afterLoad?.(nativeId, {
+        pid: client.pid,
+        usesWindowsCmdWrapper: client.usesWindowsCmdWrapper,
+        spawnStartedAtMs,
+        loadResolvedAtMs,
+        preSpawnContext,
+      });
+
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} driver has been disposed`,
+        );
+      }
+
+      const runtime: ManagedAcpRuntime = {
+        nativeId,
+        cwd,
+        connSeq,
+        client,
+        status: "idle",
+        turnInFlight: false,
+        interruptRequested: false,
+      };
+      runtimeRef = runtime;
+      this.runtimes.set(nativeId, runtime);
+      return runtime;
+    } catch (err) {
+      client.close();
+      this.opts.onRuntimeClosed?.(nativeId, client.pid);
+      if (err instanceof AgentControlError) {
+        throw err;
+      }
+      if (isBusyAcpLoadError(err)) {
+        throw new AgentControlError("session_busy", this.opts.busyLockReason);
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to start ${this.opts.displayName} ACP session: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private handlePermissionRequest(
+    runtime: ManagedAcpRuntime,
+    req: AcpPermissionRequest,
+  ): void {
+    if (this.runtimes.get(runtime.nativeId) !== runtime || this.disposed) {
+      runtime.client.respondPermission(req.rpcId, { outcome: "cancelled" });
+      return;
+    }
+
+    const allowOnce = pickPermissionOption(req.options, ["allow_once"]);
+    const allowAlways = pickPermissionOption(req.options, ["allow_always"]);
+    const rejectOnce = pickPermissionOption(req.options, [
+      "reject_once",
+      "reject_always",
+    ]);
+
+    const actions: ApprovalAction[] = [];
+    if (allowOnce) {
+      actions.push("accept");
+    }
+    if (allowAlways) {
+      actions.push("accept_session");
+    }
+    if (rejectOnce) {
+      actions.push("decline");
+    }
+    actions.push("cancel");
+
+    const kind = classifyAcpPermissionKind(req.toolCall);
+    const command = extractCommandText(req.toolCall);
+    const detail = buildPermissionDetail(req.toolCall, command);
+    const toolLabel =
+      req.toolCall?.title ?? req.toolCall?.name ?? "tool action";
+    const title =
+      kind === "file_change_approval"
+        ? `Approve edit: ${toolLabel}`
+        : `Approve ${toolLabel}`;
+    const requestId = `${runtime.nativeId}:acp:${runtime.connSeq}:${String(req.rpcId)}`;
+    const sessionId = makeSessionId(this.opts.agentId, runtime.nativeId);
+
+    const pending: PendingInteraction = {
+      requestId,
+      sessionId,
+      ts: new Date().toISOString(),
+      kind,
+      title,
+      ...(command ? { command } : {}),
+      ...(detail ? { detail } : {}),
+      cwd: runtime.cwd,
+      ...(allowAlways
+        ? {
+            sessionScopeSummary: allowAlways.name,
+            sessionScopeRules: [allowAlways.name],
+          }
+        : {}),
+      actions,
+    };
+
+    this.pendingInteractions.set(requestId, {
+      pending,
+      nativeId: runtime.nativeId,
+      connSeq: runtime.connSeq,
+      rpcId: req.rpcId,
+      allowOnceOptionId: allowOnce?.optionId,
+      allowAlwaysOptionId: allowAlways?.optionId,
+      rejectOnceOptionId: rejectOnce?.optionId,
+    });
+
+    runtime.status = "waiting_approval";
+    this.opts.onStreamEvent(runtime.nativeId, {
+      kind: "interaction_request",
+      interaction: pending,
+    });
+    this.onPendingChangedCb?.();
+    void this.opts.onSessionChanged(runtime.nativeId);
+  }
+
+  private handleSessionUpdate(
+    runtime: ManagedAcpRuntime,
+    _update: Record<string, unknown>,
+  ): void {
+    this.scheduleDiskPoll(runtime);
+  }
+
+  private scheduleDiskPoll(runtime: ManagedAcpRuntime): void {
+    if (runtime.pollDebounceTimer) {
+      return;
+    }
+    runtime.pollDebounceTimer = setTimeout(() => {
+      runtime.pollDebounceTimer = undefined;
+      if (this.runtimes.get(runtime.nativeId) === runtime) {
+        void this.opts.onPollDisk(runtime.nativeId).catch(() => undefined);
+      }
+    }, DISK_POLL_DEBOUNCE_MS);
+    runtime.pollDebounceTimer.unref();
+  }
+
+  private scheduleIdleRelease(runtime: ManagedAcpRuntime): void {
+    this.clearIdleTimer(runtime);
+    if (this.idleTimeoutMs <= 0) {
+      return;
+    }
+    runtime.idleTimer = setTimeout(() => {
+      runtime.idleTimer = undefined;
+      if (
+        this.runtimes.get(runtime.nativeId) !== runtime ||
+        runtime.turnInFlight ||
+        this.getPendingEntriesForSession(runtime.nativeId).length > 0
+      ) {
+        return;
+      }
+      this.teardownRuntime(runtime, true);
+    }, this.idleTimeoutMs);
+    runtime.idleTimer.unref();
+  }
+
+  private clearIdleTimer(runtime: ManagedAcpRuntime): void {
+    if (runtime.idleTimer) {
+      clearTimeout(runtime.idleTimer);
+      runtime.idleTimer = undefined;
+    }
+  }
+
+  private handleUnexpectedClose(runtime: ManagedAcpRuntime): void {
+    if (this.runtimes.get(runtime.nativeId) !== runtime) {
+      return;
+    }
+    this.clearIdleTimer(runtime);
+    if (runtime.pollDebounceTimer) {
+      clearTimeout(runtime.pollDebounceTimer);
+      runtime.pollDebounceTimer = undefined;
+    }
+    const wasRunning = runtime.turnInFlight && !runtime.interruptRequested;
+    runtime.turnInFlight = false;
+    runtime.interruptRequested = false;
+    runtime.status = wasRunning ? "error" : "idle";
+    this.runtimes.delete(runtime.nativeId);
+    this.resolvePendingForRuntime(runtime, "expired");
+    this.opts.onRuntimeClosed?.(runtime.nativeId, runtime.client.pid);
+    void this.opts.onSessionChanged(runtime.nativeId).catch(() => undefined);
+  }
+
+  private teardownRuntime(
+    runtime: ManagedAcpRuntime,
+    emitSessionChange: boolean,
+    immediate = false,
+  ): void {
+    this.clearIdleTimer(runtime);
+    if (runtime.pollDebounceTimer) {
+      clearTimeout(runtime.pollDebounceTimer);
+      runtime.pollDebounceTimer = undefined;
+    }
+    if (this.runtimes.get(runtime.nativeId) === runtime) {
+      this.runtimes.delete(runtime.nativeId);
+    }
+    this.resolvePendingForRuntime(runtime, "expired");
+    const pid = runtime.client.pid;
+    const nativeId = runtime.nativeId;
+    if (immediate || runtime.client.isClosed) {
+      runtime.client.close();
+      this.opts.onRuntimeClosed?.(nativeId, pid);
+    } else {
+      if (pid !== undefined) {
+        this.closingPids.add(pid);
+      }
+      const closePromise = runtime.client.closeSession(nativeId).finally(() => {
+        runtime.client.close();
+        if (pid !== undefined) {
+          this.closingPids.delete(pid);
+        }
+        if (this.closingRuntimes.get(nativeId) === closePromise) {
+          this.closingRuntimes.delete(nativeId);
+        }
+        this.opts.onRuntimeClosed?.(nativeId, pid);
+      });
+      this.closingRuntimes.set(nativeId, closePromise);
+    }
+    if (emitSessionChange && !this.disposed) {
+      void this.opts.onSessionChanged(nativeId).catch(() => undefined);
+    }
+  }
+
+  private getPendingEntriesForSession(
+    nativeId: string,
+  ): PendingAcpInteractionEntry[] {
+    const out: PendingAcpInteractionEntry[] = [];
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.nativeId === nativeId) {
+        out.push(entry);
+      }
+    }
+    return out;
+  }
+
+  private resolvePendingForRuntime(
+    runtime: ManagedAcpRuntime,
+    outcome: InteractionOutcome,
+  ): void {
+    let changed = false;
+    for (const [reqId, entry] of Array.from(
+      this.pendingInteractions.entries(),
+    )) {
+      if (
+        entry.nativeId === runtime.nativeId &&
+        entry.connSeq === runtime.connSeq
+      ) {
+        this.pendingInteractions.delete(reqId);
+        this.emitInteractionResolved(entry, outcome);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.onPendingChangedCb?.();
+    }
+  }
+
+  private emitInteractionResolved(
+    entry: PendingAcpInteractionEntry,
+    outcome: InteractionOutcome,
+  ): void {
+    this.opts.onStreamEvent(entry.nativeId, {
+      kind: "interaction_resolved",
+      resolution: {
+        requestId: entry.pending.requestId,
+        sessionId: entry.pending.sessionId,
+        outcome,
+      },
+    });
+  }
+}

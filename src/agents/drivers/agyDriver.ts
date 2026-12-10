@@ -1,0 +1,1662 @@
+import { execFile } from "child_process";
+import * as fs from "fs";
+import * as fsPromises from "fs/promises";
+import * as os from "os";
+import * as path from "path";
+
+import { buildCliSpawnSpec, isCliAvailable } from "../../utils/cliSpawn";
+import { logger } from "../../utils/logger";
+import type { AgentDriver } from "../driver";
+import { JsonlTailer } from "../jsonlTailer";
+import {
+  type AgentCapabilities,
+  AgentControlError,
+  type AgentInfo,
+  type AssistantMessagePhase,
+  type InteractionReply,
+  type PendingInteraction,
+  type SendMessageInput,
+  type SendMessageResult,
+  type SessionControlMode,
+  type SessionDelta,
+  type SessionLockState,
+  type SessionStatus,
+  type SessionStreamEvent,
+  type ToolKind,
+  type UnifiedEvent,
+  type UnifiedSession,
+  makeSessionId,
+} from "../types";
+import {
+  AcpClient,
+  type AcpClientOptions,
+  type AcpSessionSummary,
+  type AcpTransport,
+} from "./acpClient";
+import { AcpManagedSessionController } from "./acpManagedController";
+import { isCrossOsMount, isSafeNativeId } from "./pathSafety";
+
+const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
+  discoverSessions: true,
+  liveTail: true,
+  sendMessage: false,
+  steerTurn: false,
+  approveInteraction: false,
+  interruptTurn: false,
+  forkSession: false,
+};
+
+const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
+  discoverSessions: true,
+  liveTail: true,
+  sendMessage: true,
+  steerTurn: false,
+  approveInteraction: false,
+  interruptTurn: false,
+  forkSession: false,
+};
+
+const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
+  discoverSessions: true,
+  liveTail: true,
+  sendMessage: true,
+  steerTurn: false,
+  approveInteraction: true,
+  interruptTurn: true,
+  forkSession: false,
+};
+
+const MAX_HOT_TAILS = 12;
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const CLI_CHECK_CACHE_MS = 30_000;
+const LOCK_PROBE_CACHE_MS = 2_000;
+const LOCK_PROBE_TIMEOUT_MS = 1_500;
+const LOCK_PROBE_CONCURRENCY = 6;
+const CONVERSATIONS_LIST_CACHE_MS = 5_000;
+const CONVERSATIONS_LIST_TIMEOUT_MS = 5_000;
+const ACP_LIST_CACHE_MS = 60_000;
+const ACP_LIST_FAILURE_BACKOFF_MS = 60_000;
+const MAX_TITLE_LENGTH = 140;
+
+const BUSY_LOCK_REASON = "Open in another Antigravity window — live watch only";
+const CLI_MISSING_REASON =
+  "Antigravity CLI (`agy`) not found on PATH — live watch only";
+const CROSS_OS_MOUNT_WARNING =
+  "Antigravity home is on a cross-OS mount — interactive control disabled (live watch only)";
+const CUSTOM_HOME_WATCH_ONLY_WARNING =
+  "Custom Antigravity home is outside ~/.gemini — interactive control disabled (live watch only)";
+
+const USER_REQUEST_BLOCK_PATTERN =
+  /<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/i;
+const ADDITIONAL_METADATA_PATTERN =
+  /\r?\n?<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>\s*$/i;
+const TRANSCRIPT_TIMESTAMP_HEADER_PATTERN =
+  /^(?:Created At:[^\n]*\r?\n)?(?:Completed At:[^\n]*\r?\n)?/;
+const COMMAND_EXIT_CODE_PATTERN = /^Command exited with code\s+(\d+)\./m;
+const ANNOTATION_TITLE_PATTERN = /^title:\s*"((?:[^"\\]|\\.)*)"/m;
+
+export interface AgyDriverOptions {
+  /** Resolves the Antigravity CLI data dir (defaults to `~/.gemini/antigravity-cli`). */
+  getAgyHome?: () => string;
+  /** Override `agy` binary path/name (default `"agy"`). */
+  agyCommand?: string;
+  /** Override fallback poll interval (ms) while watching. */
+  pollIntervalMs?: number;
+  /** Override idle release timeout (ms) for managed ACP runtimes (default 60s). */
+  idleTimeoutMs?: number;
+  /** Override platform for cross-OS mount tests. */
+  platform?: NodeJS.Platform;
+  /** Injectable CLI availability check for tests. */
+  checkCliAvailable?: () => Promise<boolean>;
+  /** Injectable external lock check for tests (`true` = locked by external process). */
+  isPresenceLocked?: (lockPath: string, nativeId: string) => Promise<boolean>;
+  /** Injectable ACP `session/list` metadata loader for tests. */
+  fetchAcpSessionList?: () => Promise<AcpSessionSummary[]>;
+  /** Injectable ACP transport factory for unit tests. */
+  createTransport?: (nativeId: string, cwd: string) => AcpTransport;
+}
+
+interface HistoryEntryMeta {
+  workspace?: string;
+  display?: string;
+  timestampMs: number;
+}
+
+interface AgyNormalizerState {
+  seq: number;
+  pendingToolCallIds: Array<{ callId: string; name: string }>;
+  firstUserText?: string;
+  createdAt?: string;
+  lastStepKind?:
+    | "user"
+    | "planner_tools"
+    | "planner_final"
+    | "generic_running"
+    | "generic_done"
+    | "error";
+}
+
+interface AgySessionTail {
+  nativeId: string;
+  transcriptPath: string;
+  tailer: JsonlTailer;
+  normalizer: AgyNormalizerState;
+  events: UnifiedEvent[];
+  lastMtimeMs: number;
+  polling?: Promise<void>;
+  pendingEmitEvents: boolean;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function truncateTitle(text: string): string {
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= MAX_TITLE_LENGTH) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, MAX_TITLE_LENGTH - 1)}…`;
+}
+
+/**
+ * Strips `<USER_REQUEST>...</USER_REQUEST>` and trailing `<ADDITIONAL_METADATA>`
+ * tags from Antigravity `USER_INPUT` records while preserving raw text if untagged.
+ */
+export function unwrapAgyUserRequest(raw: string): string {
+  const match = USER_REQUEST_BLOCK_PATTERN.exec(raw);
+  if (match) {
+    return match[1].trim();
+  }
+  return raw.replace(ADDITIONAL_METADATA_PATTERN, "").trim();
+}
+
+/**
+ * Parses `<agyHome>/annotations/<id>.pbtxt` (`title:"..."`).
+ */
+export function parseAgyAnnotationTitle(text: string): string | undefined {
+  const match = ANNOTATION_TITLE_PATTERN.exec(text);
+  if (!match) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(`"${match[1]}"`) as string;
+  } catch {
+    return match[1];
+  }
+}
+
+/**
+ * Unwraps Antigravity transcript tool_calls `args` values where strings are
+ * stored as JSON-encoded strings (e.g. `"\"/path/to/file\""`).
+ */
+function unwrapAgyToolArgs(
+  rawArgs: unknown,
+): Record<string, unknown> | undefined {
+  const rec = asRecord(rawArgs);
+  if (!rec) {
+    return undefined;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rec)) {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (
+        (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+        (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]"))
+      ) {
+        try {
+          out[key] = JSON.parse(trimmed);
+          continue;
+        } catch {
+          // Keep original string if not valid JSON.
+        }
+      }
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+export function classifyAgyToolKind(toolName: string): ToolKind {
+  const lower = toolName.toLowerCase();
+  if (
+    lower === "run_command" ||
+    lower === "command_status" ||
+    lower === "send_command_input"
+  ) {
+    return "command";
+  }
+  if (
+    lower === "read_file" ||
+    lower === "view_file" ||
+    lower === "view_file_outline" ||
+    lower === "view_code_item" ||
+    lower === "list_dir"
+  ) {
+    return "file_read";
+  }
+  if (
+    lower === "edit_file" ||
+    lower === "write_file" ||
+    lower === "replace_file_content" ||
+    lower === "multi_replace_file_content"
+  ) {
+    return "file_edit";
+  }
+  if (
+    lower === "grep_search" ||
+    lower === "find_by_name" ||
+    lower === "glob" ||
+    lower === "search_codebase"
+  ) {
+    return "search";
+  }
+  if (
+    lower === "search_web" ||
+    lower === "read_url_content" ||
+    lower === "open_browser_url"
+  ) {
+    return "web";
+  }
+  if (
+    lower === "invoke_subagent" ||
+    lower === "define_subagent" ||
+    lower === "manage_subagents" ||
+    lower === "send_message" ||
+    lower === "run_workflow"
+  ) {
+    return "subagent";
+  }
+  if (lower.startsWith("mcp_")) {
+    return "mcp";
+  }
+  return "other";
+}
+
+function summarizeAgyToolCall(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!args) {
+    return toolName;
+  }
+  const summary =
+    asString(args.toolSummary) ??
+    asString(args.CommandLine) ??
+    asString(args.Path) ??
+    asString(args.AbsolutePath) ??
+    asString(args.query) ??
+    asString(args.Query) ??
+    asString(args.Url) ??
+    asString(args.Role);
+  return summary ? truncateTitle(summary) : toolName;
+}
+
+function createAgyNormalizerState(): AgyNormalizerState {
+  return {
+    seq: 0,
+    pendingToolCallIds: [],
+  };
+}
+
+/**
+ * Normalizes a single line from Antigravity's `transcript.jsonl` into zero or
+ * more `UnifiedEvent` records.
+ */
+export function normalizeAgyTranscriptLine(
+  rawLine: string,
+  state: AgyNormalizerState,
+): UnifiedEvent[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawLine);
+  } catch {
+    return [];
+  }
+  const entry = asRecord(parsed);
+  if (!entry) {
+    return [];
+  }
+  const type = asString(entry.type);
+  if (!type) {
+    return [];
+  }
+  const source = asString(entry.source);
+  const status = asString(entry.status);
+  const ts = asString(entry.created_at) ?? new Date().toISOString();
+  const stepIndex =
+    typeof entry.step_index === "number" ? entry.step_index : state.seq + 1;
+
+  if (!state.createdAt) {
+    state.createdAt = ts;
+  }
+
+  type UnifiedEventInput = UnifiedEvent extends infer E
+    ? E extends UnifiedEvent
+      ? Omit<E, "seq">
+      : never
+    : never;
+
+  const out: UnifiedEvent[] = [];
+  const push = (ev: UnifiedEventInput) => {
+    state.seq += 1;
+    out.push({ ...ev, seq: state.seq } as UnifiedEvent);
+  };
+
+  switch (type) {
+    case "USER_INPUT": {
+      if (source && source !== "USER_EXPLICIT") {
+        break;
+      }
+      const rawContent = typeof entry.content === "string" ? entry.content : "";
+      const text = unwrapAgyUserRequest(rawContent);
+      if (!text) {
+        break;
+      }
+      if (!state.firstUserText) {
+        state.firstUserText = text;
+      }
+      state.pendingToolCallIds = [];
+      state.lastStepKind = "user";
+      push({
+        ts,
+        type: "user_message",
+        id: `agy-user-${stepIndex}`,
+        text,
+      });
+      break;
+    }
+
+    case "PLANNER_RESPONSE": {
+      const rawThinking =
+        typeof entry.thinking === "string" ? entry.thinking.trim() : "";
+      const rawContent =
+        typeof entry.content === "string" ? entry.content.trim() : "";
+      const rawTools = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+
+      if (rawThinking) {
+        push({
+          ts,
+          type: "assistant_thinking",
+          id: `agy-thinking-${stepIndex}`,
+          text: rawThinking,
+        });
+      }
+
+      if (rawContent) {
+        // Tag `commentary` when tool calls accompany this message; leave
+        // `phase` omitted otherwise so TranscriptItem promotes pre-tool prose
+        // into the Work Log and keeps trailing replies as `assistant_final`.
+        const phase: AssistantMessagePhase | undefined =
+          rawTools.length > 0 ? "commentary" : undefined;
+        push({
+          ts,
+          type: "assistant_text",
+          id: `agy-assistant-${stepIndex}`,
+          text: rawContent,
+          ...(phase ? { phase } : {}),
+        });
+      }
+
+      if (rawTools.length > 0) {
+        state.lastStepKind = "planner_tools";
+        for (let idx = 0; idx < rawTools.length; idx++) {
+          const tc = asRecord(rawTools[idx]);
+          const toolName = asString(tc?.name) ?? "tool";
+          const args = unwrapAgyToolArgs(tc?.args);
+          const callId = `agy-step-${stepIndex}-${idx}`;
+          const kind = classifyAgyToolKind(toolName);
+          const summary = summarizeAgyToolCall(toolName, args);
+          push({
+            ts,
+            type: "tool_call",
+            callId,
+            name: toolName,
+            kind,
+            ...(summary ? { summary } : {}),
+            ...(args !== undefined ? { input: args } : {}),
+            status: "running",
+          });
+          state.pendingToolCallIds.push({ callId, name: toolName });
+        }
+      } else if (rawContent) {
+        state.lastStepKind = "planner_final";
+        push({
+          ts,
+          type: "turn_status",
+          status: "idle",
+        });
+      }
+      break;
+    }
+
+    case "GENERIC": {
+      if (source && source !== "MODEL") {
+        break;
+      }
+      // Always pop from FIFO queue: agy appends one permanent GENERIC line per
+      // tool call (including backgrounded `status: "RUNNING"` tasks), never
+      // updating lines in-place.
+      const paired = state.pendingToolCallIds.shift();
+      const callId = paired?.callId ?? `agy-result-${stepIndex}`;
+      const rawContent = typeof entry.content === "string" ? entry.content : "";
+      const cleaned = rawContent
+        .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
+        .trim();
+
+      let exitCode: number | undefined;
+      const exitMatch = COMMAND_EXIT_CODE_PATTERN.exec(cleaned);
+      if (exitMatch) {
+        exitCode = Number(exitMatch[1]);
+      }
+
+      const isError =
+        status === "ERROR" ||
+        status === "CANCELED" ||
+        (exitCode !== undefined && exitCode !== 0);
+
+      state.lastStepKind =
+        status === "RUNNING" ? "generic_running" : "generic_done";
+
+      push({
+        ts,
+        type: "tool_result",
+        callId,
+        output: cleaned,
+        isError,
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      });
+      break;
+    }
+
+    case "ERROR_MESSAGE": {
+      state.lastStepKind = "error";
+      const errText =
+        asString(entry.error) ??
+        (typeof entry.content === "string" ? entry.content.trim() : undefined);
+      push({
+        ts,
+        type: "turn_status",
+        status: "error",
+        ...(errText ? { error: errText } : {}),
+      });
+      break;
+    }
+
+    case "SYSTEM_MESSAGE":
+    case "CHECKPOINT":
+    default:
+      // Skip internal system/compaction messages.
+      break;
+  }
+
+  return out;
+}
+
+/**
+ * Checks whether an `agyHome` path can be driven by `agy acp --stdio` (either
+ * the default `~/.gemini/antigravity-cli` or a valid two-segment relative path
+ * directly under `os.homedir()` matching `--gemini-dir` + `--app-data-dir`).
+ */
+export function resolveAgyHomeCliFlags(
+  agyHome: string,
+  homeDir: string = os.homedir(),
+): { supported: boolean; extraArgs: string[]; isDefault: boolean } {
+  const resolved = path.resolve(agyHome);
+  const defaultHome = path.resolve(
+    path.join(homeDir, ".gemini", "antigravity-cli"),
+  );
+  if (resolved === defaultHome) {
+    return { supported: true, extraArgs: [], isDefault: true };
+  }
+  const rel = path.relative(path.resolve(homeDir), resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return { supported: false, extraArgs: [], isDefault: false };
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  if (parts.length === 2) {
+    return {
+      supported: true,
+      extraArgs: ["--gemini-dir", parts[0], "--app-data-dir", parts[1]],
+      isDefault: false,
+    };
+  }
+  return { supported: false, extraArgs: [], isDefault: false };
+}
+
+function runExecFile(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      command,
+      args,
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) });
+          return;
+        }
+        const rawCode = (err as { code?: unknown }).code;
+        resolve({
+          code: typeof rawCode === "number" ? rawCode : -1,
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? ""),
+        });
+      },
+    );
+  });
+}
+
+function parseAgyConversationsListActiveIds(stdout: string): Set<string> {
+  const active = new Set<string>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    // Format: `<uuid>  <size>  <YYYY-MM-DD HH:MM>  <status>  <title>`
+    const match =
+      /^([A-Za-z0-9._-]{8,})\s+\S+(?:\s+\S+)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(\S+)/.exec(
+        rawLine.trim(),
+      );
+    if (match && match[2].toLowerCase() === "active") {
+      active.add(match[1]);
+    }
+  }
+  return active;
+}
+
+/**
+ * Antigravity CLI (`agy`) driver for Podium:
+ * - Passive live watch via `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl`
+ * - Plain-text metadata (`annotations/<id>.pbtxt`, `history.jsonl`, optional cached ACP `session/list`)
+ * - Non-blocking presence lock detection (`presence/<id>.lock` via `flock -n` or `agy conversations list`)
+ * - Managed control (prompts, inline ACP approvals, cancel) via `agy acp --stdio`
+ */
+export class AgyDriver implements AgentDriver {
+  readonly id = "antigravity" as const;
+
+  private readonly getAgyHome: () => string;
+  private readonly agyCommand: string;
+  private readonly pollIntervalMs: number;
+  private readonly platform: NodeJS.Platform;
+  private readonly checkCliAvailableFn: () => Promise<boolean>;
+  private readonly isPresenceLockedOverride?: (
+    lockPath: string,
+    nativeId: string,
+  ) => Promise<boolean>;
+  private readonly fetchAcpSessionListOverride?: () => Promise<
+    AcpSessionSummary[]
+  >;
+  private readonly createTransportFn?: (
+    nativeId: string,
+    cwd: string,
+  ) => AcpTransport;
+  private readonly managed: AcpManagedSessionController;
+
+  private readonly activeTails = new Map<string, AgySessionTail>();
+  private readonly viewedNativeIds = new Set<string>();
+  private readonly lastEmittedState = new Map<string, string>();
+  private readonly lockProbeCache = new Map<
+    string,
+    { locked: boolean; checkedAt: number }
+  >();
+
+  private cliAvailableCache?: { value: boolean; checkedAt: number };
+  private flockAvailableCache?: boolean;
+  private historyCache?: {
+    mtimeMs: number;
+    size: number;
+    byId: Map<string, HistoryEntryMeta>;
+  };
+  private acpListCache?: {
+    fetchedAt: number;
+    byId: Map<string, AcpSessionSummary>;
+  };
+  private acpListFailedAt = 0;
+  private acpListInFlight?: Promise<Map<string, AcpSessionSummary>>;
+  private activeIdsFallbackCache?: {
+    fetchedAt: number;
+    activeIds: Set<string>;
+  };
+  private activeIdsFallbackInFlight?: Promise<Set<string>>;
+
+  private watching = false;
+  private onSessionCb?: (delta: SessionDelta) => void;
+  private onEventCb?: (nativeId: string, event: SessionStreamEvent) => void;
+  private dirWatcher?: fs.FSWatcher;
+  private pollTimer?: NodeJS.Timeout;
+  private rescanInFlight?: Promise<void>;
+
+  constructor(options: AgyDriverOptions = {}) {
+    this.getAgyHome =
+      options.getAgyHome ??
+      (() => path.join(os.homedir(), ".gemini", "antigravity-cli"));
+    this.agyCommand = options.agyCommand ?? "agy";
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.platform = options.platform ?? process.platform;
+    this.checkCliAvailableFn =
+      options.checkCliAvailable ??
+      (() => isCliAvailable(this.agyCommand, this.platform));
+    this.isPresenceLockedOverride = options.isPresenceLocked;
+    this.fetchAcpSessionListOverride = options.fetchAcpSessionList;
+    this.createTransportFn = options.createTransport;
+
+    this.managed = new AcpManagedSessionController({
+      agentId: "antigravity",
+      displayName: "Antigravity",
+      busyLockReason: BUSY_LOCK_REASON,
+      idleTimeoutMs: options.idleTimeoutMs,
+      createClient: (nativeId, cwd, callbacks) =>
+        this.createAcpClient(nativeId, cwd, callbacks),
+      assertNotExternallyLocked: async (nativeId) => {
+        const locked = await this.checkPresenceLocked(nativeId, true);
+        if (locked) {
+          void this.emitSessionUpdate(nativeId);
+          throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+        }
+      },
+      onPollDisk: async (nativeId) => {
+        await this.pollSessionTail(nativeId, true);
+      },
+      onSessionChanged: async (nativeId) => {
+        await this.emitSessionUpdate(nativeId);
+      },
+      onStreamEvent: (nativeId, event) => {
+        this.onEventCb?.(nativeId, event);
+      },
+    });
+  }
+
+  setOnPendingInteractionsChanged(cb: (() => void) | undefined): void {
+    this.managed.setOnPendingInteractionsChanged(cb);
+  }
+
+  async probe(): Promise<AgentInfo> {
+    const agyHome = this.getAgyHome();
+    const brainDir = path.join(agyHome, "brain");
+    const crossOs = isCrossOsMount(agyHome, this.platform);
+    const cliAvailable = await this.isCliAvailableCached(true);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+
+    const warnings: string[] = [];
+    let storageReadable = false;
+    let sessionCount = 0;
+
+    try {
+      const st = await fsPromises.stat(brainDir);
+      if (st.isDirectory()) {
+        storageReadable = true;
+        const dirs = await this.discoverBrainSessions();
+        let validCount = 0;
+        for (const dir of dirs) {
+          if (await this.buildSessionSnapshot(dir.nativeId, false)) {
+            validCount++;
+          }
+        }
+        sessionCount = validCount;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        warnings.push(
+          `Unable to read Antigravity storage (${brainDir}): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+
+    if (crossOs) {
+      warnings.push(CROSS_OS_MOUNT_WARNING);
+    } else if (!cliAvailable && storageReadable) {
+      warnings.push(CLI_MISSING_REASON);
+    } else if (
+      !homeFlags.supported &&
+      !this.createTransportFn &&
+      storageReadable
+    ) {
+      warnings.push(CUSTOM_HOME_WATCH_ONLY_WARNING);
+    }
+
+    const canControl =
+      cliAvailable &&
+      !crossOs &&
+      (homeFlags.supported || Boolean(this.createTransportFn));
+
+    return {
+      id: this.id,
+      displayName: "Antigravity",
+      installed: cliAvailable || storageReadable,
+      storagePath: brainDir,
+      storageReadable,
+      sessionCount,
+      capabilities: canControl
+        ? { ...DISCOVERED_AGY_CAPABILITIES }
+        : { ...READ_ONLY_AGY_CAPABILITIES },
+      warnings,
+    };
+  }
+
+  async listSessions(limit = 50): Promise<UnifiedSession[]> {
+    const boundedLimit = Math.max(1, Math.min(limit, 500));
+    const discovered = await this.discoverBrainSessions();
+    // Over-fetch slightly so filtering out internal subagent conversations
+    // (which have no explicit user prompt) still fills `limit` main sessions.
+    const scanCap = Math.min(discovered.length, boundedLimit * 2 + 20);
+    const candidates = discovered.slice(0, scanCap);
+
+    // Pre-probe presence locks with bounded concurrency.
+    await this.probePresenceLocksBatch(
+      candidates.map((c) => c.nativeId),
+      false,
+    );
+
+    const historyMap = await this.readHistoryIndex();
+    const missingCwd = candidates.some(
+      (c) => !historyMap.get(c.nativeId)?.workspace,
+    );
+    if (missingCwd) {
+      await this.getAcpListMetadata(false);
+    }
+
+    const sessions: UnifiedSession[] = [];
+    for (const item of candidates) {
+      if (sessions.length >= boundedLimit) {
+        break;
+      }
+      const session = await this.buildSessionSnapshot(item.nativeId, false);
+      if (session) {
+        sessions.push(session);
+      }
+    }
+
+    return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    return this.buildSessionSnapshot(nativeId, true);
+  }
+
+  async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
+    if (!isSafeNativeId(nativeId)) {
+      return [];
+    }
+    const tail = await this.ensureTail(nativeId);
+    if (!tail) {
+      return [];
+    }
+    await this.pollTail(tail, false);
+    return afterSeq > 0
+      ? tail.events.filter((e) => e.seq > afterSeq)
+      : [...tail.events];
+  }
+
+  getPendingInteractions(nativeId: string): PendingInteraction[] {
+    return this.managed.getPendingInteractions(nativeId);
+  }
+
+  hasPendingInteractions(): boolean {
+    return this.managed.hasPendingInteractions();
+  }
+
+  async sendMessage(
+    nativeId: string,
+    input: SendMessageInput,
+  ): Promise<SendMessageResult> {
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const agyHome = this.getAgyHome();
+    if (isCrossOsMount(agyHome, this.platform)) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    if (!this.createTransportFn && !homeFlags.supported) {
+      throw new AgentControlError(
+        "unsupported",
+        CUSTOM_HOME_WATCH_ONLY_WARNING,
+      );
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    let session = await this.buildSessionSnapshot(nativeId, true);
+    if (!session) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    // If cwd was still missing from disk metadata, perform one fresh ACP
+    // `session/list` hydration before giving up with 503.
+    if (!session.cwd) {
+      await this.getAcpListMetadata(true);
+      session = await this.buildSessionSnapshot(nativeId, true);
+      if (!session) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+    }
+
+    await this.ensureTail(nativeId);
+    return this.managed.sendMessage(nativeId, session.cwd, input);
+  }
+
+  async interruptTurn(nativeId: string): Promise<void> {
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    return this.managed.interruptTurn(nativeId);
+  }
+
+  async respondInteraction(
+    nativeId: string,
+    requestId: string,
+    reply: InteractionReply,
+  ): Promise<void> {
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    return this.managed.respondInteraction(nativeId, requestId, reply);
+  }
+
+  watchSession(nativeId: string): void {
+    if (!isSafeNativeId(nativeId)) {
+      return;
+    }
+    this.viewedNativeIds.add(nativeId);
+    if (this.watching) {
+      void this.ensureTail(nativeId).then((tail) => {
+        if (tail) {
+          void this.pollTail(tail, true);
+        }
+      });
+    }
+  }
+
+  unwatchSession(nativeId: string): void {
+    this.viewedNativeIds.delete(nativeId);
+    this.pruneInactiveTails();
+  }
+
+  startWatching(
+    onSession: (delta: SessionDelta) => void,
+    onEvent: (nativeId: string, streamEvent: SessionStreamEvent) => void,
+  ): void {
+    this.onSessionCb = onSession;
+    this.onEventCb = onEvent;
+    if (this.watching) {
+      return;
+    }
+    this.watching = true;
+
+    const brainDir = path.join(this.getAgyHome(), "brain");
+    try {
+      if (fs.existsSync(brainDir)) {
+        this.dirWatcher = fs.watch(brainDir, () => {
+          void this.triggerRescan();
+        });
+        this.dirWatcher.on("error", (err) => {
+          logger.debug("AgyDriver directory watcher error:", err);
+        });
+      }
+    } catch (err) {
+      logger.debug("AgyDriver failed to watch brain dir:", err);
+    }
+
+    void this.triggerRescan();
+    this.pollTimer = setInterval(() => {
+      void this.triggerRescan();
+    }, this.pollIntervalMs);
+    this.pollTimer.unref();
+  }
+
+  stopWatching(): void {
+    this.watching = false;
+    if (this.dirWatcher) {
+      this.dirWatcher.close();
+      this.dirWatcher = undefined;
+    }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    this.activeTails.clear();
+    this.lastEmittedState.clear();
+  }
+
+  dispose(): void {
+    this.managed.dispose();
+    this.stopWatching();
+  }
+
+  private createAcpClient(
+    nativeId: string,
+    cwd: string,
+    callbacks: Pick<
+      AcpClientOptions,
+      | "onPermissionRequest"
+      | "onSessionUpdate"
+      | "onVendorNotification"
+      | "onClose"
+    >,
+  ): AcpClient {
+    if (this.createTransportFn) {
+      return new AcpClient({
+        label: "antigravity",
+        transport: this.createTransportFn(nativeId, cwd),
+        ...callbacks,
+      });
+    }
+    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    const args = ["acp", "--stdio", ...homeFlags.extraArgs];
+    const spawnSpec = buildCliSpawnSpec(this.agyCommand, args, {
+      cwd,
+      platform: this.platform,
+    });
+    return new AcpClient({
+      label: "antigravity",
+      spawnSpec,
+      ...callbacks,
+    });
+  }
+
+  private async isCliAvailableCached(force = false): Promise<boolean> {
+    const now = Date.now();
+    if (
+      !force &&
+      this.cliAvailableCache &&
+      now - this.cliAvailableCache.checkedAt < CLI_CHECK_CACHE_MS
+    ) {
+      return this.cliAvailableCache.value;
+    }
+    const value = await this.checkCliAvailableFn().catch(() => false);
+    this.cliAvailableCache = { value, checkedAt: now };
+    return value;
+  }
+
+  private getTranscriptPath(nativeId: string): string {
+    return path.join(
+      this.getAgyHome(),
+      "brain",
+      nativeId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+  }
+
+  private async discoverBrainSessions(): Promise<
+    Array<{ nativeId: string; transcriptPath: string; mtimeMs: number }>
+  > {
+    const agyHome = this.getAgyHome();
+    const brainDir = path.join(agyHome, "brain");
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(brainDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    // If `conversations/` exists with `.db` files, filter out ephemeral
+    // subagent brain folders that have neither a conversation DB nor a presence
+    // lock nor a history entry.
+    const knownMainIds = await this.collectMainConversationIds(agyHome);
+
+    const found: Array<{
+      nativeId: string;
+      transcriptPath: string;
+      mtimeMs: number;
+    }> = [];
+
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || !isSafeNativeId(entry.name)) {
+        continue;
+      }
+      if (!entry.isDirectory() || entry.isSymbolicLink()) {
+        continue;
+      }
+      if (knownMainIds && !knownMainIds.has(entry.name)) {
+        continue;
+      }
+      const transcriptPath = this.getTranscriptPath(entry.name);
+      try {
+        const st = await fsPromises.lstat(transcriptPath);
+        if (!st.isFile() || st.isSymbolicLink()) {
+          continue;
+        }
+        found.push({
+          nativeId: entry.name,
+          transcriptPath,
+          mtimeMs: st.mtimeMs,
+        });
+      } catch {
+        // Ignore brain dirs without a transcript.jsonl.
+      }
+    }
+
+    found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return found;
+  }
+
+  private async collectMainConversationIds(
+    agyHome: string,
+  ): Promise<Set<string> | undefined> {
+    const convDir = path.join(agyHome, "conversations");
+    let names: string[];
+    try {
+      names = await fsPromises.readdir(convDir);
+    } catch {
+      return undefined;
+    }
+    const ids = new Set<string>();
+    for (const name of names) {
+      if (name.endsWith(".db")) {
+        ids.add(name.slice(0, -3));
+      }
+    }
+    if (ids.size === 0) {
+      return undefined;
+    }
+    try {
+      for (const lockName of await fsPromises.readdir(
+        path.join(agyHome, "presence"),
+      )) {
+        if (lockName.endsWith(".lock")) {
+          ids.add(lockName.slice(0, -5));
+        }
+      }
+    } catch {
+      // Optional presence dir.
+    }
+    const history = await this.readHistoryIndex();
+    for (const id of history.keys()) {
+      ids.add(id);
+    }
+    return ids;
+  }
+
+  private async readHistoryIndex(): Promise<Map<string, HistoryEntryMeta>> {
+    const historyPath = path.join(this.getAgyHome(), "history.jsonl");
+    let st: fs.Stats;
+    try {
+      st = await fsPromises.lstat(historyPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return new Map();
+      }
+    } catch {
+      return new Map();
+    }
+
+    if (
+      this.historyCache &&
+      this.historyCache.mtimeMs === st.mtimeMs &&
+      this.historyCache.size === st.size
+    ) {
+      return this.historyCache.byId;
+    }
+
+    const byId = new Map<string, HistoryEntryMeta>();
+    try {
+      const content = await fsPromises.readFile(historyPath, "utf8");
+      for (const rawLine of content.split(/\r?\n/)) {
+        if (!rawLine.trim()) {
+          continue;
+        }
+        try {
+          const rec = asRecord(JSON.parse(rawLine));
+          const id = asString(rec?.conversationId);
+          if (!id) {
+            continue;
+          }
+          const workspace = asString(rec?.workspace);
+          const display = asString(rec?.display);
+          const ts = typeof rec?.timestamp === "number" ? rec.timestamp : 0;
+          const prev = byId.get(id);
+          byId.set(id, {
+            workspace: workspace ?? prev?.workspace,
+            display: display ?? prev?.display,
+            timestampMs: Math.max(prev?.timestampMs ?? 0, ts),
+          });
+        } catch {
+          // Ignore malformed history line.
+        }
+      }
+    } catch {
+      return new Map();
+    }
+
+    this.historyCache = { mtimeMs: st.mtimeMs, size: st.size, byId };
+    return byId;
+  }
+
+  private async readAnnotationTitle(
+    nativeId: string,
+  ): Promise<string | undefined> {
+    const annPath = path.join(
+      this.getAgyHome(),
+      "annotations",
+      `${nativeId}.pbtxt`,
+    );
+    try {
+      const st = await fsPromises.lstat(annPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return undefined;
+      }
+      const raw = await fsPromises.readFile(annPath, "utf8");
+      return parseAgyAnnotationTitle(raw);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async getAcpListMetadata(
+    force: boolean,
+  ): Promise<Map<string, AcpSessionSummary>> {
+    const now = Date.now();
+    if (
+      !force &&
+      this.acpListCache &&
+      now - this.acpListCache.fetchedAt < ACP_LIST_CACHE_MS
+    ) {
+      return this.acpListCache.byId;
+    }
+    if (!force && now - this.acpListFailedAt < ACP_LIST_FAILURE_BACKOFF_MS) {
+      return this.acpListCache?.byId ?? new Map();
+    }
+    if (this.acpListInFlight) {
+      return this.acpListInFlight;
+    }
+
+    // Never spawn `agy acp --stdio` for discovery metadata when `agyHome` is
+    // overridden to any non-default directory (unless a test injected a loader).
+    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    if (!this.fetchAcpSessionListOverride && !homeFlags.isDefault) {
+      return this.acpListCache?.byId ?? new Map();
+    }
+    if (
+      !this.fetchAcpSessionListOverride &&
+      !(await this.isCliAvailableCached())
+    ) {
+      return this.acpListCache?.byId ?? new Map();
+    }
+
+    const run = async (): Promise<Map<string, AcpSessionSummary>> => {
+      try {
+        const list = this.fetchAcpSessionListOverride
+          ? await this.fetchAcpSessionListOverride()
+          : await this.fetchAcpSessionListViaCli(homeFlags.extraArgs);
+        const byId = new Map<string, AcpSessionSummary>();
+        for (const item of list) {
+          byId.set(item.sessionId, item);
+        }
+        this.acpListCache = { fetchedAt: Date.now(), byId };
+        return byId;
+      } catch (err) {
+        this.acpListFailedAt = Date.now();
+        logger.debug("AgyDriver ACP session/list metadata lookup failed:", err);
+        return this.acpListCache?.byId ?? new Map();
+      }
+    };
+
+    this.acpListInFlight = run().finally(() => {
+      this.acpListInFlight = undefined;
+    });
+    return this.acpListInFlight;
+  }
+
+  private async fetchAcpSessionListViaCli(
+    extraArgs: string[],
+  ): Promise<AcpSessionSummary[]> {
+    const spawnSpec = buildCliSpawnSpec(
+      this.agyCommand,
+      ["acp", "--stdio", ...extraArgs],
+      { cwd: os.homedir(), platform: this.platform },
+    );
+    const client = new AcpClient({
+      label: "antigravity:list",
+      spawnSpec,
+      controlTimeoutMs: 10_000,
+    });
+    try {
+      await client.initialize();
+      return await client.listSessions(10_000);
+    } finally {
+      client.close();
+    }
+  }
+
+  private async probePresenceLocksBatch(
+    nativeIds: string[],
+    fresh: boolean,
+  ): Promise<void> {
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < nativeIds.length) {
+        const nativeId = nativeIds[cursor++];
+        await this.checkPresenceLocked(nativeId, fresh);
+      }
+    };
+    const count = Math.min(LOCK_PROBE_CONCURRENCY, nativeIds.length);
+    await Promise.all(Array.from({ length: count }, () => worker()));
+  }
+
+  private async checkPresenceLocked(
+    nativeId: string,
+    fresh: boolean,
+  ): Promise<boolean> {
+    const now = Date.now();
+    if (!fresh) {
+      const cached = this.lockProbeCache.get(nativeId);
+      if (cached && now - cached.checkedAt < LOCK_PROBE_CACHE_MS) {
+        return cached.locked;
+      }
+    }
+
+    const lockPath = path.join(
+      this.getAgyHome(),
+      "presence",
+      `${nativeId}.lock`,
+    );
+
+    if (this.isPresenceLockedOverride) {
+      const locked = await this.isPresenceLockedOverride(
+        lockPath,
+        nativeId,
+      ).catch(() => false);
+      this.lockProbeCache.set(nativeId, { locked, checkedAt: Date.now() });
+      return locked;
+    }
+
+    let lockExists = false;
+    try {
+      const st = await fsPromises.lstat(lockPath);
+      lockExists = st.isFile() && !st.isSymbolicLink();
+    } catch {
+      lockExists = false;
+    }
+
+    if (!lockExists) {
+      this.lockProbeCache.set(nativeId, {
+        locked: false,
+        checkedAt: Date.now(),
+      });
+      return false;
+    }
+
+    // Prefer non-blocking `flock -n <lockPath> true` on POSIX when available.
+    if (this.platform !== "win32") {
+      if (this.flockAvailableCache === undefined) {
+        this.flockAvailableCache = await isCliAvailable(
+          "flock",
+          this.platform,
+        ).catch(() => false);
+      }
+      if (this.flockAvailableCache) {
+        const res = await runExecFile(
+          "flock",
+          ["-n", lockPath, "true"],
+          LOCK_PROBE_TIMEOUT_MS,
+        );
+        const locked = res.code === 1;
+        this.lockProbeCache.set(nativeId, { locked, checkedAt: Date.now() });
+        return locked;
+      }
+    }
+
+    // Fallback when `flock` binary is unavailable (e.g. macOS without GNU flock / Windows):
+    // query `agy conversations list --limit 0` (throttled & single-flight) if default home.
+    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    if (homeFlags.isDefault && (await this.isCliAvailableCached())) {
+      const activeIds = await this.getActiveIdsViaConversationsList(fresh);
+      const locked = activeIds.has(nativeId);
+      this.lockProbeCache.set(nativeId, { locked, checkedAt: Date.now() });
+      return locked;
+    }
+
+    this.lockProbeCache.set(nativeId, { locked: false, checkedAt: Date.now() });
+    return false;
+  }
+
+  private async getActiveIdsViaConversationsList(
+    fresh: boolean,
+  ): Promise<Set<string>> {
+    const now = Date.now();
+    if (
+      !fresh &&
+      this.activeIdsFallbackCache &&
+      now - this.activeIdsFallbackCache.fetchedAt < CONVERSATIONS_LIST_CACHE_MS
+    ) {
+      return this.activeIdsFallbackCache.activeIds;
+    }
+    if (this.activeIdsFallbackInFlight) {
+      return this.activeIdsFallbackInFlight;
+    }
+    const run = async (): Promise<Set<string>> => {
+      const res = await runExecFile(
+        this.agyCommand,
+        ["conversations", "list", "--limit", "0"],
+        CONVERSATIONS_LIST_TIMEOUT_MS,
+      );
+      const activeIds =
+        res.code === 0
+          ? parseAgyConversationsListActiveIds(res.stdout)
+          : new Set<string>();
+      this.activeIdsFallbackCache = { fetchedAt: Date.now(), activeIds };
+      return activeIds;
+    };
+    this.activeIdsFallbackInFlight = run().finally(() => {
+      this.activeIdsFallbackInFlight = undefined;
+    });
+    return this.activeIdsFallbackInFlight;
+  }
+
+  private async ensureTail(
+    nativeId: string,
+  ): Promise<AgySessionTail | undefined> {
+    const existing = this.activeTails.get(nativeId);
+    if (existing) {
+      return existing;
+    }
+    const transcriptPath = this.getTranscriptPath(nativeId);
+    try {
+      const st = await fsPromises.lstat(transcriptPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return undefined;
+      }
+    } catch {
+      return undefined;
+    }
+
+    const tail: AgySessionTail = {
+      nativeId,
+      transcriptPath,
+      tailer: new JsonlTailer(transcriptPath),
+      normalizer: createAgyNormalizerState(),
+      events: [],
+      lastMtimeMs: 0,
+      pendingEmitEvents: false,
+    };
+    this.activeTails.set(nativeId, tail);
+    return tail;
+  }
+
+  private async pollSessionTail(
+    nativeId: string,
+    emitEvents: boolean,
+  ): Promise<void> {
+    const tail = await this.ensureTail(nativeId);
+    if (!tail) {
+      return;
+    }
+    await this.pollTail(tail, emitEvents);
+  }
+
+  private async pollTail(
+    tail: AgySessionTail,
+    emitEvents: boolean,
+  ): Promise<boolean> {
+    if (emitEvents) {
+      tail.pendingEmitEvents = true;
+    }
+    if (tail.polling) {
+      await tail.polling;
+      return false;
+    }
+    let changed = false;
+    const run = async () => {
+      const result = await tail.tailer.readNewLines();
+      const shouldEmit =
+        emitEvents ||
+        tail.pendingEmitEvents ||
+        this.viewedNativeIds.has(tail.nativeId);
+      tail.pendingEmitEvents = false;
+      if (result.truncated) {
+        tail.events = [];
+        tail.normalizer = createAgyNormalizerState();
+        changed = true;
+        if (shouldEmit) {
+          this.onEventCb?.(tail.nativeId, { kind: "reset" });
+        }
+      }
+      if (result.mtimeMs > 0) {
+        tail.lastMtimeMs = result.mtimeMs;
+      }
+      for (const line of result.lines) {
+        const normalized = normalizeAgyTranscriptLine(line, tail.normalizer);
+        for (const ev of normalized) {
+          tail.events.push(ev);
+          changed = true;
+          if (shouldEmit) {
+            this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
+          }
+        }
+      }
+    };
+    tail.polling = run().finally(() => {
+      tail.polling = undefined;
+    });
+    await tail.polling;
+    return changed;
+  }
+
+  private async buildSessionSnapshot(
+    nativeId: string,
+    freshLockCheck: boolean,
+  ): Promise<UnifiedSession | undefined> {
+    const tail = await this.ensureTail(nativeId);
+    if (!tail) {
+      return undefined;
+    }
+    await this.pollTail(tail, false);
+
+    const [annotationTitle, historyIndex] = await Promise.all([
+      this.readAnnotationTitle(nativeId),
+      this.readHistoryIndex(),
+    ]);
+    const histMeta = historyIndex.get(nativeId);
+    const acpMeta = this.acpListCache?.byId.get(nativeId);
+
+    // Filter out internal subagent conversations (whose transcripts start with
+    // SYSTEM_MESSAGE and have no USER_EXPLICIT prompt, annotation, history, or ACP entry).
+    const isUserSession =
+      Boolean(tail.normalizer.firstUserText) ||
+      Boolean(annotationTitle) ||
+      Boolean(histMeta) ||
+      Boolean(acpMeta) ||
+      this.managed.hasRuntime(nativeId);
+    if (!isUserSession) {
+      return undefined;
+    }
+
+    const agyHome = this.getAgyHome();
+    const crossOs = isCrossOsMount(agyHome, this.platform);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const cliAvailable =
+      Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
+    const runtime = this.managed.getRuntime(nativeId);
+    const pendingInteractions = this.managed.getPendingInteractions(nativeId);
+    const externallyLocked = runtime
+      ? false
+      : await this.checkPresenceLocked(nativeId, freshLockCheck);
+
+    const controlMode: SessionControlMode = runtime ? "managed" : "discovered";
+
+    let status: SessionStatus;
+    if (runtime) {
+      status =
+        pendingInteractions.length > 0 ? "waiting_approval" : runtime.status;
+    } else if (externallyLocked) {
+      const k = tail.normalizer.lastStepKind;
+      if (k === "user" || k === "planner_tools" || k === "generic_running") {
+        status = "running";
+      } else if (k === "error") {
+        status = "error";
+      } else {
+        status = "idle";
+      }
+    } else {
+      status = tail.normalizer.lastStepKind === "error" ? "error" : "idle";
+    }
+
+    let lockState: SessionLockState | undefined;
+    let lockReason: string | undefined;
+    let capabilities: AgentCapabilities;
+
+    if (runtime) {
+      lockState = "available";
+      capabilities = { ...MANAGED_AGY_CAPABILITIES };
+    } else if (crossOs) {
+      capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
+      lockReason = CROSS_OS_MOUNT_WARNING;
+    } else if (!cliAvailable) {
+      capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
+      lockReason = CLI_MISSING_REASON;
+    } else if (!homeFlags.supported && !this.createTransportFn) {
+      capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
+      lockReason = CUSTOM_HOME_WATCH_ONLY_WARNING;
+    } else if (externallyLocked) {
+      lockState = "busy";
+      lockReason = BUSY_LOCK_REASON;
+      capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
+    } else {
+      lockState = "available";
+      capabilities = { ...DISCOVERED_AGY_CAPABILITIES };
+    }
+
+    const title = truncateTitle(
+      annotationTitle ||
+        acpMeta?.title ||
+        histMeta?.display ||
+        tail.normalizer.firstUserText ||
+        `Antigravity session ${nativeId.slice(0, 8)}`,
+    );
+    const cwd = histMeta?.workspace ?? acpMeta?.cwd ?? "";
+
+    const createdAt =
+      tail.normalizer.createdAt ??
+      new Date(tail.lastMtimeMs || Date.now()).toISOString();
+
+    const acpUpdatedMs = acpMeta?.updatedAt
+      ? Date.parse(acpMeta.updatedAt)
+      : NaN;
+    const latestMs = Math.max(
+      tail.lastMtimeMs,
+      histMeta?.timestampMs ?? 0,
+      Number.isNaN(acpUpdatedMs) ? 0 : acpUpdatedMs,
+    );
+    const updatedAt =
+      latestMs > 0 ? new Date(latestMs).toISOString() : createdAt;
+
+    return {
+      id: makeSessionId(this.id, nativeId),
+      agentId: this.id,
+      nativeId,
+      title,
+      cwd,
+      source: "cli",
+      controlMode,
+      status,
+      capabilities,
+      ...(lockState ? { lockState } : {}),
+      ...(lockReason ? { lockReason } : {}),
+      ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
+      createdAt,
+      updatedAt,
+    };
+  }
+
+  private async emitSessionUpdate(nativeId: string): Promise<void> {
+    if (!this.watching || !this.onSessionCb) {
+      return;
+    }
+    const session = await this.buildSessionSnapshot(nativeId, false);
+    if (!session) {
+      return;
+    }
+    const fingerprint = JSON.stringify([
+      session.title,
+      session.status,
+      session.controlMode,
+      session.lockState,
+      session.updatedAt,
+      session.pendingInteractions?.map((p) => p.requestId),
+    ]);
+    if (this.lastEmittedState.get(nativeId) === fingerprint) {
+      return;
+    }
+    this.lastEmittedState.set(nativeId, fingerprint);
+    this.onSessionCb({
+      type: "session_upsert",
+      sessionId: session.id,
+      session,
+    });
+  }
+
+  private async triggerRescan(): Promise<void> {
+    if (!this.watching) {
+      return;
+    }
+    if (this.rescanInFlight) {
+      return this.rescanInFlight;
+    }
+    const run = async () => {
+      const dirs = await this.discoverBrainSessions();
+      const hotIds = new Set<string>(
+        dirs.slice(0, MAX_HOT_TAILS).map((d) => d.nativeId),
+      );
+      for (const viewed of this.viewedNativeIds) {
+        hotIds.add(viewed);
+      }
+      await this.probePresenceLocksBatch(Array.from(hotIds), false);
+      for (const nativeId of hotIds) {
+        if (!this.watching) {
+          break;
+        }
+        const tail = await this.ensureTail(nativeId);
+        if (!tail) {
+          continue;
+        }
+        await this.pollTail(tail, true);
+        await this.emitSessionUpdate(nativeId);
+      }
+      this.pruneInactiveTails(hotIds);
+    };
+    this.rescanInFlight = run().finally(() => {
+      this.rescanInFlight = undefined;
+    });
+    return this.rescanInFlight;
+  }
+
+  private pruneInactiveTails(keepIds?: Set<string>): void {
+    if (this.activeTails.size <= MAX_HOT_TAILS) {
+      return;
+    }
+    const entries = Array.from(this.activeTails.values()).sort(
+      (a, b) => b.lastMtimeMs - a.lastMtimeMs,
+    );
+    let keptHot = 0;
+    for (const tail of entries) {
+      if (
+        this.viewedNativeIds.has(tail.nativeId) ||
+        this.managed.hasRuntime(tail.nativeId) ||
+        keepIds?.has(tail.nativeId)
+      ) {
+        continue;
+      }
+      if (keptHot < MAX_HOT_TAILS) {
+        keptHot += 1;
+        continue;
+      }
+      this.activeTails.delete(tail.nativeId);
+    }
+  }
+}

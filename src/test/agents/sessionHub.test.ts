@@ -3,6 +3,7 @@ import * as assert from "assert";
 import type { AgentDriver } from "../../agents/driver";
 import { SessionHub } from "../../agents/sessionHub";
 import type {
+  AgentId,
   AgentInfo,
   SessionDelta,
   SessionStreamEvent,
@@ -10,19 +11,20 @@ import type {
   UnifiedSession,
 } from "../../agents/types";
 
-function createFakeDriver() {
+function createFakeDriver(agentId: AgentId = "codex", nativeId = "s1") {
   let startCount = 0;
   let stopCount = 0;
   const watchedSessions = new Set<string>();
   let onSessionCb: ((delta: SessionDelta) => void) | undefined;
   let onEventCb:
     ((nativeId: string, event: SessionStreamEvent) => void) | undefined;
+  let onPendingCb: (() => void) | undefined;
 
   const session: UnifiedSession = {
-    id: "codex:s1",
-    agentId: "codex",
-    nativeId: "s1",
-    title: "Test Session",
+    id: `${agentId}:${nativeId}`,
+    agentId,
+    nativeId,
+    title: `Test Session (${agentId})`,
     cwd: "/repo",
     source: "cli",
     controlMode: "discovered",
@@ -58,11 +60,11 @@ function createFakeDriver() {
   ];
 
   const driver: AgentDriver = {
-    id: "codex",
+    id: agentId,
     async probe(): Promise<AgentInfo> {
       return {
-        id: "codex",
-        displayName: "Codex",
+        id: agentId,
+        displayName: agentId,
         installed: true,
         storageReadable: true,
         sessionCount: 1,
@@ -73,20 +75,23 @@ function createFakeDriver() {
     async listSessions() {
       return [session];
     },
-    async getSession(nativeId: string) {
-      return nativeId === "s1" ? session : undefined;
+    async getSession(id: string) {
+      return id === nativeId ? session : undefined;
     },
-    async getEvents(nativeId: string, afterSeq = 0) {
-      if (nativeId !== "s1") {
+    async getEvents(id: string, afterSeq = 0) {
+      if (id !== nativeId) {
         return [];
       }
       return events.filter((e) => e.seq > afterSeq);
     },
-    watchSession(nativeId: string) {
-      watchedSessions.add(nativeId);
+    setOnPendingInteractionsChanged(cb) {
+      onPendingCb = cb;
     },
-    unwatchSession(nativeId: string) {
-      watchedSessions.delete(nativeId);
+    watchSession(id: string) {
+      watchedSessions.add(id);
+    },
+    unwatchSession(id: string) {
+      watchedSessions.delete(id);
     },
     startWatching(onSession, onEvent) {
       startCount++;
@@ -112,8 +117,11 @@ function createFakeDriver() {
     emitSession(delta: SessionDelta) {
       onSessionCb?.(delta);
     },
-    emitEvent(nativeId: string, ev: SessionStreamEvent) {
-      onEventCb?.(nativeId, ev);
+    emitEvent(id: string, ev: SessionStreamEvent) {
+      onEventCb?.(id, ev);
+    },
+    notifyPendingChanged() {
+      onPendingCb?.();
     },
   };
 }
@@ -188,5 +196,32 @@ suite("SessionHub Test Suite", () => {
       hub.subscribeSession("invalid-id", () => {}),
       undefined,
     );
+  });
+
+  test("routes copilot and antigravity session IDs and wires generic pending-interaction callbacks", async () => {
+    const copilot = createFakeDriver("copilot", "cp-1");
+    const agy = createFakeDriver("antigravity", "agy-1");
+    const hub = new SessionHub([copilot.driver, agy.driver], {
+      idleGraceMs: 25,
+    });
+
+    const agents = await hub.probeAgents();
+    assert.deepStrictEqual(
+      agents.map((a) => a.id),
+      ["copilot", "antigravity"],
+    );
+
+    const cpSession = await hub.getSession("copilot:cp-1");
+    const agySession = await hub.getSession("antigravity:agy-1");
+    assert.strictEqual(cpSession?.agentId, "copilot");
+    assert.strictEqual(agySession?.agentId, "antigravity");
+
+    const filtered = await hub.listSessions({ agentId: "antigravity" });
+    assert.strictEqual(filtered.length, 1);
+    assert.strictEqual(filtered[0].id, "antigravity:agy-1");
+
+    // Calling notifyPendingChanged should not throw even without active watchers.
+    copilot.notifyPendingChanged();
+    agy.notifyPendingChanged();
   });
 });

@@ -1,4 +1,5 @@
-export type AgentId = "codex" | "claude" | "copilot";
+export const AGENT_IDS = ["codex", "claude", "copilot", "antigravity"] as const;
+export type AgentId = (typeof AGENT_IDS)[number];
 
 export interface AgentCapabilities {
   discoverSessions: boolean;
@@ -262,8 +263,8 @@ export function parseSessionId(
   }
   const agentId = sessionId.slice(0, sep);
   const nativeId = sessionId.slice(sep + 1);
-  if (agentId !== "codex" && agentId !== "claude" && agentId !== "copilot") {
+  if (!(AGENT_IDS as readonly string[]).includes(agentId)) {
     return undefined;
   }
-  return { agentId, nativeId };
+  return { agentId: agentId as AgentId, nativeId };
 }

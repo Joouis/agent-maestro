@@ -61,6 +61,9 @@ export class SessionHub {
 
   registerDriver(driver: AgentDriver): void {
     this.drivers.set(driver.id, driver);
+    driver.setOnPendingInteractionsChanged?.(() => {
+      this.notifyPendingInteractionsChanged();
+    });
     if (this.watching) {
       this.startDriverWatcher(driver);
     }

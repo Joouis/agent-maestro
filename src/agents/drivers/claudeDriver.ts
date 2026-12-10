@@ -40,8 +40,9 @@ import {
   type ClaudeStreamClientOptions,
   isClaudeCliAvailable,
 } from "./claudeStreamClient";
+import { SAFE_NATIVE_ID_PATTERN } from "./pathSafety";
 
-export { defaultIsPidAlive, isCrossOsClaudeMount };
+export { defaultIsPidAlive, isCrossOsClaudeMount, SAFE_NATIVE_ID_PATTERN };
 
 const READ_ONLY_CLAUDE_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
@@ -106,7 +107,6 @@ const CLI_MISSING_REASON = "Claude CLI not found on PATH — live watch only";
 const CROSS_OS_MOUNT_WARNING =
   "Claude home is on a cross-OS mount — interactive control disabled (live watch only)";
 
-export const SAFE_NATIVE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const JSONL_FILE_PATTERN = /\.jsonl$/i;
 const LOCAL_COMMAND_TAG_PATTERN =
   /^<(?:local-command-[a-z-]+|command-(?:name|message|args))\b/i;

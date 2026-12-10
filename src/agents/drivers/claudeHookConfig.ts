@@ -7,6 +7,7 @@ import { constantTimeEqual } from "../../utils/crypto";
 import { logger } from "../../utils/logger";
 import type { ClaudeHookStatus } from "../types";
 import { CLAUDE_MANAGED_SESSION_ENV_VAR } from "./claudeStreamClient";
+import { isCrossOsMount, isPidAlive } from "./pathSafety";
 
 export const CLAUDE_PERMISSION_HOOK_PATH =
   "/api/v1/hooks/claude/permission-request";
@@ -84,35 +85,9 @@ function asPlainObject(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-export function defaultIsPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === "EPERM";
-  }
-}
+export const defaultIsPidAlive = isPidAlive;
 
-export function isCrossOsClaudeMount(
-  claudeHome: string,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  if (platform === "linux") {
-    const normalized = claudeHome.replace(/\\/g, "/");
-    return /^\/mnt\/[a-zA-Z]\//.test(normalized);
-  }
-  if (platform === "win32") {
-    const lower = claudeHome.toLowerCase();
-    return (
-      lower.startsWith("\\\\wsl$\\") || lower.startsWith("\\\\wsl.localhost\\")
-    );
-  }
-  return false;
-}
+export const isCrossOsClaudeMount = isCrossOsMount;
 
 export function getClaudeSettingsPath(claudeHome: string): string {
   return path.join(claudeHome, "settings.json");
