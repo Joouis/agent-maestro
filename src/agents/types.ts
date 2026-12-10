@@ -63,6 +63,8 @@ export interface PendingInteraction {
   reason?: string;
   /** Human-readable summary of the session-scoped rule applied when `accept_session` is chosen. */
   sessionScopeSummary?: string;
+  /** Full list of human-readable session-scoped permission updates applied by `accept_session`. */
+  sessionScopeRules?: string[];
   actions?: ApprovalAction[];
   questions?: InteractionQuestion[];
 }

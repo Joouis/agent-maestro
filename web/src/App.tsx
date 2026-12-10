@@ -23,6 +23,7 @@ import { LoginScreen } from "./components/LoginScreen";
 import { RemoteApprovalModal } from "./components/RemoteApprovalModal";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
+import { useTheme } from "./theme";
 import type {
   AgentInfo,
   AuthStatus,
@@ -87,6 +88,7 @@ function mergeEventsBySeq(
 }
 
 export function App() {
+  const { theme, cycleTheme } = useTheme();
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [sessions, setSessions] = useState<UnifiedSession[]>([]);
@@ -172,24 +174,37 @@ export function App() {
       if (settings) {
         applyPodiumSettings(settings);
       }
+      // Apply the list snapshot before any per-session lookup so live SSE deltas
+      // arriving while awaiting `fetchSession` are never overwritten.
+      setSessions(sessionList);
       const currentSelected = selectedSessionIdRef.current;
-      let merged = sessionList;
       if (
         currentSelected &&
         !sessionList.some((s) => s.id === currentSelected)
       ) {
-        const fetched = await fetchSession(currentSelected).catch(
-          () => undefined,
-        );
-        if (fetched) {
-          merged = mergeSessionList(sessionList, {
-            type: "session_upsert",
-            sessionId: fetched.id,
-            session: fetched,
-          });
+        try {
+          const fetched = await fetchSession(currentSelected);
+          if (selectedSessionIdRef.current === currentSelected) {
+            setSessions((prev) =>
+              mergeSessionList(prev, {
+                type: "session_upsert",
+                sessionId: fetched.id,
+                session: fetched,
+              }),
+            );
+          }
+        } catch (err) {
+          if (
+            err instanceof ApiError &&
+            err.status === 404 &&
+            selectedSessionIdRef.current === currentSelected
+          ) {
+            selectedSessionIdRef.current = null;
+            setSelectedSessionId(null);
+            writeSelectedSessionToUrl(null);
+          }
         }
       }
-      setSessions(merged);
     } catch (err) {
       if (
         err instanceof ApiError &&
@@ -240,6 +255,14 @@ export function App() {
         try {
           const delta = JSON.parse(raw.data) as SessionDelta;
           setSessions((prev) => mergeSessionList(prev, delta));
+          if (
+            delta.type === "session_removed" &&
+            delta.sessionId === selectedSessionIdRef.current
+          ) {
+            selectedSessionIdRef.current = null;
+            setSelectedSessionId(null);
+            writeSelectedSessionToUrl(null);
+          }
         } catch {
           // Ignore malformed SSE payload.
         }
@@ -315,12 +338,22 @@ export function App() {
         );
       })
       .catch((err) => {
+        if (cancelled) {
+          return;
+        }
         if (
-          !cancelled &&
           err instanceof ApiError &&
           (err.status === 401 || err.status === 403)
         ) {
           void checkAuth();
+        } else if (
+          err instanceof ApiError &&
+          err.status === 404 &&
+          selectedSessionIdRef.current === selectedSessionId
+        ) {
+          selectedSessionIdRef.current = null;
+          setSelectedSessionId(null);
+          writeSelectedSessionToUrl(null);
         }
       });
     return () => {
@@ -523,19 +556,28 @@ export function App() {
   );
 
   const handleRefreshSelectedSession = useCallback(async () => {
-    if (!selectedSessionId) {
+    const targetSessionId = selectedSessionId;
+    if (!targetSessionId) {
       return undefined;
     }
     try {
-      const fresh = await fetchSession(selectedSessionId);
-      setSessions((prev) =>
-        mergeSessionList(prev, {
+      const fresh = await fetchSession(targetSessionId);
+      if (selectedSessionIdRef.current !== targetSessionId) {
+        return undefined;
+      }
+      setSessions((prev) => {
+        // Never re-insert a session that was already removed by an SSE delta.
+        if (!prev.some((s) => s.id === fresh.id)) {
+          return prev;
+        }
+        return mergeSessionList(prev, {
           type: "session_upsert",
           sessionId: fresh.id,
           session: fresh,
-        }),
-      );
-      setPendingInteractions(fresh.pendingInteractions ?? []);
+        });
+      });
+      // Pending interaction cards remain owned by the per-session SSE stream so a stale GET
+      // can never erase or overwrite newer interaction_request / interaction_resolved events.
       return fresh;
     } catch (err) {
       handleControlError(err);
@@ -635,7 +677,7 @@ export function App() {
 
   if (!authStatus) {
     return (
-      <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+      <div className="flex h-full items-center justify-center bg-slate-50 text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
         Connecting to Agent Maestro...
       </div>
     );
@@ -645,6 +687,8 @@ export function App() {
     return (
       <LoginScreen
         adminKeyConfigured={authStatus.adminKeyConfigured}
+        theme={theme}
+        onCycleTheme={cycleTheme}
         onAuthenticated={() => {
           void checkAuth();
         }}
@@ -698,6 +742,7 @@ export function App() {
             canLogout={authStatus.authRequired && authStatus.authenticated}
             podiumSettings={podiumSettings}
             awayToggling={awayToggling}
+            theme={theme}
             onSelectSession={handleSelectSession}
             onRefresh={() => {
               void loadInitialData();
@@ -705,10 +750,9 @@ export function App() {
             onLogout={() => {
               void handleLogout();
             }}
-            onToggleAwayMode={(nextAwayMode) => {
-              void handleToggleAwayMode(nextAwayMode).catch(() => undefined);
-            }}
+            onToggleAwayMode={handleToggleAwayMode}
             onOpenRemoteApprovalModal={() => setRemoteModalOpen(true)}
+            onCycleTheme={cycleTheme}
           />
         </div>
 

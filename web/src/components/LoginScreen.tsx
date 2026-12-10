@@ -1,20 +1,28 @@
-import { KeyRound, ShieldAlert } from "lucide-react";
+import { ShieldAlert } from "lucide-react";
 import { type FormEvent, useState } from "react";
 
 import { ApiError, loginWithAdminKey } from "../api";
+import { THEME_META, type ThemePreference } from "../theme";
+import { BrandIcon } from "./BrandIcon";
 
 interface LoginScreenProps {
   adminKeyConfigured: boolean;
+  theme: ThemePreference;
+  onCycleTheme: () => void;
   onAuthenticated: () => void;
 }
 
 export function LoginScreen({
   adminKeyConfigured,
+  theme,
+  onCycleTheme,
   onAuthenticated,
 }: LoginScreenProps) {
   const [apiKey, setApiKey] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const themeMeta = THEME_META[theme];
+  const ThemeIcon = themeMeta.Icon;
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -42,17 +50,28 @@ export function LoginScreen({
   };
 
   return (
-    <div className="flex h-full items-center justify-center bg-slate-50 px-4 dark:bg-slate-950">
-      <div className="w-full max-w-sm rounded-2xl border border-slate-200/90 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+    <div className="relative flex h-full items-center justify-center bg-slate-50 px-4 dark:bg-slate-950">
+      <button
+        type="button"
+        onClick={onCycleTheme}
+        title={`Theme: ${themeMeta.label} — click to switch to ${themeMeta.nextLabel}`}
+        aria-label={`Theme: ${themeMeta.label}. Switch to ${themeMeta.nextLabel}`}
+        className="absolute top-4 right-4 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 shadow-2xs transition hover:bg-slate-50 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+      >
+        <ThemeIcon className="h-3.5 w-3.5" />
+        <span>{themeMeta.label}</span>
+      </button>
+
+      <div className="w-full max-w-sm rounded-2xl border border-slate-200/90 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:ring-1 dark:ring-white/5">
         <div className="mb-5 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs shadow-indigo-500/20">
-            <KeyRound className="h-5 w-5" />
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200/80 bg-slate-50/90 p-1.5 shadow-2xs dark:border-slate-700/80 dark:bg-slate-800/70">
+            <BrandIcon className="h-full w-full" />
           </div>
           <div>
-            <h1 className="text-base font-semibold tracking-tight">
+            <h1 className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100">
               Agent Maestro Podium
             </h1>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Sign in with your Admin API Key
             </p>
           </div>
@@ -78,7 +97,7 @@ export function LoginScreen({
             <div>
               <label
                 htmlFor="admin-api-key"
-                className="mb-1.5 block text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
                 Admin API Key
               </label>
@@ -91,12 +110,15 @@ export function LoginScreen({
                 onChange={(e) => setApiKey(e.target.value)}
                 placeholder="am_..."
                 disabled={submitting}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:focus:border-indigo-400 dark:focus:ring-indigo-400/20"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:focus:ring-indigo-400/20"
               />
             </div>
 
             {error && (
-              <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/50 dark:text-red-300">
+              <p
+                role="alert"
+                className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/50 dark:text-red-300"
+              >
                 {error}
               </p>
             )}
@@ -104,7 +126,7 @@ export function LoginScreen({
             <button
               type="submit"
               disabled={submitting}
-              className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
+              className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-600 dark:hover:bg-indigo-500"
             >
               {submitting ? "Signing in..." : "Continue to Podium"}
             </button>

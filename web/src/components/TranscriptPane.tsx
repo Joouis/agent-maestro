@@ -1,11 +1,4 @@
-import {
-  ArrowDown,
-  ArrowLeft,
-  Folder,
-  Loader2,
-  Radio,
-  ShieldAlert,
-} from "lucide-react";
+import { ArrowDown, ArrowLeft, Loader2, ShieldAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
@@ -17,6 +10,7 @@ import type {
   UnifiedEvent,
   UnifiedSession,
 } from "../types";
+import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
 import { InteractionCard } from "./InteractionCard";
 import { TranscriptBlockView, buildTranscriptBlocks } from "./TranscriptItem";
@@ -42,6 +36,9 @@ interface TranscriptPaneProps {
 }
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96;
+const DEFAULT_BOTTOM_DOCK_HEIGHT_PX = 104;
+const SCROLL_STOP_DELAY_MS = 180;
+const JUMP_BUTTON_AUTO_HIDE_MS = 3000;
 
 function controlModeLabel(session: UnifiedSession): string {
   if (session.controlMode === "attached") {
@@ -56,6 +53,14 @@ function controlModeLabel(session: UnifiedSession): string {
   return session.capabilities.sendMessage
     ? "Live watch · interactive"
     : "Read-only live watch";
+}
+
+function shortWorkspacePath(cwd: string): string {
+  const cleaned = cwd.replace(/[/\\]+$/, "");
+  const parts = cleaned.split(/[/\\]/);
+  return parts.length >= 2
+    ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+    : cleaned;
 }
 
 export function TranscriptPane({
@@ -75,8 +80,16 @@ export function TranscriptPane({
   onOpenRemoteApprovalModal,
 }: TranscriptPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const bottomDockRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
+  const scrollStopTimerRef = useRef<number | undefined>(undefined);
+  const hideJumpTimerRef = useRef<number | undefined>(undefined);
+  const jumpButtonHoveredRef = useRef(false);
+  const jumpButtonFocusedRef = useRef(false);
   const [showJumpButton, setShowJumpButton] = useState(false);
+  const [bottomDockHeight, setBottomDockHeight] = useState(
+    DEFAULT_BOTTOM_DOCK_HEIGHT_PX,
+  );
 
   const isSessionActive =
     session?.status === "running" ||
@@ -88,28 +101,90 @@ export function TranscriptPane({
     [events, isSessionActive],
   );
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
-    const el = scrollRef.current;
-    if (!el) {
-      return;
+  const clearJumpTimers = useCallback(() => {
+    if (scrollStopTimerRef.current !== undefined) {
+      window.clearTimeout(scrollStopTimerRef.current);
+      scrollStopTimerRef.current = undefined;
     }
-    el.scrollTo({ top: el.scrollHeight, behavior });
-    pinnedRef.current = true;
-    setShowJumpButton(false);
+    if (hideJumpTimerRef.current !== undefined) {
+      window.clearTimeout(hideJumpTimerRef.current);
+      hideJumpTimerRef.current = undefined;
+    }
   }, []);
 
-  // Reset auto-scroll when switching sessions.
+  const scheduleAutoHideJumpButton = useCallback(() => {
+    if (hideJumpTimerRef.current !== undefined) {
+      window.clearTimeout(hideJumpTimerRef.current);
+    }
+    hideJumpTimerRef.current = window.setTimeout(() => {
+      hideJumpTimerRef.current = undefined;
+      if (!jumpButtonHoveredRef.current && !jumpButtonFocusedRef.current) {
+        setShowJumpButton(false);
+      }
+    }, JUMP_BUTTON_AUTO_HIDE_MS);
+  }, []);
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      const el = scrollRef.current;
+      if (!el) {
+        return;
+      }
+      clearJumpTimers();
+      jumpButtonHoveredRef.current = false;
+      jumpButtonFocusedRef.current = false;
+      el.scrollTo({ top: el.scrollHeight, behavior });
+      pinnedRef.current = true;
+      setShowJumpButton(false);
+    },
+    [clearJumpTimers],
+  );
+
+  // Reset auto-scroll and timers when switching sessions or unmounting.
   useEffect(() => {
+    clearJumpTimers();
+    jumpButtonHoveredRef.current = false;
+    jumpButtonFocusedRef.current = false;
     pinnedRef.current = true;
     setShowJumpButton(false);
+    return clearJumpTimers;
+  }, [session?.id, clearJumpTimers]);
+
+  // Track floating composer/interaction dock height so scroll clearance and
+  // the centered scroll-to-latest button sit cleanly right above the composer.
+  useEffect(() => {
+    const dock = bottomDockRef.current;
+    if (!dock) {
+      return;
+    }
+    const updateHeight = () => {
+      const next = Math.ceil(dock.getBoundingClientRect().height);
+      if (next > 0) {
+        setBottomDockHeight(next);
+      }
+    };
+    updateHeight();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(dock);
+    return () => {
+      observer.disconnect();
+    };
   }, [session?.id]);
 
-  // Auto-scroll when new events or pending interactions arrive while pinned near the bottom.
+  // Auto-scroll when new events, pending interactions, or dock height change while pinned.
   useEffect(() => {
     if (pinnedRef.current) {
       scrollToBottom("auto");
     }
-  }, [events.length, pendingInteractions.length, scrollToBottom]);
+  }, [
+    events.length,
+    pendingInteractions.length,
+    bottomDockHeight,
+    scrollToBottom,
+  ]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -119,14 +194,30 @@ export function TranscriptPane({
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
     pinnedRef.current = nearBottom;
-    setShowJumpButton(!nearBottom);
+
+    // Hide while actively scrolling; reveal once scrolling settles if away from bottom.
+    clearJumpTimers();
+    setShowJumpButton(false);
+
+    if (nearBottom) {
+      return;
+    }
+
+    scrollStopTimerRef.current = window.setTimeout(() => {
+      scrollStopTimerRef.current = undefined;
+      if (pinnedRef.current) {
+        return;
+      }
+      setShowJumpButton(true);
+      scheduleAutoHideJumpButton();
+    }, SCROLL_STOP_DELAY_MS);
   };
 
   if (!session) {
     return (
       <main className="hidden flex-1 flex-col items-center justify-center bg-slate-50/70 px-6 text-center md:flex dark:bg-slate-950">
-        <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl border border-indigo-200/70 bg-gradient-to-br from-indigo-50 to-blue-50 text-indigo-600 shadow-xs dark:border-indigo-500/25 dark:from-indigo-950/60 dark:to-slate-900 dark:text-indigo-400">
-          <Radio className="h-5 w-5" />
+        <div className="mb-3.5 flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200/80 bg-white shadow-xs ring-1 ring-amber-400/20 dark:border-slate-800 dark:bg-slate-900 dark:ring-amber-300/15">
+          <BrandIcon className="h-8 w-8" />
         </div>
         <h2 className="text-sm font-semibold tracking-tight text-slate-800 dark:text-slate-100">
           Select a session to watch live
@@ -148,9 +239,10 @@ export function TranscriptPane({
 
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
-      <header className="flex items-center gap-2.5 border-b border-slate-200/80 bg-white/90 px-3 py-2.5 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
+      <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-slate-200/80 bg-white/90 px-3 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
         <button
           type="button"
+          data-modal-focus-fallback=""
           onClick={onBackMobile}
           aria-label="Back to sessions"
           className="rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
@@ -160,37 +252,50 @@ export function TranscriptPane({
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <h2 className="truncate text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            <h2 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
               {session.title}
             </h2>
             {waitingForApproval ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
                 <ShieldAlert className="h-3 w-3" />
                 Approval needed
               </span>
             ) : waitingForQuestion ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
                 <ShieldAlert className="h-3 w-3" />
                 Input needed
               </span>
             ) : session.status === "running" ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-emerald-200/70 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-800/60">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium leading-none text-emerald-700 ring-1 ring-emerald-200/70 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-800/60">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 Running
               </span>
             ) : null}
           </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            <span className="font-medium uppercase tracking-wide text-slate-600 dark:text-slate-300">
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11px] leading-tight text-slate-500 dark:text-slate-400">
+            <span className="shrink-0 font-medium uppercase tracking-wide text-slate-600 dark:text-slate-300">
               {session.agentId} · {session.source}
             </span>
             {session.cwd && (
-              <span className="flex min-w-0 items-center gap-1 truncate">
-                <Folder className="h-3 w-3 shrink-0 opacity-70" />
-                <span className="truncate font-mono">{session.cwd}</span>
-              </span>
+              <>
+                <span aria-hidden="true" className="shrink-0 opacity-40">
+                  /
+                </span>
+                <span
+                  title={session.cwd}
+                  className="min-w-0 truncate font-mono"
+                >
+                  {shortWorkspacePath(session.cwd)}
+                </span>
+              </>
             )}
-            <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            <span
+              aria-hidden="true"
+              className="hidden shrink-0 opacity-40 sm:inline"
+            >
+              ·
+            </span>
+            <span className="hidden shrink-0 text-[11px] text-slate-500 sm:inline dark:text-slate-400">
               {controlModeLabel(session)}
             </span>
           </div>
@@ -205,7 +310,7 @@ export function TranscriptPane({
               connectionState === "connected"
                 ? "bg-emerald-500"
                 : connectionState === "reconnecting"
-                  ? "animate-pulse bg-amber-500"
+                  ? "motion-safe:animate-pulse bg-amber-500"
                   : "bg-slate-400"
             }`}
           />
@@ -221,9 +326,12 @@ export function TranscriptPane({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="flex-1 overflow-y-auto px-3 py-5 md:px-6"
+          className="flex-1 overflow-y-auto px-3 pt-5 md:px-6"
         >
-          <div className="mx-auto max-w-3xl space-y-3.5 pb-10">
+          <div
+            className="mx-auto max-w-3xl space-y-5"
+            style={{ paddingBottom: `${bottomDockHeight + 24}px` }}
+          >
             {loading && blocks.length === 0 ? (
               <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-500 dark:text-slate-400">
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -248,43 +356,81 @@ export function TranscriptPane({
           </div>
         </div>
 
-        {showJumpButton && (
-          <button
-            type="button"
-            onClick={() => scrollToBottom("smooth")}
-            className="absolute right-4 bottom-4 flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/95 px-3.5 py-2 text-xs font-medium text-slate-700 shadow-md backdrop-blur-xs transition hover:border-indigo-300 hover:bg-indigo-50/90 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200 dark:hover:border-indigo-500/50 dark:hover:bg-slate-800"
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-            Jump to latest
-          </button>
-        )}
-      </div>
+        <button
+          type="button"
+          onClick={() => scrollToBottom("smooth")}
+          onMouseEnter={() => {
+            jumpButtonHoveredRef.current = true;
+            if (hideJumpTimerRef.current !== undefined) {
+              window.clearTimeout(hideJumpTimerRef.current);
+              hideJumpTimerRef.current = undefined;
+            }
+          }}
+          onMouseLeave={() => {
+            jumpButtonHoveredRef.current = false;
+            if (showJumpButton && !jumpButtonFocusedRef.current) {
+              scheduleAutoHideJumpButton();
+            }
+          }}
+          onFocus={() => {
+            jumpButtonFocusedRef.current = true;
+            if (hideJumpTimerRef.current !== undefined) {
+              window.clearTimeout(hideJumpTimerRef.current);
+              hideJumpTimerRef.current = undefined;
+            }
+          }}
+          onBlur={() => {
+            jumpButtonFocusedRef.current = false;
+            if (showJumpButton && !jumpButtonHoveredRef.current) {
+              scheduleAutoHideJumpButton();
+            }
+          }}
+          aria-label="Scroll to latest"
+          title="Scroll to latest"
+          aria-hidden={!showJumpButton}
+          tabIndex={showJumpButton ? 0 : -1}
+          style={{ bottom: `${Math.max(bottomDockHeight - 8, 12)}px` }}
+          className={`absolute left-1/2 z-20 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-slate-300/70 bg-white/35 text-slate-700 shadow-xs backdrop-blur-[2px] transition-all duration-200 hover:bg-white/65 hover:text-slate-900 dark:border-slate-600/65 dark:bg-slate-900/35 dark:text-slate-200 dark:shadow-sm dark:shadow-black/25 dark:hover:bg-slate-800/65 dark:hover:text-white ${
+            showJumpButton
+              ? "pointer-events-auto translate-y-0 opacity-100"
+              : "pointer-events-none translate-y-1 opacity-0"
+          }`}
+        >
+          <ArrowDown className="h-4 w-4" />
+        </button>
 
-      {pendingInteractions.length > 0 && (
-        <div className="max-h-[45vh] overflow-y-auto border-t border-amber-200/80 bg-amber-50/40 px-3 py-2.5 md:px-6 dark:border-amber-900/50 dark:bg-slate-950/95">
-          <div className="mx-auto max-w-3xl space-y-2">
-            {pendingInteractions.map((interaction) => (
-              <InteractionCard
-                key={interaction.requestId}
-                interaction={interaction}
-                onRespond={onRespondInteraction}
-              />
-            ))}
-          </div>
+        <div
+          ref={bottomDockRef}
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col bg-gradient-to-t from-slate-50/95 via-slate-50/65 via-55% to-transparent pt-4 dark:from-slate-950/95 dark:via-slate-950/65 dark:via-55% dark:to-transparent"
+        >
+          {pendingInteractions.length > 0 && (
+            <div className="pointer-events-auto max-h-[45vh] overflow-y-auto px-3 pb-2 md:px-6">
+              <div className="mx-auto max-w-3xl space-y-2">
+                {pendingInteractions.map((interaction) => (
+                  <InteractionCard
+                    key={interaction.requestId}
+                    interaction={interaction}
+                    onRespond={onRespondInteraction}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          <Composer
+            key={session.id}
+            session={session}
+            hasPendingInteractions={pendingInteractions.length > 0}
+            podiumSettings={podiumSettings}
+            globalConnectionState={globalConnectionState}
+            onRefreshSession={onRefreshSession}
+            onSendMessage={onSendMessage}
+            onInterruptTurn={onInterruptTurn}
+            onToggleAwayMode={onToggleAwayMode}
+            onOpenRemoteApprovalModal={onOpenRemoteApprovalModal}
+          />
         </div>
-      )}
-
-      <Composer
-        session={session}
-        hasPendingInteractions={pendingInteractions.length > 0}
-        podiumSettings={podiumSettings}
-        globalConnectionState={globalConnectionState}
-        onRefreshSession={onRefreshSession}
-        onSendMessage={onSendMessage}
-        onInterruptTurn={onInterruptTurn}
-        onToggleAwayMode={onToggleAwayMode}
-        onOpenRemoteApprovalModal={onOpenRemoteApprovalModal}
-      />
+      </div>
     </main>
   );
 }

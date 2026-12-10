@@ -590,11 +590,11 @@ function filterSessionScopedSuggestions(
   return out;
 }
 
-function summarizeSessionSuggestions(
+function formatSessionSuggestionRules(
   suggestions: ClaudePermissionSuggestion[],
-): string | undefined {
+): string[] {
   if (suggestions.length === 0) {
-    return undefined;
+    return [];
   }
   const parts: string[] = [];
   for (const s of suggestions) {
@@ -603,39 +603,90 @@ function summarizeSessionSuggestions(
       continue;
     }
     if (
-      (s.type === "addRules" || s.type === "replaceRules") &&
+      (s.type === "addRules" ||
+        s.type === "replaceRules" ||
+        s.type === "removeRules") &&
       Array.isArray(s.rules)
     ) {
+      const behavior = asString(s.behavior);
+      const prefix =
+        s.type === "removeRules"
+          ? behavior
+            ? `remove ${behavior}`
+            : "remove"
+          : s.type === "replaceRules"
+            ? behavior
+              ? `replace with ${behavior}`
+              : "replace"
+            : (behavior ?? "allow");
+      const formattedRules: string[] = [];
       for (const r of s.rules) {
         const rec = asRecord(r);
         const toolName = asString(rec?.toolName);
         const ruleContent = asString(rec?.ruleContent);
         if (toolName) {
-          parts.push(
+          formattedRules.push(
             ruleContent
-              ? `allow ${toolName}(${ruleContent})`
-              : `allow ${toolName}`,
+              ? `${prefix} ${toolName}(${ruleContent})`
+              : `${prefix} ${toolName}`,
           );
+        } else {
+          try {
+            formattedRules.push(`${prefix} ${JSON.stringify(r)}`);
+          } catch {
+            formattedRules.push(`${prefix} rule`);
+          }
         }
+      }
+      if (formattedRules.length > 0) {
+        parts.push(...formattedRules);
+      } else {
+        parts.push(
+          behavior ? `${s.type}(${behavior}, empty)` : `${s.type}(empty)`,
+        );
       }
       continue;
     }
-    if (s.type === "addDirectories" && Array.isArray(s.directories)) {
+    if (
+      (s.type === "addDirectories" || s.type === "removeDirectories") &&
+      Array.isArray(s.directories)
+    ) {
       const dirs = s.directories.filter(
         (d): d is string => typeof d === "string" && d.length > 0,
       );
       if (dirs.length > 0) {
-        parts.push(`allow dir ${dirs.join(", ")}`);
+        const verb =
+          s.type === "removeDirectories" ? "remove dir" : "allow dir";
+        parts.push(`${verb} ${dirs.join(", ")}`);
+        continue;
       }
-      continue;
     }
-    parts.push(s.type);
+    try {
+      const detail = Object.fromEntries(
+        Object.entries(s).filter(([k]) => k !== "type" && k !== "destination"),
+      );
+      parts.push(
+        Object.keys(detail).length > 0
+          ? `${s.type} ${JSON.stringify(detail)}`
+          : s.type,
+      );
+    } catch {
+      parts.push(s.type);
+    }
   }
+  return parts;
+}
+
+function summarizeSessionSuggestions(
+  suggestions: ClaudePermissionSuggestion[],
+): { summary?: string; rules?: string[] } {
+  const parts = formatSessionSuggestionRules(suggestions);
   if (parts.length === 0) {
-    return undefined;
+    return {};
   }
   const joined = parts.join(" · ");
-  return joined.length > 140 ? `${joined.slice(0, 139)}…` : joined;
+  const summary = joined.length > 140 ? `${joined.slice(0, 139)}…` : joined;
+  return { summary, rules: parts };
 }
 
 function canonicalizeValue(
@@ -2560,7 +2611,7 @@ export class ClaudeDriver implements AgentDriver {
         sessionSuggestions = filterSessionScopedSuggestions(
           payload.permission_suggestions,
         );
-        const sessionScopeSummary =
+        const { summary: sessionScopeSummary, rules: sessionScopeRules } =
           summarizeSessionSuggestions(sessionSuggestions);
         const actions: ApprovalAction[] =
           sessionSuggestions.length > 0
@@ -2582,6 +2633,7 @@ export class ClaudeDriver implements AgentDriver {
           ...(details.detail ? { detail: details.detail } : {}),
           ...(details.reason ? { reason: details.reason } : {}),
           ...(sessionScopeSummary ? { sessionScopeSummary } : {}),
+          ...(sessionScopeRules ? { sessionScopeRules } : {}),
           ...(payload.cwd ? { cwd: payload.cwd } : {}),
           actions,
         };
@@ -3128,7 +3180,8 @@ export class ClaudeDriver implements AgentDriver {
     const sessionSuggestions = filterSessionScopedSuggestions(
       req.rawRequest.permission_suggestions,
     );
-    const sessionScopeSummary = summarizeSessionSuggestions(sessionSuggestions);
+    const { summary: sessionScopeSummary, rules: sessionScopeRules } =
+      summarizeSessionSuggestions(sessionSuggestions);
     const actions: ApprovalAction[] =
       sessionSuggestions.length > 0
         ? ["accept", "accept_session", "decline", "cancel"]
@@ -3151,6 +3204,7 @@ export class ClaudeDriver implements AgentDriver {
       ...(details.detail ? { detail: details.detail } : {}),
       ...(details.reason ? { reason: details.reason } : {}),
       ...(sessionScopeSummary ? { sessionScopeSummary } : {}),
+      ...(sessionScopeRules ? { sessionScopeRules } : {}),
       ...(runtime?.cwd ? { cwd: runtime.cwd } : {}),
       actions,
     };

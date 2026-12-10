@@ -1,22 +1,23 @@
 import {
+  AlertCircle,
   AlertTriangle,
-  Folder,
   LogOut,
-  Radio,
   RefreshCw,
   Search,
   Settings2,
   Shield,
   Terminal,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
+import { THEME_META, type ThemePreference } from "../theme";
 import type {
   AgentInfo,
   ConnectionState,
   PodiumSettings,
   UnifiedSession,
 } from "../types";
+import { BrandIcon } from "./BrandIcon";
 
 interface SessionSidebarProps {
   sessions: UnifiedSession[];
@@ -27,11 +28,13 @@ interface SessionSidebarProps {
   canLogout: boolean;
   podiumSettings: PodiumSettings | null;
   awayToggling: boolean;
+  theme: ThemePreference;
   onSelectSession: (sessionId: string) => void;
   onRefresh: () => void;
   onLogout: () => void;
-  onToggleAwayMode: (awayMode: boolean) => void;
+  onToggleAwayMode: (awayMode: boolean) => Promise<void>;
   onOpenRemoteApprovalModal: () => void;
+  onCycleTheme: () => void;
 }
 
 function formatRelativeTime(iso: string): string {
@@ -78,13 +81,25 @@ export function SessionSidebar({
   canLogout,
   podiumSettings,
   awayToggling,
+  theme,
   onSelectSession,
   onRefresh,
   onLogout,
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
+  onCycleTheme,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState("");
+  const [awayError, setAwayError] = useState<string | null>(null);
+  const awaySettingsEpochRef = useRef(0);
+  const themeMeta = THEME_META[theme];
+  const ThemeIcon = themeMeta.Icon;
+
+  // Clear stale Away Mode errors once settings update via modal, composer, or SSE.
+  useEffect(() => {
+    awaySettingsEpochRef.current += 1;
+    setAwayError(null);
+  }, [podiumSettings?.awayMode, podiumSettings?.claudeHook.state]);
 
   const filtered = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
@@ -102,28 +117,42 @@ export function SessionSidebar({
 
   const warnings = useMemo(() => agents.flatMap((a) => a.warnings), [agents]);
 
+  const handleToggleAway = async (nextAwayMode: boolean) => {
+    const startEpoch = awaySettingsEpochRef.current;
+    setAwayError(null);
+    try {
+      await onToggleAwayMode(nextAwayMode);
+    } catch (err) {
+      if (awaySettingsEpochRef.current !== startEpoch) {
+        return;
+      }
+      setAwayError(
+        err instanceof Error ? err.message : "Failed to update Away Mode",
+      );
+    }
+  };
+
   return (
     <aside className="flex h-full w-full flex-col border-slate-200/80 bg-white md:w-80 md:shrink-0 md:border-r dark:border-slate-800/80 dark:bg-slate-900">
-      <header className="flex items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-slate-800/80">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs shadow-indigo-500/20">
-            <Radio className="h-4 w-4" />
-          </div>
-          <div>
-            <h1 className="text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 px-3.5 dark:border-slate-800/80">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <BrandIcon className="h-7 w-7 shrink-0" />
+          <div className="min-w-0">
+            <h1 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
               Podium
             </h1>
             <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
               <span
-                className={`inline-block h-1.5 w-1.5 rounded-full ${
+                aria-hidden="true"
+                className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
                   connectionState === "connected"
                     ? "bg-emerald-500"
                     : connectionState === "reconnecting"
-                      ? "animate-pulse bg-amber-500"
+                      ? "motion-safe:animate-pulse bg-amber-500"
                       : "bg-slate-400"
                 }`}
               />
-              <span>
+              <span className="truncate">
                 {connectionState === "connected"
                   ? "Live"
                   : connectionState === "reconnecting"
@@ -134,110 +163,134 @@ export function SessionSidebar({
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
-          {podiumSettings && (
-            <div className="flex items-center gap-0.5">
-              {podiumSettings.claudeHook.state === "installed" ? (
-                <>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={podiumSettings.awayMode}
-                    disabled={awayToggling}
-                    onClick={() => onToggleAwayMode(!podiumSettings.awayMode)}
-                    title={
-                      podiumSettings.awayMode
-                        ? "Away Mode ON — click to turn off remote interception"
-                        : "Away Mode OFF — click to forward external Claude prompts here"
-                    }
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
-                      podiumSettings.awayMode
-                        ? "bg-amber-500/15 text-amber-800 ring-1 ring-amber-400/40 hover:bg-amber-500/25 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30 dark:hover:bg-amber-500/30"
-                        : "border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800"
-                    }`}
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        podiumSettings.awayMode
-                          ? "animate-pulse bg-amber-500"
-                          : "bg-slate-400"
-                      }`}
-                    />
-                    <span>
-                      {podiumSettings.awayMode ? "Away: On" : "Away: Off"}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onOpenRemoteApprovalModal}
-                    title="Remote approval hook settings"
-                    aria-label="Remote approval hook settings"
-                    className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                  >
-                    <Settings2 className="h-3.5 w-3.5" />
-                  </button>
-                </>
-              ) : podiumSettings.claudeHook.state === "not_installed" ? (
+        <div className="flex shrink-0 items-center gap-1">
+          {podiumSettings &&
+            (podiumSettings.claudeHook.state === "installed" ? (
+              <>
                 <button
                   type="button"
-                  onClick={onOpenRemoteApprovalModal}
-                  title="Configure Claude remote approvals"
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50/80 px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:border-indigo-200 hover:bg-indigo-50/70 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-950/50 dark:hover:text-indigo-300"
-                >
-                  <Shield className="h-3 w-3" />
-                  <span>Remote</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onOpenRemoteApprovalModal}
-                  title={
-                    podiumSettings.claudeHook.warning ??
-                    "Remote approval hook needs attention"
+                  role="switch"
+                  aria-checked={podiumSettings.awayMode}
+                  disabled={awayToggling}
+                  onClick={() =>
+                    void handleToggleAway(!podiumSettings.awayMode)
                   }
-                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 transition hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60"
+                  title={
+                    podiumSettings.awayMode
+                      ? "Away Mode ON — click to turn off remote interception"
+                      : "Away Mode OFF — click to forward external Claude prompts here"
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium whitespace-nowrap transition disabled:opacity-50 ${
+                    podiumSettings.awayMode
+                      ? "border-amber-400/50 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:border-amber-500/35 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30"
+                      : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  }`}
                 >
-                  <AlertTriangle className="h-3 w-3" />
-                  <span>Hook</span>
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      podiumSettings.awayMode ? "bg-amber-500" : "bg-slate-400"
+                    }`}
+                  />
+                  <span>
+                    {podiumSettings.awayMode ? "Away: On" : "Away: Off"}
+                  </span>
                 </button>
-              )}
-            </div>
-          )}
+                <button
+                  type="button"
+                  data-remote-approval-trigger=""
+                  onClick={onOpenRemoteApprovalModal}
+                  title="Remote approval hook settings"
+                  aria-label="Remote approval hook settings"
+                  className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                </button>
+              </>
+            ) : podiumSettings.claudeHook.state === "not_installed" ? (
+              <button
+                type="button"
+                data-remote-approval-trigger=""
+                onClick={onOpenRemoteApprovalModal}
+                title="Configure Claude remote approvals"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50/80 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-slate-600 transition hover:border-indigo-200 hover:bg-indigo-50/70 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-950/50 dark:hover:text-indigo-300"
+              >
+                <Shield className="h-3 w-3" />
+                <span>Remote</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-remote-approval-trigger=""
+                onClick={onOpenRemoteApprovalModal}
+                title={
+                  podiumSettings.claudeHook.warning ??
+                  "Remote approval hook needs attention"
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-amber-800 transition hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60"
+              >
+                <AlertTriangle className="h-3 w-3" />
+                <span>Hook</span>
+              </button>
+            ))}
 
           <button
             type="button"
-            onClick={onRefresh}
-            title="Refresh sessions"
-            aria-label="Refresh sessions"
-            className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            onClick={onCycleTheme}
+            title={`Theme: ${themeMeta.label} — click to switch to ${themeMeta.nextLabel}`}
+            aria-label={`Theme: ${themeMeta.label}. Switch to ${themeMeta.nextLabel}`}
+            className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            <ThemeIcon className="h-3.5 w-3.5" />
           </button>
+
           {canLogout && (
             <button
               type="button"
               onClick={onLogout}
               title="Sign out"
               aria-label="Sign out"
-              className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
             >
-              <LogOut className="h-4 w-4" />
+              <LogOut className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
       </header>
 
-      <div className="border-b border-slate-200/80 px-3 py-2.5 dark:border-slate-800/80">
-        <div className="relative">
+      {awayError && (
+        <div
+          role="alert"
+          className="flex items-center gap-1.5 border-b border-red-200/80 bg-red-50/90 px-3 py-1.5 text-[11px] text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+        >
+          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1">{awayError}</span>
+        </div>
+      )}
+
+      <div className="flex items-center gap-1.5 border-b border-slate-200/80 px-3 py-2.5 dark:border-slate-800/80">
+        <div className="relative min-w-0 flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
           <input
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter sessions..."
-            className="w-full rounded-lg border border-slate-200 bg-slate-50/80 py-1.5 pr-3 pl-8 text-xs text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100 dark:focus:border-indigo-400/70"
+            aria-label="Filter sessions"
+            className="w-full rounded-lg border border-slate-200 bg-slate-50/80 py-1.5 pr-3 pl-8 text-xs text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400/70 dark:focus:bg-slate-950 dark:focus:ring-indigo-400/20"
           />
         </div>
+        <button
+          type="button"
+          onClick={onRefresh}
+          title="Refresh sessions"
+          aria-label="Refresh sessions"
+          className="shrink-0 rounded-lg border border-slate-200 bg-slate-50/80 p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+          />
+        </button>
       </div>
 
       <div className="flex-1 overflow-y-auto p-2">
@@ -275,15 +328,15 @@ export function SessionSidebar({
                 session.status === "waiting_question" ||
                 (session.pendingInteractions?.length ?? 0) > 0;
               const isRunning = session.status === "running";
-              const isClaude = session.agentId === "claude";
               return (
                 <li key={session.id}>
                   <button
                     type="button"
+                    aria-current={isSelected ? "true" : undefined}
                     onClick={() => onSelectSession(session.id)}
-                    className={`relative w-full rounded-xl px-3 py-2.5 text-left transition ${
+                    className={`relative w-full rounded-xl px-3 py-2.5 text-left transition-colors duration-150 ${
                       isSelected
-                        ? "bg-indigo-50/90 text-slate-900 ring-1 ring-indigo-200/90 dark:bg-indigo-500/15 dark:text-slate-100 dark:ring-indigo-400/35"
+                        ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
                         : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
                     }`}
                   >
@@ -310,13 +363,21 @@ export function SessionSidebar({
                               ? "Waiting for input"
                               : "Waiting for approval"
                           }
-                          className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500 ring-2 ring-amber-500/25"
-                        />
+                          className="mt-1 h-2 w-2 shrink-0 motion-safe:animate-pulse rounded-full bg-amber-500 ring-2 ring-amber-500/25"
+                        >
+                          <span className="sr-only">
+                            {session.status === "waiting_question"
+                              ? "Waiting for input"
+                              : "Waiting for approval"}
+                          </span>
+                        </span>
                       ) : isRunning ? (
                         <span
                           title="Running"
-                          className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
-                        />
+                          className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
+                        >
+                          <span className="sr-only">Running</span>
+                        </span>
                       ) : null}
                     </div>
 
@@ -330,23 +391,23 @@ export function SessionSidebar({
                       <span className="flex min-w-0 items-center gap-1.5 truncate">
                         <span
                           className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
-                            isClaude
-                              ? isSelected
-                                ? "bg-amber-100/90 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300"
-                                : "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
-                              : isSelected
-                                ? "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/25 dark:text-indigo-200"
-                                : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                            isSelected
+                              ? "bg-indigo-100/90 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                           }`}
                         >
                           {session.agentId} · {session.source}
                         </span>
                         {session.cwd && (
-                          <span className="flex min-w-0 items-center gap-0.5 truncate">
-                            <Folder className="h-3 w-3 shrink-0 opacity-65" />
-                            <span className="truncate">
-                              {shortWorkspace(session.cwd)}
-                            </span>
+                          <span
+                            title={session.cwd}
+                            className={`min-w-0 truncate font-mono text-[10.5px] ${
+                              isSelected
+                                ? "text-indigo-700/75 dark:text-indigo-200/75"
+                                : "text-slate-400 dark:text-slate-500"
+                            }`}
+                          >
+                            {shortWorkspace(session.cwd)}
                           </span>
                         )}
                       </span>

@@ -61,6 +61,7 @@ export interface PendingInteraction {
   cwd?: string;
   reason?: string;
   sessionScopeSummary?: string;
+  sessionScopeRules?: string[];
   actions?: ApprovalAction[];
   questions?: InteractionQuestion[];
 }

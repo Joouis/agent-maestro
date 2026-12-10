@@ -9,7 +9,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { ClaudeHookState, PodiumSettings } from "../types";
 
@@ -21,6 +21,9 @@ interface RemoteApprovalModalProps {
   onUninstallHook: () => Promise<void>;
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
 }
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 function statusBadge(state: ClaudeHookState): {
   label: string;
@@ -39,7 +42,7 @@ function statusBadge(state: ClaudeHookState): {
       return {
         label: "Not configured",
         className:
-          "bg-zinc-100 text-zinc-700 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700",
+          "bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700",
         Icon: ShieldOff,
       };
     case "port_mismatch":
@@ -88,24 +91,112 @@ export function RemoteApprovalModal({
   const [error, setError] = useState<string | null>(null);
   const [justInstalled, setJustInstalled] = useState(false);
 
-  // Reset transient feedback whenever the modal is closed/reopened, and allow
-  // closing via Escape when no install/uninstall/toggle request is in flight.
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const doneButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const busyActionRef = useRef(busyAction);
+  busyActionRef.current = busyAction;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Manage initial focus, Tab focus trap, Escape dismissal, and focus restoration
+  // on close. Reset transient feedback when closed.
   useEffect(() => {
     if (!open) {
       setError(null);
       setJustInstalled(false);
       return;
     }
+
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    const focusTarget = closeButtonRef.current ?? dialogRef.current;
+    focusTarget?.focus();
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && busyAction === null) {
-        onClose();
+      if (event.key === "Escape") {
+        if (busyActionRef.current === null) {
+          event.preventDefault();
+          onCloseRef.current();
+        }
+        return;
+      }
+
+      if (event.key !== "Tab") {
+        return;
+      }
+
+      const container = dialogRef.current;
+      if (!container) {
+        return;
+      }
+      const focusables = Array.from(
+        container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      );
+      if (focusables.length === 0) {
+        event.preventDefault();
+        container.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (
+          !container.contains(active) ||
+          active === container ||
+          active === first
+        ) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (
+        !container.contains(active) ||
+        active === container ||
+        active === last
+      ) {
+        event.preventDefault();
+        first.focus();
       }
     };
+
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      const prev = previouslyFocusedRef.current;
+      if (prev && prev.isConnected && prev.getClientRects().length > 0) {
+        prev.focus();
+      } else {
+        const candidates = document.querySelectorAll<HTMLElement>(
+          "[data-remote-approval-trigger], [data-modal-focus-fallback]",
+        );
+        for (const el of candidates) {
+          if (!el.hasAttribute("disabled") && el.getClientRects().length > 0) {
+            el.focus();
+            break;
+          }
+        }
+      }
+      previouslyFocusedRef.current = null;
     };
-  }, [open, busyAction, onClose]);
+  }, [open]);
+
+  // If an install/uninstall action finishes and unmounts the previously focused
+  // button while the modal remains open, keep focus inside the dialog.
+  useEffect(() => {
+    if (!open || busyAction !== null) {
+      return;
+    }
+    const container = dialogRef.current;
+    if (container && !container.contains(document.activeElement)) {
+      (doneButtonRef.current ?? closeButtonRef.current ?? container).focus();
+    }
+  }, [open, busyAction, settings?.claudeHook.state]);
 
   if (!open) {
     return null;
@@ -154,18 +245,22 @@ export function RemoteApprovalModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="remote-approvals-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
       onClick={(e) => {
         if (e.target === e.currentTarget && busyAction === null) {
           onClose();
         }
       }}
     >
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-slate-800">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="remote-approvals-title"
+        tabIndex={-1}
+        className="flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl outline-none dark:border-slate-800 dark:bg-slate-900 dark:shadow-2xl dark:shadow-black/50 dark:ring-1 dark:ring-white/10"
+      >
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-slate-800">
           <div className="flex items-center gap-2">
             <Shield className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
             <h2
@@ -176,17 +271,18 @@ export function RemoteApprovalModal({
             </h2>
           </div>
           <button
+            ref={closeButtonRef}
             type="button"
             disabled={busyAction !== null}
             onClick={onClose}
             aria-label="Close remote approvals settings"
-            className="rounded-lg p-1 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-3.5 px-4 py-4 text-xs text-zinc-600 dark:text-zinc-300">
+        <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-4 py-4 text-xs text-slate-600 dark:text-slate-300">
           <div className="space-y-1.5 leading-relaxed">
             <p>
               When <strong>Away Mode is OFF</strong> (or no Podium browser is
@@ -200,9 +296,9 @@ export function RemoteApprovalModal({
             </p>
           </div>
 
-          <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-950/70">
+          <div className="rounded-xl border border-slate-200/90 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/70">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-zinc-800 dark:text-zinc-200">
+              <span className="font-medium text-slate-800 dark:text-slate-200">
                 PermissionRequest HTTP Hook
               </span>
               <span
@@ -214,9 +310,9 @@ export function RemoteApprovalModal({
             </div>
 
             {hook?.settingsPath && (
-              <div className="mt-2 space-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+              <div className="mt-2 space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
                 <div>
-                  <span className="font-medium text-zinc-600 dark:text-zinc-300">
+                  <span className="font-medium text-slate-600 dark:text-slate-300">
                     Settings file:{" "}
                   </span>
                   <code className="break-all font-mono text-[11px]">
@@ -224,14 +320,14 @@ export function RemoteApprovalModal({
                   </code>
                 </div>
                 <div>
-                  <span className="font-medium text-zinc-600 dark:text-zinc-300">
+                  <span className="font-medium text-slate-600 dark:text-slate-300">
                     Hook URL:{" "}
                   </span>
                   <code className="break-all font-mono text-[11px]">
                     {hook.configuredUrl ?? hook.expectedUrl}
                   </code>
                 </div>
-                <p className="pt-0.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                <p className="pt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                   If you launch Claude with a custom{" "}
                   <code className="font-mono">CLAUDE_CONFIG_DIR</code>, make
                   sure it matches this settings directory.
@@ -247,7 +343,10 @@ export function RemoteApprovalModal({
           </div>
 
           {justInstalled && state === "installed" && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] leading-relaxed text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-200">
+            <div
+              role="status"
+              className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] leading-relaxed text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-200"
+            >
               Hook saved to{" "}
               <code className="font-mono">{hook?.settingsPath}</code>. Restart
               or start a new Claude Code session for the hook to load (sessions
@@ -256,12 +355,12 @@ export function RemoteApprovalModal({
           )}
 
           {state === "installed" && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200 px-3 py-2.5 dark:border-zinc-800">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/90 px-3 py-2.5 dark:border-slate-800">
               <div>
-                <div className="font-medium text-zinc-900 dark:text-zinc-100">
+                <div className="font-medium text-slate-900 dark:text-slate-100">
                   Away Mode
                 </div>
-                <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   {awayEffective
                     ? "Active — external prompts are forwarded here"
                     : awayMode
@@ -277,10 +376,10 @@ export function RemoteApprovalModal({
                 onClick={() =>
                   void runAction("toggle", () => onToggleAwayMode(!awayMode))
                 }
-                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition disabled:opacity-50 ${
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition disabled:opacity-50 ${
                   awayMode
-                    ? "bg-amber-500 text-zinc-950 hover:bg-amber-400"
-                    : "border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                    ? "border-amber-400/50 bg-amber-500/15 text-amber-900 hover:bg-amber-500/25 dark:border-amber-500/35 dark:bg-amber-500/20 dark:text-amber-200 dark:hover:bg-amber-500/30"
+                    : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                 }`}
               >
                 {busyAction === "toggle" && (
@@ -292,13 +391,16 @@ export function RemoteApprovalModal({
           )}
 
           {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+            >
               {error}
             </div>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-slate-200/80 px-4 py-3 dark:border-slate-800">
           {canUninstall && (
             <button
               type="button"
@@ -320,7 +422,7 @@ export function RemoteApprovalModal({
               type="button"
               disabled={busyAction !== null}
               onClick={() => void runAction("install", onInstallHook)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white shadow-2xs transition hover:bg-indigo-500 disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white shadow-2xs transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-600 dark:hover:bg-indigo-500"
             >
               {busyAction === "install" ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -334,10 +436,11 @@ export function RemoteApprovalModal({
           )}
 
           <button
+            ref={doneButtonRef}
             type="button"
             disabled={busyAction !== null}
             onClick={onClose}
-            className="inline-flex h-8 items-center rounded-lg border border-zinc-300 bg-white px-3 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            className="inline-flex h-8 items-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             Done
           </button>

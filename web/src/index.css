@@ -1,6 +1,25 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  /* Apply thin subtle scrollbars to nested scroll containers (scrollbar-width does not inherit). */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
+  }
+
+  .dark * {
+    scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
+  }
+
   html,
   body,
   #root {
@@ -29,6 +48,16 @@
   button:disabled,
   [role="switch"]:disabled {
     cursor: not-allowed;
+  }
+
+  :where(button, [role="button"], [role="switch"], a, summary):focus-visible {
+    outline: 2px solid var(--color-indigo-500);
+    outline-offset: 2px;
+  }
+
+  .dark
+    :where(button, [role="button"], [role="switch"], a, summary):focus-visible {
+    outline-color: var(--color-indigo-400);
   }
 }
 
@@ -81,7 +110,7 @@
   margin-top: 0.25rem;
 }
 
-.podium-markdown code {
+.podium-markdown :not(pre) > code {
   font-family:
     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
     monospace;
@@ -89,6 +118,10 @@
   padding: 0.14rem 0.38rem;
   border-radius: 0.35rem;
   background-color: rgba(99, 102, 241, 0.08);
+}
+
+.dark .podium-markdown :not(pre) > code {
+  background-color: rgba(129, 140, 248, 0.16);
 }
 
 .podium-markdown pre {
@@ -102,7 +135,15 @@
   line-height: 1.55;
 }
 
+.dark .podium-markdown pre {
+  background-color: #0f172a;
+  border: 1px solid rgba(51, 65, 85, 0.75);
+}
+
 .podium-markdown pre code {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
   padding: 0;
   background: transparent;
   color: inherit;
@@ -110,15 +151,27 @@
 }
 
 .podium-markdown blockquote {
-  border-left: 3px solid rgba(113, 113, 122, 0.4);
+  border-left: 3px solid rgba(100, 116, 139, 0.4);
   padding-left: 0.75rem;
   color: inherit;
   opacity: 0.85;
 }
 
 .podium-markdown a {
+  color: #4f46e5;
   text-decoration: underline;
+  text-decoration-color: rgba(79, 70, 229, 0.35);
   text-underline-offset: 2px;
+  transition: text-decoration-color 150ms ease;
+}
+
+.podium-markdown a:hover {
+  text-decoration-color: currentColor;
+}
+
+.dark .podium-markdown a {
+  color: #818cf8;
+  text-decoration-color: rgba(129, 140, 248, 0.4);
 }
 
 .podium-markdown table {
@@ -131,7 +184,12 @@
 
 .podium-markdown th,
 .podium-markdown td {
-  border: 1px solid rgba(113, 113, 122, 0.28);
+  border: 1px solid rgba(100, 116, 139, 0.28);
   padding: 0.35rem 0.6rem;
   text-align: left;
+}
+
+.podium-markdown th {
+  font-weight: 600;
+  background-color: rgba(148, 163, 184, 0.08);
 }

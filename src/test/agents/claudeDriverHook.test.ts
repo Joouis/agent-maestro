@@ -259,6 +259,7 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
     const pending1 = await waitFor(() => driver.getPendingInteractions(sid)[0]);
     assert.ok(pending1.requestId.startsWith(`${sid}:hook:`));
     assert.strictEqual(pending1.sessionScopeSummary, "setMode acceptEdits");
+    assert.deepStrictEqual(pending1.sessionScopeRules, ["setMode acceptEdits"]);
     assert.deepStrictEqual(pending1.actions, [
       "accept",
       "accept_session",
@@ -1654,6 +1655,142 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
       driver as unknown as { activeTails: Map<string, unknown> }
     ).activeTails;
     assert.strictEqual(activeTails.has(sid), false);
+    driver.dispose();
+  });
+
+  test("preserves full sessionScopeRules when sessionScopeSummary truncates at 140 chars", async () => {
+    const sid = "77777777-7777-4777-8777-777777777777";
+    await writeSessionJsonl(claudeHome, sid, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        message: { role: "user", content: "run checks" },
+      },
+    ]);
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => claudeHome,
+      checkCliAvailable: async () => true,
+      isAwayModeActive: () => true,
+      getHookSecretGeneration: () => 5,
+      hookFollowUpPollDelayMs: 0,
+    });
+    const ac = new AbortController();
+    const pendingPromise = driver.handleExternalPermissionHook(
+      makeBashHookPayload(sid, workspaceDir, "pnpm test", {
+        permission_suggestions: [
+          {
+            type: "addRules",
+            destination: "session",
+            rules: [
+              {
+                toolName: "Bash",
+                ruleContent: "pnpm run test --filter=@agent-maestro/core:*",
+              },
+              {
+                toolName: "Bash",
+                ruleContent: "git status --porcelain --untracked-files=all",
+              },
+              {
+                toolName: "Edit",
+                ruleContent:
+                  "/workspace/packages/extremely-long-module-name/**",
+              },
+            ],
+          },
+          {
+            type: "addDirectories",
+            destination: "session",
+            directories: ["/workspace/shared/extra-tooling"],
+          },
+        ],
+      }),
+      5,
+      ac.signal,
+    );
+
+    const pending = await waitFor(() => driver.getPendingInteractions(sid)[0]);
+    assert.ok(pending.sessionScopeSummary?.endsWith("…"));
+    assert.strictEqual(pending.sessionScopeSummary?.length, 140);
+    assert.deepStrictEqual(pending.sessionScopeRules, [
+      "allow Bash(pnpm run test --filter=@agent-maestro/core:*)",
+      "allow Bash(git status --porcelain --untracked-files=all)",
+      "allow Edit(/workspace/packages/extremely-long-module-name/**)",
+      "allow dir /workspace/shared/extra-tooling",
+    ]);
+
+    await driver.respondInteraction(sid, pending.requestId, {
+      kind: "approval",
+      decision: "decline",
+    });
+    await pendingPromise;
+    driver.dispose();
+  });
+
+  test("accurately formats replaceRules(deny), removeRules, removeDirectories, and unknown updates in sessionScopeRules", async () => {
+    const sid = "88888888-8888-4888-8888-888888888888";
+    await writeSessionJsonl(claudeHome, sid, workspaceDir, [
+      {
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-10T00:00:00.000Z",
+        message: { role: "user", content: "check rules" },
+      },
+    ]);
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => claudeHome,
+      checkCliAvailable: async () => true,
+      isAwayModeActive: () => true,
+      getHookSecretGeneration: () => 5,
+      hookFollowUpPollDelayMs: 0,
+    });
+    const ac = new AbortController();
+    const pendingPromise = driver.handleExternalPermissionHook(
+      makeBashHookPayload(sid, workspaceDir, "cat notes.txt", {
+        permission_suggestions: [
+          {
+            type: "replaceRules",
+            behavior: "deny",
+            destination: "session",
+            rules: [{ toolName: "Read", ruleContent: "notes/**" }],
+          },
+          {
+            type: "removeRules",
+            behavior: "allow",
+            destination: "session",
+            rules: [{ toolName: "Bash", ruleContent: "rm *" }],
+          },
+          {
+            type: "removeDirectories",
+            destination: "session",
+            directories: ["/tmp/scratch"],
+          },
+          {
+            type: "customUpdate",
+            destination: "session",
+            scope: "strict",
+          },
+        ],
+      }),
+      5,
+      ac.signal,
+    );
+
+    const pending = await waitFor(() => driver.getPendingInteractions(sid)[0]);
+    assert.deepStrictEqual(pending.sessionScopeRules, [
+      "replace with deny Read(notes/**)",
+      "remove allow Bash(rm *)",
+      "remove dir /tmp/scratch",
+      'customUpdate {"scope":"strict"}',
+    ]);
+
+    await driver.respondInteraction(sid, pending.requestId, {
+      kind: "approval",
+      decision: "decline",
+    });
+    await pendingPromise;
     driver.dispose();
   });
 });

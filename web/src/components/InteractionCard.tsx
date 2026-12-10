@@ -1,4 +1,6 @@
 import {
+  ChevronDown,
+  ChevronRight,
   FilePenLine,
   HelpCircle,
   Loader2,
@@ -27,7 +29,7 @@ const APPROVAL_META: Record<
     label: "Accept",
     title: "Allow this tool call once",
     className:
-      "bg-emerald-600 text-white hover:bg-emerald-700 dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400",
+      "bg-emerald-700 text-white hover:bg-emerald-800 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400",
   },
   accept_session: {
     label: "Accept for session",
@@ -37,9 +39,9 @@ const APPROVAL_META: Record<
   },
   decline: {
     label: "Decline",
-    title: "Deny this single tool call (Claude continues the turn)",
+    title: "Deny this single tool call (the agent continues the turn)",
     className:
-      "border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800",
+      "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800",
   },
   cancel: {
     label: "Cancel turn",
@@ -52,6 +54,7 @@ const APPROVAL_META: Record<
 function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
   const [submitting, setSubmitting] = useState<ApprovalAction | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [scopeExpanded, setScopeExpanded] = useState(false);
 
   const actions: ApprovalAction[] =
     interaction.actions && interaction.actions.length > 0
@@ -73,12 +76,18 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
 
   const isCommand = interaction.kind === "command_approval";
   const Icon = isCommand ? Terminal : FilePenLine;
+  const scopeRules = interaction.sessionScopeRules ?? [];
+  const hasExpandableScope =
+    scopeRules.length > 1 ||
+    (scopeRules.length === 1 &&
+      interaction.sessionScopeSummary !== undefined &&
+      scopeRules[0] !== interaction.sessionScopeSummary);
 
   return (
     <div
       role="region"
       aria-label={interaction.title}
-      className="rounded-xl border border-amber-300 bg-amber-50/95 p-3 shadow-xs dark:border-amber-800/80 dark:bg-amber-950/50"
+      className="rounded-xl border border-amber-300 bg-amber-50/95 p-3 shadow-xs dark:border-amber-700/70 dark:bg-amber-950/45"
     >
       <div className="flex items-start gap-2.5">
         <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-200/80 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
@@ -97,7 +106,7 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
           )}
 
           {interaction.command && (
-            <pre className="mt-2 max-h-32 overflow-auto rounded-lg bg-zinc-900 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-zinc-100 dark:bg-black/70">
+            <pre className="mt-2 max-h-32 overflow-auto rounded-lg bg-slate-900 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
               {interaction.command}
             </pre>
           )}
@@ -109,23 +118,63 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
           )}
 
           {interaction.detail && (
-            <pre className="mt-2 max-h-32 overflow-auto rounded-lg border border-amber-200/80 bg-white/80 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-zinc-800 dark:border-amber-900/60 dark:bg-zinc-900/80 dark:text-zinc-200">
+            <pre className="mt-2 max-h-32 overflow-auto rounded-lg bg-slate-900 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
               {interaction.detail}
             </pre>
           )}
 
-          {interaction.sessionScopeSummary &&
+          {(interaction.sessionScopeSummary || scopeRules.length > 0) &&
             actions.includes("accept_session") && (
-              <p className="mt-2 text-[11px] text-amber-900/85 dark:text-amber-200/85">
-                <span className="font-medium">Session scope: </span>
-                <code className="font-mono">
-                  {interaction.sessionScopeSummary}
-                </code>
-              </p>
+              <div className="mt-2 text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                  <span className="font-medium">Session scope:</span>
+                  {!(hasExpandableScope && scopeExpanded) && (
+                    <code className="break-all font-mono">
+                      {interaction.sessionScopeSummary ??
+                        scopeRules.join(" · ")}
+                    </code>
+                  )}
+                  {hasExpandableScope && (
+                    <button
+                      type="button"
+                      aria-expanded={scopeExpanded}
+                      onClick={() => setScopeExpanded((v) => !v)}
+                      className="inline-flex items-center gap-0.5 rounded-sm font-medium text-amber-950 underline decoration-amber-500/60 underline-offset-2 hover:text-amber-800 dark:text-amber-100 dark:hover:text-amber-300"
+                    >
+                      {scopeExpanded ? (
+                        <>
+                          <ChevronDown className="h-3 w-3" />
+                          Hide full rules
+                        </>
+                      ) : (
+                        <>
+                          <ChevronRight className="h-3 w-3" />
+                          Show all {scopeRules.length}{" "}
+                          {scopeRules.length === 1 ? "rule" : "rules"}
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                {hasExpandableScope &&
+                  scopeExpanded &&
+                  scopeRules.length > 0 && (
+                    <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto rounded-lg border border-amber-200/80 bg-white/80 px-2.5 py-2 font-mono text-[11px] text-slate-800 dark:border-amber-900/60 dark:bg-slate-950/70 dark:text-slate-200">
+                      {scopeRules.map((rule, idx) => (
+                        <li key={`${idx}-${rule}`} className="break-all">
+                          {rule}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+              </div>
             )}
 
           {error && (
-            <p className="mt-2 text-xs text-red-700 dark:text-red-300">
+            <p
+              role="alert"
+              className="mt-2 text-xs text-red-700 dark:text-red-300"
+            >
               {error}
             </p>
           )}
@@ -207,7 +256,7 @@ function QuestionBlock({
                 }}
                 className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition disabled:opacity-60 ${
                   active
-                    ? "border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-500 dark:text-white"
+                    ? "border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-600 dark:text-white"
                     : "border-amber-300 bg-white text-slate-800 hover:bg-amber-100/70 dark:border-amber-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-amber-900/40"
                 }`}
               >
@@ -216,7 +265,7 @@ function QuestionBlock({
                   <div
                     className={`mt-0.5 text-[11px] ${
                       active
-                        ? "text-indigo-100"
+                        ? "text-indigo-50"
                         : "text-slate-500 dark:text-slate-400"
                     }`}
                   >
@@ -234,6 +283,7 @@ function QuestionBlock({
           type={question.isSecret ? "password" : "text"}
           value={customText}
           disabled={disabled}
+          aria-label={question.question}
           onChange={(e) => onChangeCustom(e.target.value)}
           placeholder={
             question.options.length > 0
@@ -242,7 +292,7 @@ function QuestionBlock({
                 : "Or type a custom answer..."
               : "Type your answer..."
           }
-          className="w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-zinc-500 dark:border-amber-800 dark:bg-zinc-900 dark:text-zinc-100 dark:focus:border-zinc-400"
+          className="w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 dark:border-amber-800 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:focus:ring-indigo-400/20"
         />
       )}
     </div>
@@ -346,7 +396,7 @@ function UserInputCard({ interaction, onRespond }: InteractionCardProps) {
   return (
     <form
       onSubmit={(e) => void handleSubmit(e)}
-      className="rounded-xl border border-amber-300 bg-amber-50/95 p-3 shadow-xs dark:border-amber-800/80 dark:bg-amber-950/50"
+      className="rounded-xl border border-amber-300 bg-amber-50/95 p-3 shadow-xs dark:border-amber-700/70 dark:bg-amber-950/45"
     >
       <div className="flex items-start gap-2.5">
         <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-200/80 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
@@ -368,7 +418,9 @@ function UserInputCard({ interaction, onRespond }: InteractionCardProps) {
           ))}
 
           {error && (
-            <p className="text-xs text-red-700 dark:text-red-300">{error}</p>
+            <p role="alert" className="text-xs text-red-700 dark:text-red-300">
+              {error}
+            </p>
           )}
 
           <div className="flex justify-end gap-2">
@@ -389,7 +441,7 @@ function UserInputCard({ interaction, onRespond }: InteractionCardProps) {
             <button
               type="submit"
               disabled={!canSubmit || isBusy}
-              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-indigo-600 dark:hover:bg-indigo-500"
             >
               {submittingAction === "submit" && (
                 <Loader2 className="h-3 w-3 animate-spin" />

@@ -83,6 +83,7 @@ export const PendingInteractionSchema = z
     cwd: z.string().optional(),
     reason: z.string().optional(),
     sessionScopeSummary: z.string().optional(),
+    sessionScopeRules: z.array(z.string()).optional(),
     actions: z.array(ApprovalActionSchema).optional(),
     questions: z.array(InteractionQuestionSchema).optional(),
   })

@@ -298,7 +298,8 @@ const TOOL_KIND_META: Record<
     label: "Command",
     plural: "commands",
     icon: Terminal,
-    badgeClass: "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
+    badgeClass:
+      "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
   },
   file_read: {
     label: "Read",
@@ -345,7 +346,8 @@ const TOOL_KIND_META: Record<
     label: "Tool",
     plural: "tools",
     icon: Wrench,
-    badgeClass: "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
+    badgeClass:
+      "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
   },
 };
 
@@ -416,9 +418,9 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
       >
         {hasDetails ? (
           open ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
           )
         ) : (
           <span className="w-3.5 shrink-0" />
@@ -431,7 +433,7 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
           {meta.label}
         </span>
 
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
           {summary}
         </span>
 
@@ -458,23 +460,23 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
       </button>
 
       {open && hasDetails && (
-        <div className="space-y-2 border-t border-zinc-200/80 px-2.5 py-2 dark:border-zinc-800">
+        <div className="space-y-2 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800">
           {step.input !== undefined && (
             <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Input
               </div>
-              <pre className="max-h-48 overflow-auto rounded-md bg-zinc-950 p-2 font-mono text-[11px] leading-relaxed text-zinc-100">
+              <pre className="max-h-48 overflow-auto rounded-md bg-slate-900 p-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
                 {formatPrettyInput(step.input)}
               </pre>
             </div>
           )}
           {step.output !== undefined && step.output !== "" && (
             <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Output
               </div>
-              <pre className="max-h-72 overflow-auto rounded-md bg-zinc-950 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-zinc-100">
+              <pre className="max-h-72 overflow-auto rounded-md bg-slate-900 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
                 {step.output}
               </pre>
             </div>
@@ -489,11 +491,11 @@ function ThinkingStepRow({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
 
   return (
-    <div className="rounded-lg border border-zinc-200/70 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-950/40">
+    <div className="rounded-lg border border-slate-200/75 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-zinc-600 transition hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
+        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-600 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
       >
         {open ? (
           <ChevronDown className="h-3.5 w-3.5 shrink-0" />
@@ -503,13 +505,13 @@ function ThinkingStepRow({ text }: { text: string }) {
         <Brain className="h-3.5 w-3.5 shrink-0 opacity-75" />
         <span className="font-medium">Reasoning</span>
         {!open && (
-          <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-400">
+          <span className="min-w-0 flex-1 truncate text-[11px] text-slate-400">
             {text.replace(/\s+/g, " ").trim()}
           </span>
         )}
       </button>
       {open && (
-        <div className="border-t border-zinc-200/70 px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap text-zinc-600 dark:border-zinc-800 dark:text-zinc-300">
+        <div className="border-t border-slate-200/75 px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap text-slate-600 dark:border-slate-800 dark:text-slate-300">
           {text}
         </div>
       )}
@@ -519,7 +521,7 @@ function ThinkingStepRow({ text }: { text: string }) {
 
 function CommentaryStepRow({ text }: { text: string }) {
   return (
-    <div className="flex items-start gap-2 px-1 py-0.5 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+    <div className="flex items-start gap-2 px-1 py-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
       <MessageSquareText className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-60" />
       <p className="min-w-0 flex-1 whitespace-pre-wrap">{text}</p>
     </div>
@@ -543,7 +545,7 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
         : undefined;
 
   return (
-    <div className="rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/50">
+    <div className="rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/45">
       <button
         type="button"
         onClick={() => setUserToggled(!isOpen)}
@@ -551,9 +553,9 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
         className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs transition hover:bg-slate-100/90 dark:hover:bg-slate-800/50"
       >
         {isOpen ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
         )}
 
         {block.isActive ? (
@@ -561,22 +563,22 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
         ) : hasErrors ? (
           <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
         ) : (
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-zinc-500 dark:text-zinc-400" />
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
         )}
 
-        <span className="shrink-0 font-medium text-zinc-700 dark:text-zinc-200">
+        <span className="shrink-0 font-medium text-slate-700 dark:text-slate-200">
           {block.isActive ? "Working" : "Worked"} · {summary}
         </span>
 
         {!isOpen && latestPreview && (
-          <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-400 sm:inline">
+          <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-slate-400 sm:inline">
             — {latestPreview}
           </span>
         )}
       </button>
 
       {isOpen && (
-        <div className="space-y-1.5 border-t border-zinc-200/80 px-2.5 py-2 dark:border-zinc-800">
+        <div className="space-y-1.5 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800">
           {block.steps.map((step) => {
             if (step.kind === "tool") {
               return (
@@ -623,7 +625,7 @@ export function TranscriptBlockView({ block }: { block: TranscriptBlock }) {
 
     case "assistant_final":
       return (
-        <div className="rounded-2xl border border-slate-200/80 bg-white px-4 py-3.5 shadow-2xs dark:border-slate-800/90 dark:bg-slate-900/85">
+        <div className="px-1 py-0.5">
           <div className="podium-markdown text-slate-800 dark:text-slate-100">
             <Markdown remarkPlugins={[remarkGfm]}>{block.text}</Markdown>
           </div>

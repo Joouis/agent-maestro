@@ -52,16 +52,18 @@ export function Composer({
   const [lockNotice, setLockNotice] = useState<string | null>(null);
   const [retryUnlocked, setRetryUnlocked] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mountedRef = useRef(true);
+  const focusTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    setDraft("");
-    setError(null);
-    setLockNotice(null);
-    setRetryUnlocked(false);
-    setSending(false);
-    setInterrupting(false);
-    setRecheckingLock(false);
-  }, [session.id]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (focusTimerRef.current !== undefined) {
+        window.clearTimeout(focusTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (session.lockState !== "busy") {
@@ -80,6 +82,17 @@ export function Composer({
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [draft]);
+
+  const scheduleFocusTextarea = () => {
+    if (focusTimerRef.current !== undefined) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
+        textareaRef.current?.focus();
+      }
+    }, 0);
+  };
 
   const isBusyLocked = session.lockState === "busy" && !retryUnlocked;
   const canSend = isBusyLocked
@@ -130,16 +143,24 @@ export function Composer({
     setError(null);
     try {
       await onSendMessage(trimmed, "auto");
+      if (!mountedRef.current) {
+        return;
+      }
       setDraft("");
       setRetryUnlocked(false);
     } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 409) {
         // Re-lock composer if the session is still busy on retry; keep draft text.
         setRetryUnlocked(false);
       }
       setError(err instanceof Error ? err.message : "Failed to send message");
     } finally {
-      setSending(false);
+      if (mountedRef.current) {
+        setSending(false);
+      }
     }
   };
 
@@ -152,9 +173,13 @@ export function Composer({
     try {
       await onInterruptTurn();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to stop turn");
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to stop turn");
+      }
     } finally {
-      setInterrupting(false);
+      if (mountedRef.current) {
+        setInterrupting(false);
+      }
     }
   };
 
@@ -167,10 +192,13 @@ export function Composer({
     setLockNotice(null);
     try {
       const fresh = await onRefreshSession();
-      if (fresh && fresh.lockState !== "busy") {
+      if (!mountedRef.current || !fresh || fresh.id !== session.id) {
+        return;
+      }
+      if (fresh.lockState !== "busy") {
         setRetryUnlocked(false);
-        window.setTimeout(() => textareaRef.current?.focus(), 0);
-      } else if (fresh && fresh.agentId === "claude") {
+        scheduleFocusTextarea();
+      } else if (fresh.agentId === "claude") {
         // Claude's external PID lock is directly observable via `GET /sessions/{id}`.
         // Keep the input disabled while the external CLI/Desktop process is still alive.
         setLockNotice(
@@ -180,14 +208,18 @@ export function Composer({
         // Codex writer locks cannot be probed without attempting a resume/send;
         // unlock the composer so the user can retry sending once they closed the other client.
         setRetryUnlocked(true);
-        window.setTimeout(() => textareaRef.current?.focus(), 0);
+        scheduleFocusTextarea();
       }
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to check session status",
-      );
+      if (mountedRef.current) {
+        setError(
+          err instanceof Error ? err.message : "Failed to check session status",
+        );
+      }
     } finally {
-      setRecheckingLock(false);
+      if (mountedRef.current) {
+        setRecheckingLock(false);
+      }
     }
   };
 
@@ -199,17 +231,24 @@ export function Composer({
   };
 
   return (
-    <div className="border-t border-slate-200/80 bg-white/95 px-3 py-2.5 backdrop-blur-sm md:px-6 dark:border-slate-800/80 dark:bg-slate-900/95">
-      <div className="mx-auto max-w-3xl">
+    <div className="pointer-events-none px-3 pb-3 md:px-6 md:pb-4">
+      <div className="pointer-events-auto mx-auto max-w-3xl">
         {error && (
-          <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+          <div
+            role="alert"
+            className="mb-2 flex items-center gap-1.5 rounded-xl border border-red-200/90 bg-red-50/95 px-3 py-1.5 text-xs text-red-700 shadow-xs backdrop-blur-md dark:border-red-900/60 dark:bg-red-950/85 dark:text-red-300"
+          >
             <AlertCircle className="h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 flex-1">{error}</span>
           </div>
         )}
 
         {lockNotice && !error && (
-          <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-300">
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-2 flex items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white/85 px-3 py-1.5 text-[11px] text-slate-600 shadow-xs backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/85 dark:text-slate-300"
+          >
             <Lock className="h-3 w-3 shrink-0 text-slate-400" />
             <span className="min-w-0 flex-1">{lockNotice}</span>
           </div>
@@ -223,12 +262,12 @@ export function Composer({
               globalConnectionState === "connected";
             return (
               <div
-                className={`mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px] ${
+                className={`mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px] shadow-xs backdrop-blur-md ${
                   hookState === "installed" && awayArmed
-                    ? "border-emerald-200/90 bg-emerald-50/70 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
+                    ? "border-emerald-200/90 bg-emerald-50/90 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/75 dark:text-emerald-300"
                     : hookState !== "installed" && hookState !== "not_installed"
-                      ? "border-amber-200/90 bg-amber-50/80 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300"
-                      : "border-indigo-200/70 bg-indigo-50/50 text-slate-700 dark:border-indigo-500/20 dark:bg-indigo-950/30 dark:text-slate-300"
+                      ? "border-amber-200/90 bg-amber-50/90 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/75 dark:text-amber-300"
+                      : "border-indigo-200/80 bg-white/85 text-slate-700 dark:border-indigo-500/25 dark:bg-slate-900/85 dark:text-slate-300"
                 }`}
               >
                 <div className="flex items-center gap-1.5">
@@ -236,7 +275,13 @@ export function Composer({
                   hookState !== "not_installed" ? (
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                   ) : (
-                    <Shield className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                    <Shield
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        hookState === "installed" && awayArmed
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : "text-indigo-500 dark:text-indigo-400"
+                      }`}
+                    />
                   )}
                   <span>
                     {hookState === "not_installed"
@@ -255,7 +300,7 @@ export function Composer({
                   <button
                     type="button"
                     onClick={onOpenRemoteApprovalModal}
-                    className="font-medium text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 dark:text-indigo-300 dark:decoration-indigo-500/60 dark:hover:text-indigo-200"
+                    className="rounded-sm font-medium text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 dark:text-indigo-300 dark:decoration-indigo-500/60 dark:hover:text-indigo-200"
                   >
                     Enable remote approvals
                   </button>
@@ -270,15 +315,21 @@ export function Composer({
                       setError(null);
                       void onToggleAwayMode(true)
                         .catch((err) => {
-                          setError(
-                            err instanceof Error
-                              ? err.message
-                              : "Failed to enable Away Mode",
-                          );
+                          if (mountedRef.current) {
+                            setError(
+                              err instanceof Error
+                                ? err.message
+                                : "Failed to enable Away Mode",
+                            );
+                          }
                         })
-                        .finally(() => setTogglingAway(false));
+                        .finally(() => {
+                          if (mountedRef.current) {
+                            setTogglingAway(false);
+                          }
+                        });
                     }}
-                    className="font-medium text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 disabled:opacity-50 dark:text-indigo-300 dark:decoration-indigo-500/60 dark:hover:text-indigo-200"
+                    className="rounded-sm font-medium text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 disabled:opacity-50 dark:text-indigo-300 dark:decoration-indigo-500/60 dark:hover:text-indigo-200"
                   >
                     Turn on Away Mode
                   </button>
@@ -288,7 +339,7 @@ export function Composer({
                   <button
                     type="button"
                     onClick={onOpenRemoteApprovalModal}
-                    className="font-medium underline underline-offset-2"
+                    className="rounded-sm font-medium underline underline-offset-2"
                   >
                     Inspect hook
                   </button>
@@ -298,10 +349,10 @@ export function Composer({
           })()}
 
         <div
-          className={`flex items-end gap-2 rounded-xl border px-3 py-2 shadow-2xs transition ${
+          className={`flex items-end gap-2 rounded-2xl border px-3.5 py-2.5 backdrop-blur-xl transition ${
             isBusyLocked || !canSend
-              ? "border-slate-200/90 bg-slate-50/90 dark:border-slate-800 dark:bg-slate-950/60"
-              : "border-slate-300/90 bg-white focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-slate-700 dark:bg-slate-950 dark:focus-within:border-indigo-400/70 dark:focus-within:ring-indigo-400/15"
+              ? "border-slate-200/90 bg-white/75 shadow-sm shadow-slate-900/5 dark:border-slate-800/90 dark:bg-slate-900/75 dark:shadow-lg dark:shadow-black/30"
+              : "border-slate-200/95 bg-white/85 shadow-lg shadow-slate-900/8 focus-within:border-indigo-400 focus-within:bg-white/95 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-900/80 dark:shadow-xl dark:shadow-black/40 dark:ring-1 dark:ring-white/5 dark:focus-within:border-indigo-400/70 dark:focus-within:bg-slate-900/95 dark:focus-within:ring-indigo-400/20"
           }`}
         >
           {isBusyLocked && (
@@ -317,7 +368,7 @@ export function Composer({
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
             aria-label="Message input"
-            className="max-h-40 min-h-[24px] flex-1 resize-none bg-transparent text-xs leading-relaxed text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-500"
+            className="max-h-40 min-h-[24px] flex-1 resize-none bg-transparent text-base leading-relaxed text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -359,7 +410,7 @@ export function Composer({
               disabled={!canSubmitNow || sending || !draft.trim()}
               onClick={() => void submitMessage()}
               aria-label={canSteer ? "Steer turn" : "Send message"}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white shadow-2xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-indigo-500 dark:hover:bg-indigo-400"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white shadow-2xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-indigo-600 dark:hover:bg-indigo-500"
             >
               {sending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
