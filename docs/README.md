@@ -23,7 +23,7 @@ The running `/openapi.json` supplies route schemas. It complements these guides;
 - [Codex collaboration E2E](codex-multi-agent-e2e.md): authenticated manual test.
 - [Remote Roo demo](../examples/demo-site/README.md): local UI and protected remote access.
 - [Contributor instructions](../AGENTS.md), [release procedure](../.claude/commands/release.md), and [issue tracker](agents/issue-tracker.md).
-- [Code-review workflow](../.github/skills/code-review/SKILL.md).
+- [Code-review workflow](../.agents/skills/code-review/SKILL.md), [Review-council workflow](../.agents/skills/review-council/SKILL.md), and [LLM proxy E2E workflow](../.agents/skills/proxy-e2e/SKILL.md).
 
 ## Design Records
 

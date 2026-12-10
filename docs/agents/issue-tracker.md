@@ -1,6 +1,6 @@
 <!--
 Source: https://github.com/mattpocock/skills/blob/main/skills/engineering/setup-matt-pocock-skills/issue-tracker-github.md
-License: ../../.github/skills/code-review/LICENSE
+License: ../../.agents/skills/code-review/LICENSE
 -->
 
 # Issue Tracker: GitHub
