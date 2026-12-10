@@ -638,12 +638,23 @@ export function orderGeminiToolResults(
       );
       replyStart++;
     }
+    const skipAssistantRun = () => {
+      for (let i = index + 1; i < replyStart; i++) {
+        output.push(messages[i]);
+      }
+      index = replyStart - 1;
+    };
     if (calls.length < 2) {
+      skipAssistantRun();
+      continue;
+    }
+    const first = messages[replyStart];
+    if (!first) {
+      skipAssistantRun();
       continue;
     }
     const results: vscode.LanguageModelToolResultPart[] = [];
     const context: ModelInputPart[] = [];
-    const first = messages[replyStart];
     let end = replyStart;
     for (; end < messages.length && results.length < calls.length; end++) {
       const next = messages[end];
@@ -667,6 +678,7 @@ export function orderGeminiToolResults(
     // The shared history normalizer handles missing, duplicate and orphaned IDs.
     // Only reassemble a complete batch; never infer or synthesize a result.
     if (results.length !== calls.length) {
+      skipAssistantRun();
       continue;
     }
     const byId = new Map(results.map((result) => [result.callId, result]));
@@ -676,6 +688,7 @@ export function orderGeminiToolResults(
       return result;
     });
     if (!ordered.every((part) => part !== undefined)) {
+      skipAssistantRun();
       continue;
     }
     if (

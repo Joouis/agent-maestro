@@ -22,14 +22,26 @@ import {
   convertGeminiToolConfigToVSCode,
   convertGeminiToolsToVSCode,
   extractGeminiUsage,
+  isBadRequestLikeError,
+  stripThinkingPartsFromMessages,
+  thinkingToGeminiThoughtSignature,
 } from "../utils/gemini";
-import { sendLanguageModelRequest } from "../utils/languageModelRequest";
+import {
+  type SentLanguageModelRequest,
+  isGeminiClient,
+  prepareMessagesForLanguageModel,
+  sendLanguageModelRequest,
+} from "../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
   LanguageModelRequestTimeoutError,
   interruptibleLanguageModelStream,
 } from "../utils/languageModelRequestLifecycle";
+import {
+  encryptedThinkingOptions,
+  isThinkingPart,
+} from "../utils/languageModelThinking";
 import { SSE_HEARTBEAT, withSseHeartbeat } from "../utils/sseHeartbeat";
 
 // ============================================================================
@@ -40,8 +52,10 @@ import { SSE_HEARTBEAT, withSseHeartbeat } from "../utils/sseHeartbeat";
  * Prepare Gemini request by converting to VSCode format.
  */
 const prepareGeminiRequest = ({
+  client,
   requestBody,
 }: {
+  client: vscode.LanguageModelChat;
   requestBody: GenerateContentRequest;
 }) => {
   logger.debug("Gemini request payload:");
@@ -49,11 +63,14 @@ const prepareGeminiRequest = ({
 
   const { systemInstruction, contents, tools, generationConfig, toolConfig } =
     requestBody;
+  const geminiClient = isGeminiClient(client);
 
   // Convert to VSCode messages
   const vsCodeLmMessages: vscode.LanguageModelChatMessage[] = [
     ...convertGeminiSystemInstructionToVSCode(systemInstruction),
-    ...convertGeminiContentsToVSCode(contents || []),
+    ...convertGeminiContentsToVSCode(contents || [], {
+      preserveThoughtSignatures: geminiClient,
+    }),
   ];
 
   // Build request options
@@ -65,6 +82,7 @@ const prepareGeminiRequest = ({
     toolMode: convertGeminiToolConfigToVSCode(
       toolConfig?.functionCallingConfig,
     ),
+    ...(geminiClient ? encryptedThinkingOptions() : {}),
   };
 
   return {
@@ -124,6 +142,121 @@ const getFallbackGeminiUsage = async ({
     promptTokenCount,
     thoughtsTokenCount: 0,
     totalTokenCount: promptTokenCount + candidatesTokenCount,
+  };
+};
+
+const isRetryableSignatureError = (error: unknown): boolean =>
+  !(error instanceof LanguageModelRequestTimeoutError) &&
+  !(error instanceof LanguageModelClientDisconnectedError) &&
+  isBadRequestLikeError(error);
+
+const sendGeminiRequestWithSignatureFallback = async ({
+  client,
+  messages,
+  options,
+  copilotConfiguration,
+  lifecycle,
+  resolve,
+  onFallbackMessages,
+  onFallbackClient,
+}: {
+  client: vscode.LanguageModelChat;
+  messages: vscode.LanguageModelChatMessage[];
+  options: vscode.LanguageModelChatRequestOptions;
+  copilotConfiguration: ReturnType<typeof getCopilotModelConfiguration>;
+  lifecycle: LanguageModelRequestLifecycle;
+  resolve: typeof getChatModelClient;
+  onFallbackMessages?: (messages: vscode.LanguageModelChatMessage[]) => void;
+  onFallbackClient?: (client: vscode.LanguageModelChat) => void;
+}): Promise<{
+  stream: AsyncIterable<unknown>;
+  client: vscode.LanguageModelChat;
+  dispatchedMessages: vscode.LanguageModelChatMessage[];
+}> => {
+  const stripped = stripThinkingPartsFromMessages(messages);
+  let sent: SentLanguageModelRequest;
+  try {
+    sent = await sendLanguageModelRequest({
+      client,
+      messages,
+      options,
+      copilotConfiguration,
+      lifecycle,
+      resolve,
+    });
+  } catch (error) {
+    if (!stripped || !isRetryableSignatureError(error)) {
+      throw error;
+    }
+    logger.warn(
+      `Gemini request rejected with replayed thoughtSignature; retrying once without thoughtSignatures (${error instanceof Error ? error.message : String(error)})`,
+    );
+    onFallbackMessages?.(stripped);
+    const retried = await sendLanguageModelRequest({
+      client,
+      messages: stripped,
+      options,
+      copilotConfiguration,
+      lifecycle,
+      resolve,
+    });
+    return {
+      stream: retried.response.stream,
+      client: retried.client,
+      dispatchedMessages: stripped,
+    };
+  }
+
+  if (!stripped) {
+    return {
+      stream: sent.response.stream,
+      client: sent.client,
+      dispatchedMessages: messages,
+    };
+  }
+
+  // VS Code LM providers can resolve sendRequest and surface HTTP 400 errors on
+  // the first stream iteration. Keep the one-shot fallback active until the
+  // first chunk is yielded so JSON and SSE both recover cleanly without
+  // retrying after any output has started.
+  async function* streamWithStartupFallback(): AsyncGenerator<unknown> {
+    let yieldedAnyChunk = false;
+    try {
+      for await (const chunk of sent.response.stream) {
+        yieldedAnyChunk = true;
+        yield chunk;
+      }
+      return;
+    } catch (error) {
+      if (
+        yieldedAnyChunk ||
+        lifecycle.signal.aborted ||
+        !isRetryableSignatureError(error)
+      ) {
+        throw error;
+      }
+      logger.warn(
+        `Gemini stream rejected with replayed thoughtSignature before first chunk; retrying once without thoughtSignatures (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+
+    onFallbackMessages?.(stripped!);
+    const retried = await sendLanguageModelRequest({
+      client: sent.client,
+      messages: stripped!,
+      options,
+      copilotConfiguration,
+      lifecycle,
+      resolve,
+    });
+    onFallbackClient?.(retried.client);
+    yield* retried.response.stream;
+  }
+
+  return {
+    stream: streamWithStartupFallback(),
+    client: sent.client,
+    dispatchedMessages: messages,
   };
 };
 
@@ -404,9 +537,14 @@ export function registerGeminiRoutes(
       );
       const { vsCodeLmMessages, lmRequestOptions, copilotConfiguration } =
         prepareGeminiRequest({
+          client,
           requestBody,
         });
-      lmChatMessages = vsCodeLmMessages;
+      const preparedMessages = prepareMessagesForLanguageModel(
+        client,
+        vsCodeLmMessages,
+      );
+      lmChatMessages = preparedMessages;
 
       logger.info(
         `→ /v1beta/models/${modelWithMethod} | model: ${
@@ -415,43 +553,111 @@ export function registerGeminiRoutes(
       );
 
       // 3. Send request to VSCode LM API
-      // No Gemini request field is currently mapped to Copilot reasoning effort.
       const cancellationToken = requestLifecycle.token;
-      const sent = await sendLanguageModelRequest({
+      const {
+        stream: responseStream,
+        client: activeClient,
+        dispatchedMessages,
+      } = await sendGeminiRequestWithSignatureFallback({
         client,
-        messages: vsCodeLmMessages,
+        messages: preparedMessages,
         options: lmRequestOptions,
         copilotConfiguration,
         lifecycle: requestLifecycle,
         resolve: resolveChatModelClient,
+        onFallbackMessages: (messages) => {
+          lmChatMessages = messages;
+        },
+        onFallbackClient: (nextClient) => {
+          client = nextClient;
+        },
       });
-      const response = sent.response;
-      client = sent.client;
+      lmChatMessages = dispatchedMessages;
+      client = activeClient;
 
       // 4. Process response (always non-streaming for generateContent)
       const parts: Part[] = [];
       let accumulatedText = "";
       let responseUsage: GeminiTokenUsage | undefined;
+      let pendingLeadingWhitespace = "";
+      let hasVisibleOutput = false;
+      let hasToolCall = false;
+      let pendingThoughtSignature: string | undefined;
 
       for await (const chunk of interruptibleLanguageModelStream(
-        response.stream,
+        responseStream,
         requestLifecycle,
       )) {
         if (chunk instanceof vscode.LanguageModelTextPart) {
           const text = chunk.value;
-          parts.push({ text });
-          accumulatedText += text;
+          if (!hasVisibleOutput) {
+            if (!text.trim()) {
+              pendingLeadingWhitespace += text;
+              continue;
+            }
+            const combined = pendingLeadingWhitespace + text;
+            pendingLeadingWhitespace = "";
+            hasVisibleOutput = true;
+            parts.push({ text: combined });
+            accumulatedText += combined;
+          } else {
+            parts.push({ text });
+            accumulatedText += text;
+          }
         } else if (chunk instanceof vscode.LanguageModelToolCallPart) {
-          parts.push({
+          // Discard pre-tool whitespace-only filler (e.g. "\n" or Copilot's
+          // pre-tool spacer " ") so tool-call turns stay clean.
+          pendingLeadingWhitespace = "";
+          hasVisibleOutput = true;
+          const attachSignature = !hasToolCall && pendingThoughtSignature;
+          const functionCallPart: Part = {
             functionCall: {
               id: chunk.callId,
               name: chunk.name,
               args: chunk.input as Record<string, unknown>,
             },
-          });
+            ...(attachSignature ? { thoughtSignature: attachSignature } : {}),
+          };
+          if (attachSignature) {
+            pendingThoughtSignature = undefined;
+          }
+          hasToolCall = true;
+          parts.push(functionCallPart);
           accumulatedText += JSON.stringify(chunk);
+        } else if (isThinkingPart(chunk)) {
+          const signature = thinkingToGeminiThoughtSignature(chunk);
+          if (signature) {
+            pendingThoughtSignature = signature;
+          }
         } else if (chunk instanceof vscode.LanguageModelDataPart) {
           responseUsage = extractGeminiUsage(chunk) ?? responseUsage;
+        }
+      }
+
+      // Emit trailing thoughtSignature only when the turn produced visible
+      // output. When a signature arrives after tool calls, attach it to the
+      // first functionCall part (matching Gemini's documented wire shape);
+      // otherwise append a trailing signature carrier for text-only turns.
+      // Dropping whitespace-only turns lets clients such as Antigravity CLI
+      // trigger their empty-output retry.
+      if (
+        !hasVisibleOutput &&
+        (pendingLeadingWhitespace || pendingThoughtSignature)
+      ) {
+        logger.debug(
+          `/v1beta/models/${modelWithMethod} | dropped empty/whitespace-only turn (whitespace=${pendingLeadingWhitespace.length}, thoughtSignature=${Boolean(pendingThoughtSignature)})`,
+        );
+      } else if (hasVisibleOutput && pendingThoughtSignature) {
+        const firstCallPart = parts.find(
+          (part) => part.functionCall !== undefined,
+        );
+        if (firstCallPart && !firstCallPart.thoughtSignature) {
+          firstCallPart.thoughtSignature = pendingThoughtSignature;
+        } else {
+          parts.push({
+            text: "",
+            thoughtSignature: pendingThoughtSignature,
+          });
         }
       }
 
@@ -582,9 +788,14 @@ export function registerGeminiRoutes(
         );
         const { vsCodeLmMessages, lmRequestOptions, copilotConfiguration } =
           prepareGeminiRequest({
+            client,
             requestBody,
           });
-        lmChatMessages = vsCodeLmMessages;
+        const preparedMessages = prepareMessagesForLanguageModel(
+          client,
+          vsCodeLmMessages,
+        );
+        lmChatMessages = preparedMessages;
 
         logger.info(
           `→ /v1beta/models/${modelWithMethod} | model: ${
@@ -593,18 +804,27 @@ export function registerGeminiRoutes(
         );
 
         // 3. Send request to VSCode LM API
-        // No Gemini request field is currently mapped to Copilot reasoning effort.
         const cancellationToken = requestLifecycle.token;
-        const sent = await sendLanguageModelRequest({
+        const {
+          stream: responseStream,
+          client: activeClient,
+          dispatchedMessages,
+        } = await sendGeminiRequestWithSignatureFallback({
           client,
-          messages: vsCodeLmMessages,
+          messages: preparedMessages,
           options: lmRequestOptions,
           copilotConfiguration,
           lifecycle: requestLifecycle,
           resolve: resolveChatModelClient,
+          onFallbackMessages: (messages) => {
+            lmChatMessages = messages;
+          },
+          onFallbackClient: (nextClient) => {
+            client = nextClient;
+          },
         });
-        const response = sent.response;
-        client = sent.client;
+        lmChatMessages = dispatchedMessages;
+        client = activeClient;
 
         // 4. Always stream the response
         return streamSSE(
@@ -612,10 +832,14 @@ export function registerGeminiRoutes(
           async (stream) => {
             let accumulatedText = "";
             let responseUsage: GeminiTokenUsage | undefined;
+            let pendingLeadingWhitespace = "";
+            let hasVisibleOutput = false;
+            let hasToolCall = false;
+            let pendingThoughtSignature: string | undefined;
 
             for await (const chunk of withSseHeartbeat(
               interruptibleLanguageModelStream(
-                response.stream,
+                responseStream,
                 requestLifecycle!,
               ),
               options.heartbeatIntervalMs,
@@ -630,7 +854,16 @@ export function registerGeminiRoutes(
               }
 
               if (chunk instanceof vscode.LanguageModelTextPart) {
-                const text = chunk.value;
+                let text = chunk.value;
+                if (!hasVisibleOutput) {
+                  if (!text.trim()) {
+                    pendingLeadingWhitespace += text;
+                    continue;
+                  }
+                  text = pendingLeadingWhitespace + text;
+                  pendingLeadingWhitespace = "";
+                  hasVisibleOutput = true;
+                }
                 accumulatedText += text;
 
                 // Send streaming chunk
@@ -652,13 +885,23 @@ export function registerGeminiRoutes(
                   }),
                 );
               } else if (chunk instanceof vscode.LanguageModelToolCallPart) {
+                pendingLeadingWhitespace = "";
+                hasVisibleOutput = true;
+                const attachSignature = !hasToolCall && pendingThoughtSignature;
                 const functionCallPart: Part = {
                   functionCall: {
                     id: chunk.callId,
                     name: chunk.name,
                     args: chunk.input as Record<string, unknown>,
                   },
+                  ...(attachSignature
+                    ? { thoughtSignature: attachSignature }
+                    : {}),
                 };
+                if (attachSignature) {
+                  pendingThoughtSignature = undefined;
+                }
+                hasToolCall = true;
                 accumulatedText += JSON.stringify(chunk);
 
                 // Send function call chunk
@@ -679,12 +922,18 @@ export function registerGeminiRoutes(
                     data: JSON.stringify(streamChunk),
                   }),
                 );
+              } else if (isThinkingPart(chunk)) {
+                const signature = thinkingToGeminiThoughtSignature(chunk);
+                if (signature) {
+                  pendingThoughtSignature = signature;
+                }
               } else if (chunk instanceof vscode.LanguageModelDataPart) {
                 responseUsage = extractGeminiUsage(chunk) ?? responseUsage;
               }
             }
 
-            // Send final chunk with usage metadata
+            // Send final chunk with usage metadata (and any trailing
+            // thoughtSignature when the turn produced visible output).
             const usageMetadata =
               responseUsage ??
               (await requestLifecycle!.waitFor(
@@ -697,9 +946,38 @@ export function registerGeminiRoutes(
               ));
             inputTokens = usageMetadata.promptTokenCount;
 
+            if (
+              !hasVisibleOutput &&
+              (pendingLeadingWhitespace || pendingThoughtSignature)
+            ) {
+              logger.debug(
+                `/v1beta/models/${modelWithMethod} (stream) | dropped empty/whitespace-only turn (whitespace=${pendingLeadingWhitespace.length}, thoughtSignature=${Boolean(pendingThoughtSignature)})`,
+              );
+            }
+
             const finalChunk: GenerateContentResponse = {
               candidates: [
                 {
+                  ...(hasVisibleOutput && pendingThoughtSignature
+                    ? {
+                        content: {
+                          parts: [
+                            {
+                              text: "",
+                              thoughtSignature: pendingThoughtSignature,
+                            },
+                          ],
+                          role: "model",
+                        },
+                      }
+                    : !hasVisibleOutput
+                      ? {
+                          content: {
+                            parts: [],
+                            role: "model",
+                          },
+                        }
+                      : {}),
                   finishReason: FinishReason.STOP,
                   index: 0,
                 },

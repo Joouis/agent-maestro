@@ -18,7 +18,10 @@ import {
 import { logger } from "../../../utils/logger";
 import { CommonResponseError } from "../../schemas/openai";
 import { handleErrorWithLogging } from "../../utils/errorDiagnostics";
-import { sendLanguageModelRequest } from "../../utils/languageModelRequest";
+import {
+  prepareMessagesForLanguageModel,
+  sendLanguageModelRequest,
+} from "../../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
@@ -344,7 +347,10 @@ export function registerOpenaiResponsesRoutes(
       );
 
       // 6. Convert input to VSCode messages
-      const vsCodeMessages = convertResponsesInputToVSCode(input, instructions);
+      const vsCodeMessages = prepareMessagesForLanguageModel(
+        client,
+        convertResponsesInputToVSCode(input, instructions),
+      );
       lmChatMessages = vsCodeMessages;
 
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {

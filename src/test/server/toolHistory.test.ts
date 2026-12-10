@@ -258,6 +258,30 @@ suite("Unified tool history", () => {
     ]);
     assert.deepStrictEqual(splitInOrder[1].content, [one, two]);
     assert.strictEqual(splitInOrder[2], next);
+    const incompleteSplit = [
+      vscode.LanguageModelChatMessage.Assistant([firstCall]),
+      vscode.LanguageModelChatMessage.Assistant([secondCall, call("three")]),
+      vscode.LanguageModelChatMessage.User([result("three", "gamma"), two]),
+    ];
+    assert.deepStrictEqual(
+      orderGeminiToolResults(incompleteSplit),
+      incompleteSplit,
+    );
+    const trailingCalls = [turn];
+    assert.deepStrictEqual(
+      orderGeminiToolResults(trailingCalls),
+      trailingCalls,
+    );
+    const trailingSplitCalls = [
+      vscode.LanguageModelChatMessage.Assistant([firstCall]),
+      vscode.LanguageModelChatMessage.Assistant([commentary]),
+      vscode.LanguageModelChatMessage.Assistant([secondCall]),
+    ];
+    assert.deepStrictEqual(
+      orderGeminiToolResults(trailingSplitCalls),
+      trailingSplitCalls,
+    );
+    assert.deepStrictEqual(orderGeminiToolResults(split), split);
   });
   for (const [name, convert] of Object.entries(adapters)) {
     suite(name, () => {

@@ -66,9 +66,22 @@ export async function sendLanguageModelRequest(
   return lifecycle.waitFor(sendWithStaleModelRetry(params));
 }
 
-const isGeminiClient = (client: vscode.LanguageModelChat): boolean =>
+export const isGeminiClient = (client: vscode.LanguageModelChat): boolean =>
   client.family?.toLowerCase().includes("gemini") ||
   client.id?.toLowerCase().includes("gemini");
+
+/**
+ * Prepares VS Code LM messages for the target model before dispatch.
+ * Idempotent: routes call this ahead of time so error diagnostics match the
+ * dispatched payload, while {@link sendWithStaleModelRetry} also applies it
+ * to guarantee direct callers (e.g. web-search rounds) stay normalized.
+ */
+export function prepareMessagesForLanguageModel(
+  client: vscode.LanguageModelChat,
+  messages: vscode.LanguageModelChatMessage[],
+): vscode.LanguageModelChatMessage[] {
+  return isGeminiClient(client) ? orderGeminiToolResults(messages) : messages;
+}
 
 async function sendWithStaleModelRetry({
   client,
@@ -83,7 +96,7 @@ async function sendWithStaleModelRetry({
     lmClient: vscode.LanguageModelChat,
   ): Promise<SentLanguageModelRequest> => ({
     response: await lmClient.sendRequest(
-      isGeminiClient(lmClient) ? orderGeminiToolResults(messages) : messages,
+      prepareMessagesForLanguageModel(lmClient, messages),
       copilotConfiguration === false
         ? options
         : withCopilotConfiguration(lmClient, options, copilotConfiguration),
