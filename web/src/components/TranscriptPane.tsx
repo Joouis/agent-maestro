@@ -88,19 +88,77 @@ export function TranscriptPane({
   const jumpButtonHoveredRef = useRef(false);
   const jumpButtonFocusedRef = useRef(false);
   const [showJumpButton, setShowJumpButton] = useState(false);
+  const [todayDate, setTodayDate] = useState(() => new Date());
+  const [localTimeZone, setLocalTimeZone] = useState(
+    () =>
+      `${Intl.DateTimeFormat().resolvedOptions().timeZone}:${new Date().getTimezoneOffset()}`,
+  );
   const [bottomDockHeight, setBottomDockHeight] = useState(
     DEFAULT_BOTTOM_DOCK_HEIGHT_PX,
   );
+
+  // Refresh the local calendar-day anchor at midnight and when returning to a
+  // backgrounded tab so "today" time dividers (`HH:mm`) roll over to `MM/dd/yy HH:mm`
+  // and day-crossing dividers recompute if the OS timezone changed.
+  useEffect(() => {
+    let midnightTimer: number | undefined;
+    const refreshTodayIfChanged = () => {
+      const now = new Date();
+      const nextTz = `${Intl.DateTimeFormat().resolvedOptions().timeZone}:${now.getTimezoneOffset()}`;
+      setLocalTimeZone((prev) => (prev === nextTz ? prev : nextTz));
+      setTodayDate((prev) =>
+        prev.getFullYear() === now.getFullYear() &&
+        prev.getMonth() === now.getMonth() &&
+        prev.getDate() === now.getDate() &&
+        prev.getTimezoneOffset() === now.getTimezoneOffset()
+          ? prev
+          : now,
+      );
+    };
+    const scheduleMidnightTick = () => {
+      if (midnightTimer !== undefined) {
+        window.clearTimeout(midnightTimer);
+      }
+      const now = new Date();
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        1,
+      );
+      const delay = Math.max(1000, nextMidnight.getTime() - now.getTime());
+      midnightTimer = window.setTimeout(() => {
+        refreshTodayIfChanged();
+        scheduleMidnightTick();
+      }, delay);
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshTodayIfChanged();
+        scheduleMidnightTick();
+      }
+    };
+    scheduleMidnightTick();
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      if (midnightTimer !== undefined) {
+        window.clearTimeout(midnightTimer);
+      }
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
 
   const isSessionActive =
     session?.status === "running" ||
     session?.status === "waiting_approval" ||
     session?.status === "waiting_question";
 
-  const blocks = useMemo(
-    () => buildTranscriptBlocks(events, isSessionActive),
-    [events, isSessionActive],
-  );
+  const blocks = useMemo(() => {
+    void localTimeZone;
+    return buildTranscriptBlocks(events, isSessionActive);
+  }, [events, isSessionActive, localTimeZone]);
 
   const clearJumpTimers = useCallback(() => {
     if (scrollStopTimerRef.current !== undefined) {
@@ -350,6 +408,7 @@ export function TranscriptPane({
                       : `${block.kind}-${block.seq}`
                   }
                   block={block}
+                  now={todayDate}
                 />
               ))
             )}
