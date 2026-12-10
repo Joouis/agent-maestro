@@ -2381,4 +2381,120 @@ suite("Normalized history through official SDKs", () => {
       assert.strictEqual(attempts, 1);
     }
   });
+
+  test("Gemini does not attach mid-stream thoughtSignature to a subsequent parallel functionCall", async () => {
+    const runtime = getThinkingRuntime();
+    if (!runtime) {
+      return;
+    }
+
+    const model = {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      vendor: "copilot",
+      family: "gemini-4-neon",
+      version: "1",
+      maxInputTokens: 64000,
+      sendRequest: async () => ({
+        stream: (async function* () {
+          yield new vscode.LanguageModelToolCallPart("call_1", "lookup", {
+            q: "a",
+          });
+          yield new runtime.Thinking("", "bWlkLXN0cmVhbS1zaWc=", {
+            encrypted_content: "bWlkLXN0cmVhbS1zaWc=",
+            vscode_thinking_origin_api: "chatCompletions",
+          });
+          yield new vscode.LanguageModelToolCallPart("call_2", "lookup", {
+            q: "b",
+          });
+        })(),
+        text: (async function* () {})(),
+      }),
+      countTokens: async () => 1,
+    } as unknown as vscode.LanguageModelChat;
+
+    const app = new OpenAPIHono();
+    registerGeminiRoutes(app, {
+      resolveChatModelClient: async () => ({ client: model }),
+    });
+
+    // Non-streaming: backfills onto the first functionCall rather than call_2.
+    const jsonRes = await app.request(
+      "/v1beta/models/gemini-4-neon:generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "run tools" }] }],
+        }),
+      },
+    );
+    assert.strictEqual(jsonRes.status, 200);
+    const jsonBody = (await jsonRes.json()) as {
+      candidates: Array<{
+        content: {
+          parts: Array<{
+            functionCall?: { id?: string };
+            thoughtSignature?: string;
+          }>;
+        };
+      }>;
+    };
+    assert.strictEqual(jsonBody.candidates[0].content.parts.length, 2);
+    assert.strictEqual(
+      jsonBody.candidates[0].content.parts[0].functionCall?.id,
+      "call_1",
+    );
+    assert.strictEqual(
+      jsonBody.candidates[0].content.parts[0].thoughtSignature,
+      "bWlkLXN0cmVhbS1zaWc=",
+    );
+    assert.strictEqual(
+      jsonBody.candidates[0].content.parts[1].functionCall?.id,
+      "call_2",
+    );
+    assert.strictEqual(
+      jsonBody.candidates[0].content.parts[1].thoughtSignature,
+      undefined,
+    );
+
+    // Streaming: leaves call_2 unsigned and emits trailing carrier on final chunk.
+    const sseRes = await app.request(
+      "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: "run tools" }] }],
+        }),
+      },
+    );
+    assert.strictEqual(sseRes.status, 200);
+    const sseParts = (await sseRes.text())
+      .split("\n\n")
+      .filter((b) => b.startsWith("data: "))
+      .flatMap((b) => {
+        const ev = JSON.parse(b.slice(6)) as {
+          candidates?: Array<{
+            content?: {
+              parts?: Array<{
+                text?: string;
+                thoughtSignature?: string;
+                functionCall?: { id?: string };
+              }>;
+            };
+          }>;
+        };
+        return ev.candidates?.[0]?.content?.parts ?? [];
+      });
+    assert.strictEqual(sseParts.length, 3);
+    assert.strictEqual(sseParts[0].functionCall?.id, "call_1");
+    assert.strictEqual(sseParts[0].thoughtSignature, undefined);
+    assert.strictEqual(sseParts[1].functionCall?.id, "call_2");
+    assert.strictEqual(sseParts[1].thoughtSignature, undefined);
+    assert.deepStrictEqual(sseParts[2], {
+      text: "",
+      thoughtSignature: "bWlkLXN0cmVhbS1zaWc=",
+    });
+  });
 });

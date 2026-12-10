@@ -130,6 +130,17 @@ const isReplayableThoughtSignature = (value: unknown): value is string =>
   value.length > 0 &&
   !SYNTHETIC_THOUGHT_SIGNATURES.has(value);
 
+const isSignatureOnlyCarrierPart = (part: Part): boolean =>
+  part.thoughtSignature !== undefined &&
+  (part.text === undefined || part.text === "") &&
+  Object.entries(part).every(
+    ([key, value]) =>
+      value === undefined ||
+      key === "thoughtSignature" ||
+      key === "thought" ||
+      key === "text",
+  );
+
 /**
  * Strips `LanguageModelThinkingPart` entries from messages so a Gemini request
  * that fails upstream due to a rejected/foreign replayed `thoughtSignature` can
@@ -418,15 +429,9 @@ export const convertGeminiContentsToVSCode = (
         }
 
         // Signature-only carrier parts (e.g. `{ text: "", thoughtSignature }`)
-        // carry no visible text; omit the empty text part after capturing the
-        // signature above.
-        if (
-          isModel &&
-          part.thoughtSignature !== undefined &&
-          !part.functionCall &&
-          !part.inlineData &&
-          (part.text === undefined || part.text === "")
-        ) {
+        // carry no visible text or structured payload; omit the empty carrier
+        // after capturing the signature above.
+        if (isModel && isSignatureOnlyCarrierPart(part)) {
           continue;
         }
 

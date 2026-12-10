@@ -1626,5 +1626,52 @@ suite("Gemini Conversion Utils Test Suite", () => {
         );
       }
     });
+
+    test("preserves signed structured model parts instead of treating them as signature-only carriers", () => {
+      const runtime = getThinkingRuntime();
+      const contents: Content[] = [
+        { role: "user", parts: [{ text: "run code" }] },
+        {
+          role: "model",
+          parts: [
+            {
+              executableCode: { language: "PYTHON", code: "print(1)" },
+              thoughtSignature: "Y29kZS1zaWc=",
+            } as unknown as Content["parts"] extends Array<infer P> ? P : never,
+            {
+              codeExecutionResult: { outcome: "OUTCOME_OK", output: "1\n" },
+              thoughtSignature: "Y29kZS1zaWc=",
+            } as unknown as Content["parts"] extends Array<infer P> ? P : never,
+          ],
+        },
+        { role: "user", parts: [{ text: "thanks" }] },
+      ];
+
+      const converted = convertGeminiContentsToVSCode(contents, {
+        preserveThoughtSignatures: true,
+      });
+
+      assert.strictEqual(converted.length, 3);
+      assert.strictEqual(
+        converted[1].role,
+        vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      const texts = converted[1].content
+        .filter(
+          (p): p is vscode.LanguageModelTextPart =>
+            p instanceof vscode.LanguageModelTextPart,
+        )
+        .map((p) => p.value);
+      assert.strictEqual(texts.length, 2);
+      assert.ok(texts[0].includes("print(1)"));
+      assert.ok(texts[1].includes("OUTCOME_OK"));
+      if (runtime) {
+        const thinking = converted[1].content.find(
+          (p) => p instanceof runtime.Thinking,
+        ) as { id?: string } | undefined;
+        assert.ok(thinking);
+        assert.strictEqual(thinking.id, "Y29kZS1zaWc=");
+      }
+    });
   });
 });

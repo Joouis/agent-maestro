@@ -581,6 +581,7 @@ export function registerGeminiRoutes(
       let responseUsage: GeminiTokenUsage | undefined;
       let pendingLeadingWhitespace = "";
       let hasVisibleOutput = false;
+      let hasToolCall = false;
       let pendingThoughtSignature: string | undefined;
 
       for await (const chunk of interruptibleLanguageModelStream(
@@ -608,17 +609,19 @@ export function registerGeminiRoutes(
           // pre-tool spacer " ") so tool-call turns stay clean.
           pendingLeadingWhitespace = "";
           hasVisibleOutput = true;
+          const attachSignature = !hasToolCall && pendingThoughtSignature;
           const functionCallPart: Part = {
             functionCall: {
               id: chunk.callId,
               name: chunk.name,
               args: chunk.input as Record<string, unknown>,
             },
-            ...(pendingThoughtSignature
-              ? { thoughtSignature: pendingThoughtSignature }
-              : {}),
+            ...(attachSignature ? { thoughtSignature: attachSignature } : {}),
           };
-          pendingThoughtSignature = undefined;
+          if (attachSignature) {
+            pendingThoughtSignature = undefined;
+          }
+          hasToolCall = true;
           parts.push(functionCallPart);
           accumulatedText += JSON.stringify(chunk);
         } else if (isThinkingPart(chunk)) {
@@ -831,6 +834,7 @@ export function registerGeminiRoutes(
             let responseUsage: GeminiTokenUsage | undefined;
             let pendingLeadingWhitespace = "";
             let hasVisibleOutput = false;
+            let hasToolCall = false;
             let pendingThoughtSignature: string | undefined;
 
             for await (const chunk of withSseHeartbeat(
@@ -883,17 +887,21 @@ export function registerGeminiRoutes(
               } else if (chunk instanceof vscode.LanguageModelToolCallPart) {
                 pendingLeadingWhitespace = "";
                 hasVisibleOutput = true;
+                const attachSignature = !hasToolCall && pendingThoughtSignature;
                 const functionCallPart: Part = {
                   functionCall: {
                     id: chunk.callId,
                     name: chunk.name,
                     args: chunk.input as Record<string, unknown>,
                   },
-                  ...(pendingThoughtSignature
-                    ? { thoughtSignature: pendingThoughtSignature }
+                  ...(attachSignature
+                    ? { thoughtSignature: attachSignature }
                     : {}),
                 };
-                pendingThoughtSignature = undefined;
+                if (attachSignature) {
+                  pendingThoughtSignature = undefined;
+                }
+                hasToolCall = true;
                 accumulatedText += JSON.stringify(chunk);
 
                 // Send function call chunk
