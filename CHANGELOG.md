@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.18.1 - 2026.12.10
+
+- Fix Gemini swapping results when parallel calls to the same tool finish out of order by sending each complete batch in the original call order.
+- Fix Antigravity CLI stalling on whitespace-only Gemini responses by returning empty candidate parts so empty-output auto-retry can trigger.
+- Pass Gemini `thoughtSignature` bidirectionally across turns (with automatic retry without signatures on upstream 400 rejections) and stop forwarding `thought: true` reasoning text as visible assistant output.
+- Fix Gemini `usageMetadata` counts so `promptTokenCount` includes cached tokens and `candidatesTokenCount` excludes reasoning tokens.
+
 ## v2.18.0 - 2026.12.04
 
 - Add **Configure Antigravity CLI Settings** to point Antigravity CLI at Agent Maestro on Windows, macOS, and Linux. **Remove Antigravity CLI Environment** undoes it.
