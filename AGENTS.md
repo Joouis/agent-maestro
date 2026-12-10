@@ -23,6 +23,7 @@ Primary language: **TypeScript** (ESM). Runtime and package-manager requirements
   - `utils/` — request conversion helpers between Anthropic/OpenAI and the VS Code LM API.
 - `src/utils/` — shared utilities (logger, config, chat-model resolution, Claude Code helpers).
 - `src/test/` — Mocha tests run via `@vscode/test-electron`.
+- `.agents/skills/` — repo skills (`code-review`, `review-council`, `proxy-e2e`).
 - `docs/README.md` — index of current guides, runbooks, and historical designs; `website/` contains the landing page.
 - `.changeset/` — pending release notes (Changesets).
 

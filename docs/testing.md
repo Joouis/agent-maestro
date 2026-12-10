@@ -89,6 +89,8 @@ was established within this inspection. Return the report without writing a file
 
 Aim for a few minutes of real work, with an externally enforced limit of five minutes per client. Allow independent read-only runs in parallel, but do not create artificial waits or extra model calls merely to reach a duration. Preserve failed attempts separately from retries.
 
+**Write/refactor smoke variant (optional):** To also exercise file-editing tool calls and multi-turn tool-result continuation, run **Codex → Claude Code → Antigravity CLI** sequentially against a clean sibling fixture repository (by convention `../vscode`) on a bounded module: review the module, apply a small behavior-preserving refactor on disk, verify AM logs and diff, and reset the fixture (`git checkout -- . && git clean -fd`) before starting the next client. For an executable agent runbook, see the [LLM proxy E2E skill](../.agents/skills/proxy-e2e/SKILL.md).
+
 ### Inspect protocol and cache evidence
 
 - Correlate each client's transcript with the **Agent Maestro** Output log using timestamps and endpoint paths. Prefer info-level logs; debug and error diagnostics can contain request content.
