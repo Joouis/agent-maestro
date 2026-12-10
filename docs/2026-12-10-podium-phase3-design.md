@@ -1,6 +1,6 @@
 # Podium Phase 3 Design (Claude Code Integration), 2026-12-10
 
-> **Status:** Implemented on `v3` (Phase 3a, rev 3). Baseline: `v3` (`0acb935`, Phase 2 Codex Interactive Control implemented). See [v3 Requirements](v3-requirements.md), [Phase 1 Design](2026-12-09-podium-phase1-design.md), and [Phase 2 Design](2026-12-09-podium-phase2-design.md).
+> **Status:** Implemented on `v3` (Phase 3a). Baseline: `v3` (`0acb935`, Phase 2 Codex Interactive Control implemented). See [v3 Requirements](v3-requirements.md), [Phase 1 Design](2026-12-09-podium-phase1-design.md), and [Phase 2 Design](2026-12-09-podium-phase2-design.md).
 
 ## Problem & Phase 3 Split
 
