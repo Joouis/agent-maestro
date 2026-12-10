@@ -240,6 +240,7 @@
     "check-types": "tsc --noEmit",
     "lint": "eslint src",
     "test": "vscode-test",
+    "test:web": "pnpm --filter @agent-maestro/podium-web test",
     "smoke:vision": "node --experimental-strip-types scripts/test-vision.ts --all-image-types",
     "prepare": "husky",
     "changeset": "changeset",

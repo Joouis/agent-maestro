@@ -1,0 +1,202 @@
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { UnifiedEvent, UnifiedSession } from "../types";
+import { TranscriptPane } from "./TranscriptPane";
+
+const originalVisibilityStateDesc = Object.getOwnPropertyDescriptor(
+  document,
+  "visibilityState",
+);
+
+function restoreVisibilityState() {
+  if (originalVisibilityStateDesc) {
+    Object.defineProperty(
+      document,
+      "visibilityState",
+      originalVisibilityStateDesc,
+    );
+  } else {
+    delete (document as unknown as Record<string, unknown>).visibilityState;
+  }
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  restoreVisibilityState();
+});
+
+function makeSession(): UnifiedSession {
+  return {
+    id: "codex:s1",
+    agentId: "codex",
+    nativeId: "s1",
+    title: "Midnight Rollover Test",
+    cwd: "/workspace/demo",
+    source: "cli",
+    controlMode: "discovered",
+    status: "idle",
+    capabilities: {
+      discoverSessions: true,
+      liveTail: true,
+      sendMessage: true,
+      steerTurn: false,
+      approveInteraction: true,
+      interruptTurn: true,
+      forkSession: false,
+    },
+    createdAt: "2026-12-10T23:55:00.000Z",
+    updatedAt: "2026-12-10T23:55:00.000Z",
+  };
+}
+
+function renderPane(events: UnifiedEvent[]) {
+  return render(
+    <TranscriptPane
+      session={makeSession()}
+      events={events}
+      pendingInteractions={[]}
+      loading={false}
+      connectionState="connected"
+      globalConnectionState="connected"
+      podiumSettings={null}
+      onBackMobile={vi.fn()}
+      onRefreshSession={vi.fn()}
+      onSendMessage={vi.fn()}
+      onInterruptTurn={vi.fn()}
+      onRespondInteraction={vi.fn()}
+      onToggleAwayMode={vi.fn()}
+      onOpenRemoteApprovalModal={vi.fn()}
+    />,
+  );
+}
+
+describe("TranscriptPane", () => {
+  it("rolls over today's HH:mm divider to MM/dd/yy HH:mm across local midnight", () => {
+    vi.useFakeTimers();
+    const initialNow = new Date(2026, 11, 10, 23, 59, 55);
+    vi.setSystemTime(initialNow);
+
+    const msgTs = new Date(2026, 11, 10, 23, 50, 0).toISOString();
+    renderPane([
+      {
+        seq: 1,
+        ts: msgTs,
+        type: "user_message",
+        id: "u1",
+        text: "Almost midnight",
+      },
+    ]);
+
+    // Before midnight: centered divider is HH:mm, hover timestamp is MM/dd/yy HH:mm.
+    expect(screen.getByText("23:50")).toBeTruthy();
+    expect(screen.getAllByText("12/10/26 23:50")).toHaveLength(1);
+
+    // Advance past local 00:00:01 (6s + 1s buffer).
+    act(() => {
+      vi.advanceTimersByTime(7000);
+    });
+
+    // After midnight: centered divider rolled over to MM/dd/yy HH:mm.
+    expect(screen.queryByText("23:50")).toBeNull();
+    expect(screen.getAllByText("12/10/26 23:50")).toHaveLength(2);
+  });
+
+  it("ignores hidden visibilitychange and refreshes today's divider when returning visible on the next day", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 10, 23, 50, 0));
+
+    const msgTs = new Date(2026, 11, 10, 23, 45, 0).toISOString();
+    renderPane([
+      {
+        seq: 1,
+        ts: msgTs,
+        type: "user_message",
+        id: "u1",
+        text: "Before sleep",
+      },
+    ]);
+
+    expect(screen.getByText("23:45")).toBeTruthy();
+
+    // Advance clock to next morning, but fire visibilitychange while hidden -> must not refresh yet.
+    vi.setSystemTime(new Date(2026, 11, 11, 8, 0, 0));
+    Object.defineProperty(document, "visibilityState", {
+      value: "hidden",
+      configurable: true,
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.getByText("23:45")).toBeTruthy();
+
+    // Tab becomes visible -> immediately refreshes today's divider.
+    Object.defineProperty(document, "visibilityState", {
+      value: "visible",
+      configurable: true,
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(screen.queryByText("23:45")).toBeNull();
+    expect(screen.getAllByText("12/10/26 23:45")).toHaveLength(2);
+  });
+
+  it("recomputes cached transcript blocks when the local timezone changes on visibility return", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 11, 10, 0, 0));
+
+    let fakeTz = "UTC";
+    const realDateTimeFormat = Intl.DateTimeFormat;
+    vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (
+      this: unknown,
+      ...args: ConstructorParameters<typeof Intl.DateTimeFormat>
+    ) {
+      const fmt = new realDateTimeFormat(...args);
+      const origResolved = fmt.resolvedOptions.bind(fmt);
+      fmt.resolvedOptions = () => ({
+        ...origResolved(),
+        timeZone: fakeTz,
+      });
+      return fmt;
+    } as unknown as typeof Intl.DateTimeFormat);
+
+    // Two same-day messages within 20 minutes: initially only u1 has a divider.
+    const t1 = new Date(2026, 11, 11, 9, 50, 0).toISOString();
+    const t2 = new Date(2026, 11, 11, 10, 10, 0).toISOString();
+    const events: UnifiedEvent[] = [
+      { seq: 1, ts: t1, type: "user_message", id: "u1", text: "Msg 1" },
+      { seq: 2, ts: t2, type: "user_message", id: "u2", text: "Msg 2" },
+    ];
+
+    const { container } = renderPane(events);
+    // 2 hover <time> elements + 1 centered divider <time> = 3
+    expect(container.querySelectorAll("time")).toHaveLength(3);
+
+    // Simulate OS timezone shift so t2 now lands on a different local calendar day,
+    // without changing the `events` array reference.
+    fakeTz = "Pacific/Kiritimati";
+    const origGetDate = Date.prototype.getDate;
+    const t2Ms = Date.parse(t2);
+    vi.spyOn(Date.prototype, "getDate").mockImplementation(function (
+      this: Date,
+    ) {
+      const d = origGetDate.call(this);
+      return this.getTime() === t2Ms ? d + 1 : d;
+    });
+
+    Object.defineProperty(document, "visibilityState", {
+      value: "visible",
+      configurable: true,
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    // Memoized `blocks` must have recomputed so u2 now gets a day-crossing divider (total 4 <time>).
+    expect(container.querySelectorAll("time")).toHaveLength(4);
+  });
+});

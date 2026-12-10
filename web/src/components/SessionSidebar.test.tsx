@@ -1,0 +1,248 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { AgentInfo, PodiumSettings, UnifiedSession } from "../types";
+import { SessionSidebar } from "./SessionSidebar";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
+  return {
+    id: "codex",
+    displayName: "Codex",
+    installed: true,
+    storageReadable: true,
+    sessionCount: 1,
+    capabilities: {
+      discoverSessions: true,
+      liveTail: true,
+      sendMessage: true,
+      steerTurn: true,
+      approveInteraction: true,
+      interruptTurn: true,
+      forkSession: false,
+    },
+    warnings: [],
+    ...overrides,
+  };
+}
+
+function makeSession(overrides: Partial<UnifiedSession>): UnifiedSession {
+  return {
+    id: "codex:1",
+    agentId: "codex",
+    nativeId: "1",
+    title: "Refactor proxy",
+    cwd: "/home/dev/agent-maestro",
+    source: "cli",
+    controlMode: "discovered",
+    status: "idle",
+    capabilities: {
+      discoverSessions: true,
+      liveTail: true,
+      sendMessage: true,
+      steerTurn: false,
+      approveInteraction: true,
+      interruptTurn: true,
+      forkSession: false,
+    },
+    createdAt: "2026-12-10T10:00:00.000Z",
+    updatedAt: "2026-12-10T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeSettings(
+  hookState: PodiumSettings["claudeHook"]["state"],
+  awayMode = false,
+): PodiumSettings {
+  return {
+    serverInstanceId: "srv-1",
+    version: 1,
+    awayMode,
+    awayModeEffective: awayMode,
+    activeClients: 1,
+    claudeHook: {
+      installed: hookState === "installed",
+      state: hookState,
+      settingsPath: "/home/dev/.claude/settings.json",
+      expectedUrl: "http://127.0.0.1:23333/api/v1/hooks/claude/permission",
+      warning: hookState === "port_mismatch" ? "Hook port mismatch" : undefined,
+    },
+  };
+}
+
+type SidebarProps = Parameters<typeof SessionSidebar>[0];
+
+function buildSidebarProps(
+  overrides: Partial<SidebarProps> = {},
+): SidebarProps {
+  return {
+    sessions: [],
+    agents: [],
+    selectedSessionId: null,
+    connectionState: "connected",
+    loading: false,
+    canLogout: false,
+    podiumSettings: makeSettings("not_installed"),
+    awayToggling: false,
+    theme: "system",
+    onSelectSession: vi.fn(),
+    onRefresh: vi.fn(),
+    onLogout: vi.fn(),
+    onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
+    onOpenRemoteApprovalModal: vi.fn(),
+    onCycleTheme: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderSidebar(overrides: Partial<SidebarProps> = {}) {
+  const props = buildSidebarProps(overrides);
+  const result = render(<SessionSidebar {...props} />);
+  return {
+    ...result,
+    props,
+    rerenderWith(nextOverrides: Partial<SidebarProps>) {
+      result.rerender(
+        <SessionSidebar
+          {...buildSidebarProps({ ...props, ...nextOverrides })}
+        />,
+      );
+    },
+  };
+}
+
+describe("SessionSidebar", () => {
+  it("hides agent filter strip for 1 agent, filters by pill and alias for 2+, and resets stale agent filter when sessions disappear", () => {
+    const codexSession = makeSession({
+      id: "codex:1",
+      agentId: "codex",
+      title: "Fix server route",
+    });
+    const agySession = makeSession({
+      id: "antigravity:2",
+      agentId: "antigravity",
+      title: "Migrate router",
+    });
+
+    const { rerenderWith } = renderSidebar({ sessions: [codexSession] });
+    expect(screen.queryByRole("group", { name: "Filter by agent" })).toBeNull();
+
+    rerenderWith({
+      sessions: [codexSession, agySession],
+      podiumSettings: null,
+    });
+
+    expect(screen.getByRole("group", { name: "Filter by agent" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Agy" }));
+    expect(screen.getByText("Migrate router")).toBeTruthy();
+    expect(screen.queryByText("Fix server route")).toBeNull();
+
+    // If Antigravity sessions disappear while filtered to "antigravity",
+    // selection must reset to "all" so Codex remains visible.
+    rerenderWith({ sessions: [codexSession], podiumSettings: null });
+    expect(screen.getByText("Fix server route")).toBeTruthy();
+
+    // Restore both sessions and verify alias-only search ("openai" -> codex,
+    // not present in title/cwd/source/agentId/label).
+    rerenderWith({
+      sessions: [codexSession, agySession],
+      podiumSettings: null,
+    });
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "openai" },
+    });
+    expect(screen.getByText("Fix server route")).toBeTruthy();
+    expect(screen.queryByText("Migrate router")).toBeNull();
+  });
+
+  it("gates Claude remote/hook controls by installation, storage/session fallback, and hook state", () => {
+    const claudeInstalledOnly = makeAgent({
+      id: "claude",
+      installed: true,
+      storageReadable: false,
+      sessionCount: 0,
+    });
+    const claudeNotInstalled = makeAgent({
+      id: "claude",
+      installed: false,
+      storageReadable: false,
+      sessionCount: 0,
+    });
+    const claudeReadableStorageOnly = makeAgent({
+      id: "claude",
+      installed: false,
+      storageReadable: true,
+      sessionCount: 0,
+    });
+    const existingClaudeSession = makeSession({
+      id: "claude:1",
+      agentId: "claude",
+      title: "Existing Claude session",
+    });
+
+    // Not installed and no storage/sessions -> no Away/Hook controls even if hook state is degraded.
+    const { rerenderWith } = renderSidebar({
+      agents: [claudeNotInstalled],
+      podiumSettings: makeSettings("port_mismatch"),
+    });
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hook" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Remote approval hook settings" }),
+    ).toBeNull();
+
+    // Installed (with storageReadable: false) + hook not_installed -> intentionally omitted from header.
+    rerenderWith({
+      agents: [claudeInstalledOnly],
+      podiumSettings: makeSettings("not_installed"),
+    });
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hook" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Remote approval hook settings" }),
+    ).toBeNull();
+
+    // Installed (with storageReadable: false) + hook installed -> shows Away toggle & settings gear.
+    rerenderWith({
+      agents: [claudeInstalledOnly],
+      podiumSettings: makeSettings("installed", true),
+    });
+    const awaySwitch = screen.getByRole("switch");
+    expect(awaySwitch.getAttribute("aria-checked")).toBe("true");
+    expect(
+      screen.getByRole("button", { name: "Remote approval hook settings" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Hook" })).toBeNull();
+
+    // Installed (with storageReadable: false) + degraded hook -> shows exact "Hook" warning pill.
+    rerenderWith({
+      agents: [claudeInstalledOnly],
+      podiumSettings: makeSettings("port_mismatch"),
+    });
+    expect(screen.getByRole("button", { name: "Hook" })).toBeTruthy();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Remote approval hook settings" }),
+    ).toBeNull();
+
+    // Storage-readable fallback (CLI absent, no sessions) still surfaces degraded Hook pill.
+    rerenderWith({
+      sessions: [],
+      agents: [claudeReadableStorageOnly],
+      podiumSettings: makeSettings("port_mismatch"),
+    });
+    expect(screen.getByRole("button", { name: "Hook" })).toBeTruthy();
+
+    // Existing Claude session fallback (installed: false, storageReadable: false) still surfaces Hook pill.
+    rerenderWith({
+      sessions: [existingClaudeSession],
+      agents: [claudeNotInstalled],
+      podiumSettings: makeSettings("port_mismatch"),
+    });
+    expect(screen.getByRole("button", { name: "Hook" })).toBeTruthy();
+  });
+});

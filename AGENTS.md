@@ -46,7 +46,8 @@ Run via pnpm. Do not use npm or yarn.
 | Lint                | `pnpm lint`        |
 | Build (dev)         | `pnpm build`       |
 | Build (prod)        | `pnpm build:prod`  |
-| Run tests           | `pnpm test`        |
+| Run tests (ext)     | `pnpm test`        |
+| Run tests (web)     | `pnpm test:web`    |
 | Watch (build + tsc) | `pnpm watch`       |
 | Add a changeset     | `pnpm changeset`   |
 
@@ -56,7 +57,8 @@ Default validation checklist before opening a PR:
 
 - `pnpm check-types`
 - `pnpm lint`
-- `pnpm test` (when behavior changes)
+- `pnpm test:web` (when `web/` changes)
+- `pnpm test` (when extension behavior changes)
 
 Pre-commit runs ESLint and Prettier via Husky + lint-staged. Do not bypass with `--no-verify`.
 
@@ -79,8 +81,9 @@ Pre-commit runs ESLint and Prettier via Husky + lint-staged. Do not bypass with 
 
 ## Tests
 
-- Tests live under `src/test/` and use Mocha + Node `assert`. Match the existing `suite` / `test` style.
-- Add tests for new request-conversion logic, new route behavior, and any bug fix with a reproducible case.
+- Extension tests live under `src/test/` and use Mocha + Node `assert`. Match the existing `suite` / `test` style.
+- Podium web UI tests live alongside components under `web/src/**/*.test.{ts,tsx}` and run via Vitest + `happy-dom` + `@testing-library/react` (`pnpm test:web`).
+- Add tests for new request-conversion logic, new route behavior, Podium UI logic, and any bug fix with a reproducible case.
 - UI/extension-host behavior cannot be covered by unit tests alone — if the change affects VS Code commands or UI, say so explicitly rather than claiming verification.
 
 ## Commits, changesets, and releases

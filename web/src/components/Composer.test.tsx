@@ -1,0 +1,391 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ApiError } from "../api";
+import type { PodiumSettings, UnifiedSession } from "../types";
+import { Composer } from "./Composer";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
+  return {
+    id: "claude:sess-1",
+    agentId: "claude",
+    nativeId: "sess-1",
+    title: "Test Session",
+    cwd: "/workspace/repo",
+    source: "cli",
+    controlMode: "managed",
+    status: "idle",
+    capabilities: {
+      discoverSessions: true,
+      liveTail: true,
+      sendMessage: true,
+      steerTurn: false,
+      approveInteraction: true,
+      interruptTurn: true,
+      forkSession: false,
+    },
+    createdAt: "2026-12-10T10:00:00.000Z",
+    updatedAt: "2026-12-10T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeSettings(
+  hookState: PodiumSettings["claudeHook"]["state"] = "not_installed",
+  awayMode = false,
+): PodiumSettings {
+  return {
+    serverInstanceId: "srv-1",
+    version: 1,
+    awayMode,
+    awayModeEffective: awayMode,
+    activeClients: 1,
+    claudeHook: {
+      installed: hookState === "installed",
+      state: hookState,
+      settingsPath: "/home/user/.claude/settings.json",
+      expectedUrl: "http://127.0.0.1:23333/api/v1/hooks/claude/permission",
+    },
+  };
+}
+
+type ComposerProps = Parameters<typeof Composer>[0];
+
+function buildComposerProps(
+  session: UnifiedSession,
+  overrides: Partial<ComposerProps> = {},
+): ComposerProps {
+  return {
+    session,
+    hasPendingInteractions: false,
+    podiumSettings: makeSettings(),
+    globalConnectionState: "connected",
+    onRefreshSession: vi.fn().mockResolvedValue(session),
+    onSendMessage: vi.fn().mockResolvedValue(undefined),
+    onInterruptTurn: vi.fn().mockResolvedValue(undefined),
+    onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
+    onOpenRemoteApprovalModal: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderComposer(
+  session: UnifiedSession,
+  overrides: Partial<ComposerProps> = {},
+) {
+  const props = buildComposerProps(session, overrides);
+  const result = render(<Composer {...props} />);
+  return {
+    ...result,
+    props,
+    rerenderWith(
+      nextSession: UnifiedSession,
+      nextOverrides: Partial<ComposerProps> = {},
+    ) {
+      result.rerender(
+        <Composer
+          {...buildComposerProps(nextSession, {
+            ...props,
+            ...nextOverrides,
+            session: nextSession,
+          })}
+        />,
+      );
+    },
+  };
+}
+
+describe("Composer", () => {
+  it.each(["claude", "copilot", "antigravity"] as const)(
+    "keeps %s input locked with fresh lockReason on Retry, then unlocks and clears notice once external lock releases",
+    async (agentId) => {
+      const busySession = makeSession({
+        id: `${agentId}:s1`,
+        agentId,
+        lockState: "busy",
+        lockReason: `Initial ${agentId} lock`,
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: false,
+          steerTurn: false,
+          approveInteraction: false,
+          interruptTurn: false,
+          forkSession: false,
+        },
+      });
+      const freshStillBusy = makeSession({
+        ...busySession,
+        lockReason: `Still held by external ${agentId} terminal`,
+      });
+      const unlockedSession = makeSession({
+        ...busySession,
+        lockState: "available",
+        lockReason: undefined,
+        capabilities: {
+          ...busySession.capabilities,
+          sendMessage: true,
+        },
+      });
+
+      const onRefreshSession = vi.fn().mockResolvedValue(freshStillBusy);
+      const { rerenderWith } = renderComposer(busySession, {
+        onRefreshSession,
+      });
+      const textarea = screen.getByLabelText(
+        "Message input",
+      ) as HTMLTextAreaElement;
+      expect(textarea.disabled).toBe(true);
+
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+      await waitFor(() => {
+        expect(onRefreshSession).toHaveBeenCalledTimes(1);
+        expect(screen.getByRole("status").textContent).toContain(
+          `Still held by external ${agentId} terminal`,
+        );
+      });
+      expect(textarea.disabled).toBe(true);
+
+      // External client exits and session updates via SSE -> stale lock notice clears and input unlocks
+      // without needing another Retry click.
+      rerenderWith(unlockedSession);
+
+      await waitFor(() => {
+        expect(screen.queryByRole("status")).toBeNull();
+        expect(textarea.disabled).toBe(false);
+      });
+    },
+  );
+
+  it("optimistically unlocks Codex after refresh reports still busy, and re-locks preserving draft on 409 conflict", async () => {
+    const busyCodex = makeSession({
+      id: "codex:s1",
+      agentId: "codex",
+      lockState: "busy",
+      lockReason: "Open in another Codex window",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: false,
+        steerTurn: false,
+        approveInteraction: false,
+        interruptTurn: false,
+        forkSession: false,
+      },
+    });
+
+    const onRefreshSession = vi.fn().mockResolvedValue(busyCodex);
+    const onSendMessage = vi
+      .fn()
+      .mockRejectedValue(new ApiError(409, "Session is still busy"));
+
+    renderComposer(busyCodex, { onRefreshSession, onSendMessage });
+    const textarea = screen.getByLabelText(
+      "Message input",
+    ) as HTMLTextAreaElement;
+    expect(textarea.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => {
+      expect(onRefreshSession).toHaveBeenCalledTimes(1);
+      expect(textarea.disabled).toBe(false);
+    });
+
+    fireEvent.change(textarea, { target: { value: "Continue working" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Session is still busy",
+      );
+    });
+    expect(textarea.value).toBe("Continue working");
+    expect(textarea.disabled).toBe(true);
+  });
+
+  it("shows Running... placeholder and Stop button (without Send) when non-steerable session is running", () => {
+    const runningSession = makeSession({
+      agentId: "antigravity",
+      status: "running",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+      },
+    });
+
+    renderComposer(runningSession);
+    const textarea = screen.getByLabelText(
+      "Message input",
+    ) as HTMLTextAreaElement;
+    expect(textarea.placeholder).toBe("Running...");
+    expect(textarea.disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
+  });
+
+  it("shows both Stop and Steer buttons when steerable Codex session is running", () => {
+    const runningCodex = makeSession({
+      id: "codex:run",
+      agentId: "codex",
+      status: "running",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: true,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+      },
+    });
+
+    renderComposer(runningCodex);
+    const textarea = screen.getByLabelText(
+      "Message input",
+    ) as HTMLTextAreaElement;
+    expect(textarea.disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Steer turn" })).toBeTruthy();
+  });
+
+  it("sends trimmed text on Ctrl+Enter and clears the draft", async () => {
+    const session = makeSession();
+    const { props } = renderComposer(session);
+
+    const textarea = screen.getByLabelText(
+      "Message input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "  Run tests  " } });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(props.onSendMessage).toHaveBeenCalledWith("Run tests", "auto");
+      expect(textarea.value).toBe("");
+    });
+  });
+
+  it("gates Claude remote approval hint banner on agentId, busy lockState, pendingInteractions, and hook state", () => {
+    const busyClaude = makeSession({
+      agentId: "claude",
+      lockState: "busy",
+    });
+    const { props, rerenderWith } = renderComposer(busyClaude, {
+      podiumSettings: makeSettings("not_installed"),
+    });
+
+    // Busy Claude + not_installed -> shows Enable remote approvals trigger.
+    const enableBtn = screen.getByRole("button", {
+      name: "Enable remote approvals",
+    });
+    fireEvent.click(enableBtn);
+    expect(props.onOpenRemoteApprovalModal).toHaveBeenCalledTimes(1);
+
+    // Busy Claude + installed (Away Off) -> shows Turn on Away Mode, hides Enable button.
+    rerenderWith(busyClaude, {
+      podiumSettings: makeSettings("installed", false),
+    });
+    expect(
+      screen.queryByRole("button", { name: "Enable remote approvals" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Turn on Away Mode" }),
+    ).toBeTruthy();
+
+    // Busy Claude + pending interaction -> hides both banner and Retry button.
+    rerenderWith(busyClaude, {
+      hasPendingInteractions: true,
+      podiumSettings: makeSettings("not_installed"),
+    });
+    expect(
+      screen.queryByRole("button", { name: "Enable remote approvals" }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+    // Unlocked Claude -> hides banner.
+    rerenderWith(makeSession({ agentId: "claude", lockState: "available" }), {
+      hasPendingInteractions: false,
+      podiumSettings: makeSettings("not_installed"),
+    });
+    expect(
+      screen.queryByRole("button", { name: "Enable remote approvals" }),
+    ).toBeNull();
+
+    // Busy Copilot -> hides banner.
+    rerenderWith(makeSession({ agentId: "copilot", lockState: "busy" }), {
+      hasPendingInteractions: false,
+      podiumSettings: makeSettings("not_installed"),
+    });
+    expect(
+      screen.queryByRole("button", { name: "Enable remote approvals" }),
+    ).toBeNull();
+  });
+
+  it("does not schedule a focus timer when an in-flight Retry resolves after unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      const busySession = makeSession({
+        id: "claude:unmount",
+        agentId: "claude",
+        lockState: "busy",
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: false,
+          steerTurn: false,
+          approveInteraction: false,
+          interruptTurn: false,
+          forkSession: false,
+        },
+      });
+      const unlockedSession = makeSession({
+        ...busySession,
+        lockState: "available",
+        capabilities: {
+          ...busySession.capabilities,
+          sendMessage: true,
+        },
+      });
+
+      let resolveRefresh!: (value: UnifiedSession | undefined) => void;
+      const onRefreshSession = vi.fn(
+        () =>
+          new Promise<UnifiedSession | undefined>((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+      const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+
+      const { unmount } = renderComposer(busySession, { onRefreshSession });
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(onRefreshSession).toHaveBeenCalledTimes(1);
+
+      setTimeoutSpy.mockClear();
+      unmount();
+
+      resolveRefresh(unlockedSession);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+});

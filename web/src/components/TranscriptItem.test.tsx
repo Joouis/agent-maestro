@@ -1,0 +1,668 @@
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { UnifiedEvent } from "../types";
+import {
+  type TranscriptBlock,
+  TranscriptBlockView,
+  buildTranscriptBlocks,
+} from "./TranscriptItem";
+
+const originalClipboardDesc = Object.getOwnPropertyDescriptor(
+  navigator,
+  "clipboard",
+);
+const originalExecCommandDesc = Object.getOwnPropertyDescriptor(
+  document,
+  "execCommand",
+);
+
+function restoreProperty(
+  target: object,
+  key: PropertyKey,
+  original: PropertyDescriptor | undefined,
+) {
+  if (original) {
+    Object.defineProperty(target, key, original);
+  } else {
+    delete (target as Record<PropertyKey, unknown>)[key];
+  }
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  restoreProperty(navigator, "clipboard", originalClipboardDesc);
+  restoreProperty(document, "execCommand", originalExecCommandDesc);
+});
+
+function localIso(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second = 0,
+  ms = 0,
+): string {
+  return new Date(year, month - 1, day, hour, minute, second, ms).toISOString();
+}
+
+function userBlocks(blocks: TranscriptBlock[]) {
+  return blocks.filter(
+    (b): b is Extract<TranscriptBlock, { kind: "user_message" }> =>
+      b.kind === "user_message",
+  );
+}
+
+describe("buildTranscriptBlocks", () => {
+  it("shows a time divider on the first user message even after leading non-user events", () => {
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 10, 9, 0),
+        type: "turn_status",
+        status: "running",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 9, 1),
+        type: "assistant_thinking",
+        id: "t1",
+        text: "boot",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 10, 9, 2),
+        type: "user_message",
+        id: "u1",
+        text: "Hello",
+      },
+    ];
+
+    const users = userBlocks(buildTranscriptBlocks(events));
+    expect(users).toHaveLength(1);
+    expect(users[0].showTimeDivider).toBe(true);
+  });
+
+  it("applies strict > 1 hour boundary for time dividers", () => {
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 10, 9, 0),
+        type: "user_message",
+        id: "u1",
+        text: "First",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 9, 5),
+        type: "assistant_text",
+        id: "a1",
+        text: "Reply 1",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 10, 10, 5), // exactly 1 hour after Reply 1
+        type: "user_message",
+        id: "u2",
+        text: "Exact 1h",
+      },
+      {
+        seq: 4,
+        ts: localIso(2026, 12, 10, 10, 6),
+        type: "assistant_text",
+        id: "a2",
+        text: "Reply 2",
+      },
+      {
+        seq: 5,
+        ts: localIso(2026, 12, 10, 11, 6, 0, 1), // 1h + 1ms after Reply 2
+        type: "user_message",
+        id: "u3",
+        text: "Over 1h",
+      },
+    ];
+
+    const users = userBlocks(buildTranscriptBlocks(events));
+    expect(users.map((u) => u.showTimeDivider)).toEqual([true, false, true]);
+  });
+
+  it("shows a divider when crossing local midnight even within 1 hour", () => {
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 10, 23, 50),
+        type: "user_message",
+        id: "u1",
+        text: "Late night",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 23, 55),
+        type: "assistant_text",
+        id: "a1",
+        text: "Good night",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 11, 0, 5),
+        type: "user_message",
+        id: "u2",
+        text: "Next day",
+      },
+    ];
+
+    const users = userBlocks(buildTranscriptBlocks(events));
+    expect(users.map((u) => u.showTimeDivider)).toEqual([true, true]);
+  });
+
+  it("does not let Codex turn_status: running before a resumed user_message suppress overnight or >1h dividers", () => {
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 10, 22, 0),
+        turnId: "turn_1",
+        type: "turn_status",
+        status: "running",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 22, 0),
+        turnId: "turn_1",
+        type: "user_message",
+        id: "u1",
+        text: "Turn 1",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 10, 22, 1),
+        turnId: "turn_1",
+        type: "assistant_text",
+        id: "a1",
+        text: "Done",
+      },
+      {
+        seq: 4,
+        ts: localIso(2026, 12, 10, 22, 1, 1),
+        turnId: "turn_1",
+        type: "turn_status",
+        status: "idle",
+      },
+      {
+        seq: 5,
+        ts: localIso(2026, 12, 11, 8, 0),
+        turnId: "turn_2",
+        type: "turn_status",
+        status: "running",
+      },
+      {
+        seq: 6,
+        ts: localIso(2026, 12, 11, 8, 0, 1),
+        turnId: "turn_2",
+        type: "user_message",
+        id: "u2",
+        text: "Morning resume",
+      },
+    ];
+
+    const users = userBlocks(buildTranscriptBlocks(events));
+    expect(users.map((u) => u.showTimeDivider)).toEqual([true, true]);
+  });
+
+  it("handles legacy Codex replay chronologically: skips same-turn same-ms tool calls, respects prior-turn activity", () => {
+    // Case A: Tool call at 13:00 shares both timestamp and turnId with flushed u2.
+    // Must compare against 09:05 (4h gap -> show divider), while a 12:30 tool call
+    // from turn_1 would have suppressed the divider.
+    const sameTurnReplay: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 10, 13, 0),
+        turnId: "turn_2",
+        type: "tool_call",
+        callId: "c1",
+        name: "shell",
+        kind: "command",
+        status: "running",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 13, 5),
+        turnId: "turn_2",
+        type: "tool_result",
+        callId: "c1",
+        output: "ok",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 10, 9, 0),
+        turnId: "turn_1",
+        type: "user_message",
+        id: "u1",
+        text: "Morning",
+      },
+      {
+        seq: 4,
+        ts: localIso(2026, 12, 10, 9, 5),
+        turnId: "turn_1",
+        type: "assistant_text",
+        id: "a1",
+        text: "Morning reply",
+      },
+      {
+        seq: 5,
+        ts: localIso(2026, 12, 10, 13, 0),
+        turnId: "turn_2",
+        type: "user_message",
+        id: "u2",
+        text: "Afternoon follow-up",
+      },
+    ];
+
+    const sameTurnUsers = userBlocks(buildTranscriptBlocks(sameTurnReplay));
+    expect(sameTurnUsers.map((u) => [u.id, u.showTimeDivider])).toEqual([
+      ["u1", true],
+      ["u2", true],
+    ]);
+
+    // Case B: Tool result at 12:30 belongs to turn_1 (earlier turn, within 30m of u2).
+    // Even though in array order a1 (09:05) sits right before u2 (13:00), chronological
+    // lookup finds turn_1's 12:30 tool_result and suppresses the divider.
+    const recentPriorTurnTool: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 10, 12, 30),
+        turnId: "turn_1",
+        type: "tool_result",
+        callId: "c0",
+        output: "finished late",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 9, 0),
+        turnId: "turn_1",
+        type: "user_message",
+        id: "u1",
+        text: "Morning",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 10, 9, 5),
+        turnId: "turn_1",
+        type: "assistant_text",
+        id: "a1",
+        text: "Morning reply",
+      },
+      {
+        seq: 4,
+        ts: localIso(2026, 12, 10, 13, 0),
+        turnId: "turn_2",
+        type: "user_message",
+        id: "u2",
+        text: "Follow-up 30m after tool",
+      },
+    ];
+
+    const recentUsers = userBlocks(buildTranscriptBlocks(recentPriorTurnTool));
+    expect(recentUsers.map((u) => [u.id, u.showTimeDivider])).toEqual([
+      ["u1", true],
+      ["u2", false],
+    ]);
+
+    // Case C: Same-ms tool result belonging to a *different* turn (turn_1) counts as
+    // prior activity and suppresses the divider.
+    const diffTurnSameMs: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 10, 13, 0),
+        turnId: "turn_1",
+        type: "tool_result",
+        callId: "c0",
+        output: "done at 13:00",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 9, 0),
+        turnId: "turn_1",
+        type: "user_message",
+        id: "u1",
+        text: "Morning",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 10, 9, 5),
+        turnId: "turn_1",
+        type: "assistant_text",
+        id: "a1",
+        text: "Morning reply",
+      },
+      {
+        seq: 4,
+        ts: localIso(2026, 12, 10, 13, 0),
+        turnId: "turn_2",
+        type: "user_message",
+        id: "u2",
+        text: "Immediate follow-up",
+      },
+    ];
+
+    const diffTurnUsers = userBlocks(buildTranscriptBlocks(diffTurnSameMs));
+    expect(diffTurnUsers.map((u) => [u.id, u.showTimeDivider])).toEqual([
+      ["u1", true],
+      ["u2", false],
+    ]);
+  });
+
+  it("handles invalid timestamps and backdated same-day user messages without spurious dividers", () => {
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: "not-a-timestamp",
+        type: "user_message",
+        id: "u-bad",
+        text: "Corrupt ts",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 10, 5),
+        type: "user_message",
+        id: "u1",
+        text: "First valid",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 10, 10, 0),
+        type: "user_message",
+        id: "u2",
+        text: "Backdated same day",
+      },
+    ];
+
+    const users = userBlocks(buildTranscriptBlocks(events));
+    expect(users.map((u) => [u.id, u.showTimeDivider])).toEqual([
+      ["u-bad", false],
+      ["u1", true],
+      ["u2", false],
+    ]);
+  });
+
+  it("promotes untagged pre-tool assistant_text into work_log and keeps trailing reply as assistant_final", () => {
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 10, 10, 0),
+        turnId: "t1",
+        type: "user_message",
+        id: "u1",
+        text: "Check files",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 10, 10, 0, 1),
+        turnId: "t1",
+        type: "assistant_text",
+        id: "a1",
+        text: "Let me inspect the repo first.",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 10, 10, 0, 2),
+        turnId: "t1",
+        type: "tool_call",
+        callId: "call-1",
+        name: "read_file",
+        kind: "file_read",
+        summary: "Read README.md",
+        status: "running",
+      },
+      {
+        seq: 4,
+        ts: localIso(2026, 12, 10, 10, 0, 3),
+        turnId: "t1",
+        type: "tool_result",
+        callId: "call-1",
+        output: "# Agent Maestro",
+      },
+      {
+        seq: 5,
+        ts: localIso(2026, 12, 10, 10, 0, 4),
+        turnId: "t1",
+        type: "assistant_text",
+        id: "a2",
+        text: "All looks good.",
+      },
+    ];
+
+    const blocks = buildTranscriptBlocks(events);
+    expect(blocks.map((b) => b.kind)).toEqual([
+      "user_message",
+      "work_log",
+      "assistant_final",
+    ]);
+    const workLog = blocks[1];
+    expect(workLog.kind).toBe("work_log");
+    if (workLog.kind === "work_log") {
+      expect(workLog.steps.map((s) => s.kind)).toEqual(["commentary", "tool"]);
+      expect(workLog.steps[1].kind).toBe("tool");
+      if (workLog.steps[1].kind === "tool") {
+        expect(workLog.steps[1].status).toBe("done");
+        expect(workLog.steps[1].output).toBe("# Agent Maestro");
+      }
+    }
+  });
+});
+
+describe("TranscriptBlockView", () => {
+  it("formats centered divider vs hover timestamp explicitly by slot and hides divider when showTimeDivider is false", () => {
+    const now = new Date(2026, 11, 11, 15, 0);
+    const todayTs = localIso(2026, 12, 11, 14, 5);
+    const yesterdayTs = localIso(2026, 12, 10, 23, 15);
+
+    const { container, rerender } = render(
+      <TranscriptBlockView
+        block={{
+          kind: "user_message",
+          seq: 1,
+          ts: todayTs,
+          id: "u1",
+          text: "Today message",
+          showTimeDivider: true,
+        }}
+        now={now}
+      />,
+    );
+
+    // First <time> is the centered divider; second <time> is the hover action bar timestamp.
+    const todayTimes = container.querySelectorAll("time");
+    expect(todayTimes).toHaveLength(2);
+    expect(todayTimes[0].textContent).toBe("14:05");
+    expect(todayTimes[1].textContent).toBe("12/11/26 14:05");
+
+    // When showTimeDivider is false, only the hover timestamp renders.
+    rerender(
+      <TranscriptBlockView
+        block={{
+          kind: "user_message",
+          seq: 2,
+          ts: todayTs,
+          id: "u2",
+          text: "No divider",
+          showTimeDivider: false,
+        }}
+        now={now}
+      />,
+    );
+    const noDividerTimes = container.querySelectorAll("time");
+    expect(noDividerTimes).toHaveLength(1);
+    expect(noDividerTimes[0].textContent).toBe("12/11/26 14:05");
+
+    // Yesterday's divider includes the date prefix in both slots.
+    rerender(
+      <TranscriptBlockView
+        block={{
+          kind: "user_message",
+          seq: 3,
+          ts: yesterdayTs,
+          id: "u3",
+          text: "Yesterday message",
+          showTimeDivider: true,
+        }}
+        now={now}
+      />,
+    );
+    const yesterdayTimes = container.querySelectorAll("time");
+    expect(yesterdayTimes).toHaveLength(2);
+    expect(yesterdayTimes[0].textContent).toBe("12/10/26 23:15");
+    expect(yesterdayTimes[1].textContent).toBe("12/10/26 23:15");
+  });
+
+  it("copies message text via navigator.clipboard, resets feedback after 1500ms, and extends timer on repeat click", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(
+      <TranscriptBlockView
+        block={{
+          kind: "assistant_final",
+          seq: 1,
+          ts: localIso(2026, 12, 11, 9, 30),
+          id: "a1",
+          text: "Copy me",
+        }}
+      />,
+    );
+
+    const button = screen.getByRole("button", { name: "Copy message" });
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(writeText).toHaveBeenCalledWith("Copy me");
+    expect(button.getAttribute("title")).toBe("Copied");
+    expect(screen.getByText("Copied to clipboard")).toBeTruthy();
+
+    // Advance 1000ms (not yet expired) and click again — timer must restart for another 1500ms.
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(button.getAttribute("title")).toBe("Copied");
+
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(writeText).toHaveBeenCalledTimes(2);
+
+    // Still "Copied" right up to 1499ms after the second click, then resets at 1500ms.
+    act(() => {
+      vi.advanceTimersByTime(1499);
+    });
+    expect(button.getAttribute("title")).toBe("Copied");
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(button.getAttribute("title")).toBe("Copy");
+    expect(screen.queryByText("Copied to clipboard")).toBeNull();
+  });
+
+  it("falls back to execCommand on clipboard failure, selects text, restores focus, and removes temporary textarea", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    let copiedValue = "";
+    let selectionRange: [number | null, number | null] = [null, null];
+    const execCommand = vi.fn(() => {
+      const temp = document.body.querySelector(":scope > textarea");
+      if (temp instanceof HTMLTextAreaElement) {
+        copiedValue = temp.value;
+        selectionRange = [temp.selectionStart, temp.selectionEnd];
+      }
+      return true;
+    });
+    Object.defineProperty(document, "execCommand", {
+      value: execCommand,
+      configurable: true,
+    });
+
+    render(
+      <TranscriptBlockView
+        block={{
+          kind: "user_message",
+          seq: 1,
+          ts: localIso(2026, 12, 11, 9, 30),
+          id: "u1",
+          text: "Fallback text",
+          showTimeDivider: false,
+        }}
+      />,
+    );
+
+    const button = screen.getByRole("button", { name: "Copy message" });
+    button.focus();
+    expect(document.activeElement).toBe(button);
+
+    fireEvent.click(button);
+
+    await waitFor(() => {
+      expect(execCommand).toHaveBeenCalledWith("copy");
+      expect(button.getAttribute("title")).toBe("Copied");
+    });
+    expect(copiedValue).toBe("Fallback text");
+    expect(selectionRange).toEqual([0, "Fallback text".length]);
+    expect(document.activeElement).toBe(button);
+    expect(document.body.querySelector(":scope > textarea")).toBeNull();
+  });
+
+  it("surfaces Copy failed when both navigator.clipboard and execCommand fail", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const execCommand = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, "execCommand", {
+      value: execCommand,
+      configurable: true,
+    });
+
+    render(
+      <TranscriptBlockView
+        block={{
+          kind: "user_message",
+          seq: 1,
+          ts: localIso(2026, 12, 11, 9, 30),
+          id: "u1",
+          text: "Cannot copy",
+          showTimeDivider: false,
+        }}
+      />,
+    );
+
+    const button = screen.getByRole("button", { name: "Copy message" });
+    fireEvent.click(button);
+
+    await waitFor(() => {
+      expect(execCommand).toHaveBeenCalledWith("copy");
+      expect(button.getAttribute("title")).toBe("Copy failed");
+    });
+    expect(screen.getByText("Failed to copy to clipboard")).toBeTruthy();
+    expect(document.body.querySelector(":scope > textarea")).toBeNull();
+  });
+});
