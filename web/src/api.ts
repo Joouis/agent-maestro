@@ -4,6 +4,8 @@ import type {
   AuthStatus,
   CreateSessionInput,
   CreateSessionResult,
+  ForkSessionInput,
+  ForkSessionResult,
   InteractionReply,
   PodiumDirectoriesResponse,
   PodiumSettings,
@@ -19,11 +21,18 @@ import type {
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly sessionId?: string;
 
-  constructor(status: number, message: string, code?: string) {
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    sessionId?: string,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
+    this.sessionId = sessionId;
   }
 }
 
@@ -77,18 +86,26 @@ async function requestJson<T>(input: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
     let code: string | undefined;
+    let sessionId: string | undefined;
     try {
-      const data = (await res.json()) as { message?: string; code?: string };
+      const data = (await res.json()) as {
+        message?: string;
+        code?: string;
+        sessionId?: string;
+      };
       if (data.message) {
         message = data.message;
       }
       if (typeof data.code === "string" && data.code.length > 0) {
         code = data.code;
       }
+      if (typeof data.sessionId === "string" && data.sessionId.length > 0) {
+        sessionId = data.sessionId;
+      }
     } catch {
       // Fall back to status message.
     }
-    throw new ApiError(res.status, message, code);
+    throw new ApiError(res.status, message, code, sessionId);
   }
 
   return (await res.json()) as T;
@@ -270,6 +287,22 @@ export function createSession(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
+  });
+}
+
+export function forkSession(
+  sessionId: string,
+  input?: ForkSessionInput,
+): Promise<ForkSessionResult> {
+  const encodedId = encodeURIComponent(sessionId);
+  const body = {
+    ...(input?.title !== undefined ? { title: input.title } : {}),
+    clientRequestId: input?.clientRequestId ?? generateClientRequestId(),
+  };
+  return requestJson<ForkSessionResult>(`/api/v1/sessions/${encodedId}/fork`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
   });
 }
 

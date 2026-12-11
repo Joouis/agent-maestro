@@ -202,6 +202,7 @@ export const UnifiedSessionSchema = z
     lockState: SessionLockStateSchema.optional(),
     lockReason: z.string().optional(),
     lastError: z.string().optional(),
+    forkedFrom: z.string().optional(),
     pendingInteractions: z.array(PendingInteractionSchema).optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
@@ -245,6 +246,36 @@ export const CreateSessionResponseSchema = z
     turnId: z.string().optional(),
   })
   .openapi("CreateSessionResponse");
+
+export const ForkSessionRequestSchema = z
+  .object({
+    title: z
+      .string()
+      .transform(normalizeSessionTitle)
+      .refine((value) => value.length >= 1, {
+        message: "Session title cannot be empty",
+      })
+      .refine((value) => value.length <= MAX_SESSION_TITLE_LENGTH, {
+        message: `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      })
+      .optional(),
+    clientRequestId: z
+      .string()
+      .trim()
+      .regex(
+        CLIENT_REQUEST_ID_PATTERN,
+        "clientRequestId must be 8-128 characters using letters, numbers, '.', '_', or '-'",
+      )
+      .optional(),
+  })
+  .openapi("ForkSessionRequest");
+
+export const ForkSessionResponseSchema = z
+  .object({
+    session: UnifiedSessionSchema,
+    forkedFrom: z.string(),
+  })
+  .openapi("ForkSessionResponse");
 
 export const WorkspaceSuggestionSchema = z
   .object({

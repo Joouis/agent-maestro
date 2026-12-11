@@ -13,6 +13,8 @@ import {
   fetchSessionConfigOptions,
   fetchSessionEvents,
   fetchSessions,
+  forkSession,
+  generateClientRequestId,
   getGlobalEventsUrl,
   getSessionEventsStreamUrl,
   installClaudeHook,
@@ -139,6 +141,11 @@ export function App() {
   const [restoredDraft, setRestoredDraft] = useState<RestoredDraftState | null>(
     null,
   );
+  const [forkingSessionId, setForkingSessionId] = useState<string | null>(null);
+  const [pendingComposerDraft, setPendingComposerDraft] = useState<{
+    sessionId: string;
+    text: string;
+  } | null>(null);
   const [events, setEvents] = useState<UnifiedEvent[]>([]);
   const [pendingInteractions, setPendingInteractions] = useState<
     PendingInteraction[]
@@ -184,6 +191,12 @@ export function App() {
     Map<string, { reason?: string; removedAt: number }>
   >(new Map());
   const createdSessionIdsRef = useRef<Set<string>>(new Set());
+  const forkingSessionIdRef = useRef<string | null>(null);
+  const pendingForkRef = useRef<{
+    sourceSessionId: string;
+    navEpoch: number;
+    clientRequestId: string;
+  } | null>(null);
   const optimisticUserMessageRef = useRef<OptimisticUserMessage | null>(null);
   optimisticUserMessageRef.current = optimisticUserMessage;
   const restoredDraftSeqRef = useRef(1);
@@ -649,6 +662,7 @@ export function App() {
       if (closed) {
         return;
       }
+      let replayComplete = false;
       if (isReconnect) {
         // Clear stale cards before the fresh stream replays currently pending interactions.
         setPendingInteractions([]);
@@ -664,6 +678,12 @@ export function App() {
           setEventsLoading(false);
         }
       };
+
+      source.addEventListener("replay_complete", () => {
+        if (!closed) {
+          replayComplete = true;
+        }
+      });
 
       source.addEventListener("event", (raw: MessageEvent) => {
         if (closed) {
@@ -682,10 +702,12 @@ export function App() {
               prev && prev.sessionId === selectedSessionId ? null : prev,
             );
           }
-          if (ev.type === "turn_status") {
+          if (ev.type === "turn_status" && replayComplete) {
             setSessions((prev) =>
               prev.map((s) =>
-                s.id === selectedSessionId && s.controlMode === "discovered"
+                s.id === selectedSessionId &&
+                s.controlMode === "discovered" &&
+                s.lockState === "busy"
                   ? { ...s, status: ev.status }
                   : s,
               ),
@@ -797,6 +819,7 @@ export function App() {
       return;
     }
     draftNavEpochRef.current += 1;
+    pendingForkRef.current = null;
     selectedSessionIdRef.current = null;
     setSelectedSessionId(null);
     writeSelectedSessionToUrl(null);
@@ -844,6 +867,7 @@ export function App() {
 
   const handleSelectSession = (sessionId: string) => {
     draftNavEpochRef.current += 1;
+    pendingForkRef.current = null;
     setIsCreatingChat(false);
     setRestoredDraft(null);
     if (sessionId !== selectedSessionId) {
@@ -860,6 +884,7 @@ export function App() {
   const handleBackMobile = () => {
     const wasCreating = isCreatingChat;
     draftNavEpochRef.current += 1;
+    pendingForkRef.current = null;
     setIsCreatingChat(false);
     setRestoredDraft(null);
     setSessionConfigOptions(null);
@@ -937,6 +962,7 @@ export function App() {
       return;
     }
     draftNavEpochRef.current += 1;
+    pendingForkRef.current = null;
     selectedSessionIdRef.current = null;
     setSelectedSessionId(null);
     writeSelectedSessionToUrl(null);
@@ -962,7 +988,11 @@ export function App() {
     agentConfigEpochRef.current = {};
     removedSessionReasonsRef.current.clear();
     createdSessionIdsRef.current.clear();
+    forkingSessionIdRef.current = null;
+    pendingForkRef.current = null;
     await logoutSession().catch(() => undefined);
+    setForkingSessionId(null);
+    setPendingComposerDraft(null);
     setDoctorModalOpen(false);
     setRemoteModalOpen(false);
     setRemoteModalReturnFocusSelector(undefined);
@@ -1044,6 +1074,90 @@ export function App() {
     },
     [selectedSessionId, handleControlError],
   );
+
+  const handleForkSession = useCallback(
+    async (sourceSessionId: string, carryDraft?: string) => {
+      if (forkingSessionIdRef.current) {
+        return;
+      }
+      const navEpoch = draftNavEpochRef.current;
+      let clientRequestId: string;
+      if (
+        pendingForkRef.current?.sourceSessionId === sourceSessionId &&
+        pendingForkRef.current?.navEpoch === navEpoch
+      ) {
+        clientRequestId = pendingForkRef.current.clientRequestId;
+      } else {
+        clientRequestId = generateClientRequestId();
+        pendingForkRef.current = {
+          sourceSessionId,
+          navEpoch,
+          clientRequestId,
+        };
+      }
+
+      forkingSessionIdRef.current = sourceSessionId;
+      setForkingSessionId(sourceSessionId);
+      try {
+        const result = await forkSession(sourceSessionId, { clientRequestId });
+        const forked = result.session;
+        pendingForkRef.current = null;
+        createdSessionIdsRef.current.add(forked.id);
+        setSessions((prev) =>
+          mergeSessionList(prev, {
+            type: "session_upsert",
+            sessionId: forked.id,
+            session: forked,
+          }),
+        );
+        if (
+          draftNavEpochRef.current === navEpoch &&
+          selectedSessionIdRef.current === sourceSessionId
+        ) {
+          setIsCreatingChat(false);
+          setOptimisticUserMessage(null);
+          setRestoredDraft(null);
+          setPendingComposerDraft(
+            carryDraft && carryDraft.trim().length > 0
+              ? { sessionId: forked.id, text: carryDraft }
+              : null,
+          );
+          selectedSessionIdRef.current = forked.id;
+          setSelectedSessionId(forked.id);
+          writeSelectedSessionToUrl(forked.id);
+        }
+      } catch (err) {
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        } else if (err instanceof ApiError) {
+          if (
+            err.status === 400 ||
+            err.status === 403 ||
+            err.status === 404 ||
+            err.status === 409
+          ) {
+            pendingForkRef.current = null;
+          }
+          // When an uncertain 503 or 409 reports a child `sessionId`, refresh
+          // the session list and preserve the child ID so the user can open it
+          // directly without creating a duplicate fork.
+          if ((err.status === 503 || err.status === 409) && err.sessionId) {
+            createdSessionIdsRef.current.add(err.sessionId);
+            void loadInitialData();
+          }
+        }
+        throw err;
+      } finally {
+        forkingSessionIdRef.current = null;
+        setForkingSessionId(null);
+      }
+    },
+    [checkAuth, loadInitialData],
+  );
+
+  const handleClearPendingComposerDraft = useCallback(() => {
+    setPendingComposerDraft(null);
+  }, []);
 
   const handleRenameSession = useCallback(
     async (sessionId: string, title: string) => {
@@ -1420,6 +1534,19 @@ export function App() {
               onStartNewChat={handleStartNewChat}
               onRestoreOptimisticToDraft={handleRestoreOptimisticToDraft}
               onBackMobile={handleBackMobile}
+              forking={
+                selectedSessionId !== null &&
+                forkingSessionId === selectedSessionId
+              }
+              forkDisabled={forkingSessionId !== null}
+              onForkSession={handleForkSession}
+              onSelectSession={handleSelectSession}
+              initialComposerDraft={
+                pendingComposerDraft?.sessionId === selectedSessionId
+                  ? pendingComposerDraft.text
+                  : undefined
+              }
+              onInitialComposerDraftConsumed={handleClearPendingComposerDraft}
               onRenameSession={handleRenameSession}
               onUpdateSessionConfig={handleUpdateSessionConfig}
               onRefreshSession={handleRefreshSelectedSession}

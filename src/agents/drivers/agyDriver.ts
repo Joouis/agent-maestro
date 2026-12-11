@@ -1,4 +1,5 @@
 import { execFile, spawn } from "child_process";
+import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
@@ -21,6 +22,7 @@ import {
   type AssistantMessagePhase,
   type CreateSessionInput,
   type CreateSessionResult,
+  type DriverForkSessionInput,
   type InteractionReply,
   type PendingInteraction,
   type SendMessageInput,
@@ -42,6 +44,7 @@ import {
 import {
   AcpClient,
   type AcpClientOptions,
+  AcpRpcError,
   type AcpSessionSummary,
   type AcpTransport,
 } from "./acpClient";
@@ -53,7 +56,19 @@ import {
   parseAcpLoadConfigState,
 } from "./acpConfigOptions";
 import { AcpManagedSessionController } from "./acpManagedController";
-import { isCrossOsMount, isSafeNativeId } from "./pathSafety";
+import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
+import {
+  FORK_SIDECAR_MAX_BYTES,
+  type SerializedCwdIdentity,
+  assertSafeDescendantDir,
+  deriveForkTitle,
+  isCrossOsStorageHome,
+  isSafeNativeId,
+  parseSerializedCwdIdentity,
+  readSafeBoundedTextFile,
+  serializeCwdIdentity,
+  writeSafeAtomicTextFile,
+} from "./pathSafety";
 
 const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
@@ -196,6 +211,62 @@ const ACP_LIST_CACHE_MS = 60_000;
 const ACP_LIST_FAILURE_BACKOFF_MS = 60_000;
 const CLI_MODELS_FAILURE_BACKOFF_MS = 30_000;
 const MAX_TITLE_LENGTH = 140;
+const AGY_FORK_MARKER_FILENAME = ".podium-fork.json";
+const AGY_FORK_CLOSE_TIMEOUT_MS = 2_000;
+
+interface AgyForkMarker {
+  forkedFrom: string;
+  title: string;
+  cwd: string;
+  cwdIdentity?: SerializedCwdIdentity;
+  safePermissionMode: string;
+  explicitPermissionMode?: string;
+  createdAt: string;
+}
+
+function parseAgyForkMarker(raw: string): AgyForkMarker | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const rec = asRecord(parsed);
+  if (!rec) {
+    return undefined;
+  }
+  const forkedFrom = asString(rec.forkedFrom);
+  if (!forkedFrom || !/^antigravity:[A-Za-z0-9._-]+$/.test(forkedFrom)) {
+    return undefined;
+  }
+  const safePermissionMode = asString(rec.safePermissionMode);
+  if (!safePermissionMode || !AGY_VALID_MODES.has(safePermissionMode)) {
+    return undefined;
+  }
+  const explicitRaw = asString(rec.explicitPermissionMode);
+  const explicitPermissionMode =
+    explicitRaw && AGY_VALID_MODES.has(explicitRaw) ? explicitRaw : undefined;
+  const title = asString(rec.title) ?? "";
+  const cwd = asString(rec.cwd) ?? "";
+  const rawCreatedAt = asString(rec.createdAt);
+  const createdAt =
+    rawCreatedAt && !Number.isNaN(Date.parse(rawCreatedAt)) ? rawCreatedAt : "";
+  const parsedIdentity = parseSerializedCwdIdentity(
+    rec.cwdIdentity,
+    cwd || undefined,
+  );
+  return {
+    forkedFrom,
+    title,
+    cwd,
+    ...(parsedIdentity
+      ? { cwdIdentity: serializeCwdIdentity(parsedIdentity) }
+      : {}),
+    safePermissionMode,
+    ...(explicitPermissionMode ? { explicitPermissionMode } : {}),
+    createdAt,
+  };
+}
 
 const BUSY_LOCK_REASON = "Open in another Antigravity window — live watch only";
 const CLI_MISSING_REASON =
@@ -775,6 +846,8 @@ export class AgyDriver implements AgentDriver {
   >();
   /** Bounded cache of created session cwds to avoid unnecessary `session/list` spawns. */
   private readonly createdCwdBySession = new Map<string, string>();
+  /** Ephemeral ACP clients used for `session/fork`, closed & cleared in `dispose()`. */
+  private readonly forkClients = new Set<AcpClient>();
   /** Driver-owned terminal runtime error messages surviving ACP runtime close. */
   private readonly lastErrorBySession = new Map<string, string>();
   /** Shared option lists discovered from ACP (never leaks per-session `current` into other sessions). */
@@ -851,25 +924,79 @@ export class AgyDriver implements AgentDriver {
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
       },
+      beforeSpawn: async (nativeId, launchCwd) => {
+        const hasDisk = await this.hasDiskTranscript(nativeId);
+        const forkMarker = await this.readForkMarker(nativeId);
+        let verifiedCwd: string | undefined;
+        if (!hasDisk && forkMarker) {
+          const parsedIdentity = parseSerializedCwdIdentity(
+            forkMarker.cwdIdentity,
+            forkMarker.cwd || undefined,
+          );
+          if (!parsedIdentity) {
+            throw new AgentControlError(
+              "workspace_forbidden",
+              "Antigravity fork marker is missing a valid authorized workspace identity",
+            );
+          }
+          const verified = await verifyAuthorizedDirectoryIdentity(
+            launchCwd,
+            parsedIdentity,
+            { platform: this.platform },
+          );
+          verifiedCwd = verified.canonicalPath;
+        }
+        return {
+          hasDisk,
+          forkMarker,
+          requiresVerifiedCwd: !hasDisk && Boolean(forkMarker),
+          verifiedCwd,
+        };
+      },
       afterLoad: async (nativeId, info) => {
+        for (const update of info.preReplyUpdates) {
+          this.applyAgyConfigUpdate(nativeId, update, false);
+        }
+
         const parsed = parseAcpLoadConfigState(info.loadResult, {
           permissionConfigId: "mode",
         });
-        if (
-          parsed.models.length > 0 ||
-          parsed.efforts.length > 0 ||
-          parsed.permissionModes.length > 0
-        ) {
-          this.acpConfigBySession.set(nativeId, parsed);
-          this.recordSharedCatalog(parsed);
+        this.applyParsedAgyConfigState(nativeId, parsed);
+
+        for (const update of info.postReplyUpdates) {
+          this.applyAgyConfigUpdate(nativeId, update, false);
         }
+
+        const preCtx = asRecord(info.preSpawnContext);
+        const hasDisk = preCtx?.hasDisk === true;
+        const forkMarker = preCtx?.forkMarker as AgyForkMarker | undefined;
+
         const pending = this.pendingConfigOverrides.get(nativeId);
-        if (pending) {
+        const requiredPermissionMode =
+          !hasDisk && forkMarker
+            ? (pending?.permissionMode ??
+              forkMarker.explicitPermissionMode ??
+              forkMarker.safePermissionMode)
+            : pending?.permissionMode;
+
+        const patchToApply: UpdateSessionConfigInput = {
+          ...(pending?.model !== undefined ? { model: pending.model } : {}),
+          ...(pending?.effort !== undefined ? { effort: pending.effort } : {}),
+          ...(requiredPermissionMode !== undefined
+            ? { permissionMode: requiredPermissionMode }
+            : {}),
+        };
+
+        if (
+          patchToApply.model !== undefined ||
+          patchToApply.effort !== undefined ||
+          patchToApply.permissionMode !== undefined
+        ) {
           try {
             const applied = await this.applyAgyAcpConfigPatch(
               nativeId,
               info.client,
-              pending,
+              patchToApply,
             );
             this.consumePendingOverrides(nativeId, applied);
           } catch (error) {
@@ -890,6 +1017,35 @@ export class AgyDriver implements AgentDriver {
                 ? `Failed to apply queued Antigravity configuration: ${error.message}`
                 : "Failed to apply queued Antigravity configuration",
             );
+          }
+        }
+
+        // Fail-closed wire-order verification immediately before prompt dispatch
+        // whenever a fork safe/explicit mode or explicit pending permissionMode is required.
+        if (requiredPermissionMode !== undefined) {
+          let effectivePerm =
+            this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+          if (effectivePerm !== requiredPermissionMode) {
+            try {
+              await this.applyAgyAcpConfigPatch(nativeId, info.client, {
+                permissionMode: requiredPermissionMode,
+              });
+            } catch (error) {
+              throw new AgentControlError(
+                "unsupported",
+                error instanceof Error
+                  ? `Antigravity rejected permission mode "${requiredPermissionMode}": ${error.message}`
+                  : `Antigravity rejected permission mode "${requiredPermissionMode}"`,
+              );
+            }
+            effectivePerm =
+              this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            if (effectivePerm !== requiredPermissionMode) {
+              throw new AgentControlError(
+                "unsupported",
+                `Antigravity failed to confirm permission mode "${requiredPermissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
+              );
+            }
           }
         }
       },
@@ -1033,7 +1189,9 @@ export class AgyDriver implements AgentDriver {
         this.lastErrorBySession.delete(nativeId);
       },
       onPromptError: async (nativeId, errorMessage) => {
-        const hasDisk = await this.hasDiskTranscript(nativeId);
+        const hasDisk =
+          (await this.hasDiskTranscript(nativeId)) ||
+          (await this.hasForkMarkerWithDb(nativeId));
         if (!hasDisk) {
           return { fileless: true };
         }
@@ -1067,7 +1225,7 @@ export class AgyDriver implements AgentDriver {
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const agyHome = this.getAgyHome();
     const brainDir = path.join(agyHome, "brain");
-    const crossOs = isCrossOsMount(agyHome, this.platform);
+    const crossOs = await this.isCrossOsHomeCanonical();
     const cliAvailable = await this.isCliAvailableCached(true);
     const cliVersionPromise = cliAvailable
       ? this.getCliVersionCached(Boolean(options?.refresh))
@@ -1139,7 +1297,7 @@ export class AgyDriver implements AgentDriver {
       storageReadable,
       sessionCount,
       capabilities: canControl
-        ? { ...DISCOVERED_AGY_CAPABILITIES }
+        ? { ...DISCOVERED_AGY_CAPABILITIES, forkSession: true }
         : { ...READ_ONLY_AGY_CAPABILITIES },
       warnings,
     };
@@ -1227,6 +1385,351 @@ export class AgyDriver implements AgentDriver {
     return this.managed.hasPendingInteractions();
   }
 
+  async hydrateSessionCwd(nativeId: string): Promise<string | undefined> {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    const hist = await this.readHistoryIndex();
+    const fromHist = hist.get(nativeId)?.workspace;
+    if (fromHist) {
+      return fromHist;
+    }
+    const createdCwd =
+      this.createdSessions.get(nativeId)?.cwd ??
+      this.createdCwdBySession.get(nativeId);
+    if (createdCwd) {
+      return createdCwd;
+    }
+    const marker = await this.readForkMarker(nativeId);
+    if (marker?.cwd) {
+      return marker.cwd;
+    }
+    const acpMap = await this.getAcpListMetadata(true);
+    return acpMap.get(nativeId)?.cwd;
+  }
+
+  private getForkMarkerPath(nativeId: string): string {
+    return path.join(
+      this.getAgyHome(),
+      "brain",
+      nativeId,
+      AGY_FORK_MARKER_FILENAME,
+    );
+  }
+
+  private getConversationDbPath(nativeId: string): string {
+    return path.join(this.getAgyHome(), "conversations", `${nativeId}.db`);
+  }
+
+  private async hasNonEmptyConversationDb(nativeId: string): Promise<boolean> {
+    try {
+      const st = await fsPromises.lstat(this.getConversationDbPath(nativeId));
+      return st.isFile() && !st.isSymbolicLink() && st.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private async readForkMarker(
+    nativeId: string,
+  ): Promise<AgyForkMarker | undefined> {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    const raw = await readSafeBoundedTextFile(
+      this.getForkMarkerPath(nativeId),
+      FORK_SIDECAR_MAX_BYTES,
+    );
+    if (!raw) {
+      return undefined;
+    }
+    return parseAgyForkMarker(raw);
+  }
+
+  private async writeForkMarker(
+    nativeId: string,
+    marker: AgyForkMarker,
+    exclusive: boolean,
+  ): Promise<void> {
+    const canonicalAgyHome = await fsPromises.realpath(this.getAgyHome());
+    const brainRoot = path.join(canonicalAgyHome, "brain");
+    const brainRootIdentity = await assertSafeDescendantDir(
+      canonicalAgyHome,
+      brainRoot,
+      this.platform,
+    );
+    const sessionBrainDir = path.join(brainRoot, nativeId);
+    const sessionBrainIdentity = await assertSafeDescendantDir(
+      brainRootIdentity.canonicalDir,
+      sessionBrainDir,
+      this.platform,
+    );
+    const targetPath = path.join(sessionBrainDir, AGY_FORK_MARKER_FILENAME);
+    await writeSafeAtomicTextFile(targetPath, `${JSON.stringify(marker)}\n`, {
+      canonicalRoot: brainRootIdentity.canonicalDir,
+      expectedParent: sessionBrainIdentity,
+      exclusive,
+      platform: this.platform,
+    });
+  }
+
+  private async hasForkMarkerWithDb(nativeId: string): Promise<boolean> {
+    const [marker, hasDb] = await Promise.all([
+      this.readForkMarker(nativeId),
+      this.hasNonEmptyConversationDb(nativeId),
+    ]);
+    return Boolean(marker) && hasDb;
+  }
+
+  private async isCrossOsHomeCanonical(): Promise<boolean> {
+    return isCrossOsStorageHome(this.getAgyHome(), this.platform);
+  }
+
+  async forkSession(
+    nativeId: string,
+    input: DriverForkSessionInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const agyHome = this.getAgyHome();
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    if (!this.createTransportFn && !homeFlags.supported) {
+      throw new AgentControlError(
+        "unsupported",
+        CUSTOM_HOME_WATCH_ONLY_WARNING,
+      );
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    const verifiedCwd = await verifyAuthorizedDirectoryIdentity(
+      input.canonicalCwd,
+      input.cwdIdentity,
+      { platform: this.platform },
+    );
+    const cwd = verifiedCwd.canonicalPath;
+
+    const hasHistory =
+      (await this.hasDiskTranscript(nativeId)) ||
+      (await this.hasNonEmptyConversationDb(nativeId));
+    if (!hasHistory) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session has no persisted history on disk yet",
+      );
+    }
+
+    const sourceSnapshot = await this.buildSessionSnapshot(nativeId, false);
+    const forkedTitle = deriveForkTitle(sourceSnapshot?.title, input.title);
+
+    const client = this.createAcpClient(`__fork__:${randomUUID()}`, cwd, {});
+    this.forkClients.add(client);
+
+    let forkedNativeId: string | undefined;
+    let forkDispatched = false;
+    let helperExited = false;
+    let closeTimedOut = false;
+    try {
+      const initRes = await client.initialize();
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity driver has been disposed",
+        );
+      }
+      const sessionCaps = asRecord(
+        initRes.agentCapabilities?.sessionCapabilities,
+      );
+      if (
+        !sessionCaps ||
+        sessionCaps.fork === undefined ||
+        sessionCaps.fork === false
+      ) {
+        throw new AgentControlError(
+          "unsupported",
+          "Installed Antigravity CLI does not advertise sessionCapabilities.fork",
+        );
+      }
+
+      forkDispatched = true;
+      let forkRes: Record<string, unknown>;
+      try {
+        forkRes = await client.forkSession({
+          sessionId: nativeId,
+          cwd,
+          mcpServers: [],
+        });
+      } catch (error) {
+        if (error instanceof AcpRpcError && error.code === -32601) {
+          throw new AgentControlError(
+            "unsupported",
+            "Installed Antigravity CLI does not support session/fork",
+          );
+        }
+        const msg =
+          error instanceof Error
+            ? error.message
+            : "Antigravity session/fork failed";
+        throw new AgentControlError("runtime_unavailable", msg, {
+          uncertainDispatch: true,
+        });
+      }
+
+      const rawForkId = asString(forkRes.sessionId);
+      if (this.disposed) {
+        const validForkId =
+          rawForkId && isSafeNativeId(rawForkId) && rawForkId !== nativeId
+            ? rawForkId
+            : undefined;
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity driver has been disposed",
+          {
+            uncertainDispatch: true,
+            ...(validForkId
+              ? { sessionId: makeSessionId("antigravity", validForkId) }
+              : {}),
+          },
+        );
+      }
+      if (!rawForkId || !isSafeNativeId(rawForkId) || rawForkId === nativeId) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity session/fork returned an invalid session identifier",
+        );
+      }
+      forkedNativeId = rawForkId;
+
+      // Persist fork marker FIRST (before any best-effort config setter or close)
+      // so the forked conversation is cleanly tracked across restarts even on errors.
+      const marker: AgyForkMarker = {
+        forkedFrom: makeSessionId("antigravity", nativeId),
+        title: forkedTitle,
+        cwd,
+        cwdIdentity: serializeCwdIdentity(verifiedCwd),
+        safePermissionMode: "default",
+        createdAt: new Date().toISOString(),
+      };
+      try {
+        await this.writeForkMarker(forkedNativeId, marker, true);
+      } catch (err) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Failed to persist Antigravity fork marker: ${err instanceof Error ? err.message : String(err)}`,
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("antigravity", forkedNativeId),
+          },
+        );
+      }
+
+      // Best-effort immediate safe mode on the ephemeral fork helper; `afterLoad`
+      // enforces fail-closed before any prompt regardless.
+      const forkConfig = parseAcpLoadConfigState(forkRes, {
+        permissionConfigId: "mode",
+      });
+      if (forkConfig.current?.permissionMode !== "default") {
+        try {
+          await client.setConfigOption({
+            sessionId: forkedNativeId,
+            configId: "mode",
+            value: "default",
+          });
+        } catch (err) {
+          logger.debug(
+            `[antigravity] Best-effort mode=default after session/fork failed for ${forkedNativeId}:`,
+            err,
+          );
+        }
+      }
+
+      const exited = await client.closeAndWait(AGY_FORK_CLOSE_TIMEOUT_MS);
+      if (exited) {
+        helperExited = true;
+        this.forkClients.delete(client);
+      } else {
+        closeTimedOut = true;
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity fork helper did not exit cleanly",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("antigravity", forkedNativeId),
+          },
+        );
+      }
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Antigravity driver has been disposed",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("antigravity", forkedNativeId),
+          },
+        );
+      }
+
+      this.pendingConfigOverrides.set(forkedNativeId, {
+        permissionMode: "default",
+      });
+      this.recordCreatedCwd(forkedNativeId, cwd);
+      this.acpListCache = undefined;
+
+      const snapshot = await this.buildSessionSnapshot(forkedNativeId, false);
+      if (!snapshot) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Unable to load forked Antigravity session snapshot",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("antigravity", forkedNativeId),
+          },
+        );
+      }
+      this.lastEmittedState.delete(forkedNativeId);
+      this.onSessionCb?.({
+        type: "session_upsert",
+        sessionId: snapshot.id,
+        session: snapshot,
+      });
+      return snapshot;
+    } catch (error) {
+      if (!helperExited && this.forkClients.has(client)) {
+        // Keep tracked in `forkClients` only when `closeAndWait` timed out on a
+        // lingering child so `dispose()` can still reap it; otherwise close now.
+        if (!closeTimedOut) {
+          this.forkClients.delete(client);
+          client.close();
+        }
+      }
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to fork Antigravity session: ${msg}`,
+        forkDispatched && forkedNativeId
+          ? {
+              uncertainDispatch: true,
+              sessionId: makeSessionId("antigravity", forkedNativeId),
+            }
+          : undefined,
+      );
+    }
+  }
+
   async createSession(
     input: Omit<CreateSessionInput, "agentId" | "clientRequestId">,
   ): Promise<CreateSessionResult> {
@@ -1237,7 +1740,7 @@ export class AgyDriver implements AgentDriver {
       );
     }
     const agyHome = this.getAgyHome();
-    if (isCrossOsMount(agyHome, this.platform)) {
+    if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     const homeFlags = resolveAgyHomeCliFlags(agyHome);
@@ -1335,8 +1838,11 @@ export class AgyDriver implements AgentDriver {
     if (!isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
+    const pendingConfigsOnEntry = Array.from(
+      this.activeConfigUpdates.get(nativeId) ?? [],
+    );
     const agyHome = this.getAgyHome();
-    if (isCrossOsMount(agyHome, this.platform)) {
+    if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     const homeFlags = resolveAgyHomeCliFlags(agyHome);
@@ -1349,10 +1855,6 @@ export class AgyDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
-
-    const pendingConfigsOnEntry = Array.from(
-      this.activeConfigUpdates.get(nativeId) ?? [],
-    );
 
     let session = await this.buildSessionSnapshot(nativeId, true);
     if (!session) {
@@ -1518,6 +2020,10 @@ export class AgyDriver implements AgentDriver {
 
   dispose(): void {
     this.disposed = true;
+    for (const client of Array.from(this.forkClients)) {
+      client.close();
+    }
+    this.forkClients.clear();
     this.managed.dispose();
     this.pendingConfigOverrides.clear();
     this.acpConfigBySession.clear();
@@ -1642,7 +2148,9 @@ export class AgyDriver implements AgentDriver {
     if (this.disposed) {
       return;
     }
-    const hasDisk = await this.hasDiskTranscript(nativeId);
+    const hasDisk =
+      (await this.hasDiskTranscript(nativeId)) ||
+      (await this.hasForkMarkerWithDb(nativeId));
     if (this.disposed || this.managed.hasRuntime(nativeId)) {
       return;
     }
@@ -1862,7 +2370,7 @@ export class AgyDriver implements AgentDriver {
 
   async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
     const agyHome = this.getAgyHome();
-    const crossOs = isCrossOsMount(agyHome, this.platform);
+    const crossOs = await this.isCrossOsHomeCanonical();
     const homeFlags = resolveAgyHomeCliFlags(agyHome);
     const cliAvailable =
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
@@ -2014,7 +2522,7 @@ export class AgyDriver implements AgentDriver {
       throw new AgentControlError("session_not_found", "Session not found");
     }
     const agyHome = this.getAgyHome();
-    if (isCrossOsMount(agyHome, this.platform)) {
+    if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     const homeFlags = resolveAgyHomeCliFlags(agyHome);
@@ -2107,6 +2615,31 @@ export class AgyDriver implements AgentDriver {
       ...(patch.permissionMode ? { permissionMode: patch.permissionMode } : {}),
     };
 
+    const persistPreTurnForkMode = async (mode: string): Promise<void> => {
+      if (await this.hasDiskTranscript(nativeId)) {
+        return;
+      }
+      const existingMarker = await this.readForkMarker(nativeId);
+      if (!existingMarker) {
+        return;
+      }
+      try {
+        await this.writeForkMarker(
+          nativeId,
+          {
+            ...existingMarker,
+            explicitPermissionMode: mode,
+          },
+          false,
+        );
+      } catch (err) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Failed to persist Antigravity fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    };
+
     const appliedLive: SessionConfig = {};
     let activeApply: { applied: true; result: void } | { applied: false };
     try {
@@ -2139,8 +2672,17 @@ export class AgyDriver implements AgentDriver {
     }
 
     if (activeApply.applied) {
+      // Persist pre-turn explicit mode only AFTER live RPC confirmation so a
+      // rejected mode is never saved on disk.
+      if (appliedLive.permissionMode !== undefined) {
+        await persistPreTurnForkMode(appliedLive.permissionMode);
+      }
       this.consumePendingOverrides(nativeId, appliedLive);
     } else {
+      // Offline branch: persist BEFORE recording in-memory pending overrides.
+      if (normalizedPatch.permissionMode !== undefined) {
+        await persistPreTurnForkMode(normalizedPatch.permissionMode);
+      }
       const nextPending = mergeConfigValues(
         this.pendingConfigOverrides.get(nativeId),
         normalizedPatch,
@@ -2260,8 +2802,8 @@ export class AgyDriver implements AgentDriver {
       const transcriptPath = this.getTranscriptPath(entry.name);
       try {
         const st = await fsPromises.lstat(transcriptPath);
-        if (!st.isFile() || st.isSymbolicLink()) {
-          continue;
+        if (!st.isFile() || st.isSymbolicLink() || st.size === 0) {
+          throw new Error("missing or empty transcript");
         }
         found.push({
           nativeId: entry.name,
@@ -2269,7 +2811,26 @@ export class AgyDriver implements AgentDriver {
           mtimeMs: st.mtimeMs,
         });
       } catch {
-        // Ignore brain dirs without a transcript.jsonl.
+        // Also admit pre-transcript Podium forks that have BOTH a valid
+        // `.podium-fork.json` marker AND a non-empty `conversations/<id>.db`
+        // (cleanly excluding internal `.db`-only subagents).
+        if (await this.hasForkMarkerWithDb(entry.name)) {
+          let mtimeMs = Date.now();
+          try {
+            const [markerStat, dbStat] = await Promise.all([
+              fsPromises.lstat(this.getForkMarkerPath(entry.name)),
+              fsPromises.lstat(this.getConversationDbPath(entry.name)),
+            ]);
+            mtimeMs = Math.max(markerStat.mtimeMs, dbStat.mtimeMs);
+          } catch {
+            // Use current timestamp fallback.
+          }
+          found.push({
+            nativeId: entry.name,
+            transcriptPath,
+            mtimeMs,
+          });
+        }
       }
     }
 
@@ -2707,9 +3268,13 @@ export class AgyDriver implements AgentDriver {
   ): Promise<UnifiedSession | undefined> {
     const tail = await this.ensureTail(nativeId);
     const created = this.createdSessions.get(nativeId);
+    const forkMarker = await this.readForkMarker(nativeId);
+    const hasForkDb = forkMarker
+      ? await this.hasNonEmptyConversationDb(nativeId)
+      : false;
     if (tail) {
       await this.pollTail(tail, false);
-    } else if (!created) {
+    } else if (!created && !hasForkDb) {
       return undefined;
     }
 
@@ -2728,13 +3293,14 @@ export class AgyDriver implements AgentDriver {
       Boolean(histMeta) ||
       Boolean(acpMeta) ||
       Boolean(created) ||
+      hasForkDb ||
       this.managed.hasRuntime(nativeId);
     if (!isUserSession) {
       return undefined;
     }
 
     const agyHome = this.getAgyHome();
-    const crossOs = isCrossOsMount(agyHome, this.platform);
+    const crossOs = await this.isCrossOsHomeCanonical();
     const homeFlags = resolveAgyHomeCliFlags(agyHome);
     const cliAvailable =
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
@@ -2774,12 +3340,22 @@ export class AgyDriver implements AgentDriver {
     let lockReason: string | undefined;
     let capabilities: AgentCapabilities;
 
+    const canForkBase =
+      !crossOs &&
+      cliAvailable &&
+      (homeFlags.supported || Boolean(this.createTransportFn));
+    const hasPersistedHistory =
+      (tail !== undefined && (await this.hasDiskTranscript(nativeId))) ||
+      (await this.hasNonEmptyConversationDb(nativeId));
+    const canFork = canForkBase && hasPersistedHistory;
+
     if (runtime) {
       if (externallyLocked) {
         lockState = "busy";
         lockReason = BUSY_LOCK_REASON;
         capabilities = {
           ...READ_ONLY_AGY_CAPABILITIES,
+          forkSession: canFork,
           interruptTurn: this.managed.hasActiveTurn(nativeId),
           approveInteraction: pendingInteractions.length > 0,
         };
@@ -2787,6 +3363,7 @@ export class AgyDriver implements AgentDriver {
         lockState = "available";
         capabilities = {
           ...MANAGED_AGY_CAPABILITIES,
+          forkSession: canFork,
           configureSession:
             !this.managed.hasActiveTurn(nativeId) &&
             pendingInteractions.length === 0,
@@ -2804,18 +3381,25 @@ export class AgyDriver implements AgentDriver {
     } else if (externallyLocked) {
       lockState = "busy";
       lockReason = BUSY_LOCK_REASON;
-      capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
+      capabilities = {
+        ...READ_ONLY_AGY_CAPABILITIES,
+        forkSession: canFork,
+      };
     } else {
       lockState = "available";
-      capabilities = { ...DISCOVERED_AGY_CAPABILITIES };
+      capabilities = {
+        ...DISCOVERED_AGY_CAPABILITIES,
+        forkSession: canFork,
+      };
     }
 
     const diskTitle =
       annotationTitle ||
       acpMeta?.title ||
       histMeta?.display ||
-      tail?.normalizer.firstUserText;
-    const diskCwd = histMeta?.workspace ?? acpMeta?.cwd;
+      tail?.normalizer.firstUserText ||
+      forkMarker?.title;
+    const diskCwd = histMeta?.workspace ?? acpMeta?.cwd ?? forkMarker?.cwd;
     if (created && tail && diskTitle && diskCwd) {
       this.createdSessions.delete(nativeId);
     }
@@ -2829,21 +3413,34 @@ export class AgyDriver implements AgentDriver {
       diskCwd ?? created?.cwd ?? this.createdCwdBySession.get(nativeId) ?? "";
 
     const createdAt =
-      tail?.normalizer.createdAt ??
-      created?.createdAt ??
+      tail?.normalizer.createdAt ||
+      created?.createdAt ||
+      forkMarker?.createdAt ||
       new Date(tail?.lastMtimeMs || Date.now()).toISOString();
 
     const acpUpdatedMs = acpMeta?.updatedAt
       ? Date.parse(acpMeta.updatedAt)
       : NaN;
+    const forkCreatedMs = forkMarker?.createdAt
+      ? Date.parse(forkMarker.createdAt)
+      : NaN;
     const latestMs = Math.max(
       tail?.lastMtimeMs ?? 0,
       histMeta?.timestampMs ?? 0,
       Number.isNaN(acpUpdatedMs) ? 0 : acpUpdatedMs,
+      Number.isNaN(forkCreatedMs) ? 0 : forkCreatedMs,
     );
     const updatedAt =
       latestMs > 0 ? new Date(latestMs).toISOString() : createdAt;
 
+    const forkPermissionConfig: SessionConfig | undefined =
+      !tail && forkMarker
+        ? {
+            permissionMode:
+              forkMarker.explicitPermissionMode ??
+              forkMarker.safePermissionMode,
+          }
+        : undefined;
     const diskConfig = mergeConfigValues({
       ...(tail?.normalizer.model ? { model: tail.normalizer.model } : {}),
       ...(tail?.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
@@ -2853,7 +3450,10 @@ export class AgyDriver implements AgentDriver {
       : undefined;
     const sessionConfig = mergeConfigValues(
       mergeConfigValues(
-        mergeConfigValues(created?.config, diskConfig),
+        mergeConfigValues(
+          mergeConfigValues(created?.config, diskConfig),
+          forkPermissionConfig,
+        ),
         acpConfig,
       ),
       this.pendingConfigOverrides.get(nativeId),
@@ -2870,6 +3470,7 @@ export class AgyDriver implements AgentDriver {
       status,
       capabilities,
       ...(sessionConfig ? { config: sessionConfig } : {}),
+      ...(forkMarker?.forkedFrom ? { forkedFrom: forkMarker.forkedFrom } : {}),
       ...(lockState ? { lockState } : {}),
       ...(lockReason ? { lockReason } : {}),
       ...(lastError && status === "error" ? { lastError } : {}),

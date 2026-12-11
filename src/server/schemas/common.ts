@@ -11,6 +11,12 @@ export const ErrorResponseSchema = z
       .string()
       .optional()
       .describe("Optional machine-readable error code"),
+    sessionId: z
+      .string()
+      .optional()
+      .describe(
+        "Optional canonical session ID when a mutation failed with an uncertain outcome after creating a session",
+      ),
   })
   .openapi("ErrorResponse");
 

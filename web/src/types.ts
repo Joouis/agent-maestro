@@ -145,6 +145,16 @@ export interface CreateSessionResult {
   turnId?: string;
 }
 
+export interface ForkSessionInput {
+  title?: string;
+  clientRequestId?: string;
+}
+
+export interface ForkSessionResult {
+  session: UnifiedSession;
+  forkedFrom: string;
+}
+
 export interface WorkspaceSuggestion {
   path: string;
   name: string;
@@ -190,6 +200,7 @@ export interface UnifiedSession {
   lockState?: SessionLockState;
   lockReason?: string;
   lastError?: string;
+  forkedFrom?: string;
   pendingInteractions?: PendingInteraction[];
   createdAt: string;
   updatedAt: string;

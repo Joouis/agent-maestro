@@ -2,6 +2,7 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowUp,
+  GitFork,
   Loader2,
   Lock,
   RotateCw,
@@ -29,6 +30,11 @@ interface ComposerProps {
   hasPendingInteractions: boolean;
   podiumSettings: PodiumSettings | null;
   globalConnectionState: ConnectionState;
+  initialDraft?: string;
+  onInitialDraftConsumed?: () => void;
+  forking?: boolean;
+  forkDisabled?: boolean;
+  onForkSession?: (carryDraft?: string) => Promise<void>;
   onRefreshSession: () => Promise<UnifiedSession | undefined>;
   onSendMessage: (text: string, mode?: SendMessageMode) => Promise<void>;
   onUpdateSessionConfig?: (
@@ -49,6 +55,11 @@ export function Composer({
   hasPendingInteractions,
   podiumSettings,
   globalConnectionState,
+  initialDraft,
+  onInitialDraftConsumed,
+  forking = false,
+  forkDisabled = false,
+  onForkSession,
   onRefreshSession,
   onSendMessage,
   onUpdateSessionConfig,
@@ -56,7 +67,8 @@ export function Composer({
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
 }: ComposerProps) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => initialDraft ?? "");
+  const initialDraftConsumedRef = useRef(false);
   const [sending, setSending] = useState(false);
   const [configUpdating, setConfigUpdating] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
@@ -67,7 +79,16 @@ export function Composer({
   const [retryUnlocked, setRetryUnlocked] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mountedRef = useRef(true);
+  const sessionIdRef = useRef(session.id);
+  sessionIdRef.current = session.id;
   const focusTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (initialDraft && !initialDraftConsumedRef.current) {
+      initialDraftConsumedRef.current = true;
+      onInitialDraftConsumed?.();
+    }
+  }, [initialDraft, onInitialDraftConsumed]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -238,6 +259,28 @@ export function Composer({
     }
   };
 
+  const handleBusyFork = async () => {
+    if (!onForkSession || forking || forkDisabled) {
+      return;
+    }
+    const startSessionId = session.id;
+    setError(null);
+    try {
+      const carry = draft.trim() ? draft : undefined;
+      await onForkSession(carry);
+    } catch (err) {
+      // When the error carries a child `sessionId`, `TranscriptPane` surfaces
+      // the single header `fork-error-banner` with an "Open fork" action so we
+      // avoid rendering a duplicate error alert in the Composer.
+      if (err instanceof ApiError && err.sessionId) {
+        return;
+      }
+      if (mountedRef.current && sessionIdRef.current === startSessionId) {
+        setError(err instanceof Error ? err.message : "Failed to fork session");
+      }
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
@@ -389,6 +432,28 @@ export function Composer({
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {isBusyLocked &&
+              !isWaitingInteraction &&
+              session.capabilities.forkSession &&
+              onForkSession && (
+                <button
+                  type="button"
+                  disabled={forking || forkDisabled || recheckingLock}
+                  title="Fork conversation into a new independent session"
+                  aria-label="Fork and take over session"
+                  data-testid="busy-fork-button"
+                  onClick={() => void handleBusyFork()}
+                  className="inline-flex h-8 items-center gap-1 rounded-full border border-indigo-300 bg-indigo-50 px-2.5 text-xs font-medium text-indigo-700 transition hover:border-indigo-400 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/50 dark:bg-indigo-950/70 dark:text-indigo-200 dark:hover:bg-indigo-900/70"
+                >
+                  {forking ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <GitFork className="h-3.5 w-3.5" />
+                  )}
+                  <span>Fork</span>
+                </button>
+              )}
+
             {isBusyLocked && !isWaitingInteraction && (
               <button
                 type="button"

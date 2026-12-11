@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowLeft,
   Check,
+  GitFork,
   Loader2,
   RotateCcw,
   ShieldAlert,
@@ -12,6 +13,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { formatAgentSourceBadge } from "../agentMeta";
+import { ApiError } from "../api";
 import {
   type ConnectionState,
   type InteractionReply,
@@ -45,6 +47,12 @@ interface TranscriptPaneProps {
   onStartNewChat?: () => void;
   onRestoreOptimisticToDraft?: () => void;
   onBackMobile: () => void;
+  forking?: boolean;
+  forkDisabled?: boolean;
+  onForkSession?: (sessionId: string, carryDraft?: string) => Promise<void>;
+  onSelectSession?: (sessionId: string) => void;
+  initialComposerDraft?: string;
+  onInitialComposerDraftConsumed?: () => void;
   onRenameSession?: (
     sessionId: string,
     title: string,
@@ -106,6 +114,12 @@ export function TranscriptPane({
   onStartNewChat,
   onRestoreOptimisticToDraft,
   onBackMobile,
+  forking = false,
+  forkDisabled = false,
+  onForkSession,
+  onSelectSession,
+  initialComposerDraft,
+  onInitialComposerDraftConsumed,
   onRenameSession,
   onUpdateSessionConfig,
   onRefreshSession,
@@ -135,10 +149,15 @@ export function TranscriptPane({
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
+  const [forkError, setForkError] = useState<{
+    message: string;
+    sessionId?: string;
+  } | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const renameTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusOnCloseRef = useRef(false);
   const renameEpochRef = useRef(0);
+  const forkEpochRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -166,9 +185,11 @@ export function TranscriptPane({
   useEffect(() => {
     restoreFocusOnCloseRef.current = false;
     renameEpochRef.current += 1;
+    forkEpochRef.current += 1;
     setEditingTitle(false);
     setTitleSaving(false);
     setTitleError(null);
+    setForkError(null);
   }, [session?.id]);
 
   useEffect(() => {
@@ -656,26 +677,100 @@ export function TranscriptPane({
           </div>
         </div>
 
-        <div
-          className="hidden shrink-0 items-center gap-1.5 rounded-full border border-slate-200/90 bg-slate-50/70 px-2.5 py-1 text-[11px] font-medium text-slate-600 sm:flex dark:border-slate-700/80 dark:bg-slate-800/60 dark:text-slate-300"
-          title="SSE connection status"
-        >
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              connectionState === "connected"
-                ? "bg-emerald-500"
-                : connectionState === "reconnecting"
-                  ? "motion-safe:animate-pulse bg-amber-500"
-                  : "bg-slate-400"
-            }`}
-          />
-          {connectionState === "connected"
-            ? "Connected"
-            : connectionState === "reconnecting"
-              ? "Reconnecting..."
-              : "Offline"}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {session.capabilities.forkSession && onForkSession && (
+            <button
+              type="button"
+              disabled={forking || forkDisabled}
+              onClick={() => {
+                const startForkEpoch = forkEpochRef.current;
+                setForkError(null);
+                void onForkSession(session.id).catch((err) => {
+                  if (
+                    mountedRef.current &&
+                    forkEpochRef.current === startForkEpoch
+                  ) {
+                    setForkError({
+                      message:
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to fork session",
+                      sessionId:
+                        err instanceof ApiError ? err.sessionId : undefined,
+                    });
+                  }
+                });
+              }}
+              aria-label="Fork session"
+              title="Fork conversation into a new independent session"
+              data-testid="fork-session-button"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1 rounded-full border border-slate-200/90 bg-white text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-700 disabled:opacity-50 sm:h-7 sm:w-auto sm:px-2.5 dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-200"
+            >
+              {forking ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <GitFork className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">Fork</span>
+            </button>
+          )}
+
+          <div
+            className="hidden shrink-0 items-center gap-1.5 rounded-full border border-slate-200/90 bg-slate-50/70 px-2.5 py-1 text-[11px] font-medium text-slate-600 sm:flex dark:border-slate-700/80 dark:bg-slate-800/60 dark:text-slate-300"
+            title="SSE connection status"
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                connectionState === "connected"
+                  ? "bg-emerald-500"
+                  : connectionState === "reconnecting"
+                    ? "motion-safe:animate-pulse bg-amber-500"
+                    : "bg-slate-400"
+              }`}
+            />
+            {connectionState === "connected"
+              ? "Connected"
+              : connectionState === "reconnecting"
+                ? "Reconnecting..."
+                : "Offline"}
+          </div>
         </div>
       </header>
+
+      {forkError && (
+        <div
+          role="alert"
+          data-testid="fork-error-banner"
+          className="flex items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-700 md:px-6 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-300"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 break-words">{forkError.message}</span>
+            {forkError.sessionId && onSelectSession && (
+              <button
+                type="button"
+                data-testid="open-uncertain-fork-button"
+                onClick={() => {
+                  const targetId = forkError.sessionId!;
+                  setForkError(null);
+                  onSelectSession(targetId);
+                }}
+                className="ml-1 shrink-0 rounded-md border border-red-300 bg-white px-2 py-0.5 text-[11px] font-medium text-red-800 transition hover:bg-red-100 dark:border-red-700 dark:bg-red-950 dark:text-red-200 dark:hover:bg-red-900/70"
+              >
+                Open fork
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setForkError(null)}
+            aria-label="Dismiss fork error"
+            className="shrink-0 rounded p-0.5 hover:bg-red-100 dark:hover:bg-red-900/60"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
@@ -704,8 +799,15 @@ export function TranscriptPane({
                 Loading transcript...
               </div>
             ) : blocks.length === 0 && !showOptimisticUserBubble ? (
-              <div className="py-16 text-center text-xs text-slate-500 dark:text-slate-400">
-                Waiting for messages in this session...
+              <div
+                data-testid={
+                  session.forkedFrom ? "forked-empty-banner" : undefined
+                }
+                className="py-16 text-center text-xs text-slate-500 dark:text-slate-400"
+              >
+                {session.forkedFrom
+                  ? "Forked conversation ready — prior context is preserved in memory. Send a message below to continue."
+                  : "Waiting for messages in this session..."}
               </div>
             ) : (
               blocks.map((block) => (
@@ -817,6 +919,34 @@ export function TranscriptPane({
             hasPendingInteractions={pendingInteractions.length > 0}
             podiumSettings={podiumSettings}
             globalConnectionState={globalConnectionState}
+            initialDraft={initialComposerDraft}
+            onInitialDraftConsumed={onInitialComposerDraftConsumed}
+            forking={forking}
+            forkDisabled={forkDisabled}
+            onForkSession={
+              onForkSession
+                ? async (carryDraft) => {
+                    const startForkEpoch = forkEpochRef.current;
+                    setForkError(null);
+                    try {
+                      await onForkSession(session.id, carryDraft);
+                    } catch (err) {
+                      if (
+                        mountedRef.current &&
+                        forkEpochRef.current === startForkEpoch &&
+                        err instanceof ApiError &&
+                        err.sessionId
+                      ) {
+                        setForkError({
+                          message: err.message,
+                          sessionId: err.sessionId,
+                        });
+                      }
+                      throw err;
+                    }
+                  }
+                : undefined
+            }
             onRefreshSession={onRefreshSession}
             onSendMessage={onSendMessage}
             onUpdateSessionConfig={onUpdateSessionConfig}

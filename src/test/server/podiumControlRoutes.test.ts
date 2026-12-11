@@ -1491,5 +1491,368 @@ suite(
         await fs.rm(tmpBase, { recursive: true, force: true });
       }
     });
+
+    test("POST /api/v1/sessions/:id/fork enforces auth, empty-body normalization, workspace boundaries, and idempotency", async () => {
+      const tmpBase = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-fork-route-"),
+      );
+      const wsRoot = await fs.realpath(
+        await fs
+          .mkdir(path.join(tmpBase, "ws"), { recursive: true })
+          .then(() => path.join(tmpBase, "ws")),
+      );
+      const outsideDir = await fs.realpath(
+        await fs
+          .mkdir(path.join(tmpBase, "outside"), { recursive: true })
+          .then(() => path.join(tmpBase, "outside")),
+      );
+
+      let allowOutside = false;
+      let forkCounter = 0;
+      let nextForkError: Error | undefined;
+      const sessions = new Map<string, UnifiedSession>();
+      const baseCaps = {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: true,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: true,
+        renameSession: true,
+        configureSession: true,
+        createSession: true,
+      };
+      sessions.set("src-in-ws", {
+        id: "codex:src-in-ws",
+        agentId: "codex",
+        nativeId: "src-in-ws",
+        title: "Workspace session",
+        cwd: wsRoot,
+        source: "cli",
+        controlMode: "discovered",
+        status: "idle",
+        capabilities: baseCaps,
+        createdAt: "2026-12-11T10:00:00.000Z",
+        updatedAt: "2026-12-11T10:01:00.000Z",
+      });
+      sessions.set("src-outside", {
+        id: "codex:src-outside",
+        agentId: "codex",
+        nativeId: "src-outside",
+        title: "Outside session",
+        cwd: outsideDir,
+        source: "cli",
+        controlMode: "discovered",
+        status: "idle",
+        capabilities: baseCaps,
+        createdAt: "2026-12-11T10:00:00.000Z",
+        updatedAt: "2026-12-11T10:01:00.000Z",
+      });
+
+      let nowMs = 1_700_000_000_000;
+      const hub = new SessionHub(
+        [
+          {
+            id: "codex",
+            async probe() {
+              return {
+                id: "codex",
+                displayName: "Codex",
+                installed: true,
+                storageReadable: true,
+                sessionCount: sessions.size,
+                capabilities: baseCaps,
+                warnings: [],
+              };
+            },
+            async listSessions() {
+              // Exclude outside session from top-50 recent list to test boundary denial.
+              return [sessions.get("src-in-ws")!];
+            },
+            async getSession(nativeId) {
+              return sessions.get(nativeId);
+            },
+            async getEvents() {
+              return [];
+            },
+            async forkSession(nativeId, input) {
+              if (nextForkError) {
+                const err = nextForkError;
+                nextForkError = undefined;
+                throw err;
+              }
+              forkCounter += 1;
+              const childNative = `fork-${forkCounter}`;
+              const child: UnifiedSession = {
+                id: `codex:${childNative}`,
+                agentId: "codex",
+                nativeId: childNative,
+                title: input.title ?? `Fork ${forkCounter}`,
+                cwd: input.canonicalCwd,
+                source: "cli",
+                controlMode: "discovered",
+                status: "idle",
+                forkedFrom: `codex:${nativeId}`,
+                capabilities: baseCaps,
+                createdAt: "2026-12-11T10:02:00.000Z",
+                updatedAt: "2026-12-11T10:02:00.000Z",
+              };
+              sessions.set(childNative, child);
+              return child;
+            },
+            startWatching() {},
+            stopWatching() {},
+          },
+        ],
+        { now: () => nowMs },
+      );
+
+      const webDir = path.join(tmpBase, "web");
+      await fs.mkdir(webDir, { recursive: true });
+      await fs.writeFile(path.join(webDir, "index.html"), "<html></html>");
+
+      const server = new ProxyServer(
+        23333,
+        { extensionPath: process.cwd() } as vscode.ExtensionContext,
+        {
+          webDistDir: webDir,
+          sessionHub: hub,
+          getWorkspaceFolders: () => [{ name: "workspace-a", path: wsRoot }],
+          getAllowOutsideWorkspaceAccess: () => allowOutside,
+        },
+      );
+      server.setAdminApiKey(ADMIN);
+      const app = (server as unknown as { app: OpenAPIHono }).app;
+
+      const adminHeaders = {
+        Authorization: `Bearer ${ADMIN}`,
+        "Content-Type": "application/json",
+      };
+
+      try {
+        // 1. Unauthenticated -> 401
+        const unauth = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          { method: "POST" },
+        );
+        assert.strictEqual(unauth.status, 401);
+
+        // 2. Empty body WITHOUT Content-Type succeeds -> 201
+        const emptyNoHeader = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${ADMIN}` },
+          },
+        );
+        assert.strictEqual(emptyNoHeader.status, 201);
+        const body1 = (await emptyNoHeader.json()) as {
+          session: UnifiedSession;
+          forkedFrom: string;
+        };
+        assert.strictEqual(body1.forkedFrom, "codex:src-in-ws");
+        assert.strictEqual(body1.session.forkedFrom, "codex:src-in-ws");
+
+        // 3. Empty body WITH Content-Type: application/json succeeds -> 201
+        const emptyWithHeader = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+          },
+        );
+        assert.strictEqual(emptyWithHeader.status, 201);
+
+        // 4. Outside-workspace session rejected with 403 workspace_forbidden
+        const outsideRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-outside/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: "{}",
+          },
+        );
+        assert.strictEqual(outsideRes.status, 403);
+        const outsideJson = (await outsideRes.json()) as { code?: string };
+        assert.strictEqual(outsideJson.code, "workspace_forbidden");
+
+        // 5. Idempotency: identical clientRequestId replays same child; mismatched title -> 409
+        const idemFirst = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              title: "Branch A",
+              clientRequestId: "fork-req-idem-0001",
+            }),
+          },
+        );
+        assert.strictEqual(idemFirst.status, 201);
+        const idemBody1 = (await idemFirst.json()) as {
+          session: UnifiedSession;
+        };
+
+        const idemReplay = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              title: "Branch A",
+              clientRequestId: "fork-req-idem-0001",
+            }),
+          },
+        );
+        assert.strictEqual(idemReplay.status, 201);
+        const idemBody2 = (await idemReplay.json()) as {
+          session: UnifiedSession;
+        };
+        assert.strictEqual(idemBody2.session.id, idemBody1.session.id);
+
+        const idemMismatch = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              title: "Branch B",
+              clientRequestId: "fork-req-idem-0001",
+            }),
+          },
+        );
+        assert.strictEqual(idemMismatch.status, 409);
+
+        // 6. Uncertain error preserves sessionId in 503 response and blocks retry with 409 + sessionId
+        nextForkError = new AgentControlError(
+          "runtime_unavailable",
+          "Fork helper exit timed out",
+          { uncertainDispatch: true, sessionId: "codex:uncertain-fork-9" },
+        );
+        const uncRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({ clientRequestId: "fork-req-unc-0002" }),
+          },
+        );
+        assert.strictEqual(uncRes.status, 503);
+        const uncBody = (await uncRes.json()) as { sessionId?: string };
+        assert.strictEqual(uncBody.sessionId, "codex:uncertain-fork-9");
+
+        const uncRetry = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({ clientRequestId: "fork-req-unc-0002" }),
+          },
+        );
+        assert.strictEqual(uncRetry.status, 409);
+        const uncRetryBody = (await uncRetry.json()) as {
+          code?: string;
+          sessionId?: string;
+        };
+        assert.strictEqual(uncRetryBody.code, "idempotency_conflict");
+        assert.strictEqual(uncRetryBody.sessionId, "codex:uncertain-fork-9");
+
+        // 6b. Idempotency replay & uncertain 409 still succeed even after the source session is deleted.
+        const savedSource = sessions.get("src-in-ws")!;
+        sessions.delete("src-in-ws");
+        const replayAfterSourceDeleted = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              title: "Branch A",
+              clientRequestId: "fork-req-idem-0001",
+            }),
+          },
+        );
+        assert.strictEqual(replayAfterSourceDeleted.status, 201);
+        assert.strictEqual(
+          (
+            (await replayAfterSourceDeleted.json()) as {
+              session: UnifiedSession;
+            }
+          ).session.id,
+          idemBody1.session.id,
+        );
+
+        const uncRetryAfterSourceDeleted = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({ clientRequestId: "fork-req-unc-0002" }),
+          },
+        );
+        assert.strictEqual(uncRetryAfterSourceDeleted.status, 409);
+        assert.strictEqual(
+          ((await uncRetryAfterSourceDeleted.json()) as { sessionId?: string })
+            .sessionId,
+          "codex:uncertain-fork-9",
+        );
+        sessions.set("src-in-ws", savedSource);
+
+        // 6c. Chunked request (>1024 bytes without Content-Length) passes through cleanly without tee deadlock.
+        const largeChunkedPayload = JSON.stringify({
+          title: "Chunked branch",
+          clientRequestId: "fork-chunked-0003",
+        });
+        const paddedJson = `${" ".repeat(1200)}${largeChunkedPayload}`;
+        const chunkedStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const bytes = Buffer.from(paddedJson, "utf8");
+            controller.enqueue(bytes.subarray(0, 600));
+            controller.enqueue(bytes.subarray(600, 1100));
+            controller.enqueue(bytes.subarray(1100));
+            controller.close();
+          },
+        });
+        const chunkedRes = await app.request(
+          new Request(
+            "http://localhost:23333/api/v1/sessions/codex%3Asrc-in-ws/fork",
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${ADMIN}`,
+                "Content-Type": "application/json",
+              },
+              body: chunkedStream,
+              duplex: "half",
+            } as RequestInit,
+          ),
+        );
+        assert.strictEqual(chunkedRes.status, 201);
+        assert.strictEqual(
+          ((await chunkedRes.json()) as { session: UnifiedSession }).session
+            .title,
+          "Chunked branch",
+        );
+
+        // 7. Unknown session -> 404
+        const notFound = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Adoes-not-exist/fork",
+          { method: "POST", headers: adminHeaders, body: "{}" },
+        );
+        assert.strictEqual(notFound.status, 404);
+
+        // 8. allowOutside = true permits outside-workspace fork
+        allowOutside = true;
+        const outsideNowAllowed = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Asrc-outside/fork",
+          { method: "POST", headers: adminHeaders, body: "{}" },
+        );
+        assert.strictEqual(outsideNowAllowed.status, 201);
+        nowMs += 1000;
+      } finally {
+        hub.dispose();
+        await fs.rm(tmpBase, { recursive: true, force: true });
+      }
+    });
   },
 );

@@ -15,6 +15,7 @@ import {
   type AssistantMessagePhase,
   type CreateSessionInput,
   type CreateSessionResult,
+  type DriverForkSessionInput,
   type InteractionOption,
   type InteractionOutcome,
   type InteractionQuestion,
@@ -57,7 +58,24 @@ import {
   isCodexCliAvailable,
 } from "./codexAppServerClient";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
-import { isCrossOsMount, isSafeNativeId } from "./pathSafety";
+import {
+  FORK_SIDECAR_MAX_BYTES,
+  FORK_SOURCE_MAX_BYTES,
+  type SerializedCwdIdentity,
+  assertSafeDescendantDir,
+  deriveForkTitle,
+  isCrossOsMount,
+  isCrossOsStorageHome,
+  isSafeNativeId,
+  mapDescendantToCanonicalRoot,
+  openSafeRegularFile,
+  parseSerializedCwdIdentity,
+  readFirstLineBounded,
+  readSafeBoundedTextFile,
+  reverifyDirIdentity,
+  serializeCwdIdentity,
+  writeSafeAtomicTextFile,
+} from "./pathSafety";
 
 const READ_ONLY_CODEX_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
@@ -127,7 +145,94 @@ const CODEX_VALID_EFFORTS = new Set([
   "ultra",
 ]);
 
-const CODEX_MODEL_LIST_MAX_PAGES = 10;
+const CODEX_FORK_SIDECAR_DIR = ".podium-forks";
+const CODEX_FORK_CLOSE_TIMEOUT_MS = 2_000;
+const CODEX_SAFE_FORK_MODES = new Set(["read-only", "workspace-write"]);
+const CODEX_ALL_PERMISSION_MODES = new Set([
+  "read-only",
+  "workspace-write",
+  "full-access",
+]);
+
+interface CodexForkSidecar {
+  safePermissionMode: "read-only" | "workspace-write";
+  explicitPermissionMode?: "read-only" | "workspace-write" | "full-access";
+  baseSize: number;
+  forkedFrom: string;
+  canonicalCwd: string;
+  rolloutPath?: string;
+  cwdIdentity?: SerializedCwdIdentity;
+  createdAt: string;
+}
+
+function parseCodexForkSidecar(raw: string): CodexForkSidecar | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const rec = asRecord(parsed);
+  if (!rec) {
+    return undefined;
+  }
+  const safePermissionMode = asString(rec.safePermissionMode);
+  if (!safePermissionMode || !CODEX_SAFE_FORK_MODES.has(safePermissionMode)) {
+    return undefined;
+  }
+  const explicitRaw = asString(rec.explicitPermissionMode);
+  const explicitPermissionMode =
+    explicitRaw && CODEX_ALL_PERMISSION_MODES.has(explicitRaw)
+      ? (explicitRaw as "read-only" | "workspace-write" | "full-access")
+      : undefined;
+  const baseSize =
+    typeof rec.baseSize === "number" &&
+    Number.isSafeInteger(rec.baseSize) &&
+    rec.baseSize >= 0
+      ? rec.baseSize
+      : 0;
+  const forkedFrom = asString(rec.forkedFrom);
+  if (!forkedFrom || !/^codex:[A-Za-z0-9._-]+$/.test(forkedFrom)) {
+    return undefined;
+  }
+  const canonicalCwd = asString(rec.canonicalCwd) ?? "";
+  const rolloutPath = asString(rec.rolloutPath);
+  const createdAt = asString(rec.createdAt) ?? "";
+  const parsedIdentity = parseSerializedCwdIdentity(
+    rec.cwdIdentity,
+    canonicalCwd || undefined,
+  );
+  return {
+    safePermissionMode: safePermissionMode as "read-only" | "workspace-write",
+    ...(explicitPermissionMode ? { explicitPermissionMode } : {}),
+    baseSize,
+    forkedFrom,
+    canonicalCwd,
+    ...(rolloutPath ? { rolloutPath } : {}),
+    ...(parsedIdentity
+      ? { cwdIdentity: serializeCwdIdentity(parsedIdentity) }
+      : {}),
+    createdAt,
+  };
+}
+
+function readCodexConfigTomlSandbox(content: string): string | undefined {
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) {
+      continue;
+    }
+    if (line.startsWith("[")) {
+      // Stop at first TOML table header so profile sections do not masquerade as top-level defaults.
+      break;
+    }
+    const match = /^sandbox_mode\s*=\s*["']([^"']+)["']/.exec(line);
+    if (match?.[1]) {
+      return match[1].trim();
+    }
+  }
+  return undefined;
+}
 
 export function normalizeCodexPermissionMode(
   approvalPolicy: unknown,
@@ -362,6 +467,8 @@ interface SessionIndexCache {
   names: Map<string, string>;
 }
 
+const CODEX_MODEL_LIST_MAX_PAGES = 10;
+
 interface RolloutMeta {
   nativeId: string;
   cwd: string;
@@ -370,6 +477,8 @@ interface RolloutMeta {
   title: string;
   lastTurnSignal?: "running" | "idle";
   config?: SessionConfig;
+  hasTurnContext: boolean;
+  forkedFromId?: string;
 }
 
 interface IndexedFile {
@@ -377,6 +486,8 @@ interface IndexedFile {
   nativeId: string;
   mtimeMs: number;
   size: number;
+  hasTurnContext: boolean;
+  forkedFromId?: string;
   session: UnifiedSession;
 }
 
@@ -808,6 +919,8 @@ export class CodexRolloutNormalizer {
   private updatedAt: string;
   private title = "";
   private config: SessionConfig = {};
+  private hasTurnContextFlag = false;
+  private forkedFromId: string | undefined;
   private currentTurnId: string | undefined;
   private lastTurnSignal: "running" | "idle" | undefined;
   private sawItemCompletedMessages = false;
@@ -838,6 +951,8 @@ export class CodexRolloutNormalizer {
     createdAt: string;
     updatedAt: string;
     lastTurnSignal?: "running" | "idle";
+    hasTurnContext: boolean;
+    forkedFromId?: string;
   } {
     return {
       nativeId: this.nativeId,
@@ -847,6 +962,8 @@ export class CodexRolloutNormalizer {
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
       lastTurnSignal: this.lastTurnSignal,
+      hasTurnContext: this.hasTurnContextFlag,
+      ...(this.forkedFromId ? { forkedFromId: this.forkedFromId } : {}),
     };
   }
 
@@ -882,6 +999,7 @@ export class CodexRolloutNormalizer {
         this.handleSessionMeta(payload, ts);
         return [];
       case "turn_context": {
+        this.hasTurnContextFlag = true;
         const extracted = extractTurnContextConfig(payload);
         if (extracted.model) {
           this.config.model = extracted.model;
@@ -956,6 +1074,9 @@ export class CodexRolloutNormalizer {
       status,
       capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
       ...(sessionConfig ? { config: sessionConfig } : {}),
+      ...(this.forkedFromId
+        ? { forkedFrom: makeSessionId("codex", this.forkedFromId) }
+        : {}),
       createdAt: this.createdAt,
       updatedAt: updatedIso,
     };
@@ -977,6 +1098,10 @@ export class CodexRolloutNormalizer {
     const created = asString(payload.timestamp) ?? ts;
     if (created) {
       this.createdAt = created;
+    }
+    const forkedFrom = asString(payload.forked_from_id);
+    if (forkedFrom && isSafeNativeId(forkedFrom)) {
+      this.forkedFromId = forkedFrom;
     }
   }
 
@@ -1301,6 +1426,7 @@ async function scanRolloutMetadata(
     source: "cli",
     createdAt: fallbackIso,
     title: "",
+    hasTurnContext: false,
   };
 
   const handle = await fsPromises.open(filePath, "r");
@@ -1349,6 +1475,10 @@ async function scanRolloutMetadata(
                   asString(payload.timestamp) ??
                   asString(obj.timestamp) ??
                   meta.createdAt;
+                const forkedFrom = asString(payload.forked_from_id);
+                if (forkedFrom && isSafeNativeId(forkedFrom)) {
+                  meta.forkedFromId = forkedFrom;
+                }
                 foundMeta = true;
               }
             }
@@ -1362,6 +1492,7 @@ async function scanRolloutMetadata(
           try {
             const obj = asRecord(JSON.parse(line));
             if (obj?.type === "turn_context") {
+              meta.hasTurnContext = true;
               const payload = asRecord(obj.payload);
               if (payload) {
                 meta.config = mergeConfigValues(
@@ -1460,6 +1591,7 @@ async function scanRolloutMetadata(
             try {
               const obj = asRecord(JSON.parse(line));
               if (obj?.type === "turn_context") {
+                meta.hasTurnContext = true;
                 const payload = asRecord(obj.payload);
                 if (payload) {
                   meta.config = mergeConfigValues(
@@ -1725,6 +1857,12 @@ export class CodexDriver implements AgentDriver {
   private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
   /** Live config observed from `thread/resume` responses. */
   private readonly runtimeConfigSnapshots = new Map<string, SessionConfig>();
+  /** Cached pre-turn fork sidecars (`<codexHome>/.podium-forks/<id>.json`). */
+  private readonly forkSidecars = new Map<string, CodexForkSidecar>();
+  /** Native IDs known not to have a fork sidecar on disk (confirmed ENOENT during discovery). */
+  private readonly forkSidecarMissing = new Set<string>();
+  /** Forked child IDs created by this process whose safety sidecar failed to persist. */
+  private readonly unguardedForkIds = new Set<string>();
   /** Cached `model/list` + `config/read` catalog for Podium config pickers. */
   private configCatalogCache?: {
     models: SessionConfigOption[];
@@ -1737,6 +1875,8 @@ export class CodexDriver implements AgentDriver {
   }>;
   /** Cached CLI availability (refreshed on probe or first write). */
   private cliAvailable: boolean | undefined;
+  /** Cached canonical cross-OS home check (fail-closed for symlinked cross-OS aliases). */
+  private canonicalCrossOsCache?: { home: string; crossOs: boolean };
   private disposed = false;
 
   private watching = false;
@@ -1784,6 +1924,333 @@ export class CodexDriver implements AgentDriver {
 
   private getSessionIndexPath(): string {
     return path.join(this.getCodexHome(), "session_index.jsonl");
+  }
+
+  private getForkSidecarDir(): string {
+    return path.join(this.getCodexHome(), CODEX_FORK_SIDECAR_DIR);
+  }
+
+  private getForkSidecarPath(nativeId: string): string {
+    return path.join(this.getForkSidecarDir(), `${nativeId}.json`);
+  }
+
+  private async loadForkSidecar(
+    nativeId: string,
+    options?: { fresh?: boolean; strict?: boolean },
+  ): Promise<CodexForkSidecar | undefined> {
+    if (!isSafeNativeId(nativeId)) {
+      return undefined;
+    }
+    const fresh = Boolean(options?.fresh);
+    const strict = Boolean(options?.strict);
+    if (!fresh) {
+      const cached = this.forkSidecars.get(nativeId);
+      if (cached) {
+        return cached;
+      }
+      if (this.forkSidecarMissing.has(nativeId)) {
+        return undefined;
+      }
+    }
+    let codexHome: string;
+    try {
+      codexHome = await fsPromises.realpath(this.getCodexHome());
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (!fresh) {
+          this.forkSidecarMissing.add(nativeId);
+        }
+        return undefined;
+      }
+      if (strict) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Unable to resolve Codex home directory while checking fork safety metadata",
+        );
+      }
+      return undefined;
+    }
+    const dir = path.join(codexHome, CODEX_FORK_SIDECAR_DIR);
+    try {
+      await assertSafeDescendantDir(codexHome, dir, this.platform);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (!fresh) {
+          this.forkSidecarMissing.add(nativeId);
+        }
+        return undefined;
+      }
+      if (strict) {
+        if (err instanceof AgentControlError) {
+          throw err;
+        }
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Unable to verify Codex fork metadata directory",
+        );
+      }
+      return undefined;
+    }
+    const sidecarPath = path.join(dir, `${nativeId}.json`);
+    try {
+      await fsPromises.lstat(sidecarPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        this.forkSidecars.delete(nativeId);
+        if (!fresh) {
+          this.forkSidecarMissing.add(nativeId);
+        }
+        return undefined;
+      }
+      if (strict) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Unable to inspect Codex fork safety metadata",
+        );
+      }
+      return undefined;
+    }
+    const raw = await readSafeBoundedTextFile(
+      sidecarPath,
+      FORK_SIDECAR_MAX_BYTES,
+    );
+    if (!raw) {
+      if (strict) {
+        throw new AgentControlError(
+          "workspace_forbidden",
+          "Codex fork safety metadata is unreadable or invalid",
+        );
+      }
+      return undefined;
+    }
+    const parsed = parseCodexForkSidecar(raw);
+    if (!parsed) {
+      if (strict) {
+        throw new AgentControlError(
+          "workspace_forbidden",
+          "Codex fork safety metadata is malformed",
+        );
+      }
+      return undefined;
+    }
+    this.forkSidecarMissing.delete(nativeId);
+    this.forkSidecars.set(nativeId, parsed);
+    return parsed;
+  }
+
+  private async persistForkSidecar(
+    nativeId: string,
+    sidecar: CodexForkSidecar,
+  ): Promise<void> {
+    const codexHome = await fsPromises.realpath(this.getCodexHome());
+    const dir = path.join(codexHome, CODEX_FORK_SIDECAR_DIR);
+    await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
+    const dirInfo = await assertSafeDescendantDir(
+      codexHome,
+      dir,
+      this.platform,
+    );
+    const targetPath = path.join(dir, `${nativeId}.json`);
+    await writeSafeAtomicTextFile(targetPath, `${JSON.stringify(sidecar)}\n`, {
+      canonicalRoot: codexHome,
+      expectedParent: dirInfo,
+      platform: this.platform,
+    });
+    this.unguardedForkIds.delete(nativeId);
+    this.forkSidecarMissing.delete(nativeId);
+    this.forkSidecars.set(nativeId, sidecar);
+  }
+
+  private async removeForkSidecar(nativeId: string): Promise<void> {
+    this.forkSidecars.delete(nativeId);
+    this.forkSidecarMissing.add(nativeId);
+    if (!isSafeNativeId(nativeId)) {
+      return;
+    }
+    let codexHome: string;
+    try {
+      codexHome = await fsPromises.realpath(this.getCodexHome());
+    } catch {
+      return;
+    }
+    const dir = path.join(codexHome, CODEX_FORK_SIDECAR_DIR);
+    let dirInfo: { canonicalDir: string; dev: bigint; ino: bigint };
+    try {
+      dirInfo = await assertSafeDescendantDir(codexHome, dir, this.platform);
+    } catch {
+      return;
+    }
+    const targetPath = path.join(dir, `${nativeId}.json`);
+    let lst: fs.BigIntStats;
+    try {
+      lst = await fsPromises.lstat(targetPath, { bigint: true });
+    } catch {
+      return;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return;
+    }
+    const raw = await readSafeBoundedTextFile(
+      targetPath,
+      FORK_SIDECAR_MAX_BYTES,
+    );
+    if (!raw || !parseCodexForkSidecar(raw)) {
+      return;
+    }
+    try {
+      await reverifyDirIdentity(codexHome, dir, dirInfo, this.platform);
+      const lstAfter = await fsPromises.lstat(targetPath, { bigint: true });
+      if (
+        lstAfter.isSymbolicLink() ||
+        !lstAfter.isFile() ||
+        (lst.ino !== 0n &&
+          lstAfter.ino !== 0n &&
+          (lstAfter.dev !== lst.dev || lstAfter.ino !== lst.ino))
+      ) {
+        return;
+      }
+      await fsPromises.unlink(targetPath);
+    } catch {
+      // Ignore concurrent deletion or identity mismatch; never delete unverified files.
+    }
+  }
+
+  private async pruneStaleForkSidecars(): Promise<void> {
+    let codexHome: string;
+    try {
+      codexHome = await fsPromises.realpath(this.getCodexHome());
+    } catch {
+      return;
+    }
+    const dir = path.join(codexHome, CODEX_FORK_SIDECAR_DIR);
+    try {
+      await assertSafeDescendantDir(codexHome, dir, this.platform);
+    } catch {
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    let checked = 0;
+    for (const entry of entries) {
+      if (checked >= 64) {
+        break;
+      }
+      if (!entry.isFile() || !entry.name.endsWith(".json")) {
+        continue;
+      }
+      const id = entry.name.slice(0, -".json".length);
+      if (!isSafeNativeId(id)) {
+        continue;
+      }
+      checked += 1;
+      const fp = this.idToPath.get(id);
+      if (fp) {
+        const cached = this.metaCache.get(fp);
+        if (cached?.hasTurnContext) {
+          await this.removeForkSidecar(id);
+        }
+        continue;
+      }
+      // Only remove an unindexed sidecar if it records an authoritative rolloutPath
+      // whose `lstat` explicitly reports `ENOENT`; never prune on bounded-search misses.
+      const raw = await readSafeBoundedTextFile(
+        path.join(dir, entry.name),
+        FORK_SIDECAR_MAX_BYTES,
+      );
+      const parsed = raw ? parseCodexForkSidecar(raw) : undefined;
+      if (parsed?.rolloutPath) {
+        try {
+          await fsPromises.lstat(parsed.rolloutPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            await this.removeForkSidecar(id);
+          }
+        }
+      }
+    }
+  }
+
+  private hasRolloutTurnContext(nativeId: string): boolean {
+    const active = this.activeTails.get(nativeId);
+    if (active) {
+      return active.normalizer.meta.hasTurnContext;
+    }
+    const fp = this.idToPath.get(nativeId);
+    if (fp) {
+      const cached = this.metaCache.get(fp);
+      if (cached) {
+        return cached.hasTurnContext;
+      }
+    }
+    return false;
+  }
+
+  private getRolloutDiskSize(nativeId: string): number {
+    const active = this.activeTails.get(nativeId);
+    if (active) {
+      return active.lastSize;
+    }
+    const fp = this.idToPath.get(nativeId);
+    if (fp) {
+      const cached = this.metaCache.get(fp);
+      if (cached) {
+        return cached.size;
+      }
+    }
+    return 0;
+  }
+
+  private hasPersistedHistoryForFork(nativeId: string): boolean {
+    const active = this.activeTails.get(nativeId);
+    if (active && active.lastSize > 0) {
+      return true;
+    }
+    const fp = this.idToPath.get(nativeId);
+    if (fp) {
+      const cached = this.metaCache.get(fp);
+      if (cached) {
+        return cached.size > 0;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private resolveEffectiveForkPermissionMode(
+    nativeId: string,
+  ): string | undefined {
+    const pendingMode =
+      this.pendingConfigOverrides.get(nativeId)?.permissionMode;
+    if (pendingMode) {
+      return pendingMode;
+    }
+    if (this.hasRolloutTurnContext(nativeId)) {
+      return undefined;
+    }
+    const sidecar = this.forkSidecars.get(nativeId);
+    if (!sidecar) {
+      return undefined;
+    }
+    return sidecar.explicitPermissionMode ?? sidecar.safePermissionMode;
+  }
+
+  private async isCrossOsHomeCanonical(): Promise<boolean> {
+    const home = this.getCodexHome();
+    const crossOs = await isCrossOsStorageHome(home, this.platform);
+    this.canonicalCrossOsCache = { home, crossOs };
+    return crossOs;
+  }
+
+  private isCrossOsHomeCached(): boolean {
+    const home = this.getCodexHome();
+    if (this.canonicalCrossOsCache?.home === home) {
+      return this.canonicalCrossOsCache.crossOs;
+    }
+    return this.isCrossOsHome();
   }
 
   /**
@@ -1934,25 +2401,43 @@ export class CodexDriver implements AgentDriver {
     const lock = this.lockStates.get(base.nativeId);
     const created = this.createdSessions.get(base.nativeId);
     const lastError = this.lastErrorBySession.get(base.nativeId);
+    const sidecar = this.forkSidecars.get(base.nativeId);
+    const hasTurnContext = this.hasRolloutTurnContext(base.nativeId);
+    const diskSize = this.getRolloutDiskSize(base.nativeId);
 
     const controlMode: SessionControlMode = runtime
       ? runtime.mode
       : "discovered";
 
+    // A busy Codex fork can carry a trailing `task_started` copied from the
+    // source rollout before any post-fork turn runs; keep it `idle` while no
+    // post-fork bytes have been written and no live runtime exists.
+    const forcePreTurnForkIdle =
+      !runtime &&
+      !lastError &&
+      sidecar !== undefined &&
+      !hasTurnContext &&
+      sidecar.baseSize > 0 &&
+      diskSize <= sidecar.baseSize;
+
     let status: SessionStatus = runtime
       ? runtime.status
       : lastError
         ? "error"
-        : base.status;
+        : forcePreTurnForkIdle
+          ? "idle"
+          : base.status;
     if (pending.some((p) => p.kind === "user_input")) {
       status = "waiting_question";
     } else if (pending.length > 0) {
       status = "waiting_approval";
     }
 
-    const crossOs = this.isCrossOsHome();
-    const canWrite =
-      !crossOs && this.cliAvailable !== false && lock?.state !== "busy";
+    const crossOs = this.isCrossOsHomeCached();
+    const canForkBase = !crossOs && this.cliAvailable !== false;
+    const canFork =
+      canForkBase && this.hasPersistedHistoryForFork(base.nativeId);
+    const canWrite = canForkBase && lock?.state !== "busy";
     const isBusyWithTurn =
       status === "running" ||
       status === "waiting_approval" ||
@@ -1965,24 +2450,40 @@ export class CodexDriver implements AgentDriver {
           ...INTERACTIVE_CODEX_CAPABILITIES,
           // Codex `thread/name/set` updates `session_index.jsonl` via app-server
           // without needing `thread/resume`, so it works cleanly even mid-turn.
+          forkSession: canFork,
           renameSession: true,
           configureSession: !isBusyWithTurn,
           createSession: true,
         }
-      : { ...READ_ONLY_CODEX_CAPABILITIES };
+      : {
+          ...READ_ONLY_CODEX_CAPABILITIES,
+          forkSession: canFork,
+        };
     const customTitle = this.getCustomTitle(base.nativeId);
     const fallbackTitle =
       base.title && base.title !== "Untitled Codex Session"
         ? base.title
         : (created?.session.title ?? base.title);
-    const effectiveCwd = base.cwd || created?.session.cwd || "";
+    const effectiveCwd =
+      base.cwd || sidecar?.canonicalCwd || created?.session.cwd || "";
+    const forkPermissionConfig: SessionConfig | undefined =
+      sidecar && !hasTurnContext
+        ? {
+            permissionMode:
+              sidecar.explicitPermissionMode ?? sidecar.safePermissionMode,
+          }
+        : undefined;
     const mergedConfig = mergeConfigValues(
       mergeConfigValues(
-        mergeConfigValues(created?.session.config, base.config),
+        mergeConfigValues(
+          mergeConfigValues(created?.session.config, base.config),
+          forkPermissionConfig,
+        ),
         runtime ? this.runtimeConfigSnapshots.get(base.nativeId) : undefined,
       ),
       this.pendingConfigOverrides.get(base.nativeId),
     );
+    const forkedFrom = base.forkedFrom ?? sidecar?.forkedFrom;
 
     return {
       ...base,
@@ -1992,6 +2493,7 @@ export class CodexDriver implements AgentDriver {
       status,
       capabilities,
       ...(mergedConfig ? { config: mergedConfig } : {}),
+      ...(forkedFrom ? { forkedFrom } : {}),
       ...(lock
         ? {
             lockState: lock.state,
@@ -2086,7 +2588,7 @@ export class CodexDriver implements AgentDriver {
       }
     }
 
-    const crossOs = this.isCrossOsHome();
+    const crossOs = await this.isCrossOsHomeCanonical();
     if (crossOs) {
       warnings.push(CROSS_OS_REASON);
     } else if (!this.cliAvailable && (homeExists || storageReadable)) {
@@ -2106,14 +2608,18 @@ export class CodexDriver implements AgentDriver {
       ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities:
         this.cliAvailable && !crossOs
-          ? { ...INTERACTIVE_CODEX_CAPABILITIES }
+          ? { ...INTERACTIVE_CODEX_CAPABILITIES, forkSession: true }
           : { ...READ_ONLY_CODEX_CAPABILITIES },
       warnings,
     };
   }
 
   async listSessions(limit = DEFAULT_LIST_LIMIT): Promise<UnifiedSession[]> {
-    await Promise.all([this.ensureCliAvailable(), this.refreshSessionIndex()]);
+    await Promise.all([
+      this.ensureCliAvailable(),
+      this.refreshSessionIndex(),
+      this.isCrossOsHomeCanonical(),
+    ]);
     const boundedLimit = Math.max(1, Math.min(limit, 500));
     const sessionsRoot = this.getSessionsRoot();
     const discoveredFiles = await this.collectRecentRolloutFiles(
@@ -2155,7 +2661,11 @@ export class CodexDriver implements AgentDriver {
   }
 
   async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
-    await Promise.all([this.ensureCliAvailable(), this.refreshSessionIndex()]);
+    await Promise.all([
+      this.ensureCliAvailable(),
+      this.refreshSessionIndex(),
+      this.isCrossOsHomeCanonical(),
+    ]);
     const active = this.activeTails.get(nativeId);
     if (active) {
       if (await this.isNonEmptyRegularFile(active.filePath)) {
@@ -2217,7 +2727,7 @@ export class CodexDriver implements AgentDriver {
         "Codex driver has been disposed",
       );
     }
-    if (this.isCrossOsHome()) {
+    if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_REASON);
     }
     const available = await this.ensureCliAvailable();
@@ -2675,11 +3185,443 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
+  async forkSession(
+    nativeId: string,
+    input: DriverForkSessionInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_REASON);
+    }
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    const verifiedCwd = await verifyAuthorizedDirectoryIdentity(
+      input.canonicalCwd,
+      input.cwdIdentity,
+      { platform: this.platform },
+    );
+
+    await this.refreshSessionIndex();
+    const sourcePath = await this.resolveFilePath(nativeId);
+    if (!sourcePath) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session has no persisted rollout on disk yet",
+      );
+    }
+    const configuredSessionsRoot = this.getSessionsRoot();
+    const canonicalSessionsRoot = await fsPromises
+      .realpath(configuredSessionsRoot)
+      .catch(() => undefined);
+    if (!canonicalSessionsRoot) {
+      throw new AgentControlError(
+        "unsupported",
+        "Codex sessions directory is not accessible",
+      );
+    }
+    const mappedSourcePath = mapDescendantToCanonicalRoot(
+      configuredSessionsRoot,
+      canonicalSessionsRoot,
+      sourcePath,
+      this.platform,
+    );
+    await assertSafeDescendantDir(
+      canonicalSessionsRoot,
+      path.dirname(mappedSourcePath),
+      this.platform,
+    );
+    const sourceOpened = await openSafeRegularFile(
+      mappedSourcePath,
+      FORK_SOURCE_MAX_BYTES,
+    );
+    await sourceOpened.fh.close().catch(() => undefined);
+    if (sourceOpened.size <= 0) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session has no persisted rollout on disk yet",
+      );
+    }
+
+    const indexedSource = await this.indexFileMetadata(sourcePath);
+    const activeSource = this.activeTails.get(nativeId);
+    const sourceSession = activeSource
+      ? this.decorateSession(activeSource.session)
+      : indexedSource
+        ? this.decorateSession(indexedSource.session)
+        : undefined;
+
+    const sourceModel = sourceSession?.config?.model;
+    const sourceEffort = sourceSession?.config?.effort;
+
+    const codexHome = this.getCodexHome();
+    const client = this.createClientFn({
+      mode: "managed",
+      codexHome,
+      cwd: verifiedCwd.canonicalPath,
+      codexCommand: this.codexCommand,
+    });
+    this.ephemeralClients.add(client);
+
+    let forkedNativeId: string | undefined;
+    let forkDispatched = false;
+    let helperExited = false;
+    let closeTimedOut = false;
+    try {
+      await client.connect();
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+        );
+      }
+
+      // Determine safe sandbox: preserve `read-only` if configured on source,
+      // effective `config/read` (resolving active TOML profiles), or top-level
+      // `config.toml`; otherwise default to `workspace-write` (never inheriting
+      // `danger-full-access` or `approval_policy: never`).
+      let safeSandbox: "read-only" | "workspace-write" = "workspace-write";
+      if (sourceSession?.config?.permissionMode === "read-only") {
+        safeSandbox = "read-only";
+      } else {
+        const configRes = await client
+          .request("config/read", {})
+          .catch(() => undefined);
+        if (this.disposed) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Codex driver has been disposed",
+          );
+        }
+        const cfg = asRecord(asRecord(configRes)?.config);
+        const effectiveDefault = normalizeCodexPermissionMode(
+          cfg?.approval_policy,
+          cfg?.sandbox_mode,
+        );
+        if (effectiveDefault === "read-only") {
+          safeSandbox = "read-only";
+        } else if (!effectiveDefault) {
+          const configToml = await readSafeBoundedTextFile(
+            path.join(codexHome, "config.toml"),
+            256 * 1024,
+          );
+          if (
+            configToml &&
+            readCodexConfigTomlSandbox(configToml) === "read-only"
+          ) {
+            safeSandbox = "read-only";
+          }
+        }
+      }
+
+      const forkParams: Record<string, unknown> = {
+        threadId: nativeId,
+        cwd: verifiedCwd.canonicalPath,
+        approvalPolicy: "on-request",
+        sandbox: safeSandbox,
+      };
+      if (sourceModel) {
+        forkParams.model = sourceModel;
+      }
+
+      let forkRes: Record<string, unknown> | undefined;
+      try {
+        const forkPromise = client.request("thread/fork", forkParams);
+        forkDispatched = true;
+        forkRes = asRecord(await forkPromise);
+      } catch (error) {
+        if (isUnsupportedMethodError(error)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Installed Codex CLI does not support thread/fork",
+          );
+        }
+        const isUncertain =
+          !this.disposed &&
+          error instanceof CodexRpcError &&
+          (error.code === JSON_RPC_ERROR_TIMEOUT ||
+            error.code === JSON_RPC_ERROR_TRANSPORT_CLOSED);
+        const translated = this.translateRpcError(error);
+        if (isUncertain) {
+          throw new AgentControlError(translated.code, translated.message, {
+            uncertainDispatch: true,
+          });
+        }
+        throw translated;
+      }
+
+      if (this.disposed) {
+        const earlyId =
+          asString(asRecord(forkRes?.thread)?.id) ??
+          asString(forkRes?.threadId) ??
+          asString(forkRes?.id);
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+          {
+            uncertainDispatch: true,
+            ...(earlyId && isSafeNativeId(earlyId)
+              ? { sessionId: makeSessionId("codex", earlyId) }
+              : {}),
+          },
+        );
+      }
+
+      const threadRec = asRecord(forkRes?.thread);
+      const rawForkId =
+        asString(threadRec?.id) ??
+        asString(forkRes?.threadId) ??
+        asString(forkRes?.id);
+      if (!rawForkId || !isSafeNativeId(rawForkId) || rawForkId === nativeId) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex thread/fork returned an invalid session identifier",
+        );
+      }
+      forkedNativeId = rawForkId;
+      // Mark as unguarded until its safety sidecar is durably persisted on disk.
+      this.unguardedForkIds.add(forkedNativeId);
+
+      const rawForkedPath =
+        asString(threadRec?.path) ?? asString(forkRes?.path);
+      const forkedPath =
+        rawForkedPath || (await this.resolveFilePath(forkedNativeId));
+      if (!forkedPath) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Forked Codex rollout file was not found on disk",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("codex", forkedNativeId),
+          },
+        );
+      }
+
+      // Validate forked rollout path ancestor dirs (no symlinks inside sessionsRoot),
+      // regular file (`O_NOFOLLOW` + `lstat`/`fstat` dev/ino match), size > 0, and
+      // line 1 `session_meta.id` via bounded reader (supports metadata lines > 64 KiB).
+      let baseSize = 0;
+      let canonicalForkedPath = forkedPath;
+      let openedFork:
+        Awaited<ReturnType<typeof openSafeRegularFile>> | undefined;
+      try {
+        const mappedForkedPath = mapDescendantToCanonicalRoot(
+          configuredSessionsRoot,
+          canonicalSessionsRoot,
+          forkedPath,
+          this.platform,
+        );
+        const forkedParentInfo = await assertSafeDescendantDir(
+          canonicalSessionsRoot,
+          path.dirname(mappedForkedPath),
+          this.platform,
+        );
+        openedFork = await openSafeRegularFile(
+          mappedForkedPath,
+          FORK_SOURCE_MAX_BYTES,
+        );
+        if (openedFork.size <= 0) {
+          throw new Error("empty rollout");
+        }
+        await reverifyDirIdentity(
+          canonicalSessionsRoot,
+          path.dirname(mappedForkedPath),
+          forkedParentInfo,
+          this.platform,
+        );
+        canonicalForkedPath = path.join(
+          forkedParentInfo.canonicalDir,
+          path.basename(mappedForkedPath),
+        );
+        baseSize = openedFork.size;
+        const firstLine = await readFirstLineBounded(
+          openedFork.fh,
+          openedFork.size,
+        );
+        const firstObj = firstLine
+          ? asRecord(JSON.parse(firstLine))
+          : undefined;
+        const firstPayload = asRecord(firstObj?.payload);
+        const firstId =
+          asString(firstPayload?.id) ?? asString(firstPayload?.session_id);
+        if (firstObj?.type !== "session_meta" || firstId !== forkedNativeId) {
+          throw new Error("session_meta.id mismatch");
+        }
+      } catch (err) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Invalid forked Codex rollout: ${err instanceof Error ? err.message : String(err)}`,
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("codex", forkedNativeId),
+          },
+        );
+      } finally {
+        await openedFork?.fh.close().catch(() => undefined);
+      }
+
+      const forkedTitle = deriveForkTitle(sourceSession?.title, input.title);
+      try {
+        await client.request("thread/name/set", {
+          threadId: forkedNativeId,
+          name: forkedTitle,
+        });
+      } catch (err) {
+        logger.debug(
+          `Best-effort Codex thread/name/set after fork failed for ${forkedNativeId}:`,
+          err,
+        );
+      }
+      this.runtimeTitleOverrides.set(forkedNativeId, forkedTitle);
+
+      // Persist fork sidecar BEFORE closing the ephemeral helper so even a
+      // closeAndWait timeout never leaves an unguarded child rollout on disk.
+      const sidecar: CodexForkSidecar = {
+        safePermissionMode: safeSandbox,
+        baseSize,
+        forkedFrom: makeSessionId("codex", nativeId),
+        canonicalCwd: verifiedCwd.canonicalPath,
+        rolloutPath: canonicalForkedPath,
+        cwdIdentity: serializeCwdIdentity(verifiedCwd),
+        createdAt: new Date(this.now()).toISOString(),
+      };
+      try {
+        await this.persistForkSidecar(forkedNativeId, sidecar);
+      } catch (err) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Failed to persist Codex fork safety sidecar: ${err instanceof Error ? err.message : String(err)}`,
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("codex", forkedNativeId),
+          },
+        );
+      }
+
+      const exited = await client.closeAndWait(CODEX_FORK_CLOSE_TIMEOUT_MS);
+      if (exited) {
+        helperExited = true;
+        this.ephemeralClients.delete(client);
+      } else {
+        closeTimedOut = true;
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex fork helper did not release writer lock in time",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("codex", forkedNativeId),
+          },
+        );
+      }
+
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("codex", forkedNativeId),
+          },
+        );
+      }
+
+      // Queue non-permission overrides (model/effort) while letting the persisted
+      // sidecar remain the durable source of truth for permissionMode until turn 1.
+      const initialNonPerm = mergeConfigValues({
+        ...(sourceModel ? { model: sourceModel } : {}),
+        ...(sourceEffort ? { effort: sourceEffort } : {}),
+      });
+      if (initialNonPerm) {
+        this.pendingConfigOverrides.set(forkedNativeId, initialNonPerm);
+      }
+
+      void this.pruneStaleForkSidecars().catch(() => undefined);
+      await this.refreshSessionIndex();
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("codex", forkedNativeId),
+          },
+        );
+      }
+      if (this.watching) {
+        this.refreshBoundedDirWatchers();
+      }
+      const indexedFork = await this.indexFileMetadata(canonicalForkedPath);
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("codex", forkedNativeId),
+          },
+        );
+      }
+      if (!indexedFork) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Unable to index forked Codex rollout",
+          {
+            uncertainDispatch: true,
+            sessionId: makeSessionId("codex", forkedNativeId),
+          },
+        );
+      }
+      const decorated = this.decorateSession(indexedFork.session);
+      this.onSessionCb?.({
+        type: "session_upsert",
+        sessionId: decorated.id,
+        session: decorated,
+      });
+      return decorated;
+    } catch (error) {
+      if (
+        !helperExited &&
+        !closeTimedOut &&
+        this.ephemeralClients.has(client)
+      ) {
+        this.ephemeralClients.delete(client);
+        client.close();
+      }
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      const translated = this.translateRpcError(error);
+      if (forkDispatched && forkedNativeId) {
+        throw new AgentControlError(translated.code, translated.message, {
+          uncertainDispatch: true,
+          sessionId: makeSessionId("codex", forkedNativeId),
+        });
+      }
+      throw translated;
+    }
+  }
+
   async sendMessage(
     nativeId: string,
     input: SendMessageInput,
   ): Promise<SendMessageResult> {
-    if (this.isCrossOsHome()) {
+    // Capture in-flight config updates synchronously BEFORE any await so a
+    // concurrent permission downgrade that rejects during the home check
+    // cannot be missed.
+    const pendingConfigsOnEntry = Array.from(
+      this.activeConfigUpdates.get(nativeId) ?? [],
+    );
+    if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_REASON);
     }
     this.lastErrorBySession.delete(nativeId);
@@ -2690,10 +3632,6 @@ export class CodexDriver implements AgentDriver {
         "Message text cannot be empty",
       );
     }
-
-    const pendingConfigsOnEntry = Array.from(
-      this.activeConfigUpdates.get(nativeId) ?? [],
-    );
 
     const available = await this.ensureCliAvailable();
     if (!available) {
@@ -2792,6 +3730,8 @@ export class CodexDriver implements AgentDriver {
 
       try {
         const pendingOverride = this.pendingConfigOverrides.get(nativeId);
+        const effectiveForkPermMode =
+          this.resolveEffectiveForkPermissionMode(nativeId);
         const turnStartParams: Record<string, unknown> = {
           threadId: nativeId,
           input: wireInput,
@@ -2802,9 +3742,14 @@ export class CodexDriver implements AgentDriver {
         if (pendingOverride?.effort) {
           turnStartParams.effort = pendingOverride.effort;
         }
-        if (pendingOverride?.permissionMode) {
+        // For pre-turn forks, the freshly re-read sidecar (`effectiveForkPermMode`)
+        // is authoritative over any stale in-memory `pendingConfigOverrides` so
+        // another host's downgrade is never overridden by an older local cache.
+        const permissionModeForTurn =
+          effectiveForkPermMode ?? pendingOverride?.permissionMode;
+        if (permissionModeForTurn) {
           const permOverrides = codexPermissionModeToTurnOverrides(
-            pendingOverride.permissionMode,
+            permissionModeForTurn,
           );
           if (permOverrides) {
             turnStartParams.approvalPolicy = permOverrides.approvalPolicy;
@@ -2815,17 +3760,26 @@ export class CodexDriver implements AgentDriver {
         const res = asRecord(
           await runtime.client.request("turn/start", turnStartParams),
         );
-        if (pendingOverride) {
+        const appliedConfig = mergeConfigValues(
+          pendingOverride,
+          permissionModeForTurn
+            ? { permissionMode: permissionModeForTurn }
+            : undefined,
+        );
+        if (appliedConfig) {
           this.runtimeConfigSnapshots.set(
             nativeId,
             mergeConfigValues(
               this.runtimeConfigSnapshots.get(nativeId),
-              pendingOverride,
-            ) ?? pendingOverride,
+              appliedConfig,
+            ) ?? appliedConfig,
           );
-          if (this.pendingConfigOverrides.get(nativeId) === pendingOverride) {
-            this.pendingConfigOverrides.delete(nativeId);
-          }
+        }
+        if (
+          pendingOverride &&
+          this.pendingConfigOverrides.get(nativeId) === pendingOverride
+        ) {
+          this.pendingConfigOverrides.delete(nativeId);
         }
         const turnRec = asRecord(res?.turn);
         const turnId = asString(turnRec?.id) ?? asString(res?.turnId);
@@ -2867,9 +3821,16 @@ export class CodexDriver implements AgentDriver {
       }
     }
     if (!runtime || !runtime.client.isOpen) {
-      // If the thread is already loaded in the shared local daemon (e.g. started
-      // from Codex TUI), attach on demand so Stop works without a prior send.
-      runtime = await this.tryAttachDaemonThread(nativeId);
+      // Never attach an unverified pre-turn fork to the shared daemon on Stop
+      // (which could cache an unguarded runtime for subsequent sends).
+      const preTurnSidecar = !this.hasRolloutTurnContext(nativeId)
+        ? await this.loadForkSidecar(nativeId, { fresh: true })
+        : undefined;
+      if (!preTurnSidecar && !this.unguardedForkIds.has(nativeId)) {
+        // If the thread is already loaded in the shared local daemon (e.g. started
+        // from Codex TUI), attach on demand so Stop works without a prior send.
+        runtime = await this.tryAttachDaemonThread(nativeId);
+      }
     }
     if (!runtime || !runtime.client.isOpen) {
       throw new AgentControlError(
@@ -3010,6 +3971,10 @@ export class CodexDriver implements AgentDriver {
         "unsupported",
         `Session title must be ${TITLE_MAX_LENGTH} characters or fewer`,
       );
+    }
+
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_REASON);
     }
 
     const available = await this.ensureCliAvailable();
@@ -3240,6 +4205,8 @@ export class CodexDriver implements AgentDriver {
     this.pendingIndexTitleBroadcasts.clear();
     this.pendingConfigOverrides.clear();
     this.runtimeConfigSnapshots.clear();
+    this.forkSidecars.clear();
+    this.forkSidecarMissing.clear();
     this.configCatalogCache = undefined;
     this.configCatalogInFlight = undefined;
     this.sessionIndexCache = undefined;
@@ -3401,15 +4368,17 @@ export class CodexDriver implements AgentDriver {
   }
 
   async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
+    const crossOs = await this.isCrossOsHomeCanonical();
     const available = await this.ensureCliAvailable();
     let session: UnifiedSession | undefined;
     if (nativeId) {
       session = await this.getSession(nativeId);
     }
 
-    const catalog = available
-      ? await this.fetchCodexConfigCatalog()
-      : { models: [] as SessionConfigOption[], defaultConfig: undefined };
+    const catalog =
+      available && !crossOs
+        ? await this.fetchCodexConfigCatalog()
+        : { models: [] as SessionConfigOption[], defaultConfig: undefined };
 
     const current = mergeConfigValues(catalog.defaultConfig, session?.config);
     const models = catalog.models.slice();
@@ -3442,7 +4411,7 @@ export class CodexDriver implements AgentDriver {
 
     const canConfigure = session
       ? session.capabilities.configureSession
-      : available && !this.isCrossOsHome();
+      : available && !crossOs;
 
     return {
       models,
@@ -3466,6 +4435,9 @@ export class CodexDriver implements AgentDriver {
         "runtime_unavailable",
         "Codex driver has been disposed",
       );
+    }
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_REASON);
     }
     const available = await this.ensureCliAvailable();
     if (!available) {
@@ -3573,6 +4545,35 @@ export class CodexDriver implements AgentDriver {
       );
     }
 
+    // If this session has a pre-turn fork sidecar, commit explicit permissionMode
+    // changes to disk BEFORE publishing them in memory so a write error never
+    // leaves UI state ahead of disk. Re-read fresh in strict mode so corrupt or
+    // unreadable sidecars fail closed and cross-host updates are respected.
+    if (patch.permissionMode && !this.hasRolloutTurnContext(nativeId)) {
+      const existingSidecar = await this.loadForkSidecar(nativeId, {
+        fresh: true,
+        strict: true,
+      });
+      if (
+        existingSidecar &&
+        CODEX_ALL_PERMISSION_MODES.has(patch.permissionMode)
+      ) {
+        const updatedSidecar: CodexForkSidecar = {
+          ...existingSidecar,
+          explicitPermissionMode: patch.permissionMode as
+            "read-only" | "workspace-write" | "full-access",
+        };
+        try {
+          await this.persistForkSidecar(nativeId, updatedSidecar);
+        } catch (err) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            `Failed to persist Codex fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+
     const nextOverride = mergeConfigValues(
       this.pendingConfigOverrides.get(nativeId),
       {
@@ -3640,19 +4641,73 @@ export class CodexDriver implements AgentDriver {
   private async acquireThreadRuntime(
     nativeId: string,
   ): Promise<ThreadRuntimeState> {
-    // Mode A (attached): only use the shared daemon if this thread is ALREADY
-    // loaded in the daemon's `thread/loaded/list`. Never load an unloaded idle
-    // thread into a persistent daemon (which would hold its writer lock forever).
-    const attached = await this.tryAttachDaemonThread(nativeId);
-    if (this.disposed) {
+    // Re-read rollout metadata & pre-turn fork sidecar fresh from disk before
+    // attaching or spawning so multi-host downgrades and workspace identity
+    // changes cannot be bypassed via stale caches or unguarded daemon attaches.
+    if (this.unguardedForkIds.has(nativeId)) {
       throw new AgentControlError(
         "runtime_unavailable",
-        "Codex driver has been disposed",
+        "Forked Codex session is missing its safety sidecar — cannot safely resume",
       );
     }
-    if (attached) {
-      this.lockStates.delete(nativeId);
-      return attached;
+    const resolvedRolloutPath = await this.resolveFilePath(nativeId);
+    if (resolvedRolloutPath) {
+      await this.indexFileMetadata(resolvedRolloutPath);
+    }
+    const forkSidecar = !this.hasRolloutTurnContext(nativeId)
+      ? await this.loadForkSidecar(nativeId, { fresh: true, strict: true })
+      : undefined;
+    let verifiedForkCwd: string | undefined;
+    if (forkSidecar) {
+      const parsedIdentity = parseSerializedCwdIdentity(
+        forkSidecar.cwdIdentity,
+        forkSidecar.canonicalCwd || undefined,
+      );
+      if (!parsedIdentity) {
+        throw new AgentControlError(
+          "workspace_forbidden",
+          "Codex fork sidecar is missing a valid authorized workspace identity",
+        );
+      }
+      const expectedCwd =
+        this.metaCache.get(resolvedRolloutPath ?? "")?.session.cwd ||
+        forkSidecar.canonicalCwd;
+      const verified = await verifyAuthorizedDirectoryIdentity(
+        expectedCwd,
+        parsedIdentity,
+        { platform: this.platform },
+      );
+      verifiedForkCwd = verified.canonicalPath;
+    }
+
+    // For pre-turn forks, the freshly re-read sidecar (`explicitPermissionMode ??
+    // safePermissionMode`) is the single durable authority over any stale in-memory
+    // `pendingConfigOverrides.permissionMode` from an earlier host action.
+    const effectiveForkPermMode = forkSidecar
+      ? (forkSidecar.explicitPermissionMode ?? forkSidecar.safePermissionMode)
+      : undefined;
+    const resumeOverrides = effectiveForkPermMode
+      ? codexPermissionModeToThreadStartArgs(effectiveForkPermMode)
+      : undefined;
+
+    // Mode A (attached): only use the shared daemon for ordinary sessions
+    // (never pre-turn forks, which must enforce fresh managed `thread/resume` +
+    // `turn/start` sandbox/approval policies without daemon `turn/steer` bypass).
+    if (!forkSidecar) {
+      const attached = await this.tryAttachDaemonThread(
+        nativeId,
+        resumeOverrides,
+      );
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+        );
+      }
+      if (attached) {
+        this.lockStates.delete(nativeId);
+        return attached;
+      }
     }
 
     // Mode B (managed): spawn a short-lived `codex app-server --stdio` for this thread.
@@ -3661,6 +4716,7 @@ export class CodexDriver implements AgentDriver {
     const client = this.createClientFn({
       mode: "managed",
       codexHome,
+      ...(verifiedForkCwd ? { cwd: verifiedForkCwd } : {}),
       codexCommand: this.codexCommand,
       onNotification: (method, params) =>
         this.handleRuntimeNotification(client, method, params),
@@ -3691,7 +4747,7 @@ export class CodexDriver implements AgentDriver {
 
     let resumeRes: unknown;
     try {
-      resumeRes = await this.resumeThread(client, nativeId);
+      resumeRes = await this.resumeThread(client, nativeId, resumeOverrides);
     } catch (error) {
       client.close();
       if (isActiveWriterError(error)) {
@@ -3782,6 +4838,10 @@ export class CodexDriver implements AgentDriver {
 
   private async tryAttachDaemonThread(
     nativeId: string,
+    resumeOverrides?: {
+      approvalPolicy: "on-request" | "never";
+      sandbox: "read-only" | "workspace-write" | "danger-full-access";
+    },
   ): Promise<ThreadRuntimeState | undefined> {
     if (this.disposed) {
       return undefined;
@@ -3811,7 +4871,11 @@ export class CodexDriver implements AgentDriver {
         return undefined;
       }
 
-      const resumeRes = await this.resumeThread(client, nativeId);
+      const resumeRes = await this.resumeThread(
+        client,
+        nativeId,
+        resumeOverrides,
+      );
       this.captureResumeConfig(nativeId, resumeRes);
       const status = this.extractInitialRuntimeStatus(resumeRes);
       let activeTurnId: string | undefined;
@@ -3853,10 +4917,23 @@ export class CodexDriver implements AgentDriver {
   private async resumeThread(
     client: CodexAppServerClient,
     nativeId: string,
+    overrides?: {
+      approvalPolicy: "on-request" | "never";
+      sandbox: "read-only" | "workspace-write" | "danger-full-access";
+    },
   ): Promise<unknown> {
+    const baseParams: Record<string, unknown> = {
+      threadId: nativeId,
+      ...(overrides
+        ? {
+            approvalPolicy: overrides.approvalPolicy,
+            sandbox: overrides.sandbox,
+          }
+        : {}),
+    };
     try {
       return await client.request("thread/resume", {
-        threadId: nativeId,
+        ...baseParams,
         excludeTurns: true,
       });
     } catch (error) {
@@ -3864,7 +4941,7 @@ export class CodexDriver implements AgentDriver {
         error instanceof CodexRpcError &&
         error.code === JSON_RPC_ERROR_INVALID_PARAMS
       ) {
-        return client.request("thread/resume", { threadId: nativeId });
+        return client.request("thread/resume", baseParams);
       }
       throw error;
     }
@@ -4454,6 +5531,7 @@ export class CodexDriver implements AgentDriver {
     if (this.watching) {
       return;
     }
+    void this.isCrossOsHomeCanonical().catch(() => undefined);
     this.watching = true;
     this.refreshBoundedDirWatchers();
     void this.refreshSessionIndex();
@@ -4598,6 +5676,13 @@ export class CodexDriver implements AgentDriver {
 
     try {
       const meta = await scanRolloutMetadata(filePath, stat, nowMs);
+      if (meta.hasTurnContext) {
+        if (this.forkSidecars.has(meta.nativeId)) {
+          void this.removeForkSidecar(meta.nativeId);
+        }
+      } else {
+        await this.loadForkSidecar(meta.nativeId);
+      }
       const session: UnifiedSession = {
         id: makeSessionId("codex", meta.nativeId),
         agentId: "codex",
@@ -4609,6 +5694,9 @@ export class CodexDriver implements AgentDriver {
         status: inferSessionStatus(meta.lastTurnSignal, stat.mtimeMs, nowMs),
         capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
         ...(meta.config ? { config: meta.config } : {}),
+        ...(meta.forkedFromId
+          ? { forkedFrom: makeSessionId("codex", meta.forkedFromId) }
+          : {}),
         createdAt: meta.createdAt,
         updatedAt: new Date(stat.mtimeMs).toISOString(),
       };
@@ -4617,6 +5705,8 @@ export class CodexDriver implements AgentDriver {
         nativeId: meta.nativeId,
         mtimeMs: stat.mtimeMs,
         size: stat.size,
+        hasTurnContext: meta.hasTurnContext,
+        ...(meta.forkedFromId ? { forkedFromId: meta.forkedFromId } : {}),
         session,
       };
       this.metaCache.set(filePath, indexed);
@@ -4831,12 +5921,27 @@ export class CodexDriver implements AgentDriver {
         }
 
         // Keep metadata cache in sync with the active tail (never cache 0-byte rollouts).
+        const hasTurnContext = state.normalizer.meta.hasTurnContext;
+        if (hasTurnContext) {
+          if (
+            this.forkSidecars.has(nextSession.nativeId) ||
+            !this.forkSidecarMissing.has(nextSession.nativeId)
+          ) {
+            void this.removeForkSidecar(nextSession.nativeId);
+          }
+        } else {
+          await this.loadForkSidecar(nextSession.nativeId);
+        }
         if (state.lastSize > 0) {
           this.metaCache.set(state.filePath, {
             filePath: state.filePath,
             nativeId: nextSession.nativeId,
             mtimeMs: state.lastMtimeMs,
             size: state.lastSize,
+            hasTurnContext,
+            ...(state.normalizer.meta.forkedFromId
+              ? { forkedFromId: state.normalizer.meta.forkedFromId }
+              : {}),
             session: nextSession,
           });
           this.idToPath.set(nextSession.nativeId, state.filePath);

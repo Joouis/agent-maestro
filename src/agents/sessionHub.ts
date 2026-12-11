@@ -4,8 +4,10 @@ import {
   AgentControlError,
   type AgentId,
   type AgentInfo,
+  type AuthorizedCwdIdentity,
   type CreateSessionInput,
   type CreateSessionResult,
+  type ForkSessionResult,
   type InteractionReply,
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
@@ -28,11 +30,13 @@ const DEFAULT_IDLE_GRACE_MS = 60_000;
 const DEFAULT_CREATE_IDEMPOTENCY_TTL_MS = 120_000;
 const MAX_ACTIVE_IDEMPOTENCY_ENTRIES = 512;
 
-interface CreateIdempotencyEntry {
+interface MutationIdempotencyEntry<
+  TResult extends { session: UnifiedSession },
+> {
   fingerprint: string;
   status: "in_flight" | "succeeded" | "uncertain";
-  promise?: Promise<CreateSessionResult>;
-  result?: CreateSessionResult;
+  promise?: Promise<TResult>;
+  result?: TResult;
   sessionId?: string;
   terminalError?: string;
   removed?: boolean;
@@ -110,9 +114,9 @@ export class SessionHub {
     Set<SessionEventListener>
   >();
   private readonly disposeListeners = new Set<() => void>();
-  private readonly createIdempotency = new Map<
+  private readonly mutationIdempotency = new Map<
     string,
-    CreateIdempotencyEntry
+    MutationIdempotencyEntry<CreateSessionResult | ForkSessionResult>
   >();
   private readonly idleGraceMs: number;
   private readonly createIdempotencyTtlMs: number;
@@ -316,7 +320,9 @@ export class SessionHub {
       normalizedConfig,
     );
 
-    const existing = this.createIdempotency.get(clientRequestId);
+    const key = `create:${clientRequestId}`;
+    const existing = this.mutationIdempotency.get(key) as
+      MutationIdempotencyEntry<CreateSessionResult> | undefined;
     if (existing) {
       if (existing.fingerprint !== fingerprint) {
         throw new AgentControlError(
@@ -361,14 +367,14 @@ export class SessionHub {
       }
     }
 
-    if (this.createIdempotency.size >= MAX_ACTIVE_IDEMPOTENCY_ENTRIES) {
+    if (this.mutationIdempotency.size >= MAX_ACTIVE_IDEMPOTENCY_ENTRIES) {
       throw new AgentControlError(
         "runtime_unavailable",
-        "Too many concurrent or recently settled session creation requests; please retry shortly",
+        "Too many concurrent or recently settled session mutation requests; please retry shortly",
       );
     }
 
-    const entry: CreateIdempotencyEntry = {
+    const entry: MutationIdempotencyEntry<CreateSessionResult> = {
       fingerprint,
       status: "in_flight",
     };
@@ -381,7 +387,7 @@ export class SessionHub {
         ...(normalizedConfig ? { config: normalizedConfig } : {}),
       })
       .then((result) => {
-        if (this.createIdempotency.get(clientRequestId) === entry) {
+        if (this.mutationIdempotency.get(key) === entry) {
           entry.status = "succeeded";
           entry.result = result;
           entry.sessionId = result.session.id;
@@ -391,7 +397,7 @@ export class SessionHub {
         return result;
       })
       .catch((error: unknown) => {
-        if (this.createIdempotency.get(clientRequestId) === entry) {
+        if (this.mutationIdempotency.get(key) === entry) {
           if (error instanceof AgentControlError && error.uncertainDispatch) {
             entry.status = "uncertain";
             entry.sessionId = error.sessionId;
@@ -399,14 +405,243 @@ export class SessionHub {
             entry.promise = undefined;
             entry.expiresAt = this.now() + this.createIdempotencyTtlMs;
           } else {
-            this.createIdempotency.delete(clientRequestId);
+            this.mutationIdempotency.delete(key);
           }
         }
         throw error;
       });
 
     entry.promise = promise;
-    this.createIdempotency.set(clientRequestId, entry);
+    this.mutationIdempotency.set(key, entry);
+    return promise;
+  }
+
+  async hydrateSessionCwd(sessionId: string): Promise<string | undefined> {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return undefined;
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (!driver?.hydrateSessionCwd) {
+      return undefined;
+    }
+    return driver.hydrateSessionCwd(parsed.nativeId);
+  }
+
+  private normalizeForkTitle(rawTitle?: string): string | undefined {
+    if (rawTitle === undefined) {
+      return undefined;
+    }
+    const normalized = normalizeSessionTitle(rawTitle);
+    if (!normalized) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session title cannot be empty",
+      );
+    }
+    if (normalized.length > MAX_SESSION_TITLE_LENGTH) {
+      throw new AgentControlError(
+        "unsupported",
+        `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      );
+    }
+    return normalized;
+  }
+
+  private async checkForkIdempotencyReplay(
+    sessionId: string,
+    clientRequestId: string | undefined,
+    normalizedTitle: string | undefined,
+  ): Promise<ForkSessionResult | undefined> {
+    if (!clientRequestId) {
+      return undefined;
+    }
+    this.pruneExpiredIdempotencyEntries();
+    const fingerprint = JSON.stringify({
+      op: "fork",
+      sessionId,
+      title: normalizedTitle ?? null,
+    });
+    const key = `fork:${clientRequestId}`;
+    const existing = this.mutationIdempotency.get(key) as
+      MutationIdempotencyEntry<ForkSessionResult> | undefined;
+    if (!existing) {
+      return undefined;
+    }
+    if (existing.fingerprint !== fingerprint) {
+      throw new AgentControlError(
+        "idempotency_conflict",
+        "clientRequestId was already used with different fork parameters",
+      );
+    }
+    if (existing.status === "in_flight" && existing.promise) {
+      return existing.promise;
+    }
+    if (existing.status === "uncertain") {
+      throw new AgentControlError(
+        "idempotency_conflict",
+        "A previous fork attempt did not settle cleanly; check the session list or retry with a new request",
+        {
+          uncertainDispatch: true,
+          sessionId: existing.sessionId,
+        },
+      );
+    }
+    if (existing.status === "succeeded" && existing.result) {
+      if (existing.removed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          existing.terminalError ??
+            "Forked session is no longer available on disk",
+        );
+      }
+      const live = await this.getSession(existing.result.session.id);
+      if (!live) {
+        existing.removed = true;
+        throw new AgentControlError(
+          "runtime_unavailable",
+          existing.terminalError ??
+            "Forked session is no longer available on disk",
+        );
+      }
+      return {
+        session: live,
+        forkedFrom: existing.result.forkedFrom,
+      };
+    }
+    return undefined;
+  }
+
+  /**
+   * Checks whether a `POST /sessions/:id/fork` request matches an existing
+   * `clientRequestId` entry BEFORE source-session lookup or cwd authorization,
+   * so retries continue to replay (or report 409 uncertain/conflict) even if
+   * the source session has since been deleted or rotated.
+   */
+  async tryReplayForkIdempotency(
+    sessionId: string,
+    input: { title?: string; clientRequestId?: string },
+  ): Promise<ForkSessionResult | undefined> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session hub has been disposed",
+      );
+    }
+    const clientRequestId = input.clientRequestId?.trim() || undefined;
+    if (!clientRequestId) {
+      return undefined;
+    }
+    const normalizedTitle = this.normalizeForkTitle(input.title);
+    return this.checkForkIdempotencyReplay(
+      sessionId,
+      clientRequestId,
+      normalizedTitle,
+    );
+  }
+
+  async forkSession(
+    sessionId: string,
+    input: {
+      canonicalCwd: string;
+      cwdIdentity: AuthorizedCwdIdentity;
+      title?: string;
+      clientRequestId?: string;
+    },
+  ): Promise<ForkSessionResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session hub has been disposed",
+      );
+    }
+    const normalizedTitle = this.normalizeForkTitle(input.title);
+    const clientRequestId = input.clientRequestId?.trim() || undefined;
+
+    const executeFork = async (): Promise<ForkSessionResult> => {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.forkSession) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support forking sessions`,
+        );
+      }
+      const forkedSession = await driver.forkSession(nativeId, {
+        ...(normalizedTitle ? { title: normalizedTitle } : {}),
+        canonicalCwd: input.canonicalCwd,
+        cwdIdentity: input.cwdIdentity,
+      });
+      return {
+        session: forkedSession,
+        forkedFrom: sessionId,
+      };
+    };
+
+    if (!clientRequestId) {
+      return executeFork();
+    }
+
+    // Check existing entry and reserve the `in_flight` slot synchronously in the
+    // same turn with NO `await` between miss detection and `map.set`, preventing
+    // concurrent retries with the same `clientRequestId` from dispatching twice.
+    this.pruneExpiredIdempotencyEntries();
+    const fingerprint = JSON.stringify({
+      op: "fork",
+      sessionId,
+      title: normalizedTitle ?? null,
+    });
+    const key = `fork:${clientRequestId}`;
+    if (this.mutationIdempotency.has(key)) {
+      const replayed = await this.checkForkIdempotencyReplay(
+        sessionId,
+        clientRequestId,
+        normalizedTitle,
+      );
+      if (replayed) {
+        return replayed;
+      }
+    }
+
+    if (this.mutationIdempotency.size >= MAX_ACTIVE_IDEMPOTENCY_ENTRIES) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Too many concurrent or recently settled session mutation requests; please retry shortly",
+      );
+    }
+
+    const entry: MutationIdempotencyEntry<ForkSessionResult> = {
+      fingerprint,
+      status: "in_flight",
+    };
+
+    const promise = executeFork()
+      .then((result) => {
+        if (this.mutationIdempotency.get(key) === entry) {
+          entry.status = "succeeded";
+          entry.result = result;
+          entry.sessionId = result.session.id;
+          entry.promise = undefined;
+          entry.expiresAt = this.now() + this.createIdempotencyTtlMs;
+        }
+        return result;
+      })
+      .catch((error: unknown) => {
+        if (this.mutationIdempotency.get(key) === entry) {
+          if (error instanceof AgentControlError && error.uncertainDispatch) {
+            entry.status = "uncertain";
+            entry.sessionId = error.sessionId;
+            entry.terminalError = error.message;
+            entry.promise = undefined;
+            entry.expiresAt = this.now() + this.createIdempotencyTtlMs;
+          } else {
+            this.mutationIdempotency.delete(key);
+          }
+        }
+        throw error;
+      });
+
+    entry.promise = promise;
+    this.mutationIdempotency.set(key, entry);
     return promise;
   }
 
@@ -677,7 +912,7 @@ export class SessionHub {
     this.podiumStateListeners.clear();
     this.globalClientCountListeners.clear();
     this.sessionListeners.clear();
-    this.createIdempotency.clear();
+    this.mutationIdempotency.clear();
     for (const cb of Array.from(this.disposeListeners)) {
       this.disposeListeners.delete(cb);
       try {
@@ -776,7 +1011,7 @@ export class SessionHub {
 
   private emitGlobal(delta: SessionDelta): void {
     if (delta.type === "session_removed") {
-      for (const entry of this.createIdempotency.values()) {
+      for (const entry of this.mutationIdempotency.values()) {
         if (
           entry.sessionId === delta.sessionId ||
           entry.result?.session.id === delta.sessionId
@@ -799,13 +1034,13 @@ export class SessionHub {
 
   private pruneExpiredIdempotencyEntries(): void {
     const now = this.now();
-    for (const [key, entry] of this.createIdempotency.entries()) {
+    for (const [key, entry] of this.mutationIdempotency.entries()) {
       if (
         entry.status !== "in_flight" &&
         entry.expiresAt !== undefined &&
         entry.expiresAt <= now
       ) {
-        this.createIdempotency.delete(key);
+        this.mutationIdempotency.delete(key);
       }
     }
   }

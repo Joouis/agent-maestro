@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ApiError } from "../api";
 import type {
   SessionConfigOptions,
   UnifiedEvent,
@@ -480,5 +481,243 @@ describe("TranscriptPane", () => {
     ).toContain("Model authentication failed");
     fireEvent.click(screen.getByRole("button", { name: /Restore to draft/i }));
     expect(onRestore).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders header Fork button when capabilities.forkSession is true, shows Antigravity forkedFrom empty banner, and displays inline error on rejection", async () => {
+    const onFork = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Workspace not trusted"))
+      .mockResolvedValueOnce(undefined);
+
+    const { rerender } = render(
+      <TranscriptPane
+        session={makeSession({
+          id: "antigravity:fork-1",
+          agentId: "antigravity",
+          nativeId: "fork-1",
+          forkedFrom: "antigravity:src-1",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: false,
+            configureSession: true,
+            createSession: true,
+          },
+        })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onForkSession={onFork}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    const forkBtn = screen.getByTestId("fork-session-button");
+    expect(forkBtn).toBeTruthy();
+    expect(forkBtn.getAttribute("aria-label")).toBe("Fork session");
+    // Button must NOT sit inside a `hidden sm:flex` container (must stay visible on mobile).
+    expect(forkBtn.closest(".hidden")).toBeNull();
+
+    // Pre-first-turn forked empty state banner
+    expect(screen.getByTestId("forked-empty-banner").textContent).toContain(
+      "prior context is preserved in memory",
+    );
+
+    // Clicking Fork when rejected displays inline error banner
+    fireEvent.click(forkBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("fork-error-banner").textContent).toContain(
+        "Workspace not trusted",
+      );
+    });
+    expect(onFork).toHaveBeenCalledWith("antigravity:fork-1");
+
+    // Disabled when capabilities.forkSession is false
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: false,
+            steerTurn: false,
+            approveInteraction: false,
+            interruptTurn: false,
+            forkSession: false,
+            renameSession: false,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onForkSession={onFork}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("fork-session-button")).toBeNull();
+  });
+
+  it("scopes Fork errors to the active session epoch and offers Open fork action when ApiError carries a sessionId", async () => {
+    let rejectPending!: (err: unknown) => void;
+    const onFork = vi.fn(
+      () =>
+        new Promise<void>((_res, rej) => {
+          rejectPending = rej;
+        }),
+    );
+    const onSelect = vi.fn();
+
+    const makeForkable = (id: string) =>
+      makeSession({
+        id,
+        nativeId: id,
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: true,
+          steerTurn: false,
+          approveInteraction: true,
+          interruptTurn: true,
+          forkSession: true,
+          renameSession: false,
+          configureSession: true,
+          createSession: true,
+        },
+      });
+
+    const { rerender } = render(
+      <TranscriptPane
+        session={makeForkable("codex:sess-A")}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onForkSession={onFork}
+        onSelectSession={onSelect}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    // Click Fork on session A, then switch to session B before rejection arrives.
+    fireEvent.click(screen.getByTestId("fork-session-button"));
+    rerender(
+      <TranscriptPane
+        session={makeForkable("codex:sess-B")}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onForkSession={onFork}
+        onSelectSession={onSelect}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    rejectPending(new Error("Stale error from session A"));
+    await Promise.resolve();
+    expect(screen.queryByTestId("fork-error-banner")).toBeNull();
+
+    // Now fail on session B with ApiError carrying an uncertain child sessionId.
+    onFork.mockRejectedValueOnce(
+      new ApiError(
+        503,
+        "Fork did not settle cleanly",
+        "runtime_unavailable",
+        "codex:child-99",
+      ),
+    );
+    fireEvent.click(screen.getByTestId("fork-session-button"));
+    await waitFor(() => {
+      expect(screen.getByTestId("open-uncertain-fork-button")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("open-uncertain-fork-button"));
+    expect(onSelect).toHaveBeenCalledWith("codex:child-99");
+  });
+
+  it("disables Fork triggers globally via forkDisabled without showing a spinner on an unrelated session", () => {
+    render(
+      <TranscriptPane
+        session={makeSession({
+          id: "codex:sess-other",
+          lockState: "busy",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: false,
+            steerTurn: false,
+            approveInteraction: false,
+            interruptTurn: false,
+            forkSession: true,
+            renameSession: false,
+            configureSession: false,
+            createSession: true,
+          },
+        })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        forking={false}
+        forkDisabled={true}
+        onBackMobile={vi.fn()}
+        onForkSession={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    expect(
+      (screen.getByTestId("fork-session-button") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByTestId("busy-fork-button") as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 });

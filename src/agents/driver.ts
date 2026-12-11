@@ -3,6 +3,7 @@ import type {
   AgentInfo,
   CreateSessionInput,
   CreateSessionResult,
+  DriverForkSessionInput,
   InteractionReply,
   PendingInteraction,
   SendMessageInput,
@@ -38,6 +39,12 @@ export interface AgentDriver {
   createSession?(
     input: Omit<CreateSessionInput, "agentId" | "clientRequestId">,
   ): Promise<CreateSessionResult>;
+  /** Optional hook to hydrate a session's cwd from live agent metadata before fork authorization. */
+  hydrateSessionCwd?(nativeId: string): Promise<string | undefined>;
+  forkSession?(
+    nativeId: string,
+    input: DriverForkSessionInput,
+  ): Promise<UnifiedSession>;
   interruptTurn?(nativeId: string): Promise<void>;
   respondInteraction?(
     nativeId: string,

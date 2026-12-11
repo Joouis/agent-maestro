@@ -17,6 +17,8 @@ export interface AcpTransport {
    */
   sendAsync?(line: string): Promise<void>;
   close(): void;
+  /** Closes the transport and awaits confirmed child process exit (returns true if exited within timeoutMs). */
+  closeAndWait?(timeoutMs?: number): Promise<boolean>;
   onLine(handler: (line: string) => void): void;
   onClose(handler: (reason?: string) => void): void;
 }
@@ -158,12 +160,18 @@ class StdioAcpTransport implements AcpTransport {
   private readonly decoder = new StringDecoder("utf8");
   private buffer = "";
   private closed = false;
+  private exited = false;
+  private readonly exitPromise: Promise<void>;
+  private resolveExit!: () => void;
   private killTimer?: NodeJS.Timeout;
   private lineHandler?: (line: string) => void;
   private closeHandler?: (reason?: string) => void;
 
   constructor(label: string, spec: ResolvedSpawnSpec) {
     this.usesCmdWrapper = Boolean(spec.usesWindowsCmdWrapper);
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
     this.child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,
@@ -199,13 +207,23 @@ class StdioAcpTransport implements AcpTransport {
     });
 
     this.child.on("error", (err) => {
+      if (this.child.pid === undefined) {
+        this.markExited();
+      }
       this.handleExit(`spawn error: ${err.message}`);
     });
 
     this.child.on("exit", (code, signal) => {
+      this.markExited();
       this.handleExit(
         signal ? `exited with signal ${signal}` : `exited with code ${code}`,
       );
+    });
+
+    this.child.once("close", () => {
+      if (this.child.pid === undefined) {
+        this.markExited();
+      }
     });
   }
 
@@ -267,6 +285,16 @@ class StdioAcpTransport implements AcpTransport {
 
   close(): void {
     if (this.closed) {
+      if (!this.exited) {
+        if (this.killTimer) {
+          clearTimeout(this.killTimer);
+          this.killTimer = undefined;
+        }
+        this.killTimer = terminateChildProcess(this.child, {
+          usesWindowsCmdWrapper: this.usesCmdWrapper,
+          graceMs: 250,
+        });
+      }
       return;
     }
     this.closed = true;
@@ -274,6 +302,57 @@ class StdioAcpTransport implements AcpTransport {
       usesWindowsCmdWrapper: this.usesCmdWrapper,
       graceMs: CHILD_KILL_GRACE_MS,
     });
+  }
+
+  async closeAndWait(timeoutMs = CHILD_KILL_GRACE_MS): Promise<boolean> {
+    const budget = Math.max(50, timeoutMs);
+    const graceMs = Math.max(25, Math.floor(budget / 2));
+    if (!this.closed) {
+      this.closed = true;
+      this.killTimer = terminateChildProcess(this.child, {
+        usesWindowsCmdWrapper: this.usesCmdWrapper,
+        graceMs,
+      });
+    } else if (!this.exited) {
+      if (this.killTimer) {
+        clearTimeout(this.killTimer);
+        this.killTimer = undefined;
+      }
+      this.killTimer = terminateChildProcess(this.child, {
+        usesWindowsCmdWrapper: this.usesCmdWrapper,
+        graceMs,
+      });
+    }
+    if (
+      this.exited ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    ) {
+      this.markExited();
+      return true;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.exitPromise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), budget);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private markExited(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit();
   }
 
   onLine(handler: (line: string) => void): void {
@@ -425,9 +504,11 @@ export class AcpClient {
     sessionId: string;
     cwd: string;
     mcpServers?: unknown[];
+    onResult?: (result: Record<string, unknown>) => void;
   }): Promise<Record<string, unknown>> {
-    // Suppress replayed `session/update` history chunks while `session/load`
-    // is in flight because the canonical disk JSONL is already tailed.
+    // Suppress replayed historical message/tool `session/update` chunks while
+    // `session/load` is in flight (the canonical disk JSONL is already tailed),
+    // while still forwarding config/mode updates in wire order.
     this.loadingSessionId = params.sessionId;
     try {
       return await this.sendRequest(
@@ -438,12 +519,36 @@ export class AcpClient {
           mcpServers: params.mcpServers ?? [],
         },
         this.controlTimeoutMs,
+        (result) => {
+          if (this.loadingSessionId === params.sessionId) {
+            this.loadingSessionId = null;
+          }
+          params.onResult?.(result);
+        },
       );
     } finally {
       if (this.loadingSessionId === params.sessionId) {
         this.loadingSessionId = null;
       }
     }
+  }
+
+  async forkSession(params: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: unknown[];
+    onResult?: (result: Record<string, unknown>) => void;
+  }): Promise<Record<string, unknown>> {
+    return this.sendRequest(
+      "session/fork",
+      {
+        sessionId: params.sessionId,
+        cwd: params.cwd,
+        mcpServers: params.mcpServers ?? [],
+      },
+      this.controlTimeoutMs,
+      params.onResult,
+    );
   }
 
   async newSession(params: {
@@ -608,11 +713,27 @@ export class AcpClient {
 
   close(): void {
     if (this.closed) {
+      // Retry termination in case a prior `closeAndWait` timed out on a stubborn child.
+      this.transport.close();
       return;
     }
     this.closed = true;
     this.rejectAllPending(new AcpRpcError(`ACP client (${this.label}) closed`));
     this.transport.close();
+  }
+
+  async closeAndWait(timeoutMs = CHILD_KILL_GRACE_MS): Promise<boolean> {
+    if (!this.closed) {
+      this.closed = true;
+      this.rejectAllPending(
+        new AcpRpcError(`ACP client (${this.label}) closed`),
+      );
+    }
+    if (this.transport.closeAndWait) {
+      return this.transport.closeAndWait(timeoutMs);
+    }
+    this.transport.close();
+    return true;
   }
 
   private sendRequest(
@@ -729,7 +850,15 @@ export class AcpClient {
         const update = asRecord(params.update);
         if (sessionId && update) {
           if (this.loadingSessionId === sessionId) {
-            return;
+            const kind = asString(update.sessionUpdate);
+            const isConfigUpdate =
+              kind === "config_option_update" ||
+              kind === "current_mode_update" ||
+              Array.isArray(update.configOptions) ||
+              typeof update.currentModeId === "string";
+            if (!isConfigUpdate) {
+              return;
+            }
           }
           this.onSessionUpdateCb?.(sessionId, update);
         }

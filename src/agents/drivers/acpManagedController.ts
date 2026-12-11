@@ -69,8 +69,8 @@ export interface AcpManagedControllerOptions {
       | "onClose"
     >,
   ) => AcpClient;
-  /** Optional hook called right before `createClient` + `session/load` (e.g. snapshot pre-spawn lock files). */
-  beforeSpawn?: (nativeId: string) => Promise<unknown>;
+  /** Optional hook called right before `createClient` + `session/load` (e.g. snapshot pre-spawn lock files, verify launch cwd). */
+  beforeSpawn?: (nativeId: string, cwd: string) => Promise<unknown>;
   /** Optional hook called right after `session/load` succeeds (e.g. record Windows wrapper PID & configOptions). */
   afterLoad?: (
     nativeId: string,
@@ -81,6 +81,10 @@ export interface AcpManagedControllerOptions {
       loadResolvedAtMs: number;
       preSpawnContext: unknown;
       loadResult: Record<string, unknown>;
+      /** Config/mode updates that arrived BEFORE the `session/load` JSON-RPC reply on the wire. */
+      preReplyUpdates: Array<Record<string, unknown>>;
+      /** Config/mode updates that arrived AFTER the `session/load` JSON-RPC reply (same stdout chunk). */
+      postReplyUpdates: Array<Record<string, unknown>>;
       client: AcpClient;
     },
   ) => Promise<void>;
@@ -1088,7 +1092,7 @@ export class AcpManagedSessionController {
       );
     }
 
-    const preSpawnContext = await this.opts.beforeSpawn?.(nativeId);
+    const preSpawnContext = await this.opts.beforeSpawn?.(nativeId, cwd);
     if (this.disposed) {
       throw new AgentControlError(
         "runtime_unavailable",
@@ -1096,11 +1100,31 @@ export class AcpManagedSessionController {
       );
     }
 
+    const preSpawnRec = asRecord(preSpawnContext);
+    const verifiedCwd =
+      typeof preSpawnRec?.verifiedCwd === "string" &&
+      preSpawnRec.verifiedCwd.length > 0
+        ? preSpawnRec.verifiedCwd
+        : undefined;
+    if (preSpawnRec?.requiresVerifiedCwd === true && !verifiedCwd) {
+      throw new AgentControlError(
+        "workspace_forbidden",
+        `${this.opts.displayName} fork requires a verified authorized working directory before launch`,
+      );
+    }
+    const launchCwd = verifiedCwd ?? cwd;
+
     const connSeq = this.nextConnSeq++;
     const spawnStartedAtMs = Date.now();
     let runtimeRef: ManagedAcpRuntime | undefined;
+    let loadReplySeen = false;
+    let configuring = false;
+    let configBufferOverflowed = false;
+    const preReplyUpdates: Array<Record<string, unknown>> = [];
+    const postReplyUpdates: Array<Record<string, unknown>> = [];
+    const MAX_BUFFERED_CONFIG_UPDATES = 512;
 
-    const client = this.opts.createClient(nativeId, cwd, {
+    const client = this.opts.createClient(nativeId, launchCwd, {
       onPermissionRequest: (req) => {
         if (runtimeRef) {
           this.handlePermissionRequest(runtimeRef, req);
@@ -1109,8 +1133,22 @@ export class AcpManagedSessionController {
         }
       },
       onSessionUpdate: (sid, update) => {
-        if (sid === nativeId && runtimeRef) {
+        if (sid !== nativeId) {
+          return;
+        }
+        if (runtimeRef) {
           this.handleSessionUpdate(runtimeRef, update);
+          return;
+        }
+        if (configuring) {
+          this.opts.onConfigUpdate?.(nativeId, update);
+          return;
+        }
+        const bucket = loadReplySeen ? postReplyUpdates : preReplyUpdates;
+        if (bucket.length < MAX_BUFFERED_CONFIG_UPDATES) {
+          bucket.push(update);
+        } else {
+          configBufferOverflowed = true;
         }
       },
       onVendorNotification: (method, params) => {
@@ -1140,8 +1178,11 @@ export class AcpManagedSessionController {
 
       const loadResult = await client.loadSession({
         sessionId: nativeId,
-        cwd,
+        cwd: launchCwd,
         mcpServers: [],
+        onResult: () => {
+          loadReplySeen = true;
+        },
       });
       const loadResolvedAtMs = Date.now();
 
@@ -1152,6 +1193,17 @@ export class AcpManagedSessionController {
         );
       }
 
+      if (configBufferOverflowed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} emitted too many configuration updates during session/load`,
+        );
+      }
+
+      configuring = true;
+      const capturedPreReplyUpdates = preReplyUpdates.splice(0);
+      const capturedPostReplyUpdates = postReplyUpdates.splice(0);
+
       await this.opts.afterLoad?.(nativeId, {
         pid: client.pid,
         usesWindowsCmdWrapper: client.usesWindowsCmdWrapper,
@@ -1159,25 +1211,28 @@ export class AcpManagedSessionController {
         loadResolvedAtMs,
         preSpawnContext,
         loadResult,
+        preReplyUpdates: capturedPreReplyUpdates,
+        postReplyUpdates: capturedPostReplyUpdates,
         client,
       });
 
-      if (this.disposed) {
+      if (this.disposed || client.isClosed) {
         throw new AgentControlError(
           "runtime_unavailable",
-          `${this.opts.displayName} driver has been disposed`,
+          `${this.opts.displayName} session runtime closed before prompt could start`,
         );
       }
 
       const runtime: ManagedAcpRuntime = {
         nativeId,
-        cwd,
+        cwd: launchCwd,
         connSeq,
         client,
         status: "idle",
         turnInFlight: false,
         interruptRequested: false,
       };
+      configuring = false;
       runtimeRef = runtime;
       this.connectingClients.delete(client);
       this.runtimes.set(nativeId, runtime);

@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { StringDecoder } from "string_decoder";
 
 import {
   buildCliSpawnSpec,
@@ -20,6 +21,7 @@ import {
   type AssistantMessagePhase,
   type CreateSessionInput,
   type CreateSessionResult,
+  type DriverForkSessionInput,
   type InteractionReply,
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
@@ -53,7 +55,21 @@ import {
   parseAcpLoadConfigState,
 } from "./acpConfigOptions";
 import { AcpManagedSessionController } from "./acpManagedController";
-import { isCrossOsMount, isPidAlive, isSafeNativeId } from "./pathSafety";
+import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
+import {
+  FORK_SOURCE_MAX_BYTES,
+  O_NOFOLLOW_FLAG,
+  assertSafeDescendantDir,
+  deriveForkTitle,
+  isCrossOsStorageHome,
+  isPidAlive,
+  isSafeNativeId,
+  openSafeRegularFile,
+  parseSerializedCwdIdentity,
+  readSafeBoundedTextFile,
+  reverifyDirIdentity,
+  unlinkOwnedStagingFile,
+} from "./pathSafety";
 
 const READ_ONLY_COPILOT_CAPABILITIES: AgentCapabilities = {
   discoverSessions: true,
@@ -143,6 +159,20 @@ const CONFIG_CATALOG_FAILURE_BACKOFF_MS = 30_000;
 const MAX_TITLE_LENGTH = MAX_SESSION_TITLE_LENGTH;
 const WORKSPACE_YAML_CONFLICT_RETRIES = 3;
 const INUSE_LOCK_PATTERN = /^inuse\.(\d+)\.lock$/;
+const COPILOT_LOCK_FILE_PATTERN =
+  /^(?:inuse\.\d+\.(?:lock|hold)|\.workspace-fork\.lock)$/i;
+const COPILOT_AUX_SUBDIRS = ["checkpoints", "files", "research"] as const;
+const COPILOT_FORK_AUX_MAX_BYTES = 32 * 1024 * 1024;
+const COPILOT_FORK_AUX_MAX_DEPTH = 8;
+const COPILOT_FORK_AUX_MAX_ENTRIES = 500;
+const COPILOT_YAML_ALLOWLIST_KEYS = [
+  "git_root",
+  "repository",
+  "host_type",
+  "branch",
+  "client_name",
+  "last_client_name",
+] as const;
 const SHELL_EXIT_CODE_PATTERN =
   /<shellId:\s*\d+\s+completed with exit code\s+(\d+)>/;
 const WRAPPER_PID_WINDOW_MS = 2_000;
@@ -192,10 +222,20 @@ interface CopilotWorkspaceMeta {
   id?: string;
   cwd?: string;
   name?: string;
+  gitRoot?: string;
+  repository?: string;
+  hostType?: string;
+  branch?: string;
   clientName?: string;
   lastClientName?: string;
   createdAt?: string;
   updatedAt?: string;
+  forkedFrom?: string;
+  forkSafeMode?: string;
+  forkExplicitMode?: string;
+  forkBaseUserTurns?: number;
+  forkCwdDev?: string;
+  forkCwdIno?: string;
 }
 
 interface CopilotNormalizerState {
@@ -203,6 +243,7 @@ interface CopilotNormalizerState {
   turnRunning: boolean;
   pendingPermissionIds: Set<string>;
   sawError: boolean;
+  userTurnCount?: number;
   firstUserText?: string;
   startCwd?: string;
   startTime?: string;
@@ -218,6 +259,7 @@ interface CopilotSessionTail {
   normalizer: CopilotNormalizerState;
   events: UnifiedEvent[];
   lastMtimeMs: number;
+  lastSize: number;
   polling?: Promise<void>;
   pendingEmitEvents: boolean;
 }
@@ -374,6 +416,44 @@ export function updateCopilotWorkspaceYamlTitle(
   return `${nextLines.join(eol)}${eol}`;
 }
 
+export function updateCopilotWorkspaceYamlKey(
+  existingText: string,
+  keyName: string,
+  formattedValue: string,
+): string {
+  const eol = existingText.includes("\r\n") ? "\r\n" : "\n";
+  const lines = existingText ? existingText.split(/\r?\n/) : [];
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  let updated = false;
+  const nextLines: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const match = TOP_LEVEL_YAML_KEY_PATTERN.exec(line);
+    if (match && match[1] === keyName) {
+      while (i + 1 < lines.length) {
+        const next = lines[i + 1];
+        if (next !== "" && /^[ \t]/.test(next)) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (!updated) {
+        updated = true;
+        nextLines.push(`${keyName}: ${formattedValue}`);
+      }
+      continue;
+    }
+    nextLines.push(line);
+  }
+  if (!updated) {
+    nextLines.push(`${keyName}: ${formattedValue}`);
+  }
+  return `${nextLines.join(eol)}${eol}`;
+}
+
 /**
  * Parses Copilot CLI's top-level `workspace.yaml` key-value metadata without
  * pulling in a YAML parser dependency. Only column-0 top-level keys are read so
@@ -425,6 +505,18 @@ export function parseCopilotWorkspaceYaml(text: string): CopilotWorkspaceMeta {
       case "name":
         meta.name = value;
         break;
+      case "git_root":
+        meta.gitRoot = value;
+        break;
+      case "repository":
+        meta.repository = value;
+        break;
+      case "host_type":
+        meta.hostType = value;
+        break;
+      case "branch":
+        meta.branch = value;
+        break;
       case "client_name":
         meta.clientName = value;
         break;
@@ -436,6 +528,38 @@ export function parseCopilotWorkspaceYaml(text: string): CopilotWorkspaceMeta {
         break;
       case "updated_at":
         meta.updatedAt = value;
+        break;
+      case "forked_from":
+        if (/^copilot:[A-Za-z0-9._-]+$/.test(value)) {
+          meta.forkedFrom = value;
+        }
+        break;
+      case "podium_fork_safe_mode":
+        if (value === "off") {
+          meta.forkSafeMode = value;
+        }
+        break;
+      case "podium_fork_explicit_mode":
+        if (COPILOT_VALID_PERMISSION_VALUES.has(value)) {
+          meta.forkExplicitMode = value;
+        }
+        break;
+      case "podium_fork_base_user_turns": {
+        const parsedTurns = Number(value);
+        if (Number.isSafeInteger(parsedTurns) && parsedTurns >= 0) {
+          meta.forkBaseUserTurns = parsedTurns;
+        }
+        break;
+      }
+      case "podium_fork_cwd_dev":
+        if (/^\d+$/.test(value)) {
+          meta.forkCwdDev = value;
+        }
+        break;
+      case "podium_fork_cwd_ino":
+        if (/^\d+$/.test(value)) {
+          meta.forkCwdIno = value;
+        }
         break;
     }
   }
@@ -553,6 +677,7 @@ function createCopilotNormalizerState(): CopilotNormalizerState {
     turnRunning: false,
     pendingPermissionIds: new Set<string>(),
     sawError: false,
+    userTurnCount: 0,
   };
 }
 
@@ -645,6 +770,7 @@ export function normalizeCopilotEventLine(
       if (data.source === "memory" || data.agentMode === "memory") {
         break;
       }
+      state.userTurnCount = (state.userTurnCount ?? 0) + 1;
       const content =
         typeof data.content === "string" ? data.content.trim() : "";
       if (!content) {
@@ -931,34 +1057,100 @@ export class CopilotDriver implements AgentDriver {
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
       },
-      beforeSpawn: async (nativeId) => {
+      beforeSpawn: async (nativeId, launchCwd) => {
+        const workspaceMeta = await this.readWorkspaceMeta(nativeId);
+        const tail = await this.ensureTail(nativeId);
+        if (tail) {
+          await this.pollTail(tail, false);
+        }
+        const isPreTurnFork = this.isPreTurnForkWorkspace(workspaceMeta, tail);
+        let verifiedCwd: string | undefined;
+        if (isPreTurnFork) {
+          const parsedIdentity =
+            workspaceMeta.cwd &&
+            workspaceMeta.forkCwdDev &&
+            workspaceMeta.forkCwdIno
+              ? parseSerializedCwdIdentity(
+                  {
+                    canonicalPath: workspaceMeta.cwd,
+                    dev: workspaceMeta.forkCwdDev,
+                    ino: workspaceMeta.forkCwdIno,
+                  },
+                  workspaceMeta.cwd,
+                )
+              : undefined;
+          if (!parsedIdentity) {
+            throw new AgentControlError(
+              "workspace_forbidden",
+              "Copilot fork metadata is missing a valid authorized workspace identity",
+            );
+          }
+          const verified = await verifyAuthorizedDirectoryIdentity(
+            launchCwd,
+            parsedIdentity,
+            { platform: this.platform },
+          );
+          verifiedCwd = verified.canonicalPath;
+        }
         const existing = await this.readLockEntries(nativeId);
-        return new Set(existing.map((e) => e.pid));
+        return {
+          preExistingPids: new Set(existing.map((e) => e.pid)),
+          workspaceMeta,
+          isPreTurnFork,
+          requiresVerifiedCwd: isPreTurnFork,
+          verifiedCwd,
+        };
       },
       afterLoad: async (nativeId, info) => {
-        // Parse ACP `configOptions` returned by `session/load` and replay any
-        // queued Podium config overrides before the prompt runs.
+        // Apply notifications received BEFORE `session/load` reply first, then
+        // apply `loadResult`, then replay notifications received AFTER the reply
+        // so wire receive order is strictly preserved.
+        for (const update of info.preReplyUpdates) {
+          this.applyCopilotConfigUpdate(nativeId, update, false);
+        }
+
         const parsed = parseAcpLoadConfigState(info.loadResult, {
           permissionConfigId: "allow_all",
           markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
         });
-        if (
-          parsed.models.length > 0 ||
-          parsed.efforts.length > 0 ||
-          parsed.permissionModes.length > 0
-        ) {
-          this.acpConfigBySession.set(nativeId, parsed);
-          this.recordSharedCatalog(parsed, false);
+        this.applyParsedCopilotConfigState(nativeId, parsed, false);
+
+        for (const update of info.postReplyUpdates) {
+          this.applyCopilotConfigUpdate(nativeId, update, false);
         }
 
+        const preCtx = asRecord(info.preSpawnContext);
+        const workspaceMeta = preCtx?.workspaceMeta as
+          CopilotWorkspaceMeta | undefined;
+        const isPreTurnFork = preCtx?.isPreTurnFork === true;
+
         const pending = this.pendingConfigOverrides.get(nativeId);
-        if (pending) {
+        const requiredForkPermissionMode = isPreTurnFork
+          ? (pending?.permissionMode ??
+            workspaceMeta?.forkExplicitMode ??
+            workspaceMeta?.forkSafeMode ??
+            "off")
+          : pending?.permissionMode;
+
+        const patchToApply: UpdateSessionConfigInput = {
+          ...(pending?.model !== undefined ? { model: pending.model } : {}),
+          ...(pending?.effort !== undefined ? { effort: pending.effort } : {}),
+          ...(requiredForkPermissionMode !== undefined
+            ? { permissionMode: requiredForkPermissionMode }
+            : {}),
+        };
+
+        if (
+          patchToApply.model !== undefined ||
+          patchToApply.effort !== undefined ||
+          patchToApply.permissionMode !== undefined
+        ) {
           let replayApplied: SessionConfig = {};
           try {
             replayApplied = await this.applyCopilotAcpConfigPatch(
               nativeId,
               info.client,
-              pending,
+              patchToApply,
             );
             this.consumePendingOverrides(nativeId, replayApplied);
           } catch (error) {
@@ -966,9 +1158,6 @@ export class CopilotDriver implements AgentDriver {
               `[copilot] Failed to replay queued session config on load for ${nativeId}:`,
               error,
             );
-            // Clear stale runtime/pending config BEFORE emitting so SSE
-            // reflects canonical disk state (and poll disk in case an earlier
-            // field like `model` already wrote a `session.model_change` line).
             this.acpConfigBySession.delete(nativeId);
             this.pendingConfigOverrides.delete(nativeId);
             await this.pollSessionTail(nativeId, true).catch(() => undefined);
@@ -986,28 +1175,58 @@ export class CopilotDriver implements AgentDriver {
           }
         }
 
-        if (!info.usesWindowsCmdWrapper) {
-          return;
-        }
-        const preExisting =
-          info.preSpawnContext instanceof Set
-            ? (info.preSpawnContext as Set<number>)
-            : new Set<number>();
-        const entries = await this.readLockEntries(nativeId);
-        const minTs = info.spawnStartedAtMs - WRAPPER_PID_WINDOW_MS;
-        const maxTs = info.loadResolvedAtMs + WRAPPER_PID_WINDOW_MS;
-        for (const entry of entries) {
-          if (
-            !preExisting.has(entry.pid) &&
-            entry.mtimeMs >= minTs &&
-            entry.mtimeMs <= maxTs
-          ) {
-            let set = this.extraOwnedPidsBySession.get(nativeId);
-            if (!set) {
-              set = new Set();
-              this.extraOwnedPidsBySession.set(nativeId, set);
+        // Capture Windows .cmd wrapper lock PIDs BEFORE final permission check so
+        // no await separates final permission verification from `startPrompt`.
+        if (info.usesWindowsCmdWrapper) {
+          const preExisting =
+            preCtx?.preExistingPids instanceof Set
+              ? (preCtx.preExistingPids as Set<number>)
+              : new Set<number>();
+          const entries = await this.readLockEntries(nativeId);
+          const minTs = info.spawnStartedAtMs - WRAPPER_PID_WINDOW_MS;
+          const maxTs = info.loadResolvedAtMs + WRAPPER_PID_WINDOW_MS;
+          for (const entry of entries) {
+            if (
+              !preExisting.has(entry.pid) &&
+              entry.mtimeMs >= minTs &&
+              entry.mtimeMs <= maxTs
+            ) {
+              let set = this.extraOwnedPidsBySession.get(nativeId);
+              if (!set) {
+                set = new Set();
+                this.extraOwnedPidsBySession.set(nativeId, set);
+              }
+              set.add(entry.pid);
             }
-            set.add(entry.pid);
+          }
+        }
+
+        // Fail-closed wire-order verification immediately before prompt dispatch
+        // when a fork permission guard or explicit pending permissionMode is required.
+        if (requiredForkPermissionMode !== undefined) {
+          let effectivePerm =
+            this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+          if (effectivePerm !== requiredForkPermissionMode) {
+            try {
+              await this.applyCopilotAcpConfigPatch(nativeId, info.client, {
+                permissionMode: requiredForkPermissionMode,
+              });
+            } catch (error) {
+              throw new AgentControlError(
+                "unsupported",
+                error instanceof Error
+                  ? `Copilot rejected permission mode "${requiredForkPermissionMode}": ${error.message}`
+                  : `Copilot rejected permission mode "${requiredForkPermissionMode}"`,
+              );
+            }
+            effectivePerm =
+              this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            if (effectivePerm !== requiredForkPermissionMode) {
+              throw new AgentControlError(
+                "unsupported",
+                `Copilot failed to confirm permission mode "${requiredForkPermissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
+              );
+            }
           }
         }
       },
@@ -1220,7 +1439,7 @@ export class CopilotDriver implements AgentDriver {
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const copilotHome = this.getCopilotHome();
     const sessionStateDir = path.join(copilotHome, "session-state");
-    const crossOs = isCrossOsMount(copilotHome, this.platform);
+    const crossOs = await this.isCrossOsHomeCanonical();
     const cliAvailable = await this.isCliAvailableCached(true);
     const cliVersionPromise = cliAvailable
       ? this.getCliVersionCached(Boolean(options?.refresh))
@@ -1287,7 +1506,7 @@ export class CopilotDriver implements AgentDriver {
       storageReadable,
       sessionCount,
       capabilities: canControl
-        ? { ...DISCOVERED_COPILOT_CAPABILITIES }
+        ? { ...DISCOVERED_COPILOT_CAPABILITIES, forkSession: true }
         : { ...READ_ONLY_COPILOT_CAPABILITIES },
       warnings,
     };
@@ -1355,6 +1574,904 @@ export class CopilotDriver implements AgentDriver {
     return this.managed.hasPendingInteractions();
   }
 
+  private isPreTurnForkWorkspace(
+    workspaceMeta: CopilotWorkspaceMeta,
+    tail: CopilotSessionTail | undefined,
+  ): boolean {
+    if (!workspaceMeta.forkedFrom && !workspaceMeta.forkSafeMode) {
+      return false;
+    }
+    if (workspaceMeta.forkBaseUserTurns === undefined) {
+      return true;
+    }
+    const observedTurns = tail?.normalizer.userTurnCount ?? 0;
+    return observedTurns <= workspaceMeta.forkBaseUserTurns;
+  }
+
+  private async isCrossOsHomeCanonical(): Promise<boolean> {
+    return isCrossOsStorageHome(this.getCopilotHome(), this.platform);
+  }
+
+  private async persistCopilotForkExplicitMode(
+    nativeId: string,
+    permissionMode: string,
+  ): Promise<void> {
+    const sessionDir = this.getSessionDir(nativeId);
+    const yamlPath = path.join(sessionDir, "workspace.yaml");
+    let lastError: unknown;
+    for (
+      let attempt = 0;
+      attempt < WORKSPACE_YAML_CONFLICT_RETRIES;
+      attempt++
+    ) {
+      await this.validateSessionPathsForRename(nativeId);
+      let existingRaw = "";
+      let existingMode = 0o600;
+      let beforeSig: { ino: number; mtimeMs: number; size: number } | undefined;
+      const readHandle = await fsPromises.open(
+        yamlPath,
+        fs.constants.O_RDONLY | O_NOFOLLOW_FLAG,
+      );
+      try {
+        const st = await readHandle.stat();
+        if (!st.isFile()) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Copilot workspace.yaml is not a regular file",
+          );
+        }
+        existingMode = st.mode & 0o777;
+        beforeSig = { ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
+        existingRaw = await readHandle.readFile("utf8");
+      } finally {
+        await readHandle.close().catch(() => undefined);
+      }
+
+      const nextYaml = updateCopilotWorkspaceYamlKey(
+        existingRaw,
+        "podium_fork_explicit_mode",
+        formatYamlScalar(permissionMode),
+      );
+      const tmpPath = path.join(
+        sessionDir,
+        `.workspace.yaml.cfg.${process.pid}.${randomUUID()}.tmp`,
+      );
+      let tmpHandle: fsPromises.FileHandle | undefined;
+      let stagingId: { dev: bigint; ino: bigint } | undefined;
+      let published = false;
+      try {
+        tmpHandle = await fsPromises.open(
+          tmpPath,
+          fs.constants.O_CREAT |
+            fs.constants.O_EXCL |
+            fs.constants.O_WRONLY |
+            O_NOFOLLOW_FLAG,
+          existingMode,
+        );
+        const createdStat = await tmpHandle.stat({ bigint: true });
+        stagingId = { dev: createdStat.dev, ino: createdStat.ino };
+        if (this.platform !== "win32") {
+          await tmpHandle.chmod(existingMode);
+        }
+        await tmpHandle.writeFile(nextYaml, "utf8");
+        await tmpHandle.sync();
+        await tmpHandle.close();
+        tmpHandle = undefined;
+
+        await this.validateSessionPathsForRename(nativeId);
+        const stagingStat = await fsPromises.lstat(tmpPath, { bigint: true });
+        if (
+          stagingStat.isSymbolicLink() ||
+          !stagingStat.isFile() ||
+          (stagingId.ino !== 0n &&
+            stagingStat.ino !== 0n &&
+            (stagingStat.dev !== stagingId.dev ||
+              stagingStat.ino !== stagingId.ino))
+        ) {
+          throw new Error("Staging workspace.yaml changed before rename");
+        }
+        const postStat = await fsPromises.lstat(yamlPath);
+        if (
+          !postStat.isFile() ||
+          postStat.isSymbolicLink() ||
+          !beforeSig ||
+          postStat.ino !== beforeSig.ino ||
+          postStat.mtimeMs !== beforeSig.mtimeMs ||
+          postStat.size !== beforeSig.size
+        ) {
+          await unlinkOwnedStagingFile(tmpPath, stagingId);
+          stagingId = undefined;
+          lastError = new Error("workspace.yaml changed concurrently");
+          continue;
+        }
+        await fsPromises.rename(tmpPath, yamlPath);
+        published = true;
+        return;
+      } catch (err) {
+        await tmpHandle?.close().catch(() => undefined);
+        if (stagingId && !published) {
+          try {
+            await this.validateSessionPathsForRename(nativeId);
+            await unlinkOwnedStagingFile(tmpPath, stagingId);
+          } catch {
+            // Skip cleanup if directory identity changed.
+          }
+        }
+        lastError = err;
+      }
+    }
+    throw new AgentControlError(
+      "runtime_unavailable",
+      `Failed to persist Copilot fork permissionMode: ${lastError instanceof Error ? lastError.message : "concurrent write conflict"}`,
+    );
+  }
+
+  private async copyAuxSubtreeSafely(
+    canonicalSourceDir: string,
+    srcDir: string,
+    canonicalStageRoot: string,
+    destParentDir: string,
+    destParentIdentity: { canonicalDir: string; dev: bigint; ino: bigint },
+    destDir: string,
+    depth: number,
+    budget: { bytes: number; entries: number },
+  ): Promise<void> {
+    if (depth > COPILOT_FORK_AUX_MAX_DEPTH) {
+      throw new AgentControlError(
+        "unsupported",
+        "Copilot session auxiliary directory exceeds max fork depth",
+      );
+    }
+    const srcIdentity = await assertSafeDescendantDir(
+      canonicalSourceDir,
+      srcDir,
+      this.platform,
+    );
+    await reverifyDirIdentity(
+      canonicalStageRoot,
+      destParentDir,
+      destParentIdentity,
+      this.platform,
+    );
+    await fsPromises.mkdir(destDir, { mode: 0o700 });
+    const destIdentity = await assertSafeDescendantDir(
+      canonicalStageRoot,
+      destDir,
+      this.platform,
+    );
+    const entries = await fsPromises.readdir(srcDir, { withFileTypes: true });
+    // Re-verify source and destination directories didn't swap before processing children.
+    await reverifyDirIdentity(
+      canonicalSourceDir,
+      srcDir,
+      srcIdentity,
+      this.platform,
+    );
+    await reverifyDirIdentity(
+      canonicalStageRoot,
+      destDir,
+      destIdentity,
+      this.platform,
+    );
+
+    for (const entry of entries) {
+      if (COPILOT_LOCK_FILE_PATTERN.test(entry.name)) {
+        continue;
+      }
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      const srcChild = path.join(srcDir, entry.name);
+      const destChild = path.join(destDir, entry.name);
+      let lst: fs.BigIntStats;
+      try {
+        lst = await fsPromises.lstat(srcChild, { bigint: true });
+      } catch {
+        continue;
+      }
+      if (lst.isSymbolicLink()) {
+        continue;
+      }
+      if (lst.isDirectory()) {
+        budget.entries += 1;
+        if (budget.entries > COPILOT_FORK_AUX_MAX_ENTRIES) {
+          throw new AgentControlError(
+            "unsupported",
+            "Copilot session auxiliary files exceed max fork entry limit",
+          );
+        }
+        await this.copyAuxSubtreeSafely(
+          canonicalSourceDir,
+          srcChild,
+          canonicalStageRoot,
+          destDir,
+          destIdentity,
+          destChild,
+          depth + 1,
+          budget,
+        );
+        continue;
+      }
+      if (!lst.isFile()) {
+        continue;
+      }
+      budget.entries += 1;
+      if (budget.entries > COPILOT_FORK_AUX_MAX_ENTRIES) {
+        throw new AgentControlError(
+          "unsupported",
+          "Copilot session auxiliary files exceed max fork entry limit",
+        );
+      }
+      const remainingBytes = COPILOT_FORK_AUX_MAX_BYTES - budget.bytes;
+      if (remainingBytes < 0 || Number(lst.size) > remainingBytes) {
+        throw new AgentControlError(
+          "unsupported",
+          "Copilot session auxiliary files exceed 32 MiB fork limit",
+        );
+      }
+      const opened = await openSafeRegularFile(srcChild, remainingBytes);
+      let outFh: fsPromises.FileHandle | undefined;
+      try {
+        await reverifyDirIdentity(
+          canonicalSourceDir,
+          srcDir,
+          srcIdentity,
+          this.platform,
+        );
+        await reverifyDirIdentity(
+          canonicalStageRoot,
+          destDir,
+          destIdentity,
+          this.platform,
+        );
+        outFh = await fsPromises.open(
+          destChild,
+          fs.constants.O_CREAT |
+            fs.constants.O_EXCL |
+            fs.constants.O_WRONLY |
+            O_NOFOLLOW_FLAG,
+          0o600,
+        );
+        if (this.platform !== "win32") {
+          await outFh.chmod(0o600);
+        }
+        const buf = Buffer.allocUnsafe(
+          Math.min(64 * 1024, Math.max(1, opened.size)),
+        );
+        let copied = 0;
+        while (copied < opened.size) {
+          const toRead = Math.min(buf.length, opened.size - copied);
+          const { bytesRead } = await opened.fh.read(buf, 0, toRead, copied);
+          if (bytesRead <= 0) {
+            break;
+          }
+          let writeOff = 0;
+          while (writeOff < bytesRead) {
+            const { bytesWritten: written } = await outFh.write(
+              buf,
+              writeOff,
+              bytesRead - writeOff,
+            );
+            if (written <= 0) {
+              throw new Error(
+                "Short write while copying Copilot auxiliary file",
+              );
+            }
+            writeOff += written;
+          }
+          copied += bytesRead;
+        }
+        if (copied !== opened.size) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Copilot auxiliary file was truncated while forking",
+          );
+        }
+        await outFh.sync();
+        budget.bytes += copied;
+        if (budget.bytes > COPILOT_FORK_AUX_MAX_BYTES) {
+          throw new AgentControlError(
+            "unsupported",
+            "Copilot session auxiliary files exceed 32 MiB fork limit",
+          );
+        }
+      } finally {
+        await outFh?.close().catch(() => undefined);
+        await opened.fh.close().catch(() => undefined);
+      }
+    }
+  }
+
+  async forkSession(
+    nativeId: string,
+    input: DriverForkSessionInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const cliAvailable =
+      Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
+    if (!cliAvailable) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    const verifiedCwd = await verifyAuthorizedDirectoryIdentity(
+      input.canonicalCwd,
+      input.cwdIdentity,
+      { platform: this.platform },
+    );
+    const cwd = verifiedCwd.canonicalPath;
+
+    const copilotHome = this.getCopilotHome();
+    let canonicalCopilotHome: string;
+    try {
+      canonicalCopilotHome = await fsPromises.realpath(copilotHome);
+    } catch {
+      throw new AgentControlError(
+        "unsupported",
+        "Copilot home directory is not accessible",
+      );
+    }
+    const sessionStateDir = path.join(canonicalCopilotHome, "session-state");
+    const sessionStateIdentity = await assertSafeDescendantDir(
+      canonicalCopilotHome,
+      sessionStateDir,
+      this.platform,
+    );
+    const sourceDir = path.join(sessionStateDir, nativeId);
+    const sourceDirIdentity = await assertSafeDescendantDir(
+      sessionStateIdentity.canonicalDir,
+      sourceDir,
+      this.platform,
+    );
+
+    const sourceEventsPath = path.join(sourceDir, "events.jsonl");
+    const openedEvents = await openSafeRegularFile(
+      sourceEventsPath,
+      FORK_SOURCE_MAX_BYTES,
+    );
+    if (openedEvents.size === 0) {
+      await openedEvents.fh.close().catch(() => undefined);
+      throw new AgentControlError(
+        "unsupported",
+        "Session has no persisted events on disk yet",
+      );
+    }
+
+    // Read source workspace.yaml safely via O_NOFOLLOW + (dev, ino) check if present.
+    let sourceYamlMeta: CopilotWorkspaceMeta = {};
+    const sourceYamlPath = path.join(sourceDir, "workspace.yaml");
+    try {
+      const openedYaml = await openSafeRegularFile(sourceYamlPath, 256 * 1024);
+      try {
+        const rawYaml = await openedYaml.fh.readFile("utf8");
+        sourceYamlMeta = parseCopilotWorkspaceYaml(rawYaml);
+      } finally {
+        await openedYaml.fh.close().catch(() => undefined);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        if (err instanceof AgentControlError) {
+          await openedEvents.fh.close().catch(() => undefined);
+          throw err;
+        }
+      }
+    }
+
+    const forkedNativeId = randomUUID();
+    const nowIso = new Date().toISOString();
+    const cachedSourceTail = this.activeTails.get(nativeId);
+    const createdSource = this.createdSessions.get(nativeId);
+    const stageDir = path.join(
+      sessionStateDir,
+      `.fork-tmp-${forkedNativeId}-${process.pid}`,
+    );
+    const targetDir = path.join(sessionStateDir, forkedNativeId);
+
+    let stageDirIdentity:
+      { canonicalDir: string; dev: bigint; ino: bigint } | undefined;
+    let published = false;
+    let streamedFirstUserText: string | undefined;
+    let streamedModel: string | undefined;
+    let streamedEffort: string | undefined;
+    let forkedTitle = "";
+    try {
+      await reverifyDirIdentity(
+        canonicalCopilotHome,
+        sessionStateDir,
+        sessionStateIdentity,
+        this.platform,
+      );
+      await fsPromises.mkdir(stageDir, { mode: 0o700 });
+      stageDirIdentity = await assertSafeDescendantDir(
+        sessionStateIdentity.canonicalDir,
+        stageDir,
+        this.platform,
+      );
+
+      // 1. Stream-clone `events.jsonl` incrementally using UTF-8 `StringDecoder`
+      //    with O(1) memory, tracking byte offsets for deterministic mid-turn
+      //    busy normalization (`ftruncate` + optional `session.shutdown`).
+      const destEventsPath = path.join(stageDir, "events.jsonl");
+      let userTurnCount = 0;
+      let eventsFh: fsPromises.FileHandle | undefined;
+      try {
+        eventsFh = await fsPromises.open(
+          destEventsPath,
+          fs.constants.O_CREAT |
+            fs.constants.O_EXCL |
+            fs.constants.O_WRONLY |
+            O_NOFOLLOW_FLAG,
+          0o600,
+        );
+        if (this.platform !== "win32") {
+          await eventsFh.chmod(0o600);
+        }
+        const chunkSize = 64 * 1024;
+        const buf = Buffer.allocUnsafe(Math.min(chunkSize, openedEvents.size));
+        const decoder = new StringDecoder("utf8");
+        let readOffset = 0;
+        let carry = "";
+        let lineNumber = 0;
+        let recordCount = 0;
+        let bytesWritten = 0;
+
+        let turnOpen = false;
+        let lastCompletedTurnEndOffset = -1;
+        let lastCompletedTurnUserTurns = 0;
+        let danglingStartOffset = -1;
+        let danglingStartUserTurns = 0;
+        const openToolCallIds = new Set<string>();
+        const openPermissionIds = new Set<string>();
+
+        const writeBytes = async (
+          payload: Buffer,
+          pos?: number,
+        ): Promise<void> => {
+          let off = 0;
+          while (off < payload.length) {
+            const res = await eventsFh!.write(
+              payload,
+              off,
+              payload.length - off,
+              pos !== undefined ? pos + off : undefined,
+            );
+            if (res.bytesWritten <= 0) {
+              throw new Error("Short write while cloning Copilot events.jsonl");
+            }
+            off += res.bytesWritten;
+          }
+        };
+
+        const processLine = async (
+          rawLine: string,
+          isFinalPartial: boolean,
+        ): Promise<void> => {
+          const trimmed = rawLine.trim();
+          if (!trimmed) {
+            return;
+          }
+          lineNumber += 1;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch {
+            if (isFinalPartial) {
+              return;
+            }
+            throw new AgentControlError(
+              "unsupported",
+              `Cannot fork Copilot session: corrupt events.jsonl record at line ${lineNumber}`,
+            );
+          }
+          const rec = asRecord(parsed);
+          if (!rec) {
+            if (isFinalPartial) {
+              return;
+            }
+            throw new AgentControlError(
+              "unsupported",
+              `Cannot fork Copilot session: invalid events.jsonl object at line ${lineNumber}`,
+            );
+          }
+
+          const type = asString(rec.type) ?? "";
+          const data = asRecord(rec.data) ?? {};
+          const recordStartOffset = bytesWritten;
+          const recordStartUserTurns = userTurnCount;
+
+          const cloned: Record<string, unknown> = { ...rec };
+          if (type === "session.start") {
+            const nextData: Record<string, unknown> = { ...data };
+            if (nextData.sessionId === nativeId) {
+              nextData.sessionId = forkedNativeId;
+            }
+            const ctx = asRecord(nextData.context);
+            if (ctx) {
+              nextData.context = { ...ctx, cwd };
+            }
+            cloned.data = nextData;
+            const selectedModel = asString(data.selectedModel);
+            if (selectedModel) {
+              streamedModel = selectedModel;
+            }
+            const effort = asString(data.reasoningEffort);
+            if (effort) {
+              streamedEffort = effort;
+            }
+          } else if (type === "session.model_change") {
+            const nextModel = asString(data.newModel);
+            if (nextModel) {
+              streamedModel = nextModel;
+            }
+            const nextEffort = asString(data.reasoningEffort);
+            if (nextEffort) {
+              streamedEffort = nextEffort;
+            }
+          } else if (type === "session.resume") {
+            const selectedModel = asString(data.selectedModel);
+            if (selectedModel) {
+              streamedModel = selectedModel;
+            }
+            const nextEffort = asString(data.reasoningEffort);
+            if (nextEffort) {
+              streamedEffort = nextEffort;
+            }
+          } else if (type === "user.message") {
+            if (data.source !== "memory" && data.agentMode !== "memory") {
+              userTurnCount += 1;
+              if (!streamedFirstUserText && typeof data.content === "string") {
+                const contentTrimmed = data.content.trim();
+                if (contentTrimmed) {
+                  streamedFirstUserText = contentTrimmed;
+                }
+              }
+            }
+          }
+
+          const lineBuf = Buffer.from(`${JSON.stringify(cloned)}\n`, "utf8");
+          await writeBytes(lineBuf);
+          bytesWritten += lineBuf.length;
+          recordCount += 1;
+
+          if (type === "assistant.turn_start") {
+            turnOpen = true;
+          } else if (
+            type === "assistant.turn_end" ||
+            type === "session.shutdown" ||
+            type === "session.error"
+          ) {
+            turnOpen = false;
+            openToolCallIds.clear();
+            openPermissionIds.clear();
+            lastCompletedTurnEndOffset = bytesWritten;
+            lastCompletedTurnUserTurns = userTurnCount;
+            danglingStartOffset = -1;
+          } else if (type === "tool.execution_start") {
+            const callId = asString(data.toolCallId) ?? `tool-${recordCount}`;
+            openToolCallIds.add(callId);
+            if (danglingStartOffset === -1) {
+              danglingStartOffset = recordStartOffset;
+              danglingStartUserTurns = recordStartUserTurns;
+            }
+          } else if (type === "tool.execution_complete") {
+            const callId = asString(data.toolCallId);
+            if (callId) {
+              openToolCallIds.delete(callId);
+            }
+            if (openToolCallIds.size === 0 && openPermissionIds.size === 0) {
+              danglingStartOffset = -1;
+            }
+          } else if (type === "permission.requested") {
+            const reqId = asString(data.requestId) ?? `perm-${recordCount}`;
+            openPermissionIds.add(reqId);
+            if (danglingStartOffset === -1) {
+              danglingStartOffset = recordStartOffset;
+              danglingStartUserTurns = recordStartUserTurns;
+            }
+          } else if (type === "permission.completed") {
+            const reqId = asString(data.requestId);
+            if (reqId) {
+              openPermissionIds.delete(reqId);
+            }
+            if (openToolCallIds.size === 0 && openPermissionIds.size === 0) {
+              danglingStartOffset = -1;
+            }
+          }
+        };
+
+        while (readOffset < openedEvents.size) {
+          const toRead = Math.min(buf.length, openedEvents.size - readOffset);
+          const { bytesRead } = await openedEvents.fh.read(
+            buf,
+            0,
+            toRead,
+            readOffset,
+          );
+          if (bytesRead <= 0) {
+            break;
+          }
+          readOffset += bytesRead;
+          carry += decoder.write(buf.subarray(0, bytesRead));
+          const lines = carry.split("\n");
+          carry = lines.pop() ?? "";
+          for (const line of lines) {
+            await processLine(line, false);
+          }
+        }
+        if (readOffset !== openedEvents.size) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Copilot events.jsonl was truncated while forking",
+          );
+        }
+        carry += decoder.end();
+        if (carry.trim().length > 0) {
+          await processLine(carry, true);
+        }
+
+        if (recordCount === 0) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted events on disk yet",
+          );
+        }
+
+        const needsNormalization =
+          turnOpen || openToolCallIds.size > 0 || openPermissionIds.size > 0;
+        let appendShutdown = false;
+        if (needsNormalization) {
+          if (lastCompletedTurnEndOffset >= 0) {
+            await eventsFh.truncate(lastCompletedTurnEndOffset);
+            bytesWritten = lastCompletedTurnEndOffset;
+            userTurnCount = lastCompletedTurnUserTurns;
+          } else {
+            if (danglingStartOffset >= 0) {
+              await eventsFh.truncate(danglingStartOffset);
+              bytesWritten = danglingStartOffset;
+              userTurnCount = danglingStartUserTurns;
+            }
+            appendShutdown = true;
+          }
+        }
+
+        if (appendShutdown) {
+          const shutdownRecord = {
+            type: "session.shutdown",
+            id: randomUUID(),
+            timestamp: nowIso,
+            data: { reason: "fork_snapshot" },
+          };
+          const shutdownBuf = Buffer.from(
+            `${JSON.stringify(shutdownRecord)}\n`,
+            "utf8",
+          );
+          await writeBytes(shutdownBuf, bytesWritten);
+          bytesWritten += shutdownBuf.length;
+        }
+        await eventsFh.sync();
+      } finally {
+        await eventsFh?.close().catch(() => undefined);
+        await openedEvents.fh.close().catch(() => undefined);
+      }
+
+      forkedTitle = deriveForkTitle(
+        sourceYamlMeta.name ??
+          streamedFirstUserText ??
+          cachedSourceTail?.normalizer.firstUserText ??
+          createdSource?.title,
+        input.title,
+      );
+
+      await reverifyDirIdentity(
+        sessionStateIdentity.canonicalDir,
+        stageDir,
+        stageDirIdentity,
+        this.platform,
+      );
+
+      // 2. Write fresh allowlisted workspace.yaml
+      const allowlistMap: Record<
+        (typeof COPILOT_YAML_ALLOWLIST_KEYS)[number],
+        string | undefined
+      > = {
+        git_root: sourceYamlMeta.gitRoot,
+        repository: sourceYamlMeta.repository,
+        host_type: sourceYamlMeta.hostType,
+        branch: sourceYamlMeta.branch,
+        client_name: sourceYamlMeta.clientName,
+        last_client_name: sourceYamlMeta.lastClientName,
+      };
+      const yamlLines: string[] = [
+        `id: ${formatYamlScalar(forkedNativeId)}`,
+        `cwd: ${formatYamlScalar(cwd)}`,
+      ];
+      for (const key of COPILOT_YAML_ALLOWLIST_KEYS) {
+        const val = allowlistMap[key];
+        if (val) {
+          yamlLines.push(`${key}: ${formatYamlScalar(val)}`);
+        }
+      }
+      yamlLines.push(
+        `name: ${formatYamlScalar(forkedTitle)}`,
+        "user_named: true",
+        "summary_count: 0",
+        "fork_count: 0",
+        `created_at: ${formatYamlScalar(nowIso)}`,
+        `updated_at: ${formatYamlScalar(nowIso)}`,
+        `forked_from: ${formatYamlScalar(makeSessionId("copilot", nativeId))}`,
+        `podium_fork_safe_mode: ${formatYamlScalar("off")}`,
+        `podium_fork_base_user_turns: ${userTurnCount}`,
+        `podium_fork_cwd_dev: ${formatYamlScalar(verifiedCwd.dev.toString())}`,
+        `podium_fork_cwd_ino: ${formatYamlScalar(verifiedCwd.ino.toString())}`,
+      );
+      const destYamlPath = path.join(stageDir, "workspace.yaml");
+      let yamlFh: fsPromises.FileHandle | undefined;
+      try {
+        yamlFh = await fsPromises.open(
+          destYamlPath,
+          fs.constants.O_CREAT |
+            fs.constants.O_EXCL |
+            fs.constants.O_WRONLY |
+            O_NOFOLLOW_FLAG,
+          0o600,
+        );
+        if (this.platform !== "win32") {
+          await yamlFh.chmod(0o600);
+        }
+        await yamlFh.writeFile(`${yamlLines.join("\n")}\n`, "utf8");
+        await yamlFh.sync();
+      } finally {
+        await yamlFh?.close().catch(() => undefined);
+      }
+
+      // 3. Copy auxiliary subdirectories (`checkpoints/`, `files/`, `research/`) safely
+      const budget = { bytes: 0, entries: 0 };
+      for (const sub of COPILOT_AUX_SUBDIRS) {
+        const srcSub = path.join(sourceDir, sub);
+        let subStat: fs.Stats | undefined;
+        try {
+          subStat = await fsPromises.lstat(srcSub);
+        } catch {
+          subStat = undefined;
+        }
+        if (!subStat || subStat.isSymbolicLink() || !subStat.isDirectory()) {
+          continue;
+        }
+        await this.copyAuxSubtreeSafely(
+          sourceDirIdentity.canonicalDir,
+          srcSub,
+          stageDirIdentity.canonicalDir,
+          stageDir,
+          stageDirIdentity,
+          path.join(stageDir, sub),
+          1,
+          budget,
+        );
+      }
+
+      // Re-verify session-state and stageDir identities and ensure targetDir does not exist before rename.
+      await reverifyDirIdentity(
+        canonicalCopilotHome,
+        sessionStateDir,
+        sessionStateIdentity,
+        this.platform,
+      );
+      await reverifyDirIdentity(
+        sessionStateIdentity.canonicalDir,
+        stageDir,
+        stageDirIdentity,
+        this.platform,
+      );
+      try {
+        await fsPromises.lstat(targetDir);
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Forked Copilot session directory already exists",
+        );
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw err;
+        }
+      }
+
+      await fsPromises.rename(stageDir, targetDir);
+      published = true;
+    } catch (err) {
+      await openedEvents.fh.close().catch(() => undefined);
+      if (stageDirIdentity && !published) {
+        // Only remove `stageDir` if we created it AND its identity still matches.
+        try {
+          await reverifyDirIdentity(
+            canonicalCopilotHome,
+            sessionStateDir,
+            sessionStateIdentity,
+            this.platform,
+          );
+          await reverifyDirIdentity(
+            sessionStateIdentity.canonicalDir,
+            stageDir,
+            stageDirIdentity,
+            this.platform,
+          );
+          await fsPromises.rm(stageDir, { recursive: true, force: true });
+        } catch {
+          // Refuse recursive cleanup on directory swap or identity mismatch.
+        }
+      }
+      if (err instanceof AgentControlError) {
+        throw err;
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to fork Copilot session: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId("copilot", forkedNativeId),
+        },
+      );
+    }
+
+    this.pendingConfigOverrides.set(forkedNativeId, { permissionMode: "off" });
+    // Build initial snapshot directly from streaming metadata so forking a large
+    // transcript (up to 128 MiB) remains O(1) memory instead of eagerly loading
+    // the entire cloned `events.jsonl` into `JsonlTailer`.
+    const initialConfig = mergeConfigValues(
+      {
+        ...(streamedModel ? { model: streamedModel } : {}),
+        ...(streamedEffort ? { effort: streamedEffort } : {}),
+      },
+      { permissionMode: "off" },
+    );
+    const snapshot: UnifiedSession = {
+      id: makeSessionId(this.id, forkedNativeId),
+      agentId: this.id,
+      nativeId: forkedNativeId,
+      title: truncateTitle(forkedTitle),
+      cwd,
+      source: normalizeCopilotSource(
+        sourceYamlMeta.lastClientName ?? sourceYamlMeta.clientName,
+      ),
+      controlMode: "discovered",
+      status: "idle",
+      capabilities: {
+        ...DISCOVERED_COPILOT_CAPABILITIES,
+        forkSession: true,
+      },
+      ...(initialConfig ? { config: initialConfig } : {}),
+      forkedFrom: makeSessionId("copilot", nativeId),
+      lockState: "available",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.lastEmittedState.set(
+      forkedNativeId,
+      this.computeSessionFingerprint(snapshot),
+    );
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: snapshot.id,
+      session: snapshot,
+    });
+    return snapshot;
+  }
+
   async createSession(
     input: Omit<CreateSessionInput, "agentId" | "clientRequestId">,
   ): Promise<CreateSessionResult> {
@@ -1364,7 +2481,7 @@ export class CopilotDriver implements AgentDriver {
         "Copilot driver has been disposed",
       );
     }
-    if (isCrossOsMount(this.getCopilotHome(), this.platform)) {
+    if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
@@ -1451,19 +2568,18 @@ export class CopilotDriver implements AgentDriver {
     if (!isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    if (isCrossOsMount(this.getCopilotHome(), this.platform)) {
-      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
-    }
-    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
-      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
-    }
-
     // Capture all config updates ALREADY pending upon entry (before any awaits)
     // so a failing downgrade cannot vanish from the map during earlier awaits,
     // nor be masked by a subsequent queued update.
     const pendingConfigsOnEntry = Array.from(
       this.activeConfigUpdates.get(nativeId) ?? [],
     );
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
 
     const session = await this.buildSessionSnapshot(nativeId);
     if (!session) {
@@ -1576,7 +2692,7 @@ export class CopilotDriver implements AgentDriver {
         `Session title must be ${MAX_TITLE_LENGTH} characters or fewer`,
       );
     }
-    if (isCrossOsMount(this.getCopilotHome(), this.platform)) {
+    if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
@@ -2260,7 +3376,7 @@ export class CopilotDriver implements AgentDriver {
   }
 
   async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
-    const crossOs = isCrossOsMount(this.getCopilotHome(), this.platform);
+    const crossOs = await this.isCrossOsHomeCanonical();
     const cliAvailable =
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     let session: UnifiedSession | undefined;
@@ -2353,7 +3469,7 @@ export class CopilotDriver implements AgentDriver {
     if (!isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    if (isCrossOsMount(this.getCopilotHome(), this.platform)) {
+    if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
@@ -2439,6 +3555,17 @@ export class CopilotDriver implements AgentDriver {
       throw new AgentControlError("session_not_found", "Session not found");
     }
 
+    const persistPreTurnForkMode = async (mode: string): Promise<void> => {
+      const wsMeta = await this.readWorkspaceMeta(nativeId);
+      const tail = await this.ensureTail(nativeId);
+      if (tail) {
+        await this.pollTail(tail, false);
+      }
+      if (this.isPreTurnForkWorkspace(wsMeta, tail)) {
+        await this.persistCopilotForkExplicitMode(nativeId, mode);
+      }
+    };
+
     const appliedLive: SessionConfig = {};
     let activeApply: { applied: true; result: void } | { applied: false };
     try {
@@ -2472,12 +3599,22 @@ export class CopilotDriver implements AgentDriver {
     }
 
     if (activeApply.applied) {
-      // Live runtime acknowledged the patch — clear any queued override for
-      // those fields so future external CLI edits are not shadowed after idle release.
+      // Live runtime acknowledged the patch — persist pre-turn explicit mode
+      // only AFTER live RPC confirmation so a rejected mode is never saved.
+      if (appliedLive.permissionMode !== undefined) {
+        await persistPreTurnForkMode(appliedLive.permissionMode);
+      }
+      // Clear any queued override for applied fields so future external CLI edits
+      // are not shadowed after idle release.
       this.consumePendingOverrides(nativeId, appliedLive);
       // Refresh disk tail in case `session/set_config_option` wrote a `session.model_change` event.
       await this.pollSessionTail(nativeId, true).catch(() => undefined);
     } else {
+      // Offline branch: persist pre-turn mode BEFORE recording in-memory pending
+      // overrides so a write failure never leaves UI state ahead of disk.
+      if (patch.permissionMode !== undefined) {
+        await persistPreTurnForkMode(patch.permissionMode);
+      }
       const nextPending = mergeConfigValues(
         this.pendingConfigOverrides.get(nativeId),
         {
@@ -2610,16 +3747,11 @@ export class CopilotDriver implements AgentDriver {
     nativeId: string,
   ): Promise<CopilotWorkspaceMeta> {
     const yamlPath = path.join(this.getSessionDir(nativeId), "workspace.yaml");
-    try {
-      const st = await fsPromises.lstat(yamlPath);
-      if (!st.isFile() || st.isSymbolicLink()) {
-        return {};
-      }
-      const raw = await fsPromises.readFile(yamlPath, "utf8");
-      return parseCopilotWorkspaceYaml(raw);
-    } catch {
+    const raw = await readSafeBoundedTextFile(yamlPath, 256 * 1024);
+    if (!raw) {
       return {};
     }
+    return parseCopilotWorkspaceYaml(raw);
   }
 
   private async readLockEntries(
@@ -2711,6 +3843,7 @@ export class CopilotDriver implements AgentDriver {
         normalizer: createCopilotNormalizerState(),
         events: [],
         lastMtimeMs: 0,
+        lastSize: 0,
         pendingEmitEvents: false,
       };
       this.activeTails.set(nativeId, tail);
@@ -2765,6 +3898,7 @@ export class CopilotDriver implements AgentDriver {
       if (result.mtimeMs > 0) {
         tail.lastMtimeMs = result.mtimeMs;
       }
+      tail.lastSize = result.size;
       for (const line of result.lines) {
         const normalized = normalizeCopilotEventLine(line, tail.normalizer);
         for (const ev of normalized) {
@@ -2813,7 +3947,7 @@ export class CopilotDriver implements AgentDriver {
       return undefined;
     }
 
-    const crossOs = isCrossOsMount(this.getCopilotHome(), this.platform);
+    const crossOs = await this.isCrossOsHomeCanonical();
     const cliAvailable =
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     const runtime = this.managed.getRuntime(nativeId);
@@ -2845,12 +3979,16 @@ export class CopilotDriver implements AgentDriver {
     let lockReason: string | undefined;
     let capabilities: AgentCapabilities;
 
+    const canForkBase = !crossOs && cliAvailable;
+    const canFork = canForkBase && (tail?.lastSize ?? 0) > 0;
+
     if (runtime) {
       if (externalLock.busy) {
         lockState = "busy";
         lockReason = BUSY_LOCK_REASON;
         capabilities = {
           ...READ_ONLY_COPILOT_CAPABILITIES,
+          forkSession: canFork,
           // Keep Stop / inline approvals available if Podium's own managed child
           // is still running or awaiting approval.
           interruptTurn: this.managed.hasActiveTurn(nativeId),
@@ -2860,6 +3998,7 @@ export class CopilotDriver implements AgentDriver {
         lockState = "available";
         capabilities = {
           ...MANAGED_COPILOT_CAPABILITIES,
+          forkSession: canFork,
           renameSession: !this.managed.hasActiveTurn(nativeId),
           configureSession:
             !this.managed.hasActiveTurn(nativeId) &&
@@ -2875,10 +4014,16 @@ export class CopilotDriver implements AgentDriver {
     } else if (externalLock.busy) {
       lockState = "busy";
       lockReason = BUSY_LOCK_REASON;
-      capabilities = { ...READ_ONLY_COPILOT_CAPABILITIES };
+      capabilities = {
+        ...READ_ONLY_COPILOT_CAPABILITIES,
+        forkSession: canFork,
+      };
     } else {
       lockState = "available";
-      capabilities = { ...DISCOVERED_COPILOT_CAPABILITIES };
+      capabilities = {
+        ...DISCOVERED_COPILOT_CAPABILITIES,
+        forkSession: canFork,
+      };
     }
 
     const diskTitle = workspaceMeta.name || tail?.normalizer.firstUserText;
@@ -2914,6 +4059,15 @@ export class CopilotDriver implements AgentDriver {
     const updatedAt =
       latestMs > 0 ? new Date(latestMs).toISOString() : createdAt;
 
+    const isPreTurnFork = this.isPreTurnForkWorkspace(workspaceMeta, tail);
+    const forkPermissionConfig: SessionConfig | undefined = isPreTurnFork
+      ? {
+          permissionMode:
+            workspaceMeta.forkExplicitMode ??
+            workspaceMeta.forkSafeMode ??
+            "off",
+        }
+      : undefined;
     const diskConfig = mergeConfigValues({
       ...(tail?.normalizer.model ? { model: tail.normalizer.model } : {}),
       ...(tail?.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
@@ -2923,7 +4077,10 @@ export class CopilotDriver implements AgentDriver {
       : undefined;
     const sessionConfig = mergeConfigValues(
       mergeConfigValues(
-        mergeConfigValues(created?.config, diskConfig),
+        mergeConfigValues(
+          mergeConfigValues(created?.config, diskConfig),
+          forkPermissionConfig,
+        ),
         acpConfig,
       ),
       this.pendingConfigOverrides.get(nativeId),
@@ -2940,6 +4097,9 @@ export class CopilotDriver implements AgentDriver {
       status,
       capabilities,
       ...(sessionConfig ? { config: sessionConfig } : {}),
+      ...(workspaceMeta.forkedFrom
+        ? { forkedFrom: workspaceMeta.forkedFrom }
+        : {}),
       ...(lockState ? { lockState } : {}),
       ...(lockReason ? { lockReason } : {}),
       ...(lastError && status === "error" ? { lastError } : {}),

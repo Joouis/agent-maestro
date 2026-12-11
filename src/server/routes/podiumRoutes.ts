@@ -39,6 +39,8 @@ import {
   ClaudePermissionHookPayloadSchema,
   CreateSessionRequestSchema,
   CreateSessionResponseSchema,
+  ForkSessionRequestSchema,
+  ForkSessionResponseSchema,
   InteractionReplyRequestSchema,
   InteractionReplyResponseSchema,
   InterruptTurnResponseSchema,
@@ -390,6 +392,87 @@ const getSessionRoute = createRoute({
         },
       },
       description: "Session not found",
+    },
+  },
+});
+
+const forkSessionRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/fork",
+  tags: ["Podium"],
+  summary:
+    "Fork an existing persisted session (busy or idle) into a new independent session",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: ForkSessionRequestSchema,
+        },
+      },
+      required: false,
+    },
+  },
+  responses: {
+    201: {
+      content: {
+        "application/json": {
+          schema: ForkSessionResponseSchema,
+        },
+      },
+      description: "Forked session created",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description:
+        "Invalid request body, invalid cwd, or session cannot be forked",
+    },
+    403: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description:
+        "Session workspace is outside allowed workspace boundary or untrusted",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Source session not found",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Idempotency key conflict or uncertain prior fork",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent CLI or runtime unavailable",
     },
   },
 });
@@ -1057,18 +1140,22 @@ function toControlErrorResponse(
   };
 }
 
-function toCreateSessionErrorResponse(
+function toMutationErrorResponse(
   error: unknown,
   logContext: string,
   fallbackMessage: string,
 ): {
   status: 400 | 403 | 404 | 409 | 500 | 503;
-  body: { message: string; code?: string };
+  body: { message: string; code?: string; sessionId?: string };
 } {
   if (error instanceof AgentControlError) {
     return {
       status: controlErrorStatus(error.code),
-      body: { message: error.message, code: error.code },
+      body: {
+        message: error.message,
+        code: error.code,
+        ...(error.sessionId ? { sessionId: error.sessionId } : {}),
+      },
     };
   }
   logger.error(`${logContext}:`, error);
@@ -1390,45 +1477,54 @@ export function registerPodiumRoutes(
     return c.json(sessions, 200);
   });
 
+  const authorizeWorkspaceCwd = async (
+    hub: SessionHub,
+    rawCwd: string,
+  ): Promise<{
+    canonicalCwd: string;
+    cwdIdentity: Awaited<ReturnType<typeof captureDirectoryIdentity>>;
+  }> => {
+    const canonicalCwd = await resolveLocalRealpath(rawCwd, validationOptions);
+    const cwdIdentity = await captureDirectoryIdentity(
+      canonicalCwd,
+      validationOptions,
+    );
+    const allowOutside = getAllowOutsideWorkspaceAccess();
+    if (!allowOutside) {
+      const vscodeWorkspaces = await resolveCanonicalVscodeWorkspaces();
+      let allowed = false;
+      for (const ws of vscodeWorkspaces) {
+        if (await isWithinRoot(ws.path, canonicalCwd, validationOptions)) {
+          allowed = true;
+          break;
+        }
+      }
+      if (!allowed) {
+        const matchedRecent = await resolveEligibleRecentWorkspaces(
+          hub,
+          vscodeWorkspaces,
+          { matchCanonicalCwd: canonicalCwd },
+        );
+        if (matchedRecent.length > 0) {
+          allowed = true;
+        }
+      }
+      if (!allowed) {
+        throw new AgentControlError(
+          "workspace_forbidden",
+          "Directory is outside open VS Code workspaces. Open a folder in VS Code, pick an eligible recent project, or enable 'agent-maestro.allowOutsideWorkspaceAccess' in VS Code settings.",
+        );
+      }
+    }
+    return { canonicalCwd, cwdIdentity };
+  };
+
   app.openapi(createSessionRoute, async (c) => {
     const body = c.req.valid("json");
     const hub = resolveHub();
     try {
-      const canonicalCwd = await resolveLocalRealpath(
-        body.cwd,
-        validationOptions,
-      );
-      const authorizedCwdIdentity = await captureDirectoryIdentity(
-        canonicalCwd,
-        validationOptions,
-      );
-      const allowOutside = getAllowOutsideWorkspaceAccess();
-      if (!allowOutside) {
-        const vscodeWorkspaces = await resolveCanonicalVscodeWorkspaces();
-        let allowed = false;
-        for (const ws of vscodeWorkspaces) {
-          if (await isWithinRoot(ws.path, canonicalCwd, validationOptions)) {
-            allowed = true;
-            break;
-          }
-        }
-        if (!allowed) {
-          const matchedRecent = await resolveEligibleRecentWorkspaces(
-            hub,
-            vscodeWorkspaces,
-            { matchCanonicalCwd: canonicalCwd },
-          );
-          if (matchedRecent.length > 0) {
-            allowed = true;
-          }
-        }
-        if (!allowed) {
-          throw new AgentControlError(
-            "workspace_forbidden",
-            "Directory is outside open VS Code workspaces. Open a folder in VS Code, pick an eligible recent project, or enable 'agent-maestro.allowOutsideWorkspaceAccess' in VS Code settings.",
-          );
-        }
-      }
+      const { canonicalCwd, cwdIdentity: authorizedCwdIdentity } =
+        await authorizeWorkspaceCwd(hub, body.cwd);
 
       const result = await hub.createSession({
         agentId: body.agentId,
@@ -1447,7 +1543,7 @@ export function registerPodiumRoutes(
       );
       return c.json(result, 201);
     } catch (error) {
-      const err = toCreateSessionErrorResponse(
+      const err = toMutationErrorResponse(
         error,
         `Failed to create session for agent ${body.agentId}`,
         "Failed to create session",
@@ -1542,6 +1638,190 @@ export function registerPodiumRoutes(
       return c.json({ message: "Session not found" }, 404);
     }
     return c.json(session, 200);
+  });
+
+  // Normalize empty/whitespace POST bodies on `/sessions/:id/fork` before
+  // `@hono/zod-openapi` runs JSON validation so callers can send empty bodies
+  // with or without `Content-Type: application/json`. Uses a single-pass peek
+  // (up to 1024 bytes) and forwards any unread chunks cleanly without `.clone()`
+  // tee cancellation deadlocks on chunked requests.
+  const FORK_EMPTY_BODY_PEEK_BYTES = 1024;
+  app.use("/sessions/:id/fork", async (c, next) => {
+    if (c.req.method === "POST") {
+      const contentLengthHeader = c.req.raw.headers
+        .get("content-length")
+        ?.trim();
+      const declaredLen =
+        contentLengthHeader !== undefined && /^\d+$/.test(contentLengthHeader)
+          ? Number(contentLengthHeader)
+          : NaN;
+      const replaceRawRequest = (rewritten: Request) => {
+        Object.defineProperty(c.req, "raw", {
+          value: rewritten,
+          configurable: true,
+          writable: true,
+        });
+      };
+      const buildEmptyJsonRequest = () => {
+        const headers = new Headers(c.req.raw.headers);
+        headers.set("content-type", "application/json");
+        headers.set("content-length", "2");
+        headers.delete("transfer-encoding");
+        return new Request(c.req.raw.url, {
+          method: "POST",
+          headers,
+          body: "{}",
+        });
+      };
+
+      if (c.req.raw.body === null || declaredLen === 0) {
+        replaceRawRequest(buildEmptyJsonRequest());
+      } else if (
+        Number.isNaN(declaredLen) ||
+        (declaredLen > 0 && declaredLen <= FORK_EMPTY_BODY_PEEK_BYTES)
+      ) {
+        const reader = c.req.raw.body.getReader();
+        let readBytes = 0;
+        let exceeded = false;
+        let streamDone = false;
+        const chunks: Uint8Array[] = [];
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              streamDone = true;
+              break;
+            }
+            if (!value || value.byteLength === 0) {
+              continue;
+            }
+            chunks.push(value);
+            readBytes += value.byteLength;
+            if (readBytes > FORK_EMPTY_BODY_PEEK_BYTES) {
+              exceeded = true;
+              break;
+            }
+          }
+        } catch (err) {
+          await reader.cancel().catch(() => undefined);
+          throw err;
+        }
+
+        if (!exceeded && streamDone) {
+          const buf = Buffer.concat(chunks);
+          if (buf.toString("utf8").trim().length === 0) {
+            replaceRawRequest(buildEmptyJsonRequest());
+          } else {
+            const headers = new Headers(c.req.raw.headers);
+            headers.set("content-length", String(buf.byteLength));
+            headers.delete("transfer-encoding");
+            replaceRawRequest(
+              new Request(c.req.raw.url, {
+                method: "POST",
+                headers,
+                body: buf,
+              }),
+            );
+          }
+        } else {
+          // Reconstruct a single-pass ReadableStream that replays peeked chunks
+          // followed by the remaining chunks from `reader`.
+          let chunkIdx = 0;
+          const replayStream = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              if (chunkIdx < chunks.length) {
+                controller.enqueue(chunks[chunkIdx++]);
+                return;
+              }
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  controller.close();
+                  return;
+                }
+                if (value && value.byteLength > 0) {
+                  controller.enqueue(value);
+                  return;
+                }
+              }
+            },
+            async cancel(reason) {
+              await reader.cancel(reason).catch(() => undefined);
+            },
+          });
+          const headers = new Headers(c.req.raw.headers);
+          const init = {
+            method: "POST",
+            headers,
+            body: replayStream,
+            duplex: "half",
+          } as RequestInit;
+          replaceRawRequest(new Request(c.req.raw.url, init));
+        }
+      }
+    }
+    await next();
+  });
+
+  app.openapi(forkSessionRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const body = c.req.valid("json") ?? {};
+    const hub = resolveHub();
+    try {
+      // Check idempotency BEFORE looking up or authorizing the source session
+      // so retries still replay (or surface 409 uncertain/conflict) even if the
+      // source session was deleted or rotated after the original fork.
+      if (body.clientRequestId !== undefined) {
+        const replayed = await hub.tryReplayForkIdempotency(id, {
+          ...(body.title !== undefined ? { title: body.title } : {}),
+          clientRequestId: body.clientRequestId,
+        });
+        if (replayed) {
+          return c.json(replayed, 201);
+        }
+      }
+
+      const sourceSession = await hub.getSession(id);
+      if (!sourceSession) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      let rawCwd = sourceSession.cwd?.trim() || "";
+      if (!rawCwd) {
+        rawCwd = (await hub.hydrateSessionCwd(id))?.trim() || "";
+      }
+      if (!rawCwd) {
+        throw new AgentControlError(
+          "invalid_cwd",
+          "Source session has no valid local working directory to fork",
+        );
+      }
+
+      const { canonicalCwd, cwdIdentity } = await authorizeWorkspaceCwd(
+        hub,
+        rawCwd,
+      );
+
+      const result = await hub.forkSession(id, {
+        canonicalCwd,
+        cwdIdentity,
+        ...(body.title !== undefined ? { title: body.title } : {}),
+        ...(body.clientRequestId !== undefined
+          ? { clientRequestId: body.clientRequestId }
+          : {}),
+      });
+
+      logger.info(
+        `Forked Podium session: source=${id} child=${result.session.id} cwd=${canonicalCwd}`,
+      );
+      return c.json(result, 201);
+    } catch (error) {
+      const err = toMutationErrorResponse(
+        error,
+        `Failed to fork session ${id}`,
+        "Failed to fork session",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 
   app.openapi(renameSessionRoute, async (c) => {
@@ -1886,6 +2166,15 @@ export function registerPodiumRoutes(
           }
           replayedPendingIds.add(interaction.requestId);
           enqueue(formatSseFrame("interaction_request", interaction));
+        }
+
+        if (!closed) {
+          enqueue(
+            formatSseFrame("replay_complete", {
+              sessionId: id,
+              headSeq: highestSentSeq,
+            }),
+          );
         }
 
         buffering = false;

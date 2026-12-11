@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { StringDecoder } from "string_decoder";
 
 import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
@@ -17,6 +18,7 @@ import {
   type AuthorizedCwdIdentity,
   type CreateSessionInput,
   type CreateSessionResult,
+  type DriverForkSessionInput,
   type InteractionKind,
   type InteractionOption,
   type InteractionOutcome,
@@ -62,7 +64,21 @@ import {
   resolveLocalRealpath,
   verifyAuthorizedDirectoryIdentity,
 } from "./cwdValidation";
-import { SAFE_NATIVE_ID_PATTERN } from "./pathSafety";
+import {
+  FORK_SOURCE_MAX_BYTES,
+  O_NOFOLLOW_FLAG,
+  SAFE_NATIVE_ID_PATTERN,
+  type SerializedCwdIdentity,
+  assertSafeDescendantDir,
+  deriveForkTitle,
+  isCrossOsStorageHome,
+  mapDescendantToCanonicalRoot,
+  openSafeRegularFile,
+  parseSerializedCwdIdentity,
+  reverifyDirIdentity,
+  serializeCwdIdentity,
+  unlinkOwnedStagingFile,
+} from "./pathSafety";
 
 export { defaultIsPidAlive, isCrossOsClaudeMount, SAFE_NATIVE_ID_PATTERN };
 
@@ -363,6 +379,11 @@ interface IndexedFile {
   mtimeMs: number;
   size: number;
   lastTurnSignal?: "running" | "idle";
+  forkedFrom?: string;
+  forkSafeMode?: string;
+  forkExplicitMode?: string;
+  forkCwdIdentity?: AuthorizedCwdIdentity;
+  hasPostForkTurn: boolean;
   session: UnifiedSession;
 }
 
@@ -957,6 +978,23 @@ function parseAskUserQuestions(raw: unknown): {
   return { questions, questionTextById };
 }
 
+function isQualifyingClaudeTurnRecord(rec: Record<string, unknown>): boolean {
+  if (rec.isSidechain === true) {
+    return false;
+  }
+  if (rec.type === "assistant") {
+    return true;
+  }
+  if (
+    rec.type === "user" &&
+    rec.isMeta !== true &&
+    rec.isCompactSummary !== true
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Stateful line-by-line normalizer for a Claude Code session JSONL file.
  */
@@ -965,6 +1003,11 @@ export class ClaudeTranscriptNormalizer {
   private nativeId: string;
   private title = "";
   private customTitle = "";
+  private forkedFrom?: string;
+  private forkSafeMode?: string;
+  private forkExplicitMode?: string;
+  private forkCwdIdentity?: AuthorizedCwdIdentity;
+  private hasPostForkTurnFlag = false;
   private config: SessionConfig = {};
   private cwd = "";
   private source = "cli";
@@ -1041,6 +1084,30 @@ export class ClaudeTranscriptNormalizer {
       if (ct) {
         this.customTitle = truncateTitle(ct);
       }
+      const ff = asString(rec.forkedFrom);
+      if (ff && /^claude:[A-Za-z0-9._-]+$/.test(ff)) {
+        this.forkedFrom = ff;
+      }
+      const sm = asString(rec.podiumForkSafeMode);
+      if (sm && CLAUDE_VALID_PERMISSION_MODES.has(sm)) {
+        this.forkSafeMode = sm;
+        this.hasPostForkTurnFlag = false;
+      }
+      const cid = parseSerializedCwdIdentity(
+        rec.podiumForkCwdIdentity,
+        this.cwd || undefined,
+      );
+      if (cid) {
+        this.forkCwdIdentity = cid;
+      }
+      return [];
+    }
+
+    if (type === "podium-fork-config") {
+      const em = asString(rec.podiumForkExplicitMode);
+      if (em && CLAUDE_VALID_PERMISSION_MODES.has(em)) {
+        this.forkExplicitMode = em;
+      }
       return [];
     }
 
@@ -1062,14 +1129,40 @@ export class ClaudeTranscriptNormalizer {
     }
 
     if (type === "user") {
+      if (this.forkSafeMode && isQualifyingClaudeTurnRecord(rec)) {
+        this.hasPostForkTurnFlag = true;
+      }
       return this.handleUserRecord(rec, ts);
     }
 
     if (type === "assistant") {
+      if (this.forkSafeMode && isQualifyingClaudeTurnRecord(rec)) {
+        this.hasPostForkTurnFlag = true;
+      }
       return this.handleAssistantRecord(rec, ts);
     }
 
     return [];
+  }
+
+  get forkMetadata(): {
+    forkedFrom?: string;
+    forkSafeMode?: string;
+    forkExplicitMode?: string;
+    forkCwdIdentity?: AuthorizedCwdIdentity;
+    hasPostForkTurn: boolean;
+  } {
+    return {
+      ...(this.forkedFrom ? { forkedFrom: this.forkedFrom } : {}),
+      ...(this.forkSafeMode ? { forkSafeMode: this.forkSafeMode } : {}),
+      ...(this.forkExplicitMode
+        ? { forkExplicitMode: this.forkExplicitMode }
+        : {}),
+      ...(this.forkCwdIdentity
+        ? { forkCwdIdentity: this.forkCwdIdentity }
+        : {}),
+      hasPostForkTurn: this.hasPostForkTurnFlag,
+    };
   }
 
   buildSession(
@@ -1085,7 +1178,14 @@ export class ClaudeTranscriptNormalizer {
       mtimeMs,
       nowMs,
     );
-    const sessionConfig = mergeConfigValues(this.config);
+    const effectiveForkMode =
+      this.forkSafeMode && !this.hasPostForkTurnFlag
+        ? (this.forkExplicitMode ?? this.forkSafeMode)
+        : undefined;
+    const sessionConfig = mergeConfigValues(
+      this.config,
+      effectiveForkMode ? { permissionMode: effectiveForkMode } : undefined,
+    );
     return {
       id: makeSessionId("claude", this.nativeId),
       agentId: "claude",
@@ -1097,6 +1197,7 @@ export class ClaudeTranscriptNormalizer {
       status,
       capabilities: { ...READ_ONLY_CLAUDE_CAPABILITIES },
       ...(sessionConfig ? { config: sessionConfig } : {}),
+      ...(this.forkedFrom ? { forkedFrom: this.forkedFrom } : {}),
       createdAt: this.createdAt,
       updatedAt: updatedIso,
     };
@@ -1272,6 +1373,11 @@ interface ScannedClaudeMetadata {
   createdAt: string;
   lastTurnSignal?: "running" | "idle";
   config?: SessionConfig;
+  forkedFrom?: string;
+  forkSafeMode?: string;
+  forkExplicitMode?: string;
+  forkCwdIdentity?: AuthorizedCwdIdentity;
+  hasPostForkTurn: boolean;
 }
 
 function nativeIdFromFilename(filePath: string): string {
@@ -1298,10 +1404,18 @@ async function scanClaudeSessionMetadata(
     source: "cli",
     createdAt: fallbackIso,
     lastTurnSignal: undefined,
+    hasPostForkTurn: false,
   };
   let headConfig: SessionConfig | undefined;
   let customTitle = "";
   let tailCustomTitle = "";
+  let headForkedFrom: string | undefined;
+  let headForkSafeMode: string | undefined;
+  let headForkExplicitMode: string | undefined;
+  let headForkCwdIdentity: AuthorizedCwdIdentity | undefined;
+  let headHasPostForkTurn = false;
+  let tailFoundForkSafeMode = false;
+  let sawPostForkTurnInTail = false;
   let gotCreatedAt = false;
   let gotSource = false;
 
@@ -1310,6 +1424,7 @@ async function scanClaudeSessionMetadata(
     // 1. Streaming head scan in 64 KB chunks up to 512 KB.
     let offset = 0;
     let carry = "";
+    const headDecoder = new StringDecoder("utf8");
     const maxHead = Math.min(stat.size, HEAD_SCAN_MAX_BYTES);
 
     while (offset < maxHead) {
@@ -1320,7 +1435,10 @@ async function scanClaudeSessionMetadata(
         break;
       }
       offset += bytesRead;
-      carry += buf.toString("utf8", 0, bytesRead);
+      carry += headDecoder.write(buf.subarray(0, bytesRead));
+      if (offset >= stat.size) {
+        carry += headDecoder.end();
+      }
       const lines = carry.split("\n");
       carry = offset < stat.size ? (lines.pop() ?? "") : "";
 
@@ -1368,6 +1486,31 @@ async function scanClaudeSessionMetadata(
           if (ct) {
             customTitle = truncateTitle(ct);
           }
+          const ff = asString(rec.forkedFrom);
+          if (ff && /^claude:[A-Za-z0-9._-]+$/.test(ff)) {
+            headForkedFrom = ff;
+          }
+          const sm = asString(rec.podiumForkSafeMode);
+          if (sm && CLAUDE_VALID_PERMISSION_MODES.has(sm)) {
+            headForkSafeMode = sm;
+            headHasPostForkTurn = false;
+          }
+          const cid = parseSerializedCwdIdentity(
+            rec.podiumForkCwdIdentity,
+            meta.cwd || undefined,
+          );
+          if (cid) {
+            headForkCwdIdentity = cid;
+          }
+        }
+        if (rec.type === "podium-fork-config") {
+          const em = asString(rec.podiumForkExplicitMode);
+          if (em && CLAUDE_VALID_PERMISSION_MODES.has(em)) {
+            headForkExplicitMode = em;
+          }
+        }
+        if (headForkSafeMode && isQualifyingClaudeTurnRecord(rec)) {
+          headHasPostForkTurn = true;
         }
         if (
           !meta.title &&
@@ -1443,11 +1586,41 @@ async function scanClaudeSessionMetadata(
         if (recConfig.model || recConfig.effort || recConfig.permissionMode) {
           meta.config = mergeConfigValues(recConfig, meta.config);
         }
-        if (!tailCustomTitle && rec.type === "custom-title") {
+        if (rec.type === "podium-fork-config" && !meta.forkExplicitMode) {
+          const em = asString(rec.podiumForkExplicitMode);
+          if (em && CLAUDE_VALID_PERMISSION_MODES.has(em)) {
+            meta.forkExplicitMode = em;
+          }
+        }
+        if (rec.type === "custom-title") {
           const ct = asString(rec.customTitle)?.trim();
-          if (ct) {
+          if (ct && !tailCustomTitle) {
             tailCustomTitle = truncateTitle(ct);
           }
+          const ff = asString(rec.forkedFrom);
+          if (ff && /^claude:[A-Za-z0-9._-]+$/.test(ff) && !meta.forkedFrom) {
+            meta.forkedFrom = ff;
+          }
+          const sm = asString(rec.podiumForkSafeMode);
+          if (
+            sm &&
+            CLAUDE_VALID_PERMISSION_MODES.has(sm) &&
+            !tailFoundForkSafeMode
+          ) {
+            tailFoundForkSafeMode = true;
+            meta.forkSafeMode = sm;
+            meta.hasPostForkTurn = sawPostForkTurnInTail;
+          }
+          const cid = parseSerializedCwdIdentity(
+            rec.podiumForkCwdIdentity,
+            meta.cwd || undefined,
+          );
+          if (cid && !meta.forkCwdIdentity) {
+            meta.forkCwdIdentity = cid;
+          }
+        }
+        if (!tailFoundForkSafeMode && isQualifyingClaudeTurnRecord(rec)) {
+          sawPostForkTurnInTail = true;
         }
         if (meta.lastTurnSignal === undefined) {
           if (rec.type === "system" && rec.subtype === "turn_duration") {
@@ -1474,6 +1647,8 @@ async function scanClaudeSessionMetadata(
         }
         if (
           tailCustomTitle &&
+          meta.forkedFrom &&
+          tailFoundForkSafeMode &&
           meta.lastTurnSignal !== undefined &&
           meta.config?.model &&
           meta.config?.effort &&
@@ -1484,16 +1659,29 @@ async function scanClaudeSessionMetadata(
       }
     }
 
-    // 3. If the session exceeds the tail window and no custom-title was found
-    // in the tail, scan backwards in 256 KiB chunks (up to 4 MiB) using raw
-    // Buffer carries so records crossing chunk/tail boundaries or containing
-    // multibyte UTF-8 titles are decoded losslessly without unbounded I/O.
-    if (!tailCustomTitle && stat.size > TAIL_SCAN_BYTES) {
+    // 3. If the session exceeds the tail window and custom-title or fork metadata
+    // was not found in the tail, scan backwards in 256 KiB chunks (up to 4 MiB).
+    let sawPostForkTurnBeforeMarker = sawPostForkTurnInTail;
+    if (
+      (!tailCustomTitle || !meta.forkedFrom || !tailFoundForkSafeMode) &&
+      stat.size > TAIL_SCAN_BYTES
+    ) {
       const scanFloor = Math.max(0, stat.size - REVERSE_TITLE_SCAN_MAX_BYTES);
       let chunkEnd = stat.size - TAIL_SCAN_BYTES;
       let trailingCarryBuf: Buffer = tailLeadingBytes;
       const markerBuf = Buffer.from('"custom-title"', "utf8");
-      while (chunkEnd > scanFloor && !tailCustomTitle) {
+      const forkCfgMarkerBuf = Buffer.from('"podium-fork-config"', "utf8");
+      const userMarkerBuf = Buffer.from('"type":"user"', "utf8");
+      const assistantMarkerBuf = Buffer.from('"type":"assistant"', "utf8");
+      const userSpacedMarkerBuf = Buffer.from('"type": "user"', "utf8");
+      const assistantSpacedMarkerBuf = Buffer.from(
+        '"type": "assistant"',
+        "utf8",
+      );
+      while (
+        chunkEnd > scanFloor &&
+        (!tailCustomTitle || !meta.forkedFrom || !tailFoundForkSafeMode)
+      ) {
         const chunkStart = Math.max(
           scanFloor,
           chunkEnd - REVERSE_TITLE_SCAN_CHUNK_BYTES,
@@ -1529,25 +1717,73 @@ async function scanClaudeSessionMetadata(
         }
 
         const completeBuf = combined.subarray(completeStart);
-        if (completeBuf.length > 0 && completeBuf.includes(markerBuf)) {
+        const hasTitleOrForkCfg =
+          completeBuf.length > 0 &&
+          (completeBuf.includes(markerBuf) ||
+            completeBuf.includes(forkCfgMarkerBuf));
+        const mayHaveTurnRecord =
+          !tailFoundForkSafeMode &&
+          !sawPostForkTurnBeforeMarker &&
+          completeBuf.length > 0 &&
+          (completeBuf.includes(userMarkerBuf) ||
+            completeBuf.includes(assistantMarkerBuf) ||
+            completeBuf.includes(userSpacedMarkerBuf) ||
+            completeBuf.includes(assistantSpacedMarkerBuf));
+        if (hasTitleOrForkCfg || mayHaveTurnRecord) {
           const lines = completeBuf.toString("utf8").split("\n");
           for (let i = lines.length - 1; i >= 0; i--) {
             const trimmed = lines[i].trim();
-            if (!trimmed || !trimmed.includes('"custom-title"')) {
+            if (!trimmed) {
               continue;
             }
             try {
               const rec = asRecord(JSON.parse(trimmed));
-              if (
-                rec &&
-                rec.isSidechain !== true &&
-                rec.type === "custom-title"
-              ) {
-                const ct = asString(rec.customTitle)?.trim();
-                if (ct) {
-                  tailCustomTitle = truncateTitle(ct);
-                  break;
+              if (!rec || rec.isSidechain === true) {
+                continue;
+              }
+              if (rec.type === "podium-fork-config" && !meta.forkExplicitMode) {
+                const em = asString(rec.podiumForkExplicitMode);
+                if (em && CLAUDE_VALID_PERMISSION_MODES.has(em)) {
+                  meta.forkExplicitMode = em;
                 }
+              } else if (rec.type === "custom-title") {
+                const ct = asString(rec.customTitle)?.trim();
+                if (ct && !tailCustomTitle) {
+                  tailCustomTitle = truncateTitle(ct);
+                }
+                const ff = asString(rec.forkedFrom);
+                if (
+                  ff &&
+                  /^claude:[A-Za-z0-9._-]+$/.test(ff) &&
+                  !meta.forkedFrom
+                ) {
+                  meta.forkedFrom = ff;
+                }
+                const sm = asString(rec.podiumForkSafeMode);
+                if (
+                  sm &&
+                  CLAUDE_VALID_PERMISSION_MODES.has(sm) &&
+                  !tailFoundForkSafeMode
+                ) {
+                  tailFoundForkSafeMode = true;
+                  meta.forkSafeMode = sm;
+                  meta.hasPostForkTurn = sawPostForkTurnBeforeMarker;
+                }
+                const cid = parseSerializedCwdIdentity(
+                  rec.podiumForkCwdIdentity,
+                  meta.cwd || undefined,
+                );
+                if (cid && !meta.forkCwdIdentity) {
+                  meta.forkCwdIdentity = cid;
+                }
+              } else if (
+                !tailFoundForkSafeMode &&
+                isQualifyingClaudeTurnRecord(rec)
+              ) {
+                sawPostForkTurnBeforeMarker = true;
+              }
+              if (tailCustomTitle && meta.forkedFrom && tailFoundForkSafeMode) {
+                break;
               }
             } catch {
               // Ignore malformed JSONL line.
@@ -1557,12 +1793,35 @@ async function scanClaudeSessionMetadata(
         chunkEnd = chunkStart;
       }
     }
+
+    // Reconcile head-only discoveries (only when tail/reverse scan did not find them).
+    if (!meta.forkedFrom && headForkedFrom) {
+      meta.forkedFrom = headForkedFrom;
+    }
+    if (!meta.forkExplicitMode && headForkExplicitMode) {
+      meta.forkExplicitMode = headForkExplicitMode;
+    }
+    if (!meta.forkCwdIdentity && headForkCwdIdentity) {
+      meta.forkCwdIdentity = headForkCwdIdentity;
+    }
+    if (!tailFoundForkSafeMode && headForkSafeMode) {
+      meta.forkSafeMode = headForkSafeMode;
+      // Keep the pre-turn guard active unless a qualifying post-marker turn was
+      // positively identified in parsed records (never infer from file size alone).
+      meta.hasPostForkTurn = headHasPostForkTurn || sawPostForkTurnBeforeMarker;
+    }
   } finally {
     await handle.close();
   }
 
   if (headConfig) {
     meta.config = mergeConfigValues(headConfig, meta.config);
+  }
+  if (meta.forkSafeMode && !meta.hasPostForkTurn) {
+    const effectiveForkMode = meta.forkExplicitMode ?? meta.forkSafeMode;
+    meta.config = mergeConfigValues(meta.config, {
+      permissionMode: effectiveForkMode,
+    });
   }
   if (tailCustomTitle || customTitle) {
     meta.title = tailCustomTitle || customTitle;
@@ -1664,6 +1923,7 @@ export class ClaudeDriver implements AgentDriver {
   /** Tracks whether the local Claude CLI rejected `--allow-dangerously-skip-permissions` (e.g. root outside sandbox). */
   private allowBypassFlagUnsupported = false;
   private cliAvailable: boolean | undefined;
+  private canonicalCrossOsCache?: { home: string; crossOs: boolean };
   private disposed = false;
 
   private watching = false;
@@ -1930,7 +2190,7 @@ export class ClaudeDriver implements AgentDriver {
           reason: hasHookPending ? ATTACHED_LOCK_REASON : BUSY_LOCK_REASON,
         }
       : undefined;
-    const crossOsMount = this.isCrossOsMount();
+    const crossOsMount = this.isCrossOsMountCached();
 
     const controlMode: SessionControlMode = runtime
       ? "managed"
@@ -1954,9 +2214,16 @@ export class ClaudeDriver implements AgentDriver {
       status = "waiting_approval";
     }
 
+    const canForkBase = this.cliAvailable !== false && !crossOsMount;
+    const canFork =
+      canForkBase && this.hasPersistedHistoryForFork(base.nativeId);
+
     let capabilities: AgentCapabilities;
     if (hasHookPending) {
-      capabilities = { ...ATTACHED_CLAUDE_CAPABILITIES };
+      capabilities = {
+        ...ATTACHED_CLAUDE_CAPABILITIES,
+        forkSession: canFork,
+      };
     } else if (this.cliAvailable === false || crossOsMount) {
       capabilities = { ...READ_ONLY_CLAUDE_CAPABILITIES };
     } else if (runtime) {
@@ -1965,21 +2232,29 @@ export class ClaudeDriver implements AgentDriver {
         // is still running or awaiting approval even when an external owner appears.
         capabilities = {
           ...READ_ONLY_CLAUDE_CAPABILITIES,
+          forkSession: canFork,
           interruptTurn: runtime.status === "running",
           approveInteraction: pending.length > 0,
         };
       } else {
         capabilities = {
           ...MANAGED_CLAUDE_CAPABILITIES,
+          forkSession: canFork,
           renameSession: runtime.status !== "running" && pending.length === 0,
           configureSession:
             runtime.status !== "running" && pending.length === 0,
         };
       }
     } else if (lock?.state === "busy") {
-      capabilities = { ...READ_ONLY_CLAUDE_CAPABILITIES };
+      capabilities = {
+        ...READ_ONLY_CLAUDE_CAPABILITIES,
+        forkSession: canFork,
+      };
     } else {
-      capabilities = { ...DISCOVERED_CLAUDE_CAPABILITIES };
+      capabilities = {
+        ...DISCOVERED_CLAUDE_CAPABILITIES,
+        forkSession: canFork,
+      };
     }
 
     // Strip any transient decorated fields from `base` so cleared locks/interactions
@@ -2127,7 +2402,7 @@ export class ClaudeDriver implements AgentDriver {
       ? this.getCliVersionCached(Boolean(options?.refresh))
       : Promise.resolve(undefined);
 
-    const crossOsMount = this.isCrossOsMount();
+    const crossOsMount = await this.isCrossOsMountCanonical();
 
     let homeExists = false;
     try {
@@ -2191,14 +2466,17 @@ export class ClaudeDriver implements AgentDriver {
       sessionCount,
       ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities: canControl
-        ? { ...DISCOVERED_CLAUDE_CAPABILITIES }
+        ? { ...DISCOVERED_CLAUDE_CAPABILITIES, forkSession: true }
         : { ...READ_ONLY_CLAUDE_CAPABILITIES },
       warnings,
     };
   }
 
   async listSessions(limit = DEFAULT_LIST_LIMIT): Promise<UnifiedSession[]> {
-    await this.ensureCliAvailable();
+    await Promise.all([
+      this.ensureCliAvailable(),
+      this.isCrossOsMountCanonical(),
+    ]);
     const boundedLimit = Math.max(1, Math.min(limit, 500));
     const [candidates, owners] = await Promise.all([
       this.collectRecentSessionFiles(boundedLimit, { refreshAllMtimes: true }),
@@ -2268,7 +2546,10 @@ export class ClaudeDriver implements AgentDriver {
   }
 
   async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
-    await this.ensureCliAvailable();
+    await Promise.all([
+      this.ensureCliAvailable(),
+      this.isCrossOsMountCanonical(),
+    ]);
     const owners = await this.scanExternalSessionOwners();
 
     const active = this.activeTails.get(nativeId);
@@ -2490,6 +2771,605 @@ export class ClaudeDriver implements AgentDriver {
     }
   }
 
+  private hasPersistedHistoryForFork(nativeId: string): boolean {
+    const active = this.activeTails.get(nativeId);
+    if (active && active.lastSize > 0) {
+      return true;
+    }
+    const filePath = this.idToPath.get(nativeId);
+    if (!filePath) {
+      return false;
+    }
+    const cached = this.metaCache.get(filePath);
+    if (cached) {
+      return cached.size > 0;
+    }
+    return true;
+  }
+
+  private async isCrossOsMountCanonical(): Promise<boolean> {
+    const home = this.getClaudeHome();
+    const crossOs = await isCrossOsStorageHome(home, this.platform);
+    this.canonicalCrossOsCache = { home, crossOs };
+    return crossOs;
+  }
+
+  private isCrossOsMountCached(): boolean {
+    const home = this.getClaudeHome();
+    if (this.canonicalCrossOsCache?.home === home) {
+      return this.canonicalCrossOsCache.crossOs;
+    }
+    return this.isCrossOsMount();
+  }
+
+  private async appendJsonlRecordSafely(
+    filePath: string,
+    recordLine: string,
+  ): Promise<void> {
+    if (!(await this.isRegularFileWithinProjectsRoot(filePath))) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    let prefix = "";
+    let expectedIno: number;
+    let expectedDev: number;
+    let readHandle: fsPromises.FileHandle;
+    try {
+      readHandle = await fsPromises.open(
+        filePath,
+        fs.constants.O_RDONLY | O_NOFOLLOW_FLAG,
+      );
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ELOOP" || code === "ENOENT") {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw error;
+    }
+    try {
+      const rStat = await readHandle.stat();
+      if (!rStat.isFile()) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      expectedIno = rStat.ino;
+      expectedDev = rStat.dev;
+      if (rStat.size > 0) {
+        const lastByte = Buffer.allocUnsafe(1);
+        const { bytesRead } = await readHandle.read(
+          lastByte,
+          0,
+          1,
+          rStat.size - 1,
+        );
+        if (bytesRead === 1 && lastByte[0] !== 0x0a) {
+          prefix = "\n";
+        }
+      }
+    } finally {
+      await readHandle.close();
+    }
+
+    if (!(await this.isRegularFileWithinProjectsRoot(filePath))) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    let appendHandle: fsPromises.FileHandle;
+    try {
+      appendHandle = await fsPromises.open(
+        filePath,
+        fs.constants.O_WRONLY | fs.constants.O_APPEND | O_NOFOLLOW_FLAG,
+      );
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ELOOP" || code === "ENOENT") {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw error;
+    }
+    try {
+      const wStat = await appendHandle.stat();
+      if (
+        !wStat.isFile() ||
+        wStat.ino !== expectedIno ||
+        wStat.dev !== expectedDev
+      ) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      const payload = Buffer.from(`${prefix}${recordLine}`, "utf8");
+      let offset = 0;
+      while (offset < payload.length) {
+        const { bytesWritten } = await appendHandle.write(
+          payload,
+          offset,
+          payload.length - offset,
+        );
+        if (bytesWritten <= 0) {
+          throw new Error("Short write while appending JSONL record");
+        }
+        offset += bytesWritten;
+      }
+    } finally {
+      await appendHandle.close();
+    }
+  }
+
+  async forkSession(
+    nativeId: string,
+    input: DriverForkSessionInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+      );
+    }
+    if (!this.isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (await this.isCrossOsMountCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    const verifiedCwd = await verifyAuthorizedDirectoryIdentity(
+      input.canonicalCwd,
+      input.cwdIdentity,
+      {
+        platform: this.platform,
+        homedir: this.getHomedirFn,
+      },
+    );
+    const cwd = verifiedCwd.canonicalPath;
+
+    // Enforce Claude workspace trust identically to createSession.
+    const profile = await this.resolveClaudeProfile();
+    const trustedByClaudeConfig = await this.isClaudeProjectTrustedInFile(
+      profile.trustFilePath,
+      cwd,
+    );
+    const trustedByVsCode = trustedByClaudeConfig
+      ? true
+      : Boolean(await this.isTrustedWorkspacePathFn?.(cwd));
+    if (!trustedByClaudeConfig && !trustedByVsCode) {
+      throw new AgentControlError(
+        "workspace_forbidden",
+        "Claude Code requires a trusted workspace before forking a session. Open and trust this folder in VS Code or run 'claude' once in that directory.",
+      );
+    }
+
+    const sourcePath = await this.resolveFilePath(nativeId);
+    if (!sourcePath) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session has no persisted transcript on disk yet",
+      );
+    }
+
+    const configuredProjectsRoot = this.getProjectsRoot();
+    let canonicalProjectsRoot: string;
+    try {
+      canonicalProjectsRoot = await fsPromises.realpath(configuredProjectsRoot);
+    } catch {
+      throw new AgentControlError(
+        "unsupported",
+        "Claude projects directory is not accessible",
+      );
+    }
+    const mappedSourcePath = mapDescendantToCanonicalRoot(
+      configuredProjectsRoot,
+      canonicalProjectsRoot,
+      sourcePath,
+      this.platform,
+    );
+    const projectDir = path.dirname(mappedSourcePath);
+    const projectDirIdentity = await assertSafeDescendantDir(
+      canonicalProjectsRoot,
+      projectDir,
+      this.platform,
+    );
+
+    const indexedSource = await this.indexFileMetadata(sourcePath);
+    const sourceTitle = indexedSource?.session.title;
+
+    const opened = await openSafeRegularFile(
+      mappedSourcePath,
+      FORK_SOURCE_MAX_BYTES,
+    );
+    if (opened.size === 0) {
+      await opened.fh.close().catch(() => undefined);
+      throw new AgentControlError(
+        "unsupported",
+        "Session has no persisted transcript on disk yet",
+      );
+    }
+
+    const forkedNativeId = randomUUID();
+    const forkedTitle = deriveForkTitle(sourceTitle, input.title);
+    const serializedIdentity: SerializedCwdIdentity =
+      serializeCwdIdentity(verifiedCwd);
+
+    const tmpPath = path.join(
+      projectDir,
+      `.fork-${forkedNativeId}.${process.pid}.tmp`,
+    );
+    const targetPath = path.join(projectDir, `${forkedNativeId}.jsonl`);
+
+    // True streaming clone with UTF-8 `StringDecoder` and O(1) memory:
+    // write rewritten records incrementally into `tmpPath`, track byte offsets of
+    // any trailing unresolved `tool_use` turn, and `ftruncate` only if the
+    // transcript *ends* with an unresolved `tool_use` turn.
+    let writeHandle: fsPromises.FileHandle | undefined;
+    let stagingId: { dev: bigint; ino: bigint } | undefined;
+    let published = false;
+    try {
+      await reverifyDirIdentity(
+        canonicalProjectsRoot,
+        projectDir,
+        projectDirIdentity,
+        this.platform,
+      );
+      writeHandle = await fsPromises.open(
+        tmpPath,
+        fs.constants.O_CREAT |
+          fs.constants.O_EXCL |
+          fs.constants.O_WRONLY |
+          O_NOFOLLOW_FLAG,
+        0o600,
+      );
+      const createdStat = await writeHandle.stat({ bigint: true });
+      stagingId = { dev: createdStat.dev, ino: createdStat.ino };
+      if (this.platform !== "win32") {
+        await writeHandle.chmod(0o600);
+      }
+
+      const chunkSize = 64 * 1024;
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, opened.size));
+      const decoder = new StringDecoder("utf8");
+      let readOffset = 0;
+      let carry = "";
+      let lineNumber = 0;
+      let bytesWritten = 0;
+      let safeMessageCount = 0;
+      let trailingPendingToolUses: Set<string> | undefined;
+      let trailingCutoffOffset: number | undefined;
+      let safeMessageCountAtCutoff = 0;
+
+      const writeLine = async (line: string): Promise<number> => {
+        const payload = Buffer.from(line, "utf8");
+        let off = 0;
+        while (off < payload.length) {
+          const res = await writeHandle!.write(
+            payload,
+            off,
+            payload.length - off,
+          );
+          if (res.bytesWritten <= 0) {
+            throw new Error("Short write while cloning Claude session");
+          }
+          off += res.bytesWritten;
+        }
+        bytesWritten += payload.length;
+        return payload.length;
+      };
+
+      const processLine = async (
+        rawLine: string,
+        isFinalPartial: boolean,
+      ): Promise<void> => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+          return;
+        }
+        lineNumber += 1;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          if (isFinalPartial) {
+            return;
+          }
+          throw new AgentControlError(
+            "unsupported",
+            `Cannot fork Claude session: corrupt JSONL record at line ${lineNumber}`,
+          );
+        }
+        const rec = asRecord(parsed);
+        if (!rec) {
+          if (isFinalPartial) {
+            return;
+          }
+          throw new AgentControlError(
+            "unsupported",
+            `Cannot fork Claude session: invalid JSONL object at line ${lineNumber}`,
+          );
+        }
+        const type = asString(rec.type) ?? "";
+        if (
+          type === "custom-title" ||
+          type === "agent-name" ||
+          type === "podium-fork-config"
+        ) {
+          return;
+        }
+
+        const recordStartOffset = bytesWritten;
+        const toolUseIds: string[] = [];
+        const toolResultIds: string[] = [];
+        let hasUserText = false;
+        if (rec.isSidechain !== true) {
+          const msg = asRecord(rec.message);
+          const content = msg?.content;
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              const b = asRecord(block);
+              if (!b) {
+                continue;
+              }
+              if (type === "assistant" && b.type === "tool_use") {
+                const id = asString(b.id);
+                if (id) {
+                  toolUseIds.push(id);
+                }
+              } else if (type === "user" && b.type === "tool_result") {
+                const id = asString(b.tool_use_id);
+                if (id) {
+                  toolResultIds.push(id);
+                }
+              } else if (type === "user" && b.type === "text") {
+                if (asString(b.text)?.trim()) {
+                  hasUserText = true;
+                }
+              }
+            }
+          } else if (type === "user" && typeof content === "string") {
+            if (content.trim().length > 0) {
+              hasUserText = true;
+            }
+          }
+
+          if (type === "assistant" && toolUseIds.length > 0) {
+            if (!trailingPendingToolUses) {
+              trailingPendingToolUses = new Set<string>();
+              trailingCutoffOffset = recordStartOffset;
+              safeMessageCountAtCutoff = safeMessageCount;
+            }
+            for (const id of toolUseIds) {
+              trailingPendingToolUses.add(id);
+            }
+          } else if (type === "user" && toolResultIds.length > 0) {
+            if (trailingPendingToolUses) {
+              for (const id of toolResultIds) {
+                trailingPendingToolUses.delete(id);
+              }
+              if (trailingPendingToolUses.size === 0) {
+                trailingPendingToolUses = undefined;
+                trailingCutoffOffset = undefined;
+              }
+            }
+          } else if (
+            type === "user" &&
+            hasUserText &&
+            rec.isMeta !== true &&
+            rec.isCompactSummary !== true
+          ) {
+            // A subsequent qualifying user turn supersedes any earlier interrupted
+            // tool_use; never clear on same-turn assistant text lines.
+            trailingPendingToolUses = undefined;
+            trailingCutoffOffset = undefined;
+          }
+        }
+
+        const cloned: Record<string, unknown> = { ...rec };
+        if (typeof cloned.sessionId === "string") {
+          cloned.sessionId = forkedNativeId;
+        }
+        if (typeof cloned.cwd === "string") {
+          cloned.cwd = cwd;
+        }
+        if (typeof cloned.permissionMode === "string") {
+          cloned.permissionMode = "default";
+        }
+        await writeLine(`${JSON.stringify(cloned)}\n`);
+
+        if (
+          (type === "user" || type === "assistant") &&
+          rec.isSidechain !== true
+        ) {
+          safeMessageCount += 1;
+        }
+      };
+
+      while (readOffset < opened.size) {
+        const toRead = Math.min(buf.length, opened.size - readOffset);
+        const { bytesRead } = await opened.fh.read(buf, 0, toRead, readOffset);
+        if (bytesRead <= 0) {
+          break;
+        }
+        readOffset += bytesRead;
+        carry += decoder.write(buf.subarray(0, bytesRead));
+        const lines = carry.split("\n");
+        carry = lines.pop() ?? "";
+        for (const line of lines) {
+          await processLine(line, false);
+        }
+      }
+      carry += decoder.end();
+      if (carry.trim().length > 0) {
+        // Incomplete trailing line (no newline at snapshot boundary): parse if valid JSON, drop silently if partial.
+        await processLine(carry, true);
+      }
+
+      if (
+        trailingPendingToolUses &&
+        trailingPendingToolUses.size > 0 &&
+        trailingCutoffOffset !== undefined
+      ) {
+        await writeHandle.truncate(trailingCutoffOffset);
+        bytesWritten = trailingCutoffOffset;
+        safeMessageCount = safeMessageCountAtCutoff;
+      }
+
+      if (safeMessageCount <= 0) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session has no complete resumable conversation history to fork",
+        );
+      }
+
+      const customTitleRecord = {
+        type: "custom-title",
+        customTitle: forkedTitle,
+        sessionId: forkedNativeId,
+        forkedFrom: makeSessionId("claude", nativeId),
+        podiumForkSafeMode: "default",
+        podiumForkCwdIdentity: serializedIdentity,
+      };
+      const tailPayload = Buffer.from(
+        `${JSON.stringify(customTitleRecord)}\n`,
+        "utf8",
+      );
+      let tailOff = 0;
+      while (tailOff < tailPayload.length) {
+        const res = await writeHandle.write(
+          tailPayload,
+          tailOff,
+          tailPayload.length - tailOff,
+          bytesWritten + tailOff,
+        );
+        if (res.bytesWritten <= 0) {
+          throw new Error("Short write while appending fork metadata");
+        }
+        tailOff += res.bytesWritten;
+      }
+
+      await writeHandle.sync();
+      await writeHandle.close();
+      writeHandle = undefined;
+
+      await reverifyDirIdentity(
+        canonicalProjectsRoot,
+        projectDir,
+        projectDirIdentity,
+        this.platform,
+      );
+      const preRenameStat = await fsPromises.lstat(tmpPath, { bigint: true });
+      if (
+        preRenameStat.isSymbolicLink() ||
+        !preRenameStat.isFile() ||
+        (stagingId.ino !== 0n &&
+          preRenameStat.ino !== 0n &&
+          (preRenameStat.dev !== stagingId.dev ||
+            preRenameStat.ino !== stagingId.ino))
+      ) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Forked Claude staging file changed unexpectedly before publication",
+        );
+      }
+      await fsPromises.rename(tmpPath, targetPath);
+      published = true;
+    } catch (err) {
+      await writeHandle?.close().catch(() => undefined);
+      if (stagingId && !published) {
+        try {
+          await reverifyDirIdentity(
+            canonicalProjectsRoot,
+            projectDir,
+            projectDirIdentity,
+            this.platform,
+          );
+          await unlinkOwnedStagingFile(tmpPath, stagingId);
+        } catch {
+          // Never unlink if parent directory or staging inode changed.
+        }
+      }
+      if (err instanceof AgentControlError) {
+        throw err;
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to write forked Claude session: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      await opened.fh.close().catch(() => undefined);
+    }
+
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId("claude", forkedNativeId),
+        },
+      );
+    }
+
+    this.projectDirCache.delete(projectDir);
+    if (this.watching) {
+      this.ensureDirWatched(projectDir);
+    }
+    this.pendingConfigOverrides.set(forkedNativeId, {
+      permissionMode: "default",
+    });
+
+    let indexedFork: IndexedFile | undefined;
+    try {
+      indexedFork = await this.indexFileMetadata(targetPath);
+    } catch (err) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Unable to index forked Claude session: ${err instanceof Error ? err.message : String(err)}`,
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId("claude", forkedNativeId),
+        },
+      );
+    }
+    if (!indexedFork) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Unable to index forked Claude session",
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId("claude", forkedNativeId),
+        },
+      );
+    }
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId("claude", forkedNativeId),
+        },
+      );
+    }
+    const decorated = this.decorateSession(
+      indexedFork.session,
+      indexedFork.lastTurnSignal,
+      indexedFork.mtimeMs,
+      undefined,
+    );
+    this.lastEmittedState.set(forkedNativeId, {
+      title: decorated.title,
+      status: decorated.status,
+      lockState: decorated.lockState,
+      controlMode: decorated.controlMode,
+      pendingCount: decorated.pendingInteractions?.length ?? 0,
+      configKey: this.formatConfigKey(decorated.config),
+    });
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: decorated.id,
+      session: decorated,
+    });
+    return decorated;
+  }
+
   async createSession(
     input: Omit<CreateSessionInput, "agentId" | "clientRequestId">,
   ): Promise<CreateSessionResult> {
@@ -2499,7 +3379,7 @@ export class ClaudeDriver implements AgentDriver {
         "Claude driver has been disposed",
       );
     }
-    if (this.isCrossOsMount()) {
+    if (await this.isCrossOsMountCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     const available = await this.ensureCliAvailable();
@@ -2839,13 +3719,16 @@ export class ClaudeDriver implements AgentDriver {
       );
     }
 
-    if (this.isCrossOsMount()) {
-      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
-    }
-
+    // Capture in-flight config updates synchronously BEFORE any await so a
+    // concurrent permission downgrade that rejects during the home check
+    // cannot be missed.
     const pendingConfigsOnEntry = Array.from(
       this.activeConfigUpdates.get(nativeId) ?? [],
     );
+
+    if (await this.isCrossOsMountCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
 
     const available = await this.ensureCliAvailable();
     if (!available) {
@@ -3205,7 +4088,7 @@ export class ClaudeDriver implements AgentDriver {
         `Session title must be ${MAX_TITLE_LENGTH} characters or fewer`,
       );
     }
-    if (this.isCrossOsMount()) {
+    if (await this.isCrossOsMountCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     const available = await this.ensureCliAvailable();
@@ -3298,10 +4181,16 @@ export class ClaudeDriver implements AgentDriver {
     // Re-check runtime/hook state after all async awaits before opening/appending.
     this.assertSafeForRename(nativeId);
 
+    // Preserve fork lineage when renaming a forked session so reverse scanning
+    // always discovers `forkedFrom` even on large post-rename files.
+    const existingIndexed = await this.indexFileMetadata(filePath);
     const record = `${JSON.stringify({
       type: "custom-title",
       customTitle: title,
       sessionId: nativeId,
+      ...(existingIndexed?.forkedFrom
+        ? { forkedFrom: existingIndexed.forkedFrom }
+        : {}),
     })}\n`;
 
     const noFollow = fs.constants.O_NOFOLLOW ?? 0;
@@ -4075,6 +4964,7 @@ export class ClaudeDriver implements AgentDriver {
     if (this.watching) {
       return;
     }
+    void this.isCrossOsMountCanonical().catch(() => undefined);
     this.watching = true;
     void this.refreshProjectDirWatchers();
 
@@ -4219,8 +5109,11 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const task = (async () => {
-      const available = await this.ensureCliAvailable();
-      if (!available || this.isCrossOsMount() || this.disposed) {
+      const [available, crossOs] = await Promise.all([
+        this.ensureCliAvailable(),
+        this.isCrossOsMountCanonical(),
+      ]);
+      if (!available || crossOs || this.disposed) {
         return { models: [] as SessionConfigOption[] };
       }
 
@@ -4261,8 +5154,10 @@ export class ClaudeDriver implements AgentDriver {
   }
 
   async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
-    const available = await this.ensureCliAvailable();
-    const crossOs = this.isCrossOsMount();
+    const [available, crossOs] = await Promise.all([
+      this.ensureCliAvailable(),
+      this.isCrossOsMountCanonical(),
+    ]);
     let session: UnifiedSession | undefined;
     if (nativeId) {
       session = await this.getSession(nativeId);
@@ -4345,7 +5240,7 @@ export class ClaudeDriver implements AgentDriver {
     if (!this.isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    if (this.isCrossOsMount()) {
+    if (await this.isCrossOsMountCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
     const available = await this.ensureCliAvailable();
@@ -4480,6 +5375,8 @@ export class ClaudeDriver implements AgentDriver {
           applied.model = resolved ?? patch.model;
         }
         if (patch.permissionMode !== undefined) {
+          // Confirm the live runtime transition FIRST so a rejected mode
+          // change is never persisted on disk as if it had succeeded.
           const resolvedMode = await runtime.client.setPermissionMode(
             patch.permissionMode,
           );
@@ -4489,7 +5386,29 @@ export class ClaudeDriver implements AgentDriver {
               `Claude Code remained in "${resolvedMode}" instead of "${patch.permissionMode}"`,
             );
           }
-          applied.permissionMode = resolvedMode ?? patch.permissionMode;
+          const confirmedMode = resolvedMode ?? patch.permissionMode;
+          applied.permissionMode = confirmedMode;
+          const indexedBefore = await this.indexFileMetadata(filePath);
+          if (indexedBefore?.forkSafeMode && !indexedBefore.hasPostForkTurn) {
+            const configRecord = `${JSON.stringify({
+              type: "podium-fork-config",
+              sessionId: nativeId,
+              podiumForkExplicitMode: confirmedMode,
+            })}\n`;
+            try {
+              await this.appendJsonlRecordSafely(filePath, configRecord);
+            } catch (err) {
+              throw new AgentControlError(
+                "runtime_unavailable",
+                `Failed to persist Claude fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+            this.metaCache.delete(filePath);
+            const activeForCfg = this.activeTails.get(nativeId);
+            if (activeForCfg) {
+              await this.pollActiveTail(activeForCfg, false);
+            }
+          }
         }
         if (patch.effort !== undefined) {
           await runtime.client.applyFlagSettings({ effortLevel: patch.effort });
@@ -4502,6 +5421,9 @@ export class ClaudeDriver implements AgentDriver {
         recordApplied();
         if (applied.model || applied.effort || applied.permissionMode) {
           void this.emitSessionUpdateForThread(nativeId);
+        }
+        if (error instanceof AgentControlError) {
+          throw error;
         }
         throw new AgentControlError(
           "unsupported",
@@ -4519,6 +5441,36 @@ export class ClaudeDriver implements AgentDriver {
         }
       }
     } else {
+      // If this is a pre-turn fork and the user explicitly changed permissionMode,
+      // persist it to disk BEFORE publishing in memory so restrictive choices
+      // (e.g. `plan`) cannot succeed in UI without reaching disk.
+      if (patch.permissionMode !== undefined) {
+        const indexedBefore = await this.indexFileMetadata(filePath);
+        if (indexedBefore?.forkSafeMode && !indexedBefore.hasPostForkTurn) {
+          const configRecord = `${JSON.stringify({
+            type: "podium-fork-config",
+            sessionId: nativeId,
+            podiumForkExplicitMode: patch.permissionMode,
+          })}\n`;
+          try {
+            await this.appendJsonlRecordSafely(filePath, configRecord);
+          } catch (err) {
+            if (err instanceof AgentControlError) {
+              throw err;
+            }
+            throw new AgentControlError(
+              "runtime_unavailable",
+              `Failed to persist Claude fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          this.metaCache.delete(filePath);
+          const activeForCfg = this.activeTails.get(nativeId);
+          if (activeForCfg) {
+            await this.pollActiveTail(activeForCfg, false);
+          }
+        }
+      }
+
       const nextPending = mergeConfigValues(
         this.pendingConfigOverrides.get(nativeId),
         {
@@ -4628,23 +5580,42 @@ export class ClaudeDriver implements AgentDriver {
       );
     }
     const indexed = await this.indexFileMetadata(filePath);
-    const cwd = indexed?.session.cwd;
-    if (!cwd) {
+    const rawCwd = indexed?.session.cwd;
+    if (!rawCwd) {
       throw new AgentControlError(
         "runtime_unavailable",
         "Session working directory is unknown",
       );
     }
-    try {
-      const cwdStat = await fsPromises.stat(cwd);
-      if (!cwdStat.isDirectory()) {
-        throw new Error("not a directory");
+    let cwd = rawCwd;
+    if (indexed?.forkSafeMode && !indexed.hasPostForkTurn) {
+      if (!indexed.forkCwdIdentity) {
+        throw new AgentControlError(
+          "workspace_forbidden",
+          "Claude fork metadata is missing a valid authorized workspace identity",
+        );
       }
-    } catch {
-      throw new AgentControlError(
-        "runtime_unavailable",
-        `Session working directory no longer exists: ${cwd}`,
+      const verified = await verifyAuthorizedDirectoryIdentity(
+        rawCwd,
+        indexed.forkCwdIdentity,
+        {
+          platform: this.platform,
+          homedir: this.getHomedirFn,
+        },
       );
+      cwd = verified.canonicalPath;
+    } else {
+      try {
+        const cwdStat = await fsPromises.stat(cwd);
+        if (!cwdStat.isDirectory()) {
+          throw new Error("not a directory");
+        }
+      } catch {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Session working directory no longer exists: ${cwd}`,
+        );
+      }
     }
 
     // Conflict guard: refuse to spawn if another live Claude process or an
@@ -4671,8 +5642,13 @@ export class ClaudeDriver implements AgentDriver {
     const profile = await this.resolveClaudeProfile();
     const claudeHome = profile.childConfigDir;
     const pendingOverride = this.pendingConfigOverrides.get(nativeId);
-    const wantsBypassMode =
-      pendingOverride?.permissionMode === "bypassPermissions";
+    const persistedForkPermissionMode =
+      indexed?.forkSafeMode && !indexed.hasPostForkTurn
+        ? (indexed.forkExplicitMode ?? indexed.forkSafeMode)
+        : undefined;
+    const desiredPermissionMode =
+      pendingOverride?.permissionMode ?? persistedForkPermissionMode;
+    const wantsBypassMode = desiredPermissionMode === "bypassPermissions";
 
     const spawnAndConnect = async (
       allowBypassFlag: boolean,
@@ -4692,8 +5668,8 @@ export class ClaudeDriver implements AgentDriver {
         ...(pendingOverride?.effort
           ? { initialEffort: pendingOverride.effort }
           : {}),
-        ...(pendingOverride?.permissionMode
-          ? { initialPermissionMode: pendingOverride.permissionMode }
+        ...(desiredPermissionMode
+          ? { initialPermissionMode: desiredPermissionMode }
           : {}),
         onControlRequest: (req) =>
           this.handleControlRequest(c, connSeq, nativeId, req),
@@ -4785,18 +5761,18 @@ export class ClaudeDriver implements AgentDriver {
       // apply `set_permission_mode` while keeping `client` tracked in `connectingClients` so
       // `dispose()` tears it down cleanly, and abort before sending any prompt if unconfirmed.
       if (
-        pendingOverride?.permissionMode &&
-        effectivePermissionMode !== pendingOverride.permissionMode
+        desiredPermissionMode &&
+        effectivePermissionMode !== desiredPermissionMode
       ) {
         this.connectingClients.add(client);
         try {
           const appliedMode = await client.setPermissionMode(
-            pendingOverride.permissionMode,
+            desiredPermissionMode,
           );
-          const resolvedMode = appliedMode ?? pendingOverride.permissionMode;
-          if (resolvedMode !== pendingOverride.permissionMode) {
+          const resolvedMode = appliedMode ?? desiredPermissionMode;
+          if (resolvedMode !== desiredPermissionMode) {
             throw new Error(
-              `Claude Code remained in "${resolvedMode}" instead of "${pendingOverride.permissionMode}"`,
+              `Claude Code remained in "${resolvedMode}" instead of "${desiredPermissionMode}"`,
             );
           }
           effectivePermissionMode = resolvedMode;
@@ -4808,7 +5784,10 @@ export class ClaudeDriver implements AgentDriver {
               "Claude driver has been disposed",
             );
           }
-          if (this.pendingConfigOverrides.get(nativeId) === pendingOverride) {
+          if (
+            pendingOverride &&
+            this.pendingConfigOverrides.get(nativeId) === pendingOverride
+          ) {
             const remaining: SessionConfig = { ...pendingOverride };
             delete remaining.permissionMode;
             if (Object.keys(remaining).length > 0) {
@@ -4821,8 +5800,8 @@ export class ClaudeDriver implements AgentDriver {
           throw new AgentControlError(
             "unsupported",
             error instanceof Error
-              ? `Failed to establish requested permission mode "${pendingOverride.permissionMode}": ${error.message}`
-              : `Failed to establish requested permission mode "${pendingOverride.permissionMode}"`,
+              ? `Failed to establish requested permission mode "${desiredPermissionMode}": ${error.message}`
+              : `Failed to establish requested permission mode "${desiredPermissionMode}"`,
           );
         } finally {
           this.connectingClients.delete(client);
@@ -5298,7 +6277,10 @@ export class ClaudeDriver implements AgentDriver {
       }
       const filePath = path.join(dirPath, entry.name);
       try {
-        const st = await fsPromises.stat(filePath);
+        const st = await fsPromises.lstat(filePath);
+        if (!st.isFile() || st.isSymbolicLink() || st.size === 0) {
+          continue;
+        }
         const nativeId = nativeIdFromFilename(filePath);
         files.push({ filePath, nativeId, mtimeMs: st.mtimeMs });
         this.idToPath.set(nativeId, filePath);
@@ -5437,6 +6419,7 @@ export class ClaudeDriver implements AgentDriver {
         status: "idle",
         capabilities: { ...READ_ONLY_CLAUDE_CAPABILITIES },
         ...(meta.config ? { config: meta.config } : {}),
+        ...(meta.forkedFrom ? { forkedFrom: meta.forkedFrom } : {}),
         createdAt: meta.createdAt,
         updatedAt: new Date(stat.mtimeMs).toISOString(),
       };
@@ -5446,6 +6429,15 @@ export class ClaudeDriver implements AgentDriver {
         mtimeMs: stat.mtimeMs,
         size: stat.size,
         lastTurnSignal: meta.lastTurnSignal,
+        ...(meta.forkedFrom ? { forkedFrom: meta.forkedFrom } : {}),
+        ...(meta.forkSafeMode ? { forkSafeMode: meta.forkSafeMode } : {}),
+        ...(meta.forkExplicitMode
+          ? { forkExplicitMode: meta.forkExplicitMode }
+          : {}),
+        ...(meta.forkCwdIdentity
+          ? { forkCwdIdentity: meta.forkCwdIdentity }
+          : {}),
+        hasPostForkTurn: meta.hasPostForkTurn,
         session,
       };
       this.metaCache.set(filePath, indexed);
@@ -5470,10 +6462,14 @@ export class ClaudeDriver implements AgentDriver {
 
   private async isRegularFileWithinProjectsRoot(
     candidatePath: string,
+    requireNonEmpty = false,
   ): Promise<boolean> {
     try {
       const lstat = await fsPromises.lstat(candidatePath);
       if (!lstat.isFile() || lstat.isSymbolicLink()) {
+        return false;
+      }
+      if (requireNonEmpty && lstat.size === 0) {
         return false;
       }
       const [realRoot, realCandidate] = await Promise.all([
@@ -5494,7 +6490,7 @@ export class ClaudeDriver implements AgentDriver {
 
     const known = this.idToPath.get(nativeId);
     if (known) {
-      if (await this.isRegularFileWithinProjectsRoot(known)) {
+      if (await this.isRegularFileWithinProjectsRoot(known, true)) {
         try {
           await fsPromises.access(known, fs.constants.R_OK);
           return known;
@@ -5511,7 +6507,7 @@ export class ClaudeDriver implements AgentDriver {
     const targetName = `${nativeId}.jsonl`;
     for (const { dirPath } of projectDirs) {
       const candidate = path.resolve(dirPath, targetName);
-      if (!(await this.isRegularFileWithinProjectsRoot(candidate))) {
+      if (!(await this.isRegularFileWithinProjectsRoot(candidate, true))) {
         continue;
       }
       try {
@@ -5829,12 +6825,24 @@ export class ClaudeDriver implements AgentDriver {
         state.lastTurnSignal = state.normalizer.turnSignal;
         state.session = nextSession;
 
+        const forkMeta = state.normalizer.forkMetadata;
         this.metaCache.set(state.filePath, {
           filePath: state.filePath,
           nativeId: nextSession.nativeId,
           mtimeMs: state.lastMtimeMs,
           size: state.lastSize,
           lastTurnSignal: state.lastTurnSignal,
+          ...(forkMeta.forkedFrom ? { forkedFrom: forkMeta.forkedFrom } : {}),
+          ...(forkMeta.forkSafeMode
+            ? { forkSafeMode: forkMeta.forkSafeMode }
+            : {}),
+          ...(forkMeta.forkExplicitMode
+            ? { forkExplicitMode: forkMeta.forkExplicitMode }
+            : {}),
+          ...(forkMeta.forkCwdIdentity
+            ? { forkCwdIdentity: forkMeta.forkCwdIdentity }
+            : {}),
+          hasPostForkTurn: forkMeta.hasPostForkTurn,
           session: nextSession,
         });
         this.idToPath.set(nextSession.nativeId, state.filePath);

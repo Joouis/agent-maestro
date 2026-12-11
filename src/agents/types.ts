@@ -205,6 +205,28 @@ export interface CreateSessionResult {
   turnId?: string;
 }
 
+export interface ForkSessionInput {
+  /** Optional custom title for the forked session (normalized via `normalizeSessionTitle`). */
+  title?: string;
+  /** Optional client-generated token matching `CLIENT_REQUEST_ID_PATTERN` for idempotent retry deduplication. */
+  clientRequestId?: string;
+}
+
+export interface ForkSessionResult {
+  session: UnifiedSession;
+  /** Canonical session ID of the source session (`${agentId}:${nativeId}`). */
+  forkedFrom: string;
+}
+
+export interface DriverForkSessionInput {
+  /** Normalized optional title (if omitted, driver derives `<sourceTitle> (fork)`). */
+  title?: string;
+  /** Verified canonical local working directory path from route authorization. */
+  canonicalCwd: string;
+  /** Required OS filesystem identity captured at authorization time for spawn-time re-verification. */
+  cwdIdentity: AuthorizedCwdIdentity;
+}
+
 export type InteractionReply =
   | { kind: "approval"; decision: ApprovalAction }
   | { kind: "user_input"; answers: Record<string, string[]> }
@@ -267,6 +289,8 @@ export interface UnifiedSession {
   lockReason?: string;
   /** Most recent terminal runtime error (e.g. turn-1 prompt rejection or session_id mismatch), cleared on next turn start. */
   lastError?: string;
+  /** Canonical session ID (`${agentId}:${nativeId}`) this session was forked from, when applicable. */
+  forkedFrom?: string;
   pendingInteractions?: PendingInteraction[];
   createdAt: string;
   updatedAt: string;
