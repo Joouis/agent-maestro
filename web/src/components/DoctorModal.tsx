@@ -91,6 +91,9 @@ function capabilityPills(agent: AgentInfo): string[] {
   if (agent.capabilities.renameSession) {
     pills.push("Rename");
   }
+  if (agent.capabilities.configureSession) {
+    pills.push("Model / Mode");
+  }
   return pills;
 }
 

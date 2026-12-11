@@ -34,6 +34,7 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
       interruptTurn: true,
       forkSession: false,
       renameSession: true,
+      configureSession: true,
     },
     createdAt: "2026-12-10T10:00:00.000Z",
     updatedAt: "2026-12-10T10:00:00.000Z",
@@ -124,6 +125,7 @@ describe("Composer", () => {
           interruptTurn: false,
           forkSession: false,
           renameSession: true,
+          configureSession: false,
         },
       });
       const freshStillBusy = makeSession({
@@ -185,6 +187,7 @@ describe("Composer", () => {
         interruptTurn: false,
         forkSession: false,
         renameSession: true,
+        configureSession: false,
       },
     });
 
@@ -231,6 +234,7 @@ describe("Composer", () => {
         interruptTurn: true,
         forkSession: false,
         renameSession: true,
+        configureSession: false,
       },
     });
 
@@ -258,6 +262,7 @@ describe("Composer", () => {
         interruptTurn: true,
         forkSession: false,
         renameSession: true,
+        configureSession: true,
       },
     });
 
@@ -358,6 +363,7 @@ describe("Composer", () => {
           interruptTurn: false,
           forkSession: false,
           renameSession: true,
+          configureSession: false,
         },
       });
       const unlockedSession = makeSession({
@@ -393,5 +399,105 @@ describe("Composer", () => {
       vi.restoreAllMocks();
       vi.useRealTimers();
     }
+  });
+
+  it("renders SessionConfigToolbar below the input box and disables switching while busy", () => {
+    const busySession = makeSession({
+      lockState: "busy",
+      config: {
+        model: "claude-opus-5-5",
+        effort: "high",
+        permissionMode: "default",
+      },
+    });
+
+    renderComposer(busySession, {
+      configOptions: {
+        models: [{ value: "claude-opus-5-5", label: "Opus 5.5" }],
+        efforts: [{ value: "high", label: "High" }],
+        permissionModes: [{ value: "default", label: "Default" }],
+        editable: { model: true, effort: true, permissionMode: true },
+      },
+      onUpdateSessionConfig: vi.fn().mockResolvedValue(busySession),
+    });
+
+    const toolbar = screen.getByTestId("session-config-toolbar");
+    expect(toolbar).toBeTruthy();
+    // Because the session is busy, selectors degrade to read-only pills.
+    expect(screen.queryByLabelText("Model")).toBeNull();
+    expect(toolbar.textContent).toContain("Opus 5.5");
+  });
+
+  it("disables SessionConfigToolbar while a turn is running and passes explicit sessionId when idle", async () => {
+    const idleSession = makeSession({
+      id: "codex:run-guard",
+      agentId: "codex",
+      status: "running",
+      config: {
+        model: "gpt-6.2-astra",
+        effort: "high",
+        permissionMode: "workspace-write",
+      },
+    });
+    const options = {
+      models: [
+        { value: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+        { value: "gpt-6-mini", label: "GPT-6 Mini" },
+      ],
+      efforts: [{ value: "high", label: "High" }],
+      permissionModes: [{ value: "workspace-write", label: "Workspace Write" }],
+      editable: { model: true, effort: true, permissionMode: true },
+    };
+    const onUpdateSessionConfig = vi.fn().mockResolvedValue(idleSession);
+
+    const { rerenderWith } = renderComposer(idleSession, {
+      configOptions: options,
+      onUpdateSessionConfig,
+    });
+    // Running session must disable triggers even if capabilities.configureSession is still true.
+    expect(screen.queryByRole("button", { name: "Model" })).toBeNull();
+
+    // Idle session enables trigger and forwards `(session.id, patch)`.
+    rerenderWith({ ...idleSession, status: "idle" });
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    fireEvent.click(screen.getByRole("option", { name: /GPT-6 Mini/i }));
+    await waitFor(() => {
+      expect(onUpdateSessionConfig).toHaveBeenCalledWith("codex:run-guard", {
+        model: "gpt-6-mini",
+      });
+    });
+
+    // While a config update is in flight, both Send button and Ctrl+Enter are gated.
+    let resolveConfig!: (value: UnifiedSession) => void;
+    const pendingConfigUpdate = vi.fn(
+      () =>
+        new Promise<UnifiedSession>((resolve) => {
+          resolveConfig = resolve;
+        }),
+    );
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    rerenderWith(
+      { ...idleSession, status: "idle" },
+      {
+        onUpdateSessionConfig: pendingConfigUpdate,
+        onSendMessage,
+      },
+    );
+    const textarea = screen.getByLabelText("Message input");
+    fireEvent.change(textarea, { target: { value: "Wait for mode switch" } });
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    fireEvent.click(screen.getByRole("option", { name: /GPT-6 Mini/i }));
+
+    const sendBtn = screen.getByRole("button", {
+      name: "Send message",
+    }) as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(true);
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    resolveConfig({ ...idleSession, status: "idle" });
+    await waitFor(() => {
+      expect(sendBtn.disabled).toBe(false);
+    });
   });
 });

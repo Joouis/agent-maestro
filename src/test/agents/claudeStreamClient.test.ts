@@ -96,6 +96,41 @@ suite("ClaudeStreamClient & cliSpawn Test Suite", () => {
       "--permission-prompt-tool",
       "stdio",
     ]);
+
+    // `--allow-dangerously-skip-permissions` is opt-in (or implied by bypassPermissions) and never set on noSessionPersistence probes.
+    const bypassSpec = buildClaudeSpawnSpec("claude", "sess-123", {
+      cwd: "/workspace/demo",
+      platform: "linux",
+      allowDangerouslySkipPermissions: true,
+    });
+    assert.ok(bypassSpec.args.includes("--allow-dangerously-skip-permissions"));
+
+    const probeSpec = buildClaudeSpawnSpec("claude", "probe", {
+      cwd: "/tmp",
+      platform: "linux",
+      noSessionPersistence: true,
+      allowDangerouslySkipPermissions: true,
+      initialModel: "claude-sonnet-5-5",
+      initialEffort: "high",
+      initialPermissionMode: "plan",
+    });
+    assert.deepStrictEqual(probeSpec.args, [
+      "-p",
+      "--no-session-persistence",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--permission-prompt-tool",
+      "stdio",
+      "--model",
+      "claude-sonnet-5-5",
+      "--effort",
+      "high",
+      "--permission-mode",
+      "plan",
+    ]);
     assert.strictEqual(linuxSpec.env.CLAUDE_CONFIG_DIR, "/custom/claude-home");
     assert.strictEqual(linuxSpec.env.AGENT_MAESTRO_MANAGED_SESSION, "1");
     assert.strictEqual(linuxSpec.env.CLAUDECODE, undefined);

@@ -10,6 +10,11 @@ import {
   type AcpTransport,
 } from "../../agents/drivers/acpClient";
 import {
+  parseAcpConfigOptionsList,
+  parseAcpLoadConfigState,
+  stripModelPricingText,
+} from "../../agents/drivers/acpConfigOptions";
+import {
   isCrossOsMount,
   isSafeNativeId,
 } from "../../agents/drivers/pathSafety";
@@ -443,5 +448,149 @@ suite("AcpClient & PathSafety Test Suite", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("stripModelPricingText strips pricing/cost-tier text while preserving qualitative descriptions", () => {
+    assert.strictEqual(stripModelPricingText(undefined), undefined);
+    assert.strictEqual(stripModelPricingText(""), undefined);
+    assert.strictEqual(
+      stripModelPricingText(
+        "Use the default model (currently Opus 5.5) · $4/$20 per Mtok",
+      ),
+      "Use the default model (currently Opus 5.5)",
+    );
+    assert.strictEqual(
+      stripModelPricingText(
+        "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok",
+      ),
+      "Fable 5.2 · Most capable for your hardest and longest-running tasks",
+    );
+    assert.strictEqual(
+      stripModelPricingText(
+        "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+      ),
+      "Haiku 5.5 · Fastest for quick answers",
+    );
+    assert.strictEqual(
+      stripModelPricingText("Versatile · Medium cost"),
+      "Versatile",
+    );
+    assert.strictEqual(
+      stripModelPricingText("Powerful · Very high cost"),
+      "Powerful",
+    );
+    assert.strictEqual(
+      stripModelPricingText("Lightweight · Low cost"),
+      "Lightweight",
+    );
+    assert.strictEqual(
+      stripModelPricingText("Compact model ($1/$5 per Mtok)"),
+      "Compact model",
+    );
+    assert.strictEqual(
+      stripModelPricingText("Fast coding model (0.33x)"),
+      "Fast coding model",
+    );
+    assert.strictEqual(stripModelPricingText("Fast model · 1x"), "Fast model");
+    assert.strictEqual(stripModelPricingText("$5/$15 per Mtok"), undefined);
+    assert.strictEqual(
+      stripModelPricingText(
+        "Best for everyday, complex tasks (claude-opus-5.5[1m])",
+      ),
+      "Best for everyday, complex tasks (claude-opus-5.5[1m])",
+    );
+    assert.strictEqual(
+      stripModelPricingText("Fast, go-to model for coding and everyday work."),
+      "Fast, go-to model for coding and everyday work.",
+    );
+    assert.strictEqual(
+      stripModelPricingText("Let Copilot pick the best model"),
+      "Let Copilot pick the best model",
+    );
+  });
+
+  test("parseAcpConfigOptionsList and parseAcpLoadConfigState strip pricing only on model options", () => {
+    const parsed = parseAcpConfigOptionsList([
+      {
+        id: "model",
+        category: "model",
+        currentValue: "claude-sonnet-4.5",
+        options: [
+          {
+            value: "claude-sonnet-4.5",
+            name: "Claude Sonnet 4.5",
+            description: "Versatile · Medium cost",
+          },
+          {
+            value: "gpt-5",
+            name: "GPT-5",
+            description: "$5/$15 per Mtok",
+          },
+        ],
+      },
+      {
+        id: "reasoning_effort",
+        category: "thought_level",
+        currentValue: "xhigh",
+        options: [
+          { value: "low", name: "low", description: "Minimal reasoning." },
+          { value: "xhigh", name: "xhigh" },
+          { value: "turbo", name: "turbo" },
+        ],
+      },
+      {
+        id: "mode",
+        category: "mode",
+        currentValue: "agent",
+        options: [
+          {
+            value: "agent",
+            name: "Agent",
+            description: "Full access · Medium cost guard",
+          },
+        ],
+      },
+    ]);
+
+    assert.deepStrictEqual(parsed.models, [
+      {
+        value: "claude-sonnet-4.5",
+        label: "Claude Sonnet 4.5",
+        description: "Versatile",
+      },
+      {
+        value: "gpt-5",
+        label: "GPT-5",
+      },
+    ]);
+    assert.deepStrictEqual(parsed.efforts, [
+      { value: "low", label: "Low", description: "Minimal reasoning." },
+      { value: "xhigh", label: "XHigh" },
+      { value: "turbo", label: "Turbo" },
+    ]);
+    assert.strictEqual(
+      parsed.permissionModes[0]?.description,
+      "Full access · Medium cost guard",
+    );
+
+    const legacy = parseAcpLoadConfigState({
+      models: {
+        currentModelId: "claude-opus-4.5",
+        availableModels: [
+          {
+            modelId: "claude-opus-4.5",
+            name: "Claude Opus 4.5",
+            description: "Powerful · Very high cost",
+          },
+        ],
+      },
+    });
+    assert.deepStrictEqual(legacy.models, [
+      {
+        value: "claude-opus-4.5",
+        label: "Claude Opus 4.5",
+        description: "Powerful",
+      },
+    ]);
   });
 });

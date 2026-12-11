@@ -23,6 +23,9 @@ import {
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionConfig,
+  type SessionConfigOption,
+  type SessionConfigOptions,
   type SessionControlMode,
   type SessionDelta,
   type SessionLockState,
@@ -31,9 +34,15 @@ import {
   type ToolKind,
   type UnifiedEvent,
   type UnifiedSession,
+  type UpdateSessionConfigInput,
   makeSessionId,
   normalizeSessionTitle,
 } from "../types";
+import {
+  formatEffortLabel,
+  mergeConfigValues,
+  stripModelPricingText,
+} from "./acpConfigOptions";
 import { defaultIsPidAlive, isCrossOsClaudeMount } from "./claudeHookConfig";
 import {
   type ClaudeControlRequestMessage,
@@ -56,6 +65,7 @@ const READ_ONLY_CLAUDE_CAPABILITIES: AgentCapabilities = {
   interruptTurn: false,
   forkSession: false,
   renameSession: false,
+  configureSession: false,
 };
 
 const DISCOVERED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -67,6 +77,7 @@ const DISCOVERED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   interruptTurn: false,
   forkSession: false,
   renameSession: true,
+  configureSession: true,
 };
 
 const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -78,6 +89,7 @@ const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   interruptTurn: true,
   forkSession: false,
   renameSession: true,
+  configureSession: true,
 };
 
 const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -89,7 +101,146 @@ const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   interruptTurn: false,
   forkSession: false,
   renameSession: false,
+  configureSession: false,
 };
+
+const CLAUDE_CONFIG_CATALOG_TTL_MS = 60_000;
+
+const CLAUDE_PERMISSION_MODES: readonly SessionConfigOption[] = [
+  {
+    value: "default",
+    label: "Default",
+    description: "Ask before file edits and shell commands.",
+  },
+  {
+    value: "acceptEdits",
+    label: "Accept Edits",
+    description: "Auto-approve workspace file edits; ask before commands.",
+  },
+  {
+    value: "plan",
+    label: "Plan",
+    description: "Plan-only mode; explore and plan before editing.",
+  },
+  {
+    value: "auto",
+    label: "Auto",
+    description: "Use Claude auto-mode safety classifier for approvals.",
+  },
+  {
+    value: "dontAsk",
+    label: "Don't Ask",
+    description: "Only run pre-approved tools; deny unapproved actions.",
+  },
+  {
+    value: "bypassPermissions",
+    label: "Bypass Permissions",
+    description: "Skip all permission prompts automatically.",
+    dangerous: true,
+  },
+];
+
+const CLAUDE_VALID_PERMISSION_MODES = new Set(
+  CLAUDE_PERMISSION_MODES.map((m) => m.value),
+);
+
+const CLAUDE_DEFAULT_EFFORTS: readonly SessionConfigOption[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "XHigh" },
+  { value: "max", label: "Max" },
+];
+
+const CLAUDE_VALID_EFFORTS = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+function isBypassPermissionFlagRejectedError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    /(?:--allow-dangerously-skip-permissions|--dangerously-skip-permissions|bypassPermissions).*(?:root|sudo|sandbox|cannot be used|not allowed|unknown option|unrecognized)/i.test(
+      msg,
+    ) ||
+    /(?:unknown option|unrecognized option|cannot be used with root|root\/sudo privileges).*(?:dangerously-skip-permissions|bypassPermissions)/i.test(
+      msg,
+    )
+  );
+}
+
+function parseClaudeInitModels(
+  raw: Record<string, unknown>,
+): SessionConfigOption[] {
+  const rawModels = Array.isArray(raw.models) ? raw.models : [];
+  const out: SessionConfigOption[] = [];
+  const seen = new Set<string>();
+  for (const item of rawModels) {
+    const rec = asRecord(item);
+    if (!rec) {
+      continue;
+    }
+    const rawValue = asString(rec.value);
+    const resolvedModel = asString(rec.resolvedModel);
+    // Always prefer the concrete `resolvedModel` ID (including for `"default"`)
+    // so dropdown values align cleanly with persisted JSONL `message.model`
+    // records and `set_model` responses without creating duplicate options.
+    const value = resolvedModel ?? rawValue;
+    if (!value || seen.has(value)) {
+      continue;
+    }
+    seen.add(value);
+    const displayName = asString(rec.displayName) ?? value;
+    const label =
+      rawValue === "default" && resolvedModel
+        ? `Default (${resolvedModel})`
+        : displayName;
+    const description = stripModelPricingText(asString(rec.description));
+    const hasExplicitEfforts =
+      Array.isArray(rec.supportedEffortLevels) || rec.supportsEffort === false;
+    const rawEfforts = Array.isArray(rec.supportedEffortLevels)
+      ? rec.supportedEffortLevels.filter(
+          (e): e is string => typeof e === "string" && e.length > 0,
+        )
+      : [];
+    out.push({
+      value,
+      label,
+      ...(description ? { description } : {}),
+      ...(hasExplicitEfforts ? { supportedEfforts: rawEfforts } : {}),
+    });
+  }
+  return out;
+}
+
+function extractClaudeRecordConfig(
+  rec: Record<string, unknown>,
+): SessionConfig {
+  const config: SessionConfig = {};
+  const type = asString(rec.type);
+  if (type !== "user" && type !== "assistant") {
+    return config;
+  }
+  const pm = asString(rec.permissionMode);
+  if (pm) {
+    config.permissionMode = pm;
+  }
+  const effort = asString(rec.effort);
+  if (effort) {
+    config.effort = effort;
+  }
+  const msg = asRecord(rec.message);
+  const rawModel = asString(msg?.model) ?? asString(rec.requestedModel);
+  if (rawModel && rawModel !== "<synthetic>") {
+    config.model = rawModel;
+  }
+  return config;
+}
 
 const RUNNING_RECENCY_MS = 2 * 60 * 1000;
 const WATCH_DEBOUNCE_MS = 150;
@@ -793,6 +944,7 @@ export class ClaudeTranscriptNormalizer {
   private nativeId: string;
   private title = "";
   private customTitle = "";
+  private config: SessionConfig = {};
   private cwd = "";
   private source = "cli";
   private createdAt: string;
@@ -851,6 +1003,17 @@ export class ClaudeTranscriptNormalizer {
       return [];
     }
 
+    const extractedConfig = extractClaudeRecordConfig(rec);
+    if (extractedConfig.model) {
+      this.config.model = extractedConfig.model;
+    }
+    if (extractedConfig.effort) {
+      this.config.effort = extractedConfig.effort;
+    }
+    if (extractedConfig.permissionMode) {
+      this.config.permissionMode = extractedConfig.permissionMode;
+    }
+
     const type = asString(rec.type);
     if (type === "custom-title") {
       const ct = asString(rec.customTitle)?.trim();
@@ -901,6 +1064,7 @@ export class ClaudeTranscriptNormalizer {
       mtimeMs,
       nowMs,
     );
+    const sessionConfig = mergeConfigValues(this.config);
     return {
       id: makeSessionId("claude", this.nativeId),
       agentId: "claude",
@@ -911,6 +1075,7 @@ export class ClaudeTranscriptNormalizer {
       controlMode: "discovered",
       status,
       capabilities: { ...READ_ONLY_CLAUDE_CAPABILITIES },
+      ...(sessionConfig ? { config: sessionConfig } : {}),
       createdAt: this.createdAt,
       updatedAt: updatedIso,
     };
@@ -1085,6 +1250,7 @@ interface ScannedClaudeMetadata {
   source: string;
   createdAt: string;
   lastTurnSignal?: "running" | "idle";
+  config?: SessionConfig;
 }
 
 function nativeIdFromFilename(filePath: string): string {
@@ -1112,6 +1278,7 @@ async function scanClaudeSessionMetadata(
     createdAt: fallbackIso,
     lastTurnSignal: undefined,
   };
+  let headConfig: SessionConfig | undefined;
   let customTitle = "";
   let tailCustomTitle = "";
   let gotCreatedAt = false;
@@ -1168,6 +1335,12 @@ async function scanClaudeSessionMetadata(
         if (!gotCreatedAt && ts) {
           meta.createdAt = ts;
           gotCreatedAt = true;
+        }
+        if (rec.isSidechain !== true) {
+          const recConfig = extractClaudeRecordConfig(rec);
+          if (recConfig.model || recConfig.effort || recConfig.permissionMode) {
+            headConfig = mergeConfigValues(headConfig, recConfig);
+          }
         }
         if (rec.type === "custom-title") {
           const ct = asString(rec.customTitle)?.trim();
@@ -1245,6 +1418,10 @@ async function scanClaudeSessionMetadata(
         if (!rec || rec.isSidechain === true) {
           continue;
         }
+        const recConfig = extractClaudeRecordConfig(rec);
+        if (recConfig.model || recConfig.effort || recConfig.permissionMode) {
+          meta.config = mergeConfigValues(recConfig, meta.config);
+        }
         if (!tailCustomTitle && rec.type === "custom-title") {
           const ct = asString(rec.customTitle)?.trim();
           if (ct) {
@@ -1274,7 +1451,13 @@ async function scanClaudeSessionMetadata(
             }
           }
         }
-        if (tailCustomTitle && meta.lastTurnSignal !== undefined) {
+        if (
+          tailCustomTitle &&
+          meta.lastTurnSignal !== undefined &&
+          meta.config?.model &&
+          meta.config?.effort &&
+          meta.config?.permissionMode
+        ) {
           break;
         }
       }
@@ -1357,6 +1540,9 @@ async function scanClaudeSessionMetadata(
     await handle.close();
   }
 
+  if (headConfig) {
+    meta.config = mergeConfigValues(headConfig, meta.config);
+  }
   if (tailCustomTitle || customTitle) {
     meta.title = tailCustomTitle || customTitle;
   }
@@ -1423,11 +1609,33 @@ export class ClaudeDriver implements AgentDriver {
       lockState?: SessionLockState;
       controlMode: SessionControlMode;
       pendingCount: number;
+      configKey: string;
     }
   >();
   private readonly crashedSessions = new Map<string, string>();
+  private readonly configChains = new Map<string, Promise<unknown>>();
+  private readonly activeConfigUpdates = new Map<
+    string,
+    Set<Promise<unknown>>
+  >();
   private readonly renameChains = new Map<string, Promise<unknown>>();
   private readonly sendAdmissions = new Map<string, number>();
+  /** Per-session config overrides applied immediately on live runtimes or passed on next spawn. */
+  private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  /** Live config captured from `initialize` / control responses for active runtimes. */
+  private readonly runtimeConfigSnapshots = new Map<string, SessionConfig>();
+  /** Cached model catalog probed from Claude `initialize`. */
+  private configCatalogCache?: {
+    models: SessionConfigOption[];
+    defaultPermissionMode?: string;
+    fetchedAt: number;
+  };
+  private configCatalogInFlight?: Promise<{
+    models: SessionConfigOption[];
+    defaultPermissionMode?: string;
+  }>;
+  /** Tracks whether the local Claude CLI rejected `--allow-dangerously-skip-permissions` (e.g. root outside sandbox). */
+  private allowBypassFlagUnsupported = false;
   private cliAvailable: boolean | undefined;
   private disposed = false;
 
@@ -1735,6 +1943,8 @@ export class ClaudeDriver implements AgentDriver {
         capabilities = {
           ...MANAGED_CLAUDE_CAPABILITIES,
           renameSession: runtime.status !== "running" && pending.length === 0,
+          configureSession:
+            runtime.status !== "running" && pending.length === 0,
         };
       }
     } else if (lock?.state === "busy") {
@@ -1752,11 +1962,20 @@ export class ClaudeDriver implements AgentDriver {
       ...cleanBase
     } = base;
 
+    const mergedConfig = mergeConfigValues(
+      mergeConfigValues(
+        base.config,
+        runtime ? this.runtimeConfigSnapshots.get(base.nativeId) : undefined,
+      ),
+      this.pendingConfigOverrides.get(base.nativeId),
+    );
+
     return {
       ...cleanBase,
       controlMode,
       status,
       capabilities,
+      ...(mergedConfig ? { config: mergedConfig } : {}),
       ...(lock
         ? {
             lockState: lock.state,
@@ -1805,6 +2024,7 @@ export class ClaudeDriver implements AgentDriver {
         lockState: fresh.lockState,
         controlMode: fresh.controlMode,
         pendingCount: fresh.pendingInteractions?.length ?? 0,
+        configKey: this.formatConfigKey(fresh.config),
       });
       this.onSessionCb?.({
         type: "session_upsert",
@@ -1827,6 +2047,7 @@ export class ClaudeDriver implements AgentDriver {
       lockState: decorated.lockState,
       controlMode: decorated.controlMode,
       pendingCount: decorated.pendingInteractions?.length ?? 0,
+      configKey: this.formatConfigKey(decorated.config),
     });
     this.onSessionCb?.({
       type: "session_upsert",
@@ -2066,16 +2287,61 @@ export class ClaudeDriver implements AgentDriver {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
 
+    const pendingConfigsOnEntry = Array.from(
+      this.activeConfigUpdates.get(nativeId) ?? [],
+    );
+
     const available = await this.ensureCliAvailable();
     if (!available) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
 
-    // Wait for any in-flight native rename to finish appending, then mark a
-    // send admission active so a concurrent rename cannot slip in while
-    // `sendMessage` awaits runtime acquisition / external-owner checks.
-    while (this.renameChains.has(nativeId)) {
-      await this.renameChains.get(nativeId)?.catch(() => undefined);
+    // Wait for any in-flight native rename or config updates to finish. If ANY
+    // concurrent config update fails (e.g. turning off bypassPermissions), abort
+    // `sendMessage` rather than sending the prompt under stale permissions.
+    const awaitedConfigs = new Set<Promise<unknown>>();
+    const awaitConfigSet = async (list: Promise<unknown>[]) => {
+      for (const p of list) {
+        if (awaitedConfigs.has(p)) {
+          continue;
+        }
+        awaitedConfigs.add(p);
+        try {
+          await p;
+        } catch (err) {
+          if (err instanceof AgentControlError) {
+            throw err;
+          }
+          throw new AgentControlError(
+            "unsupported",
+            err instanceof Error
+              ? `Aborted send because pending configuration update failed: ${err.message}`
+              : "Aborted send because pending configuration update failed",
+          );
+        }
+      }
+    };
+    await awaitConfigSet(pendingConfigsOnEntry);
+    while (
+      this.renameChains.has(nativeId) ||
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      const pendingRename = this.renameChains.get(nativeId);
+      if (pendingRename) {
+        await pendingRename.catch(() => undefined);
+      }
+      const activeSet = Array.from(
+        this.activeConfigUpdates.get(nativeId) ?? [],
+      );
+      if (activeSet.length > 0) {
+        await awaitConfigSet(activeSet);
+      } else {
+        const tail = this.configChains.get(nativeId);
+        if (tail) {
+          await awaitConfigSet([tail]);
+        }
+      }
     }
 
     this.sendAdmissions.set(
@@ -2408,7 +2674,11 @@ export class ClaudeDriver implements AgentDriver {
     }
   }
 
-  private assertSafeForRename(nativeId: string): void {
+  private formatConfigKey(config?: SessionConfig): string {
+    return `${config?.model ?? ""}\0${config?.effort ?? ""}\0${config?.permissionMode ?? ""}`;
+  }
+
+  private assertSafeForMutation(nativeId: string, action: string): void {
     if (this.disposed) {
       throw new AgentControlError(
         "runtime_unavailable",
@@ -2427,7 +2697,7 @@ export class ClaudeDriver implements AgentDriver {
     ) {
       throw new AgentControlError(
         "turn_in_progress",
-        "Cannot rename while a turn is running; wait for completion first",
+        `Cannot ${action} while a turn is running; wait for completion first`,
       );
     }
     if (
@@ -2437,9 +2707,13 @@ export class ClaudeDriver implements AgentDriver {
     ) {
       throw new AgentControlError(
         "turn_in_progress",
-        "Cannot rename while Claude Code is starting a turn",
+        `Cannot ${action} while Claude Code is starting a turn`,
       );
     }
+  }
+
+  private assertSafeForRename(nativeId: string): void {
+    this.assertSafeForMutation(nativeId, "rename");
   }
 
   private async performRenameSession(
@@ -2574,13 +2848,15 @@ export class ClaudeDriver implements AgentDriver {
     }
     const prevEmitted = this.lastEmittedState.get(nativeId);
     const pendingCount = updated.pendingInteractions?.length ?? 0;
+    const configKey = this.formatConfigKey(updated.config);
     if (
       !prevEmitted ||
       prevEmitted.title !== updated.title ||
       prevEmitted.status !== updated.status ||
       prevEmitted.lockState !== updated.lockState ||
       prevEmitted.controlMode !== updated.controlMode ||
-      prevEmitted.pendingCount !== pendingCount
+      prevEmitted.pendingCount !== pendingCount ||
+      prevEmitted.configKey !== configKey
     ) {
       this.lastEmittedState.set(nativeId, {
         title: updated.title,
@@ -2588,6 +2864,7 @@ export class ClaudeDriver implements AgentDriver {
         lockState: updated.lockState,
         controlMode: updated.controlMode,
         pendingCount,
+        configKey,
       });
       this.onSessionCb?.({
         type: "session_upsert",
@@ -3340,6 +3617,401 @@ export class ClaudeDriver implements AgentDriver {
     this.pendingActiveTails.clear();
     this.lastEmittedState.clear();
     this.crashedSessions.clear();
+    this.pendingConfigOverrides.clear();
+    this.runtimeConfigSnapshots.clear();
+    this.configCatalogCache = undefined;
+    this.configCatalogInFlight = undefined;
+  }
+
+  private captureClaudeInitCatalog(
+    raw: Record<string, unknown>,
+    captureDefaultMode: boolean,
+  ): void {
+    const models = parseClaudeInitModels(raw);
+    const defaultPermissionMode = captureDefaultMode
+      ? asString(raw.current_permission_mode)
+      : undefined;
+    if (models.length > 0 || defaultPermissionMode) {
+      this.configCatalogCache = {
+        models:
+          models.length > 0 ? models : (this.configCatalogCache?.models ?? []),
+        defaultPermissionMode:
+          defaultPermissionMode ??
+          this.configCatalogCache?.defaultPermissionMode,
+        fetchedAt: this.now(),
+      };
+    }
+  }
+
+  private async fetchClaudeConfigCatalog(): Promise<{
+    models: SessionConfigOption[];
+    defaultPermissionMode?: string;
+  }> {
+    if (
+      this.configCatalogCache &&
+      this.now() - this.configCatalogCache.fetchedAt <
+        CLAUDE_CONFIG_CATALOG_TTL_MS
+    ) {
+      return {
+        models: this.configCatalogCache.models,
+        defaultPermissionMode: this.configCatalogCache.defaultPermissionMode,
+      };
+    }
+    if (this.configCatalogInFlight) {
+      return this.configCatalogInFlight;
+    }
+
+    const task = (async () => {
+      const available = await this.ensureCliAvailable();
+      if (!available || this.isCrossOsMount() || this.disposed) {
+        return { models: [] as SessionConfigOption[] };
+      }
+
+      const client = this.createClientFn({
+        sessionId: "podium-config-probe",
+        cwd: os.tmpdir(),
+        claudeHome: this.getClaudeHome(),
+        claudeCommand: this.claudeCommand,
+        noSessionPersistence: true,
+      });
+      this.connectingClients.add(client);
+      try {
+        const initRes = await client.connect();
+        if (this.disposed) {
+          return { models: [] as SessionConfigOption[] };
+        }
+        this.captureClaudeInitCatalog(initRes.raw, true);
+        return {
+          models: this.configCatalogCache?.models ?? [],
+          defaultPermissionMode: this.configCatalogCache?.defaultPermissionMode,
+        };
+      } catch (error) {
+        logger.debug("Claude config catalog probe failed:", error);
+        return { models: [] as SessionConfigOption[] };
+      } finally {
+        this.connectingClients.delete(client);
+        client.close();
+      }
+    })().finally(() => {
+      if (this.configCatalogInFlight === task) {
+        this.configCatalogInFlight = undefined;
+      }
+    });
+
+    this.configCatalogInFlight = task;
+    return task;
+  }
+
+  async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
+    const available = await this.ensureCliAvailable();
+    const crossOs = this.isCrossOsMount();
+    let session: UnifiedSession | undefined;
+    if (nativeId) {
+      session = await this.getSession(nativeId);
+    }
+
+    const catalog =
+      available && !crossOs
+        ? await this.fetchClaudeConfigCatalog()
+        : {
+            models: [] as SessionConfigOption[],
+            defaultPermissionMode: undefined,
+          };
+
+    const current = nativeId
+      ? mergeConfigValues(session?.config)
+      : mergeConfigValues(
+          catalog.defaultPermissionMode
+            ? { permissionMode: catalog.defaultPermissionMode }
+            : undefined,
+        );
+
+    const models = catalog.models.slice();
+    if (current?.model && !models.some((m) => m.value === current.model)) {
+      models.unshift({ value: current.model, label: current.model });
+    }
+
+    const selectedModelMeta = current?.model
+      ? models.find((m) => m.value === current.model)
+      : undefined;
+    const hasExplicitSupportedEfforts =
+      selectedModelMeta?.supportedEfforts !== undefined;
+    const efforts: SessionConfigOption[] = hasExplicitSupportedEfforts
+      ? selectedModelMeta.supportedEfforts!.map((value) => ({
+          value,
+          label: formatEffortLabel(value),
+        }))
+      : CLAUDE_DEFAULT_EFFORTS.slice();
+    if (
+      current?.effort &&
+      (!hasExplicitSupportedEfforts || efforts.length > 0) &&
+      !efforts.some((e) => e.value === current.effort)
+    ) {
+      efforts.push({
+        value: current.effort,
+        label: formatEffortLabel(current.effort),
+      });
+    }
+
+    const canConfigure = session
+      ? session.capabilities.configureSession
+      : available && !crossOs;
+
+    const permissionModes = this.allowBypassFlagUnsupported
+      ? CLAUDE_PERMISSION_MODES.filter((m) => m.value !== "bypassPermissions")
+      : CLAUDE_PERMISSION_MODES.slice();
+
+    return {
+      models,
+      efforts,
+      permissionModes,
+      ...(current ? { current } : {}),
+      editable: {
+        model: canConfigure,
+        effort: canConfigure && efforts.length > 0,
+        permissionMode: canConfigure,
+      },
+    };
+  }
+
+  async updateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+      );
+    }
+    if (!this.isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (this.isCrossOsMount()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if (
+      patch.permissionMode !== undefined &&
+      !CLAUDE_VALID_PERMISSION_MODES.has(patch.permissionMode)
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Claude permission mode "${patch.permissionMode}"`,
+      );
+    }
+    if (
+      patch.permissionMode === "bypassPermissions" &&
+      this.allowBypassFlagUnsupported
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        "Claude Code bypassPermissions mode is unavailable in this environment",
+      );
+    }
+    let normalizedEffort: string | undefined;
+    if (patch.effort !== undefined) {
+      normalizedEffort = patch.effort.toLowerCase();
+      const catalogEfforts = new Set<string>(CLAUDE_VALID_EFFORTS);
+      for (const m of this.configCatalogCache?.models ?? []) {
+        for (const eff of m.supportedEfforts ?? []) {
+          catalogEfforts.add(eff.toLowerCase());
+        }
+      }
+      if (!catalogEfforts.has(normalizedEffort)) {
+        throw new AgentControlError(
+          "unsupported",
+          `Unsupported Claude effort level "${patch.effort}"`,
+        );
+      }
+    }
+    const normalizedPatch: UpdateSessionConfigInput = {
+      ...(patch.model !== undefined ? { model: patch.model } : {}),
+      ...(normalizedEffort !== undefined ? { effort: normalizedEffort } : {}),
+      ...(patch.permissionMode !== undefined
+        ? { permissionMode: patch.permissionMode }
+        : {}),
+    };
+
+    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.performUpdateSessionConfig(nativeId, normalizedPatch));
+    this.configChains.set(nativeId, run);
+    let activeSet = this.activeConfigUpdates.get(nativeId);
+    if (!activeSet) {
+      activeSet = new Set();
+      this.activeConfigUpdates.set(nativeId, activeSet);
+    }
+    activeSet.add(run);
+    try {
+      return await run;
+    } finally {
+      activeSet.delete(run);
+      if (activeSet.size === 0) {
+        this.activeConfigUpdates.delete(nativeId);
+      }
+      if (this.configChains.get(nativeId) === run) {
+        this.configChains.delete(nativeId);
+      }
+    }
+  }
+
+  private async performUpdateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    this.assertSafeForMutation(nativeId, "change configuration");
+    const owners = await this.scanExternalSessionOwners();
+    if (owners.has(nativeId)) {
+      void this.emitSessionUpdateForThread(nativeId);
+      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+
+    const filePath = await this.resolveFilePath(nativeId);
+    if (!filePath) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    this.assertSafeForMutation(nativeId, "change configuration");
+
+    const applied: SessionConfig = {};
+    const runtime = this.runtimes.get(nativeId);
+    if (runtime && runtime.client.isOpen) {
+      this.clearIdleTimer(runtime);
+      const recordApplied = () => {
+        if (!applied.model && !applied.effort && !applied.permissionMode) {
+          return;
+        }
+        const nextRuntimeConfig = mergeConfigValues(
+          this.runtimeConfigSnapshots.get(nativeId),
+          applied,
+        );
+        if (nextRuntimeConfig) {
+          this.runtimeConfigSnapshots.set(nativeId, nextRuntimeConfig);
+        }
+        // Clear any pending override fields now acknowledged by the live process
+        // so closed/external sessions always follow native JSONL truth.
+        const existingPending = this.pendingConfigOverrides.get(nativeId);
+        if (existingPending) {
+          const remaining: SessionConfig = {
+            ...(existingPending.model && applied.model === undefined
+              ? { model: existingPending.model }
+              : {}),
+            ...(existingPending.effort && applied.effort === undefined
+              ? { effort: existingPending.effort }
+              : {}),
+            ...(existingPending.permissionMode &&
+            applied.permissionMode === undefined
+              ? { permissionMode: existingPending.permissionMode }
+              : {}),
+          };
+          if (Object.keys(remaining).length > 0) {
+            this.pendingConfigOverrides.set(nativeId, remaining);
+          } else {
+            this.pendingConfigOverrides.delete(nativeId);
+          }
+        }
+      };
+      try {
+        if (patch.model !== undefined) {
+          const resolved = await runtime.client.setModel(patch.model);
+          applied.model = resolved ?? patch.model;
+        }
+        if (patch.permissionMode !== undefined) {
+          const resolvedMode = await runtime.client.setPermissionMode(
+            patch.permissionMode,
+          );
+          if (resolvedMode && resolvedMode !== patch.permissionMode) {
+            applied.permissionMode = resolvedMode;
+            throw new Error(
+              `Claude Code remained in "${resolvedMode}" instead of "${patch.permissionMode}"`,
+            );
+          }
+          applied.permissionMode = resolvedMode ?? patch.permissionMode;
+        }
+        if (patch.effort !== undefined) {
+          await runtime.client.applyFlagSettings({ effortLevel: patch.effort });
+          applied.effort = patch.effort;
+        }
+        recordApplied();
+      } catch (error) {
+        // Persist any fields that succeeded before a later field failed so
+        // Podium stays synchronized with the live Claude process.
+        recordApplied();
+        if (applied.model || applied.effort || applied.permissionMode) {
+          void this.emitSessionUpdateForThread(nativeId);
+        }
+        throw new AgentControlError(
+          "unsupported",
+          error instanceof Error
+            ? error.message
+            : "Failed to apply Claude configuration change",
+        );
+      } finally {
+        if (
+          this.runtimes.get(nativeId) === runtime &&
+          runtime.status !== "running" &&
+          this.getPendingInteractions(nativeId).length === 0
+        ) {
+          this.scheduleIdleRelease(runtime);
+        }
+      }
+    } else {
+      const nextPending = mergeConfigValues(
+        this.pendingConfigOverrides.get(nativeId),
+        {
+          ...(patch.model !== undefined ? { model: patch.model } : {}),
+          ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+          ...(patch.permissionMode !== undefined
+            ? { permissionMode: patch.permissionMode }
+            : {}),
+        },
+      );
+      if (nextPending) {
+        this.pendingConfigOverrides.set(nativeId, nextPending);
+      }
+    }
+
+    const active = this.activeTails.get(nativeId);
+    const updated = active
+      ? this.decorateSession(
+          active.session,
+          active.lastTurnSignal,
+          active.lastMtimeMs,
+          undefined,
+        )
+      : await (async () => {
+          const indexed = await this.indexFileMetadata(filePath);
+          return indexed
+            ? this.decorateSession(
+                indexed.session,
+                indexed.lastTurnSignal,
+                indexed.mtimeMs,
+                undefined,
+              )
+            : undefined;
+        })();
+    if (!updated) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    this.lastEmittedState.set(nativeId, {
+      title: updated.title,
+      status: updated.status,
+      lockState: updated.lockState,
+      controlMode: updated.controlMode,
+      pendingCount: updated.pendingInteractions?.length ?? 0,
+      configKey: this.formatConfigKey(updated.config),
+    });
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: updated.id,
+      session: updated,
+    });
+    return updated;
   }
 
   private getPendingEntriesForSession(
@@ -3439,26 +4111,168 @@ export class ClaudeDriver implements AgentDriver {
     const connSeq = this.nextConnSeq++;
     const spawnedAtMs = this.now();
     const claudeHome = this.getClaudeHome();
-    const client = this.createClientFn({
-      sessionId: nativeId,
-      cwd,
-      claudeHome,
-      claudeCommand: this.claudeCommand,
-      onControlRequest: (req) =>
-        this.handleControlRequest(client, connSeq, nativeId, req),
-      onControlCancel: (controlReqId) =>
-        this.handleControlCancel(client, connSeq, nativeId, controlReqId),
-      onResult: (res) => this.handleResult(client, nativeId, res),
-      onStreamActivity: () => this.triggerImmediateTailPoll(nativeId),
-      onClose: (reason) => this.handleClientClosed(client, reason),
-    });
+    const pendingOverride = this.pendingConfigOverrides.get(nativeId);
+    const wantsBypassMode =
+      pendingOverride?.permissionMode === "bypassPermissions";
+
+    const spawnAndConnect = async (
+      allowBypassFlag: boolean,
+    ): Promise<{
+      client: ClaudeStreamClient;
+      initRaw: Record<string, unknown>;
+    }> => {
+      const c = this.createClientFn({
+        sessionId: nativeId,
+        cwd,
+        claudeHome,
+        claudeCommand: this.claudeCommand,
+        allowDangerouslySkipPermissions: allowBypassFlag,
+        ...(pendingOverride?.model
+          ? { initialModel: pendingOverride.model }
+          : {}),
+        ...(pendingOverride?.effort
+          ? { initialEffort: pendingOverride.effort }
+          : {}),
+        ...(pendingOverride?.permissionMode
+          ? { initialPermissionMode: pendingOverride.permissionMode }
+          : {}),
+        onControlRequest: (req) =>
+          this.handleControlRequest(c, connSeq, nativeId, req),
+        onControlCancel: (controlReqId) =>
+          this.handleControlCancel(c, connSeq, nativeId, controlReqId),
+        onResult: (res) => this.handleResult(c, nativeId, res),
+        onStreamActivity: () => this.triggerImmediateTailPoll(nativeId),
+        onClose: (reason) => this.handleClientClosed(c, reason),
+      });
+      this.connectingClients.add(c);
+      try {
+        const initRes = await c.connect();
+        return { client: c, initRaw: initRes.raw };
+      } catch (error) {
+        c.close();
+        throw error;
+      } finally {
+        this.connectingClients.delete(c);
+      }
+    };
 
     this.spawningRuntimes.add(nativeId);
-    this.connectingClients.add(client);
+    let client: ClaudeStreamClient | undefined;
+    let initRaw: Record<string, unknown> = {};
+    let effectivePermissionMode: string | undefined;
     try {
-      await client.connect();
+      const tryBypassFlag = !this.allowBypassFlagUnsupported || wantsBypassMode;
+      try {
+        const connected = await spawnAndConnect(tryBypassFlag);
+        client = connected.client;
+        initRaw = connected.initRaw;
+      } catch (error) {
+        if (
+          tryBypassFlag &&
+          !this.disposed &&
+          isBypassPermissionFlagRejectedError(error)
+        ) {
+          if (wantsBypassMode) {
+            this.allowBypassFlagUnsupported = true;
+            if (
+              pendingOverride &&
+              this.pendingConfigOverrides.get(nativeId) === pendingOverride
+            ) {
+              const remaining: SessionConfig = { ...pendingOverride };
+              delete remaining.permissionMode;
+              if (Object.keys(remaining).length > 0) {
+                this.pendingConfigOverrides.set(nativeId, remaining);
+              } else {
+                this.pendingConfigOverrides.delete(nativeId);
+              }
+            }
+            void this.emitSessionUpdateForThread(nativeId);
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Claude Code rejected bypassPermissions mode: ${error.message}`
+                : "Claude Code rejected bypassPermissions mode in this environment",
+            );
+          }
+          // Retry without `--allow-dangerously-skip-permissions` when running an
+          // ordinary session in an environment that forbids bypass (e.g. root
+          // outside a recognized sandbox or an older CLI build). Only mark
+          // `allowBypassFlagUnsupported` once the retry actually connects.
+          logger.debug(
+            "Claude CLI rejected --allow-dangerously-skip-permissions; retrying ordinary session without it:",
+            error,
+          );
+          const retryConnected = await spawnAndConnect(false);
+          this.allowBypassFlagUnsupported = true;
+          client = retryConnected.client;
+          initRaw = retryConnected.initRaw;
+        } else {
+          throw error;
+        }
+      }
+      this.captureClaudeInitCatalog(initRaw, false);
+
+      if (this.disposed || !client.isOpen) {
+        client.close();
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Claude driver has been disposed",
+        );
+      }
+
+      effectivePermissionMode = asString(initRaw.current_permission_mode);
+      // Reconcile requested cold permissionMode against initialize.current_permission_mode:
+      // if Claude started in a different mode (or omitted current_permission_mode), explicitly
+      // apply `set_permission_mode` while keeping `client` tracked in `connectingClients` so
+      // `dispose()` tears it down cleanly, and abort before sending any prompt if unconfirmed.
+      if (
+        pendingOverride?.permissionMode &&
+        effectivePermissionMode !== pendingOverride.permissionMode
+      ) {
+        this.connectingClients.add(client);
+        try {
+          const appliedMode = await client.setPermissionMode(
+            pendingOverride.permissionMode,
+          );
+          const resolvedMode = appliedMode ?? pendingOverride.permissionMode;
+          if (resolvedMode !== pendingOverride.permissionMode) {
+            throw new Error(
+              `Claude Code remained in "${resolvedMode}" instead of "${pendingOverride.permissionMode}"`,
+            );
+          }
+          effectivePermissionMode = resolvedMode;
+        } catch (error) {
+          client.close();
+          if (this.disposed) {
+            throw new AgentControlError(
+              "runtime_unavailable",
+              "Claude driver has been disposed",
+            );
+          }
+          if (this.pendingConfigOverrides.get(nativeId) === pendingOverride) {
+            const remaining: SessionConfig = { ...pendingOverride };
+            delete remaining.permissionMode;
+            if (Object.keys(remaining).length > 0) {
+              this.pendingConfigOverrides.set(nativeId, remaining);
+            } else {
+              this.pendingConfigOverrides.delete(nativeId);
+            }
+          }
+          void this.emitSessionUpdateForThread(nativeId);
+          throw new AgentControlError(
+            "unsupported",
+            error instanceof Error
+              ? `Failed to establish requested permission mode "${pendingOverride.permissionMode}": ${error.message}`
+              : `Failed to establish requested permission mode "${pendingOverride.permissionMode}"`,
+          );
+        } finally {
+          this.connectingClients.delete(client);
+        }
+      }
     } catch (error) {
-      client.close();
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
       throw new AgentControlError(
         "runtime_unavailable",
         error instanceof Error
@@ -3466,16 +4280,33 @@ export class ClaudeDriver implements AgentDriver {
           : "Failed to start Claude Code process",
       );
     } finally {
-      this.connectingClients.delete(client);
       this.spawningRuntimes.delete(nativeId);
     }
 
-    if (this.disposed || !client.isOpen) {
-      client.close();
+    if (this.disposed || !client || !client.isOpen) {
+      client?.close();
       throw new AgentControlError(
         "runtime_unavailable",
         "Claude driver has been disposed",
       );
+    }
+
+    const runtimeConfig = mergeConfigValues(
+      pendingOverride,
+      effectivePermissionMode
+        ? { permissionMode: effectivePermissionMode }
+        : undefined,
+    );
+    if (runtimeConfig) {
+      this.runtimeConfigSnapshots.set(nativeId, runtimeConfig);
+    }
+    // Consume queued overrides once applied to the spawned process so a later
+    // external CLI session can change model/mode without Podium re-imposing old flags.
+    if (
+      pendingOverride &&
+      this.pendingConfigOverrides.get(nativeId) === pendingOverride
+    ) {
+      this.pendingConfigOverrides.delete(nativeId);
     }
 
     const runtime: ClaudeRuntimeState = {
@@ -3662,6 +4493,7 @@ export class ClaudeDriver implements AgentDriver {
       if (runtime.client === client) {
         this.clearIdleTimer(runtime);
         this.runtimes.delete(nativeId);
+        this.runtimeConfigSnapshots.delete(nativeId);
         affectedThreads.add(nativeId);
         if (runtime.status === "running" && !runtime.interruptRequested) {
           const detail = reason ?? "unexpected exit";
@@ -3731,6 +4563,7 @@ export class ClaudeDriver implements AgentDriver {
         `Releasing idle managed Claude Code process for session ${runtime.nativeId}`,
       );
       this.runtimes.delete(runtime.nativeId);
+      this.runtimeConfigSnapshots.delete(runtime.nativeId);
       runtime.client.close();
       void this.emitSessionUpdateForThread(runtime.nativeId);
     };
@@ -3934,6 +4767,7 @@ export class ClaudeDriver implements AgentDriver {
         controlMode: "discovered",
         status: "idle",
         capabilities: { ...READ_ONLY_CLAUDE_CAPABILITIES },
+        ...(meta.config ? { config: meta.config } : {}),
         createdAt: meta.createdAt,
         updatedAt: new Date(stat.mtimeMs).toISOString(),
       };
@@ -4349,7 +5183,11 @@ export class ClaudeDriver implements AgentDriver {
           newEvents.length > 0 ||
           result.truncated ||
           prevSession.updatedAt !== nextSession.updatedAt ||
-          prevSession.title !== nextSession.title
+          prevSession.title !== nextSession.title ||
+          prevSession.config?.model !== nextSession.config?.model ||
+          prevSession.config?.effort !== nextSession.config?.effort ||
+          prevSession.config?.permissionMode !==
+            nextSession.config?.permissionMode
         ) {
           const owners = await this.scanExternalSessionOwners();
           const decorated = this.decorateSession(
@@ -4360,6 +5198,7 @@ export class ClaudeDriver implements AgentDriver {
           );
           const prevEmitted = this.lastEmittedState.get(state.nativeId);
           const pendingCount = decorated.pendingInteractions?.length ?? 0;
+          const configKey = this.formatConfigKey(decorated.config);
           if (
             emitBatch ||
             !prevEmitted ||
@@ -4368,6 +5207,7 @@ export class ClaudeDriver implements AgentDriver {
             prevEmitted.lockState !== decorated.lockState ||
             prevEmitted.controlMode !== decorated.controlMode ||
             prevEmitted.pendingCount !== pendingCount ||
+            prevEmitted.configKey !== configKey ||
             prevSession.title !== nextSession.title
           ) {
             this.lastEmittedState.set(state.nativeId, {
@@ -4376,6 +5216,7 @@ export class ClaudeDriver implements AgentDriver {
               lockState: decorated.lockState,
               controlMode: decorated.controlMode,
               pendingCount,
+              configKey,
             });
             this.onSessionCb?.({
               type: "session_upsert",
@@ -4536,6 +5377,7 @@ export class ClaudeDriver implements AgentDriver {
       lockState: decorated.lockState,
       controlMode: decorated.controlMode,
       pendingCount: decorated.pendingInteractions?.length ?? 0,
+      configKey: this.formatConfigKey(decorated.config),
     });
     this.onSessionCb?.({
       type: "session_upsert",
@@ -4616,6 +5458,7 @@ export class ClaudeDriver implements AgentDriver {
         );
         const prevEmitted = this.lastEmittedState.get(indexed.nativeId);
         const pendingCount = decorated.pendingInteractions?.length ?? 0;
+        const configKey = this.formatConfigKey(decorated.config);
         if (
           !prev ||
           prev.mtimeMs !== indexed.mtimeMs ||
@@ -4625,7 +5468,8 @@ export class ClaudeDriver implements AgentDriver {
           prevEmitted.status !== decorated.status ||
           prevEmitted.lockState !== decorated.lockState ||
           prevEmitted.controlMode !== decorated.controlMode ||
-          prevEmitted.pendingCount !== pendingCount
+          prevEmitted.pendingCount !== pendingCount ||
+          prevEmitted.configKey !== configKey
         ) {
           this.lastEmittedState.set(indexed.nativeId, {
             title: decorated.title,
@@ -4633,6 +5477,7 @@ export class ClaudeDriver implements AgentDriver {
             lockState: decorated.lockState,
             controlMode: decorated.controlMode,
             pendingCount,
+            configKey,
           });
           this.onSessionCb?.({
             type: "session_upsert",

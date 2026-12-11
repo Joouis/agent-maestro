@@ -35,6 +35,7 @@ function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
       interruptTurn: true,
       forkSession: false,
       renameSession: true,
+      configureSession: true,
     },
     warnings: [],
     ...overrides,
@@ -80,6 +81,7 @@ describe("DoctorModal", () => {
         interruptTurn: true,
         forkSession: false,
         renameSession: false,
+        configureSession: true,
       },
     });
     const codexInstalled = makeAgent({
@@ -119,6 +121,7 @@ describe("DoctorModal", () => {
         interruptTurn: false,
         forkSession: false,
         renameSession: false,
+        configureSession: false,
       },
       warnings: ["Claude CLI not found on PATH — live watch only"],
     });
@@ -158,6 +161,7 @@ describe("DoctorModal", () => {
     expect(screen.getByText("Watch only")).toBeTruthy();
     expect(screen.getByText("Interactive")).toBeTruthy();
     expect(screen.getAllByText("Rename")).toHaveLength(1);
+    expect(screen.getAllByText("Model / Mode")).toHaveLength(2);
     expect(screen.getByText("Readable · 50+ sessions")).toBeTruthy();
     expect(screen.getByText("Readable · 1 session")).toBeTruthy();
     expect(screen.getByText("Not readable")).toBeTruthy();

@@ -15,6 +15,40 @@ export interface AgentCapabilities {
   interruptTurn: boolean;
   forkSession: boolean;
   renameSession: boolean;
+  configureSession: boolean;
+}
+
+export interface SessionConfigOption {
+  value: string;
+  label: string;
+  description?: string;
+  dangerous?: boolean;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
+}
+
+export interface SessionConfig {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
+export interface SessionConfigOptions {
+  models: SessionConfigOption[];
+  efforts: SessionConfigOption[];
+  permissionModes: SessionConfigOption[];
+  current?: SessionConfig;
+  editable: {
+    model: boolean;
+    effort: boolean;
+    permissionMode: boolean;
+  };
+}
+
+export interface UpdateSessionConfigInput {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
 }
 
 export interface AgentInfo {
@@ -112,6 +146,7 @@ export interface UnifiedSession {
   controlMode: SessionControlMode;
   status: SessionStatus;
   capabilities: AgentCapabilities;
+  config?: SessionConfig;
   lockState?: SessionLockState;
   lockReason?: string;
   pendingInteractions?: PendingInteraction[];

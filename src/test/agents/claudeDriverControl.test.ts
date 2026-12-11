@@ -1626,4 +1626,675 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       crossOsDriver.dispose();
     }
   });
+
+  test("extracts JSONL config, discovers initialize catalog (aligning resolvedModel IDs), and applies cold & live updateSessionConfig", async () => {
+    const sessId = "90909090-9090-4909-8909-909090909090";
+    const dir = path.join(tmpDir, "projects", "-workspace-demo");
+    await fs.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, `${sessId}.jsonl`);
+    await fs.writeFile(
+      filePath,
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "u1",
+          sessionId: sessId,
+          cwd: workspaceDir,
+          entrypoint: "cli",
+          permissionMode: "acceptEdits",
+          timestamp: "2026-12-11T08:00:00.000Z",
+          message: { role: "user", content: "Inspect config" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a1",
+          sessionId: sessId,
+          effort: "high",
+          timestamp: "2026-12-11T08:00:02.000Z",
+          message: {
+            id: "msg_1",
+            role: "assistant",
+            model: "claude-opus-5-5",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "Done." }],
+          },
+        }),
+        JSON.stringify({
+          type: "system",
+          subtype: "turn_duration",
+          sessionId: sessId,
+          timestamp: "2026-12-11T08:00:03.000Z",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const spawned: Array<{
+      opts: ClaudeStreamClientOptions;
+      transport: ScriptedClaudeTransport;
+    }> = [];
+    const alivePids = new Set<number>();
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => alivePids.has(pid),
+      createStreamClient: (opts) => {
+        const transport = new ScriptedClaudeTransport({
+          pid: 7500,
+          initializePid: 7501,
+          onControlSend: (req, reqId, t) => {
+            if (req.subtype === "initialize") {
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: {
+                      pid: 7501,
+                      current_permission_mode: "default",
+                      models: [
+                        {
+                          value: "default",
+                          resolvedModel: "claude-opus-5-5",
+                          displayName: "Default (recommended)",
+                          supportedEffortLevels: [
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max",
+                          ],
+                        },
+                        {
+                          value: "sonnet",
+                          resolvedModel: "claude-sonnet-5-5",
+                          displayName: "Sonnet",
+                          supportedEffortLevels: ["low", "medium", "high"],
+                        },
+                      ],
+                    },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "set_model") {
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { model: req.model },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "set_permission_mode") {
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { mode: req.mode },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "apply_flag_settings") {
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: {},
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        spawned.push({ opts, transport });
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      const snap = await driver.getSession(sessId);
+      assert.deepStrictEqual(snap?.config, {
+        model: "claude-opus-5-5",
+        effort: "high",
+        permissionMode: "acceptEdits",
+      });
+      assert.strictEqual(snap?.capabilities.configureSession, true);
+
+      // 1. getConfigOptions probes with --no-session-persistence and maps alias -> resolvedModel.
+      const options = await driver.getConfigOptions(sessId);
+      assert.strictEqual(spawned.length, 1);
+      assert.strictEqual(spawned[0].opts.noSessionPersistence, true);
+      assert.strictEqual(spawned[0].transport.closed, true);
+      assert.ok(options.models.some((m) => m.value === "claude-sonnet-5-5"));
+      assert.strictEqual(
+        options.permissionModes.find((m) => m.value === "bypassPermissions")
+          ?.dangerous,
+        true,
+      );
+
+      // 2. Invalid effort / permissionMode rejected with 400 unsupported.
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { effort: "ultra" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { permissionMode: "bogus" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+
+      // 3. Cold update queues initial flags passed when managed process spawns.
+      const coldUpdated = await driver.updateSessionConfig(sessId, {
+        model: "claude-sonnet-5-5",
+        effort: "medium",
+        permissionMode: "plan",
+      });
+      assert.deepStrictEqual(coldUpdated.config, {
+        model: "claude-sonnet-5-5",
+        effort: "medium",
+        permissionMode: "plan",
+      });
+
+      await driver.sendMessage(sessId, { text: "First managed turn" });
+      assert.strictEqual(spawned.length, 2);
+      assert.strictEqual(spawned[1].opts.initialModel, "claude-sonnet-5-5");
+      assert.strictEqual(spawned[1].opts.initialEffort, "medium");
+      assert.strictEqual(spawned[1].opts.initialPermissionMode, "plan");
+
+      // While running, updateSessionConfig rejects with 409 turn_in_progress.
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { effort: "low" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+
+      // Finish turn -> live update sends set_model, set_permission_mode, apply_flag_settings.
+      const liveTransport = spawned[1].transport;
+      liveTransport.emitResult({ subtype: "success" });
+
+      const liveUpdated = await driver.updateSessionConfig(sessId, {
+        model: "claude-opus-5-5",
+        permissionMode: "bypassPermissions",
+        effort: "xhigh",
+      });
+      assert.deepStrictEqual(liveUpdated.config, {
+        model: "claude-opus-5-5",
+        permissionMode: "bypassPermissions",
+        effort: "xhigh",
+      });
+      assert.ok(
+        liveTransport.sent.some(
+          (m) =>
+            m.type === "control_request" &&
+            (m.request as Record<string, unknown>)?.subtype === "set_model" &&
+            (m.request as Record<string, unknown>)?.model === "claude-opus-5-5",
+        ),
+      );
+      assert.ok(
+        liveTransport.sent.some(
+          (m) =>
+            m.type === "control_request" &&
+            (m.request as Record<string, unknown>)?.subtype ===
+              "set_permission_mode" &&
+            (m.request as Record<string, unknown>)?.mode ===
+              "bypassPermissions",
+        ),
+      );
+      assert.ok(
+        liveTransport.sent.some(
+          (m) =>
+            m.type === "control_request" &&
+            (m.request as Record<string, unknown>)?.subtype ===
+              "apply_flag_settings" &&
+            (
+              (m.request as Record<string, unknown>)?.settings as Record<
+                string,
+                unknown
+              >
+            )?.effortLevel === "xhigh",
+        ),
+      );
+
+      // External PID blocks updateSessionConfig with 409 session_busy.
+      alivePids.add(9595);
+      const extPid = await writePidFile(tmpDir, 9595, {
+        pid: 9595,
+        sessionId: sessId,
+        cwd: workspaceDir,
+        status: "idle",
+      });
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { effort: "low" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_busy",
+      );
+      alivePids.delete(9595);
+      await fs.rm(extPid, { force: true });
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("ClaudeDriver deduplicates default alias, ignores <synthetic> models, preserves empty supportedEfforts, consumes overrides, and retries without bypass flag on root rejection", async () => {
+    const sessId = "91919191-9191-4919-8919-919191919191";
+    const dir = path.join(tmpDir, "projects", "-workspace-demo");
+    await fs.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, `${sessId}.jsonl`);
+    await fs.writeFile(
+      filePath,
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "u1",
+          sessionId: sessId,
+          cwd: workspaceDir,
+          entrypoint: "cli",
+          permissionMode: "default",
+          timestamp: "2026-12-11T08:00:00.000Z",
+          message: { role: "user", content: "Test edge cases" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a1",
+          sessionId: sessId,
+          timestamp: "2026-12-11T08:00:01.000Z",
+          message: {
+            id: "msg_real",
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text: "Real reply" }],
+          },
+        }),
+        // Synthetic assistant error line must NOT overwrite real model!
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a2",
+          sessionId: sessId,
+          timestamp: "2026-12-11T08:00:02.000Z",
+          message: {
+            id: "msg_syn",
+            role: "assistant",
+            model: "<synthetic>",
+            content: [{ type: "text", text: "Synthetic notice" }],
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const spawned: Array<{
+      opts: ClaudeStreamClientOptions;
+      transport: ScriptedClaudeTransport;
+    }> = [];
+    let failPermissionOnce = false;
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      managedIdleTimeoutMs: 30,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createStreamClient: (opts) => {
+        const transport = new ScriptedClaudeTransport({
+          pid: 7600 + spawned.length,
+          initializePid: 7700 + spawned.length,
+          onControlSend: (req, reqId, t) => {
+            if (req.subtype === "initialize") {
+              // Simulate Claude rejecting `--allow-dangerously-skip-permissions` under root
+              if (opts.allowDangerouslySkipPermissions) {
+                queueMicrotask(() => {
+                  t.simulateCrash(
+                    "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons",
+                  );
+                });
+                return true;
+              }
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: {
+                      pid: 7700,
+                      models: [
+                        {
+                          value: "default",
+                          resolvedModel: "claude-opus-5-5",
+                          displayName: "Default",
+                          supportedEffortLevels: ["low", "high"],
+                        },
+                        {
+                          value: "opus",
+                          resolvedModel: "claude-opus-5-5",
+                          displayName: "Opus",
+                          supportedEffortLevels: ["low", "high"],
+                        },
+                        {
+                          value: "haiku",
+                          resolvedModel: "claude-haiku-4-5",
+                          displayName: "Haiku",
+                          supportsEffort: false,
+                          supportedEffortLevels: [],
+                        },
+                      ],
+                    },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "set_model") {
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { model: req.model },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "set_permission_mode") {
+              queueMicrotask(() => {
+                if (failPermissionOnce) {
+                  failPermissionOnce = false;
+                  t.emit({
+                    type: "control_response",
+                    response: {
+                      subtype: "error",
+                      request_id: reqId,
+                      error: "mode rejected",
+                    },
+                  });
+                } else {
+                  t.emit({
+                    type: "control_response",
+                    response: {
+                      subtype: "success",
+                      request_id: reqId,
+                      response: { mode: req.mode },
+                    },
+                  });
+                }
+              });
+              return true;
+            }
+            if (req.subtype === "apply_flag_settings") {
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: {},
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        spawned.push({ opts, transport });
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // `<synthetic>` model ignored; real `claude-opus-5-5` preserved.
+      const snap = await driver.getSession(sessId);
+      assert.strictEqual(snap?.config?.model, "claude-opus-5-5");
+
+      // Probe deduplicates `default` and `opus` both resolving to `claude-opus-5-5`,
+      // preserves `supportedEfforts: []` for Haiku, and omits allowDangerouslySkipPermissions.
+      const options = await driver.getConfigOptions(sessId);
+      assert.ok(!spawned[0].opts.allowDangerouslySkipPermissions);
+      assert.deepStrictEqual(
+        options.models.map((m) => m.value),
+        ["claude-opus-5-5", "claude-haiku-4-5"],
+      );
+      assert.deepStrictEqual(options.models[1].supportedEfforts, []);
+
+      // Queue cold model override -> sendMessage tries with allowDangerouslySkipPermissions,
+      // gets root rejection, automatically retries WITHOUT the flag, and hides bypassPermissions.
+      await driver.updateSessionConfig(sessId, { model: "claude-haiku-4-5" });
+      await driver.sendMessage(sessId, { text: "Fallback spawn" });
+      assert.strictEqual(spawned.length, 3);
+      assert.strictEqual(spawned[1].opts.allowDangerouslySkipPermissions, true);
+      assert.strictEqual(
+        spawned[2].opts.allowDangerouslySkipPermissions,
+        false,
+      );
+      assert.strictEqual(spawned[2].opts.initialModel, "claude-haiku-4-5");
+
+      const optsAfterFallback = await driver.getConfigOptions(sessId);
+      assert.strictEqual(
+        optsAfterFallback.permissionModes.some(
+          (m) => m.value === "bypassPermissions",
+        ),
+        false,
+        "bypassPermissions must be hidden after root rejection fallback",
+      );
+      assert.strictEqual(
+        optsAfterFallback.editable.effort,
+        false,
+        "Haiku with empty supportedEfforts must disable effort editing",
+      );
+      // Direct PATCH for bypassPermissions also rejects once allowBypassFlagUnsupported is detected.
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, {
+          permissionMode: "bypassPermissions",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+
+      // Finish turn -> live mixed-case effort normalizes to lowercase, and partial live failure preserves model.
+      spawned[2].transport.emitResult({ subtype: "success" });
+      failPermissionOnce = true;
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, {
+          model: "claude-opus-5-5",
+          permissionMode: "plan",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      const afterPartial = await driver.getSession(sessId);
+      assert.strictEqual(afterPartial?.config?.model, "claude-opus-5-5");
+      assert.notStrictEqual(afterPartial?.config?.permissionMode, "plan");
+
+      const mixedCaseEffort = await driver.updateSessionConfig(sessId, {
+        effort: "High",
+      });
+      assert.strictEqual(mixedCaseEffort.config?.effort, "high");
+
+      // After idle release, consumed overrides must NOT shadow later external JSONL edits.
+      await new Promise((r) => setTimeout(r, 70));
+      await fs.appendFile(
+        filePath,
+        `${JSON.stringify({
+          type: "assistant",
+          uuid: "a3",
+          sessionId: sessId,
+          timestamp: "2026-12-11T08:05:00.000Z",
+          message: {
+            id: "msg_ext",
+            role: "assistant",
+            model: "claude-sonnet-5-5",
+            content: [{ type: "text", text: "External CLI turn" }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      const afterExternal = await driver.getSession(sessId);
+      assert.strictEqual(afterExternal?.config?.model, "claude-sonnet-5-5");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("ClaudeDriver clears rejected bypassPermissions override on cold spawn, reconciles mismatched initialize permission mode, and ignores unrelated 'root' paths in errors", async () => {
+    const sessId = "92929292-9292-4929-8929-929292929292";
+    await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
+
+    let modeBehavior:
+      "root-path-error" | "bypass-rejected" | "mode-mismatch-fail" =
+      "root-path-error";
+    const spawned: Array<{
+      opts: ClaudeStreamClientOptions;
+      transport: ScriptedClaudeTransport;
+    }> = [];
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createStreamClient: (opts) => {
+        const transport = new ScriptedClaudeTransport({
+          pid: 7800 + spawned.length,
+          initializePid: 7900 + spawned.length,
+          onControlSend: (req, reqId, t) => {
+            if (req.subtype === "initialize") {
+              if (modeBehavior === "root-path-error") {
+                queueMicrotask(() => {
+                  t.simulateCrash("ENOENT: /root/project not accessible");
+                });
+                return true;
+              }
+              if (
+                modeBehavior === "bypass-rejected" &&
+                opts.allowDangerouslySkipPermissions
+              ) {
+                queueMicrotask(() => {
+                  t.simulateCrash(
+                    "--dangerously-skip-permissions cannot be used with root/sudo privileges",
+                  );
+                });
+                return true;
+              }
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: {
+                      pid: 7900,
+                      current_permission_mode: "default",
+                      models: [],
+                    },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "set_permission_mode") {
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "error",
+                    request_id: reqId,
+                    error: "cannot switch to plan mode",
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        spawned.push({ opts, transport });
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // 1. Unrelated error mentioning `/root/` must NOT retry or disable bypassPermissions.
+      await assert.rejects(
+        driver.sendMessage(sessId, { text: "Unrelated root error" }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+      assert.strictEqual(spawned.length, 1);
+      const optsAfterRootErr = await driver.getConfigOptions(sessId);
+      assert.ok(
+        optsAfterRootErr.permissionModes.some(
+          (m) => m.value === "bypassPermissions",
+        ),
+        "unrelated /root/ path error must not hide bypassPermissions",
+      );
+
+      // 2. Cold `plan` request where initialize reports `default` and `set_permission_mode` fails
+      //    must abort BEFORE sending user message and clear the unapplied override.
+      modeBehavior = "mode-mismatch-fail";
+      await driver.updateSessionConfig(sessId, { permissionMode: "plan" });
+      await assert.rejects(
+        driver.sendMessage(sessId, { text: "Must not run as default" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      const mismatchTransport = spawned[spawned.length - 1].transport;
+      assert.strictEqual(
+        mismatchTransport.sent.some((m) => m.type === "user"),
+        false,
+      );
+      assert.strictEqual(mismatchTransport.closed, true);
+      assert.strictEqual(
+        (await driver.getSession(sessId))?.config?.permissionMode,
+        undefined,
+      );
+
+      // 3. Cold `bypassPermissions` rejected by CLI must clear pending mode, set unsupported,
+      //    and allow subsequent normal sendMessage to succeed without getting wedged!
+      modeBehavior = "bypass-rejected";
+      await driver.updateSessionConfig(sessId, {
+        permissionMode: "bypassPermissions",
+      });
+      await assert.rejects(
+        driver.sendMessage(sessId, { text: "Blocked bypass" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        (await driver.getSession(sessId))?.config?.permissionMode,
+        undefined,
+      );
+      const recovered = await driver.sendMessage(sessId, {
+        text: "Now succeeds normally",
+      });
+      assert.strictEqual(recovered.action, "started");
+
+      // 4. Live set_permission_mode that resolves with a DIFFERENT mode must reject (not silently succeed).
+      spawned[spawned.length - 1].transport.emitResult({ subtype: "success" });
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { permissionMode: "plan" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
 });

@@ -37,10 +37,19 @@ export interface ClaudeResultMessage {
 }
 
 export interface ClaudeStreamClientOptions {
+  /** Session ID to resume (omit when `noSessionPersistence` is true for read-only metadata probing). */
   sessionId: string;
   cwd: string;
   claudeHome?: string;
   claudeCommand?: string;
+  /** Optional startup overrides passed as CLI flags when spawning `claude`. */
+  initialModel?: string;
+  initialEffort?: string;
+  initialPermissionMode?: string;
+  /** Pass `--allow-dangerously-skip-permissions` to enable switching into `bypassPermissions`. */
+  allowDangerouslySkipPermissions?: boolean;
+  /** Spawn without persisting a session (used for read-only model/config catalog probing). */
+  noSessionPersistence?: boolean;
   /** Inject custom transport (primarily for unit tests). */
   transport?: ClaudeStreamTransport;
   requestTimeoutMs?: number;
@@ -87,12 +96,27 @@ export function buildClaudeSpawnSpec(
     claudeHome?: string;
     baseEnv?: NodeJS.ProcessEnv;
     platform?: NodeJS.Platform;
+    initialModel?: string;
+    initialEffort?: string;
+    initialPermissionMode?: string;
+    allowDangerouslySkipPermissions?: boolean;
+    noSessionPersistence?: boolean;
   },
 ): ResolvedSpawnSpec {
-  const args = [
-    "-p",
-    "--resume",
-    sessionId,
+  const args = ["-p"];
+  if (options.noSessionPersistence) {
+    args.push("--no-session-persistence");
+  } else {
+    args.push("--resume", sessionId);
+  }
+  if (
+    !options.noSessionPersistence &&
+    (options.allowDangerouslySkipPermissions ||
+      options.initialPermissionMode === "bypassPermissions")
+  ) {
+    args.push("--allow-dangerously-skip-permissions");
+  }
+  args.push(
     "--input-format",
     "stream-json",
     "--output-format",
@@ -100,7 +124,16 @@ export function buildClaudeSpawnSpec(
     "--verbose",
     "--permission-prompt-tool",
     "stdio",
-  ];
+  );
+  if (options.initialModel) {
+    args.push("--model", options.initialModel);
+  }
+  if (options.initialEffort) {
+    args.push("--effort", options.initialEffort);
+  }
+  if (options.initialPermissionMode) {
+    args.push("--permission-mode", options.initialPermissionMode);
+  }
 
   const setEnv: Record<string, string> = {
     [CLAUDE_MANAGED_SESSION_ENV_VAR]: "1",
@@ -345,6 +378,29 @@ export class ClaudeStreamClient {
     await this.sendControlRequest({ subtype: "interrupt" });
   }
 
+  async setModel(model: string): Promise<string | undefined> {
+    const res = await this.sendControlRequest({
+      subtype: "set_model",
+      model,
+    });
+    return typeof res.model === "string" ? res.model : undefined;
+  }
+
+  async setPermissionMode(mode: string): Promise<string | undefined> {
+    const res = await this.sendControlRequest({
+      subtype: "set_permission_mode",
+      mode,
+    });
+    return typeof res.mode === "string" ? res.mode : undefined;
+  }
+
+  async applyFlagSettings(settings: Record<string, unknown>): Promise<void> {
+    await this.sendControlRequest({
+      subtype: "apply_flag_settings",
+      settings,
+    });
+  }
+
   sendControlRequest(
     request: Record<string, unknown>,
     timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS,
@@ -442,6 +498,12 @@ export class ClaudeStreamClient {
     const spec = buildClaudeSpawnSpec(command, this.targetSessionId, {
       cwd: this.options.cwd,
       claudeHome: this.options.claudeHome,
+      initialModel: this.options.initialModel,
+      initialEffort: this.options.initialEffort,
+      initialPermissionMode: this.options.initialPermissionMode,
+      allowDangerouslySkipPermissions:
+        this.options.allowDangerouslySkipPermissions,
+      noSessionPersistence: this.options.noSessionPersistence,
     });
     return new ClaudeStdioTransport(spec);
   }

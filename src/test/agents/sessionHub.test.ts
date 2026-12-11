@@ -38,6 +38,7 @@ function createFakeDriver(agentId: AgentId = "codex", nativeId = "s1") {
       interruptTurn: false,
       forkSession: false,
       renameSession: false,
+      configureSession: false,
     },
     createdAt: "2026-12-09T00:00:00.000Z",
     updatedAt: "2026-12-09T00:01:00.000Z",

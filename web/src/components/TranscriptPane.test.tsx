@@ -8,7 +8,11 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { UnifiedEvent, UnifiedSession } from "../types";
+import type {
+  SessionConfigOptions,
+  UnifiedEvent,
+  UnifiedSession,
+} from "../types";
 import { TranscriptPane } from "./TranscriptPane";
 
 const originalVisibilityStateDesc = Object.getOwnPropertyDescriptor(
@@ -54,6 +58,7 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
       interruptTurn: true,
       forkSession: false,
       renameSession: true,
+      configureSession: true,
     },
     createdAt: "2026-12-10T23:55:00.000Z",
     updatedAt: "2026-12-10T23:55:00.000Z",
@@ -65,6 +70,7 @@ function renderPane(
   events: UnifiedEvent[],
   options: {
     session?: UnifiedSession;
+    configOptions?: SessionConfigOptions | null;
     onRenameSession?: (
       sessionId: string,
       title: string,
@@ -75,6 +81,7 @@ function renderPane(
   return render(
     <TranscriptPane
       session={session}
+      configOptions={options.configOptions}
       events={events}
       pendingInteractions={[]}
       loading={false}
@@ -234,6 +241,7 @@ describe("TranscriptPane", () => {
         interruptTurn: true,
         forkSession: false,
         renameSession: false,
+        configureSession: true,
       },
     });
     const renamable = makeSession({
@@ -250,7 +258,9 @@ describe("TranscriptPane", () => {
       session: nonRenamable,
       onRenameSession,
     });
-    expect(screen.queryByRole("button", { name: "Rename session" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /rename session/i }),
+    ).toBeNull();
 
     rerender(
       <TranscriptPane
@@ -272,7 +282,7 @@ describe("TranscriptPane", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Rename session" }));
+    fireEvent.click(screen.getByRole("button", { name: /rename session/i }));
     const input = screen.getByLabelText("Session title") as HTMLInputElement;
     expect(input.value).toBe("Claude Chat");
 
@@ -299,7 +309,7 @@ describe("TranscriptPane", () => {
     expect(screen.queryByLabelText("Session title")).toBeNull();
 
     // Edit and submit on the new session.
-    fireEvent.click(screen.getByRole("button", { name: "Rename session" }));
+    fireEvent.click(screen.getByRole("button", { name: /rename session/i }));
     fireEvent.change(screen.getByLabelText("Session title"), {
       target: { value: "  Renamed Claude Chat  " },
     });
@@ -312,5 +322,57 @@ describe("TranscriptPane", () => {
       );
       expect(screen.queryByLabelText("Session title")).toBeNull();
     });
+  });
+
+  it("renders a read-only Model · Effort summary pill in the header using friendly labels and configOptions fallback", () => {
+    const { rerender } = renderPane([], {
+      session: makeSession({
+        config: {
+          model: "gpt-6.2-astra",
+          effort: "xhigh",
+          permissionMode: "workspace-write",
+        },
+      }),
+      configOptions: {
+        models: [{ value: "gpt-6.2-astra", label: "GPT-6.2 Astra" }],
+        efforts: [{ value: "xhigh", label: "XHigh" }],
+        permissionModes: [],
+        editable: { model: true, effort: true, permissionMode: false },
+      },
+    });
+
+    const summary = screen.getByTestId("header-config-summary");
+    expect(summary.textContent).toBe("GPT-6.2 Astra · XHigh");
+    expect(summary.className).not.toContain("hidden");
+
+    // Falls back to configOptions.current when session.config is absent.
+    rerender(
+      <TranscriptPane
+        session={makeSession({ config: undefined })}
+        configOptions={{
+          models: [{ value: "claude-sonnet-4.6", label: "Claude Sonnet 4.6" }],
+          efforts: [{ value: "high", label: "High" }],
+          permissionModes: [],
+          current: { model: "claude-sonnet-4.6", effort: "high" },
+          editable: { model: true, effort: true, permissionMode: false },
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("header-config-summary").textContent).toBe(
+      "Claude Sonnet 4.6 · High",
+    );
   });
 });

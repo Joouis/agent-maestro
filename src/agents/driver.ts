@@ -5,10 +5,12 @@ import type {
   PendingInteraction,
   SendMessageInput,
   SendMessageResult,
+  SessionConfigOptions,
   SessionDelta,
   SessionStreamEvent,
   UnifiedEvent,
   UnifiedSession,
+  UpdateSessionConfigInput,
 } from "./types";
 
 export interface ProbeOptions {
@@ -38,6 +40,19 @@ export interface AgentDriver {
     reply: InteractionReply,
   ): Promise<void>;
   renameSession?(nativeId: string, title: string): Promise<UnifiedSession>;
+  /**
+   * Returns selectable models, efforts, and permission modes for this agent
+   * (optionally scoped to a specific session). Used by Podium session switchers
+   * and future New Chat creation.
+   */
+  getConfigOptions?(nativeId?: string): Promise<SessionConfigOptions>;
+  /**
+   * Updates model, reasoning effort, and/or permission mode for a session.
+   */
+  updateSessionConfig?(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession>;
   /**
    * Hint that a viewer is actively watching this session so the driver can
    * keep a lightweight incremental tail on files outside the default hot

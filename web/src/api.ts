@@ -1,12 +1,15 @@
 import type {
+  AgentId,
   AgentInfo,
   AuthStatus,
   InteractionReply,
   PodiumSettings,
   SendMessageMode,
   SendMessageResult,
+  SessionConfigOptions,
   UnifiedEvent,
   UnifiedSession,
+  UpdateSessionConfigInput,
 } from "./types";
 
 export class ApiError extends Error {
@@ -181,4 +184,34 @@ export function uninstallClaudeHook(): Promise<PodiumSettings> {
   return requestJson<PodiumSettings>("/api/v1/podium/hooks/claude", {
     method: "DELETE",
   });
+}
+
+export function fetchAgentConfigOptions(
+  agentId: AgentId,
+): Promise<SessionConfigOptions> {
+  return requestJson<SessionConfigOptions>(
+    `/api/v1/agents/${encodeURIComponent(agentId)}/config-options`,
+  );
+}
+
+export function fetchSessionConfigOptions(
+  sessionId: string,
+): Promise<SessionConfigOptions> {
+  return requestJson<SessionConfigOptions>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/config-options`,
+  );
+}
+
+export function updateSessionConfig(
+  sessionId: string,
+  patch: UpdateSessionConfigInput,
+): Promise<UnifiedSession> {
+  return requestJson<UnifiedSession>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/config`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+  );
 }

@@ -7,6 +7,7 @@ import {
   fetchAuthStatus,
   fetchPodiumSettings,
   fetchSession,
+  fetchSessionConfigOptions,
   fetchSessionEvents,
   fetchSessions,
   getGlobalEventsUrl,
@@ -19,6 +20,7 @@ import {
   sendSessionMessage,
   uninstallClaudeHook,
   updatePodiumSettings,
+  updateSessionConfig,
 } from "./api";
 import { DoctorModal } from "./components/DoctorModal";
 import { LoginScreen } from "./components/LoginScreen";
@@ -35,9 +37,11 @@ import type {
   PendingInteraction,
   PodiumSettings,
   SendMessageMode,
+  SessionConfigOptions,
   SessionDelta,
   UnifiedEvent,
   UnifiedSession,
+  UpdateSessionConfigInput,
 } from "./types";
 
 const BANNER_DISMISSED_KEY = "podium.keylessBannerDismissed";
@@ -103,6 +107,11 @@ export function App() {
     PendingInteraction[]
   >([]);
   const [eventsLoading, setEventsLoading] = useState(false);
+  const [sessionConfigOptions, setSessionConfigOptions] = useState<{
+    sessionId: string;
+    options: SessionConfigOptions;
+  } | null>(null);
+  const [configOptionsLoading, setConfigOptionsLoading] = useState(false);
   const [globalConn, setGlobalConn] = useState<ConnectionState>("offline");
   const [sessionConn, setSessionConn] = useState<ConnectionState>("offline");
   const [podiumSettings, setPodiumSettings] = useState<PodiumSettings | null>(
@@ -124,6 +133,8 @@ export function App() {
   const highestSeqRef = useRef(0);
   const envRefreshEpochRef = useRef(0);
   const sessionTitleVersionRef = useRef<Map<string, number>>(new Map());
+  const sessionConfigVersionRef = useRef<Map<string, number>>(new Map());
+  const configFetchEpochRef = useRef(0);
   const lastSettingsRef = useRef<{
     serverInstanceId: string;
     version: number;
@@ -172,6 +183,7 @@ export function App() {
   const loadInitialData = useCallback(async () => {
     const epoch = ++envRefreshEpochRef.current;
     const startTitleVersions = new Map(sessionTitleVersionRef.current);
+    const startConfigVersions = new Map(sessionConfigVersionRef.current);
     setSessionsLoading(true);
     try {
       const [agentList, sessionList, settings] = await Promise.all([
@@ -187,16 +199,27 @@ export function App() {
         applyPodiumSettings(settings);
       }
       // Apply the list snapshot before any per-session lookup, preserving any
-      // newer title delivered by SSE or a completed PATCH while `loadInitialData`
-      // was in flight.
+      // newer title or config delivered by SSE or a completed PATCH while
+      // `loadInitialData` was in flight.
       setSessions((prev) => {
         const prevById = new Map(prev.map((s) => [s.id, s]));
         return sessionList.map((s) => {
           const prevSession = prevById.get(s.id);
           const startedVer = startTitleVersions.get(s.id) ?? 0;
           const currentVer = sessionTitleVersionRef.current.get(s.id) ?? 0;
-          if (prevSession && currentVer > startedVer) {
-            return { ...s, title: prevSession.title };
+          const startedCfgVer = startConfigVersions.get(s.id) ?? 0;
+          const currentCfgVer = sessionConfigVersionRef.current.get(s.id) ?? 0;
+          if (!prevSession) {
+            return s;
+          }
+          const preserveTitle = currentVer > startedVer;
+          const preserveConfig = currentCfgVer > startedCfgVer;
+          if (preserveTitle || preserveConfig) {
+            return {
+              ...s,
+              ...(preserveTitle ? { title: prevSession.title } : {}),
+              ...(preserveConfig ? { config: prevSession.config } : {}),
+            };
           }
           return s;
         });
@@ -289,10 +312,26 @@ export function App() {
                 (sessionTitleVersionRef.current.get(incoming.id) ?? 0) + 1,
               );
             }
+            if (
+              !prevSession ||
+              prevSession.config?.model !== incoming.config?.model ||
+              prevSession.config?.effort !== incoming.config?.effort ||
+              prevSession.config?.permissionMode !==
+                incoming.config?.permissionMode
+            ) {
+              sessionConfigVersionRef.current.set(
+                incoming.id,
+                (sessionConfigVersionRef.current.get(incoming.id) ?? 0) + 1,
+              );
+            }
           } else if (delta.type === "session_removed") {
             sessionTitleVersionRef.current.set(
               delta.sessionId,
               (sessionTitleVersionRef.current.get(delta.sessionId) ?? 0) + 1,
+            );
+            sessionConfigVersionRef.current.set(
+              delta.sessionId,
+              (sessionConfigVersionRef.current.get(delta.sessionId) ?? 0) + 1,
             );
           }
           setSessions((prev) => mergeSessionList(prev, delta));
@@ -562,21 +601,28 @@ export function App() {
   }, [isAuthorized, selectedSessionId, checkAuth]);
 
   const handleSelectSession = (sessionId: string) => {
+    if (sessionId !== selectedSessionId) {
+      setSessionConfigOptions(null);
+    }
     setSelectedSessionId(sessionId);
     writeSelectedSessionToUrl(sessionId);
   };
 
   const handleBackMobile = () => {
+    setSessionConfigOptions(null);
     setSelectedSessionId(null);
     writeSelectedSessionToUrl(null);
   };
 
   const handleLogout = async () => {
     envRefreshEpochRef.current += 1;
+    configFetchEpochRef.current += 1;
     await logoutSession().catch(() => undefined);
     setDoctorModalOpen(false);
     setRemoteModalOpen(false);
     setRemoteModalReturnFocusSelector(undefined);
+    setSessionConfigOptions(null);
+    setConfigOptionsLoading(false);
     setSelectedSessionId(null);
     writeSelectedSessionToUrl(null);
     setAgents([]);
@@ -665,6 +711,100 @@ export function App() {
             }
             return prev.map((s) =>
               s.id === updated.id ? { ...s, title: updated.title } : s,
+            );
+          });
+        }
+        return updated;
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      }
+    },
+    [handleControlError],
+  );
+
+  const refreshSelectedConfigOptions = useCallback(
+    async (sessionId: string) => {
+      const epoch = ++configFetchEpochRef.current;
+      setSessionConfigOptions((prev) =>
+        prev && prev.sessionId === sessionId ? prev : null,
+      );
+      setConfigOptionsLoading(true);
+      try {
+        const opts = await fetchSessionConfigOptions(sessionId);
+        if (
+          configFetchEpochRef.current === epoch &&
+          selectedSessionIdRef.current === sessionId
+        ) {
+          setSessionConfigOptions({ sessionId, options: opts });
+        }
+      } catch (err) {
+        if (
+          err instanceof ApiError &&
+          (err.status === 401 || err.status === 403)
+        ) {
+          void checkAuth();
+        }
+        if (
+          configFetchEpochRef.current === epoch &&
+          selectedSessionIdRef.current === sessionId
+        ) {
+          setSessionConfigOptions(null);
+        }
+      } finally {
+        if (configFetchEpochRef.current === epoch) {
+          setConfigOptionsLoading(false);
+        }
+      }
+    },
+    [checkAuth],
+  );
+
+  const selectedSessionForConfig =
+    sessions.find((s) => s.id === selectedSessionId) ?? null;
+  const selectedSessionConfigurable = Boolean(
+    selectedSessionForConfig?.capabilities.configureSession,
+  );
+  const selectedSessionModel = selectedSessionForConfig?.config?.model;
+  const selectedSessionControlMode = selectedSessionForConfig?.controlMode;
+
+  useEffect(() => {
+    if (!isAuthorized || !selectedSessionId) {
+      configFetchEpochRef.current += 1;
+      setSessionConfigOptions(null);
+      setConfigOptionsLoading(false);
+      return;
+    }
+    void refreshSelectedConfigOptions(selectedSessionId);
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    selectedSessionConfigurable,
+    selectedSessionModel,
+    selectedSessionControlMode,
+    refreshSelectedConfigOptions,
+  ]);
+
+  const handleUpdateSessionConfig = useCallback(
+    async (sessionId: string, patch: UpdateSessionConfigInput) => {
+      const startConfigVersion =
+        sessionConfigVersionRef.current.get(sessionId) ?? 0;
+      try {
+        const updated = await updateSessionConfig(sessionId, patch);
+        if (
+          (sessionConfigVersionRef.current.get(sessionId) ?? 0) ===
+          startConfigVersion
+        ) {
+          sessionConfigVersionRef.current.set(
+            sessionId,
+            startConfigVersion + 1,
+          );
+          setSessions((prev) => {
+            if (!prev.some((s) => s.id === updated.id)) {
+              return prev;
+            }
+            return prev.map((s) =>
+              s.id === updated.id ? { ...s, config: updated.config } : s,
             );
           });
         }
@@ -885,6 +1025,12 @@ export function App() {
         >
           <TranscriptPane
             session={selectedSession}
+            configOptions={
+              sessionConfigOptions?.sessionId === selectedSessionId
+                ? sessionConfigOptions.options
+                : null
+            }
+            configOptionsLoading={configOptionsLoading}
             events={events}
             pendingInteractions={pendingInteractions}
             loading={eventsLoading}
@@ -893,6 +1039,7 @@ export function App() {
             podiumSettings={podiumSettings}
             onBackMobile={handleBackMobile}
             onRenameSession={handleRenameSession}
+            onUpdateSessionConfig={handleUpdateSessionConfig}
             onRefreshSession={handleRefreshSelectedSession}
             onSendMessage={handleSendMessage}
             onInterruptTurn={handleInterruptTurn}

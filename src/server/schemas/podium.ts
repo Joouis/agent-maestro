@@ -17,7 +17,88 @@ export const AgentCapabilitiesSchema = z.object({
   interruptTurn: z.boolean(),
   forkSession: z.boolean(),
   renameSession: z.boolean(),
+  configureSession: z.boolean(),
 });
+
+export const SessionConfigOptionSchema = z
+  .object({
+    value: z.string(),
+    label: z.string(),
+    description: z.string().optional(),
+    dangerous: z.boolean().optional(),
+    supportedEfforts: z.array(z.string()).optional(),
+    defaultEffort: z.string().optional(),
+  })
+  .openapi("SessionConfigOption");
+
+export const SessionConfigSchema = z
+  .object({
+    model: z.string().optional(),
+    effort: z.string().optional(),
+    permissionMode: z.string().optional(),
+  })
+  .openapi("SessionConfig");
+
+export const SessionConfigOptionsSchema = z
+  .object({
+    models: z.array(SessionConfigOptionSchema),
+    efforts: z.array(SessionConfigOptionSchema),
+    permissionModes: z.array(SessionConfigOptionSchema),
+    current: SessionConfigSchema.optional(),
+    editable: z.object({
+      model: z.boolean(),
+      effort: z.boolean(),
+      permissionMode: z.boolean(),
+    }),
+  })
+  .openapi("SessionConfigOptions");
+
+const CONFIG_VALUE_PATTERN = /^[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*$/;
+
+export const UpdateSessionConfigRequestSchema = z
+  .object({
+    model: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .regex(
+        CONFIG_VALUE_PATTERN,
+        "Model value cannot start with '-' or contain whitespace/control characters",
+      )
+      .optional(),
+    effort: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .regex(
+        CONFIG_VALUE_PATTERN,
+        "Effort value cannot start with '-' or contain whitespace/control characters",
+      )
+      .optional(),
+    permissionMode: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(
+        CONFIG_VALUE_PATTERN,
+        "Permission mode cannot start with '-' or contain whitespace/control characters",
+      )
+      .optional(),
+  })
+  .refine(
+    (data) =>
+      data.model !== undefined ||
+      data.effort !== undefined ||
+      data.permissionMode !== undefined,
+    {
+      message:
+        "At least one configuration field (model, effort, or permissionMode) must be provided",
+    },
+  )
+  .openapi("UpdateSessionConfigRequest");
 
 export const AgentInfoSchema = z
   .object({
@@ -110,6 +191,7 @@ export const UnifiedSessionSchema = z
     controlMode: SessionControlModeSchema,
     status: SessionStatusSchema,
     capabilities: AgentCapabilitiesSchema,
+    config: SessionConfigSchema.optional(),
     lockState: SessionLockStateSchema.optional(),
     lockReason: z.string().optional(),
     pendingInteractions: z.array(PendingInteractionSchema).optional(),

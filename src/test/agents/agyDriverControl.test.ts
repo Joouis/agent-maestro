@@ -4,7 +4,11 @@ import * as os from "os";
 import * as path from "path";
 
 import type { AcpTransport } from "../../agents/drivers/acpClient";
-import { AgyDriver } from "../../agents/drivers/agyDriver";
+import {
+  AgyDriver,
+  parseAgyModelsCliOutput,
+  splitAgyModelAndEffort,
+} from "../../agents/drivers/agyDriver";
 import { AgentControlError, type SessionStreamEvent } from "../../agents/types";
 
 class ScriptedAgyTransport implements AcpTransport {
@@ -274,6 +278,455 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       t3.resolvePrompt("end_turn");
       await new Promise((r) => setTimeout(r, 110));
       assert.strictEqual(t3.closed, true);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("splits Agy model/effort names, parses `agy models` CLI output, and applies cold & live ACP session/set_config_option", async () => {
+    assert.deepStrictEqual(splitAgyModelAndEffort("gemini-4-neon-xhigh"), {
+      model: "gemini-4-neon",
+      effort: "xhigh",
+    });
+    assert.deepStrictEqual(splitAgyModelAndEffort("gemini-4-flash"), {
+      model: "gemini-4-flash",
+    });
+
+    const parsedCli = parseAgyModelsCliOutput(
+      [
+        "gemini-4-neon-low\tGemini 4 Neon (Low)",
+        "gemini-4-neon-high\tGemini 4 Neon (High)",
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+        "gemini-4-flash\tGemini 4 Flash",
+      ].join("\n"),
+    );
+    assert.strictEqual(parsedCli.models.length, 2);
+    assert.deepStrictEqual(parsedCli.models[0], {
+      value: "gemini-4-neon",
+      label: "Gemini 4 Neon",
+      supportedEfforts: ["low", "high", "xhigh"],
+    });
+    assert.deepStrictEqual(parsedCli.models[1], {
+      value: "gemini-4-flash",
+      label: "Gemini 4 Flash",
+      supportedEfforts: [],
+    });
+
+    const sessId = "66666666-6666-4666-8666-666666666666";
+    await seedAgyManagedSession(tmpDir, sessId);
+    const transcriptPath = path.join(
+      tmpDir,
+      "brain",
+      sessId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    await fs.appendFile(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-10T07:00:05.000Z",
+        model: "gemini-4-neon-high",
+        content: "Ready.",
+        tool_calls: [],
+      })}\n`,
+      "utf8",
+    );
+
+    const agyConfigOptions = [
+      {
+        id: "model",
+        category: "model",
+        currentValue: "gemini-4-neon",
+        options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "gemini-4-flash", name: "Gemini 4 Flash" },
+        ],
+      },
+      {
+        id: "thought_level",
+        category: "thought_level",
+        currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "XHigh" },
+        ],
+      },
+      {
+        id: "mode",
+        category: "mode",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "accept-edits", name: "Accept edits" },
+          { value: "plan", name: "Plan" },
+        ],
+      },
+    ];
+
+    class ConfigScriptedAgyTransport extends ScriptedAgyTransport {
+      override send(line: string): void {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        const id = msg.id as number | undefined;
+        const method = msg.method as string | undefined;
+        if (method === "session/load" && id !== undefined) {
+          this.sent.push(msg);
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id,
+                result: { configOptions: agyConfigOptions },
+              });
+            }
+          });
+          return;
+        }
+        if (method === "session/set_config_option" && id !== undefined) {
+          this.sent.push(msg);
+          const p = msg.params as { configId?: string; value?: string };
+          const updated = agyConfigOptions.map((c) =>
+            c.id === p.configId ? { ...c, currentValue: p.value } : c,
+          );
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id,
+                result: { configOptions: updated },
+              });
+            }
+          });
+          return;
+        }
+        super.send(line);
+      }
+    }
+
+    const transports: ConfigScriptedAgyTransport[] = [];
+    let locked = false;
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => locked,
+      fetchAcpSessionList: async () => [
+        { sessionId: sessId, cwd: workspaceDir, title: "Agy Config Session" },
+      ],
+      createTransport: () => {
+        const t = new ConfigScriptedAgyTransport();
+        transports.push(t);
+        return t;
+      },
+    });
+
+    try {
+      const snap = await driver.getSession(sessId);
+      assert.deepStrictEqual(snap?.config, {
+        model: "gemini-4-neon",
+        effort: "high",
+      });
+      assert.strictEqual(snap?.capabilities.configureSession, true);
+
+      // Invalid permission mode rejects with 400 unsupported.
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, {
+          permissionMode: "bypassPermissions",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+
+      // Cold update queues values and replays on session/load.
+      const cold = await driver.updateSessionConfig(sessId, {
+        model: "gemini-4-flash",
+        effort: "xhigh",
+        permissionMode: "accept-edits",
+      });
+      assert.deepStrictEqual(cold.config, {
+        model: "gemini-4-flash",
+        effort: "xhigh",
+        permissionMode: "accept-edits",
+      });
+
+      await driver.sendMessage(sessId, { text: "Run turn" });
+      assert.strictEqual(transports.length, 1);
+      const t = transports[0];
+      assert.ok(
+        t.sent.some(
+          (m) =>
+            m.method === "session/set_config_option" &&
+            (m.params as Record<string, unknown>)?.configId === "model" &&
+            (m.params as Record<string, unknown>)?.value === "gemini-4-flash",
+        ),
+      );
+      assert.ok(
+        t.sent.some(
+          (m) =>
+            m.method === "session/set_config_option" &&
+            (m.params as Record<string, unknown>)?.configId ===
+              "thought_level" &&
+            (m.params as Record<string, unknown>)?.value === "xhigh",
+        ),
+      );
+      assert.ok(
+        t.sent.some(
+          (m) =>
+            m.method === "session/set_config_option" &&
+            (m.params as Record<string, unknown>)?.configId === "mode" &&
+            (m.params as Record<string, unknown>)?.value === "accept-edits",
+        ),
+      );
+
+      // Mid-turn update rejects with 409 turn_in_progress.
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { permissionMode: "plan" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+
+      t.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+
+      const opts = await driver.getConfigOptions(sessId);
+      assert.deepStrictEqual(
+        opts.permissionModes.map((m) => m.value),
+        ["default", "accept-edits", "plan"],
+      );
+
+      const live = await driver.updateSessionConfig(sessId, {
+        permissionMode: "plan",
+      });
+      assert.strictEqual(live.config?.permissionMode, "plan");
+
+      // External presence lock on idle managed runtime marks lockState=busy,
+      // sets configureSession=false, and blocks config update with 409 session_busy.
+      locked = true;
+      const lockedIdleOpts = await driver.getConfigOptions(sessId);
+      assert.strictEqual(lockedIdleOpts.editable.model, false);
+      assert.strictEqual(lockedIdleOpts.editable.permissionMode, false);
+      assert.strictEqual((await driver.getSession(sessId))?.lockState, "busy");
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { effort: "low" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_busy",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("AgyDriver clears stale effort on non-effort models, validates effort, aborts on afterLoad failure, handles current_mode_update, and isolates per-session current config", async () => {
+    const sessA = "77777777-7777-4777-8777-777777777771";
+    const sessB = "77777777-7777-4777-8777-777777777772";
+    await seedAgyManagedSession(tmpDir, sessA);
+    await seedAgyManagedSession(tmpDir, sessB);
+
+    const transcriptA = path.join(
+      tmpDir,
+      "brain",
+      sessA,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    await fs.appendFile(
+      transcriptA,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-10T07:01:00.000Z",
+          model: "gemini-4-neon-xhigh",
+          content: "First",
+          tool_calls: [],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-10T07:02:00.000Z",
+          model: "gemini-4-flash",
+          content: "Switched to non-effort model",
+          tool_calls: [],
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const agyConfigOptions = [
+      {
+        id: "model",
+        category: "model",
+        currentValue: "gemini-4-flash",
+        options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "gemini-4-flash", name: "Gemini 4 Flash" },
+        ],
+      },
+      {
+        id: "mode",
+        category: "mode",
+        currentValue: "plan",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "accept-edits", name: "Accept edits" },
+          { value: "plan", name: "Plan" },
+        ],
+      },
+    ];
+
+    let failConfigId: string | undefined = "mode";
+    class EdgeAgyTransport extends ScriptedAgyTransport {
+      override send(line: string): void {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        const id = msg.id as number | undefined;
+        const method = msg.method as string | undefined;
+        if (method === "session/load" && id !== undefined) {
+          this.sent.push(msg);
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id,
+                result: { configOptions: agyConfigOptions },
+              });
+            }
+          });
+          return;
+        }
+        if (method === "session/set_config_option" && id !== undefined) {
+          this.sent.push(msg);
+          const p = msg.params as { configId?: string; value?: string };
+          queueMicrotask(() => {
+            if (!this.closed) {
+              if (failConfigId && p.configId === failConfigId) {
+                this.emit({
+                  jsonrpc: "2.0",
+                  id,
+                  error: { code: -32602, message: "unsupported option" },
+                });
+              } else {
+                const updated = agyConfigOptions.map((c) =>
+                  c.id === p.configId ? { ...c, currentValue: p.value } : c,
+                );
+                this.emit({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { configOptions: updated },
+                });
+              }
+            }
+          });
+          return;
+        }
+        super.send(line);
+      }
+    }
+
+    const transports: EdgeAgyTransport[] = [];
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [
+        { sessionId: sessA, cwd: workspaceDir, title: "Agy A" },
+        { sessionId: sessB, cwd: workspaceDir, title: "Agy B" },
+      ],
+      createTransport: () => {
+        const t = new EdgeAgyTransport();
+        transports.push(t);
+        return t;
+      },
+    });
+
+    try {
+      // Stale effort from earlier `gemini-4-neon-xhigh` cleared when `gemini-4-flash` appears.
+      const snapA = await driver.getSession(sessA);
+      assert.deepStrictEqual(snapA?.config, { model: "gemini-4-flash" });
+
+      // Invalid effort value rejected with 400 unsupported.
+      await assert.rejects(
+        driver.updateSessionConfig(sessA, { effort: "bogus" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+
+      // Failed afterLoad replay aborts sendMessage BEFORE session/prompt and clears override.
+      await driver.updateSessionConfig(sessA, { permissionMode: "plan" });
+      await assert.rejects(
+        driver.sendMessage(sessA, { text: "Must abort" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(transports.length, 1);
+      assert.strictEqual(
+        transports[0].sent.some((m) => m.method === "session/prompt"),
+        false,
+      );
+      assert.strictEqual(
+        (await driver.getSession(sessA))?.config?.permissionMode,
+        undefined,
+      );
+
+      // Load sessA cleanly -> current_mode_update updates mode live, and sessA's current
+      // config does NOT leak into unprobed sessB.
+      failConfigId = undefined;
+      await driver.sendMessage(sessA, { text: "Start A" });
+      const liveA = transports[transports.length - 1];
+      liveA.emit({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sessA,
+          update: {
+            sessionUpdate: "current_mode_update",
+            currentModeId: "accept-edits",
+          },
+        },
+      });
+      assert.strictEqual(
+        (await driver.getSession(sessA))?.config?.permissionMode,
+        "accept-edits",
+      );
+
+      const optsB = await driver.getConfigOptions(sessB);
+      assert.strictEqual(optsB.current?.permissionMode, undefined);
+      assert.strictEqual(optsB.current?.model, undefined);
+
+      // Agent-level getConfigOptions() must NOT inherit sessA's current mode or invent efforts when ACP omits thought_level.
+      const agentOpts = await driver.getConfigOptions();
+      assert.strictEqual(agentOpts.current, undefined);
+      assert.deepStrictEqual(agentOpts.efforts, []);
+      assert.strictEqual(agentOpts.editable.effort, false);
+
+      // Model with no `thought_level` in ACP disables effort editing instead of inventing defaults.
+      const optsA = await driver.getConfigOptions(sessA);
+      assert.deepStrictEqual(optsA.efforts, []);
+      assert.strictEqual(optsA.editable.effort, false);
+
+      // Partial live failure keeps earlier model update while failing mode.
+      liveA.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 15));
+      failConfigId = "mode";
+      await assert.rejects(
+        driver.updateSessionConfig(sessA, {
+          model: "gemini-4-neon",
+          permissionMode: "plan",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        (await driver.getSession(sessA))?.config?.model,
+        "gemini-4-neon",
+      );
     } finally {
       driver.dispose();
     }

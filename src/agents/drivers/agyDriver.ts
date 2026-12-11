@@ -1,4 +1,4 @@
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
@@ -9,6 +9,7 @@ import {
   createCliVersionCache,
   isCliAvailable,
   probeCliVersion,
+  terminateChildProcess,
 } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
 import type { AgentDriver, ProbeOptions } from "../driver";
@@ -22,6 +23,9 @@ import {
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionConfig,
+  type SessionConfigOption,
+  type SessionConfigOptions,
   type SessionControlMode,
   type SessionDelta,
   type SessionLockState,
@@ -30,6 +34,7 @@ import {
   type ToolKind,
   type UnifiedEvent,
   type UnifiedSession,
+  type UpdateSessionConfigInput,
   makeSessionId,
 } from "../types";
 import {
@@ -38,6 +43,13 @@ import {
   type AcpSessionSummary,
   type AcpTransport,
 } from "./acpClient";
+import {
+  type ParsedAcpSessionConfigState,
+  formatEffortLabel,
+  mergeConfigValues,
+  parseAcpConfigOptionsList,
+  parseAcpLoadConfigState,
+} from "./acpConfigOptions";
 import { AcpManagedSessionController } from "./acpManagedController";
 import { isCrossOsMount, isSafeNativeId } from "./pathSafety";
 
@@ -50,6 +62,7 @@ const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
   interruptTurn: false,
   forkSession: false,
   renameSession: false,
+  configureSession: false,
 };
 
 const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -61,6 +74,7 @@ const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
   interruptTurn: false,
   forkSession: false,
   renameSession: false,
+  configureSession: true,
 };
 
 const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -72,7 +86,98 @@ const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
   interruptTurn: true,
   forkSession: false,
   renameSession: false,
+  configureSession: true,
 };
+
+const AGY_FALLBACK_MODES: readonly SessionConfigOption[] = [
+  {
+    value: "default",
+    label: "Default",
+    description: "Ask before edits and commands, per your permission settings.",
+  },
+  {
+    value: "accept-edits",
+    label: "Accept edits",
+    description: "Approve file edits in the workspace without asking.",
+  },
+  {
+    value: "plan",
+    label: "Plan",
+    description: "Plan carefully before executing a task.",
+  },
+];
+
+const AGY_VALID_MODES = new Set(["default", "accept-edits", "plan"]);
+const AGY_VALID_EFFORTS = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+const AGY_EFFORT_SUFFIX_PATTERN =
+  /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i;
+
+export function splitAgyModelAndEffort(rawModel: string): {
+  model: string;
+  effort?: string;
+} {
+  const trimmed = rawModel.trim();
+  const match = AGY_EFFORT_SUFFIX_PATTERN.exec(trimmed);
+  if (!match) {
+    return { model: trimmed };
+  }
+  return { model: match[1], effort: match[2].toLowerCase() };
+}
+
+export function parseAgyModelsCliOutput(stdout: string): {
+  models: SessionConfigOption[];
+  effortsByModel: Map<string, string[]>;
+} {
+  const models: SessionConfigOption[] = [];
+  const labelByModel = new Map<string, string>();
+  const effortsByModel = new Map<string, string[]>();
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const [idPart, displayPart] = line.split("\t");
+    const rawId = idPart?.trim();
+    if (!rawId) {
+      continue;
+    }
+    const { model, effort } = splitAgyModelAndEffort(rawId);
+    const cleanedLabel = (displayPart?.trim() ?? model).replace(
+      /\s*\((?:None|Minimal|Low|Medium|High|XHigh|Max)\)\s*$/i,
+      "",
+    );
+    if (!labelByModel.has(model)) {
+      labelByModel.set(model, cleanedLabel || model);
+    }
+    if (effort) {
+      const list = effortsByModel.get(model) ?? [];
+      if (!list.includes(effort)) {
+        list.push(effort);
+        effortsByModel.set(model, list);
+      }
+    }
+  }
+
+  for (const [value, label] of labelByModel) {
+    const supportedEfforts = effortsByModel.get(value) ?? [];
+    models.push({
+      value,
+      label,
+      supportedEfforts,
+    });
+  }
+
+  return { models, effortsByModel };
+}
 
 const MAX_HOT_TAILS = 12;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
@@ -84,6 +189,7 @@ const CONVERSATIONS_LIST_CACHE_MS = 5_000;
 const CONVERSATIONS_LIST_TIMEOUT_MS = 5_000;
 const ACP_LIST_CACHE_MS = 60_000;
 const ACP_LIST_FAILURE_BACKOFF_MS = 60_000;
+const CLI_MODELS_FAILURE_BACKOFF_MS = 30_000;
 const MAX_TITLE_LENGTH = 140;
 
 const BUSY_LOCK_REASON = "Open in another Antigravity window — live watch only";
@@ -126,6 +232,12 @@ export interface AgyDriverOptions {
   createTransport?: (nativeId: string, cwd: string) => AcpTransport;
 }
 
+interface AgySharedCatalog {
+  models: SessionConfigOption[];
+  efforts: SessionConfigOption[];
+  permissionModes: SessionConfigOption[];
+}
+
 interface HistoryEntryMeta {
   workspace?: string;
   display?: string;
@@ -137,6 +249,8 @@ interface AgyNormalizerState {
   pendingToolCallIds: Array<{ callId: string; name: string }>;
   firstUserText?: string;
   createdAt?: string;
+  model?: string;
+  effort?: string;
   lastStepKind?:
     | "user"
     | "planner_tools"
@@ -386,6 +500,12 @@ export function normalizeAgyTranscriptLine(
     }
 
     case "PLANNER_RESPONSE": {
+      const rawModel = asString(entry.model);
+      if (rawModel) {
+        const split = splitAgyModelAndEffort(rawModel);
+        state.model = split.model;
+        state.effort = split.effort;
+      }
       const rawThinking =
         typeof entry.thinking === "string" ? entry.thinking.trim() : "";
       const rawContent =
@@ -621,6 +741,28 @@ export class AgyDriver implements AgentDriver {
     string,
     { locked: boolean; checkedAt: number }
   >();
+  /** Per-session config overrides queued for `session/set_config_option` upon load or applied on live runtimes. */
+  private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  private readonly configChains = new Map<string, Promise<unknown>>();
+  private readonly activeConfigUpdates = new Map<
+    string,
+    Set<Promise<unknown>>
+  >();
+  private readonly sendAdmissions = new Map<string, number>();
+  /** Live ACP configOptions observed per session. */
+  private readonly acpConfigBySession = new Map<
+    string,
+    ParsedAcpSessionConfigState
+  >();
+  /** Shared option lists discovered from ACP (never leaks per-session `current` into other sessions). */
+  private latestAcpCatalog?: AgySharedCatalog;
+  private cliModelsCache?: {
+    fetchedAt: number;
+    models: SessionConfigOption[];
+  };
+  private cliModelsFailedAt = 0;
+  private cliModelsInFlight?: Promise<SessionConfigOption[]>;
+  private disposed = false;
 
   private cliAvailableCache?: { value: boolean; checkedAt: number };
   private flockAvailableCache?: boolean;
@@ -682,6 +824,90 @@ export class AgyDriver implements AgentDriver {
           void this.emitSessionUpdate(nativeId);
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
+      },
+      afterLoad: async (nativeId, info) => {
+        const parsed = parseAcpLoadConfigState(info.loadResult, {
+          permissionConfigId: "mode",
+        });
+        if (
+          parsed.models.length > 0 ||
+          parsed.efforts.length > 0 ||
+          parsed.permissionModes.length > 0
+        ) {
+          this.acpConfigBySession.set(nativeId, parsed);
+          this.recordSharedCatalog(parsed);
+        }
+        const pending = this.pendingConfigOverrides.get(nativeId);
+        if (pending) {
+          try {
+            const applied = await this.applyAgyAcpConfigPatch(
+              nativeId,
+              info.client,
+              pending,
+            );
+            this.consumePendingOverrides(nativeId, applied);
+          } catch (error) {
+            logger.warn(
+              `[antigravity] Failed to replay queued session config on load for ${nativeId}:`,
+              error,
+            );
+            this.acpConfigBySession.delete(nativeId);
+            this.pendingConfigOverrides.delete(nativeId);
+            this.lastEmittedState.delete(nativeId);
+            void this.emitSessionUpdate(nativeId);
+            if (error instanceof AgentControlError) {
+              throw error;
+            }
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Failed to apply queued Antigravity configuration: ${error.message}`
+                : "Failed to apply queued Antigravity configuration",
+            );
+          }
+        }
+      },
+      onConfigUpdate: (nativeId, update) => {
+        if (Array.isArray(update.configOptions)) {
+          const parsed = parseAcpConfigOptionsList(update.configOptions, {
+            permissionConfigId: "mode",
+          });
+          if (
+            parsed.models.length > 0 ||
+            parsed.efforts.length > 0 ||
+            parsed.permissionModes.length > 0
+          ) {
+            this.acpConfigBySession.set(nativeId, parsed);
+            this.recordSharedCatalog(parsed);
+            void this.emitSessionUpdate(nativeId);
+          }
+          return;
+        }
+        const currentModeId = asString(update.currentModeId);
+        if (currentModeId) {
+          const existing = this.acpConfigBySession.get(nativeId);
+          const nextState: ParsedAcpSessionConfigState = existing
+            ? {
+                ...existing,
+                current: {
+                  ...existing.current,
+                  permissionMode: currentModeId,
+                },
+              }
+            : {
+                models: this.latestAcpCatalog?.models.slice() ?? [],
+                efforts: this.latestAcpCatalog?.efforts.slice() ?? [],
+                permissionModes:
+                  this.latestAcpCatalog?.permissionModes.slice() ?? [],
+                current: { permissionMode: currentModeId },
+                configIds: { permissionMode: "mode" },
+              };
+          this.acpConfigBySession.set(nativeId, nextState);
+          void this.emitSessionUpdate(nativeId);
+        }
+      },
+      onRuntimeClosed: (nativeId) => {
+        this.acpConfigBySession.delete(nativeId);
       },
       onPollDisk: async (nativeId) => {
         await this.pollSessionTail(nativeId, true);
@@ -867,6 +1093,10 @@ export class AgyDriver implements AgentDriver {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
 
+    const pendingConfigsOnEntry = Array.from(
+      this.activeConfigUpdates.get(nativeId) ?? [],
+    );
+
     let session = await this.buildSessionSnapshot(nativeId, true);
     if (!session) {
       throw new AgentControlError("session_not_found", "Session not found");
@@ -882,8 +1112,61 @@ export class AgyDriver implements AgentDriver {
       }
     }
 
-    await this.ensureTail(nativeId);
-    return this.managed.sendMessage(nativeId, session.cwd, input);
+    const awaitedConfigs = new Set<Promise<unknown>>();
+    const awaitConfigSet = async (list: Promise<unknown>[]) => {
+      for (const p of list) {
+        if (awaitedConfigs.has(p)) {
+          continue;
+        }
+        awaitedConfigs.add(p);
+        try {
+          await p;
+        } catch (err) {
+          if (err instanceof AgentControlError) {
+            throw err;
+          }
+          throw new AgentControlError(
+            "unsupported",
+            err instanceof Error
+              ? `Aborted send because pending configuration update failed: ${err.message}`
+              : "Aborted send because pending configuration update failed",
+          );
+        }
+      }
+    };
+    await awaitConfigSet(pendingConfigsOnEntry);
+    while (
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      const activeSet = Array.from(
+        this.activeConfigUpdates.get(nativeId) ?? [],
+      );
+      if (activeSet.length > 0) {
+        await awaitConfigSet(activeSet);
+      } else {
+        const tail = this.configChains.get(nativeId);
+        if (tail) {
+          await awaitConfigSet([tail]);
+        }
+      }
+    }
+
+    this.sendAdmissions.set(
+      nativeId,
+      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+    );
+    try {
+      await this.ensureTail(nativeId);
+      return await this.managed.sendMessage(nativeId, session.cwd, input);
+    } finally {
+      const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.sendAdmissions.delete(nativeId);
+      } else {
+        this.sendAdmissions.set(nativeId, remaining);
+      }
+    }
   }
 
   async interruptTurn(nativeId: string): Promise<void> {
@@ -970,8 +1253,508 @@ export class AgyDriver implements AgentDriver {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.managed.dispose();
+    this.pendingConfigOverrides.clear();
+    this.acpConfigBySession.clear();
+    this.latestAcpCatalog = undefined;
+    this.cliModelsCache = undefined;
+    this.cliModelsInFlight = undefined;
     this.stopWatching();
+  }
+
+  private recordSharedCatalog(parsed: ParsedAcpSessionConfigState): void {
+    const prev = this.latestAcpCatalog;
+    this.latestAcpCatalog = {
+      models:
+        parsed.models.length > 0 ? parsed.models.slice() : (prev?.models ?? []),
+      efforts:
+        parsed.efforts.length > 0
+          ? parsed.efforts.slice()
+          : (prev?.efforts ?? []),
+      permissionModes:
+        parsed.permissionModes.length > 0
+          ? parsed.permissionModes.slice()
+          : (prev?.permissionModes ?? []),
+    };
+  }
+
+  private consumePendingOverrides(
+    nativeId: string,
+    applied: SessionConfig,
+  ): void {
+    const prev = this.pendingConfigOverrides.get(nativeId);
+    if (!prev) {
+      return;
+    }
+    const remaining: SessionConfig = { ...prev };
+    if (applied.model !== undefined) {
+      delete remaining.model;
+    }
+    if (applied.effort !== undefined) {
+      delete remaining.effort;
+    }
+    if (applied.permissionMode !== undefined) {
+      delete remaining.permissionMode;
+    }
+    if (Object.keys(remaining).length === 0) {
+      this.pendingConfigOverrides.delete(nativeId);
+    } else {
+      this.pendingConfigOverrides.set(nativeId, remaining);
+    }
+  }
+
+  private async fetchAgyCliModels(): Promise<SessionConfigOption[]> {
+    const now = Date.now();
+    if (
+      this.cliModelsCache &&
+      now - this.cliModelsCache.fetchedAt < ACP_LIST_CACHE_MS
+    ) {
+      return this.cliModelsCache.models;
+    }
+    if (now - this.cliModelsFailedAt < CLI_MODELS_FAILURE_BACKOFF_MS) {
+      return this.cliModelsCache?.models ?? [];
+    }
+    if (this.cliModelsInFlight) {
+      return this.cliModelsInFlight;
+    }
+
+    const task = (async (): Promise<SessionConfigOption[]> => {
+      if (this.createTransportFn || this.disposed) {
+        return [];
+      }
+      const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+      if (!homeFlags.supported) {
+        return [];
+      }
+      const spec = buildCliSpawnSpec(
+        this.agyCommand,
+        ["models", ...homeFlags.extraArgs],
+        {
+          cwd: os.tmpdir(),
+          platform: this.platform,
+        },
+      );
+      return new Promise<SessionConfigOption[]>((resolve) => {
+        let settled = false;
+        let stdout = "";
+        let killTimer: NodeJS.Timeout | undefined;
+        const finish = (models: SessionConfigOption[]) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
+          resolve(models);
+        };
+        const child = spawn(spec.command, spec.args, {
+          cwd: spec.cwd,
+          env: spec.env,
+          stdio: ["ignore", "pipe", "ignore"],
+          windowsHide: true,
+          ...(spec.windowsVerbatimArguments
+            ? { windowsVerbatimArguments: true }
+            : {}),
+        });
+        const timer = setTimeout(() => {
+          killTimer = terminateChildProcess(child, {
+            platform: this.platform,
+            usesWindowsCmdWrapper: spec.usesWindowsCmdWrapper,
+            graceMs: 0,
+          });
+          this.cliModelsFailedAt = Date.now();
+          logger.debug("`agy models` timed out");
+          finish(this.cliModelsCache?.models ?? []);
+        }, CONVERSATIONS_LIST_TIMEOUT_MS);
+        timer.unref();
+        child.stdout?.on("data", (chunk: Buffer) => {
+          if (stdout.length < 2 * 1024 * 1024) {
+            stdout += chunk.toString("utf8");
+          }
+        });
+        child.on("error", (err) => {
+          this.cliModelsFailedAt = Date.now();
+          logger.debug("`agy models` failed:", err);
+          finish(this.cliModelsCache?.models ?? []);
+        });
+        child.on("close", (code) => {
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
+          if (code !== 0) {
+            this.cliModelsFailedAt = Date.now();
+            logger.debug(`\`agy models\` exited with code ${code}`);
+            finish(this.cliModelsCache?.models ?? []);
+            return;
+          }
+          const parsed = parseAgyModelsCliOutput(stdout);
+          if (!this.disposed) {
+            this.cliModelsCache = {
+              fetchedAt: Date.now(),
+              models: parsed.models,
+            };
+          }
+          finish(parsed.models);
+        });
+      });
+    })().finally(() => {
+      if (this.cliModelsInFlight === task) {
+        this.cliModelsInFlight = undefined;
+      }
+    });
+
+    this.cliModelsInFlight = task;
+    return task;
+  }
+
+  private async applyAgyAcpConfigPatch(
+    nativeId: string,
+    client: AcpClient,
+    patch: UpdateSessionConfigInput,
+    appliedOut: SessionConfig = {},
+  ): Promise<SessionConfig> {
+    const applyOne = async (configId: string, value: string) => {
+      const res = await client.setConfigOption({
+        sessionId: nativeId,
+        configId,
+        value,
+      });
+      if (Array.isArray(res.configOptions)) {
+        const parsed = parseAcpConfigOptionsList(res.configOptions, {
+          permissionConfigId: "mode",
+        });
+        if (
+          parsed.models.length > 0 ||
+          parsed.efforts.length > 0 ||
+          parsed.permissionModes.length > 0
+        ) {
+          this.acpConfigBySession.set(nativeId, parsed);
+          this.recordSharedCatalog(parsed);
+        }
+      }
+    };
+
+    if (patch.model !== undefined) {
+      await applyOne("model", patch.model);
+      appliedOut.model = patch.model;
+    }
+    if (patch.effort !== undefined) {
+      await applyOne("thought_level", patch.effort);
+      appliedOut.effort = patch.effort;
+    }
+    if (patch.permissionMode !== undefined) {
+      await applyOne("mode", patch.permissionMode);
+      appliedOut.permissionMode = patch.permissionMode;
+    }
+    return appliedOut;
+  }
+
+  async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
+    const agyHome = this.getAgyHome();
+    const crossOs = isCrossOsMount(agyHome, this.platform);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const cliAvailable =
+      Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
+    let session: UnifiedSession | undefined;
+    if (nativeId) {
+      session = await this.buildSessionSnapshot(nativeId, true);
+    }
+
+    const sessionCatalog = nativeId
+      ? this.acpConfigBySession.get(nativeId)
+      : undefined;
+    const sharedCatalog = this.latestAcpCatalog;
+
+    let models: SessionConfigOption[] = [];
+    if (sessionCatalog && sessionCatalog.models.length > 0) {
+      models = sessionCatalog.models.slice();
+    } else if (sharedCatalog && sharedCatalog.models.length > 0) {
+      models = sharedCatalog.models.slice();
+    } else if (
+      cliAvailable &&
+      !crossOs &&
+      (homeFlags.supported || this.createTransportFn)
+    ) {
+      models = (await this.fetchAgyCliModels()).slice();
+    }
+
+    // If ACP provided base models without per-model `supportedEfforts`, enrich from `agy models`.
+    if (
+      models.length > 0 &&
+      models.every((m) => m.supportedEfforts === undefined) &&
+      cliAvailable &&
+      !crossOs &&
+      homeFlags.supported &&
+      !this.createTransportFn
+    ) {
+      const cliModels = await this.fetchAgyCliModels();
+      if (cliModels.length > 0) {
+        const byVal = new Map(cliModels.map((m) => [m.value, m]));
+        models = models.map((m) => {
+          const extra = byVal.get(m.value);
+          return extra?.supportedEfforts !== undefined
+            ? { ...m, supportedEfforts: extra.supportedEfforts }
+            : m;
+        });
+      }
+    }
+
+    // Never leak another session's `current` config into a different session
+    // or into agent-level discovery (`nativeId === undefined`).
+    const current = nativeId
+      ? mergeConfigValues(sessionCatalog?.current, session?.config)
+      : undefined;
+    if (current?.model && !models.some((m) => m.value === current.model)) {
+      models.unshift({ value: current.model, label: current.model });
+    }
+
+    const selectedModelMeta = current?.model
+      ? models.find((m) => m.value === current.model)
+      : undefined;
+    let efforts: SessionConfigOption[];
+    if (sessionCatalog) {
+      // Live ACP `session/load` or `config_option_update` is authoritative for
+      // whether `thought_level` exists for the loaded model.
+      efforts = sessionCatalog.efforts.slice();
+    } else if (selectedModelMeta?.supportedEfforts !== undefined) {
+      efforts = selectedModelMeta.supportedEfforts.map((value) => ({
+        value,
+        label: formatEffortLabel(value),
+      }));
+    } else if (sharedCatalog && sharedCatalog.efforts.length > 0) {
+      efforts = sharedCatalog.efforts.slice();
+    } else if (selectedModelMeta) {
+      // Model came from an ACP catalog that advertised no `thought_level` option.
+      efforts = [];
+    } else if (
+      models.length > 0 &&
+      models.every(
+        (m) =>
+          m.supportedEfforts !== undefined && m.supportedEfforts.length === 0,
+      )
+    ) {
+      // Agent-level catalog contains only models known to have no effort variants.
+      efforts = [];
+    } else if (
+      models.length > 0 &&
+      sharedCatalog &&
+      sharedCatalog.efforts.length === 0
+    ) {
+      // Agent-level catalog came from ACP without any `thought_level` option.
+      efforts = [];
+    } else {
+      efforts = [
+        { value: "low", label: "Low" },
+        { value: "medium", label: "Medium" },
+        { value: "high", label: "High" },
+        { value: "xhigh", label: "XHigh" },
+      ];
+    }
+    if (
+      current?.effort &&
+      efforts.length > 0 &&
+      selectedModelMeta?.supportedEfforts === undefined &&
+      !efforts.some((e) => e.value === current.effort)
+    ) {
+      efforts.push({
+        value: current.effort,
+        label: formatEffortLabel(current.effort),
+      });
+    }
+
+    const permissionModes = (
+      sessionCatalog && sessionCatalog.permissionModes.length > 0
+        ? sessionCatalog.permissionModes
+        : sharedCatalog && sharedCatalog.permissionModes.length > 0
+          ? sharedCatalog.permissionModes
+          : AGY_FALLBACK_MODES
+    ).slice();
+
+    const canConfigure = session
+      ? session.capabilities.configureSession
+      : !crossOs &&
+        cliAvailable &&
+        (homeFlags.supported || Boolean(this.createTransportFn));
+
+    return {
+      models,
+      efforts,
+      permissionModes,
+      ...(current ? { current } : {}),
+      editable: {
+        model: canConfigure && models.length > 0,
+        effort: canConfigure && efforts.length > 0,
+        permissionMode: canConfigure && permissionModes.length > 0,
+      },
+    };
+  }
+
+  async updateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const agyHome = this.getAgyHome();
+    if (isCrossOsMount(agyHome, this.platform)) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    if (!homeFlags.supported && !this.createTransportFn) {
+      throw new AgentControlError(
+        "unsupported",
+        CUSTOM_HOME_WATCH_ONLY_WARNING,
+      );
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if (
+      patch.permissionMode !== undefined &&
+      !AGY_VALID_MODES.has(patch.permissionMode)
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Antigravity mode "${patch.permissionMode}"`,
+      );
+    }
+    if (
+      patch.effort !== undefined &&
+      !AGY_VALID_EFFORTS.has(patch.effort.toLowerCase())
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Antigravity reasoning effort "${patch.effort}"`,
+      );
+    }
+    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.performUpdateSessionConfig(nativeId, patch));
+    this.configChains.set(nativeId, run);
+    let activeSet = this.activeConfigUpdates.get(nativeId);
+    if (!activeSet) {
+      activeSet = new Set();
+      this.activeConfigUpdates.set(nativeId, activeSet);
+    }
+    activeSet.add(run);
+    try {
+      return await run;
+    } finally {
+      activeSet.delete(run);
+      if (activeSet.size === 0) {
+        this.activeConfigUpdates.delete(nativeId);
+      }
+      if (this.configChains.get(nativeId) === run) {
+        this.configChains.delete(nativeId);
+      }
+    }
+  }
+
+  private async performUpdateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId)
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is running; wait for completion first",
+      );
+    }
+    if (await this.checkPresenceLocked(nativeId, true)) {
+      void this.emitSessionUpdate(nativeId);
+      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+
+    const existingSnap = await this.buildSessionSnapshot(nativeId, false);
+    if (!existingSnap) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const normalizedModel = patch.model
+      ? splitAgyModelAndEffort(patch.model).model
+      : undefined;
+    const normalizedPatch: UpdateSessionConfigInput = {
+      ...(normalizedModel ? { model: normalizedModel } : {}),
+      ...(patch.effort ? { effort: patch.effort.toLowerCase() } : {}),
+      ...(patch.permissionMode ? { permissionMode: patch.permissionMode } : {}),
+    };
+
+    const appliedLive: SessionConfig = {};
+    let activeApply: { applied: true; result: void } | { applied: false };
+    try {
+      activeApply = await this.managed.withActiveClient(
+        nativeId,
+        async (client) => {
+          await this.applyAgyAcpConfigPatch(
+            nativeId,
+            client,
+            normalizedPatch,
+            appliedLive,
+          );
+        },
+      );
+    } catch (error) {
+      if (Object.keys(appliedLive).length > 0) {
+        this.consumePendingOverrides(nativeId, appliedLive);
+        this.lastEmittedState.delete(nativeId);
+        void this.emitSessionUpdate(nativeId);
+      }
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      throw new AgentControlError(
+        "unsupported",
+        error instanceof Error
+          ? error.message
+          : "Failed to apply Antigravity configuration change",
+      );
+    }
+
+    if (activeApply.applied) {
+      this.consumePendingOverrides(nativeId, appliedLive);
+    } else {
+      const nextPending = mergeConfigValues(
+        this.pendingConfigOverrides.get(nativeId),
+        normalizedPatch,
+      );
+      if (nextPending) {
+        this.pendingConfigOverrides.set(nativeId, nextPending);
+      }
+    }
+
+    const updated = await this.buildSessionSnapshot(nativeId, false);
+    if (!updated) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    this.lastEmittedState.delete(nativeId);
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: updated.id,
+      session: updated,
+    });
+    return updated;
   }
 
   private createAcpClient(
@@ -1525,9 +2308,13 @@ export class AgyDriver implements AgentDriver {
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     const runtime = this.managed.getRuntime(nativeId);
     const pendingInteractions = this.managed.getPendingInteractions(nativeId);
-    const externallyLocked = runtime
-      ? false
-      : await this.checkPresenceLocked(nativeId, freshLockCheck);
+    // `agy acp --stdio` does not acquire `presence/<id>.lock` while idle, so
+    // checking the lock even when an idle managed runtime exists accurately
+    // detects an external Antigravity TUI opening the session.
+    const externallyLocked =
+      runtime && this.managed.hasActiveTurn(nativeId)
+        ? false
+        : await this.checkPresenceLocked(nativeId, freshLockCheck);
 
     const controlMode: SessionControlMode = runtime ? "managed" : "discovered";
 
@@ -1553,8 +2340,23 @@ export class AgyDriver implements AgentDriver {
     let capabilities: AgentCapabilities;
 
     if (runtime) {
-      lockState = "available";
-      capabilities = { ...MANAGED_AGY_CAPABILITIES };
+      if (externallyLocked) {
+        lockState = "busy";
+        lockReason = BUSY_LOCK_REASON;
+        capabilities = {
+          ...READ_ONLY_AGY_CAPABILITIES,
+          interruptTurn: this.managed.hasActiveTurn(nativeId),
+          approveInteraction: pendingInteractions.length > 0,
+        };
+      } else {
+        lockState = "available";
+        capabilities = {
+          ...MANAGED_AGY_CAPABILITIES,
+          configureSession:
+            !this.managed.hasActiveTurn(nativeId) &&
+            pendingInteractions.length === 0,
+        };
+      }
     } else if (crossOs) {
       capabilities = { ...READ_ONLY_AGY_CAPABILITIES };
       lockReason = CROSS_OS_MOUNT_WARNING;
@@ -1597,6 +2399,18 @@ export class AgyDriver implements AgentDriver {
     const updatedAt =
       latestMs > 0 ? new Date(latestMs).toISOString() : createdAt;
 
+    const diskConfig = mergeConfigValues({
+      ...(tail.normalizer.model ? { model: tail.normalizer.model } : {}),
+      ...(tail.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
+    });
+    const acpConfig = runtime
+      ? this.acpConfigBySession.get(nativeId)?.current
+      : undefined;
+    const sessionConfig = mergeConfigValues(
+      mergeConfigValues(diskConfig, acpConfig),
+      this.pendingConfigOverrides.get(nativeId),
+    );
+
     return {
       id: makeSessionId(this.id, nativeId),
       agentId: this.id,
@@ -1607,6 +2421,7 @@ export class AgyDriver implements AgentDriver {
       controlMode,
       status,
       capabilities,
+      ...(sessionConfig ? { config: sessionConfig } : {}),
       ...(lockState ? { lockState } : {}),
       ...(lockReason ? { lockReason } : {}),
       ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
@@ -1629,6 +2444,9 @@ export class AgyDriver implements AgentDriver {
       session.controlMode,
       session.lockState,
       session.updatedAt,
+      session.config?.model,
+      session.config?.effort,
+      session.config?.permissionMode,
       session.pendingInteractions?.map((p) => p.requestId),
     ]);
     if (this.lastEmittedState.get(nativeId) === fingerprint) {

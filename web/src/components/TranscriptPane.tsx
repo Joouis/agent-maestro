@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Check,
   Loader2,
-  Pencil,
   ShieldAlert,
   X,
 } from "lucide-react";
@@ -17,17 +16,22 @@ import {
   type PendingInteraction,
   type PodiumSettings,
   type SendMessageMode,
+  type SessionConfigOptions,
   type UnifiedEvent,
   type UnifiedSession,
+  type UpdateSessionConfigInput,
   normalizeSessionTitle,
 } from "../types";
 import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
 import { InteractionCard } from "./InteractionCard";
+import { formatEffortDisplay } from "./SessionConfigToolbar";
 import { TranscriptBlockView, buildTranscriptBlocks } from "./TranscriptItem";
 
 interface TranscriptPaneProps {
   session: UnifiedSession | null;
+  configOptions?: SessionConfigOptions | null;
+  configOptionsLoading?: boolean;
   events: UnifiedEvent[];
   pendingInteractions: PendingInteraction[];
   loading: boolean;
@@ -38,6 +42,10 @@ interface TranscriptPaneProps {
   onRenameSession?: (
     sessionId: string,
     title: string,
+  ) => Promise<UnifiedSession>;
+  onUpdateSessionConfig?: (
+    sessionId: string,
+    patch: UpdateSessionConfigInput,
   ) => Promise<UnifiedSession>;
   onRefreshSession: () => Promise<UnifiedSession | undefined>;
   onSendMessage: (text: string, mode?: SendMessageMode) => Promise<void>;
@@ -80,6 +88,8 @@ function shortWorkspacePath(cwd: string): string {
 
 export function TranscriptPane({
   session,
+  configOptions = null,
+  configOptionsLoading = false,
   events,
   pendingInteractions,
   loading,
@@ -88,6 +98,7 @@ export function TranscriptPane({
   podiumSettings,
   onBackMobile,
   onRenameSession,
+  onUpdateSessionConfig,
   onRefreshSession,
   onSendMessage,
   onInterruptTurn,
@@ -435,6 +446,18 @@ export function TranscriptPane({
     }
   };
 
+  const headerModelValue =
+    session.config?.model ?? configOptions?.current?.model;
+  const headerEffortValue =
+    session.config?.effort ?? configOptions?.current?.effort;
+  const headerModelLabel = headerModelValue
+    ? (configOptions?.models.find((m) => m.value === headerModelValue)?.label ??
+      headerModelValue)
+    : undefined;
+  const headerEffortLabel = headerEffortValue
+    ? formatEffortDisplay(headerEffortValue)
+    : undefined;
+
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
       <header className="flex min-h-14 shrink-0 items-center gap-2.5 border-b border-slate-200/80 bg-white/90 px-3 py-2 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
@@ -514,21 +537,24 @@ export function TranscriptPane({
               )}
             </div>
           ) : (
-            <div className="flex items-center gap-1.5">
-              <h2 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
-                {session.title}
-              </h2>
-              {canRename && (
+            <div className="flex min-w-0 items-center gap-1.5">
+              {canRename ? (
                 <button
                   ref={renameTriggerRef}
                   type="button"
                   onClick={startHeaderRename}
-                  aria-label="Rename session"
+                  aria-label={`Rename session: ${session.title}`}
                   title="Rename session"
-                  className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:text-slate-500 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  className="-ml-1.5 inline-flex min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
                 >
-                  <Pencil className="h-3 w-3" />
+                  <h2 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+                    {session.title}
+                  </h2>
                 </button>
+              ) : (
+                <h2 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+                  {session.title}
+                </h2>
               )}
               {waitingForApproval ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
@@ -574,6 +600,29 @@ export function TranscriptPane({
             <span className="hidden shrink-0 text-[11px] text-slate-500 sm:inline dark:text-slate-400">
               {controlModeLabel(session)}
             </span>
+            {(headerModelLabel || headerEffortLabel) && (
+              <>
+                <span aria-hidden="true" className="shrink-0 opacity-40">
+                  ·
+                </span>
+                <span
+                  data-testid="header-config-summary"
+                  title={[
+                    headerModelValue ? `Model: ${headerModelValue}` : undefined,
+                    headerEffortLabel
+                      ? `Effort: ${headerEffortLabel}`
+                      : undefined,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  className="inline-flex max-w-[140px] shrink-0 truncate rounded-md bg-slate-100 px-1.5 py-0.2 text-[10px] font-medium text-slate-600 sm:max-w-[220px] dark:bg-slate-800/80 dark:text-slate-300"
+                >
+                  {[headerModelLabel, headerEffortLabel]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -697,11 +746,14 @@ export function TranscriptPane({
           <Composer
             key={session.id}
             session={session}
+            configOptions={configOptions}
+            configOptionsLoading={configOptionsLoading}
             hasPendingInteractions={pendingInteractions.length > 0}
             podiumSettings={podiumSettings}
             globalConnectionState={globalConnectionState}
             onRefreshSession={onRefreshSession}
             onSendMessage={onSendMessage}
+            onUpdateSessionConfig={onUpdateSessionConfig}
             onInterruptTurn={onInterruptTurn}
             onToggleAwayMode={onToggleAwayMode}
             onOpenRemoteApprovalModal={onOpenRemoteApprovalModal}

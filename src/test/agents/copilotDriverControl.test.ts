@@ -778,4 +778,414 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       "copilot-cli",
     );
   });
+
+  test("extracts Copilot events.jsonl model/effort, probes ACP configOptions, replays cold overrides on load, and sends live session/set_config_option", async () => {
+    const sessId = "55555555-5555-4555-8555-555555555555";
+    const sessDir = await seedCopilotSession(tmpDir, sessId, workspaceDir);
+    await fs.appendFile(
+      path.join(sessDir, "events.jsonl"),
+      `${JSON.stringify({
+        type: "session.model_change",
+        id: "mc1",
+        timestamp: "2026-12-10T04:01:00.000Z",
+        data: { newModel: "claude-sonnet-4.6", reasoningEffort: "high" },
+      })}\n`,
+      "utf8",
+    );
+
+    const sampleConfigOptions = [
+      {
+        id: "model",
+        category: "model",
+        currentValue: "claude-sonnet-4.6",
+        options: [
+          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
+          { value: "gpt-5.4", name: "GPT-5.4" },
+        ],
+      },
+      {
+        id: "reasoning_effort",
+        category: "thought_level",
+        currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+        ],
+      },
+      {
+        id: "allow_all",
+        category: "permissions",
+        currentValue: "off",
+        options: [
+          { value: "off", name: "Manual" },
+          { value: "auto", name: "Assisted" },
+          { value: "on", name: "Allow All" },
+        ],
+      },
+    ];
+
+    const transports: ScriptedAcpTransport[] = [];
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 5800,
+          onSend(msg, self) {
+            if (msg.method === "session/new" && msg.id !== undefined) {
+              queueMicrotask(() => {
+                self.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    sessionId: "ephemeral-probe-1",
+                    configOptions: sampleConfigOptions,
+                  },
+                });
+              });
+              return true;
+            }
+            if (msg.method === "session/load" && msg.id !== undefined) {
+              queueMicrotask(() => {
+                self.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { configOptions: sampleConfigOptions },
+                });
+              });
+              return true;
+            }
+            if (
+              msg.method === "session/set_config_option" &&
+              msg.id !== undefined
+            ) {
+              const p = msg.params as { configId?: string; value?: string };
+              const next = sampleConfigOptions.map((item) =>
+                item.id === p.configId
+                  ? { ...item, currentValue: p.value }
+                  : item,
+              );
+              queueMicrotask(() => {
+                self.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { configOptions: next },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        transports.push(t);
+        return t;
+      },
+    });
+
+    try {
+      const snap = await driver.getSession(sessId);
+      assert.deepStrictEqual(snap?.config, {
+        model: "claude-sonnet-4.6",
+        effort: "high",
+      });
+
+      // First getConfigOptions uses isolated `session/new` probe (never `session/load`) and closes cleanly.
+      const agentOpts = await driver.getConfigOptions();
+      assert.strictEqual(transports.length, 1);
+      assert.strictEqual(transports[0].closed, true);
+      assert.ok(transports[0].sent.some((m) => m.method === "session/new"));
+      assert.ok(!transports[0].sent.some((m) => m.method === "session/load"));
+      assert.deepStrictEqual(
+        agentOpts.models.map((m) => m.value),
+        ["claude-sonnet-4.6", "gpt-5.4"],
+      );
+
+      const opts = await driver.getConfigOptions(sessId);
+      // Cached catalog reused without spawning a second probe transport.
+      assert.strictEqual(transports.length, 1);
+      assert.deepStrictEqual(
+        opts.models.map((m) => m.value),
+        ["claude-sonnet-4.6", "gpt-5.4"],
+      );
+      assert.strictEqual(
+        opts.permissionModes.find((m) => m.value === "on")?.dangerous,
+        true,
+      );
+      // Models/efforts must NEVER be tagged dangerous.
+      assert.strictEqual(
+        opts.models.some((m) => m.dangerous),
+        false,
+      );
+
+      // Invalid permission mode rejected with 400 unsupported.
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { permissionMode: "yolo" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+
+      // Cold update queues overrides, then replays via session/set_config_option during afterLoad.
+      const cold = await driver.updateSessionConfig(sessId, {
+        model: "gpt-5.4",
+        permissionMode: "on",
+      });
+      assert.deepStrictEqual(cold.config, {
+        model: "gpt-5.4",
+        effort: "high",
+        permissionMode: "on",
+      });
+
+      await driver.sendMessage(sessId, { text: "Run with queued config" });
+      assert.strictEqual(transports.length, 2);
+      const liveT = transports[1];
+      assert.ok(
+        liveT.sent.some(
+          (m) =>
+            m.method === "session/set_config_option" &&
+            (m.params as Record<string, unknown>)?.configId === "model" &&
+            (m.params as Record<string, unknown>)?.value === "gpt-5.4",
+        ),
+      );
+      assert.ok(
+        liveT.sent.some(
+          (m) =>
+            m.method === "session/set_config_option" &&
+            (m.params as Record<string, unknown>)?.configId === "allow_all" &&
+            (m.params as Record<string, unknown>)?.value === "on",
+        ),
+      );
+
+      // Mid-turn config change rejected with 409 turn_in_progress.
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { effort: "low" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+
+      // Finish turn -> live update sends session/set_config_option on open child.
+      liveT.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+      const live = await driver.updateSessionConfig(sessId, { effort: "low" });
+      assert.strictEqual(live.config?.effort, "low");
+      assert.ok(
+        liveT.sent.some(
+          (m) =>
+            m.method === "session/set_config_option" &&
+            (m.params as Record<string, unknown>)?.configId ===
+              "reasoning_effort" &&
+            (m.params as Record<string, unknown>)?.value === "low",
+        ),
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CopilotDriver aborts sendMessage when afterLoad config replay fails, isolates per-session current config, consumes overrides, and preserves partial live updates", async () => {
+    const sessA = "56565656-5656-4565-8565-565656565651";
+    const sessB = "56565656-5656-4565-8565-565656565652";
+    const dirA = await seedCopilotSession(tmpDir, sessA, workspaceDir);
+    await seedCopilotSession(tmpDir, sessB, workspaceDir);
+    await fs.appendFile(
+      path.join(dirA, "events.jsonl"),
+      `${JSON.stringify({
+        type: "session.model_change",
+        id: "mca1",
+        timestamp: "2026-12-10T04:01:00.000Z",
+        data: { newModel: "claude-sonnet-4.6", reasoningEffort: "high" },
+      })}\n`,
+      "utf8",
+    );
+
+    const makeOptions = (perm = "off", model = "claude-sonnet-4.6") => [
+      {
+        id: "model",
+        category: "model",
+        currentValue: model,
+        options: [
+          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
+          { value: "gpt-5.4", name: "GPT-5.4" },
+        ],
+      },
+      {
+        id: "reasoning_effort",
+        category: "thought_level",
+        currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+        ],
+      },
+      {
+        id: "allow_all",
+        category: "permissions",
+        currentValue: perm,
+        options: [
+          { value: "off", name: "Manual" },
+          { value: "auto", name: "Assisted" },
+          { value: "on", name: "Allow All" },
+        ],
+      },
+    ];
+
+    let failConfigId: string | undefined = "allow_all";
+    const transports: ScriptedAcpTransport[] = [];
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 30,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 5900 + transports.length,
+          onSend(msg, self) {
+            if (msg.method === "session/new" && msg.id !== undefined) {
+              queueMicrotask(() => {
+                self.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    sessionId: "probe-iso",
+                    configOptions: makeOptions("off"),
+                  },
+                });
+              });
+              return true;
+            }
+            if (msg.method === "session/load" && msg.id !== undefined) {
+              queueMicrotask(() => {
+                self.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { configOptions: makeOptions("on", "gpt-5.4") },
+                });
+              });
+              return true;
+            }
+            if (
+              msg.method === "session/set_config_option" &&
+              msg.id !== undefined
+            ) {
+              const p = msg.params as { configId?: string; value?: string };
+              queueMicrotask(() => {
+                if (failConfigId && p.configId === failConfigId) {
+                  self.emit({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    error: { code: -32602, message: "config option rejected" },
+                  });
+                } else {
+                  self.emit({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: {
+                      configOptions: makeOptions(
+                        p.configId === "allow_all" ? (p.value ?? "off") : "off",
+                        p.configId === "model"
+                          ? (p.value ?? "gpt-5.4")
+                          : "gpt-5.4",
+                      ),
+                    },
+                  });
+                }
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        transports.push(t);
+        return t;
+      },
+    });
+
+    try {
+      // 1. Failed afterLoad replay aborts sendMessage BEFORE session/prompt and clears rejected override.
+      await driver.updateSessionConfig(sessA, { permissionMode: "on" });
+      await assert.rejects(
+        driver.sendMessage(sessA, { text: "Must not run with wrong mode" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(transports.length, 1);
+      assert.strictEqual(
+        transports[0].sent.some((m) => m.method === "session/prompt"),
+        false,
+        "session/prompt must NEVER be sent if queued config replay failed",
+      );
+      assert.strictEqual(transports[0].closed, true);
+      assert.strictEqual(
+        (await driver.getSession(sessA))?.config?.permissionMode,
+        undefined,
+        "rejected queued override must be cleared after failed replay",
+      );
+
+      // 2. Load sessA cleanly -> sessA's `allow_all=on` must NEVER leak into unprobed sessB's `current`.
+      failConfigId = undefined;
+      await driver.sendMessage(sessA, { text: "Load A" });
+      const liveA = transports[transports.length - 1];
+      liveA.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 10));
+
+      const optsB = await driver.getConfigOptions(sessB);
+      assert.strictEqual(optsB.current?.permissionMode, undefined);
+      assert.strictEqual(optsB.current?.model, undefined);
+      assert.deepStrictEqual(
+        optsB.models.map((m) => m.value),
+        ["claude-sonnet-4.6", "gpt-5.4"],
+      );
+
+      // 3. Partial live failure preserves acknowledged field (`model`) while rejecting second field (`allow_all`),
+      //    and a concurrent sendMessage awaiting a failing config change MUST abort rather than run under stale mode!
+      failConfigId = "allow_all";
+      const failingConfigUpdate = driver.updateSessionConfig(sessA, {
+        model: "claude-sonnet-4.6",
+        permissionMode: "off",
+      });
+      const concurrentSend = driver.sendMessage(sessA, {
+        text: "Must abort when permission downgrade fails",
+      });
+      await assert.rejects(
+        failingConfigUpdate,
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      await assert.rejects(
+        concurrentSend,
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        (await driver.getSession(sessA))?.config?.model,
+        "claude-sonnet-4.6",
+      );
+
+      // Mixed-case effort normalizes to lowercase cleanly.
+      failConfigId = undefined;
+      const mixedEffort = await driver.updateSessionConfig(sessA, {
+        effort: "High",
+      });
+      assert.strictEqual(mixedEffort.config?.effort, "high");
+
+      // 4. After idle release, live-applied overrides are not re-persisted so external disk updates win.
+      await new Promise((r) => setTimeout(r, 60));
+      await fs.appendFile(
+        path.join(dirA, "events.jsonl"),
+        `${JSON.stringify({
+          type: "session.model_change",
+          id: "mca2",
+          timestamp: "2026-12-10T04:05:00.000Z",
+          data: { newModel: "gpt-5.4", reasoningEffort: "low" },
+        })}\n`,
+        "utf8",
+      );
+      const afterExternal = await driver.getSession(sessA);
+      assert.strictEqual(afterExternal?.config?.model, "gpt-5.4");
+      assert.strictEqual(afterExternal?.config?.effort, "low");
+    } finally {
+      driver.dispose();
+    }
+  });
 });

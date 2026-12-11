@@ -16,6 +16,50 @@ export interface AgentCapabilities {
   interruptTurn: boolean;
   forkSession: boolean;
   renameSession: boolean;
+  configureSession: boolean;
+}
+
+export interface SessionConfigOption {
+  value: string;
+  label: string;
+  description?: string;
+  /** Marks elevated-risk permission modes (e.g. bypassPermissions, Allow All, Full Access). */
+  dangerous?: boolean;
+  /** Supported effort values when this option represents a model. */
+  supportedEfforts?: string[];
+  /** Default effort value advertised for this model (if any). */
+  defaultEffort?: string;
+}
+
+export interface SessionConfig {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
+export interface SessionConfigOptions {
+  models: SessionConfigOption[];
+  efforts: SessionConfigOption[];
+  permissionModes: SessionConfigOption[];
+  /**
+   * Optional per-agent current values discovered during catalog/runtime probing
+   * (used to pre-populate selectors when disk metadata omits a field).
+   */
+  current?: SessionConfig;
+  /**
+   * Whether the driver can change each dimension right now.
+   */
+  editable: {
+    model: boolean;
+    effort: boolean;
+    permissionMode: boolean;
+  };
+}
+
+export interface UpdateSessionConfigInput {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
 }
 
 export interface AgentInfo {
@@ -170,6 +214,7 @@ export interface UnifiedSession {
   controlMode: SessionControlMode;
   status: SessionStatus;
   capabilities: AgentCapabilities;
+  config?: SessionConfig;
   lockState?: SessionLockState;
   lockReason?: string;
   pendingInteractions?: PendingInteraction[];

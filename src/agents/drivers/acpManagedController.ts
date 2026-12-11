@@ -53,7 +53,7 @@ export interface AcpManagedControllerOptions {
   assertNotExternallyLocked: (nativeId: string) => Promise<void>;
   /** Optional hook called right before `createClient` + `session/load` (e.g. snapshot pre-spawn lock files). */
   beforeSpawn?: (nativeId: string) => Promise<unknown>;
-  /** Optional hook called right after `session/load` succeeds (e.g. record Windows wrapper PID). */
+  /** Optional hook called right after `session/load` succeeds (e.g. record Windows wrapper PID & configOptions). */
   afterLoad?: (
     nativeId: string,
     info: {
@@ -62,8 +62,12 @@ export interface AcpManagedControllerOptions {
       spawnStartedAtMs: number;
       loadResolvedAtMs: number;
       preSpawnContext: unknown;
+      loadResult: Record<string, unknown>;
+      client: AcpClient;
     },
   ) => Promise<void>;
+  /** Optional hook called when `session/update` delivers live config/mode updates. */
+  onConfigUpdate?: (nativeId: string, update: Record<string, unknown>) => void;
   /** Optional hook called when a runtime closes (cleanly or crash) to release tracked PIDs. */
   onRuntimeClosed?: (nativeId: string, pid?: number) => void;
   /** Optional predicate returning true when a vendor notification should trigger a disk poll. */
@@ -266,6 +270,39 @@ export class AcpManagedSessionController {
       usesWindowsCmdWrapper: rt.client.usesWindowsCmdWrapper,
       turnInFlight: rt.turnInFlight,
     };
+  }
+
+  /**
+   * Executes a `session/set_config_option` (or custom callback) against an active
+   * managed ACP runtime, resetting the idle timer if the runtime is idle.
+   * Returns `false` if no live runtime is open for `nativeId`.
+   */
+  async withActiveClient<T>(
+    nativeId: string,
+    fn: (client: AcpClient) => Promise<T>,
+  ): Promise<{ applied: true; result: T } | { applied: false }> {
+    const rt = this.runtimes.get(nativeId);
+    if (!rt || rt.client.isClosed) {
+      return { applied: false };
+    }
+    if (
+      rt.turnInFlight ||
+      this.getPendingEntriesForSession(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is running; wait for completion first",
+      );
+    }
+    this.clearIdleTimer(rt);
+    try {
+      const result = await fn(rt.client);
+      return { applied: true, result };
+    } finally {
+      if (this.runtimes.get(nativeId) === rt && !rt.turnInFlight) {
+        this.scheduleIdleRelease(rt);
+      }
+    }
   }
 
   hasRuntime(nativeId: string): boolean {
@@ -685,7 +722,11 @@ export class AcpManagedSessionController {
         );
       }
 
-      await client.loadSession({ sessionId: nativeId, cwd, mcpServers: [] });
+      const loadResult = await client.loadSession({
+        sessionId: nativeId,
+        cwd,
+        mcpServers: [],
+      });
       const loadResolvedAtMs = Date.now();
 
       if (this.disposed) {
@@ -701,6 +742,8 @@ export class AcpManagedSessionController {
         spawnStartedAtMs,
         loadResolvedAtMs,
         preSpawnContext,
+        loadResult,
+        client,
       });
 
       if (this.disposed) {
@@ -817,8 +860,12 @@ export class AcpManagedSessionController {
 
   private handleSessionUpdate(
     runtime: ManagedAcpRuntime,
-    _update: Record<string, unknown>,
+    update: Record<string, unknown>,
   ): void {
+    const kind = asString(update.sessionUpdate);
+    if (kind === "config_option_update" || kind === "current_mode_update") {
+      this.opts.onConfigUpdate?.(runtime.nativeId, update);
+    }
     this.scheduleDiskPoll(runtime);
   }
 

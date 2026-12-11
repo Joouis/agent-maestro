@@ -21,6 +21,9 @@ import {
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionConfig,
+  type SessionConfigOption,
+  type SessionConfigOptions,
   type SessionControlMode,
   type SessionDelta,
   type SessionLockState,
@@ -29,9 +32,15 @@ import {
   type ToolKind,
   type UnifiedEvent,
   type UnifiedSession,
+  type UpdateSessionConfigInput,
   makeSessionId,
   normalizeSessionTitle,
 } from "../types";
+import {
+  formatEffortLabel,
+  mergeConfigValues,
+  stripModelPricingText,
+} from "./acpConfigOptions";
 import {
   CodexAppServerClient,
   type CodexAppServerClientOptions,
@@ -53,6 +62,7 @@ const READ_ONLY_CODEX_CAPABILITIES: AgentCapabilities = {
   interruptTurn: false,
   forkSession: false,
   renameSession: false,
+  configureSession: false,
 };
 
 const INTERACTIVE_CODEX_CAPABILITIES: AgentCapabilities = {
@@ -64,7 +74,183 @@ const INTERACTIVE_CODEX_CAPABILITIES: AgentCapabilities = {
   interruptTurn: true,
   forkSession: false,
   renameSession: true,
+  configureSession: true,
 };
+
+const CODEX_CONFIG_CATALOG_TTL_MS = 60_000;
+
+const CODEX_PERMISSION_MODES: readonly SessionConfigOption[] = [
+  {
+    value: "read-only",
+    label: "Read-only",
+    description: "Read-only sandbox; asks before privileged actions.",
+  },
+  {
+    value: "workspace-write",
+    label: "Workspace Write",
+    description:
+      "Write within workspace; asks before outside edits or network commands.",
+  },
+  {
+    value: "full-access",
+    label: "Full Access",
+    description: "Disable sandbox and auto-approve commands without prompting.",
+    dangerous: true,
+  },
+];
+
+const CODEX_DEFAULT_EFFORTS: readonly SessionConfigOption[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "XHigh" },
+  { value: "max", label: "Max" },
+  { value: "ultra", label: "Ultra" },
+];
+
+const CODEX_VALID_EFFORTS = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
+
+const CODEX_MODEL_LIST_MAX_PAGES = 10;
+
+export function normalizeCodexPermissionMode(
+  approvalPolicy: unknown,
+  sandboxPolicy: unknown,
+): string | undefined {
+  const sandboxType =
+    typeof sandboxPolicy === "string"
+      ? sandboxPolicy
+      : asString(asRecord(sandboxPolicy)?.type);
+  const approval =
+    typeof approvalPolicy === "string" ? approvalPolicy : undefined;
+
+  if (
+    sandboxType === "danger-full-access" ||
+    sandboxType === "dangerFullAccess"
+  ) {
+    return "full-access";
+  }
+  if (sandboxType === "read-only" || sandboxType === "readOnly") {
+    return "read-only";
+  }
+  if (sandboxType === "workspace-write" || sandboxType === "workspaceWrite") {
+    return "workspace-write";
+  }
+  if (approval === "on-request" || approval === "untrusted") {
+    return "workspace-write";
+  }
+  return undefined;
+}
+
+function codexPermissionModeToTurnOverrides(permissionMode: string):
+  | {
+      approvalPolicy: "on-request" | "never";
+      sandboxPolicy:
+        | { type: "readOnly" }
+        | { type: "workspaceWrite" }
+        | { type: "dangerFullAccess" };
+    }
+  | undefined {
+  switch (permissionMode) {
+    case "read-only":
+      return {
+        approvalPolicy: "on-request",
+        sandboxPolicy: { type: "readOnly" },
+      };
+    case "workspace-write":
+      return {
+        approvalPolicy: "on-request",
+        sandboxPolicy: { type: "workspaceWrite" },
+      };
+    case "full-access":
+      return {
+        approvalPolicy: "never",
+        sandboxPolicy: { type: "dangerFullAccess" },
+      };
+    default:
+      return undefined;
+  }
+}
+
+function extractTurnContextConfig(
+  payload: Record<string, unknown>,
+): SessionConfig {
+  const config: SessionConfig = {};
+  const model = asString(payload.model);
+  if (model) {
+    config.model = model;
+  }
+  const collab = asRecord(payload.collaboration_mode);
+  const collabSettings = asRecord(collab?.settings);
+  const effort =
+    asString(payload.effort) ?? asString(collabSettings?.reasoning_effort);
+  if (effort) {
+    config.effort = effort;
+  }
+  const permissionMode = normalizeCodexPermissionMode(
+    payload.approval_policy,
+    payload.sandbox_policy,
+  );
+  if (permissionMode) {
+    config.permissionMode = permissionMode;
+  }
+  return config;
+}
+
+function parseCodexModelsPage(raw: unknown): {
+  models: SessionConfigOption[];
+  nextCursor?: string;
+} {
+  const recRoot = asRecord(raw);
+  const data = recRoot?.data;
+  if (!Array.isArray(data)) {
+    return { models: [] };
+  }
+  const out: SessionConfigOption[] = [];
+  const seen = new Set<string>();
+  for (const item of data) {
+    const rec = asRecord(item);
+    if (!rec || rec.hidden === true) {
+      continue;
+    }
+    const value = asString(rec.model) ?? asString(rec.id);
+    if (!value || seen.has(value)) {
+      continue;
+    }
+    seen.add(value);
+    const label = asString(rec.displayName) ?? value;
+    const description = stripModelPricingText(asString(rec.description));
+    const hasExplicitEfforts = Array.isArray(rec.supportedReasoningEfforts);
+    const rawEfforts = hasExplicitEfforts
+      ? (rec.supportedReasoningEfforts as unknown[])
+      : [];
+    const supportedEfforts: string[] = [];
+    for (const eff of rawEfforts) {
+      const effVal = asString(asRecord(eff)?.reasoningEffort);
+      if (effVal && !supportedEfforts.includes(effVal)) {
+        supportedEfforts.push(effVal);
+      }
+    }
+    const defaultEffort = asString(rec.defaultReasoningEffort);
+    out.push({
+      value,
+      label,
+      ...(description ? { description } : {}),
+      ...(hasExplicitEfforts ? { supportedEfforts } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    });
+  }
+  const nextCursor = asString(recRoot?.nextCursor);
+  return { models: out, ...(nextCursor ? { nextCursor } : {}) };
+}
 
 const DEFAULT_LIST_LIMIT = 50;
 const RUNNING_RECENCY_MS = 2 * 60 * 1000;
@@ -82,7 +268,7 @@ const TITLE_MAX_LENGTH = MAX_SESSION_TITLE_LENGTH;
  */
 const METADATA_SCAN_MAX_BYTES = 256 * 1024;
 const METADATA_CHUNK_BYTES = 32 * 1024;
-const TAIL_STATUS_READ_BYTES = 16 * 1024;
+const TAIL_SCAN_READ_BYTES = 64 * 1024;
 const ROLLOUT_FILE_PATTERN = /^rollout-.*\.jsonl$/;
 const NUMERIC_DIR_PATTERN = /^\d+$/;
 
@@ -152,6 +338,7 @@ interface RolloutMeta {
   createdAt: string;
   title: string;
   lastTurnSignal?: "running" | "idle";
+  config?: SessionConfig;
 }
 
 interface IndexedFile {
@@ -171,6 +358,7 @@ interface ActiveTailState {
   session: UnifiedSession;
   lastMtimeMs: number;
   lastSize: number;
+  initialized: boolean;
   reading: Promise<void> | null;
   pendingRead: boolean;
 }
@@ -582,6 +770,7 @@ export class CodexRolloutNormalizer {
   private createdAt: string;
   private updatedAt: string;
   private title = "";
+  private config: SessionConfig = {};
   private currentTurnId: string | undefined;
   private lastTurnSignal: "running" | "idle" | undefined;
   private sawItemCompletedMessages = false;
@@ -655,6 +844,19 @@ export class CodexRolloutNormalizer {
       case "session_meta":
         this.handleSessionMeta(payload, ts);
         return [];
+      case "turn_context": {
+        const extracted = extractTurnContextConfig(payload);
+        if (extracted.model) {
+          this.config.model = extracted.model;
+        }
+        if (extracted.effort) {
+          this.config.effort = extracted.effort;
+        }
+        if (extracted.permissionMode) {
+          this.config.permissionMode = extracted.permissionMode;
+        }
+        return [];
+      }
       case "event_msg":
         return this.handleEventMsg(payload, ts);
       case "response_item":
@@ -705,6 +907,7 @@ export class CodexRolloutNormalizer {
     const status = inferSessionStatus(this.lastTurnSignal, mtimeMs, nowMs);
     const updatedIso =
       mtimeMs > 0 ? new Date(mtimeMs).toISOString() : this.updatedAt;
+    const sessionConfig = mergeConfigValues(this.config);
     return {
       id: makeSessionId("codex", this.nativeId),
       agentId: "codex",
@@ -715,6 +918,7 @@ export class CodexRolloutNormalizer {
       controlMode: "discovered",
       status,
       capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
+      ...(sessionConfig ? { config: sessionConfig } : {}),
       createdAt: this.createdAt,
       updatedAt: updatedIso,
     };
@@ -1117,6 +1321,24 @@ async function scanRolloutMetadata(
           continue;
         }
 
+        if (line.includes('"turn_context"')) {
+          try {
+            const obj = asRecord(JSON.parse(line));
+            if (obj?.type === "turn_context") {
+              const payload = asRecord(obj.payload);
+              if (payload) {
+                meta.config = mergeConfigValues(
+                  meta.config,
+                  extractTurnContextConfig(payload),
+                );
+              }
+            }
+          } catch {
+            // Ignore malformed line.
+          }
+          continue;
+        }
+
         if (!foundTitle && line.includes('"UserMessage"')) {
           try {
             const obj = asRecord(JSON.parse(line));
@@ -1169,9 +1391,11 @@ async function scanRolloutMetadata(
       meta.title = fallbackUserTitle;
     }
 
-    // Tail check only matters when the file was touched recently enough to be "running".
-    if (stat.size > 0 && nowMs - stat.mtimeMs < RUNNING_RECENCY_MS) {
-      const tailLen = Math.min(stat.size, TAIL_STATUS_READ_BYTES);
+    // Tail check extracts the latest `turn_context` (model/effort/permissionMode)
+    // and, when touched recently, the latest turn completion signal.
+    if (stat.size > 0) {
+      const needTurnSignal = nowMs - stat.mtimeMs < RUNNING_RECENCY_MS;
+      const tailLen = Math.min(stat.size, TAIL_SCAN_READ_BYTES);
       const tailBuf = Buffer.allocUnsafe(tailLen);
       const { bytesRead } = await handle.read(
         tailBuf,
@@ -1184,25 +1408,53 @@ async function scanRolloutMetadata(
           .subarray(0, bytesRead)
           .toString("utf8")
           .split("\n");
-        for (let i = tailLines.length - 1; i >= 0; i--) {
+        let foundTailContext = false;
+        let foundSignal = !needTurnSignal;
+        for (
+          let i = tailLines.length - 1;
+          i >= 0 && !(foundTailContext && foundSignal);
+          i--
+        ) {
           const line = tailLines[i].trim();
           if (!line) {
             continue;
           }
-          if (
-            line.includes('"task_complete"') ||
-            line.includes('"turn_aborted"')
-          ) {
-            meta.lastTurnSignal = "idle";
-            break;
+          if (!foundTailContext && line.includes('"turn_context"')) {
+            try {
+              const obj = asRecord(JSON.parse(line));
+              if (obj?.type === "turn_context") {
+                const payload = asRecord(obj.payload);
+                if (payload) {
+                  meta.config = mergeConfigValues(
+                    meta.config,
+                    extractTurnContextConfig(payload),
+                  );
+                  foundTailContext = true;
+                }
+              }
+            } catch {
+              // Ignore malformed tail line.
+            }
           }
-          if (line.includes('"task_started"')) {
-            meta.lastTurnSignal = "running";
-            break;
+          if (!foundSignal) {
+            if (
+              line.includes('"task_complete"') ||
+              line.includes('"turn_aborted"')
+            ) {
+              meta.lastTurnSignal = "idle";
+              foundSignal = true;
+            } else if (line.includes('"task_started"')) {
+              meta.lastTurnSignal = "running";
+              foundSignal = true;
+            }
           }
         }
         // Active rollout being written without a trailing task_complete yet.
-        if (meta.lastTurnSignal === undefined && position >= stat.size) {
+        if (
+          needTurnSignal &&
+          meta.lastTurnSignal === undefined &&
+          position >= stat.size
+        ) {
           // Small file: already read from the beginning.
           meta.lastTurnSignal = "running";
         }
@@ -1408,10 +1660,32 @@ export class CodexDriver implements AgentDriver {
   private readonly runtimeTitleOverrides = new Map<string, string>();
   /** Pending thread IDs whose custom title changed in `session_index.jsonl` and still need SSE broadcast. */
   private readonly pendingIndexTitleBroadcasts = new Set<string>();
-  /** Short-lived app-server clients created for `thread/name/set`, tracked so `dispose()` closes them immediately. */
-  private readonly ephemeralRenameClients = new Set<CodexAppServerClient>();
+  /** Short-lived app-server clients created for `thread/name/set` or config probes, tracked so `dispose()` closes them immediately. */
+  private readonly ephemeralClients = new Set<CodexAppServerClient>();
   /** Per-thread rename serialization chain. */
   private readonly renameChains = new Map<string, Promise<unknown>>();
+  /** Per-thread config serialization chain. */
+  private readonly configChains = new Map<string, Promise<unknown>>();
+  private readonly activeConfigUpdates = new Map<
+    string,
+    Set<Promise<unknown>>
+  >();
+  /** Per-thread send admissions to block concurrent config mutations during send setup. */
+  private readonly sendAdmissions = new Map<string, number>();
+  /** Per-thread config overrides queued for the next `turn/start` (and reflected immediately in snapshots). */
+  private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  /** Live config observed from `thread/resume` responses. */
+  private readonly runtimeConfigSnapshots = new Map<string, SessionConfig>();
+  /** Cached `model/list` + `config/read` catalog for Podium config pickers. */
+  private configCatalogCache?: {
+    models: SessionConfigOption[];
+    defaultConfig?: SessionConfig;
+    fetchedAt: number;
+  };
+  private configCatalogInFlight?: Promise<{
+    models: SessionConfigOption[];
+    defaultConfig?: SessionConfig;
+  }>;
   /** Cached CLI availability (refreshed on probe or first write). */
   private cliAvailable: boolean | undefined;
   private disposed = false;
@@ -1616,15 +1890,30 @@ export class CodexDriver implements AgentDriver {
     }
 
     const canWrite = this.cliAvailable !== false && lock?.state !== "busy";
+    const isBusyWithTurn =
+      status === "running" ||
+      status === "waiting_approval" ||
+      status === "waiting_question" ||
+      (runtime !== undefined &&
+        (runtime.status === "running" || Boolean(runtime.activeTurnId))) ||
+      pending.length > 0;
     const capabilities: AgentCapabilities = canWrite
       ? {
           ...INTERACTIVE_CODEX_CAPABILITIES,
           // Codex `thread/name/set` updates `session_index.jsonl` via app-server
           // without needing `thread/resume`, so it works cleanly even mid-turn.
           renameSession: true,
+          configureSession: !isBusyWithTurn,
         }
       : { ...READ_ONLY_CODEX_CAPABILITIES };
     const customTitle = this.getCustomTitle(base.nativeId);
+    const mergedConfig = mergeConfigValues(
+      mergeConfigValues(
+        base.config,
+        runtime ? this.runtimeConfigSnapshots.get(base.nativeId) : undefined,
+      ),
+      this.pendingConfigOverrides.get(base.nativeId),
+    );
 
     return {
       ...base,
@@ -1632,6 +1921,7 @@ export class CodexDriver implements AgentDriver {
       controlMode,
       status,
       capabilities,
+      ...(mergedConfig ? { config: mergedConfig } : {}),
       ...(lock
         ? {
             lockState: lock.state,
@@ -1819,77 +2109,164 @@ export class CodexDriver implements AgentDriver {
       );
     }
 
+    const pendingConfigsOnEntry = Array.from(
+      this.activeConfigUpdates.get(nativeId) ?? [],
+    );
+
     const available = await this.ensureCliAvailable();
     if (!available) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
 
-    const runtime = await this.ensureThreadRuntime(nativeId);
-    this.clearIdleTimer(runtime);
-
-    // Ensure the JSONL tailer is initialized so newly written events stream promptly.
-    void this.ensureActiveTail(nativeId);
-
-    const mode = input.mode ?? "auto";
-    const wireInput = [{ type: "text", text }];
-
-    if (runtime.activeTurnId && mode !== "start") {
-      try {
-        const res = asRecord(
-          await runtime.client.request("turn/steer", {
-            threadId: nativeId,
-            expectedTurnId: runtime.activeTurnId,
-            input: wireInput,
-          }),
-        );
-        const turnId = asString(res?.turnId) ?? runtime.activeTurnId;
-        runtime.status = "running";
-        runtime.activeTurnId = turnId;
-        void this.emitSessionUpdateForThread(nativeId);
-        return { action: "steered", turnId };
-      } catch (error) {
-        if (isUnsupportedMethodError(error)) {
+    const awaitedConfigs = new Set<Promise<unknown>>();
+    const awaitConfigSet = async (list: Promise<unknown>[]) => {
+      for (const p of list) {
+        if (awaitedConfigs.has(p)) {
+          continue;
+        }
+        awaitedConfigs.add(p);
+        try {
+          await p;
+        } catch (err) {
+          if (err instanceof AgentControlError) {
+            throw err;
+          }
           throw new AgentControlError(
             "unsupported",
-            "Installed Codex CLI does not support turn/steer",
+            err instanceof Error
+              ? `Aborted send because pending configuration update failed: ${err.message}`
+              : "Aborted send because pending configuration update failed",
           );
         }
-        if (mode === "steer" || !isTurnNotRunningError(error)) {
-          throw this.translateRpcError(error);
+      }
+    };
+    await awaitConfigSet(pendingConfigsOnEntry);
+    while (
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      const activeSet = Array.from(
+        this.activeConfigUpdates.get(nativeId) ?? [],
+      );
+      if (activeSet.length > 0) {
+        await awaitConfigSet(activeSet);
+      } else {
+        const tail = this.configChains.get(nativeId);
+        if (tail) {
+          await awaitConfigSet([tail]);
         }
-        // Turn ended just before steer arrived; fall through to turn/start in auto mode.
-        runtime.activeTurnId = undefined;
       }
     }
 
-    if (mode === "steer" && !runtime.activeTurnId) {
-      throw new AgentControlError(
-        "turn_not_running",
-        "No active turn to steer",
-      );
-    }
-
+    this.sendAdmissions.set(
+      nativeId,
+      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+    );
     try {
-      const res = asRecord(
-        await runtime.client.request("turn/start", {
+      const runtime = await this.ensureThreadRuntime(nativeId);
+      this.clearIdleTimer(runtime);
+
+      // Ensure the JSONL tailer is initialized so newly written events stream promptly.
+      void this.ensureActiveTail(nativeId);
+
+      const mode = input.mode ?? "auto";
+      const wireInput = [{ type: "text", text }];
+
+      if (runtime.activeTurnId && mode !== "start") {
+        try {
+          const res = asRecord(
+            await runtime.client.request("turn/steer", {
+              threadId: nativeId,
+              expectedTurnId: runtime.activeTurnId,
+              input: wireInput,
+            }),
+          );
+          const turnId = asString(res?.turnId) ?? runtime.activeTurnId;
+          runtime.status = "running";
+          runtime.activeTurnId = turnId;
+          void this.emitSessionUpdateForThread(nativeId);
+          return { action: "steered", turnId };
+        } catch (error) {
+          if (isUnsupportedMethodError(error)) {
+            throw new AgentControlError(
+              "unsupported",
+              "Installed Codex CLI does not support turn/steer",
+            );
+          }
+          if (mode === "steer" || !isTurnNotRunningError(error)) {
+            throw this.translateRpcError(error);
+          }
+          // Turn ended just before steer arrived; fall through to turn/start in auto mode.
+          runtime.activeTurnId = undefined;
+        }
+      }
+
+      if (mode === "steer" && !runtime.activeTurnId) {
+        throw new AgentControlError(
+          "turn_not_running",
+          "No active turn to steer",
+        );
+      }
+
+      try {
+        const pendingOverride = this.pendingConfigOverrides.get(nativeId);
+        const turnStartParams: Record<string, unknown> = {
           threadId: nativeId,
           input: wireInput,
-        }),
-      );
-      const turnRec = asRecord(res?.turn);
-      const turnId = asString(turnRec?.id) ?? asString(res?.turnId);
-      runtime.status = "running";
-      if (turnId) {
-        runtime.activeTurnId = turnId;
+        };
+        if (pendingOverride?.model) {
+          turnStartParams.model = pendingOverride.model;
+        }
+        if (pendingOverride?.effort) {
+          turnStartParams.effort = pendingOverride.effort;
+        }
+        if (pendingOverride?.permissionMode) {
+          const permOverrides = codexPermissionModeToTurnOverrides(
+            pendingOverride.permissionMode,
+          );
+          if (permOverrides) {
+            turnStartParams.approvalPolicy = permOverrides.approvalPolicy;
+            turnStartParams.sandboxPolicy = permOverrides.sandboxPolicy;
+          }
+        }
+
+        const res = asRecord(
+          await runtime.client.request("turn/start", turnStartParams),
+        );
+        if (pendingOverride) {
+          this.runtimeConfigSnapshots.set(
+            nativeId,
+            mergeConfigValues(
+              this.runtimeConfigSnapshots.get(nativeId),
+              pendingOverride,
+            ) ?? pendingOverride,
+          );
+          if (this.pendingConfigOverrides.get(nativeId) === pendingOverride) {
+            this.pendingConfigOverrides.delete(nativeId);
+          }
+        }
+        const turnRec = asRecord(res?.turn);
+        const turnId = asString(turnRec?.id) ?? asString(res?.turnId);
+        runtime.status = "running";
+        if (turnId) {
+          runtime.activeTurnId = turnId;
+        }
+        void this.emitSessionUpdateForThread(nativeId);
+        return { action: "started", ...(turnId ? { turnId } : {}) };
+      } catch (error) {
+        if (!runtime.activeTurnId) {
+          runtime.status = "idle";
+        }
+        this.scheduleIdleRelease(runtime);
+        throw this.translateRpcError(error);
       }
-      void this.emitSessionUpdateForThread(nativeId);
-      return { action: "started", ...(turnId ? { turnId } : {}) };
-    } catch (error) {
-      if (!runtime.activeTurnId) {
-        runtime.status = "idle";
+    } finally {
+      const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.sendAdmissions.delete(nativeId);
+      } else {
+        this.sendAdmissions.set(nativeId, remaining);
       }
-      this.scheduleIdleRelease(runtime);
-      throw this.translateRpcError(error);
     }
   }
 
@@ -2122,11 +2499,11 @@ export class CodexDriver implements AgentDriver {
         codexHome,
         codexCommand: this.codexCommand,
       });
-      this.ephemeralRenameClients.add(ephemeralClient);
+      this.ephemeralClients.add(ephemeralClient);
       try {
         await ephemeralClient.connect();
       } catch (error) {
-        this.ephemeralRenameClients.delete(ephemeralClient);
+        this.ephemeralClients.delete(ephemeralClient);
         ephemeralClient.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -2168,7 +2545,7 @@ export class CodexDriver implements AgentDriver {
       throw this.translateRpcError(error);
     } finally {
       if (ephemeralClient) {
-        this.ephemeralRenameClients.delete(ephemeralClient);
+        this.ephemeralClients.delete(ephemeralClient);
         ephemeralClient.close();
       }
     }
@@ -2257,10 +2634,10 @@ export class CodexDriver implements AgentDriver {
     this.runtimes.clear();
     this.pendingRuntimes.clear();
 
-    for (const ephemeral of Array.from(this.ephemeralRenameClients)) {
+    for (const ephemeral of Array.from(this.ephemeralClients)) {
       ephemeral.close();
     }
-    this.ephemeralRenameClients.clear();
+    this.ephemeralClients.clear();
 
     if (this.daemonClient) {
       this.daemonClient.close();
@@ -2272,8 +2649,372 @@ export class CodexDriver implements AgentDriver {
     this.lockStates.clear();
     this.runtimeTitleOverrides.clear();
     this.pendingIndexTitleBroadcasts.clear();
+    this.pendingConfigOverrides.clear();
+    this.runtimeConfigSnapshots.clear();
+    this.configCatalogCache = undefined;
+    this.configCatalogInFlight = undefined;
     this.sessionIndexCache = undefined;
     this.sessionIndexInitialized = false;
+  }
+
+  private captureResumeConfig(nativeId: string, resumeRes: unknown): void {
+    const rec = asRecord(resumeRes);
+    if (!rec) {
+      return;
+    }
+    const model = asString(rec.model);
+    const effort = asString(rec.reasoningEffort);
+    const permissionMode = normalizeCodexPermissionMode(
+      rec.approvalPolicy,
+      rec.sandbox,
+    );
+    const extracted = mergeConfigValues({
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(permissionMode ? { permissionMode } : {}),
+    });
+    if (extracted) {
+      this.runtimeConfigSnapshots.set(nativeId, extracted);
+    }
+  }
+
+  private async fetchCodexConfigCatalog(): Promise<{
+    models: SessionConfigOption[];
+    defaultConfig?: SessionConfig;
+  }> {
+    if (
+      this.configCatalogCache &&
+      this.now() - this.configCatalogCache.fetchedAt <
+        CODEX_CONFIG_CATALOG_TTL_MS
+    ) {
+      return {
+        models: this.configCatalogCache.models,
+        defaultConfig: this.configCatalogCache.defaultConfig,
+      };
+    }
+    if (this.configCatalogInFlight) {
+      return this.configCatalogInFlight;
+    }
+
+    const task = (async () => {
+      const available = await this.ensureCliAvailable();
+      if (!available || this.disposed) {
+        return { models: [] as SessionConfigOption[] };
+      }
+
+      const codexHome = this.getCodexHome();
+      let client: CodexAppServerClient | undefined;
+      let ephemeralClient: CodexAppServerClient | undefined;
+
+      for (const rt of this.runtimes.values()) {
+        if (rt.client.isOpen) {
+          client = rt.client;
+          break;
+        }
+      }
+      if (!client && this.daemonClient?.isOpen) {
+        client = this.daemonClient;
+      }
+      if (!client && (await this.checkDaemonSocketFn(codexHome))) {
+        client = await this.ensureDaemonClient(codexHome);
+      }
+      if (!client) {
+        if (this.disposed) {
+          return { models: [] as SessionConfigOption[] };
+        }
+        ephemeralClient = this.createClientFn({
+          mode: "managed",
+          codexHome,
+          codexCommand: this.codexCommand,
+        });
+        this.ephemeralClients.add(ephemeralClient);
+        try {
+          await ephemeralClient.connect();
+          if (this.disposed) {
+            this.ephemeralClients.delete(ephemeralClient);
+            ephemeralClient.close();
+            return { models: [] as SessionConfigOption[] };
+          }
+          client = ephemeralClient;
+        } catch (error) {
+          logger.debug("Codex config catalog probe failed to connect:", error);
+          this.ephemeralClients.delete(ephemeralClient);
+          ephemeralClient.close();
+          return { models: [] as SessionConfigOption[] };
+        }
+      }
+
+      try {
+        const models: SessionConfigOption[] = [];
+        const seenModels = new Set<string>();
+        const configPromise = client
+          .request("config/read", {})
+          .catch(() => undefined);
+
+        let cursor: string | undefined;
+        for (let page = 0; page < CODEX_MODEL_LIST_MAX_PAGES; page++) {
+          const modelsRes = await client
+            .request("model/list", cursor ? { cursor } : {})
+            .catch(() => undefined);
+          if (this.disposed) {
+            return { models: [] as SessionConfigOption[] };
+          }
+          const parsedPage = parseCodexModelsPage(modelsRes);
+          for (const m of parsedPage.models) {
+            if (!seenModels.has(m.value)) {
+              seenModels.add(m.value);
+              models.push(m);
+            }
+          }
+          if (!parsedPage.nextCursor || parsedPage.nextCursor === cursor) {
+            break;
+          }
+          cursor = parsedPage.nextCursor;
+        }
+
+        const configRes = await configPromise;
+        if (this.disposed) {
+          return { models: [] as SessionConfigOption[] };
+        }
+        const cfg = asRecord(asRecord(configRes)?.config);
+        const defaultModel = asString(cfg?.model);
+        const defaultEffort = asString(cfg?.model_reasoning_effort);
+        const defaultPerm = normalizeCodexPermissionMode(
+          cfg?.approval_policy,
+          cfg?.sandbox_mode,
+        );
+        const defaultConfig = mergeConfigValues({
+          ...(defaultModel ? { model: defaultModel } : {}),
+          ...(defaultEffort ? { effort: defaultEffort } : {}),
+          ...(defaultPerm ? { permissionMode: defaultPerm } : {}),
+        });
+
+        this.configCatalogCache = {
+          models,
+          defaultConfig,
+          fetchedAt: this.now(),
+        };
+        return { models, defaultConfig };
+      } finally {
+        if (ephemeralClient) {
+          this.ephemeralClients.delete(ephemeralClient);
+          ephemeralClient.close();
+        }
+      }
+    })().finally(() => {
+      if (this.configCatalogInFlight === task) {
+        this.configCatalogInFlight = undefined;
+      }
+    });
+
+    this.configCatalogInFlight = task;
+    return task;
+  }
+
+  async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
+    const available = await this.ensureCliAvailable();
+    let session: UnifiedSession | undefined;
+    if (nativeId) {
+      session = await this.getSession(nativeId);
+    }
+
+    const catalog = available
+      ? await this.fetchCodexConfigCatalog()
+      : { models: [] as SessionConfigOption[], defaultConfig: undefined };
+
+    const current = mergeConfigValues(catalog.defaultConfig, session?.config);
+    const models = catalog.models.slice();
+    // Ensure the session's current custom model (e.g. from custom provider) is selectable.
+    if (current?.model && !models.some((m) => m.value === current.model)) {
+      models.unshift({ value: current.model, label: current.model });
+    }
+
+    const selectedModelMeta = current?.model
+      ? models.find((m) => m.value === current.model)
+      : undefined;
+    const hasExplicitSupportedEfforts =
+      selectedModelMeta?.supportedEfforts !== undefined;
+    const efforts: SessionConfigOption[] = hasExplicitSupportedEfforts
+      ? selectedModelMeta.supportedEfforts!.map((value) => ({
+          value,
+          label: formatEffortLabel(value),
+        }))
+      : CODEX_DEFAULT_EFFORTS.slice();
+    if (
+      current?.effort &&
+      (!hasExplicitSupportedEfforts || efforts.length > 0) &&
+      !efforts.some((e) => e.value === current.effort)
+    ) {
+      efforts.push({
+        value: current.effort,
+        label: formatEffortLabel(current.effort),
+      });
+    }
+
+    const canConfigure = session
+      ? session.capabilities.configureSession
+      : available;
+
+    return {
+      models,
+      efforts,
+      permissionModes: CODEX_PERMISSION_MODES.slice(),
+      ...(current ? { current } : {}),
+      editable: {
+        model: canConfigure,
+        effort: canConfigure && efforts.length > 0,
+        permissionMode: canConfigure,
+      },
+    };
+  }
+
+  async updateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if (
+      patch.permissionMode !== undefined &&
+      !codexPermissionModeToTurnOverrides(patch.permissionMode)
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Codex permission mode "${patch.permissionMode}"`,
+      );
+    }
+    if (
+      patch.effort !== undefined &&
+      !CODEX_VALID_EFFORTS.has(patch.effort.toLowerCase())
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Codex reasoning effort "${patch.effort}"`,
+      );
+    }
+
+    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.performUpdateSessionConfig(nativeId, patch));
+    this.configChains.set(nativeId, run);
+    let activeSet = this.activeConfigUpdates.get(nativeId);
+    if (!activeSet) {
+      activeSet = new Set();
+      this.activeConfigUpdates.set(nativeId, activeSet);
+    }
+    activeSet.add(run);
+    try {
+      return await run;
+    } finally {
+      activeSet.delete(run);
+      if (activeSet.size === 0) {
+        this.activeConfigUpdates.delete(nativeId);
+      }
+      if (this.configChains.get(nativeId) === run) {
+        this.configChains.delete(nativeId);
+      }
+    }
+  }
+
+  private async performUpdateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    const lock = this.lockStates.get(nativeId);
+    if (lock?.state === "busy") {
+      throw new AgentControlError(
+        "session_busy",
+        lock.reason ?? BUSY_LOCK_REASON,
+      );
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.pendingRuntimes.has(nativeId) ||
+      (runtime &&
+        (runtime.status === "running" ||
+          Boolean(runtime.activeTurnId) ||
+          this.getPendingInteractions(nativeId).length > 0))
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is running; wait for completion first",
+      );
+    }
+
+    const filePath = await this.resolveFilePath(nativeId);
+    if (!filePath) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const activeBefore = this.activeTails.get(nativeId);
+    let currentSnap: UnifiedSession | undefined;
+    if (activeBefore) {
+      currentSnap = this.decorateSession(activeBefore.session);
+    } else {
+      const indexedBefore = await this.indexFileMetadata(filePath);
+      currentSnap = indexedBefore
+        ? this.decorateSession(indexedBefore.session)
+        : undefined;
+    }
+    if (
+      currentSnap &&
+      (currentSnap.status === "running" ||
+        currentSnap.status === "waiting_approval" ||
+        currentSnap.status === "waiting_question")
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is running; wait for completion first",
+      );
+    }
+
+    const nextOverride = mergeConfigValues(
+      this.pendingConfigOverrides.get(nativeId),
+      {
+        ...(patch.model ? { model: patch.model } : {}),
+        ...(patch.effort ? { effort: patch.effort.toLowerCase() } : {}),
+        ...(patch.permissionMode
+          ? { permissionMode: patch.permissionMode }
+          : {}),
+      },
+    );
+    if (nextOverride) {
+      this.pendingConfigOverrides.set(nativeId, nextOverride);
+    }
+
+    const active = this.activeTails.get(nativeId);
+    let updated: UnifiedSession | undefined;
+    if (active) {
+      updated = this.decorateSession(active.session);
+    } else {
+      const indexed = await this.indexFileMetadata(filePath);
+      updated = indexed ? this.decorateSession(indexed.session) : undefined;
+    }
+    if (!updated) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: updated.id,
+      session: updated,
+    });
+    return updated;
   }
 
   private ensureThreadRuntime(nativeId: string): Promise<ThreadRuntimeState> {
@@ -2384,6 +3125,7 @@ export class CodexDriver implements AgentDriver {
     }
 
     this.lockStates.delete(nativeId);
+    this.captureResumeConfig(nativeId, resumeRes);
     const runtime: ThreadRuntimeState = {
       nativeId,
       mode: "managed",
@@ -2481,6 +3223,7 @@ export class CodexDriver implements AgentDriver {
       }
 
       const resumeRes = await this.resumeThread(client, nativeId);
+      this.captureResumeConfig(nativeId, resumeRes);
       const status = this.extractInitialRuntimeStatus(resumeRes);
       let activeTurnId: string | undefined;
 
@@ -2882,6 +3625,7 @@ export class CodexDriver implements AgentDriver {
       if (runtime.client === client) {
         this.clearIdleTimer(runtime);
         this.runtimes.delete(nativeId);
+        this.runtimeConfigSnapshots.delete(nativeId);
         affectedThreads.add(nativeId);
       }
     }
@@ -2947,6 +3691,7 @@ export class CodexDriver implements AgentDriver {
         `Releasing idle managed Codex app-server for thread ${runtime.nativeId}`,
       );
       this.runtimes.delete(runtime.nativeId);
+      this.runtimeConfigSnapshots.delete(runtime.nativeId);
       runtime.client.close();
       void this.emitSessionUpdateForThread(runtime.nativeId);
     };
@@ -3127,6 +3872,7 @@ export class CodexDriver implements AgentDriver {
         controlMode: "discovered",
         status: inferSessionStatus(meta.lastTurnSignal, stat.mtimeMs, nowMs),
         capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
+        ...(meta.config ? { config: meta.config } : {}),
         createdAt: meta.createdAt,
         updatedAt: new Date(stat.mtimeMs).toISOString(),
       };
@@ -3203,6 +3949,7 @@ export class CodexDriver implements AgentDriver {
       session: normalizer.buildSession(0, this.now()),
       lastMtimeMs: 0,
       lastSize: 0,
+      initialized: false,
       reading: null,
       pendingRead: false,
     };
@@ -3258,6 +4005,7 @@ export class CodexDriver implements AgentDriver {
           newEvents.push(ev);
         }
 
+        const wasInitialized = state.initialized;
         const prevSession = state.session;
         const nextSession = state.normalizer.buildSession(
           result.mtimeMs || state.lastMtimeMs,
@@ -3266,6 +4014,31 @@ export class CodexDriver implements AgentDriver {
         state.lastMtimeMs = result.mtimeMs || state.lastMtimeMs;
         state.lastSize = result.size;
         state.session = nextSession;
+        state.initialized = true;
+
+        // When newer rollout `turn_context` records change model/effort/mode
+        // AFTER the initial historical baseline read (e.g., an external TUI
+        // switched permissions on an attached daemon thread), let the newer
+        // rollout truth supersede any older attach-time snapshot. Never let
+        // the initial historical read overwrite a live `thread/resume` snapshot.
+        const diskConfigChanged =
+          wasInitialized &&
+          (prevSession.config?.model !== nextSession.config?.model ||
+            prevSession.config?.effort !== nextSession.config?.effort ||
+            prevSession.config?.permissionMode !==
+              nextSession.config?.permissionMode);
+        if (diskConfigChanged && nextSession.config) {
+          const existingRtSnap = this.runtimeConfigSnapshots.get(
+            state.nativeId,
+          );
+          if (existingRtSnap) {
+            this.runtimeConfigSnapshots.set(
+              state.nativeId,
+              mergeConfigValues(existingRtSnap, nextSession.config) ??
+                nextSession.config,
+            );
+          }
+        }
 
         // Keep metadata cache in sync with the active tail.
         this.metaCache.set(state.filePath, {
@@ -3286,7 +4059,11 @@ export class CodexDriver implements AgentDriver {
             result.truncated ||
             prevSession.status !== nextSession.status ||
             prevSession.title !== nextSession.title ||
-            prevSession.updatedAt !== nextSession.updatedAt
+            prevSession.updatedAt !== nextSession.updatedAt ||
+            prevSession.config?.model !== nextSession.config?.model ||
+            prevSession.config?.effort !== nextSession.config?.effort ||
+            prevSession.config?.permissionMode !==
+              nextSession.config?.permissionMode
           ) {
             const decorated = this.decorateSession(nextSession);
             this.onSessionCb?.({

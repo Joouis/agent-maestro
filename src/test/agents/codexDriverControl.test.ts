@@ -11,6 +11,7 @@ import {
 } from "../../agents/drivers/codexAppServerClient";
 import {
   CodexDriver,
+  normalizeCodexPermissionMode,
   parseCodexSessionIndex,
 } from "../../agents/drivers/codexDriver";
 import {
@@ -1467,5 +1468,376 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         err instanceof AgentControlError && err.code === "runtime_unavailable",
     );
     assert.strictEqual(spawnCount, 0);
+  });
+
+  test("extracts rollout turn_context config, discovers model/list + config/read catalog, and queues updateSessionConfig overrides onto turn/start", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000970";
+    const rolloutPath = path.join(
+      tmpDir,
+      "sessions",
+      "2026",
+      "12",
+      "11",
+      `rollout-2026-12-11T10-00-00-${threadId}.jsonl`,
+    );
+    await fs.mkdir(path.dirname(rolloutPath), { recursive: true });
+    await fs.writeFile(
+      rolloutPath,
+      [
+        JSON.stringify({
+          timestamp: "2026-12-11T10:00:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: threadId,
+            timestamp: "2026-12-11T10:00:00.000Z",
+            cwd: "/workspace/demo",
+            source: "cli",
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-11T10:00:01.000Z",
+          type: "turn_context",
+          payload: {
+            model: "gpt-6.2-astra",
+            effort: "medium",
+            approval_policy: "on-request",
+            sandbox_policy: { type: "workspace-write" },
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-11T10:00:02.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "UserMessage",
+              id: "u1",
+              content: [{ type: "text", text: "Config test" }],
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-11T10:00:03.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete" },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    assert.strictEqual(
+      normalizeCodexPermissionMode("on-request", { type: "readOnly" }),
+      "read-only",
+    );
+    assert.strictEqual(
+      normalizeCodexPermissionMode("never", { type: "dangerFullAccess" }),
+      "full-access",
+    );
+
+    const transports: ScriptedTransport[] = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "model/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "gpt-6.2-astra",
+                    model: "gpt-6.2-astra",
+                    displayName: "GPT-6.2 Astra",
+                    defaultReasoningEffort: "high",
+                    supportedReasoningEfforts: [
+                      { reasoningEffort: "low" },
+                      { reasoningEffort: "medium" },
+                      { reasoningEffort: "high" },
+                      { reasoningEffort: "xhigh" },
+                    ],
+                  },
+                  {
+                    id: "hidden-model",
+                    model: "hidden-model",
+                    hidden: true,
+                  },
+                ],
+              },
+            };
+          }
+          if (method === "config/read") {
+            return {
+              result: {
+                config: {
+                  model: "gpt-6.2-astra",
+                  model_reasoning_effort: "high",
+                  approval_policy: "on-request",
+                  sandbox_mode: "workspace-write",
+                },
+              },
+            };
+          }
+          if (method === "thread/resume") {
+            return {
+              result: {
+                model: "gpt-6.2-astra",
+                reasoningEffort: "medium",
+                approvalPolicy: "on-request",
+                sandbox: { type: "workspaceWrite" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_cfg_1" } } };
+          }
+          return { result: {} };
+        });
+        transports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      const snap = await driver.getSession(threadId);
+      assert.deepStrictEqual(snap?.config, {
+        model: "gpt-6.2-astra",
+        effort: "medium",
+        permissionMode: "workspace-write",
+      });
+      assert.strictEqual(snap?.capabilities.configureSession, true);
+
+      const opts = await driver.getConfigOptions(threadId);
+      assert.strictEqual(opts.models.length, 1);
+      assert.strictEqual(opts.models[0].value, "gpt-6.2-astra");
+      assert.deepStrictEqual(opts.models[0].supportedEfforts, [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]);
+      assert.strictEqual(
+        opts.permissionModes.find((m) => m.value === "full-access")?.dangerous,
+        true,
+      );
+      assert.deepStrictEqual(opts.current, {
+        model: "gpt-6.2-astra",
+        effort: "medium",
+        permissionMode: "workspace-write",
+      });
+      assert.strictEqual(
+        transports[0].closed,
+        true,
+        "ephemeral config probe client must close cleanly",
+      );
+
+      // Invalid permission mode rejects with 400 unsupported.
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { permissionMode: "bogus" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+
+      // Valid update updates snapshot immediately and forwards overrides on next turn/start.
+      const updated = await driver.updateSessionConfig(threadId, {
+        model: "gpt-6.2-astra",
+        effort: "xhigh",
+        permissionMode: "full-access",
+      });
+      assert.deepStrictEqual(updated.config, {
+        model: "gpt-6.2-astra",
+        effort: "xhigh",
+        permissionMode: "full-access",
+      });
+
+      await driver.sendMessage(threadId, { text: "Run with new config" });
+      const activeTransport = transports[transports.length - 1];
+      const turnStart = activeTransport.calls.find(
+        (c) => c.method === "turn/start",
+      );
+      assert.deepStrictEqual(turnStart?.params, {
+        threadId,
+        input: [{ type: "text", text: "Run with new config" }],
+        model: "gpt-6.2-astra",
+        effort: "xhigh",
+        approvalPolicy: "never",
+        sandboxPolicy: { type: "dangerFullAccess" },
+      });
+
+      // Mid-turn updateSessionConfig rejects with 409 turn_in_progress and configureSession is false.
+      const runningSnap = await driver.getSession(threadId);
+      assert.strictEqual(runningSnap?.capabilities.configureSession, false);
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { effort: "low" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver paginates model/list via nextCursor, preserves empty supportedEfforts, validates effort, and clears runtime snapshot on release", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000971";
+    await writeRollout(tmpDir, threadId, "Pagination and lifecycle");
+
+    assert.strictEqual(
+      normalizeCodexPermissionMode("never", undefined),
+      undefined,
+      "approval=never without sandboxPolicy must not infer full-access",
+    );
+
+    const modelListCursors: Array<string | undefined> = [];
+    const transports: ScriptedTransport[] = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 25,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          if (method === "model/list") {
+            const p = params as { cursor?: string } | undefined;
+            modelListCursors.push(p?.cursor);
+            if (!p?.cursor) {
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "gpt-no-effort",
+                      model: "gpt-no-effort",
+                      displayName: "GPT No Effort",
+                      supportedReasoningEfforts: [],
+                    },
+                  ],
+                  nextCursor: "page-2",
+                },
+              };
+            }
+            return {
+              result: {
+                data: [
+                  {
+                    id: "gpt-page-2",
+                    model: "gpt-page-2",
+                    displayName: "GPT Page 2",
+                    supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (method === "config/read") {
+            return { result: { config: { model: "gpt-no-effort" } } };
+          }
+          if (method === "thread/resume") {
+            return {
+              result: {
+                model: "gpt-page-2",
+                reasoningEffort: "high",
+                approvalPolicy: "never",
+                sandbox: { type: "dangerFullAccess" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_pg_1" } } };
+          }
+          return { result: {} };
+        });
+        transports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      const opts = await driver.getConfigOptions(threadId);
+      assert.deepStrictEqual(modelListCursors, [undefined, "page-2"]);
+      assert.deepStrictEqual(
+        opts.models.map((m) => m.value),
+        ["gpt-no-effort", "gpt-page-2"],
+      );
+      assert.deepStrictEqual(opts.models[0].supportedEfforts, []);
+      assert.strictEqual(
+        opts.editable.effort,
+        false,
+        "empty supportedEfforts must disable effort editing",
+      );
+
+      // Invalid effort value rejected with 400 unsupported.
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { effort: "bogus-tier" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+
+      // Runtime snapshot surfaces during managed session and is NOT overwritten by initial historical tail read.
+      await driver.sendMessage(threadId, { text: "Check runtime snapshot" });
+      await driver.getEvents(threadId, 0);
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.config?.permissionMode,
+        "full-access",
+      );
+      const activeTransport = transports[transports.length - 1];
+      activeTransport.emitNotification("turn/completed", {
+        threadId,
+        turn: { id: "turn_pg_1" },
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.config?.permissionMode,
+        undefined,
+        "runtime snapshot must clear after idle release",
+      );
+
+      // Discovered running rollout (no runtime attached yet) exposes configureSession: false and rejects PATCH with 409.
+      const runningThreadId = "00000000-0000-4000-8000-000000000972";
+      const runningPath = path.join(
+        tmpDir,
+        "sessions",
+        "2026",
+        "12",
+        "11",
+        `rollout-2026-12-11T11-00-00-${runningThreadId}.jsonl`,
+      );
+      await fs.mkdir(path.dirname(runningPath), { recursive: true });
+      await fs.writeFile(
+        runningPath,
+        [
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            type: "session_meta",
+            payload: {
+              id: runningThreadId,
+              timestamp: new Date().toISOString(),
+              cwd: "/workspace/demo",
+              source: "cli",
+            },
+          }),
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            type: "event_msg",
+            payload: { type: "task_started" },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const discoveredRunning = await driver.getSession(runningThreadId);
+      assert.strictEqual(discoveredRunning?.status, "running");
+      assert.strictEqual(
+        discoveredRunning?.capabilities.configureSession,
+        false,
+      );
+      await assert.rejects(
+        driver.updateSessionConfig(runningThreadId, { effort: "low" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+    } finally {
+      driver.dispose();
+    }
   });
 });

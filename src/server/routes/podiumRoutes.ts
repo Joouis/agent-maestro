@@ -32,9 +32,11 @@ import {
   RenameSessionRequestSchema,
   SendMessageRequestSchema,
   SendMessageResponseSchema,
+  SessionConfigOptionsSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
   UpdatePodiumSettingsRequestSchema,
+  UpdateSessionConfigRequestSchema,
 } from "../schemas/podium";
 
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
@@ -71,6 +73,69 @@ const listAgentsRoute = createRoute({
         },
       },
       description: "Agent probe results",
+    },
+  },
+});
+
+const getAgentConfigOptionsRoute = createRoute({
+  method: "get",
+  path: "/agents/{agentId}/config-options",
+  tags: ["Podium"],
+  summary:
+    "List selectable models, reasoning efforts, and permission modes for an agent",
+  request: {
+    params: z.object({
+      agentId: AgentIdSchema,
+    }),
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: SessionConfigOptionsSchema,
+        },
+      },
+      description: "Available configuration options for the agent",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unsupported operation",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent not found",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session state conflict",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent runtime unavailable",
     },
   },
 });
@@ -162,6 +227,139 @@ const renameSessionRoute = createRoute({
         },
       },
       description: "Invalid title or agent does not support renaming",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session not found",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session is busy or a turn is in progress",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent runtime unavailable",
+    },
+  },
+});
+
+const getSessionConfigOptionsRoute = createRoute({
+  method: "get",
+  path: "/sessions/{id}/config-options",
+  tags: ["Podium"],
+  summary:
+    "List selectable models, reasoning efforts, and permission modes for a session",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: SessionConfigOptionsSchema,
+        },
+      },
+      description: "Available configuration options for this session",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unsupported operation",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session not found",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session state conflict",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent runtime unavailable",
+    },
+  },
+});
+
+const updateSessionConfigRoute = createRoute({
+  method: "patch",
+  path: "/sessions/{id}/config",
+  tags: ["Podium"],
+  summary: "Update model, reasoning effort, or permission mode for a session",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: UpdateSessionConfigRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: UnifiedSessionSchema,
+        },
+      },
+      description: "Updated session metadata",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Invalid configuration value or unsupported option",
     },
     404: {
       content: {
@@ -741,6 +939,21 @@ export function registerPodiumRoutes(
     return c.json(agents, 200);
   });
 
+  app.openapi(getAgentConfigOptionsRoute, async (c) => {
+    const { agentId } = c.req.valid("param");
+    try {
+      const options = await resolveHub().getAgentConfigOptions(agentId);
+      return c.json(options, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to load config options for agent ${agentId}`,
+        "Failed to load agent configuration options",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
   app.openapi(listSessionsRoute, async (c) => {
     const { agentId, limit } = c.req.valid("query");
     const sessions = await resolveHub().listSessions({ agentId, limit });
@@ -767,6 +980,37 @@ export function registerPodiumRoutes(
         error,
         `Failed to rename session ${id}`,
         "Failed to rename session",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(getSessionConfigOptionsRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    try {
+      const options = await resolveHub().getSessionConfigOptions(id);
+      return c.json(options, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to load config options for session ${id}`,
+        "Failed to load session configuration options",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(updateSessionConfigRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const patch = c.req.valid("json");
+    try {
+      const updated = await resolveHub().updateSessionConfig(id, patch);
+      return c.json(updated, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to update configuration for session ${id}`,
+        "Failed to update session configuration",
       );
       return c.json(err.body, err.status);
     }

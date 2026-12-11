@@ -10,10 +10,12 @@ import {
   type PodiumSettings,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionConfigOptions,
   type SessionDelta,
   type SessionStreamEvent,
   type UnifiedEvent,
   type UnifiedSession,
+  type UpdateSessionConfigInput,
   makeSessionId,
   normalizeSessionTitle,
   parseSessionId,
@@ -104,6 +106,7 @@ export class SessionHub {
               interruptTurn: false,
               forkSession: false,
               renameSession: false,
+              configureSession: false,
             },
             warnings: [error instanceof Error ? error.message : String(error)],
           };
@@ -250,6 +253,61 @@ export class SessionHub {
       );
     }
     return driver.renameSession(nativeId, normalized);
+  }
+
+  async getAgentConfigOptions(agentId: AgentId): Promise<SessionConfigOptions> {
+    const driver = this.drivers.get(agentId);
+    if (!driver) {
+      throw new AgentControlError("session_not_found", "Agent not found");
+    }
+    if (!driver.getConfigOptions) {
+      return {
+        models: [],
+        efforts: [],
+        permissionModes: [],
+        editable: { model: false, effort: false, permissionMode: false },
+      };
+    }
+    return driver.getConfigOptions();
+  }
+
+  async getSessionConfigOptions(
+    sessionId: string,
+  ): Promise<SessionConfigOptions> {
+    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    if (!driver.getConfigOptions) {
+      return {
+        models: [],
+        efforts: [],
+        permissionModes: [],
+        editable: { model: false, effort: false, permissionMode: false },
+      };
+    }
+    return driver.getConfigOptions(nativeId);
+  }
+
+  async updateSessionConfig(
+    sessionId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    if (!driver.updateSessionConfig) {
+      throw new AgentControlError(
+        "unsupported",
+        `Agent "${driver.id}" does not support changing session configuration`,
+      );
+    }
+    if (
+      patch.model === undefined &&
+      patch.effort === undefined &&
+      patch.permissionMode === undefined
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        "At least one configuration field (model, effort, or permissionMode) must be provided",
+      );
+    }
+    return driver.updateSessionConfig(nativeId, patch);
   }
 
   private async requireSessionDriver(

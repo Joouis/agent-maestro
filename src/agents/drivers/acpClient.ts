@@ -374,6 +374,36 @@ export class AcpClient {
     }
   }
 
+  async newSession(params: {
+    cwd: string;
+    mcpServers?: unknown[];
+  }): Promise<Record<string, unknown>> {
+    return this.sendRequest(
+      "session/new",
+      {
+        cwd: params.cwd,
+        mcpServers: params.mcpServers ?? [],
+      },
+      this.controlTimeoutMs,
+    );
+  }
+
+  async setConfigOption(params: {
+    sessionId: string;
+    configId: string;
+    value: string;
+  }): Promise<Record<string, unknown>> {
+    return this.sendRequest(
+      "session/set_config_option",
+      {
+        sessionId: params.sessionId,
+        configId: params.configId,
+        value: params.value,
+      },
+      this.controlTimeoutMs,
+    );
+  }
+
   /**
    * Sends `session/prompt` with NO control timeout because an agent turn may
    * run for many minutes or pause awaiting human permission approval.

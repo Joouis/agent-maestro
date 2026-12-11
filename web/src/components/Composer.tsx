@@ -16,16 +16,25 @@ import type {
   ConnectionState,
   PodiumSettings,
   SendMessageMode,
+  SessionConfigOptions,
   UnifiedSession,
+  UpdateSessionConfigInput,
 } from "../types";
+import { SessionConfigToolbar } from "./SessionConfigToolbar";
 
 interface ComposerProps {
   session: UnifiedSession;
+  configOptions?: SessionConfigOptions | null;
+  configOptionsLoading?: boolean;
   hasPendingInteractions: boolean;
   podiumSettings: PodiumSettings | null;
   globalConnectionState: ConnectionState;
   onRefreshSession: () => Promise<UnifiedSession | undefined>;
   onSendMessage: (text: string, mode?: SendMessageMode) => Promise<void>;
+  onUpdateSessionConfig?: (
+    sessionId: string,
+    patch: UpdateSessionConfigInput,
+  ) => Promise<UnifiedSession>;
   onInterruptTurn: () => Promise<void>;
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
   onOpenRemoteApprovalModal: () => void;
@@ -35,17 +44,21 @@ const DEFAULT_BUSY_PLACEHOLDER = "Open in another window — live watch only";
 
 export function Composer({
   session,
+  configOptions = null,
+  configOptionsLoading = false,
   hasPendingInteractions,
   podiumSettings,
   globalConnectionState,
   onRefreshSession,
   onSendMessage,
+  onUpdateSessionConfig,
   onInterruptTurn,
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
 }: ComposerProps) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [configUpdating, setConfigUpdating] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [togglingAway, setTogglingAway] = useState(false);
   const [recheckingLock, setRecheckingLock] = useState(false);
@@ -136,7 +149,7 @@ export function Composer({
 
   const submitMessage = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || !canSubmitNow || sending) {
+    if (!trimmed || !canSubmitNow || sending || configUpdating) {
       return;
     }
 
@@ -411,7 +424,9 @@ export function Composer({
             {(!canInterrupt || canSteer) && (
               <button
                 type="button"
-                disabled={!canSubmitNow || sending || !draft.trim()}
+                disabled={
+                  !canSubmitNow || sending || configUpdating || !draft.trim()
+                }
                 onClick={() => void submitMessage()}
                 title={
                   canSteer
@@ -430,6 +445,22 @@ export function Composer({
             )}
           </div>
         </div>
+
+        <SessionConfigToolbar
+          session={session}
+          options={configOptions}
+          loading={configOptionsLoading}
+          disabled={
+            sending || isBusyLocked || isWaitingInteraction || isRunning
+          }
+          onUpdateConfig={
+            onUpdateSessionConfig
+              ? (patch) => onUpdateSessionConfig(session.id, patch)
+              : undefined
+          }
+          onUpdatingChange={setConfigUpdating}
+          onError={setError}
+        />
       </div>
     </div>
   );

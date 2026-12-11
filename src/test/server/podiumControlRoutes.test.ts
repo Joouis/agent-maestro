@@ -13,9 +13,11 @@ import {
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionConfigOptions,
   type SessionStreamEvent,
   type UnifiedEvent,
   type UnifiedSession,
+  type UpdateSessionConfigInput,
 } from "../../agents/types";
 import { ProxyServer } from "../../server/ProxyServer";
 import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
@@ -46,6 +48,10 @@ function createControllableHub() {
       reply: InteractionReply;
     }>,
     renames: [] as Array<{ nativeId: string; title: string }>,
+    configUpdates: [] as Array<{
+      nativeId: string;
+      patch: UpdateSessionConfigInput;
+    }>,
     disposed: false,
   };
 
@@ -53,6 +59,7 @@ function createControllableHub() {
   let interruptError: Error | undefined;
   let replyError: Error | undefined;
   let renameError: Error | undefined;
+  let configError: Error | undefined;
 
   const session: UnifiedSession = {
     id: "codex:demo",
@@ -72,6 +79,7 @@ function createControllableHub() {
       interruptTurn: true,
       forkSession: false,
       renameSession: true,
+      configureSession: true,
     },
     createdAt: "2026-12-09T00:00:00.000Z",
     updatedAt: "2026-12-09T00:01:00.000Z",
@@ -143,6 +151,35 @@ function createControllableHub() {
       session.title = title;
       return { ...session };
     },
+    async getConfigOptions(nativeId): Promise<SessionConfigOptions> {
+      return {
+        models: [{ value: "gpt-6.2-astra", label: "GPT-6.2 Astra" }],
+        efforts: [
+          { value: "medium", label: "Medium" },
+          { value: "high", label: "High" },
+        ],
+        permissionModes: [
+          { value: "workspace-write", label: "Workspace Write" },
+          { value: "full-access", label: "Full Access", dangerous: true },
+        ],
+        current:
+          nativeId === "demo"
+            ? (session.config ?? { model: "gpt-6.2-astra", effort: "medium" })
+            : { model: "gpt-6.2-astra", effort: "medium" },
+        editable: { model: true, effort: true, permissionMode: true },
+      };
+    },
+    async updateSessionConfig(nativeId, patch) {
+      calls.configUpdates.push({ nativeId, patch });
+      if (configError) {
+        throw configError;
+      }
+      session.config = {
+        ...session.config,
+        ...patch,
+      };
+      return { ...session };
+    },
     startWatching(_onSession, onEvent) {
       emitEventCb = onEvent;
     },
@@ -169,6 +206,9 @@ function createControllableHub() {
     },
     setRenameError(err: Error | undefined) {
       renameError = err;
+    },
+    setConfigError(err: Error | undefined) {
+      configError = err;
     },
     emitEvent(ev: SessionStreamEvent) {
       emitEventCb?.("demo", ev);
@@ -593,6 +633,7 @@ suite(
                 interruptTurn: false,
                 forkSession: false,
                 renameSession: false,
+                configureSession: false,
               },
               warnings: [],
             };
@@ -622,6 +663,7 @@ suite(
                 interruptTurn: false,
                 forkSession: false,
                 renameSession: false,
+                configureSession: false,
               },
               createdAt: "2026-12-09T00:00:00.000Z",
               updatedAt: "2026-12-09T00:01:00.000Z",
@@ -805,6 +847,181 @@ suite(
       } finally {
         await proxy.stop().catch(() => {});
         await fs.rm(emptyHome, { recursive: true, force: true });
+      }
+    });
+
+    test("GET /agents/:agentId/config-options, GET /sessions/:id/config-options, and PATCH /sessions/:id/config validate auth, schema, and errors", async () => {
+      const { hub, calls, setConfigError } = createControllableHub();
+      const { proxy, app } = createServer(webDir, hub);
+      proxy.setAdminApiKey(ADMIN);
+
+      try {
+        // Unauthenticated requests are rejected with 401.
+        const unauthGet = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/config-options",
+        );
+        assert.strictEqual(unauthGet.status, 401);
+
+        const loginRes = await app.request(
+          "http://localhost:23333/api/v1/auth/session",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ apiKey: ADMIN }),
+          },
+        );
+        const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+
+        // GET /agents/:agentId/config-options returns agent catalog.
+        const agentOptsRes = await app.request(
+          "http://localhost:23333/api/v1/agents/codex/config-options",
+          { headers: { Cookie: cookie } },
+        );
+        assert.strictEqual(agentOptsRes.status, 200);
+        const agentOpts = (await agentOptsRes.json()) as SessionConfigOptions;
+        assert.strictEqual(agentOpts.models[0].value, "gpt-6.2-astra");
+
+        // Unknown agent returns 404.
+        const missingAgent = await app.request(
+          "http://localhost:23333/api/v1/agents/claude/config-options",
+          { headers: { Cookie: cookie } },
+        );
+        assert.strictEqual(missingAgent.status, 404);
+
+        // GET /sessions/:id/config-options returns session catalog & 404 for unknown session.
+        const sessOptsRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/config-options",
+          { headers: { Cookie: cookie } },
+        );
+        assert.strictEqual(sessOptsRes.status, 200);
+        const missingSessOpts = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Aunknown/config-options",
+          { headers: { Cookie: cookie } },
+        );
+        assert.strictEqual(missingSessOpts.status, 404);
+
+        // Empty PATCH body rejected with 400.
+        const emptyPatch = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/config",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({}),
+          },
+        );
+        assert.strictEqual(emptyPatch.status, 400);
+
+        // Leading `-` flag injection & newline control characters rejected with 400.
+        const flagPatch = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/config",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ model: "--dangerously-skip-permissions" }),
+          },
+        );
+        assert.strictEqual(flagPatch.status, 400);
+
+        const newlinePatch = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/config",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ model: "gpt-6\n--extra" }),
+          },
+        );
+        assert.strictEqual(newlinePatch.status, 400);
+
+        // Cross-origin cookie PATCH rejected with 403.
+        const crossOriginPatch = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/config",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "https://evil.example",
+            },
+            body: JSON.stringify({ effort: "low" }),
+          },
+        );
+        assert.strictEqual(crossOriginPatch.status, 403);
+
+        // Valid PATCH updates session config and returns UnifiedSession.
+        const okPatch = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/config",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({
+              model: "gpt-6.2-astra",
+              effort: "high",
+              permissionMode: "full-access",
+            }),
+          },
+        );
+        assert.strictEqual(okPatch.status, 200);
+        const updatedBody = (await okPatch.json()) as UnifiedSession;
+        assert.deepStrictEqual(updatedBody.config, {
+          model: "gpt-6.2-astra",
+          effort: "high",
+          permissionMode: "full-access",
+        });
+        assert.strictEqual(calls.configUpdates.length, 1);
+
+        // 409 conflict & 404 not found mapping.
+        setConfigError(
+          new AgentControlError("session_busy", "Open in another window"),
+        );
+        const busyPatch = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo/config",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ effort: "medium" }),
+          },
+        );
+        assert.strictEqual(busyPatch.status, 409);
+        setConfigError(undefined);
+
+        const missingPatch = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Aunknown/config",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ effort: "medium" }),
+          },
+        );
+        assert.strictEqual(missingPatch.status, 404);
+      } finally {
+        hub.dispose();
       }
     });
   },

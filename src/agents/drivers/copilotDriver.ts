@@ -23,6 +23,9 @@ import {
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionConfig,
+  type SessionConfigOption,
+  type SessionConfigOptions,
   type SessionControlMode,
   type SessionDelta,
   type SessionLockState,
@@ -31,6 +34,7 @@ import {
   type ToolKind,
   type UnifiedEvent,
   type UnifiedSession,
+  type UpdateSessionConfigInput,
   makeSessionId,
   normalizeSessionTitle,
 } from "../types";
@@ -39,6 +43,13 @@ import {
   type AcpClientOptions,
   type AcpTransport,
 } from "./acpClient";
+import {
+  type ParsedAcpSessionConfigState,
+  formatEffortLabel,
+  mergeConfigValues,
+  parseAcpConfigOptionsList,
+  parseAcpLoadConfigState,
+} from "./acpConfigOptions";
 import { AcpManagedSessionController } from "./acpManagedController";
 import { isCrossOsMount, isPidAlive, isSafeNativeId } from "./pathSafety";
 
@@ -51,6 +62,7 @@ const READ_ONLY_COPILOT_CAPABILITIES: AgentCapabilities = {
   interruptTurn: false,
   forkSession: false,
   renameSession: false,
+  configureSession: false,
 };
 
 const DISCOVERED_COPILOT_CAPABILITIES: AgentCapabilities = {
@@ -62,6 +74,7 @@ const DISCOVERED_COPILOT_CAPABILITIES: AgentCapabilities = {
   interruptTurn: false,
   forkSession: false,
   renameSession: true,
+  configureSession: true,
 };
 
 const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
@@ -73,11 +86,55 @@ const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
   interruptTurn: true,
   forkSession: false,
   renameSession: true,
+  configureSession: true,
 };
+
+const COPILOT_DANGEROUS_PERMISSION_VALUES = new Set(["on"]);
+
+const COPILOT_FALLBACK_EFFORTS: readonly SessionConfigOption[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "XHigh" },
+  { value: "max", label: "Max" },
+];
+
+const COPILOT_FALLBACK_PERMISSION_MODES: readonly SessionConfigOption[] = [
+  {
+    value: "off",
+    label: "Manual",
+    description: "Require approval for tool, path, and URL requests.",
+  },
+  {
+    value: "auto",
+    label: "Assisted",
+    description:
+      "LLM review approves requests it judges safe; prompts otherwise.",
+  },
+  {
+    value: "on",
+    label: "Allow All",
+    description: "Automatically approve all tool, path, and URL requests.",
+    dangerous: true,
+  },
+];
+
+const COPILOT_VALID_PERMISSION_VALUES = new Set(["off", "auto", "on"]);
+const COPILOT_VALID_EFFORT_VALUES = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
 
 const MAX_HOT_TAILS = 12;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const CLI_CHECK_CACHE_MS = 30_000;
+const CONFIG_CATALOG_CACHE_MS = 60_000;
+const CONFIG_CATALOG_FAILURE_BACKOFF_MS = 30_000;
 const MAX_TITLE_LENGTH = MAX_SESSION_TITLE_LENGTH;
 const WORKSPACE_YAML_CONFLICT_RETRIES = 3;
 const INUSE_LOCK_PATTERN = /^inuse\.(\d+)\.lock$/;
@@ -118,6 +175,14 @@ export interface CopilotDriverOptions {
   createTransport?: (nativeId: string, cwd: string) => AcpTransport;
 }
 
+interface CopilotSharedCatalog {
+  models: SessionConfigOption[];
+  efforts: SessionConfigOption[];
+  permissionModes: SessionConfigOption[];
+  defaultCurrent?: SessionConfig;
+  fetchedAt: number;
+}
+
 interface CopilotWorkspaceMeta {
   id?: string;
   cwd?: string;
@@ -136,6 +201,8 @@ interface CopilotNormalizerState {
   firstUserText?: string;
   startCwd?: string;
   startTime?: string;
+  model?: string;
+  effort?: string;
 }
 
 interface CopilotSessionTail {
@@ -534,6 +601,38 @@ export function normalizeCopilotEventLine(
       if (!state.startTime) {
         state.startTime = startTime;
       }
+      const selectedModel = asString(data.selectedModel);
+      if (selectedModel) {
+        state.model = selectedModel;
+      }
+      const effort = asString(data.reasoningEffort);
+      if (effort) {
+        state.effort = effort;
+      }
+      break;
+    }
+
+    case "session.model_change": {
+      const nextModel = asString(data.newModel);
+      if (nextModel) {
+        state.model = nextModel;
+      }
+      const nextEffort = asString(data.reasoningEffort);
+      if (nextEffort) {
+        state.effort = nextEffort;
+      }
+      break;
+    }
+
+    case "session.resume": {
+      const selectedModel = asString(data.selectedModel);
+      if (selectedModel) {
+        state.model = selectedModel;
+      }
+      const nextEffort = asString(data.reasoningEffort);
+      if (nextEffort) {
+        state.effort = nextEffort;
+      }
       break;
     }
 
@@ -744,7 +843,25 @@ export class CopilotDriver implements AgentDriver {
   /** Extra AM-owned PIDs discovered via Windows `.cmd` wrapper lock window. */
   private readonly extraOwnedPidsBySession = new Map<string, Set<number>>();
   private readonly renameChains = new Map<string, Promise<unknown>>();
+  private readonly configChains = new Map<string, Promise<unknown>>();
+  private readonly activeConfigUpdates = new Map<
+    string,
+    Set<Promise<unknown>>
+  >();
   private readonly sendAdmissions = new Map<string, number>();
+  /** Short-lived ACP clients created for read-only config-options probing, tracked for `dispose()`. */
+  private readonly probeClients = new Set<AcpClient>();
+  private configProbeInFlight?: Promise<CopilotSharedCatalog | undefined>;
+  private configProbeFailedAt = 0;
+  /** Per-session config overrides queued for `session/set_config_option` upon load or applied immediately on live runtimes. */
+  private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  /** Latest ACP configOptions state observed per live session. */
+  private readonly acpConfigBySession = new Map<
+    string,
+    ParsedAcpSessionConfigState
+  >();
+  /** Shared option lists discovered from ACP (never leaks per-session `current` into other sessions). */
+  private latestAcpCatalog?: CopilotSharedCatalog;
   private disposed = false;
 
   private cliAvailableCache?: { value: boolean; checkedAt: number };
@@ -795,6 +912,56 @@ export class CopilotDriver implements AgentDriver {
         return new Set(existing.map((e) => e.pid));
       },
       afterLoad: async (nativeId, info) => {
+        // Parse ACP `configOptions` returned by `session/load` and replay any
+        // queued Podium config overrides before the prompt runs.
+        const parsed = parseAcpLoadConfigState(info.loadResult, {
+          permissionConfigId: "allow_all",
+          markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
+        });
+        if (
+          parsed.models.length > 0 ||
+          parsed.efforts.length > 0 ||
+          parsed.permissionModes.length > 0
+        ) {
+          this.acpConfigBySession.set(nativeId, parsed);
+          this.recordSharedCatalog(parsed, false);
+        }
+
+        const pending = this.pendingConfigOverrides.get(nativeId);
+        if (pending) {
+          let replayApplied: SessionConfig = {};
+          try {
+            replayApplied = await this.applyCopilotAcpConfigPatch(
+              nativeId,
+              info.client,
+              pending,
+            );
+            this.consumePendingOverrides(nativeId, replayApplied);
+          } catch (error) {
+            logger.warn(
+              `[copilot] Failed to replay queued session config on load for ${nativeId}:`,
+              error,
+            );
+            // Clear stale runtime/pending config BEFORE emitting so SSE
+            // reflects canonical disk state (and poll disk in case an earlier
+            // field like `model` already wrote a `session.model_change` line).
+            this.acpConfigBySession.delete(nativeId);
+            this.pendingConfigOverrides.delete(nativeId);
+            await this.pollSessionTail(nativeId, true).catch(() => undefined);
+            this.lastEmittedState.delete(nativeId);
+            void this.emitSessionUpdate(nativeId);
+            if (error instanceof AgentControlError) {
+              throw error;
+            }
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Failed to apply queued Copilot configuration: ${error.message}`
+                : "Failed to apply queued Copilot configuration",
+            );
+          }
+        }
+
         if (!info.usesWindowsCmdWrapper) {
           return;
         }
@@ -820,8 +987,26 @@ export class CopilotDriver implements AgentDriver {
           }
         }
       },
+      onConfigUpdate: (nativeId, update) => {
+        if (Array.isArray(update.configOptions)) {
+          const parsed = parseAcpConfigOptionsList(update.configOptions, {
+            permissionConfigId: "allow_all",
+            markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
+          });
+          if (
+            parsed.models.length > 0 ||
+            parsed.efforts.length > 0 ||
+            parsed.permissionModes.length > 0
+          ) {
+            this.acpConfigBySession.set(nativeId, parsed);
+            this.recordSharedCatalog(parsed, false);
+            void this.emitSessionUpdate(nativeId);
+          }
+        }
+      },
       onRuntimeClosed: (nativeId) => {
         this.extraOwnedPidsBySession.delete(nativeId);
+        this.acpConfigBySession.delete(nativeId);
       },
       shouldPollOnVendorNotification: (nativeId, method, params) => {
         if (method !== "github.com/copilot/sessionEvent") {
@@ -992,16 +1177,64 @@ export class CopilotDriver implements AgentDriver {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
 
+    // Capture all config updates ALREADY pending upon entry (before any awaits)
+    // so a failing downgrade cannot vanish from the map during earlier awaits,
+    // nor be masked by a subsequent queued update.
+    const pendingConfigsOnEntry = Array.from(
+      this.activeConfigUpdates.get(nativeId) ?? [],
+    );
+
     const session = await this.buildSessionSnapshot(nativeId);
     if (!session) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
 
-    // Wait for any in-flight rename on this session, then mark send admission
-    // active so a concurrent rename cannot slip in before `managed.sendMessage`
-    // marks the turn active.
-    while (this.renameChains.has(nativeId)) {
-      await this.renameChains.get(nativeId)?.catch(() => undefined);
+    // Wait for any in-flight rename or config updates on this session. If ANY
+    // concurrent config update fails (e.g. disabling Allow All), abort
+    // `sendMessage` rather than starting a prompt under stale permissions.
+    const awaitedConfigs = new Set<Promise<unknown>>();
+    const awaitConfigSet = async (list: Promise<unknown>[]) => {
+      for (const p of list) {
+        if (awaitedConfigs.has(p)) {
+          continue;
+        }
+        awaitedConfigs.add(p);
+        try {
+          await p;
+        } catch (err) {
+          if (err instanceof AgentControlError) {
+            throw err;
+          }
+          throw new AgentControlError(
+            "unsupported",
+            err instanceof Error
+              ? `Aborted send because pending configuration update failed: ${err.message}`
+              : "Aborted send because pending configuration update failed",
+          );
+        }
+      }
+    };
+    await awaitConfigSet(pendingConfigsOnEntry);
+    while (
+      this.renameChains.has(nativeId) ||
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      const pendingRename = this.renameChains.get(nativeId);
+      if (pendingRename) {
+        await pendingRename.catch(() => undefined);
+      }
+      const activeSet = Array.from(
+        this.activeConfigUpdates.get(nativeId) ?? [],
+      );
+      if (activeSet.length > 0) {
+        await awaitConfigSet(activeSet);
+      } else {
+        const tail = this.configChains.get(nativeId);
+        if (tail) {
+          await awaitConfigSet([tail]);
+        }
+      }
     }
 
     this.sendAdmissions.set(
@@ -1321,14 +1554,7 @@ export class CopilotDriver implements AgentDriver {
     if (!updated) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    const fingerprint = JSON.stringify([
-      updated.title,
-      updated.status,
-      updated.controlMode,
-      updated.lockState,
-      updated.updatedAt,
-      updated.pendingInteractions?.map((p) => p.requestId),
-    ]);
+    const fingerprint = this.computeSessionFingerprint(updated);
     this.lastEmittedState.set(nativeId, fingerprint);
     this.onSessionCb?.({
       type: "session_upsert",
@@ -1405,9 +1631,479 @@ export class CopilotDriver implements AgentDriver {
 
   dispose(): void {
     this.disposed = true;
+    for (const client of Array.from(this.probeClients)) {
+      client.close();
+    }
+    this.probeClients.clear();
+    this.configProbeInFlight = undefined;
     this.managed.dispose();
     this.extraOwnedPidsBySession.clear();
+    this.pendingConfigOverrides.clear();
+    this.acpConfigBySession.clear();
+    this.latestAcpCatalog = undefined;
     this.stopWatching();
+  }
+
+  private recordSharedCatalog(
+    parsed: ParsedAcpSessionConfigState,
+    captureDefaultCurrent: boolean,
+  ): void {
+    const prev = this.latestAcpCatalog;
+    this.latestAcpCatalog = {
+      models:
+        parsed.models.length > 0 ? parsed.models.slice() : (prev?.models ?? []),
+      efforts:
+        parsed.efforts.length > 0
+          ? parsed.efforts.slice()
+          : (prev?.efforts ?? []),
+      permissionModes:
+        parsed.permissionModes.length > 0
+          ? parsed.permissionModes.slice()
+          : (prev?.permissionModes ?? []),
+      defaultCurrent: captureDefaultCurrent
+        ? mergeConfigValues(parsed.current)
+        : prev?.defaultCurrent,
+      fetchedAt: Date.now(),
+    };
+  }
+
+  private consumePendingOverrides(
+    nativeId: string,
+    applied: SessionConfig,
+  ): void {
+    const prev = this.pendingConfigOverrides.get(nativeId);
+    if (!prev) {
+      return;
+    }
+    const remaining: SessionConfig = { ...prev };
+    if (applied.model !== undefined) {
+      delete remaining.model;
+    }
+    if (applied.effort !== undefined) {
+      delete remaining.effort;
+    }
+    if (applied.permissionMode !== undefined) {
+      delete remaining.permissionMode;
+    }
+    if (Object.keys(remaining).length === 0) {
+      this.pendingConfigOverrides.delete(nativeId);
+    } else {
+      this.pendingConfigOverrides.set(nativeId, remaining);
+    }
+  }
+
+  private async applyCopilotAcpConfigPatch(
+    nativeId: string,
+    client: AcpClient,
+    patch: UpdateSessionConfigInput,
+    appliedOut: SessionConfig = {},
+  ): Promise<SessionConfig> {
+    const applyOne = async (configId: string, value: string) => {
+      const res = await client.setConfigOption({
+        sessionId: nativeId,
+        configId,
+        value,
+      });
+      if (Array.isArray(res.configOptions)) {
+        const parsed = parseAcpConfigOptionsList(res.configOptions, {
+          permissionConfigId: "allow_all",
+          markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
+        });
+        if (
+          parsed.models.length > 0 ||
+          parsed.efforts.length > 0 ||
+          parsed.permissionModes.length > 0
+        ) {
+          this.acpConfigBySession.set(nativeId, parsed);
+          this.recordSharedCatalog(parsed, false);
+        }
+      }
+    };
+
+    if (patch.model !== undefined) {
+      await applyOne("model", patch.model);
+      appliedOut.model = patch.model;
+    }
+    if (patch.effort !== undefined) {
+      await applyOne("reasoning_effort", patch.effort);
+      appliedOut.effort = patch.effort;
+    }
+    if (patch.permissionMode !== undefined) {
+      await applyOne("allow_all", patch.permissionMode);
+      appliedOut.permissionMode = patch.permissionMode;
+    }
+    return appliedOut;
+  }
+
+  private async probeCopilotCatalog(): Promise<
+    CopilotSharedCatalog | undefined
+  > {
+    const now = Date.now();
+    if (
+      this.latestAcpCatalog &&
+      this.latestAcpCatalog.models.length > 0 &&
+      now - this.latestAcpCatalog.fetchedAt < CONFIG_CATALOG_CACHE_MS
+    ) {
+      return this.latestAcpCatalog;
+    }
+    if (now - this.configProbeFailedAt < CONFIG_CATALOG_FAILURE_BACKOFF_MS) {
+      return this.latestAcpCatalog;
+    }
+    if (this.configProbeInFlight) {
+      return this.configProbeInFlight;
+    }
+
+    const probeTask = (async (): Promise<CopilotSharedCatalog | undefined> => {
+      if (this.disposed) {
+        return undefined;
+      }
+      let tempHome: string | undefined;
+      let probeClient: AcpClient | undefined;
+      let createdSessionId: string | undefined;
+      try {
+        if (this.createTransportFn) {
+          probeClient = new AcpClient({
+            label: "copilot:catalog",
+            transport: this.createTransportFn("__catalog__", os.tmpdir()),
+            clientCapabilitiesMeta: COPILOT_ACP_META,
+          });
+        } else {
+          // Use an isolated temporary COPILOT_HOME so `session/new` never writes
+          // into the user's real `~/.copilot/session-state` or acquires session locks.
+          tempHome = await fsPromises.mkdtemp(
+            path.join(os.tmpdir(), "am-copilot-catalog-"),
+          );
+          const realConfigPath = path.join(
+            this.getCopilotHome(),
+            "config.json",
+          );
+          try {
+            const st = await fsPromises.lstat(realConfigPath);
+            if (st.isFile() && !st.isSymbolicLink()) {
+              await fsPromises.copyFile(
+                realConfigPath,
+                path.join(tempHome, "config.json"),
+              );
+            }
+          } catch {
+            // Optional config.json — Copilot still serves catalog defaults without it.
+          }
+          const spawnSpec = buildCliSpawnSpec(this.copilotCommand, ["--acp"], {
+            cwd: os.tmpdir(),
+            platform: this.platform,
+            setEnv: { COPILOT_HOME: tempHome },
+          });
+          probeClient = new AcpClient({
+            label: "copilot:catalog",
+            spawnSpec,
+            clientCapabilitiesMeta: COPILOT_ACP_META,
+            controlTimeoutMs: 15_000,
+          });
+        }
+
+        this.probeClients.add(probeClient);
+        await probeClient.initialize();
+        if (this.disposed) {
+          return undefined;
+        }
+        const newRes = await probeClient.newSession({
+          cwd: os.tmpdir(),
+          mcpServers: [],
+        });
+        createdSessionId = asString(newRes.sessionId);
+        const parsed = parseAcpLoadConfigState(newRes, {
+          permissionConfigId: "allow_all",
+          markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
+        });
+        if (
+          !this.disposed &&
+          (parsed.models.length > 0 ||
+            parsed.efforts.length > 0 ||
+            parsed.permissionModes.length > 0)
+        ) {
+          this.recordSharedCatalog(parsed, true);
+          if (parsed.models.length === 0) {
+            this.configProbeFailedAt = Date.now();
+          }
+          return this.latestAcpCatalog;
+        }
+        this.configProbeFailedAt = Date.now();
+        return this.latestAcpCatalog;
+      } catch (error) {
+        this.configProbeFailedAt = Date.now();
+        logger.debug("Copilot isolated catalog probe failed:", error);
+        return this.latestAcpCatalog;
+      } finally {
+        if (probeClient) {
+          if (createdSessionId) {
+            await probeClient
+              .closeSession(createdSessionId)
+              .catch(() => undefined);
+          }
+          this.probeClients.delete(probeClient);
+          probeClient.close();
+        }
+        if (tempHome) {
+          await fsPromises
+            .rm(tempHome, { recursive: true, force: true })
+            .catch(() => undefined);
+        }
+      }
+    })().finally(() => {
+      if (this.configProbeInFlight === probeTask) {
+        this.configProbeInFlight = undefined;
+      }
+    });
+
+    this.configProbeInFlight = probeTask;
+    return probeTask;
+  }
+
+  async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
+    const crossOs = isCrossOsMount(this.getCopilotHome(), this.platform);
+    const cliAvailable =
+      Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
+    let session: UnifiedSession | undefined;
+    if (nativeId) {
+      session = await this.buildSessionSnapshot(nativeId);
+    }
+
+    const sessionCatalog = nativeId
+      ? this.acpConfigBySession.get(nativeId)
+      : undefined;
+    let sharedCatalog = this.latestAcpCatalog;
+
+    // Discover the shared model/effort/permission catalog via an isolated
+    // `session/new` probe whenever we don't yet have a fresh catalog.
+    if (
+      (!sessionCatalog || sessionCatalog.models.length === 0) &&
+      (!sharedCatalog ||
+        sharedCatalog.models.length === 0 ||
+        Date.now() - sharedCatalog.fetchedAt >= CONFIG_CATALOG_CACHE_MS) &&
+      !crossOs &&
+      cliAvailable &&
+      !this.disposed
+    ) {
+      sharedCatalog = (await this.probeCopilotCatalog()) ?? sharedCatalog;
+    }
+
+    // Never leak another session's `current` config into a different session:
+    // session-scoped calls use only that session's live ACP state + snapshot,
+    // while agent-level calls (`nativeId === undefined`) use the probe default.
+    const current = nativeId
+      ? mergeConfigValues(sessionCatalog?.current, session?.config)
+      : mergeConfigValues(sharedCatalog?.defaultCurrent);
+
+    const rawModels =
+      sessionCatalog && sessionCatalog.models.length > 0
+        ? sessionCatalog.models
+        : (sharedCatalog?.models ?? []);
+    const models = rawModels.slice();
+    if (current?.model && !models.some((m) => m.value === current.model)) {
+      models.unshift({ value: current.model, label: current.model });
+    }
+    const rawEfforts =
+      sessionCatalog && sessionCatalog.efforts.length > 0
+        ? sessionCatalog.efforts
+        : sharedCatalog && sharedCatalog.efforts.length > 0
+          ? sharedCatalog.efforts
+          : COPILOT_FALLBACK_EFFORTS;
+    const efforts = rawEfforts.slice();
+    if (current?.effort && !efforts.some((e) => e.value === current.effort)) {
+      efforts.push({
+        value: current.effort,
+        label: formatEffortLabel(current.effort),
+      });
+    }
+    const rawPermissions =
+      sessionCatalog && sessionCatalog.permissionModes.length > 0
+        ? sessionCatalog.permissionModes
+        : sharedCatalog && sharedCatalog.permissionModes.length > 0
+          ? sharedCatalog.permissionModes
+          : COPILOT_FALLBACK_PERMISSION_MODES;
+    const permissionModes = rawPermissions.slice();
+
+    const canConfigure = session
+      ? session.capabilities.configureSession
+      : !crossOs && cliAvailable;
+
+    return {
+      models,
+      efforts,
+      permissionModes,
+      ...(current ? { current } : {}),
+      editable: {
+        model: canConfigure && models.length > 0,
+        effort: canConfigure && efforts.length > 0,
+        permissionMode: canConfigure && permissionModes.length > 0,
+      },
+    };
+  }
+
+  async updateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (isCrossOsMount(this.getCopilotHome(), this.platform)) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if (
+      patch.permissionMode !== undefined &&
+      !COPILOT_VALID_PERMISSION_VALUES.has(patch.permissionMode)
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Copilot permission mode "${patch.permissionMode}"`,
+      );
+    }
+    let normalizedEffort: string | undefined;
+    if (patch.effort !== undefined) {
+      normalizedEffort = patch.effort.toLowerCase();
+      if (!COPILOT_VALID_EFFORT_VALUES.has(normalizedEffort)) {
+        throw new AgentControlError(
+          "unsupported",
+          `Unsupported Copilot reasoning effort "${patch.effort}"`,
+        );
+      }
+    }
+    const normalizedPatch: UpdateSessionConfigInput = {
+      ...(patch.model !== undefined ? { model: patch.model } : {}),
+      ...(normalizedEffort !== undefined ? { effort: normalizedEffort } : {}),
+      ...(patch.permissionMode !== undefined
+        ? { permissionMode: patch.permissionMode }
+        : {}),
+    };
+    const prev = this.configChains.get(nativeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.performUpdateSessionConfig(nativeId, normalizedPatch));
+    this.configChains.set(nativeId, run);
+    let activeSet = this.activeConfigUpdates.get(nativeId);
+    if (!activeSet) {
+      activeSet = new Set();
+      this.activeConfigUpdates.set(nativeId, activeSet);
+    }
+    activeSet.add(run);
+    try {
+      return await run;
+    } finally {
+      activeSet.delete(run);
+      if (activeSet.size === 0) {
+        this.activeConfigUpdates.delete(nativeId);
+      }
+      if (this.configChains.get(nativeId) === run) {
+        this.configChains.delete(nativeId);
+      }
+    }
+  }
+
+  private async performUpdateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+      );
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId)
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is running; wait for completion first",
+      );
+    }
+    const externalLock = await this.inspectExternalLock(nativeId);
+    if (externalLock.busy) {
+      void this.emitSessionUpdate(nativeId);
+      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+
+    const existingSnap = await this.buildSessionSnapshot(nativeId);
+    if (!existingSnap) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const appliedLive: SessionConfig = {};
+    let activeApply: { applied: true; result: void } | { applied: false };
+    try {
+      activeApply = await this.managed.withActiveClient(
+        nativeId,
+        async (client) => {
+          await this.applyCopilotAcpConfigPatch(
+            nativeId,
+            client,
+            patch,
+            appliedLive,
+          );
+        },
+      );
+    } catch (error) {
+      if (Object.keys(appliedLive).length > 0) {
+        this.consumePendingOverrides(nativeId, appliedLive);
+        await this.pollSessionTail(nativeId, true).catch(() => undefined);
+        this.lastEmittedState.delete(nativeId);
+        void this.emitSessionUpdate(nativeId);
+      }
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      throw new AgentControlError(
+        "unsupported",
+        error instanceof Error
+          ? error.message
+          : "Failed to apply Copilot configuration change",
+      );
+    }
+
+    if (activeApply.applied) {
+      // Live runtime acknowledged the patch — clear any queued override for
+      // those fields so future external CLI edits are not shadowed after idle release.
+      this.consumePendingOverrides(nativeId, appliedLive);
+      // Refresh disk tail in case `session/set_config_option` wrote a `session.model_change` event.
+      await this.pollSessionTail(nativeId, true).catch(() => undefined);
+    } else {
+      const nextPending = mergeConfigValues(
+        this.pendingConfigOverrides.get(nativeId),
+        {
+          ...(patch.model !== undefined ? { model: patch.model } : {}),
+          ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+          ...(patch.permissionMode !== undefined
+            ? { permissionMode: patch.permissionMode }
+            : {}),
+        },
+      );
+      if (nextPending) {
+        this.pendingConfigOverrides.set(nativeId, nextPending);
+      }
+    }
+
+    const updated = await this.buildSessionSnapshot(nativeId);
+    if (!updated) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    this.lastEmittedState.delete(nativeId);
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: updated.id,
+      session: updated,
+    });
+    return updated;
   }
 
   private createAcpClient(
@@ -1737,6 +2433,9 @@ export class CopilotDriver implements AgentDriver {
         capabilities = {
           ...MANAGED_COPILOT_CAPABILITIES,
           renameSession: !this.managed.hasActiveTurn(nativeId),
+          configureSession:
+            !this.managed.hasActiveTurn(nativeId) &&
+            pendingInteractions.length === 0,
         };
       }
     } else if (crossOs) {
@@ -1779,6 +2478,18 @@ export class CopilotDriver implements AgentDriver {
     const updatedAt =
       latestMs > 0 ? new Date(latestMs).toISOString() : createdAt;
 
+    const diskConfig = mergeConfigValues({
+      ...(tail.normalizer.model ? { model: tail.normalizer.model } : {}),
+      ...(tail.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
+    });
+    const acpConfig = runtime
+      ? this.acpConfigBySession.get(nativeId)?.current
+      : undefined;
+    const sessionConfig = mergeConfigValues(
+      mergeConfigValues(diskConfig, acpConfig),
+      this.pendingConfigOverrides.get(nativeId),
+    );
+
     return {
       id: makeSessionId(this.id, nativeId),
       agentId: this.id,
@@ -1789,12 +2500,27 @@ export class CopilotDriver implements AgentDriver {
       controlMode,
       status,
       capabilities,
+      ...(sessionConfig ? { config: sessionConfig } : {}),
       ...(lockState ? { lockState } : {}),
       ...(lockReason ? { lockReason } : {}),
       ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
       createdAt,
       updatedAt,
     };
+  }
+
+  private computeSessionFingerprint(session: UnifiedSession): string {
+    return JSON.stringify([
+      session.title,
+      session.status,
+      session.controlMode,
+      session.lockState,
+      session.updatedAt,
+      session.config?.model,
+      session.config?.effort,
+      session.config?.permissionMode,
+      session.pendingInteractions?.map((p) => p.requestId),
+    ]);
   }
 
   private async emitSessionUpdate(nativeId: string): Promise<void> {
@@ -1805,14 +2531,7 @@ export class CopilotDriver implements AgentDriver {
     if (!session) {
       return;
     }
-    const fingerprint = JSON.stringify([
-      session.title,
-      session.status,
-      session.controlMode,
-      session.lockState,
-      session.updatedAt,
-      session.pendingInteractions?.map((p) => p.requestId),
-    ]);
+    const fingerprint = this.computeSessionFingerprint(session);
     if (this.lastEmittedState.get(nativeId) === fingerprint) {
       return;
     }
