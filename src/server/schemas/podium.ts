@@ -1,6 +1,10 @@
 import { z } from "@hono/zod-openapi";
 
-import { AGENT_IDS } from "../../agents/types";
+import {
+  AGENT_IDS,
+  MAX_SESSION_TITLE_LENGTH,
+  normalizeSessionTitle,
+} from "../../agents/types";
 
 export const AgentIdSchema = z.enum(AGENT_IDS);
 
@@ -12,6 +16,7 @@ export const AgentCapabilitiesSchema = z.object({
   approveInteraction: z.boolean(),
   interruptTurn: z.boolean(),
   forkSession: z.boolean(),
+  renameSession: z.boolean(),
 });
 
 export const AgentInfoSchema = z
@@ -119,6 +124,20 @@ export const SendMessageRequestSchema = z
     mode: z.enum(["auto", "start", "steer"]).optional(),
   })
   .openapi("SendMessageRequest");
+
+export const RenameSessionRequestSchema = z
+  .object({
+    title: z
+      .string()
+      .transform(normalizeSessionTitle)
+      .refine((value) => value.length >= 1, {
+        message: "Session title cannot be empty",
+      })
+      .refine((value) => value.length <= MAX_SESSION_TITLE_LENGTH, {
+        message: `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      }),
+  })
+  .openapi("RenameSessionRequest");
 
 export const SendMessageResponseSchema = z
   .object({

@@ -4,7 +4,11 @@ import * as os from "os";
 import * as path from "path";
 
 import type { AcpTransport } from "../../agents/drivers/acpClient";
-import { CopilotDriver } from "../../agents/drivers/copilotDriver";
+import {
+  CopilotDriver,
+  parseCopilotWorkspaceYaml,
+  updateCopilotWorkspaceYamlTitle,
+} from "../../agents/drivers/copilotDriver";
 import { AgentControlError, type SessionStreamEvent } from "../../agents/types";
 
 class ScriptedAcpTransport implements AcpTransport {
@@ -527,5 +531,251 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     } finally {
       driver.dispose();
     }
+  });
+
+  test("renameSession atomically updates workspace.yaml name + user_named while preserving fields and enforcing lock/turn/symlink guards", async () => {
+    const sessId = "44444444-4444-4444-8444-444444444444";
+    const sessDir = await seedCopilotSession(tmpDir, sessId, workspaceDir);
+    const yamlPath = path.join(sessDir, "workspace.yaml");
+    await fs.writeFile(
+      yamlPath,
+      [
+        `id: ${sessId}`,
+        `cwd: ${workspaceDir}`,
+        "name: Old Copilot Title",
+        "client_name: copilot-cli",
+        "created_at: 2026-12-10T01:00:00.000Z",
+        "updated_at: 2026-12-10T01:05:00.000Z",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const alivePids = new Set<number>();
+    let transportRef: ScriptedAcpTransport | undefined;
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => alivePids.has(pid),
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({ pid: 5500 });
+        transportRef = t;
+        return t;
+      },
+    });
+
+    try {
+      const trickyTitle = 'Fix: bug #42 "quoted" & slash\\path';
+      const updated = await driver.renameSession(sessId, trickyTitle);
+      assert.strictEqual(updated.title, trickyTitle);
+      assert.strictEqual(updated.capabilities.renameSession, true);
+
+      const rawYaml = await fs.readFile(yamlPath, "utf8");
+      assert.ok(rawYaml.includes("user_named: true"));
+      assert.ok(rawYaml.includes("client_name: copilot-cli"));
+      assert.ok(rawYaml.includes(`cwd: ${workspaceDir}`));
+      assert.ok(!rawYaml.includes("Old Copilot Title"));
+
+      // Re-reading via getSession / listSessions returns the exact unescaped title.
+      assert.strictEqual((await driver.getSession(sessId))?.title, trickyTitle);
+
+      // External PID lock -> 409 session_busy.
+      alivePids.add(9292);
+      const lockPath = path.join(sessDir, "inuse.9292.lock");
+      await fs.writeFile(lockPath, "", "utf8");
+      await assert.rejects(
+        driver.renameSession(sessId, "Blocked by lock"),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_busy",
+      );
+      alivePids.delete(9292);
+      await fs.rm(lockPath, { force: true });
+
+      // Running managed turn -> capabilities.renameSession is false and renameSession rejects with 409 turn_in_progress.
+      await driver.sendMessage(sessId, { text: "Start turn" });
+      const runningSnap = await driver.getSession(sessId);
+      assert.strictEqual(runningSnap?.capabilities.renameSession, false);
+      await assert.rejects(
+        driver.renameSession(sessId, "Blocked by turn"),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+      // External lock appearing mid-turn keeps Stop (`interruptTurn`) enabled while hiding Rename.
+      alivePids.add(9294);
+      const runningExtLock = path.join(sessDir, "inuse.9294.lock");
+      await fs.writeFile(runningExtLock, "", "utf8");
+      const runningLockedSnap = await driver.getSession(sessId);
+      assert.strictEqual(runningLockedSnap?.lockState, "busy");
+      assert.strictEqual(runningLockedSnap?.capabilities.renameSession, false);
+      assert.strictEqual(runningLockedSnap?.capabilities.interruptTurn, true);
+      alivePids.delete(9294);
+      await fs.rm(runningExtLock, { force: true });
+      transportRef!.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Idle managed session + live external PID lock -> lockState busy & renameSession false.
+      alivePids.add(9293);
+      const managedExtLock = path.join(sessDir, "inuse.9293.lock");
+      await fs.writeFile(managedExtLock, "", "utf8");
+      const managedLockedSnap = await driver.getSession(sessId);
+      assert.strictEqual(managedLockedSnap?.lockState, "busy");
+      assert.strictEqual(managedLockedSnap?.capabilities.renameSession, false);
+      alivePids.delete(9293);
+      await fs.rm(managedExtLock, { force: true });
+
+      // Symlinked workspace.yaml is refused safely.
+      if (process.platform !== "win32") {
+        const target = path.join(tmpDir, "outside.yaml");
+        await fs.writeFile(target, "name: outside\n", "utf8");
+        await fs.rm(yamlPath);
+        await fs.symlink(target, yamlPath);
+        await assert.rejects(
+          driver.renameSession(sessId, "Should not follow symlink"),
+          (err: unknown) =>
+            err instanceof AgentControlError && err.code === "unsupported",
+        );
+        assert.strictEqual(
+          await fs.readFile(target, "utf8"),
+          "name: outside\n",
+        );
+      }
+    } finally {
+      driver.dispose();
+    }
+
+    // CLI unavailable rejects renameSession with runtime_unavailable (matches capability).
+    const noCliDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => false,
+    });
+    try {
+      await assert.rejects(
+        noCliDriver.renameSession(sessId, "No CLI"),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+    } finally {
+      noCliDriver.dispose();
+    }
+  });
+
+  test("updateCopilotWorkspaceYamlTitle and parseCopilotWorkspaceYaml preserve nested keys, replace block scalars cleanly, and round-trip tricky YAML scalars & CRLF", () => {
+    const complexYaml = [
+      "id: sess-yaml-1",
+      "cwd: /workspace/app",
+      "name: |-",
+      "  Line one of old title",
+      "  Line two of old title",
+      "metadata:",
+      "  name: Nested Item Name",
+      "  user_named: false",
+      "client_name: copilot-cli",
+      "",
+    ].join("\r\n");
+
+    const trickyTitles = [
+      "- Draft item",
+      "true",
+      "123",
+      "null",
+      'Fix: #42 "quoted" \\ slash',
+    ];
+    for (const title of trickyTitles) {
+      const updated = updateCopilotWorkspaceYamlTitle(
+        complexYaml,
+        title,
+        "sess-yaml-1",
+      );
+      // Preserves CRLF line endings and nested indented keys verbatim.
+      assert.ok(updated.includes("\r\n"));
+      assert.ok(updated.includes("  name: Nested Item Name\r\n"));
+      assert.ok(updated.includes("  user_named: false\r\n"));
+      // Removes old block scalar continuation lines.
+      assert.ok(!updated.includes("Line one of old title"));
+      assert.ok(!updated.includes("Line two of old title"));
+      // Top-level user_named set to true and title round-trips identically.
+      assert.ok(updated.includes("\r\nuser_named: true\r\n"));
+      const parsed = parseCopilotWorkspaceYaml(updated);
+      assert.strictEqual(parsed.name, title);
+      assert.strictEqual(parsed.cwd, "/workspace/app");
+      assert.strictEqual(parsed.clientName, "copilot-cli");
+    }
+
+    // Missing workspace.yaml creates a valid minimal file.
+    const created = updateCopilotWorkspaceYamlTitle("", "Fresh Title", "new-1");
+    const parsedCreated = parseCopilotWorkspaceYaml(created);
+    assert.strictEqual(parsedCreated.id, "new-1");
+    assert.strictEqual(parsedCreated.name, "Fresh Title");
+    assert.ok(created.includes("user_named: true\n"));
+
+    // Multiline plain and multiline quoted scalars have their continuation lines stripped cleanly,
+    // while blank separator lines after a block scalar remain intact.
+    const multilinePlain = [
+      "id: sess-yaml-2",
+      "name: Old plain title",
+      "  continuation line two",
+      "  continuation line three",
+      "client_name: copilot-cli",
+      "",
+    ].join("\n");
+    const updatedPlain = updateCopilotWorkspaceYamlTitle(
+      multilinePlain,
+      "Single Line",
+      "sess-yaml-2",
+    );
+    assert.ok(!updatedPlain.includes("continuation line"));
+    assert.strictEqual(
+      parseCopilotWorkspaceYaml(updatedPlain).name,
+      "Single Line",
+    );
+    assert.strictEqual(
+      parseCopilotWorkspaceYaml(updatedPlain).clientName,
+      "copilot-cli",
+    );
+
+    const multilineQuoted = [
+      "id: sess-yaml-3",
+      'name: "Old quoted title',
+      "",
+      '  still quoted after blank"',
+      "",
+      "client_name: copilot-cli",
+      "",
+    ].join("\n");
+    const updatedQuoted = updateCopilotWorkspaceYamlTitle(
+      multilineQuoted,
+      "Clean Quoted",
+      "sess-yaml-3",
+    );
+    assert.ok(!updatedQuoted.includes("still quoted"));
+    assert.ok(updatedQuoted.includes("\n\nclient_name: copilot-cli\n"));
+    assert.strictEqual(
+      parseCopilotWorkspaceYaml(updatedQuoted).name,
+      "Clean Quoted",
+    );
+
+    const multilinePlainWithBlank = [
+      "id: sess-yaml-4",
+      "name: Plain paragraph one",
+      "",
+      "  plain paragraph two",
+      "client_name: copilot-cli",
+      "",
+    ].join("\n");
+    const updatedPlainBlank = updateCopilotWorkspaceYamlTitle(
+      multilinePlainWithBlank,
+      "Collapsed Plain",
+      "sess-yaml-4",
+    );
+    assert.ok(!updatedPlainBlank.includes("plain paragraph two"));
+    assert.strictEqual(
+      parseCopilotWorkspaceYaml(updatedPlainBlank).name,
+      "Collapsed Plain",
+    );
+    assert.strictEqual(
+      parseCopilotWorkspaceYaml(updatedPlainBlank).clientName,
+      "copilot-cli",
+    );
   });
 });

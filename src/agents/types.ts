@@ -1,6 +1,12 @@
 export const AGENT_IDS = ["codex", "claude", "copilot", "antigravity"] as const;
 export type AgentId = (typeof AGENT_IDS)[number];
 
+export const MAX_SESSION_TITLE_LENGTH = 140;
+
+export function normalizeSessionTitle(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
 export interface AgentCapabilities {
   discoverSessions: boolean;
   liveTail: boolean;
@@ -9,6 +15,7 @@ export interface AgentCapabilities {
   approveInteraction: boolean;
   interruptTurn: boolean;
   forkSession: boolean;
+  renameSession: boolean;
 }
 
 export interface AgentInfo {

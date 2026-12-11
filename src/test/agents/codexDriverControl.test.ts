@@ -1,4 +1,5 @@
 import * as assert from "assert";
+import * as fsSync from "fs";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
@@ -8,7 +9,10 @@ import {
   type CodexAppServerClientOptions,
   type CodexRpcTransport,
 } from "../../agents/drivers/codexAppServerClient";
-import { CodexDriver } from "../../agents/drivers/codexDriver";
+import {
+  CodexDriver,
+  parseCodexSessionIndex,
+} from "../../agents/drivers/codexDriver";
 import {
   AgentControlError,
   type SessionDelta,
@@ -1004,5 +1008,464 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     } finally {
       driver.dispose();
     }
+  });
+
+  test("reads custom titles from session_index.jsonl, renames via thread/name/set (ephemeral and reused), and handles thread/name/updated", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000950";
+    await writeRollout(tmpDir, threadId, "Original first prompt");
+
+    // Pre-existing session_index.jsonl with multiple entries: latest wins.
+    const indexPath = path.join(tmpDir, "session_index.jsonl");
+    await fs.writeFile(
+      indexPath,
+      [
+        JSON.stringify({
+          id: threadId,
+          thread_name: "First Custom Name",
+          updated_at: "2026-12-09T10:00:00Z",
+        }),
+        JSON.stringify({
+          id: threadId,
+          thread_name: "Latest Custom Name",
+          updated_at: "2026-12-09T10:05:00Z",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const spawnedTransports: ScriptedTransport[] = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          if (method === "thread/name/set") {
+            const name = (params as { name?: string })?.name ?? "";
+            fsSync.appendFileSync(
+              indexPath,
+              `${JSON.stringify({
+                id: threadId,
+                thread_name: name,
+                updated_at: "2026-12-09T10:10:00Z",
+              })}\n`,
+              "utf8",
+            );
+            return { result: {} };
+          }
+          if (method === "thread/resume") {
+            return { result: { thread: { status: { type: "idle" } } } };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_ren_1" } } };
+          }
+          return { result: {} };
+        });
+        spawnedTransports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    const upserts: Array<{ id: string; title: string }> = [];
+    driver.startWatching(
+      (delta) => {
+        if (delta.type === "session_upsert" && delta.session) {
+          upserts.push({ id: delta.session.id, title: delta.session.title });
+        }
+      },
+      () => undefined,
+    );
+
+    try {
+      const listed = await driver.listSessions();
+      assert.strictEqual(listed[0]?.title, "Latest Custom Name");
+      assert.strictEqual(listed[0]?.capabilities.renameSession, true);
+
+      // 1. Cold rename spawns a short-lived app-server client, calls thread/name/set, and closes it.
+      const renamed = await driver.renameSession(
+        threadId,
+        "  Renamed via\nPodium  ",
+      );
+      assert.strictEqual(renamed.title, "Renamed via Podium");
+      assert.strictEqual(spawnedTransports.length, 1);
+      assert.strictEqual(
+        spawnedTransports[0].closed,
+        true,
+        "ephemeral rename client must be closed after thread/name/set",
+      );
+      assert.ok(
+        spawnedTransports[0].calls.some(
+          (c) =>
+            c.method === "thread/name/set" &&
+            (c.params as { threadId?: string; name?: string })?.threadId ===
+              threadId &&
+            (c.params as { name?: string })?.name === "Renamed via Podium",
+        ),
+      );
+      assert.ok(upserts.some((u) => u.title === "Renamed via Podium"));
+
+      // 2. When a managed runtime is already open, rename reuses it without spawning another client.
+      await driver.sendMessage(threadId, { text: "Open runtime" });
+      assert.strictEqual(spawnedTransports.length, 2);
+      const activeTransport = spawnedTransports[1];
+
+      const renamedAgain = await driver.renameSession(
+        threadId,
+        "Reused Runtime Title",
+      );
+      assert.strictEqual(renamedAgain.title, "Reused Runtime Title");
+      assert.strictEqual(spawnedTransports.length, 2);
+      assert.strictEqual(activeTransport.closed, false);
+
+      // 3. Live `thread/name/updated` notification updates cached title and emits session_upsert.
+      activeTransport.emitNotification("thread/name/updated", {
+        threadId,
+        threadName: "Renamed Externally",
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.title,
+        "Renamed Externally",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("rejects Codex renameSession when CLI is unavailable, maps active-writer error to 409 session_busy and recovers on retry, reuses daemon client, and parses session_index edge cases", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000951";
+    await writeRollout(tmpDir, threadId, "No CLI test");
+
+    // Unit-check parseCodexSessionIndex (malformed lines, CRLF, latest wins, empty clears).
+    const parsed = parseCodexSessionIndex(
+      [
+        "not json",
+        JSON.stringify({ id: "t1", thread_name: "Initial" }),
+        JSON.stringify({ id: "t1", thread_name: "Updated" }),
+        JSON.stringify({ id: "t2", thread_name: "Temporary" }),
+        JSON.stringify({ id: "t2", thread_name: "   " }),
+      ].join("\r\n"),
+    );
+    assert.strictEqual(parsed.get("t1"), "Updated");
+    assert.strictEqual(parsed.has("t2"), false);
+
+    // 1. CLI unavailable -> renameSession capability false and throws runtime_unavailable.
+    const noCliDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => false,
+    });
+    try {
+      const sess = await noCliDriver.getSession(threadId);
+      assert.strictEqual(sess?.capabilities.renameSession, false);
+      await assert.rejects(
+        noCliDriver.renameSession(threadId, "Blocked"),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+    } finally {
+      noCliDriver.dispose();
+    }
+
+    // 2. Active writer RPC error marks session busy (409), and retrying after release succeeds & clears busy lock.
+    let rejectAsBusy = true;
+    const daemonModes: string[] = [];
+    const daemonDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => true,
+      createAppServerClient: (opts) => {
+        daemonModes.push(opts.mode);
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/name/set") {
+            if (rejectAsBusy) {
+              return {
+                error: {
+                  code: -32600,
+                  message: "Thread already has an active writer",
+                },
+              };
+            }
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      await assert.rejects(
+        daemonDriver.renameSession(threadId, "While Busy"),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_busy",
+      );
+      const busySnap = await daemonDriver.getSession(threadId);
+      assert.strictEqual(busySnap?.lockState, "busy");
+      assert.strictEqual(busySnap?.capabilities.renameSession, false);
+
+      // Once external writer exits, retrying clears the cached busy lock.
+      rejectAsBusy = false;
+      const recovered = await daemonDriver.renameSession(
+        threadId,
+        "Recovered Via Daemon",
+      );
+      assert.strictEqual(recovered.title, "Recovered Via Daemon");
+      assert.strictEqual(recovered.lockState, undefined);
+      assert.strictEqual(recovered.capabilities.renameSession, true);
+      assert.deepStrictEqual(daemonModes, ["daemon"]);
+    } finally {
+      daemonDriver.dispose();
+    }
+  });
+
+  test("broadcasts external session_index.jsonl renames even if listSessions ran before watcher fired", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000952";
+    await writeRollout(tmpDir, threadId, "Initial prompt");
+    const indexPath = path.join(tmpDir, "session_index.jsonl");
+
+    const upserts: Array<{ id: string; title: string }> = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      watchDebounceMs: 25,
+      fallbackPollMs: 40,
+    });
+    driver.startWatching(
+      (delta) => {
+        if (delta.type === "session_upsert" && delta.session) {
+          upserts.push({ id: delta.session.id, title: delta.session.title });
+        }
+      },
+      () => undefined,
+    );
+
+    try {
+      await driver.listSessions();
+      await fs.writeFile(
+        indexPath,
+        `${JSON.stringify({
+          id: threadId,
+          thread_name: "External CLI Rename",
+          updated_at: "2026-12-10T10:00:00Z",
+        })}\n`,
+        "utf8",
+      );
+      // Even if listSessions() reads the updated index immediately before the
+      // debounced watcher/fallback poll fires, the pending broadcast must still fire.
+      const listed = await driver.listSessions();
+      assert.strictEqual(listed[0]?.title, "External CLI Rename");
+
+      const deadline = Date.now() + 1500;
+      while (
+        !upserts.some((u) => u.title === "External CLI Rename") &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(
+        upserts.some((u) => u.title === "External CLI Rename"),
+        "expected session_upsert for external session_index.jsonl rename",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("preserves live transcript events on mid-turn rename, isolates per-thread overrides, suppresses initial index baseline replay, and blocks ephemeral spawn after dispose", async () => {
+    const threadA = "00000000-0000-4000-8000-000000000961";
+    const threadB = "00000000-0000-4000-8000-000000000962";
+    const rolloutA = await writeRollout(tmpDir, threadA, "Thread A prompt");
+    await writeRollout(tmpDir, threadB, "Thread B prompt");
+    const indexPath = path.join(tmpDir, "session_index.jsonl");
+    await fs.writeFile(
+      indexPath,
+      [
+        JSON.stringify({
+          id: threadA,
+          thread_name: "Historical A",
+          updated_at: "2026-12-09T10:00:00Z",
+        }),
+        JSON.stringify({
+          id: "00000000-0000-4000-8000-000000000999",
+          thread_name: "Archived Missing Thread",
+          updated_at: "2026-12-09T10:00:00Z",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const upserts: Array<{ id: string; title: string }> = [];
+    const liveEvents: Array<{ nativeId: string; type: string; text?: string }> =
+      [];
+
+    // Mock RPC succeeds WITHOUT immediately writing session_index.jsonl (simulates async flush).
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      watchDebounceMs: 20,
+      fallbackPollMs: 40,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/name/set") {
+            return { result: {} };
+          }
+          if (method === "thread/resume") {
+            return { result: { thread: { status: { type: "idle" } } } };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_mid_1" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    driver.startWatching(
+      (delta) => {
+        if (delta.type === "session_upsert" && delta.session) {
+          upserts.push({ id: delta.session.id, title: delta.session.title });
+        }
+      },
+      (nativeId, event) => {
+        if (event.kind === "event" && event.event.type === "assistant_text") {
+          liveEvents.push({
+            nativeId,
+            type: event.event.type,
+            text: event.event.text,
+          });
+        }
+      },
+    );
+
+    try {
+      // Wait past one fallback poll cycle: initial historical entries in session_index.jsonl
+      // must NOT be replayed as session_upsert broadcasts.
+      await new Promise((r) => setTimeout(r, 90));
+      assert.strictEqual(
+        upserts.filter((u) => u.title === "Historical A").length,
+        0,
+        "initial session_index.jsonl baseline should not broadcast historical titles",
+      );
+
+      // Start tailing threadA and start a live turn.
+      driver.watchSession(threadA);
+      await driver.getEvents(threadA);
+      await driver.sendMessage(threadA, { text: "Mid-turn work" });
+
+      // Append a new rollout assistant message BEFORE calling renameSession; rename must NOT
+      // silently consume it with emitEvents=false.
+      await fs.appendFile(
+        rolloutA,
+        `${JSON.stringify({
+          timestamp: "2026-12-10T10:15:00.000Z",
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "AgentMessage",
+              id: "msg_mid_turn_1",
+              content: [
+                {
+                  type: "Text",
+                  text: "Mid-turn assistant output must reach SSE",
+                },
+              ],
+            },
+          },
+        })}\n`,
+        "utf8",
+      );
+
+      const renamedA = await driver.renameSession(threadA, "Live Pending A");
+      assert.strictEqual(renamedA.title, "Live Pending A");
+
+      // Wait for watcher/fallback poll to tail the newly appended rollout line and emit it live.
+      const eventDeadline = Date.now() + 1500;
+      while (
+        !liveEvents.some(
+          (e) => e.text === "Mid-turn assistant output must reach SSE",
+        ) &&
+        Date.now() < eventDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(
+        liveEvents.some(
+          (e) => e.text === "Mid-turn assistant output must reach SSE",
+        ),
+        "mid-turn rename must not swallow live rollout events",
+      );
+
+      // An unrelated disk update to threadB must NOT wipe threadA's pending runtime override.
+      await fs.appendFile(
+        indexPath,
+        `${JSON.stringify({
+          id: threadB,
+          thread_name: "External Thread B",
+          updated_at: "2026-12-10T10:16:00Z",
+        })}\n`,
+        "utf8",
+      );
+      const listed = await driver.listSessions();
+      assert.strictEqual(
+        listed.find((s) => s.nativeId === threadB)?.title,
+        "External Thread B",
+      );
+      assert.strictEqual(
+        listed.find((s) => s.nativeId === threadA)?.title,
+        "Live Pending A",
+      );
+
+      // Renaming threadA back to its existing disk title ("Historical A") while
+      // disk writes are delayed must clear the stale override ("Live Pending A").
+      const revertedA = await driver.renameSession(threadA, "Historical A");
+      assert.strictEqual(revertedA.title, "Historical A");
+      assert.strictEqual(
+        (await driver.getSession(threadA))?.title,
+        "Historical A",
+      );
+    } finally {
+      driver.dispose();
+    }
+
+    // Disposing while checkDaemonSocket is pending must prevent spawning an ephemeral app-server.
+    let spawnCount = 0;
+    let enteredDaemonCheck!: () => void;
+    const daemonCheckEntered = new Promise<void>((resolve) => {
+      enteredDaemonCheck = resolve;
+    });
+    let releaseDaemonCheck!: () => void;
+    const daemonCheckGate = new Promise<boolean>((resolve) => {
+      releaseDaemonCheck = () => resolve(false);
+    });
+    const disposeDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: () => {
+        enteredDaemonCheck();
+        return daemonCheckGate;
+      },
+      createAppServerClient: (opts) => {
+        spawnCount += 1;
+        return new CodexAppServerClient({
+          ...opts,
+          transport: new ScriptedTransport(() => ({ result: {} })),
+        });
+      },
+    });
+    const pendingRename = disposeDriver.renameSession(threadB, "After Dispose");
+    await daemonCheckEntered;
+    disposeDriver.dispose();
+    releaseDaemonCheck();
+    await assert.rejects(
+      pendingRename,
+      (err: unknown) =>
+        err instanceof AgentControlError && err.code === "runtime_unavailable",
+    );
+    assert.strictEqual(spawnCount, 0);
   });
 });

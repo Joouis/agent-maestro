@@ -29,6 +29,7 @@ import {
   InteractionReplyResponseSchema,
   InterruptTurnResponseSchema,
   PodiumSettingsSchema,
+  RenameSessionRequestSchema,
   SendMessageRequestSchema,
   SendMessageResponseSchema,
   UnifiedEventSchema,
@@ -123,6 +124,76 @@ const getSessionRoute = createRoute({
         },
       },
       description: "Session not found",
+    },
+  },
+});
+
+const renameSessionRoute = createRoute({
+  method: "patch",
+  path: "/sessions/{id}",
+  tags: ["Podium"],
+  summary: "Rename an agent session in its native storage",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: RenameSessionRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: UnifiedSessionSchema,
+        },
+      },
+      description: "Updated session metadata",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Invalid title or agent does not support renaming",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session not found",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Session is busy or a turn is in progress",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent runtime unavailable",
     },
   },
 });
@@ -683,6 +754,22 @@ export function registerPodiumRoutes(
       return c.json({ message: "Session not found" }, 404);
     }
     return c.json(session, 200);
+  });
+
+  app.openapi(renameSessionRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const { title } = c.req.valid("json");
+    try {
+      const updated = await resolveHub().renameSession(id, title);
+      return c.json(updated, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to rename session ${id}`,
+        "Failed to rename session",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 
   app.openapi(globalEventsRoute, (c) => {

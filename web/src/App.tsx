@@ -14,6 +14,7 @@ import {
   installClaudeHook,
   interruptSessionTurn,
   logoutSession,
+  renameSession,
   respondToInteraction,
   sendSessionMessage,
   uninstallClaudeHook,
@@ -122,6 +123,7 @@ export function App() {
 
   const highestSeqRef = useRef(0);
   const envRefreshEpochRef = useRef(0);
+  const sessionTitleVersionRef = useRef<Map<string, number>>(new Map());
   const lastSettingsRef = useRef<{
     serverInstanceId: string;
     version: number;
@@ -169,6 +171,7 @@ export function App() {
 
   const loadInitialData = useCallback(async () => {
     const epoch = ++envRefreshEpochRef.current;
+    const startTitleVersions = new Map(sessionTitleVersionRef.current);
     setSessionsLoading(true);
     try {
       const [agentList, sessionList, settings] = await Promise.all([
@@ -183,9 +186,21 @@ export function App() {
       if (settings) {
         applyPodiumSettings(settings);
       }
-      // Apply the list snapshot before any per-session lookup so live SSE deltas
-      // arriving while awaiting `fetchSession` are never overwritten.
-      setSessions(sessionList);
+      // Apply the list snapshot before any per-session lookup, preserving any
+      // newer title delivered by SSE or a completed PATCH while `loadInitialData`
+      // was in flight.
+      setSessions((prev) => {
+        const prevById = new Map(prev.map((s) => [s.id, s]));
+        return sessionList.map((s) => {
+          const prevSession = prevById.get(s.id);
+          const startedVer = startTitleVersions.get(s.id) ?? 0;
+          const currentVer = sessionTitleVersionRef.current.get(s.id) ?? 0;
+          if (prevSession && currentVer > startedVer) {
+            return { ...s, title: prevSession.title };
+          }
+          return s;
+        });
+      });
       const currentSelected = selectedSessionIdRef.current;
       if (
         currentSelected &&
@@ -263,6 +278,23 @@ export function App() {
       const handleDelta = (raw: MessageEvent) => {
         try {
           const delta = JSON.parse(raw.data) as SessionDelta;
+          if (delta.type === "session_upsert" && delta.session) {
+            const incoming = delta.session;
+            const prevSession = sessionsRef.current.find(
+              (s) => s.id === incoming.id,
+            );
+            if (!prevSession || prevSession.title !== incoming.title) {
+              sessionTitleVersionRef.current.set(
+                incoming.id,
+                (sessionTitleVersionRef.current.get(incoming.id) ?? 0) + 1,
+              );
+            }
+          } else if (delta.type === "session_removed") {
+            sessionTitleVersionRef.current.set(
+              delta.sessionId,
+              (sessionTitleVersionRef.current.get(delta.sessionId) ?? 0) + 1,
+            );
+          }
           setSessions((prev) => mergeSessionList(prev, delta));
           if (
             delta.type === "session_removed" &&
@@ -614,6 +646,37 @@ export function App() {
     [selectedSessionId, handleControlError],
   );
 
+  const handleRenameSession = useCallback(
+    async (sessionId: string, title: string) => {
+      const startTitleVersion =
+        sessionTitleVersionRef.current.get(sessionId) ?? 0;
+      try {
+        const updated = await renameSession(sessionId, title);
+        // If an SSE title update (either from this rename or a newer external rename)
+        // or a removal arrived while PATCH was in flight, let the newer SSE state win.
+        if (
+          (sessionTitleVersionRef.current.get(sessionId) ?? 0) ===
+          startTitleVersion
+        ) {
+          sessionTitleVersionRef.current.set(sessionId, startTitleVersion + 1);
+          setSessions((prev) => {
+            if (!prev.some((s) => s.id === updated.id)) {
+              return prev;
+            }
+            return prev.map((s) =>
+              s.id === updated.id ? { ...s, title: updated.title } : s,
+            );
+          });
+        }
+        return updated;
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      }
+    },
+    [handleControlError],
+  );
+
   const handleInterruptTurn = useCallback(async () => {
     if (!selectedSessionId) {
       return;
@@ -798,6 +861,7 @@ export function App() {
             awayToggling={awayToggling}
             theme={theme}
             onSelectSession={handleSelectSession}
+            onRenameSession={handleRenameSession}
             onRefresh={() => {
               void loadInitialData();
             }}
@@ -828,6 +892,7 @@ export function App() {
             globalConnectionState={globalConn}
             podiumSettings={podiumSettings}
             onBackMobile={handleBackMobile}
+            onRenameSession={handleRenameSession}
             onRefreshSession={handleRefreshSelectedSession}
             onSendMessage={handleSendMessage}
             onInterruptTurn={handleInterruptTurn}

@@ -80,6 +80,18 @@ export function fetchSession(sessionId: string): Promise<UnifiedSession> {
   return requestJson<UnifiedSession>(`/api/v1/sessions/${encodedId}`);
 }
 
+export function renameSession(
+  sessionId: string,
+  title: string,
+): Promise<UnifiedSession> {
+  const encodedId = encodeURIComponent(sessionId);
+  return requestJson<UnifiedSession>(`/api/v1/sessions/${encodedId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title }),
+  });
+}
+
 export function fetchSessionEvents(
   sessionId: string,
   afterSeq = 0,

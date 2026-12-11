@@ -88,6 +88,9 @@ function capabilityPills(agent: AgentInfo): string[] {
   if (agent.capabilities.forkSession) {
     pills.push("Fork");
   }
+  if (agent.capabilities.renameSession) {
+    pills.push("Rename");
+  }
   return pills;
 }
 

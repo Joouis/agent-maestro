@@ -5,6 +5,7 @@ import {
   type AgentId,
   type AgentInfo,
   type InteractionReply,
+  MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type PodiumSettings,
   type SendMessageInput,
@@ -14,6 +15,7 @@ import {
   type UnifiedEvent,
   type UnifiedSession,
   makeSessionId,
+  normalizeSessionTitle,
   parseSessionId,
 } from "./types";
 
@@ -101,6 +103,7 @@ export class SessionHub {
               approveInteraction: false,
               interruptTurn: false,
               forkSession: false,
+              renameSession: false,
             },
             warnings: [error instanceof Error ? error.message : String(error)],
           };
@@ -220,6 +223,33 @@ export class SessionHub {
       );
     }
     return driver.respondInteraction(nativeId, requestId, reply);
+  }
+
+  async renameSession(
+    sessionId: string,
+    title: string,
+  ): Promise<UnifiedSession> {
+    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    if (!driver.renameSession) {
+      throw new AgentControlError(
+        "unsupported",
+        `Agent "${driver.id}" does not support renaming sessions`,
+      );
+    }
+    const normalized = normalizeSessionTitle(title);
+    if (!normalized) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session title cannot be empty",
+      );
+    }
+    if (normalized.length > MAX_SESSION_TITLE_LENGTH) {
+      throw new AgentControlError(
+        "unsupported",
+        `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      );
+    }
+    return driver.renameSession(nativeId, normalized);
   }
 
   private async requireSessionDriver(

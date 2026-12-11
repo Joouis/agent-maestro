@@ -1,4 +1,11 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { UnifiedEvent, UnifiedSession } from "../types";
@@ -28,7 +35,7 @@ afterEach(() => {
   restoreVisibilityState();
 });
 
-function makeSession(): UnifiedSession {
+function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
   return {
     id: "codex:s1",
     agentId: "codex",
@@ -46,16 +53,28 @@ function makeSession(): UnifiedSession {
       approveInteraction: true,
       interruptTurn: true,
       forkSession: false,
+      renameSession: true,
     },
     createdAt: "2026-12-10T23:55:00.000Z",
     updatedAt: "2026-12-10T23:55:00.000Z",
+    ...overrides,
   };
 }
 
-function renderPane(events: UnifiedEvent[]) {
+function renderPane(
+  events: UnifiedEvent[],
+  options: {
+    session?: UnifiedSession;
+    onRenameSession?: (
+      sessionId: string,
+      title: string,
+    ) => Promise<UnifiedSession>;
+  } = {},
+) {
+  const session = options.session ?? makeSession();
   return render(
     <TranscriptPane
-      session={makeSession()}
+      session={session}
       events={events}
       pendingInteractions={[]}
       loading={false}
@@ -63,6 +82,7 @@ function renderPane(events: UnifiedEvent[]) {
       globalConnectionState="connected"
       podiumSettings={null}
       onBackMobile={vi.fn()}
+      onRenameSession={options.onRenameSession}
       onRefreshSession={vi.fn()}
       onSendMessage={vi.fn()}
       onInterruptTurn={vi.fn()}
@@ -198,5 +218,99 @@ describe("TranscriptPane", () => {
 
     // Memoized `blocks` must have recomputed so u2 now gets a day-crossing divider (total 4 <time>).
     expect(container.querySelectorAll("time")).toHaveLength(4);
+  });
+
+  it("gates header rename button on capabilities.renameSession, submits new title, and exits edit mode on session switch", async () => {
+    const nonRenamable = makeSession({
+      id: "antigravity:a1",
+      agentId: "antigravity",
+      title: "Antigravity Chat",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+        renameSession: false,
+      },
+    });
+    const renamable = makeSession({
+      id: "claude:c1",
+      agentId: "claude",
+      title: "Claude Chat",
+    });
+
+    const onRenameSession = vi
+      .fn()
+      .mockResolvedValue({ ...renamable, title: "Renamed Claude Chat" });
+
+    const { rerender } = renderPane([], {
+      session: nonRenamable,
+      onRenameSession,
+    });
+    expect(screen.queryByRole("button", { name: "Rename session" })).toBeNull();
+
+    rerender(
+      <TranscriptPane
+        session={renamable}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={onRenameSession}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Rename session" }));
+    const input = screen.getByLabelText("Session title") as HTMLInputElement;
+    expect(input.value).toBe("Claude Chat");
+
+    // Switching sessions exits edit mode cleanly.
+    rerender(
+      <TranscriptPane
+        session={makeSession({ id: "codex:c2", title: "Other Session" })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={onRenameSession}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    expect(screen.queryByLabelText("Session title")).toBeNull();
+
+    // Edit and submit on the new session.
+    fireEvent.click(screen.getByRole("button", { name: "Rename session" }));
+    fireEvent.change(screen.getByLabelText("Session title"), {
+      target: { value: "  Renamed Claude Chat  " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+
+    await waitFor(() => {
+      expect(onRenameSession).toHaveBeenCalledWith(
+        "codex:c2",
+        "Renamed Claude Chat",
+      );
+      expect(screen.queryByLabelText("Session title")).toBeNull();
+    });
   });
 });

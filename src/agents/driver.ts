@@ -37,6 +37,7 @@ export interface AgentDriver {
     requestId: string,
     reply: InteractionReply,
   ): Promise<void>;
+  renameSession?(nativeId: string, title: string): Promise<UnifiedSession>;
   /**
    * Hint that a viewer is actively watching this session so the driver can
    * keep a lightweight incremental tail on files outside the default hot

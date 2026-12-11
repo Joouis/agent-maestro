@@ -1331,4 +1331,299 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("renameSession appends native custom-title record (handling missing trailing newline) and enforces busy/running/cross-OS guards", async () => {
+    const sessId = "78787878-7878-4787-8787-787878787878";
+    const filePath = await writeClaudeSession(tmpDir, sessId, {
+      cwd: workspaceDir,
+    });
+    // Strip trailing newline to verify we prepend `\n` before appending custom-title.
+    const initialRaw = (await fs.readFile(filePath, "utf8")).replace(
+      /\n+$/,
+      "",
+    );
+    await fs.writeFile(filePath, initialRaw, "utf8");
+
+    const alivePids = new Set<number>();
+    let transportRef: ScriptedClaudeTransport | undefined;
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => alivePids.has(pid),
+      createStreamClient: (opts) => {
+        transportRef = new ScriptedClaudeTransport({
+          pid: 7400,
+          initializePid: 7401,
+        });
+        return new ClaudeStreamClient({ ...opts, transport: transportRef });
+      },
+    });
+
+    try {
+      const renamed = await driver.renameSession(
+        sessId,
+        "  Refactor\nAuth Pipeline  ",
+      );
+      assert.strictEqual(renamed.title, "Refactor Auth Pipeline");
+      assert.strictEqual(renamed.capabilities.renameSession, true);
+
+      // Verify valid JSONL on disk with native custom-title record.
+      const diskLines = (await fs.readFile(filePath, "utf8"))
+        .trim()
+        .split("\n");
+      const lastRecord = JSON.parse(diskLines[diskLines.length - 1]) as {
+        type: string;
+        customTitle: string;
+        sessionId: string;
+      };
+      assert.deepStrictEqual(lastRecord, {
+        type: "custom-title",
+        customTitle: "Refactor Auth Pipeline",
+        sessionId: sessId,
+      });
+
+      // Fresh driver instance reading from disk prefers the custom title.
+      const readerDriver = new ClaudeDriver({
+        getClaudeHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+      });
+      try {
+        const listed = await readerDriver.listSessions();
+        assert.strictEqual(listed[0]?.title, "Refactor Auth Pipeline");
+      } finally {
+        readerDriver.dispose();
+      }
+
+      // Rejects with 409 session_busy when an external Claude PID owns the session.
+      alivePids.add(9191);
+      const extPidFile = await writePidFile(tmpDir, 9191, {
+        pid: 9191,
+        sessionId: sessId,
+        cwd: workspaceDir,
+        status: "idle",
+      });
+      await assert.rejects(
+        driver.renameSession(sessId, "While Busy"),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_busy",
+      );
+      alivePids.delete(9191);
+      await fs.rm(extPidFile, { force: true });
+
+      // Rejects with 409 turn_in_progress while a managed turn is actively running.
+      await driver.sendMessage(sessId, { text: "Start turn" });
+      await assert.rejects(
+        driver.renameSession(sessId, "During Turn"),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+      // Even if an external PID appears while a managed turn is running,
+      // Stop (`interruptTurn`) must stay enabled while `renameSession` is false.
+      alivePids.add(9193);
+      const extPidRunning = await writePidFile(tmpDir, 9193, {
+        pid: 9193,
+        sessionId: sessId,
+        cwd: workspaceDir,
+        status: "idle",
+      });
+      const runningLockedSnap = await driver.getSession(sessId);
+      assert.strictEqual(runningLockedSnap?.lockState, "busy");
+      assert.strictEqual(runningLockedSnap?.capabilities.renameSession, false);
+      assert.strictEqual(runningLockedSnap?.capabilities.interruptTurn, true);
+      alivePids.delete(9193);
+      await fs.rm(extPidRunning, { force: true });
+      transportRef?.emitResult({ subtype: "success" });
+
+      // After turn completes, rename succeeds again.
+      const renamed2 = await driver.renameSession(sessId, "After Turn");
+      assert.strictEqual(renamed2.title, "After Turn");
+
+      // While an idle managed runtime exists AND an external PID holds the same
+      // session, capabilities.renameSession must be false (matching 409 behavior).
+      alivePids.add(9192);
+      const extPidManaged = await writePidFile(tmpDir, 9192, {
+        pid: 9192,
+        sessionId: sessId,
+        cwd: workspaceDir,
+        status: "idle",
+      });
+      const managedBusySnap = await driver.getSession(sessId);
+      assert.strictEqual(managedBusySnap?.lockState, "busy");
+      assert.strictEqual(managedBusySnap?.capabilities.renameSession, false);
+      alivePids.delete(9192);
+      await fs.rm(extPidManaged, { force: true });
+
+      // Path-traversal nativeId is rejected with session_not_found.
+      await assert.rejects(
+        driver.renameSession("../evil", "Traversal"),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_not_found",
+      );
+
+      // Symlinked transcript file is refused safely (target remains unmodified).
+      if (process.platform !== "win32") {
+        const outsidePath = path.join(tmpDir, "outside.jsonl");
+        await fs.writeFile(outsidePath, '{"type":"user"}\n', "utf8");
+        const symId = "89898989-8989-4898-8898-898989898989";
+        const symPath = path.join(path.dirname(filePath), `${symId}.jsonl`);
+        await fs.symlink(outsidePath, symPath);
+        await assert.rejects(
+          driver.renameSession(symId, "Symlink Attack"),
+          (err: unknown) =>
+            err instanceof AgentControlError &&
+            err.code === "session_not_found",
+        );
+        assert.strictEqual(
+          await fs.readFile(outsidePath, "utf8"),
+          '{"type":"user"}\n',
+        );
+      }
+
+      // Cold-read reverse scan: custom-title beyond the 64 KiB head window AND
+      // outside the 64 KiB tail window, plus a multibyte UTF-8 custom-title
+      // straddling the exact `stat.size - 64 KiB` tail boundary.
+      const midId = "77777777-7777-4777-8777-777777777777";
+      const midPath = path.join(path.dirname(filePath), `${midId}.jsonl`);
+      const makeAssistantLine = (text: string) =>
+        `${JSON.stringify({
+          type: "assistant",
+          sessionId: midId,
+          timestamp: "2026-12-10T10:05:00.000Z",
+          message: {
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text }],
+          },
+        })}\n`;
+      const initialUserLine = `${JSON.stringify({
+        type: "user",
+        sessionId: midId,
+        cwd: workspaceDir,
+        entrypoint: "cli",
+        timestamp: "2026-12-10T10:00:00.000Z",
+        message: { role: "user", content: "Original prompt" },
+      })}\n`;
+      const headPad = makeAssistantLine("a".repeat(70 * 1024));
+      const midTitleRecord = `${JSON.stringify({
+        type: "custom-title",
+        customTitle: "Middle Reverse Scan Title",
+        sessionId: midId,
+      })}\n`;
+      const tailPad = makeAssistantLine("b".repeat(80 * 1024));
+      await fs.writeFile(
+        midPath,
+        initialUserLine + headPad + midTitleRecord + tailPad,
+        "utf8",
+      );
+
+      // Second file: multibyte UTF-8 custom-title placed right across `stat.size - 64 KiB`
+      // (with `entrypoint` in line 1 so the head scan early-exits before the title).
+      const boundaryId = "66666666-6666-4666-8666-666666666666";
+      const boundaryPath = path.join(
+        path.dirname(filePath),
+        `${boundaryId}.jsonl`,
+      );
+      const utf8Title = "边界多字节标题 🚀 测试";
+      const boundaryTitleRecord = `${JSON.stringify({
+        type: "custom-title",
+        customTitle: utf8Title,
+        sessionId: boundaryId,
+      })}\n`;
+      const titleBuf = Buffer.from(boundaryTitleRecord, "utf8");
+      // Place the boundary right inside the multibyte UTF-8 bytes of the title.
+      const splitOffset = titleBuf.indexOf(Buffer.from("标题", "utf8")) + 1;
+      assert.ok(splitOffset > 1);
+      const tailAfterTitleBytes = 64 * 1024 - (titleBuf.length - splitOffset);
+      const tailTemplate = JSON.stringify({
+        type: "assistant",
+        sessionId: boundaryId,
+        timestamp: "2026-12-10T10:06:00.000Z",
+        message: {
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "" }],
+        },
+      });
+      const exactTailFillerLen =
+        tailAfterTitleBytes - Buffer.byteLength(`${tailTemplate}\n`, "utf8");
+      assert.ok(exactTailFillerLen > 0);
+      const exactTailLine = `${JSON.stringify({
+        type: "assistant",
+        sessionId: boundaryId,
+        timestamp: "2026-12-10T10:06:00.000Z",
+        message: {
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "z".repeat(exactTailFillerLen) }],
+        },
+      })}\n`;
+      await fs.writeFile(
+        boundaryPath,
+        `${JSON.stringify({
+          type: "user",
+          sessionId: boundaryId,
+          cwd: workspaceDir,
+          entrypoint: "cli",
+          timestamp: "2026-12-10T10:00:00.000Z",
+          message: { role: "user", content: "Boundary prompt" },
+        })}\n` +
+          headPad.replace(midId, boundaryId) +
+          boundaryTitleRecord +
+          exactTailLine,
+        "utf8",
+      );
+
+      const coldReader = new ClaudeDriver({
+        getClaudeHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+      });
+      try {
+        const coldListed = await coldReader.listSessions();
+        assert.strictEqual(
+          coldListed.find((s) => s.nativeId === midId)?.title,
+          "Middle Reverse Scan Title",
+        );
+        assert.strictEqual(
+          coldListed.find((s) => s.nativeId === boundaryId)?.title,
+          utf8Title,
+        );
+      } finally {
+        coldReader.dispose();
+      }
+    } finally {
+      driver.dispose();
+    }
+
+    // Missing CLI -> renameSession rejected with runtime_unavailable (matches capability).
+    const noCliDriver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => false,
+    });
+    try {
+      await assert.rejects(
+        noCliDriver.renameSession(sessId, "No CLI"),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+    } finally {
+      noCliDriver.dispose();
+    }
+
+    // Cross-OS mount rejects with 400 unsupported.
+    const crossOsDriver = new ClaudeDriver({
+      getClaudeHome: () => "/mnt/c/Users/dev/.claude",
+      platform: "linux",
+      checkCliAvailable: async () => true,
+    });
+    try {
+      await assert.rejects(
+        crossOsDriver.renameSession(sessId, "Blocked"),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+    } finally {
+      crossOsDriver.dispose();
+    }
+  });
 });

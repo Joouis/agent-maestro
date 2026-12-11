@@ -49,6 +49,7 @@ const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
   approveInteraction: false,
   interruptTurn: false,
   forkSession: false,
+  renameSession: false,
 };
 
 const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -59,6 +60,7 @@ const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
   approveInteraction: false,
   interruptTurn: false,
   forkSession: false,
+  renameSession: false,
 };
 
 const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -69,6 +71,7 @@ const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
   approveInteraction: true,
   interruptTurn: true,
   forkSession: false,
+  renameSession: false,
 };
 
 const MAX_HOT_TAILS = 12;

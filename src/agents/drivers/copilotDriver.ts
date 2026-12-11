@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
@@ -18,6 +19,7 @@ import {
   type AgentInfo,
   type AssistantMessagePhase,
   type InteractionReply,
+  MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
@@ -30,6 +32,7 @@ import {
   type UnifiedEvent,
   type UnifiedSession,
   makeSessionId,
+  normalizeSessionTitle,
 } from "../types";
 import {
   AcpClient,
@@ -47,6 +50,7 @@ const READ_ONLY_COPILOT_CAPABILITIES: AgentCapabilities = {
   approveInteraction: false,
   interruptTurn: false,
   forkSession: false,
+  renameSession: false,
 };
 
 const DISCOVERED_COPILOT_CAPABILITIES: AgentCapabilities = {
@@ -57,6 +61,7 @@ const DISCOVERED_COPILOT_CAPABILITIES: AgentCapabilities = {
   approveInteraction: false,
   interruptTurn: false,
   forkSession: false,
+  renameSession: true,
 };
 
 const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
@@ -67,12 +72,14 @@ const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
   approveInteraction: true,
   interruptTurn: true,
   forkSession: false,
+  renameSession: true,
 };
 
 const MAX_HOT_TAILS = 12;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const CLI_CHECK_CACHE_MS = 30_000;
-const MAX_TITLE_LENGTH = 140;
+const MAX_TITLE_LENGTH = MAX_SESSION_TITLE_LENGTH;
+const WORKSPACE_YAML_CONFLICT_RETRIES = 3;
 const INUSE_LOCK_PATTERN = /^inuse\.(\d+)\.lock$/;
 const SHELL_EXIT_CODE_PATTERN =
   /<shellId:\s*\d+\s+completed with exit code\s+(\d+)>/;
@@ -163,36 +170,176 @@ function truncateTitle(text: string): string {
 
 function unquoteYamlValue(raw: string): string {
   const trimmed = raw.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith("'") && trimmed.endsWith("'")) ||
-      (trimmed.startsWith('"') && trimmed.endsWith('"')))
-  ) {
-    const inner = trimmed.slice(1, -1);
-    return trimmed.startsWith("'")
-      ? inner.replace(/''/g, "'")
-      : inner.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") {
+        return parsed;
+      }
+    } catch {
+      // Fallback for non-JSON YAML escape sequences.
+    }
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\(["\\ntr])/g, (_match, ch: string) => {
+        switch (ch) {
+          case "n":
+            return "\n";
+          case "t":
+            return "\t";
+          case "r":
+            return "\r";
+          default:
+            return ch;
+        }
+      });
   }
   return trimmed;
 }
 
+function formatYamlScalar(value: string): string {
+  // Always double-quote with JSON.stringify (valid YAML 1.2 string scalar) so
+  // leading `-`, `:`, `#`, reserved booleans/null, numbers, dates, or escapes
+  // can never be misparsed as non-string YAML constructs.
+  return JSON.stringify(value);
+}
+
+const TOP_LEVEL_YAML_KEY_PATTERN = /^([A-Za-z0-9_.-]+):(.*)$/;
+const YAML_BLOCK_SCALAR_HEADER_PATTERN = /^[|>][+-]?\d*[+-]?(?:\s+#.*)?$/;
+
 /**
- * Parses Copilot CLI's flat `workspace.yaml` key-value metadata file without
- * pulling in a YAML parser dependency.
+ * Updates (or inserts) top-level `name` and `user_named: true` in Copilot CLI's
+ * `workspace.yaml` while preserving unrelated keys, nested blocks, comments,
+ * and line endings. Indented nested keys (e.g. `  name:`) are never rewritten,
+ * and multiline block-scalar continuations under a top-level `name:` or
+ * `user_named:` are cleanly removed.
+ */
+export function updateCopilotWorkspaceYamlTitle(
+  existingText: string,
+  title: string,
+  nativeId: string,
+): string {
+  const eol = existingText.includes("\r\n") ? "\r\n" : "\n";
+  const lines = existingText ? existingText.split(/\r?\n/) : [];
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+
+  let hasId = false;
+  let updatedName = false;
+  let updatedUserNamed = false;
+  const formattedName = formatYamlScalar(title);
+  const nextLines: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // Only match top-level keys starting at column 0 (never indented nested keys).
+    const match = TOP_LEVEL_YAML_KEY_PATTERN.exec(line);
+    if (!match) {
+      nextLines.push(line);
+      continue;
+    }
+
+    const key = match[1];
+
+    if (key === "id") {
+      hasId = true;
+      nextLines.push(line);
+      continue;
+    }
+
+    if (key === "name" || key === "user_named") {
+      // Skip all continuation lines belonging to a replaced scalar (block,
+      // folded, multiline quoted, or multiline plain scalar), including blank
+      // lines followed by more indented continuation lines, while preserving
+      // trailing blank separator lines before the next top-level key.
+      while (i + 1 < lines.length) {
+        const next = lines[i + 1];
+        if (next !== "" && /^[ \t]/.test(next)) {
+          i++;
+        } else if (next === "") {
+          let lookahead = i + 2;
+          while (lookahead < lines.length && lines[lookahead] === "") {
+            lookahead++;
+          }
+          if (lookahead < lines.length && /^[ \t]/.test(lines[lookahead])) {
+            i++;
+          } else {
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+      if (key === "name") {
+        if (!updatedName) {
+          updatedName = true;
+          nextLines.push(`name: ${formattedName}`);
+        }
+      } else if (!updatedUserNamed) {
+        updatedUserNamed = true;
+        nextLines.push("user_named: true");
+      }
+      continue;
+    }
+
+    nextLines.push(line);
+  }
+
+  if (!hasId && nextLines.length === 0) {
+    nextLines.push(`id: ${nativeId}`);
+  }
+  if (!updatedName) {
+    nextLines.push(`name: ${formattedName}`);
+  }
+  if (!updatedUserNamed) {
+    nextLines.push("user_named: true");
+  }
+
+  return `${nextLines.join(eol)}${eol}`;
+}
+
+/**
+ * Parses Copilot CLI's top-level `workspace.yaml` key-value metadata without
+ * pulling in a YAML parser dependency. Only column-0 top-level keys are read so
+ * nested indented keys cannot clobber top-level metadata.
  */
 export function parseCopilotWorkspaceYaml(text: string): CopilotWorkspaceMeta {
   const meta: CopilotWorkspaceMeta = {};
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    if (!rawLine || rawLine.startsWith("#") || /^[ \t]/.test(rawLine)) {
       continue;
     }
-    const colon = line.indexOf(":");
-    if (colon <= 0) {
+    const match = TOP_LEVEL_YAML_KEY_PATTERN.exec(rawLine);
+    if (!match) {
       continue;
     }
-    const key = line.slice(0, colon).trim();
-    const value = unquoteYamlValue(line.slice(colon + 1));
+    const key = match[1];
+    const rawRest = match[2].trim();
+    if (!rawRest) {
+      continue;
+    }
+    let value: string;
+    if (YAML_BLOCK_SCALAR_HEADER_PATTERN.test(rawRest)) {
+      const blockLines: string[] = [];
+      while (i + 1 < lines.length) {
+        const next = lines[i + 1];
+        if (next === "" || /^[ \t]/.test(next)) {
+          blockLines.push(next.trim());
+          i++;
+        } else {
+          break;
+        }
+      }
+      value = blockLines.filter(Boolean).join(" ").trim();
+    } else {
+      value = unquoteYamlValue(rawRest);
+    }
     if (!value) {
       continue;
     }
@@ -596,6 +743,9 @@ export class CopilotDriver implements AgentDriver {
   private readonly lastEmittedState = new Map<string, string>();
   /** Extra AM-owned PIDs discovered via Windows `.cmd` wrapper lock window. */
   private readonly extraOwnedPidsBySession = new Map<string, Set<number>>();
+  private readonly renameChains = new Map<string, Promise<unknown>>();
+  private readonly sendAdmissions = new Map<string, number>();
+  private disposed = false;
 
   private cliAvailableCache?: { value: boolean; checkedAt: number };
   private watching = false;
@@ -847,8 +997,28 @@ export class CopilotDriver implements AgentDriver {
       throw new AgentControlError("session_not_found", "Session not found");
     }
 
-    await this.ensureTail(nativeId);
-    return this.managed.sendMessage(nativeId, session.cwd, input);
+    // Wait for any in-flight rename on this session, then mark send admission
+    // active so a concurrent rename cannot slip in before `managed.sendMessage`
+    // marks the turn active.
+    while (this.renameChains.has(nativeId)) {
+      await this.renameChains.get(nativeId)?.catch(() => undefined);
+    }
+
+    this.sendAdmissions.set(
+      nativeId,
+      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+    );
+    try {
+      await this.ensureTail(nativeId);
+      return await this.managed.sendMessage(nativeId, session.cwd, input);
+    } finally {
+      const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.sendAdmissions.delete(nativeId);
+      } else {
+        this.sendAdmissions.set(nativeId, remaining);
+      }
+    }
   }
 
   async interruptTurn(nativeId: string): Promise<void> {
@@ -867,6 +1037,305 @@ export class CopilotDriver implements AgentDriver {
       throw new AgentControlError("session_not_found", "Session not found");
     }
     return this.managed.respondInteraction(nativeId, requestId, reply);
+  }
+
+  async renameSession(
+    nativeId: string,
+    title: string,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+      );
+    }
+    const normalized = normalizeSessionTitle(title);
+    if (!normalized) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session title cannot be empty",
+      );
+    }
+    if (normalized.length > MAX_TITLE_LENGTH) {
+      throw new AgentControlError(
+        "unsupported",
+        `Session title must be ${MAX_TITLE_LENGTH} characters or fewer`,
+      );
+    }
+    if (isCrossOsMount(this.getCopilotHome(), this.platform)) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const prev = this.renameChains.get(nativeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.performRenameSession(nativeId, normalized));
+    this.renameChains.set(nativeId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.renameChains.get(nativeId) === run) {
+        this.renameChains.delete(nativeId);
+      }
+    }
+  }
+
+  private async validateSessionPathsForRename(
+    nativeId: string,
+  ): Promise<{ sessionDir: string; yamlPath: string }> {
+    const copilotHome = this.getCopilotHome();
+    const sessionStateDir = path.join(copilotHome, "session-state");
+    const sessionDir = this.getSessionDir(nativeId);
+    const eventsPath = path.join(sessionDir, "events.jsonl");
+
+    try {
+      const [stateStat, dirStat, eventsStat] = await Promise.all([
+        fsPromises.lstat(sessionStateDir),
+        fsPromises.lstat(sessionDir),
+        fsPromises.lstat(eventsPath),
+      ]);
+      if (
+        !stateStat.isDirectory() ||
+        stateStat.isSymbolicLink() ||
+        !dirStat.isDirectory() ||
+        dirStat.isSymbolicLink() ||
+        !eventsStat.isFile() ||
+        eventsStat.isSymbolicLink()
+      ) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      const [realHome, realState, realSessionDir] = await Promise.all([
+        fsPromises.realpath(copilotHome),
+        fsPromises.realpath(sessionStateDir),
+        fsPromises.realpath(sessionDir),
+      ]);
+      const stateRel = path.relative(realHome, realState);
+      const sessRel = path.relative(realState, realSessionDir);
+      if (
+        stateRel === "" ||
+        stateRel.startsWith("..") ||
+        path.isAbsolute(stateRel) ||
+        sessRel === "" ||
+        sessRel.startsWith("..") ||
+        path.isAbsolute(sessRel)
+      ) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    return { sessionDir, yamlPath: path.join(sessionDir, "workspace.yaml") };
+  }
+
+  private async performRenameSession(
+    nativeId: string,
+    title: string,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+      );
+    }
+
+    const { sessionDir, yamlPath } =
+      await this.validateSessionPathsForRename(nativeId);
+
+    const assertWritable = async () => {
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Copilot driver has been disposed",
+        );
+      }
+      if (
+        (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+        this.managed.hasActiveTurn(nativeId)
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "Cannot rename while a turn is running; wait for completion first",
+        );
+      }
+      const externalLock = await this.inspectExternalLock(nativeId);
+      if (externalLock.busy) {
+        void this.emitSessionUpdate(nativeId);
+        throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+      }
+    };
+
+    const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+    let renamed = false;
+
+    for (
+      let attempt = 0;
+      attempt < WORKSPACE_YAML_CONFLICT_RETRIES;
+      attempt++
+    ) {
+      await assertWritable();
+
+      let existingRaw = "";
+      let existingMode = 0o600;
+      let beforeSig: { ino: number; mtimeMs: number; size: number } | undefined;
+
+      // Pre-check symlink via lstat BEFORE open so platforms without O_NOFOLLOW
+      // (Windows) refuse symlinked workspace.yaml before reading its target.
+      try {
+        const preStat = await fsPromises.lstat(yamlPath);
+        if (!preStat.isFile() || preStat.isSymbolicLink()) {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to overwrite non-regular workspace.yaml",
+          );
+        }
+      } catch (lstatErr) {
+        if (lstatErr instanceof AgentControlError) {
+          throw lstatErr;
+        }
+        if ((lstatErr as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw lstatErr;
+        }
+      }
+
+      try {
+        const readHandle = await fsPromises.open(
+          yamlPath,
+          fs.constants.O_RDONLY | noFollow,
+        );
+        try {
+          const st = await readHandle.stat();
+          if (!st.isFile()) {
+            throw new AgentControlError(
+              "unsupported",
+              "Refusing to overwrite non-regular workspace.yaml",
+            );
+          }
+          existingMode = st.mode & 0o777;
+          beforeSig = { ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
+          existingRaw = await readHandle.readFile("utf8");
+        } finally {
+          await readHandle.close();
+        }
+      } catch (error) {
+        if (error instanceof AgentControlError) {
+          throw error;
+        }
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ELOOP") {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to overwrite non-regular workspace.yaml",
+          );
+        }
+        if (code !== "ENOENT") {
+          throw error;
+        }
+      }
+
+      const nextYaml = updateCopilotWorkspaceYamlTitle(
+        existingRaw,
+        title,
+        nativeId,
+      );
+      const tmpPath = path.join(
+        sessionDir,
+        `.workspace.yaml.${process.pid}.${randomUUID()}.tmp`,
+      );
+      let concurrentChange = false;
+      try {
+        await fsPromises.writeFile(tmpPath, nextYaml, {
+          encoding: "utf8",
+          mode: existingMode,
+          flag: "wx",
+        });
+
+        await this.validateSessionPathsForRename(nativeId);
+        await assertWritable();
+
+        // Optimistic concurrency check: verify workspace.yaml was not swapped
+        // or updated by another writer between read and atomic rename. (A tiny
+        // gap remains between lstat and rename because POSIX rename has no
+        // compare-and-swap; external-lock + active-turn checks above prevent
+        // concurrent Copilot CLI writers in practice.)
+        try {
+          const postStat = await fsPromises.lstat(yamlPath);
+          if (!postStat.isFile() || postStat.isSymbolicLink()) {
+            throw new AgentControlError(
+              "unsupported",
+              "Refusing to overwrite non-regular workspace.yaml",
+            );
+          }
+          if (
+            !beforeSig ||
+            postStat.ino !== beforeSig.ino ||
+            postStat.mtimeMs !== beforeSig.mtimeMs ||
+            postStat.size !== beforeSig.size
+          ) {
+            concurrentChange = true;
+          }
+        } catch (statErr) {
+          if (statErr instanceof AgentControlError) {
+            throw statErr;
+          }
+          if ((statErr as NodeJS.ErrnoException).code === "ENOENT") {
+            if (beforeSig !== undefined) {
+              concurrentChange = true;
+            }
+          } else {
+            throw statErr;
+          }
+        }
+
+        if (concurrentChange) {
+          await fsPromises.unlink(tmpPath).catch(() => undefined);
+          continue;
+        }
+
+        await fsPromises.rename(tmpPath, yamlPath);
+        renamed = true;
+        break;
+      } catch (error) {
+        await fsPromises.unlink(tmpPath).catch(() => undefined);
+        throw error;
+      }
+    }
+
+    if (!renamed) {
+      throw new AgentControlError(
+        "session_busy",
+        "workspace.yaml was modified concurrently; please retry",
+      );
+    }
+
+    const updated = await this.buildSessionSnapshot(nativeId);
+    if (!updated) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const fingerprint = JSON.stringify([
+      updated.title,
+      updated.status,
+      updated.controlMode,
+      updated.lockState,
+      updated.updatedAt,
+      updated.pendingInteractions?.map((p) => p.requestId),
+    ]);
+    this.lastEmittedState.set(nativeId, fingerprint);
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: updated.id,
+      session: updated,
+    });
+    return updated;
   }
 
   watchSession(nativeId: string): void {
@@ -935,6 +1404,7 @@ export class CopilotDriver implements AgentDriver {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.managed.dispose();
     this.extraOwnedPidsBySession.clear();
     this.stopWatching();
@@ -1252,8 +1722,23 @@ export class CopilotDriver implements AgentDriver {
     let capabilities: AgentCapabilities;
 
     if (runtime) {
-      lockState = "available";
-      capabilities = { ...MANAGED_COPILOT_CAPABILITIES };
+      if (externalLock.busy) {
+        lockState = "busy";
+        lockReason = BUSY_LOCK_REASON;
+        capabilities = {
+          ...READ_ONLY_COPILOT_CAPABILITIES,
+          // Keep Stop / inline approvals available if Podium's own managed child
+          // is still running or awaiting approval.
+          interruptTurn: this.managed.hasActiveTurn(nativeId),
+          approveInteraction: pendingInteractions.length > 0,
+        };
+      } else {
+        lockState = "available";
+        capabilities = {
+          ...MANAGED_COPILOT_CAPABILITIES,
+          renameSession: !this.managed.hasActiveTurn(nativeId),
+        };
+      }
     } else if (crossOs) {
       capabilities = { ...READ_ONLY_COPILOT_CAPABILITIES };
       lockReason = CROSS_OS_MOUNT_WARNING;

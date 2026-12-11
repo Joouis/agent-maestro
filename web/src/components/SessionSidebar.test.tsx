@@ -1,4 +1,10 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AgentInfo, PodiumSettings, UnifiedSession } from "../types";
@@ -23,6 +29,7 @@ function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
       approveInteraction: true,
       interruptTurn: true,
       forkSession: false,
+      renameSession: true,
     },
     warnings: [],
     ...overrides,
@@ -47,6 +54,7 @@ function makeSession(overrides: Partial<UnifiedSession>): UnifiedSession {
       approveInteraction: true,
       interruptTurn: true,
       forkSession: false,
+      renameSession: true,
     },
     createdAt: "2026-12-10T10:00:00.000Z",
     updatedAt: "2026-12-10T10:00:00.000Z",
@@ -90,6 +98,11 @@ function buildSidebarProps(
     awayToggling: false,
     theme: "system",
     onSelectSession: vi.fn(),
+    onRenameSession: vi
+      .fn()
+      .mockImplementation(async (sessionId: string, title: string) =>
+        makeSession({ id: sessionId, title }),
+      ),
     onRefresh: vi.fn(),
     onLogout: vi.fn(),
     onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
@@ -279,5 +292,237 @@ describe("SessionSidebar", () => {
         name: "Environment Doctor (warnings detected)",
       }),
     ).toBeTruthy();
+  });
+
+  it("gates inline rename controls by capabilities.renameSession, submits trimmed title, cancels on Escape, and surfaces errors", async () => {
+    const codexSession = makeSession({
+      id: "codex:1",
+      agentId: "codex",
+      title: "Original Codex Title",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: true,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+        renameSession: true,
+      },
+    });
+    const agySession = makeSession({
+      id: "antigravity:2",
+      agentId: "antigravity",
+      title: "Antigravity Session",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+        renameSession: false,
+      },
+    });
+
+    const onRenameSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Session is busy"))
+      .mockResolvedValueOnce({ ...codexSession, title: "Updated Codex Title" });
+
+    const { container } = renderSidebar({
+      sessions: [codexSession, agySession],
+      onRenameSession,
+    });
+
+    // Only Codex exposes rename button; Antigravity does not.
+    const renameBtn = screen.getByRole("button", {
+      name: "Rename Original Codex Title",
+    });
+    expect(
+      screen.queryByRole("button", { name: "Rename Antigravity Session" }),
+    ).toBeNull();
+    // Ensure rename button is NOT nested inside another <button>.
+    expect(renameBtn.parentElement?.closest("button")).toBeNull();
+    expect(container.querySelector("button button")).toBeNull();
+
+    // Open inline edit -> Escape cancels without submitting.
+    fireEvent.click(renameBtn);
+    const input = screen.getByLabelText("Session title") as HTMLInputElement;
+    expect(input.value).toBe("Original Codex Title");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByLabelText("Session title")).toBeNull();
+
+    // Re-open -> blank title shows inline validation error without API call.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Original Codex Title" }),
+    );
+    const editInput = screen.getByLabelText("Session title");
+    fireEvent.change(editInput, { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Title cannot be empty",
+    );
+    expect(onRenameSession).not.toHaveBeenCalled();
+
+    // First API attempt rejects -> error displayed and editor stays open.
+    fireEvent.change(editInput, { target: { value: "Updated Codex Title" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Session is busy",
+      );
+    });
+    expect(screen.getByLabelText("Session title")).toBeTruthy();
+
+    // Second attempt succeeds -> editor closes and focus restores to rename button.
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Session title")).toBeNull();
+    });
+    expect(onRenameSession).toHaveBeenLastCalledWith(
+      "codex:1",
+      "Updated Codex Title",
+    );
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Rename Original Codex Title" }),
+    );
+
+    // Filtering out an edited session exits edit mode cleanly so clearing the filter does not reopen it.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Original Codex Title" }),
+    );
+    expect(screen.getByLabelText("Session title")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "Antigravity" },
+    });
+    expect(screen.queryByLabelText("Session title")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "" },
+    });
+    expect(screen.queryByLabelText("Session title")).toBeNull();
+  });
+
+  it("keeps inline rename error visible when a 409 refresh flips capabilities.renameSession to false", async () => {
+    const codexSession = makeSession({
+      id: "codex:busy-race",
+      agentId: "codex",
+      title: "Race Session",
+    });
+    const onRenameSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Open in another Codex window"));
+
+    const { rerenderWith } = renderSidebar({
+      sessions: [codexSession],
+      onRenameSession,
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Race Session" }),
+    );
+    fireEvent.change(screen.getByLabelText("Session title"), {
+      target: { value: "New Name" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Open in another Codex window",
+      );
+    });
+
+    // Background 409 refresh marks the session busy (`renameSession: false`):
+    // error alert must remain visible until the user dismisses it.
+    rerenderWith({
+      sessions: [
+        {
+          ...codexSession,
+          lockState: "busy",
+          capabilities: {
+            ...codexSession.capabilities,
+            renameSession: false,
+          },
+        },
+      ],
+      onRenameSession,
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Open in another Codex window",
+    );
+    expect(
+      (screen.getByLabelText("Session title") as HTMLInputElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Save title" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel rename" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps editor mounted and shows 409 error when SSE flips renameSession false before PATCH rejects", async () => {
+    const codexSession = makeSession({
+      id: "codex:sse-first",
+      agentId: "codex",
+      title: "SSE First Session",
+    });
+    let rejectPatch!: (err: Error) => void;
+    const onRenameSession = vi.fn(
+      () =>
+        new Promise<UnifiedSession>((_, reject) => {
+          rejectPatch = reject;
+        }),
+    );
+
+    const { rerenderWith } = renderSidebar({
+      sessions: [codexSession],
+      onRenameSession,
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename SSE First Session" }),
+    );
+    fireEvent.change(screen.getByLabelText("Session title"), {
+      target: { value: "Concurrent Rename" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+
+    // SSE marks session busy BEFORE PATCH settles.
+    rerenderWith({
+      sessions: [
+        {
+          ...codexSession,
+          lockState: "busy",
+          capabilities: {
+            ...codexSession.capabilities,
+            renameSession: false,
+          },
+        },
+      ],
+      onRenameSession,
+    });
+
+    // Editor must still be mounted while saving.
+    expect(screen.getByLabelText("Session title")).toBeTruthy();
+
+    // Now PATCH rejects with 409; alert must appear and stay visible with input disabled.
+    rejectPatch(new Error("Session is busy"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Session is busy",
+      );
+    });
+    expect(
+      (screen.getByLabelText("Session title") as HTMLInputElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Save title" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel rename" }));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

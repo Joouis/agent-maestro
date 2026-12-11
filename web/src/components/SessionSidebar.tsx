@@ -2,11 +2,15 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  Check,
+  Loader2,
   LogOut,
+  Pencil,
   RefreshCw,
   Search,
   Settings2,
   Terminal,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -16,12 +20,14 @@ import {
   formatAgentSourceBadge,
 } from "../agentMeta";
 import { THEME_META, type ThemePreference } from "../theme";
-import type {
-  AgentId,
-  AgentInfo,
-  ConnectionState,
-  PodiumSettings,
-  UnifiedSession,
+import {
+  type AgentId,
+  type AgentInfo,
+  type ConnectionState,
+  MAX_SESSION_TITLE_LENGTH,
+  type PodiumSettings,
+  type UnifiedSession,
+  normalizeSessionTitle,
 } from "../types";
 import { BrandIcon } from "./BrandIcon";
 import { hasDoctorWarnings } from "./DoctorModal";
@@ -37,6 +43,10 @@ interface SessionSidebarProps {
   awayToggling: boolean;
   theme: ThemePreference;
   onSelectSession: (sessionId: string) => void;
+  onRenameSession?: (
+    sessionId: string,
+    title: string,
+  ) => Promise<UnifiedSession>;
   onRefresh: () => void;
   onLogout: () => void;
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
@@ -91,6 +101,7 @@ export function SessionSidebar({
   awayToggling,
   theme,
   onSelectSession,
+  onRenameSession,
   onRefresh,
   onLogout,
   onToggleAwayMode,
@@ -101,9 +112,51 @@ export function SessionSidebar({
   const [query, setQuery] = useState("");
   const [selectedAgent, setSelectedAgent] = useState<AgentId | "all">("all");
   const [awayError, setAwayError] = useState<string | null>(null);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameSaving, setRenameSaving] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
   const awaySettingsEpochRef = useRef(0);
+  const renameEpochRef = useRef(0);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const restoreFocusSessionIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
   const themeMeta = THEME_META[theme];
   const ThemeIcon = themeMeta.Icon;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!editingSessionId) {
+      const restoreId = restoreFocusSessionIdRef.current;
+      if (restoreId) {
+        restoreFocusSessionIdRef.current = null;
+        const escaped =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(restoreId)
+            : restoreId.replace(/["\\]/g, "\\$&");
+        const target =
+          document.querySelector<HTMLElement>(
+            `[data-rename-trigger="${escaped}"]`,
+          ) ??
+          document.querySelector<HTMLElement>(
+            `[data-session-row="${escaped}"]`,
+          );
+        target?.focus();
+      }
+      return;
+    }
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [editingSessionId]);
 
   // Clear stale Away Mode errors once settings update via modal, composer, or SSE.
   useEffect(() => {
@@ -155,6 +208,27 @@ export function SessionSidebar({
     });
   }, [sessions, query, selectedAgent]);
 
+  useEffect(() => {
+    if (!editingSessionId) {
+      return;
+    }
+    const visibleTarget = filtered.find((s) => s.id === editingSessionId);
+    // Keep the inline editor mounted while a rename submission is in flight or
+    // displaying an explicit submit error (e.g. when a 409 session_busy SSE/refresh
+    // flips `renameSession` to false before or after the rejection arrives).
+    if (
+      !visibleTarget ||
+      (!visibleTarget.capabilities.renameSession &&
+        !renameSaving &&
+        !renameError)
+    ) {
+      renameEpochRef.current += 1;
+      setEditingSessionId(null);
+      setRenameSaving(false);
+      setRenameError(null);
+    }
+  }, [filtered, editingSessionId, renameSaving, renameError]);
+
   const warnings = useMemo(
     () => agents.filter((a) => a.installed).flatMap((a) => a.warnings),
     [agents],
@@ -180,6 +254,69 @@ export function SessionSidebar({
       setAwayError(
         err instanceof Error ? err.message : "Failed to update Away Mode",
       );
+    }
+  };
+
+  const startRename = (session: UnifiedSession) => {
+    renameEpochRef.current += 1;
+    setEditingSessionId(session.id);
+    setRenameDraft(session.title);
+    setRenameSaving(false);
+    setRenameError(null);
+  };
+
+  const cancelRename = (restoreFocus = true) => {
+    if (restoreFocus && editingSessionId) {
+      restoreFocusSessionIdRef.current = editingSessionId;
+    }
+    renameEpochRef.current += 1;
+    setEditingSessionId(null);
+    setRenameSaving(false);
+    setRenameError(null);
+  };
+
+  const submitRename = async (session: UnifiedSession) => {
+    if (
+      renameSaving ||
+      !onRenameSession ||
+      !session.capabilities.renameSession
+    ) {
+      return;
+    }
+    const trimmed = normalizeSessionTitle(renameDraft);
+    if (!trimmed) {
+      setRenameError("Title cannot be empty");
+      return;
+    }
+    if (trimmed.length > MAX_SESSION_TITLE_LENGTH) {
+      setRenameError(
+        `Title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      );
+      return;
+    }
+    if (trimmed === session.title) {
+      cancelRename(true);
+      return;
+    }
+    const epoch = ++renameEpochRef.current;
+    setRenameSaving(true);
+    setRenameError(null);
+    try {
+      await onRenameSession(session.id, trimmed);
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        restoreFocusSessionIdRef.current = session.id;
+        setEditingSessionId(null);
+      }
+    } catch (err) {
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        setRenameError(
+          err instanceof Error ? err.message : "Failed to rename session",
+        );
+      }
+    } finally {
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        setRenameSaving(false);
+      }
     }
   };
 
@@ -407,6 +544,10 @@ export function SessionSidebar({
           <ul className="space-y-1">
             {filtered.map((session) => {
               const isSelected = session.id === selectedSessionId;
+              const isEditing = editingSessionId === session.id;
+              const canRename = Boolean(
+                onRenameSession && session.capabilities.renameSession,
+              );
               const isWaiting =
                 session.status === "waiting_approval" ||
                 session.status === "waiting_question" ||
@@ -414,95 +555,197 @@ export function SessionSidebar({
               const isRunning = session.status === "running";
               return (
                 <li key={session.id}>
-                  <button
-                    type="button"
-                    aria-current={isSelected ? "true" : undefined}
-                    onClick={() => onSelectSession(session.id)}
-                    className={`relative w-full rounded-xl px-3 py-2.5 text-left transition-colors duration-150 ${
-                      isSelected
-                        ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
-                        : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
-                    }`}
-                  >
-                    {isSelected && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
-                      />
-                    )}
-                    <div className="flex items-start justify-between gap-2">
-                      <span
-                        className={`line-clamp-2 text-[13px] leading-snug ${
-                          isSelected
-                            ? "font-semibold text-indigo-950 dark:text-white"
-                            : "font-medium text-slate-800 dark:text-slate-200"
-                        }`}
-                      >
-                        {session.title}
-                      </span>
-                      {isWaiting ? (
-                        <span
-                          title={
-                            session.status === "waiting_question"
-                              ? "Waiting for input"
-                              : "Waiting for approval"
-                          }
-                          className="mt-1 h-2 w-2 shrink-0 motion-safe:animate-pulse rounded-full bg-amber-500 ring-2 ring-amber-500/25"
-                        >
-                          <span className="sr-only">
-                            {session.status === "waiting_question"
-                              ? "Waiting for input"
-                              : "Waiting for approval"}
-                          </span>
-                        </span>
-                      ) : isRunning ? (
-                        <span
-                          title="Running"
-                          className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
-                        >
-                          <span className="sr-only">Running</span>
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <div
-                      className={`mt-1.5 flex items-center justify-between gap-2 text-[11px] ${
+                  {isEditing ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void submitRename(session);
+                      }}
+                      className={`relative rounded-xl px-3 py-2.5 ${
                         isSelected
-                          ? "text-indigo-700/80 dark:text-indigo-200/75"
-                          : "text-slate-500 dark:text-slate-400"
+                          ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
+                          : "bg-slate-100/80 text-slate-800 dark:bg-slate-800/70 dark:text-slate-100"
                       }`}
                     >
-                      <span className="flex min-w-0 items-center gap-1.5 truncate">
+                      {isSelected && (
                         <span
-                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
-                            isSelected
-                              ? "bg-indigo-100/90 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
-                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                          }`}
+                          aria-hidden="true"
+                          className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
+                        />
+                      )}
+                      <div className="flex items-center gap-1">
+                        <input
+                          ref={renameInputRef}
+                          type="text"
+                          value={renameDraft}
+                          onChange={(e) => {
+                            setRenameDraft(e.target.value);
+                            if (renameError) {
+                              setRenameError(null);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              cancelRename(true);
+                            }
+                          }}
+                          maxLength={MAX_SESSION_TITLE_LENGTH}
+                          disabled={
+                            renameSaving || !session.capabilities.renameSession
+                          }
+                          aria-label="Session title"
+                          placeholder="Session title"
+                          className="min-w-0 flex-1 rounded-md border border-indigo-300 bg-white px-2 py-1 text-[13px] font-medium text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-indigo-500/60 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                        <button
+                          type="submit"
+                          disabled={
+                            renameSaving || !session.capabilities.renameSession
+                          }
+                          aria-label="Save title"
+                          title="Save title"
+                          className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
                         >
-                          {formatAgentSourceBadge(
-                            session.agentId,
-                            session.source,
+                          {renameSaving ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Check className="h-3.5 w-3.5" />
                           )}
-                        </span>
-                        {session.cwd && (
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => cancelRename(true)}
+                          disabled={renameSaving}
+                          aria-label="Cancel rename"
+                          title="Cancel rename"
+                          className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      {renameError && (
+                        <p
+                          role="alert"
+                          className="mt-1 text-[11px] text-red-600 dark:text-red-400"
+                        >
+                          {renameError}
+                        </p>
+                      )}
+                    </form>
+                  ) : (
+                    <div className="group relative">
+                      <button
+                        type="button"
+                        data-session-row={session.id}
+                        aria-current={isSelected ? "true" : undefined}
+                        onClick={() => onSelectSession(session.id)}
+                        className={`relative w-full rounded-xl py-2.5 pl-3 text-left transition-colors duration-150 ${
+                          canRename ? "pr-8" : "pr-3"
+                        } ${
+                          isSelected
+                            ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
+                            : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
+                        }`}
+                      >
+                        {isSelected && (
                           <span
-                            title={session.cwd}
-                            className={`min-w-0 truncate font-mono text-[10.5px] ${
+                            aria-hidden="true"
+                            className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
+                          />
+                        )}
+                        <div className="flex items-start justify-between gap-2">
+                          <span
+                            className={`line-clamp-2 text-[13px] leading-snug ${
                               isSelected
-                                ? "text-indigo-700/75 dark:text-indigo-200/75"
-                                : "text-slate-400 dark:text-slate-500"
+                                ? "font-semibold text-indigo-950 dark:text-white"
+                                : "font-medium text-slate-800 dark:text-slate-200"
                             }`}
                           >
-                            {shortWorkspace(session.cwd)}
+                            {session.title}
                           </span>
-                        )}
-                      </span>
-                      <span className="shrink-0 tabular-nums">
-                        {formatRelativeTime(session.updatedAt)}
-                      </span>
+                          {isWaiting ? (
+                            <span
+                              title={
+                                session.status === "waiting_question"
+                                  ? "Waiting for input"
+                                  : "Waiting for approval"
+                              }
+                              className="mt-1 h-2 w-2 shrink-0 motion-safe:animate-pulse rounded-full bg-amber-500 ring-2 ring-amber-500/25"
+                            >
+                              <span className="sr-only">
+                                {session.status === "waiting_question"
+                                  ? "Waiting for input"
+                                  : "Waiting for approval"}
+                              </span>
+                            </span>
+                          ) : isRunning ? (
+                            <span
+                              title="Running"
+                              className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
+                            >
+                              <span className="sr-only">Running</span>
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div
+                          className={`mt-1.5 flex items-center justify-between gap-2 text-[11px] ${
+                            isSelected
+                              ? "text-indigo-700/80 dark:text-indigo-200/75"
+                              : "text-slate-500 dark:text-slate-400"
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5 truncate">
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
+                                isSelected
+                                  ? "bg-indigo-100/90 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                                  : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                              }`}
+                            >
+                              {formatAgentSourceBadge(
+                                session.agentId,
+                                session.source,
+                              )}
+                            </span>
+                            {session.cwd && (
+                              <span
+                                title={session.cwd}
+                                className={`min-w-0 truncate font-mono text-[10.5px] ${
+                                  isSelected
+                                    ? "text-indigo-700/75 dark:text-indigo-200/75"
+                                    : "text-slate-400 dark:text-slate-500"
+                                }`}
+                              >
+                                {shortWorkspace(session.cwd)}
+                              </span>
+                            )}
+                          </span>
+                          <span className="shrink-0 tabular-nums">
+                            {formatRelativeTime(session.updatedAt)}
+                          </span>
+                        </div>
+                      </button>
+
+                      {canRename && (
+                        <button
+                          type="button"
+                          data-rename-trigger={session.id}
+                          onClick={() => startRename(session)}
+                          aria-label={`Rename ${session.title}`}
+                          title="Rename session"
+                          className={`absolute top-1.5 right-1.5 rounded-md p-1.5 text-slate-400 transition hover:bg-slate-200/80 hover:text-slate-800 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:text-slate-500 dark:hover:bg-slate-700/80 dark:hover:text-slate-100 ${
+                            isSelected
+                              ? "opacity-75 hover:opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
+                              : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-70"
+                          }`}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
-                  </button>
+                  )}
                 </li>
               );
             })}

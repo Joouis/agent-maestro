@@ -499,6 +499,7 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       const snap = await driver.getSession(sessId);
       assert.strictEqual(snap?.title, "Latest history title");
       assert.strictEqual(snap?.cwd, "/workspace/demo");
+      assert.strictEqual(snap?.capabilities.renameSession, false);
     } finally {
       driver.dispose();
     }

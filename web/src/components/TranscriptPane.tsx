@@ -1,15 +1,25 @@
-import { ArrowDown, ArrowLeft, Loader2, ShieldAlert } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  Check,
+  Loader2,
+  Pencil,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { formatAgentSourceBadge } from "../agentMeta";
-import type {
-  ConnectionState,
-  InteractionReply,
-  PendingInteraction,
-  PodiumSettings,
-  SendMessageMode,
-  UnifiedEvent,
-  UnifiedSession,
+import {
+  type ConnectionState,
+  type InteractionReply,
+  MAX_SESSION_TITLE_LENGTH,
+  type PendingInteraction,
+  type PodiumSettings,
+  type SendMessageMode,
+  type UnifiedEvent,
+  type UnifiedSession,
+  normalizeSessionTitle,
 } from "../types";
 import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
@@ -25,6 +35,10 @@ interface TranscriptPaneProps {
   globalConnectionState: ConnectionState;
   podiumSettings: PodiumSettings | null;
   onBackMobile: () => void;
+  onRenameSession?: (
+    sessionId: string,
+    title: string,
+  ) => Promise<UnifiedSession>;
   onRefreshSession: () => Promise<UnifiedSession | undefined>;
   onSendMessage: (text: string, mode?: SendMessageMode) => Promise<void>;
   onInterruptTurn: () => Promise<void>;
@@ -73,6 +87,7 @@ export function TranscriptPane({
   globalConnectionState,
   podiumSettings,
   onBackMobile,
+  onRenameSession,
   onRefreshSession,
   onSendMessage,
   onInterruptTurn,
@@ -96,6 +111,67 @@ export function TranscriptPane({
   const [bottomDockHeight, setBottomDockHeight] = useState(
     DEFAULT_BOTTOM_DOCK_HEIGHT_PX,
   );
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [titleSaving, setTitleSaving] = useState(false);
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const renameTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(false);
+  const renameEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!editingTitle) {
+      if (restoreFocusOnCloseRef.current) {
+        restoreFocusOnCloseRef.current = false;
+        renameTriggerRef.current?.focus();
+      }
+      return;
+    }
+    const input = titleInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [editingTitle]);
+
+  useEffect(() => {
+    restoreFocusOnCloseRef.current = false;
+    renameEpochRef.current += 1;
+    setEditingTitle(false);
+    setTitleSaving(false);
+    setTitleError(null);
+  }, [session?.id]);
+
+  useEffect(() => {
+    // Keep the inline editor open while a submission is in flight or displaying
+    // an explicit submit error (e.g. 409 session_busy SSE/refresh flipping
+    // `renameSession` to false before or after the rejection arrives).
+    if (
+      editingTitle &&
+      !session?.capabilities.renameSession &&
+      !titleSaving &&
+      !titleError
+    ) {
+      renameEpochRef.current += 1;
+      setEditingTitle(false);
+      setTitleSaving(false);
+      setTitleError(null);
+    }
+  }, [
+    editingTitle,
+    session?.capabilities.renameSession,
+    titleSaving,
+    titleError,
+  ]);
 
   // Refresh the local calendar-day anchor at midnight and when returning to a
   // backgrounded tab so "today" time dividers (`HH:mm`) roll over to `MM/dd/yy HH:mm`
@@ -294,10 +370,74 @@ export function TranscriptPane({
   const waitingForQuestion =
     !waitingForApproval &&
     (session.status === "waiting_question" || pendingInteractions.length > 0);
+  const canRename = Boolean(
+    onRenameSession && session.capabilities.renameSession,
+  );
+
+  const startHeaderRename = () => {
+    renameEpochRef.current += 1;
+    setEditingTitle(true);
+    setTitleDraft(session.title);
+    setTitleSaving(false);
+    setTitleError(null);
+  };
+
+  const cancelHeaderRename = (restoreFocus = true) => {
+    restoreFocusOnCloseRef.current = restoreFocus;
+    renameEpochRef.current += 1;
+    setEditingTitle(false);
+    setTitleSaving(false);
+    setTitleError(null);
+  };
+
+  const submitHeaderRename = async () => {
+    if (
+      titleSaving ||
+      !onRenameSession ||
+      !session.capabilities.renameSession
+    ) {
+      return;
+    }
+    const trimmed = normalizeSessionTitle(titleDraft);
+    if (!trimmed) {
+      setTitleError("Title cannot be empty");
+      return;
+    }
+    if (trimmed.length > MAX_SESSION_TITLE_LENGTH) {
+      setTitleError(
+        `Title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      );
+      return;
+    }
+    if (trimmed === session.title) {
+      cancelHeaderRename(true);
+      return;
+    }
+    const epoch = ++renameEpochRef.current;
+    setTitleSaving(true);
+    setTitleError(null);
+    try {
+      await onRenameSession(session.id, trimmed);
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        restoreFocusOnCloseRef.current = true;
+        setEditingTitle(false);
+      }
+    } catch (err) {
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        setTitleError(
+          err instanceof Error ? err.message : "Failed to rename session",
+        );
+      }
+    } finally {
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        setTitleSaving(false);
+      }
+    }
+  };
 
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
-      <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-slate-200/80 bg-white/90 px-3 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
+      <header className="flex min-h-14 shrink-0 items-center gap-2.5 border-b border-slate-200/80 bg-white/90 px-3 py-2 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
         <button
           type="button"
           data-modal-focus-fallback=""
@@ -309,27 +449,105 @@ export function TranscriptPane({
         </button>
 
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h2 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
-              {session.title}
-            </h2>
-            {waitingForApproval ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
-                <ShieldAlert className="h-3 w-3" />
-                Approval needed
-              </span>
-            ) : waitingForQuestion ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
-                <ShieldAlert className="h-3 w-3" />
-                Input needed
-              </span>
-            ) : session.status === "running" ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium leading-none text-emerald-700 ring-1 ring-emerald-200/70 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-800/60">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                Running
-              </span>
-            ) : null}
-          </div>
+          {editingTitle ? (
+            <div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitHeaderRename();
+                }}
+                className="flex items-center gap-1"
+              >
+                <input
+                  ref={titleInputRef}
+                  type="text"
+                  value={titleDraft}
+                  onChange={(e) => {
+                    setTitleDraft(e.target.value);
+                    if (titleError) {
+                      setTitleError(null);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelHeaderRename(true);
+                    }
+                  }}
+                  maxLength={MAX_SESSION_TITLE_LENGTH}
+                  disabled={titleSaving || !session.capabilities.renameSession}
+                  aria-label="Session title"
+                  placeholder="Session title"
+                  className="min-w-0 flex-1 rounded-md border border-indigo-300 bg-white px-2 py-0.5 text-sm font-semibold text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-indigo-500/60 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="submit"
+                  disabled={titleSaving || !session.capabilities.renameSession}
+                  aria-label="Save title"
+                  title="Save title"
+                  className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+                >
+                  {titleSaving ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Check className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => cancelHeaderRename(true)}
+                  disabled={titleSaving}
+                  aria-label="Cancel rename"
+                  title="Cancel rename"
+                  className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </form>
+              {titleError && (
+                <p
+                  role="alert"
+                  className="mt-0.5 text-[11px] text-red-600 dark:text-red-400"
+                >
+                  {titleError}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <h2 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+                {session.title}
+              </h2>
+              {canRename && (
+                <button
+                  ref={renameTriggerRef}
+                  type="button"
+                  onClick={startHeaderRename}
+                  aria-label="Rename session"
+                  title="Rename session"
+                  className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:text-slate-500 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+              )}
+              {waitingForApproval ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
+                  <ShieldAlert className="h-3 w-3" />
+                  Approval needed
+                </span>
+              ) : waitingForQuestion ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
+                  <ShieldAlert className="h-3 w-3" />
+                  Input needed
+                </span>
+              ) : session.status === "running" ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium leading-none text-emerald-700 ring-1 ring-emerald-200/70 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-800/60">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Running
+                </span>
+              ) : null}
+            </div>
+          )}
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11px] leading-tight text-slate-500 dark:text-slate-400">
             <span className="shrink-0 font-medium uppercase tracking-wide text-slate-600 dark:text-slate-300">
               {formatAgentSourceBadge(session.agentId, session.source)}

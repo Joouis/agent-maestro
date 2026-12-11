@@ -17,6 +17,7 @@ import {
   type InteractionOutcome,
   type InteractionQuestion,
   type InteractionReply,
+  MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
@@ -29,6 +30,7 @@ import {
   type UnifiedEvent,
   type UnifiedSession,
   makeSessionId,
+  normalizeSessionTitle,
 } from "../types";
 import {
   CodexAppServerClient,
@@ -50,6 +52,7 @@ const READ_ONLY_CODEX_CAPABILITIES: AgentCapabilities = {
   approveInteraction: false,
   interruptTurn: false,
   forkSession: false,
+  renameSession: false,
 };
 
 const INTERACTIVE_CODEX_CAPABILITIES: AgentCapabilities = {
@@ -60,6 +63,7 @@ const INTERACTIVE_CODEX_CAPABILITIES: AgentCapabilities = {
   approveInteraction: true,
   interruptTurn: true,
   forkSession: false,
+  renameSession: true,
 };
 
 const DEFAULT_LIST_LIMIT = 50;
@@ -69,7 +73,7 @@ const FALLBACK_POLL_MS = 2_000;
 const DEFAULT_MANAGED_IDLE_TIMEOUT_MS = 60_000;
 const BUSY_LOCK_REASON = "Open in another Codex window — live watch only";
 const CLI_MISSING_REASON = "Codex CLI not found on PATH — live watch only";
-const TITLE_MAX_LENGTH = 140;
+const TITLE_MAX_LENGTH = MAX_SESSION_TITLE_LENGTH;
 /**
  * Upper bound when reading prefix metadata from a rollout file for the session
  * list view. Real `codex-cli` rollouts embed base_instructions + AGENTS.md
@@ -134,6 +138,13 @@ interface LockInfo {
   reason?: string;
 }
 
+interface SessionIndexCache {
+  filePath: string;
+  mtimeMs: number;
+  size: number;
+  names: Map<string, string>;
+}
+
 interface RolloutMeta {
   nativeId: string;
   cwd: string;
@@ -181,6 +192,43 @@ function truncateTitle(text: string): string {
     return cleaned;
   }
   return `${cleaned.slice(0, TITLE_MAX_LENGTH - 1)}…`;
+}
+
+/**
+ * Parses Codex's `<codexHome>/session_index.jsonl` into a map of `threadId -> name`.
+ * Later entries for the same `id` overwrite earlier ones; an empty `thread_name`
+ * clears the custom title override.
+ */
+export function parseCodexSessionIndex(content: string): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const rec = asRecord(parsed);
+    const id = asString(rec?.id)?.trim();
+    if (!id) {
+      continue;
+    }
+    const rawName = asString(rec?.thread_name);
+    if (rawName === undefined) {
+      continue;
+    }
+    const cleaned = truncateTitle(rawName);
+    if (cleaned) {
+      names.set(id, cleaned);
+    } else {
+      names.delete(id);
+    }
+  }
+  return names;
 }
 
 function extractTextFromContent(content: unknown): string {
@@ -1350,6 +1398,20 @@ export class CodexDriver implements AgentDriver {
   >();
   /** Per-thread writer lock observations. */
   private readonly lockStates = new Map<string, LockInfo>();
+  /** Cached `<codexHome>/session_index.jsonl` custom thread names. */
+  private sessionIndexCache?: SessionIndexCache;
+  /** Whether the initial baseline of `session_index.jsonl` has been loaded. */
+  private sessionIndexInitialized = false;
+  /** Serialized refresh promise for `session_index.jsonl` reads. */
+  private sessionIndexRefreshChain: Promise<unknown> = Promise.resolve();
+  /** In-memory custom names observed from live `thread/name/set` or `thread/name/updated` notifications. */
+  private readonly runtimeTitleOverrides = new Map<string, string>();
+  /** Pending thread IDs whose custom title changed in `session_index.jsonl` and still need SSE broadcast. */
+  private readonly pendingIndexTitleBroadcasts = new Set<string>();
+  /** Short-lived app-server clients created for `thread/name/set`, tracked so `dispose()` closes them immediately. */
+  private readonly ephemeralRenameClients = new Set<CodexAppServerClient>();
+  /** Per-thread rename serialization chain. */
+  private readonly renameChains = new Map<string, Promise<unknown>>();
   /** Cached CLI availability (refreshed on probe or first write). */
   private cliAvailable: boolean | undefined;
   private disposed = false;
@@ -1395,6 +1457,137 @@ export class CodexDriver implements AgentDriver {
     return path.join(this.getCodexHome(), "sessions");
   }
 
+  private getSessionIndexPath(): string {
+    return path.join(this.getCodexHome(), "session_index.jsonl");
+  }
+
+  /**
+   * Reads and caches `<codexHome>/session_index.jsonl`, recording any thread IDs
+   * whose disk custom name changed since the previous load into
+   * `pendingIndexTitleBroadcasts` so a read (`listSessions`/`getSession`) never
+   * consumes a change before the watcher broadcasts `session_upsert`.
+   *
+   * The very first load establishes a baseline without queuing historical entries
+   * for broadcast, avoiding scanning up to 200 rollouts per archived thread.
+   */
+  private async refreshSessionIndex(): Promise<string[]> {
+    // Serialize concurrent index reads so two overlapping callers never both
+    // observe `isInitialLoad = true` or interleave stale snapshots.
+    const next = this.sessionIndexRefreshChain
+      .catch(() => undefined)
+      .then(() => this.performRefreshSessionIndex());
+    this.sessionIndexRefreshChain = next;
+    return next;
+  }
+
+  private async performRefreshSessionIndex(): Promise<string[]> {
+    if (this.disposed) {
+      return [];
+    }
+    const indexPath = this.getSessionIndexPath();
+    const isInitialLoad = !this.sessionIndexInitialized;
+    const prevNames =
+      this.sessionIndexCache?.names ?? new Map<string, string>();
+    let stat: fs.Stats;
+    try {
+      stat = await fsPromises.lstat(indexPath);
+      if (this.disposed) {
+        return [];
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        this.sessionIndexInitialized = true;
+        if (this.sessionIndexCache && this.sessionIndexCache.names.size > 0) {
+          const changed = Array.from(this.sessionIndexCache.names.keys());
+          for (const id of changed) {
+            this.runtimeTitleOverrides.delete(id);
+            if (!isInitialLoad) {
+              this.pendingIndexTitleBroadcasts.add(id);
+            }
+          }
+          this.sessionIndexCache = undefined;
+          return changed;
+        }
+        this.sessionIndexCache = undefined;
+        return [];
+      }
+    } catch {
+      if (this.disposed) {
+        return [];
+      }
+      this.sessionIndexInitialized = true;
+      if (this.sessionIndexCache && this.sessionIndexCache.names.size > 0) {
+        const changed = Array.from(this.sessionIndexCache.names.keys());
+        for (const id of changed) {
+          this.runtimeTitleOverrides.delete(id);
+          if (!isInitialLoad) {
+            this.pendingIndexTitleBroadcasts.add(id);
+          }
+        }
+        this.sessionIndexCache = undefined;
+        return changed;
+      }
+      this.sessionIndexCache = undefined;
+      return [];
+    }
+
+    if (
+      this.sessionIndexCache &&
+      this.sessionIndexCache.filePath === indexPath &&
+      this.sessionIndexCache.mtimeMs === stat.mtimeMs &&
+      this.sessionIndexCache.size === stat.size
+    ) {
+      return [];
+    }
+
+    let content: string;
+    try {
+      content = await fsPromises.readFile(indexPath, "utf8");
+    } catch {
+      return [];
+    }
+    if (this.disposed) {
+      return [];
+    }
+
+    const nextNames = parseCodexSessionIndex(content);
+    this.sessionIndexCache = {
+      filePath: indexPath,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      names: nextNames,
+    };
+    this.sessionIndexInitialized = true;
+
+    const changed: string[] = [];
+    for (const [id, name] of nextNames) {
+      if (prevNames.get(id) !== name) {
+        changed.push(id);
+        const prevOverride = this.runtimeTitleOverrides.get(id);
+        this.runtimeTitleOverrides.delete(id);
+        if (!isInitialLoad && prevOverride !== name) {
+          this.pendingIndexTitleBroadcasts.add(id);
+        }
+      }
+    }
+    for (const id of prevNames.keys()) {
+      if (!nextNames.has(id)) {
+        changed.push(id);
+        this.runtimeTitleOverrides.delete(id);
+        if (!isInitialLoad) {
+          this.pendingIndexTitleBroadcasts.add(id);
+        }
+      }
+    }
+    return changed;
+  }
+
+  private getCustomTitle(nativeId: string): string | undefined {
+    return (
+      this.runtimeTitleOverrides.get(nativeId) ??
+      this.sessionIndexCache?.names.get(nativeId)
+    );
+  }
+
   private async ensureCliAvailable(): Promise<boolean> {
     if (this.cliAvailable === undefined) {
       this.cliAvailable = await this.checkCliAvailableFn();
@@ -1424,11 +1617,18 @@ export class CodexDriver implements AgentDriver {
 
     const canWrite = this.cliAvailable !== false && lock?.state !== "busy";
     const capabilities: AgentCapabilities = canWrite
-      ? { ...INTERACTIVE_CODEX_CAPABILITIES }
+      ? {
+          ...INTERACTIVE_CODEX_CAPABILITIES,
+          // Codex `thread/name/set` updates `session_index.jsonl` via app-server
+          // without needing `thread/resume`, so it works cleanly even mid-turn.
+          renameSession: true,
+        }
       : { ...READ_ONLY_CODEX_CAPABILITIES };
+    const customTitle = this.getCustomTitle(base.nativeId);
 
     return {
       ...base,
+      ...(customTitle ? { title: customTitle } : {}),
       controlMode,
       status,
       capabilities,
@@ -1545,7 +1745,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   async listSessions(limit = DEFAULT_LIST_LIMIT): Promise<UnifiedSession[]> {
-    await this.ensureCliAvailable();
+    await Promise.all([this.ensureCliAvailable(), this.refreshSessionIndex()]);
     const boundedLimit = Math.max(1, Math.min(limit, 500));
     const sessionsRoot = this.getSessionsRoot();
     const discoveredFiles = await this.collectRecentRolloutFiles(
@@ -1570,10 +1770,10 @@ export class CodexDriver implements AgentDriver {
   }
 
   async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
-    await this.ensureCliAvailable();
+    await Promise.all([this.ensureCliAvailable(), this.refreshSessionIndex()]);
     const active = this.activeTails.get(nativeId);
     if (active) {
-      await this.pollActiveTail(active, false);
+      await this.pollActiveTail(active, this.viewedNativeIds.has(nativeId));
       return this.decorateSession(active.session);
     }
 
@@ -1829,6 +2029,185 @@ export class CodexDriver implements AgentDriver {
     void this.emitSessionUpdateForThread(nativeId);
   }
 
+  async renameSession(
+    nativeId: string,
+    title: string,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    const normalized = normalizeSessionTitle(title);
+    if (!normalized) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session title cannot be empty",
+      );
+    }
+    if (normalized.length > TITLE_MAX_LENGTH) {
+      throw new AgentControlError(
+        "unsupported",
+        `Session title must be ${TITLE_MAX_LENGTH} characters or fewer`,
+      );
+    }
+
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    const prev = this.renameChains.get(nativeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.performRenameSession(nativeId, normalized));
+    this.renameChains.set(nativeId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.renameChains.get(nativeId) === run) {
+        this.renameChains.delete(nativeId);
+      }
+    }
+  }
+
+  private async performRenameSession(
+    nativeId: string,
+    title: string,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+
+    const filePath = await this.resolveFilePath(nativeId);
+    if (!filePath) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    // Reuse an in-flight runtime acquisition if `sendMessage` is already starting
+    // a client for this thread instead of spawning a duplicate app-server.
+    let existingRuntime = this.runtimes.get(nativeId);
+    if (!existingRuntime || !existingRuntime.client.isOpen) {
+      const inflight = this.pendingRuntimes.get(nativeId);
+      if (inflight) {
+        existingRuntime = await inflight.catch(() => undefined);
+      }
+    }
+
+    const codexHome = this.getCodexHome();
+    let client: CodexAppServerClient | undefined;
+    let ephemeralClient: CodexAppServerClient | undefined;
+
+    if (existingRuntime?.client.isOpen) {
+      client = existingRuntime.client;
+    } else if (this.daemonClient?.isOpen) {
+      client = this.daemonClient;
+    } else if (await this.checkDaemonSocketFn(codexHome)) {
+      client = await this.ensureDaemonClient(codexHome);
+    }
+
+    if (!client) {
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+        );
+      }
+      ephemeralClient = this.createClientFn({
+        mode: "managed",
+        codexHome,
+        codexCommand: this.codexCommand,
+      });
+      this.ephemeralRenameClients.add(ephemeralClient);
+      try {
+        await ephemeralClient.connect();
+      } catch (error) {
+        this.ephemeralRenameClients.delete(ephemeralClient);
+        ephemeralClient.close();
+        throw new AgentControlError(
+          "runtime_unavailable",
+          error instanceof Error
+            ? error.message
+            : "Failed to start codex app-server",
+        );
+      }
+      client = ephemeralClient;
+    }
+
+    // Refresh the disk baseline before calling `thread/name/set` so post-RPC
+    // comparison sees the actual pre-RPC entry for this thread.
+    await this.refreshSessionIndex();
+    const preDiskTitle = this.sessionIndexCache?.names.get(nativeId);
+
+    // Wait for `thread/name/set` to verify whether the lock is still held; only
+    // clear any previously cached `busy` state once the RPC actually succeeds.
+    try {
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+        );
+      }
+      await client.request("thread/name/set", {
+        threadId: nativeId,
+        name: title,
+      });
+      this.lockStates.delete(nativeId);
+    } catch (error) {
+      if (isActiveWriterError(error)) {
+        this.lockStates.set(nativeId, {
+          state: "busy",
+          reason: BUSY_LOCK_REASON,
+        });
+        void this.emitSessionUpdateForThread(nativeId);
+      }
+      throw this.translateRpcError(error);
+    } finally {
+      if (ephemeralClient) {
+        this.ephemeralRenameClients.delete(ephemeralClient);
+        ephemeralClient.close();
+      }
+    }
+
+    await this.refreshSessionIndex();
+    const postDiskTitle = this.sessionIndexCache?.names.get(nativeId);
+    if (postDiskTitle === title) {
+      // Disk already reflects the confirmed rename; drop any stale in-memory
+      // override from an earlier un-flushed rename (e.g. A -> B -> A).
+      this.runtimeTitleOverrides.delete(nativeId);
+    } else if (postDiskTitle === preDiskTitle) {
+      // Disk still holds the pre-RPC title (async flush hasn't landed yet);
+      // hold the confirmed RPC title in memory until disk catches up.
+      this.runtimeTitleOverrides.set(nativeId, title);
+    }
+    this.pendingIndexTitleBroadcasts.delete(nativeId);
+
+    // Build the updated session snapshot without silently polling an active
+    // tailer with `emitEvents = false` (which would consume rollout lines and
+    // hide them from connected live SSE viewers during a mid-turn rename).
+    const active = this.activeTails.get(nativeId);
+    let updated: UnifiedSession | undefined;
+    if (active) {
+      updated = this.decorateSession(active.session);
+    } else {
+      const indexed = await this.indexFileMetadata(filePath);
+      updated = indexed ? this.decorateSession(indexed.session) : undefined;
+    }
+    if (!updated) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    this.onSessionCb?.({
+      type: "session_upsert",
+      sessionId: updated.id,
+      session: updated,
+    });
+    return updated;
+  }
+
   /**
    * Stops file watchers only. Intentionally does NOT close active managed or
    * attached app-server runtimes so in-flight turns and pending approvals stay
@@ -1878,6 +2257,11 @@ export class CodexDriver implements AgentDriver {
     this.runtimes.clear();
     this.pendingRuntimes.clear();
 
+    for (const ephemeral of Array.from(this.ephemeralRenameClients)) {
+      ephemeral.close();
+    }
+    this.ephemeralRenameClients.clear();
+
     if (this.daemonClient) {
       this.daemonClient.close();
       this.daemonClient = undefined;
@@ -1886,6 +2270,10 @@ export class CodexDriver implements AgentDriver {
 
     this.pendingInteractions.clear();
     this.lockStates.clear();
+    this.runtimeTitleOverrides.clear();
+    this.pendingIndexTitleBroadcasts.clear();
+    this.sessionIndexCache = undefined;
+    this.sessionIndexInitialized = false;
   }
 
   private ensureThreadRuntime(nativeId: string): Promise<ThreadRuntimeState> {
@@ -2212,6 +2600,22 @@ export class CodexDriver implements AgentDriver {
     }
     const threadId = asString(rec.threadId);
     if (!threadId) {
+      return;
+    }
+    if (method === "thread/name/updated") {
+      // Accepted from any open Codex client (including the shared daemon for
+      // threads that are not attached in `this.runtimes`).
+      const nextName = asString(rec.threadName);
+      if (nextName !== undefined) {
+        const cleaned = truncateTitle(nextName);
+        if (cleaned) {
+          this.runtimeTitleOverrides.set(threadId, cleaned);
+        } else {
+          this.runtimeTitleOverrides.delete(threadId);
+        }
+        this.pendingIndexTitleBroadcasts.delete(threadId);
+        void this.emitSessionUpdateForThread(threadId);
+      }
       return;
     }
     const runtime = this.runtimes.get(threadId);
@@ -2595,6 +2999,7 @@ export class CodexDriver implements AgentDriver {
     }
     this.watching = true;
     this.refreshBoundedDirWatchers();
+    void this.refreshSessionIndex();
 
     this.fallbackPollTimer = setInterval(() => {
       void this.runFallbackPoll();
@@ -2915,8 +3320,10 @@ export class CodexDriver implements AgentDriver {
     const yesterday = getDateParts(yesterdayDate);
     this.watchedDayKey = `${today.year}-${today.month}-${today.day}`;
 
+    const codexHome = this.getCodexHome();
     const root = this.getSessionsRoot();
     const desiredDirs = new Set<string>([
+      codexHome,
       root,
       path.join(root, today.year),
       path.join(root, today.year, today.month),
@@ -2945,6 +3352,7 @@ export class CodexDriver implements AgentDriver {
       if (!fs.existsSync(dir)) {
         continue;
       }
+      const isHomeDir = dir === codexHome;
       const isDayDir =
         dir === path.join(root, today.year, today.month, today.day) ||
         dir === path.join(root, yesterday.year, yesterday.month, yesterday.day);
@@ -2953,12 +3361,23 @@ export class CodexDriver implements AgentDriver {
           if (!this.watching) {
             return;
           }
+          const name = typeof filename === "string" ? filename : "";
+          if (isHomeDir) {
+            if (!name || name === "session_index.jsonl") {
+              this.scheduleSessionIndexRefresh();
+            }
+            // Only rebuild directory watchers when `sessions` is specifically created
+            // (not on every empty-filename burst from history.jsonl/log writes).
+            if (name === "sessions") {
+              this.refreshBoundedDirWatchers();
+            }
+            return;
+          }
           if (!isDayDir) {
             // A new YYYY / MM / DD directory may have been created.
             this.refreshBoundedDirWatchers();
             return;
           }
-          const name = typeof filename === "string" ? filename : "";
           if (name && ROLLOUT_FILE_PATTERN.test(name)) {
             this.scheduleFileRefresh(path.join(dir, name));
           } else {
@@ -2987,6 +3406,35 @@ export class CodexDriver implements AgentDriver {
     }, this.watchDebounceMs);
     timer.unref();
     this.debounceTimers.set(filePath, timer);
+  }
+
+  private scheduleSessionIndexRefresh(): void {
+    const key = "codex:session_index";
+    const existing = this.debounceTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      this.debounceTimers.delete(key);
+      void this.handleSessionIndexChanged();
+    }, this.watchDebounceMs);
+    timer.unref();
+    this.debounceTimers.set(key, timer);
+  }
+
+  private async handleSessionIndexChanged(): Promise<void> {
+    if (!this.watching) {
+      return;
+    }
+    await this.refreshSessionIndex();
+    if (this.pendingIndexTitleBroadcasts.size === 0) {
+      return;
+    }
+    const toBroadcast = Array.from(this.pendingIndexTitleBroadcasts);
+    this.pendingIndexTitleBroadcasts.clear();
+    for (const nativeId of toBroadcast) {
+      await this.emitSessionUpdateForThread(nativeId);
+    }
   }
 
   private scheduleDirScan(dirPath: string): void {
@@ -3078,9 +3526,11 @@ export class CodexDriver implements AgentDriver {
     // Re-evaluate hot dirs across midnight rollover or if sessions/ was created lazily.
     const today = getDateParts(new Date(this.now()));
     const dayKey = `${today.year}-${today.month}-${today.day}`;
-    if (dayKey !== this.watchedDayKey || this.dirWatchers.size < 4) {
+    if (dayKey !== this.watchedDayKey || this.dirWatchers.size < 5) {
       this.refreshBoundedDirWatchers();
     }
+
+    await this.handleSessionIndexChanged();
 
     // Poll actively viewed sessions (guards against missed fs.watch events on Windows/macOS).
     for (const nativeId of this.viewedNativeIds) {

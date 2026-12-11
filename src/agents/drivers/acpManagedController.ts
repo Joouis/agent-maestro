@@ -272,6 +272,24 @@ export class AcpManagedSessionController {
     return this.runtimes.has(nativeId);
   }
 
+  hasActiveTurn(nativeId: string): boolean {
+    if (
+      this.inFlightSpawns.has(nativeId) ||
+      this.closingRuntimes.has(nativeId)
+    ) {
+      return true;
+    }
+    const rt = this.runtimes.get(nativeId);
+    if (!rt) {
+      return false;
+    }
+    return (
+      rt.turnInFlight ||
+      rt.status === "running" ||
+      this.getPendingInteractions(nativeId).length > 0
+    );
+  }
+
   getOwnedPids(): Set<number> {
     const pids = new Set<number>(this.closingPids);
     for (const rt of this.runtimes.values()) {

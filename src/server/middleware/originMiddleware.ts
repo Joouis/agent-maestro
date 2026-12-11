@@ -207,6 +207,6 @@ export function createCorsMiddleware(getAllowlist: () => string[]) {
   return cors({
     origin: (origin) =>
       isOriginAllowed(origin, getAllowlist()) ? origin : null,
-    allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   });
 }

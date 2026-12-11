@@ -19,6 +19,7 @@ import {
 } from "../../agents/types";
 import { ProxyServer } from "../../server/ProxyServer";
 import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
+import { createCorsMiddleware } from "../../server/middleware/originMiddleware";
 
 const ADMIN = "admin-key-control-0123456789";
 
@@ -44,12 +45,14 @@ function createControllableHub() {
       requestId: string;
       reply: InteractionReply;
     }>,
+    renames: [] as Array<{ nativeId: string; title: string }>,
     disposed: false,
   };
 
   let sendError: Error | undefined;
   let interruptError: Error | undefined;
   let replyError: Error | undefined;
+  let renameError: Error | undefined;
 
   const session: UnifiedSession = {
     id: "codex:demo",
@@ -68,6 +71,7 @@ function createControllableHub() {
       approveInteraction: true,
       interruptTurn: true,
       forkSession: false,
+      renameSession: true,
     },
     createdAt: "2026-12-09T00:00:00.000Z",
     updatedAt: "2026-12-09T00:01:00.000Z",
@@ -131,6 +135,14 @@ function createControllableHub() {
         pending.splice(idx, 1);
       }
     },
+    async renameSession(nativeId, title) {
+      calls.renames.push({ nativeId, title });
+      if (renameError) {
+        throw renameError;
+      }
+      session.title = title;
+      return { ...session };
+    },
     startWatching(_onSession, onEvent) {
       emitEventCb = onEvent;
     },
@@ -154,6 +166,9 @@ function createControllableHub() {
     },
     setReplyError(err: Error | undefined) {
       replyError = err;
+    },
+    setRenameError(err: Error | undefined) {
+      renameError = err;
     },
     emitEvent(ev: SessionStreamEvent) {
       emitEventCb?.("demo", ev);
@@ -429,6 +444,232 @@ suite(
       } finally {
         hub.dispose();
         assert.strictEqual(calls.disposed, true);
+      }
+    });
+
+    test("PATCH /sessions/:id validates title, requires admin auth, updates title, and maps errors", async () => {
+      const { hub, calls, setRenameError } = createControllableHub();
+      const { proxy, app } = createServer(webDir, hub);
+      proxy.setAdminApiKey(ADMIN);
+
+      try {
+        // Unauthenticated PATCH rejected with 401.
+        const unauth = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: "Renamed" }),
+          },
+        );
+        assert.strictEqual(unauth.status, 401);
+
+        const loginRes = await app.request(
+          "http://localhost:23333/api/v1/auth/session",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ apiKey: ADMIN }),
+          },
+        );
+        const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+
+        // Cross-origin PATCH with cookie rejected with 403.
+        const crossOrigin = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "https://evil.example",
+            },
+            body: JSON.stringify({ title: "Cross site" }),
+          },
+        );
+        assert.strictEqual(crossOrigin.status, 403);
+
+        // Blank title rejected with 400.
+        const blank = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ title: "  \n\t " }),
+          },
+        );
+        assert.strictEqual(blank.status, 400);
+
+        // Overlong title (> 140 chars) rejected with 400.
+        const tooLong = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ title: "a".repeat(141) }),
+          },
+        );
+        assert.strictEqual(tooLong.status, 400);
+
+        // Valid title normalizes whitespace and returns updated UnifiedSession (200).
+        const ok = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ title: "  Fix\nauth   race  " }),
+          },
+        );
+        assert.strictEqual(ok.status, 200);
+        const body = (await ok.json()) as UnifiedSession;
+        assert.strictEqual(body.title, "Fix auth race");
+        assert.deepStrictEqual(calls.renames, [
+          { nativeId: "demo", title: "Fix auth race" },
+        ]);
+
+        // Busy session maps to 409.
+        setRenameError(new AgentControlError("session_busy", "Open elsewhere"));
+        const busy = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ title: "Blocked" }),
+          },
+        );
+        assert.strictEqual(busy.status, 409);
+        setRenameError(undefined);
+
+        // Unknown session returns 404.
+        const missing = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Aunknown",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ title: "Missing" }),
+          },
+        );
+        assert.strictEqual(missing.status, 404);
+
+        // Agent driver without renameSession returns 400 unsupported.
+        const readOnlyDriver: AgentDriver = {
+          id: "antigravity",
+          async probe() {
+            return {
+              id: "antigravity",
+              displayName: "Antigravity",
+              installed: true,
+              storageReadable: true,
+              sessionCount: 1,
+              capabilities: {
+                discoverSessions: true,
+                liveTail: true,
+                sendMessage: false,
+                steerTurn: false,
+                approveInteraction: false,
+                interruptTurn: false,
+                forkSession: false,
+                renameSession: false,
+              },
+              warnings: [],
+            };
+          },
+          async listSessions() {
+            return [];
+          },
+          async getSession(nativeId) {
+            if (nativeId !== "agy-1") {
+              return undefined;
+            }
+            return {
+              id: "antigravity:agy-1",
+              agentId: "antigravity",
+              nativeId: "agy-1",
+              title: "Antigravity Chat",
+              cwd: "/workspace/demo",
+              source: "cli",
+              controlMode: "discovered",
+              status: "idle",
+              capabilities: {
+                discoverSessions: true,
+                liveTail: true,
+                sendMessage: false,
+                steerTurn: false,
+                approveInteraction: false,
+                interruptTurn: false,
+                forkSession: false,
+                renameSession: false,
+              },
+              createdAt: "2026-12-09T00:00:00.000Z",
+              updatedAt: "2026-12-09T00:01:00.000Z",
+            };
+          },
+          async getEvents() {
+            return [];
+          },
+          startWatching() {},
+          stopWatching() {},
+        };
+        hub.registerDriver(readOnlyDriver);
+        const unsupported = await app.request(
+          "http://localhost:23333/api/v1/sessions/antigravity%3Aagy-1",
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: cookie,
+              Origin: "http://localhost:23333",
+            },
+            body: JSON.stringify({ title: "Not Allowed" }),
+          },
+        );
+        assert.strictEqual(unsupported.status, 400);
+
+        // CORS preflight for an allowlisted origin includes PATCH.
+        const corsApp = new OpenAPIHono();
+        corsApp.use(createCorsMiddleware(() => ["https://podium.example"]));
+        corsApp.patch("/api/v1/sessions/:id", (c) => c.json({ ok: true }));
+        const preflight = await corsApp.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          {
+            method: "OPTIONS",
+            headers: {
+              Origin: "https://podium.example",
+              "Access-Control-Request-Method": "PATCH",
+            },
+          },
+        );
+        assert.ok(
+          preflight.headers
+            .get("access-control-allow-methods")
+            ?.includes("PATCH"),
+          `expected Access-Control-Allow-Methods to include PATCH, got: ${preflight.headers.get("access-control-allow-methods")}`,
+        );
+      } finally {
+        hub.dispose();
       }
     });
 

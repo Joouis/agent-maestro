@@ -19,6 +19,7 @@ import {
   type InteractionOutcome,
   type InteractionQuestion,
   type InteractionReply,
+  MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
@@ -31,6 +32,7 @@ import {
   type UnifiedEvent,
   type UnifiedSession,
   makeSessionId,
+  normalizeSessionTitle,
 } from "../types";
 import { defaultIsPidAlive, isCrossOsClaudeMount } from "./claudeHookConfig";
 import {
@@ -53,6 +55,7 @@ const READ_ONLY_CLAUDE_CAPABILITIES: AgentCapabilities = {
   approveInteraction: false,
   interruptTurn: false,
   forkSession: false,
+  renameSession: false,
 };
 
 const DISCOVERED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -63,6 +66,7 @@ const DISCOVERED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   approveInteraction: false,
   interruptTurn: false,
   forkSession: false,
+  renameSession: true,
 };
 
 const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -73,6 +77,7 @@ const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   approveInteraction: true,
   interruptTurn: true,
   forkSession: false,
+  renameSession: true,
 };
 
 const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -83,6 +88,7 @@ const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   approveInteraction: true,
   interruptTurn: false,
   forkSession: false,
+  renameSession: false,
 };
 
 const RUNNING_RECENCY_MS = 2 * 60 * 1000;
@@ -94,10 +100,12 @@ const DEFAULT_HOOK_HOLD_TIMEOUT_MS = 290_000;
 const HOOK_FOLLOWUP_POLL_DELAY_MS = 200;
 const MAX_PENDING_HOOK_INTERACTIONS = 32;
 const MAX_WATCHED_PROJECT_DIRS = 16;
-const MAX_TITLE_LENGTH = 140;
+const MAX_TITLE_LENGTH = MAX_SESSION_TITLE_LENGTH;
 const HEAD_SCAN_CHUNK_BYTES = 64 * 1024;
 const HEAD_SCAN_MAX_BYTES = 512 * 1024;
 const TAIL_SCAN_BYTES = 64 * 1024;
+const REVERSE_TITLE_SCAN_CHUNK_BYTES = 256 * 1024;
+const REVERSE_TITLE_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 const OWNED_SPAWN_WINDOW_MS = 2_000;
 const OWNED_SPAWN_UPPER_WINDOW_MS = 10_000;
 
@@ -1199,16 +1207,28 @@ async function scanClaudeSessionMetadata(
 
     // 2. Tail scan of the last 64 KB for latest custom-title and turn completion signal.
     const tailLen = Math.min(stat.size, TAIL_SCAN_BYTES);
+    let tailLeadingBytes: Buffer = Buffer.alloc(0);
     if (tailLen > 0) {
       const tailOffset = stat.size - tailLen;
       const tailBuf = Buffer.allocUnsafe(tailLen);
       const { bytesRead } = await handle.read(tailBuf, 0, tailLen, tailOffset);
-      const rawTail = tailBuf.toString("utf8", 0, bytesRead);
-      const tailLines = rawTail.split("\n");
-      if (tailOffset > 0 && tailLines.length > 0) {
-        // Discard leading partial line when reading mid-file.
-        tailLines.shift();
+      const tailSlice = tailBuf.subarray(0, bytesRead);
+      let scanStart = 0;
+      if (tailOffset > 0) {
+        // Keep the leading partial line as raw bytes so Step 3's reverse scan
+        // can reassemble a record straddling `stat.size - TAIL_SCAN_BYTES`
+        // without splitting UTF-8 multibyte sequences.
+        const firstNewline = tailSlice.indexOf(0x0a);
+        if (firstNewline >= 0) {
+          tailLeadingBytes = Buffer.from(tailSlice.subarray(0, firstNewline));
+          scanStart = firstNewline + 1;
+        } else {
+          tailLeadingBytes = Buffer.from(tailSlice);
+          scanStart = bytesRead;
+        }
       }
+      const rawTail = tailSlice.subarray(scanStart).toString("utf8");
+      const tailLines = rawTail.split("\n");
 
       for (let i = tailLines.length - 1; i >= 0; i--) {
         const trimmed = tailLines[i].trim();
@@ -1257,6 +1277,80 @@ async function scanClaudeSessionMetadata(
         if (tailCustomTitle && meta.lastTurnSignal !== undefined) {
           break;
         }
+      }
+    }
+
+    // 3. If the session exceeds the tail window and no custom-title was found
+    // in the tail, scan backwards in 256 KiB chunks (up to 4 MiB) using raw
+    // Buffer carries so records crossing chunk/tail boundaries or containing
+    // multibyte UTF-8 titles are decoded losslessly without unbounded I/O.
+    if (!tailCustomTitle && stat.size > TAIL_SCAN_BYTES) {
+      const scanFloor = Math.max(0, stat.size - REVERSE_TITLE_SCAN_MAX_BYTES);
+      let chunkEnd = stat.size - TAIL_SCAN_BYTES;
+      let trailingCarryBuf: Buffer = tailLeadingBytes;
+      const markerBuf = Buffer.from('"custom-title"', "utf8");
+      while (chunkEnd > scanFloor && !tailCustomTitle) {
+        const chunkStart = Math.max(
+          scanFloor,
+          chunkEnd - REVERSE_TITLE_SCAN_CHUNK_BYTES,
+        );
+        const chunkLen = chunkEnd - chunkStart;
+        const chunkBuf = Buffer.allocUnsafe(chunkLen);
+        const { bytesRead } = await handle.read(
+          chunkBuf,
+          0,
+          chunkLen,
+          chunkStart,
+        );
+        if (bytesRead <= 0) {
+          break;
+        }
+        const combined =
+          trailingCarryBuf.length > 0
+            ? Buffer.concat([chunkBuf.subarray(0, bytesRead), trailingCarryBuf])
+            : chunkBuf.subarray(0, bytesRead);
+
+        let completeStart = 0;
+        if (chunkStart > 0) {
+          const firstNl = combined.indexOf(0x0a);
+          if (firstNl >= 0) {
+            trailingCarryBuf = Buffer.from(combined.subarray(0, firstNl));
+            completeStart = firstNl + 1;
+          } else {
+            trailingCarryBuf = Buffer.from(combined);
+            completeStart = combined.length;
+          }
+        } else {
+          trailingCarryBuf = Buffer.alloc(0);
+        }
+
+        const completeBuf = combined.subarray(completeStart);
+        if (completeBuf.length > 0 && completeBuf.includes(markerBuf)) {
+          const lines = completeBuf.toString("utf8").split("\n");
+          for (let i = lines.length - 1; i >= 0; i--) {
+            const trimmed = lines[i].trim();
+            if (!trimmed || !trimmed.includes('"custom-title"')) {
+              continue;
+            }
+            try {
+              const rec = asRecord(JSON.parse(trimmed));
+              if (
+                rec &&
+                rec.isSidechain !== true &&
+                rec.type === "custom-title"
+              ) {
+                const ct = asString(rec.customTitle)?.trim();
+                if (ct) {
+                  tailCustomTitle = truncateTitle(ct);
+                  break;
+                }
+              }
+            } catch {
+              // Ignore malformed JSONL line.
+            }
+          }
+        }
+        chunkEnd = chunkStart;
       }
     }
   } finally {
@@ -1324,6 +1418,7 @@ export class ClaudeDriver implements AgentDriver {
   private readonly lastEmittedState = new Map<
     string,
     {
+      title: string;
       status: SessionStatus;
       lockState?: SessionLockState;
       controlMode: SessionControlMode;
@@ -1331,6 +1426,8 @@ export class ClaudeDriver implements AgentDriver {
     }
   >();
   private readonly crashedSessions = new Map<string, string>();
+  private readonly renameChains = new Map<string, Promise<unknown>>();
+  private readonly sendAdmissions = new Map<string, number>();
   private cliAvailable: boolean | undefined;
   private disposed = false;
 
@@ -1589,8 +1686,7 @@ export class ClaudeDriver implements AgentDriver {
     const pending = this.getPendingInteractions(base.nativeId);
     const hasHookPending =
       !runtime && this.hasPendingHookInteraction(base.nativeId);
-    const isExternallyLocked =
-      !runtime && (Boolean(externalOwner) || hasHookPending);
+    const isExternallyLocked = Boolean(externalOwner) || hasHookPending;
     const lock: LockInfo | undefined = isExternallyLocked
       ? {
           state: "busy",
@@ -1624,14 +1720,25 @@ export class ClaudeDriver implements AgentDriver {
     let capabilities: AgentCapabilities;
     if (hasHookPending) {
       capabilities = { ...ATTACHED_CLAUDE_CAPABILITIES };
-    } else if (
-      this.cliAvailable === false ||
-      crossOsMount ||
-      lock?.state === "busy"
-    ) {
+    } else if (this.cliAvailable === false || crossOsMount) {
       capabilities = { ...READ_ONLY_CLAUDE_CAPABILITIES };
     } else if (runtime) {
-      capabilities = { ...MANAGED_CLAUDE_CAPABILITIES };
+      if (lock?.state === "busy") {
+        // Keep Stop / inline approvals available if Podium's own managed child
+        // is still running or awaiting approval even when an external owner appears.
+        capabilities = {
+          ...READ_ONLY_CLAUDE_CAPABILITIES,
+          interruptTurn: runtime.status === "running",
+          approveInteraction: pending.length > 0,
+        };
+      } else {
+        capabilities = {
+          ...MANAGED_CLAUDE_CAPABILITIES,
+          renameSession: runtime.status !== "running" && pending.length === 0,
+        };
+      }
+    } else if (lock?.state === "busy") {
+      capabilities = { ...READ_ONLY_CLAUDE_CAPABILITIES };
     } else {
       capabilities = { ...DISCOVERED_CLAUDE_CAPABILITIES };
     }
@@ -1693,6 +1800,7 @@ export class ClaudeDriver implements AgentDriver {
         return;
       }
       this.lastEmittedState.set(nativeId, {
+        title: fresh.title,
         status: fresh.status,
         lockState: fresh.lockState,
         controlMode: fresh.controlMode,
@@ -1714,6 +1822,7 @@ export class ClaudeDriver implements AgentDriver {
       owners.get(nativeId),
     );
     this.lastEmittedState.set(nativeId, {
+      title: decorated.title,
       status: decorated.status,
       lockState: decorated.lockState,
       controlMode: decorated.controlMode,
@@ -1962,74 +2071,94 @@ export class ClaudeDriver implements AgentDriver {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
 
-    if (this.hasActiveOrInflightHook(nativeId)) {
-      void this.emitSessionUpdateForThread(nativeId);
-      throw new AgentControlError("session_busy", ATTACHED_LOCK_REASON);
+    // Wait for any in-flight native rename to finish appending, then mark a
+    // send admission active so a concurrent rename cannot slip in while
+    // `sendMessage` awaits runtime acquisition / external-owner checks.
+    while (this.renameChains.has(nativeId)) {
+      await this.renameChains.get(nativeId)?.catch(() => undefined);
     }
 
-    const runtime = await this.ensureSessionRuntime(nativeId);
-    if (
-      runtime.status === "running" ||
-      this.getPendingInteractions(nativeId).length > 0
-    ) {
-      throw new AgentControlError(
-        "turn_in_progress",
-        "A turn is already running; wait for completion or interrupt first",
-      );
-    }
+    this.sendAdmissions.set(
+      nativeId,
+      (this.sendAdmissions.get(nativeId) ?? 0) + 1,
+    );
+    try {
+      if (this.hasActiveOrInflightHook(nativeId)) {
+        void this.emitSessionUpdateForThread(nativeId);
+        throw new AgentControlError("session_busy", ATTACHED_LOCK_REASON);
+      }
 
-    // Re-check for external writers even when reusing a live idle managed child:
-    // if a user opened `claude --resume <id>` during the 60s idle window, tear
-    // down AM's idle child and reject with 409 session_busy instead of writing
-    // concurrently to the same JSONL transcript.
-    const owners = await this.scanExternalSessionOwners();
-    const currentRuntime = this.runtimes.get(nativeId);
-    if (currentRuntime !== runtime || !currentRuntime.client.isOpen) {
+      const runtime = await this.ensureSessionRuntime(nativeId);
+      if (
+        runtime.status === "running" ||
+        this.getPendingInteractions(nativeId).length > 0
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "A turn is already running; wait for completion or interrupt first",
+        );
+      }
+
+      // Re-check for external writers even when reusing a live idle managed child:
+      // if a user opened `claude --resume <id>` during the 60s idle window, tear
+      // down AM's idle child and reject with 409 session_busy instead of writing
+      // concurrently to the same JSONL transcript.
+      const owners = await this.scanExternalSessionOwners();
+      const currentRuntime = this.runtimes.get(nativeId);
+      if (currentRuntime !== runtime || !currentRuntime.client.isOpen) {
+        if (owners.has(nativeId)) {
+          void this.emitSessionUpdateForThread(nativeId);
+          throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+        }
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Claude Code process closed before message could be sent",
+        );
+      }
+      if (
+        currentRuntime.status === "running" ||
+        this.getPendingInteractions(nativeId).length > 0
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "A turn is already running; wait for completion or interrupt first",
+        );
+      }
       if (owners.has(nativeId)) {
+        this.clearIdleTimer(currentRuntime);
+        this.runtimes.delete(nativeId);
+        currentRuntime.client.close();
         void this.emitSessionUpdateForThread(nativeId);
         throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
       }
-      throw new AgentControlError(
-        "runtime_unavailable",
-        "Claude Code process closed before message could be sent",
-      );
-    }
-    if (
-      currentRuntime.status === "running" ||
-      this.getPendingInteractions(nativeId).length > 0
-    ) {
-      throw new AgentControlError(
-        "turn_in_progress",
-        "A turn is already running; wait for completion or interrupt first",
-      );
-    }
-    if (owners.has(nativeId)) {
-      this.clearIdleTimer(currentRuntime);
-      this.runtimes.delete(nativeId);
-      currentRuntime.client.close();
+
+      this.crashedSessions.delete(nativeId);
+      this.clearIdleTimer(runtime);
+      void this.ensureActiveTail(nativeId);
+
+      runtime.interruptRequested = false;
+      runtime.status = "running";
+      try {
+        runtime.client.sendUserMessage(text);
+      } catch (error) {
+        runtime.status = "idle";
+        this.scheduleIdleRelease(runtime);
+        throw new AgentControlError(
+          "runtime_unavailable",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+
       void this.emitSessionUpdateForThread(nativeId);
-      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+      return { action: "started" };
+    } finally {
+      const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.sendAdmissions.delete(nativeId);
+      } else {
+        this.sendAdmissions.set(nativeId, remaining);
+      }
     }
-
-    this.crashedSessions.delete(nativeId);
-    this.clearIdleTimer(runtime);
-    void this.ensureActiveTail(nativeId);
-
-    runtime.interruptRequested = false;
-    runtime.status = "running";
-    try {
-      runtime.client.sendUserMessage(text);
-    } catch (error) {
-      runtime.status = "idle";
-      this.scheduleIdleRelease(runtime);
-      throw new AgentControlError(
-        "runtime_unavailable",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-
-    void this.emitSessionUpdateForThread(nativeId);
-    return { action: "started" };
   }
 
   async interruptTurn(nativeId: string): Promise<void> {
@@ -2229,6 +2358,244 @@ export class ClaudeDriver implements AgentDriver {
     }
     this.emitInteractionResolved(nativeId, requestId, outcome);
     void this.emitSessionUpdateForThread(nativeId);
+  }
+
+  async renameSession(
+    nativeId: string,
+    title: string,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+      );
+    }
+    const normalized = normalizeSessionTitle(title);
+    if (!normalized) {
+      throw new AgentControlError(
+        "unsupported",
+        "Session title cannot be empty",
+      );
+    }
+    if (normalized.length > MAX_TITLE_LENGTH) {
+      throw new AgentControlError(
+        "unsupported",
+        `Session title must be ${MAX_TITLE_LENGTH} characters or fewer`,
+      );
+    }
+    if (this.isCrossOsMount()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if (!this.isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const prev = this.renameChains.get(nativeId) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.performRenameSession(nativeId, normalized));
+    this.renameChains.set(nativeId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.renameChains.get(nativeId) === run) {
+        this.renameChains.delete(nativeId);
+      }
+    }
+  }
+
+  private assertSafeForRename(nativeId: string): void {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+      );
+    }
+    if (this.hasActiveOrInflightHook(nativeId)) {
+      void this.emitSessionUpdateForThread(nativeId);
+      throw new AgentControlError("session_busy", ATTACHED_LOCK_REASON);
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (
+      runtime &&
+      (runtime.status === "running" ||
+        this.getPendingInteractions(nativeId).length > 0)
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot rename while a turn is running; wait for completion first",
+      );
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.spawningRuntimes.has(nativeId) ||
+      this.pendingRuntimes.has(nativeId)
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot rename while Claude Code is starting a turn",
+      );
+    }
+  }
+
+  private async performRenameSession(
+    nativeId: string,
+    title: string,
+  ): Promise<UnifiedSession> {
+    this.assertSafeForRename(nativeId);
+
+    const filePath = await this.resolveFilePath(nativeId);
+    if (!filePath) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    this.assertSafeForRename(nativeId);
+
+    const owners = await this.scanExternalSessionOwners();
+    if (owners.has(nativeId)) {
+      void this.emitSessionUpdateForThread(nativeId);
+      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+
+    if (!(await this.isRegularFileWithinProjectsRoot(filePath))) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    // Re-check runtime/hook state after all async awaits before opening/appending.
+    this.assertSafeForRename(nativeId);
+
+    const record = `${JSON.stringify({
+      type: "custom-title",
+      customTitle: title,
+      sessionId: nativeId,
+    })}\n`;
+
+    const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+
+    // Inspect the last byte via a read-only handle first, then open with O_APPEND
+    // so kernel-atomic append never overwrites bytes appended concurrently.
+    let prefix = "";
+    let expectedIno: number;
+    let expectedDev: number;
+    let readHandle: fsPromises.FileHandle;
+    try {
+      readHandle = await fsPromises.open(
+        filePath,
+        fs.constants.O_RDONLY | noFollow,
+      );
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ELOOP" || code === "ENOENT") {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw error;
+    }
+    try {
+      const rStat = await readHandle.stat();
+      if (!rStat.isFile()) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      expectedIno = rStat.ino;
+      expectedDev = rStat.dev;
+      if (rStat.size > 0) {
+        const lastByte = Buffer.allocUnsafe(1);
+        const { bytesRead } = await readHandle.read(
+          lastByte,
+          0,
+          1,
+          rStat.size - 1,
+        );
+        if (bytesRead === 1 && lastByte[0] !== 0x0a) {
+          prefix = "\n";
+        }
+      }
+    } finally {
+      await readHandle.close();
+    }
+
+    // Verify parent directories did not swap to symlinks and check file identity
+    // on the append handle before writing.
+    if (!(await this.isRegularFileWithinProjectsRoot(filePath))) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    this.assertSafeForRename(nativeId);
+
+    let appendHandle: fsPromises.FileHandle;
+    try {
+      appendHandle = await fsPromises.open(
+        filePath,
+        fs.constants.O_WRONLY | fs.constants.O_APPEND | noFollow,
+      );
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ELOOP" || code === "ENOENT") {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw error;
+    }
+    try {
+      const wStat = await appendHandle.stat();
+      if (
+        !wStat.isFile() ||
+        wStat.ino !== expectedIno ||
+        wStat.dev !== expectedDev
+      ) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      const payload = Buffer.from(`${prefix}${record}`, "utf8");
+      let offset = 0;
+      while (offset < payload.length) {
+        const { bytesWritten } = await appendHandle.write(
+          payload,
+          offset,
+          payload.length - offset,
+        );
+        if (bytesWritten <= 0) {
+          throw new Error("Short write while appending custom-title record");
+        }
+        offset += bytesWritten;
+      }
+    } finally {
+      await appendHandle.close();
+    }
+
+    this.metaCache.delete(filePath);
+    const active = this.activeTails.get(nativeId);
+    if (active) {
+      await this.pollActiveTail(active, false);
+    }
+    const updated = await this.getSession(nativeId);
+    if (!updated) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const prevEmitted = this.lastEmittedState.get(nativeId);
+    const pendingCount = updated.pendingInteractions?.length ?? 0;
+    if (
+      !prevEmitted ||
+      prevEmitted.title !== updated.title ||
+      prevEmitted.status !== updated.status ||
+      prevEmitted.lockState !== updated.lockState ||
+      prevEmitted.controlMode !== updated.controlMode ||
+      prevEmitted.pendingCount !== pendingCount
+    ) {
+      this.lastEmittedState.set(nativeId, {
+        title: updated.title,
+        status: updated.status,
+        lockState: updated.lockState,
+        controlMode: updated.controlMode,
+        pendingCount,
+      });
+      this.onSessionCb?.({
+        type: "session_upsert",
+        sessionId: updated.id,
+        session: updated,
+      });
+    }
+    return updated;
   }
 
   private buildValidatedQuestionAnswers(
@@ -3996,6 +4363,7 @@ export class ClaudeDriver implements AgentDriver {
           if (
             emitBatch ||
             !prevEmitted ||
+            prevEmitted.title !== decorated.title ||
             prevEmitted.status !== decorated.status ||
             prevEmitted.lockState !== decorated.lockState ||
             prevEmitted.controlMode !== decorated.controlMode ||
@@ -4003,6 +4371,7 @@ export class ClaudeDriver implements AgentDriver {
             prevSession.title !== nextSession.title
           ) {
             this.lastEmittedState.set(state.nativeId, {
+              title: decorated.title,
               status: decorated.status,
               lockState: decorated.lockState,
               controlMode: decorated.controlMode,
@@ -4162,6 +4531,7 @@ export class ClaudeDriver implements AgentDriver {
       owners.get(indexed.nativeId),
     );
     this.lastEmittedState.set(indexed.nativeId, {
+      title: decorated.title,
       status: decorated.status,
       lockState: decorated.lockState,
       controlMode: decorated.controlMode,
@@ -4251,12 +4621,14 @@ export class ClaudeDriver implements AgentDriver {
           prev.mtimeMs !== indexed.mtimeMs ||
           prev.size !== indexed.size ||
           !prevEmitted ||
+          prevEmitted.title !== decorated.title ||
           prevEmitted.status !== decorated.status ||
           prevEmitted.lockState !== decorated.lockState ||
           prevEmitted.controlMode !== decorated.controlMode ||
           prevEmitted.pendingCount !== pendingCount
         ) {
           this.lastEmittedState.set(indexed.nativeId, {
+            title: decorated.title,
             status: decorated.status,
             lockState: decorated.lockState,
             controlMode: decorated.controlMode,
