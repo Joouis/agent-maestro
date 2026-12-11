@@ -9,6 +9,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { UnifiedEvent } from "../types";
+import { __setMermaidRendererForTests } from "../utils/mermaidLoader";
 import {
   type TranscriptBlock,
   TranscriptBlockView,
@@ -38,6 +39,7 @@ function restoreProperty(
 
 afterEach(() => {
   cleanup();
+  __setMermaidRendererForTests(null);
   vi.restoreAllMocks();
   vi.useRealTimers();
   restoreProperty(navigator, "clipboard", originalClipboardDesc);
@@ -664,5 +666,184 @@ describe("TranscriptBlockView", () => {
     });
     expect(screen.getByText("Failed to copy to clipboard")).toBeTruthy();
     expect(document.body.querySelector(":scope > textarea")).toBeNull();
+  });
+
+  it("renders DiffView lazily on tool expand with Diff/Raw toggle, output summary, error output, and streaming updates", () => {
+    const initialEvents: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 11, 10, 0),
+        turnId: "t1",
+        type: "tool_call",
+        callId: "edit-1",
+        name: "Edit",
+        kind: "file_edit",
+        summary: "Edit src/app.ts",
+        input: {
+          file_path: "src/app.ts",
+          old_string: "const a = 1;",
+          new_string: "const a = 2;",
+        },
+        status: "running",
+      },
+    ];
+
+    const blocks1 = buildTranscriptBlocks(initialEvents, true);
+    const { rerender } = render(<TranscriptBlockView block={blocks1[0]} />);
+
+    // Collapsed tool step does NOT mount DiffView lazily.
+    expect(screen.queryByTestId("diff-view")).toBeNull();
+
+    // Expand tool step -> mounts DiffView + Diff/Raw toggle.
+    fireEvent.click(screen.getByRole("button", { name: /Edit src\/app\.ts/i }));
+    expect(screen.getByTestId("diff-view")).toBeTruthy();
+    expect(screen.getByTestId("tool-diff-toggle")).toBeTruthy();
+    expect(screen.getByTestId("diff-view").textContent).toContain(
+      "const a = 2;",
+    );
+
+    // Streaming tool_call update + tool_result while turn is still active updates
+    // the already-expanded row immutably without collapsing the WorkLogCard.
+    const completedEvents: UnifiedEvent[] = [
+      ...initialEvents,
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 11, 10, 0, 1),
+        turnId: "t1",
+        type: "tool_call",
+        callId: "edit-1",
+        name: "Edit",
+        kind: "file_edit",
+        summary: "Edit src/app.ts",
+        input: {
+          file_path: "src/app.ts",
+          old_string: "const a = 1;",
+          new_string: "const a = 3;",
+        },
+        status: "running",
+      },
+      {
+        seq: 3,
+        ts: localIso(2026, 12, 11, 10, 0, 2),
+        turnId: "t1",
+        type: "tool_result",
+        callId: "edit-1",
+        output: "Updated src/app.ts successfully\nExtra line",
+      },
+    ];
+    const blocks2 = buildTranscriptBlocks(completedEvents, true);
+    rerender(<TranscriptBlockView block={blocks2[0]} />);
+    expect(screen.getByTestId("diff-view").textContent).toContain(
+      "const a = 3;",
+    );
+    expect(screen.getByTestId("tool-diff-output-summary").textContent).toBe(
+      "Updated src/app.ts successfully",
+    );
+
+    // Toggle to Raw shows original JSON input + full Output.
+    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+    expect(screen.queryByTestId("diff-view")).toBeNull();
+    expect(screen.getByText(/Extra line/)).toBeTruthy();
+
+    // Toggle back to Diff and verify error output stays visible prominently.
+    fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+    const errorEvents: UnifiedEvent[] = [
+      ...initialEvents,
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 11, 10, 0, 1),
+        turnId: "t1",
+        type: "tool_result",
+        callId: "edit-1",
+        isError: true,
+        output: "Error: patch context mismatch",
+      },
+    ];
+    const blocks3 = buildTranscriptBlocks(errorEvents, true);
+    rerender(<TranscriptBlockView block={blocks3[0]} />);
+    expect(screen.getByTestId("diff-view")).toBeTruthy();
+    expect(screen.getByText("Error output")).toBeTruthy();
+    expect(screen.getByText("Error: patch context mismatch")).toBeTruthy();
+  });
+
+  it("dispatches Markdown fenced diff/mermaid blocks while keeping normal fences and inline code untouched", async () => {
+    const validSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60" width="120" height="60"><rect width="120" height="60" fill="#fff"/></svg>';
+    const renderer = vi.fn(() => validSvg);
+    __setMermaidRendererForTests(renderer);
+
+    let blobCounter = 0;
+    const createUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockImplementation(() => `blob:http://127.0.0.1/t-${++blobCounter}`);
+    const revokeUrlSpy = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => undefined);
+
+    const markdown = [
+      "Inline `mermaid` and `diff` stay inline.",
+      "",
+      "```diff",
+      "--- a/demo.ts",
+      "+++ b/demo.ts",
+      "@@ -1,1 +1,1 @@",
+      "-oldLine()",
+      "+newLine()",
+      "```",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  A --> B",
+      "```",
+      "",
+      "```ts",
+      "const untouched = 42;",
+      "```",
+    ].join("\n");
+
+    const { container, rerender } = render(
+      <TranscriptBlockView
+        block={{
+          kind: "assistant_final",
+          seq: 10,
+          ts: localIso(2026, 12, 11, 10, 5),
+          id: "a-rich",
+          text: markdown,
+        }}
+        resolvedTheme="light"
+      />,
+    );
+
+    expect(screen.getByTestId("diff-view")).toBeTruthy();
+    expect(screen.getByTestId("mermaid-block")).toBeTruthy();
+    await screen.findByTestId("mermaid-svg-container");
+    expect(container.querySelector("code.language-ts")?.textContent).toContain(
+      "const untouched = 42;",
+    );
+    expect(screen.getAllByTestId("diff-view")).toHaveLength(1);
+    expect(screen.getAllByTestId("mermaid-block")).toHaveLength(1);
+
+    // Re-rendering with unchanged Mermaid source & theme must NOT remount MermaidBlock
+    // or trigger a redundant renderer call (validates module-level MARKDOWN_COMPONENTS).
+    expect(renderer).toHaveBeenCalledTimes(1);
+    rerender(
+      <TranscriptBlockView
+        block={{
+          kind: "assistant_final",
+          seq: 10,
+          ts: localIso(2026, 12, 11, 10, 5),
+          id: "a-rich",
+          text: `${markdown}\n\nTrailing paragraph added.`,
+        }}
+        resolvedTheme="light"
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Trailing paragraph added.")).toBeTruthy();
+    });
+    expect(renderer).toHaveBeenCalledTimes(1);
+
+    createUrlSpy.mockRestore();
+    revokeUrlSpy.mockRestore();
   });
 });

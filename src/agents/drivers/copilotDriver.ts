@@ -622,7 +622,8 @@ export function classifyCopilotToolKind(
     lower === "create" ||
     lower === "write_file" ||
     lower === "apply_patch" ||
-    lower === "replace_string_in_file"
+    lower === "replace_string_in_file" ||
+    lower === "str_replace_editor"
   ) {
     return "file_edit";
   }

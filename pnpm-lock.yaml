@@ -95,6 +95,9 @@ importers:
 
   web:
     dependencies:
+      beautiful-mermaid:
+        specifier: ^1.1.3
+        version: 1.1.3
       lucide-react:
         specifier: ^1.89.0
         version: 1.89.0(@types/react@19.3.3)(react@19.3.1)
@@ -2393,6 +2396,12 @@ packages:
         integrity: sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA==,
       }
 
+  beautiful-mermaid@1.1.3:
+    resolution:
+      {
+        integrity: sha512-TItrtrAyHp1vwFfFVYauWGrquouk/6SS21Aq3RsxindSYZODcN4xYrPZD6BiZRU+o5mKJzDPz9MUSMvELdylyg==,
+      }
+
   bignumber.js@9.3.1:
     resolution:
       {
@@ -2899,6 +2908,12 @@ packages:
         integrity: sha512-ofkXJtn7z0urokN62DI3SBo/5xAtF0rR7tn+S/bSYV79Ka8pTajIIl+fFQ1q88DQEImymmo97M4azY3WX/nUdg==,
       }
     engines: { node: ">=4" }
+
+  elkjs@0.11.1:
+    resolution:
+      {
+        integrity: sha512-zxxR9k+rx5ktMwT/FwyLdPCrq7xN6e4VGGHH8hA01vVYKjTFik7nHOxBnAYtrgYUB1RpAiLvA1/U2YraWxyKKg==,
+      }
 
   emoji-regex@10.4.0:
     resolution:
@@ -7657,6 +7672,11 @@ snapshots:
 
   base64-js@1.5.1: {}
 
+  beautiful-mermaid@1.1.3:
+    dependencies:
+      elkjs: 0.11.1
+      entities: 7.0.1
+
   bignumber.js@9.3.1: {}
 
   binaryextensions@6.11.0:
@@ -7937,6 +7957,8 @@ snapshots:
   editions@6.21.0:
     dependencies:
       version-range: 4.14.0
+
+  elkjs@0.11.1: {}
 
   emoji-regex@10.4.0: {}
 

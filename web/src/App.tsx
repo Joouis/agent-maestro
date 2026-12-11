@@ -114,7 +114,7 @@ function mergeEventsBySeq(
 }
 
 export function App() {
-  const { theme, cycleTheme } = useTheme();
+  const { theme, resolvedTheme, cycleTheme } = useTheme();
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [sessions, setSessions] = useState<UnifiedSession[]>([]);
@@ -845,7 +845,11 @@ export function App() {
       ) {
         return;
       }
-      if (doctorModalOpen || remoteModalOpen) {
+      if (
+        doctorModalOpen ||
+        remoteModalOpen ||
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -1531,6 +1535,7 @@ export function App() {
               connectionState={selectedSessionId ? sessionConn : globalConn}
               globalConnectionState={globalConn}
               podiumSettings={podiumSettings}
+              resolvedTheme={resolvedTheme}
               onStartNewChat={handleStartNewChat}
               onRestoreOptimisticToDraft={handleRestoreOptimisticToDraft}
               onBackMobile={handleBackMobile}

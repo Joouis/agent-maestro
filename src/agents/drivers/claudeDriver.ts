@@ -608,7 +608,12 @@ function classifyClaudeTool(
     };
   }
 
-  if (lower === "edit" || lower === "write" || lower === "notebookedit") {
+  if (
+    lower === "edit" ||
+    lower === "multiedit" ||
+    lower === "write" ||
+    lower === "notebookedit"
+  ) {
     const filePath =
       asString(rec?.file_path) ??
       asString(rec?.notebook_path) ??
@@ -718,7 +723,12 @@ export function inferDiscoveredClaudeStatus(
 
 function classifyApprovalKind(toolName: string): InteractionKind {
   const lower = toolName.toLowerCase();
-  if (lower === "edit" || lower === "write" || lower === "notebookedit") {
+  if (
+    lower === "edit" ||
+    lower === "multiedit" ||
+    lower === "write" ||
+    lower === "notebookedit"
+  ) {
     return "file_change_approval";
   }
   return "command_approval";
@@ -745,7 +755,12 @@ function extractApprovalDetails(
     };
   }
 
-  if (lower === "edit" || lower === "write" || lower === "notebookedit") {
+  if (
+    lower === "edit" ||
+    lower === "multiedit" ||
+    lower === "write" ||
+    lower === "notebookedit"
+  ) {
     const filePath =
       asString(input.file_path) ??
       asString(input.notebook_path) ??

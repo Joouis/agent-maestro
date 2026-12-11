@@ -375,17 +375,75 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     const spa = await app.request("/podium");
     assert.strictEqual(spa.status, 200);
     assert.match(await spa.text(), /Podium SPA/);
+    const spaCsp = spa.headers.get("content-security-policy") ?? "";
+    assert.match(spaCsp, /default-src 'self'/);
+    assert.match(spaCsp, /script-src 'self'/);
+    assert.ok(
+      !spaCsp.includes("'unsafe-inline'") ||
+        !/script-src[^;]*'unsafe-inline'/.test(spaCsp),
+    );
+    assert.match(spaCsp, /img-src 'self' data: blob:/);
+    assert.match(spaCsp, /object-src 'none'/);
+    assert.strictEqual(spa.headers.get("x-content-type-options"), "nosniff");
 
     const deep = await app.request("/podium/sessions/codex:demo");
     assert.strictEqual(deep.status, 200);
     assert.match(await deep.text(), /Podium SPA/);
+    assert.strictEqual(
+      deep.headers.get("content-security-policy"),
+      spaCsp,
+      "SPA deep-link fallback must emit identical CSP",
+    );
+    assert.strictEqual(deep.headers.get("x-content-type-options"), "nosniff");
+
+    // Static top-level script like theme-init.js serves JS with no-cache when present
+    // and returns 404 (not 200 text/html SPA fallback) when missing.
+    const missingThemeInit = await app.request("/podium/theme-init.js");
+    assert.strictEqual(missingThemeInit.status, 404);
+    assert.strictEqual(
+      missingThemeInit.headers.get("x-content-type-options"),
+      "nosniff",
+    );
+
+    await fs.writeFile(
+      path.join(webDir, "theme-init.js"),
+      "/* theme boot */",
+      "utf8",
+    );
+    const themeInit = await app.request("/podium/theme-init.js");
+    assert.strictEqual(themeInit.status, 200);
+    assert.match(
+      themeInit.headers.get("content-type") ?? "",
+      /^application\/javascript/,
+    );
+    assert.strictEqual(themeInit.headers.get("cache-control"), "no-cache");
+    assert.strictEqual(
+      themeInit.headers.get("x-content-type-options"),
+      "nosniff",
+    );
 
     const asset = await app.request("/podium/assets/app.js");
     assert.strictEqual(asset.status, 200);
     assert.match(asset.headers.get("cache-control") ?? "", /immutable/);
+    assert.strictEqual(asset.headers.get("x-content-type-options"), "nosniff");
 
     const missingAsset = await app.request("/podium/assets/missing.js");
     assert.strictEqual(missingAsset.status, 404);
+
+    // Missing dist/web build emits 503 HTML with the same CSP and nosniff headers.
+    const { app: missingUiApp } = createServer(
+      path.join(webDir, "nonexistent"),
+    );
+    const unavailable = await missingUiApp.request("/podium");
+    assert.strictEqual(unavailable.status, 503);
+    assert.strictEqual(
+      unavailable.headers.get("content-security-policy"),
+      spaCsp,
+    );
+    assert.strictEqual(
+      unavailable.headers.get("x-content-type-options"),
+      "nosniff",
+    );
   });
 
   test("SSE session stream skips compression and streams initial + live events", async () => {

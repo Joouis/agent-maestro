@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { formatAgentSourceBadge } from "../agentMeta";
 import { ApiError } from "../api";
+import type { ResolvedTheme } from "../theme";
 import {
   type ConnectionState,
   type InteractionReply,
@@ -44,6 +45,7 @@ interface TranscriptPaneProps {
   connectionState: ConnectionState;
   globalConnectionState: ConnectionState;
   podiumSettings: PodiumSettings | null;
+  resolvedTheme?: ResolvedTheme;
   onStartNewChat?: () => void;
   onRestoreOptimisticToDraft?: () => void;
   onBackMobile: () => void;
@@ -111,6 +113,7 @@ export function TranscriptPane({
   connectionState,
   globalConnectionState,
   podiumSettings,
+  resolvedTheme = "light",
   onStartNewChat,
   onRestoreOptimisticToDraft,
   onBackMobile,
@@ -810,7 +813,7 @@ export function TranscriptPane({
                   : "Waiting for messages in this session..."}
               </div>
             ) : (
-              blocks.map((block) => (
+              blocks.map((block, index) => (
                 <TranscriptBlockView
                   key={
                     block.kind === "work_log"
@@ -819,6 +822,10 @@ export function TranscriptPane({
                   }
                   block={block}
                   now={todayDate}
+                  resolvedTheme={resolvedTheme}
+                  isStreaming={
+                    session.status === "running" && index === blocks.length - 1
+                  }
                 />
               ))
             )}

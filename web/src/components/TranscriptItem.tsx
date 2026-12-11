@@ -18,11 +18,14 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { useEffect, useMemo, useRef, useState } from "react";
 
+import type { ResolvedTheme } from "../theme";
 import type { ToolKind, UnifiedEvent } from "../types";
+import { copyTextToClipboard } from "../utils/clipboard";
+import { extractToolStepDiff } from "../utils/diff";
+import { DiffView } from "./DiffView";
+import { MarkdownContent } from "./MarkdownContent";
 
 export interface PairedToolStep {
   kind: "tool";
@@ -121,45 +124,6 @@ function formatDividerTimestamp(d: Date, now: Date): string {
   return formatFullShortTimestamp(d);
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall back to execCommand below (e.g. non-secure LAN HTTP origin).
-    }
-  }
-  const previousFocus =
-    document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.setAttribute("aria-hidden", "true");
-  textarea.tabIndex = -1;
-  textarea.style.position = "fixed";
-  textarea.style.top = "0";
-  textarea.style.left = "0";
-  textarea.style.width = "1px";
-  textarea.style.height = "1px";
-  textarea.style.opacity = "0";
-  textarea.style.pointerEvents = "none";
-  document.body.appendChild(textarea);
-  try {
-    textarea.focus({ preventScroll: true });
-    textarea.select();
-    textarea.setSelectionRange(0, text.length);
-    return document.execCommand("copy");
-  } catch {
-    return false;
-  } finally {
-    textarea.remove();
-    previousFocus?.focus?.({ preventScroll: true });
-  }
-}
-
 /**
  * Groups raw normalized events into clean conversation blocks:
  * - User prompts
@@ -175,7 +139,10 @@ export function buildTranscriptBlocks(
   sessionRunning = false,
 ): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
-  const toolByCallId = new Map<string, PairedToolStep>();
+  const toolLocationByCallId = new Map<
+    string,
+    { log: WorkLogBlock; stepIndex: number }
+  >();
   let currentWorkLog: WorkLogBlock | null = null;
 
   const ensureWorkLog = (seq: number, turnId?: string): WorkLogBlock => {
@@ -342,16 +309,19 @@ export function buildTranscriptBlocks(
       }
 
       case "tool_call": {
-        const existing = toolByCallId.get(event.callId);
-        if (existing) {
-          existing.status = event.status;
-          existing.toolKind = event.kind ?? existing.toolKind;
-          if (event.summary) {
-            existing.summary = event.summary;
-          }
-          if (event.input !== undefined) {
-            existing.input = event.input;
-          }
+        const existingLoc = toolLocationByCallId.get(event.callId);
+        if (existingLoc) {
+          const prev = existingLoc.log.steps[
+            existingLoc.stepIndex
+          ] as PairedToolStep;
+          const updated: PairedToolStep = {
+            ...prev,
+            status: event.status,
+            toolKind: event.kind ?? prev.toolKind,
+            ...(event.summary ? { summary: event.summary } : {}),
+            ...(event.input !== undefined ? { input: event.input } : {}),
+          };
+          existingLoc.log.steps[existingLoc.stepIndex] = updated;
           break;
         }
         const log = ensureWorkLog(event.seq, event.turnId);
@@ -366,18 +336,26 @@ export function buildTranscriptBlocks(
           input: event.input,
           status: event.status,
         };
-        toolByCallId.set(event.callId, step);
+        const stepIndex = log.steps.length;
         log.steps.push(step);
+        toolLocationByCallId.set(event.callId, { log, stepIndex });
         break;
       }
 
       case "tool_result": {
-        const existing = toolByCallId.get(event.callId);
-        if (existing) {
-          existing.output = event.output;
-          existing.exitCode = event.exitCode;
-          existing.isError = event.isError;
-          existing.status = event.isError ? "error" : "done";
+        const existingLoc = toolLocationByCallId.get(event.callId);
+        if (existingLoc) {
+          const prev = existingLoc.log.steps[
+            existingLoc.stepIndex
+          ] as PairedToolStep;
+          const updated: PairedToolStep = {
+            ...prev,
+            output: event.output,
+            exitCode: event.exitCode,
+            isError: event.isError,
+            status: event.isError ? "error" : "done",
+          };
+          existingLoc.log.steps[existingLoc.stepIndex] = updated;
         } else {
           const log = ensureWorkLog(event.seq, event.turnId);
           const orphan: PairedToolStep = {
@@ -392,8 +370,9 @@ export function buildTranscriptBlocks(
             exitCode: event.exitCode,
             isError: event.isError,
           };
-          toolByCallId.set(event.callId, orphan);
+          const stepIndex = log.steps.length;
           log.steps.push(orphan);
+          toolLocationByCallId.set(event.callId, { log, stepIndex });
         }
         break;
       }
@@ -583,6 +562,139 @@ function summarizeWorkLog(steps: WorkStep[]): string {
   return breakdown.length > 0 ? `${header} · ${breakdown.join(", ")}` : header;
 }
 
+function extractFirstNonBlankLine(text: string | undefined): string {
+  if (!text) {
+    return "";
+  }
+  let start = 0;
+  const len = text.length;
+  while (start < len) {
+    let end = text.indexOf("\n", start);
+    if (end === -1) {
+      end = len;
+    }
+    const trimmed = text.slice(start, end).trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+    start = end + 1;
+  }
+  return "";
+}
+
+function ToolStepDetails({ step }: { step: PairedToolStep }) {
+  const [viewMode, setViewMode] = useState<"diff" | "raw">("diff");
+  const parsedDiff = useMemo(
+    () =>
+      extractToolStepDiff({
+        name: step.name,
+        toolKind: step.toolKind,
+        input: step.input,
+        output: step.output,
+      }),
+    [step.name, step.toolKind, step.input, step.output],
+  );
+
+  const showDiffView = parsedDiff !== null && viewMode === "diff";
+  const isErrorOutput = Boolean(step.isError || step.status === "error");
+  const outputFirstLine = useMemo(
+    () =>
+      showDiffView && !isErrorOutput
+        ? extractFirstNonBlankLine(step.output)
+        : "",
+    [showDiffView, isErrorOutput, step.output],
+  );
+
+  return (
+    <div className="space-y-2 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800">
+      {parsedDiff !== null && (
+        <div className="flex items-center justify-between gap-2">
+          <div
+            data-testid="tool-diff-toggle"
+            role="group"
+            aria-label="Tool details view"
+            className="inline-flex rounded-md border border-slate-200 bg-slate-100/80 p-0.5 text-[10px] font-medium dark:border-slate-700 dark:bg-slate-800/80"
+          >
+            <button
+              type="button"
+              aria-pressed={viewMode === "diff"}
+              onClick={() => setViewMode("diff")}
+              className={`rounded px-2 py-0.5 transition ${
+                viewMode === "diff"
+                  ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-slate-100"
+                  : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+              }`}
+            >
+              Diff
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === "raw"}
+              onClick={() => setViewMode("raw")}
+              className={`rounded px-2 py-0.5 transition ${
+                viewMode === "raw"
+                  ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-slate-100"
+                  : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+              }`}
+            >
+              Raw
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showDiffView ? (
+        <>
+          <DiffView diff={parsedDiff} hasRawToggle={true} />
+          {step.output !== undefined &&
+            step.output !== "" &&
+            (step.isError || step.status === "error" ? (
+              <div>
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-red-600 dark:text-red-400">
+                  Error output
+                </div>
+                <pre className="max-h-72 overflow-auto rounded-md border border-red-200 bg-red-950/90 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-red-100 dark:border-red-900/70">
+                  {step.output}
+                </pre>
+              </div>
+            ) : outputFirstLine ? (
+              <div
+                data-testid="tool-diff-output-summary"
+                title={step.output}
+                className="truncate rounded-md bg-slate-50 px-2 py-1 font-mono text-[10px] text-slate-500 dark:bg-slate-900/70 dark:text-slate-400"
+              >
+                {outputFirstLine}
+              </div>
+            ) : null)}
+        </>
+      ) : (
+        <>
+          {step.input !== undefined && (
+            <div>
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Input
+              </div>
+              <pre className="max-h-48 overflow-auto rounded-md bg-slate-900 p-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
+                {formatPrettyInput(step.input)}
+              </pre>
+            </div>
+          )}
+          {step.output !== undefined && step.output !== "" && (
+            <div>
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Output
+              </div>
+              <pre className="max-h-72 overflow-auto rounded-md bg-slate-900 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
+                {step.output}
+              </pre>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function ToolStepRow({ step }: { step: PairedToolStep }) {
   const [open, setOpen] = useState(false);
   const meta = TOOL_KIND_META[step.toolKind] ?? TOOL_KIND_META.other;
@@ -643,30 +755,7 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
         </span>
       </button>
 
-      {open && hasDetails && (
-        <div className="space-y-2 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800">
-          {step.input !== undefined && (
-            <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Input
-              </div>
-              <pre className="max-h-48 overflow-auto rounded-md bg-slate-900 p-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
-                {formatPrettyInput(step.input)}
-              </pre>
-            </div>
-          )}
-          {step.output !== undefined && step.output !== "" && (
-            <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Output
-              </div>
-              <pre className="max-h-72 overflow-auto rounded-md bg-slate-900 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
-                {step.output}
-              </pre>
-            </div>
-          )}
-        </div>
-      )}
+      {open && hasDetails && <ToolStepDetails step={step} />}
     </div>
   );
 }
@@ -894,9 +983,13 @@ function MessageActionBar({
 export function TranscriptBlockView({
   block,
   now = new Date(),
+  resolvedTheme = "light",
+  isStreaming = false,
 }: {
   block: TranscriptBlock;
   now?: Date;
+  resolvedTheme?: ResolvedTheme;
+  isStreaming?: boolean;
 }) {
   switch (block.kind) {
     case "user_message": {
@@ -938,7 +1031,11 @@ export function TranscriptBlockView({
       return (
         <div className="group px-1 py-0.5">
           <div className="podium-markdown text-slate-800 dark:text-slate-100">
-            <Markdown remarkPlugins={[remarkGfm]}>{block.text}</Markdown>
+            <MarkdownContent
+              text={block.text}
+              resolvedTheme={resolvedTheme}
+              isStreaming={isStreaming}
+            />
           </div>
           <MessageActionBar text={block.text} ts={block.ts} align="left" />
         </div>

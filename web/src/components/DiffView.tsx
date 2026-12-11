@@ -1,0 +1,374 @@
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileCode2,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+import { copyTextToClipboard } from "../utils/clipboard";
+import {
+  type DiffFile,
+  type DiffFileStatus,
+  type ParsedDiff,
+  formatParsedDiffForCopy,
+} from "../utils/diff";
+
+const LARGE_DIFF_THRESHOLD = 120;
+const LARGE_DIFF_PREVIEW_LINES = 80;
+const AUTO_EXPAND_MAX_FILES = 3;
+
+const STATUS_BADGE: Record<
+  DiffFileStatus,
+  { label: string; className: string }
+> = {
+  added: {
+    label: "Added",
+    className:
+      "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300",
+  },
+  modified: {
+    label: "Modified",
+    className:
+      "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300",
+  },
+  deleted: {
+    label: "Deleted",
+    className: "bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300",
+  },
+  renamed: {
+    label: "Renamed",
+    className:
+      "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300",
+  },
+  write: {
+    label: "Write",
+    className: "bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300",
+  },
+  append: {
+    label: "Append",
+    className:
+      "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300",
+  },
+  cell_edit: {
+    label: "Cell edit",
+    className:
+      "bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300",
+  },
+};
+
+function DiffFileSection({
+  file,
+  defaultOpen,
+  copyText,
+  showCopy,
+  hasRawToggle,
+}: {
+  file: DiffFile;
+  defaultOpen: boolean;
+  copyText?: string;
+  showCopy: boolean;
+  hasRawToggle: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [expandedAll, setExpandedAll] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
+    "idle",
+  );
+  const mountedRef = useRef(true);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    const text =
+      copyText ??
+      formatParsedDiffForCopy({
+        files: [file],
+        totalAdditions: file.additions,
+        totalDeletions: file.deletions,
+        hasExactTotalStats: file.hasExactDiffStats,
+      });
+    const ok = await copyTextToClipboard(text);
+    if (!mountedRef.current) {
+      return;
+    }
+    setCopyState(ok ? "copied" : "failed");
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
+        setCopyState("idle");
+      }
+      timerRef.current = undefined;
+    }, 1500);
+  };
+
+  const badge = STATUS_BADGE[file.status];
+  const isLarge = file.lines.length > LARGE_DIFF_THRESHOLD;
+  const visibleLines =
+    isLarge && !expandedAll
+      ? file.lines.slice(0, LARGE_DIFF_PREVIEW_LINES)
+      : file.lines;
+  const hiddenCount = file.lines.length - visibleLines.length;
+
+  const displayTitle =
+    file.oldPath && file.oldPath !== file.path
+      ? `${file.oldPath} → ${file.path}`
+      : file.path;
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-slate-200/90 bg-white dark:border-slate-800 dark:bg-slate-950/90">
+      <div
+        data-testid="diff-file-header"
+        className="flex items-center gap-1.5 border-b border-slate-200/80 bg-slate-50/90 px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900/90"
+      >
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+        >
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          )}
+          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <span
+            title={displayTitle}
+            className="min-w-0 truncate font-mono font-medium text-slate-700 dark:text-slate-200"
+          >
+            {displayTitle}
+          </span>
+        </button>
+
+        <span
+          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${badge.className}`}
+        >
+          {badge.label}
+        </span>
+
+        {file.badgeNote && (
+          <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            {file.badgeNote}
+          </span>
+        )}
+
+        {file.hasExactDiffStats && (
+          <span
+            data-testid="diff-file-stats"
+            className="flex shrink-0 items-center gap-1 font-mono text-[10px] font-semibold tabular-nums"
+          >
+            {file.additions > 0 && (
+              <span className="text-emerald-700 dark:text-emerald-400">
+                +{file.additions}
+              </span>
+            )}
+            {file.deletions > 0 && (
+              <span className="text-red-700 dark:text-red-400">
+                -{file.deletions}
+              </span>
+            )}
+          </span>
+        )}
+
+        {showCopy && (
+          <button
+            type="button"
+            data-testid="diff-copy-button"
+            onClick={() => void handleCopy()}
+            aria-label="Copy diff"
+            title={
+              copyState === "copied"
+                ? "Copied"
+                : copyState === "failed"
+                  ? "Copy failed"
+                  : "Copy diff"
+            }
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          >
+            {copyState === "copied" ? (
+              <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+            ) : copyState === "failed" ? (
+              <AlertCircle className="h-3 w-3 text-red-500 dark:text-red-400" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+          </button>
+        )}
+
+        <span className="sr-only" aria-live="polite">
+          {copyState === "copied"
+            ? "Copied diff to clipboard"
+            : copyState === "failed"
+              ? "Failed to copy diff"
+              : ""}
+        </span>
+      </div>
+
+      {open && (
+        <div className="overflow-x-auto font-mono text-[11px] leading-5">
+          {visibleLines.length === 0 ? (
+            <div className="px-3 py-2 text-[11px] italic text-slate-500 dark:text-slate-400">
+              {file.status === "deleted"
+                ? "File deleted (deleted contents omitted in patch)."
+                : file.status === "renamed"
+                  ? "File renamed without content changes."
+                  : "No line changes to display."}
+            </div>
+          ) : (
+            <div className="min-w-max">
+              {visibleLines.map((line, idx) => {
+                if (line.kind === "hunk") {
+                  return (
+                    <div
+                      key={idx}
+                      data-diff-kind="hunk"
+                      className="flex bg-indigo-50/75 px-2.5 py-0.5 text-indigo-700 dark:bg-indigo-950/45 dark:text-indigo-300"
+                    >
+                      <span className="whitespace-pre">{line.text}</span>
+                    </div>
+                  );
+                }
+                if (line.kind === "meta") {
+                  return (
+                    <div
+                      key={idx}
+                      data-diff-kind="meta"
+                      className="flex bg-slate-50/80 px-2.5 py-0.5 italic text-slate-500 dark:bg-slate-900/60 dark:text-slate-400"
+                    >
+                      <span className="whitespace-pre">{line.text}</span>
+                    </div>
+                  );
+                }
+
+                const isAdd = line.kind === "add";
+                const isDel = line.kind === "del";
+                const rowClass = isAdd
+                  ? "bg-emerald-50/85 text-emerald-950 dark:bg-emerald-950/40 dark:text-emerald-200"
+                  : isDel
+                    ? "bg-red-50/85 text-red-950 dark:bg-red-950/40 dark:text-red-200"
+                    : "text-slate-700 dark:text-slate-300";
+                const gutterClass = isAdd
+                  ? "bg-emerald-100/70 text-emerald-700/80 dark:bg-emerald-950/70 dark:text-emerald-400/80"
+                  : isDel
+                    ? "bg-red-100/70 text-red-700/80 dark:bg-red-950/70 dark:text-red-400/80"
+                    : "bg-slate-50/70 text-slate-400 dark:bg-slate-900/50 dark:text-slate-500";
+                const sign = isAdd ? "+" : isDel ? "-" : " ";
+                const signClass = isAdd
+                  ? "text-emerald-700 dark:text-emerald-400"
+                  : isDel
+                    ? "text-red-700 dark:text-red-400"
+                    : "text-slate-400 dark:text-slate-600";
+
+                return (
+                  <div
+                    key={idx}
+                    data-diff-kind={line.kind}
+                    className={`flex ${rowClass}`}
+                  >
+                    {file.hasLineNumbers && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className={`w-10 shrink-0 select-none border-r border-slate-200/60 pr-1.5 text-right tabular-nums dark:border-slate-800/70 ${gutterClass}`}
+                        >
+                          {line.oldLine ?? ""}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className={`w-10 shrink-0 select-none border-r border-slate-200/60 pr-1.5 text-right tabular-nums dark:border-slate-800/70 ${gutterClass}`}
+                        >
+                          {line.newLine ?? ""}
+                        </span>
+                      </>
+                    )}
+                    <span
+                      className={`w-5 shrink-0 pl-1.5 text-center font-semibold ${signClass}`}
+                    >
+                      {sign}
+                    </span>
+                    <span className="flex-1 pr-3 whitespace-pre">
+                      {line.text}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {isLarge && (
+            <div className="border-t border-slate-200/80 bg-slate-50/80 px-2.5 py-1.5 text-center dark:border-slate-800 dark:bg-slate-900/70">
+              <button
+                type="button"
+                data-testid="diff-expand-all"
+                onClick={() => setExpandedAll((v) => !v)}
+                className="font-sans text-[11px] font-medium text-indigo-600 transition hover:text-indigo-800 dark:text-indigo-400 dark:hover:text-indigo-300"
+              >
+                {expandedAll
+                  ? "Collapse diff"
+                  : `Show all ${file.lines.length} lines (${hiddenCount} hidden)`}
+              </button>
+            </div>
+          )}
+
+          {file.truncated && (
+            <div className="border-t border-amber-200/80 bg-amber-50/70 px-2.5 py-1 font-sans text-[10px] text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300">
+              {hasRawToggle
+                ? "Diff truncated for safe rendering — switch to Raw to inspect the full payload."
+                : "Diff truncated for safe rendering — use Copy to inspect the full diff."}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface DiffViewProps {
+  diff: ParsedDiff;
+  /** Optional raw unified diff text to copy verbatim (e.g. from a Markdown fence). */
+  rawText?: string;
+  /** True when rendered inside a tool card that provides a Raw toggle. */
+  hasRawToggle?: boolean;
+}
+
+export function DiffView({
+  diff,
+  rawText,
+  hasRawToggle = false,
+}: DiffViewProps) {
+  const isSingleFile = diff.files.length === 1;
+
+  return (
+    <div data-testid="diff-view" className="my-2 space-y-2">
+      {diff.files.map((file, index) => (
+        <DiffFileSection
+          key={`${file.path}-${index}`}
+          file={file}
+          defaultOpen={index < AUTO_EXPAND_MAX_FILES}
+          copyText={isSingleFile ? rawText : undefined}
+          showCopy={true}
+          hasRawToggle={hasRawToggle}
+        />
+      ))}
+      {diff.truncated && !diff.files.some((f) => f.truncated) && (
+        <div className="rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1 text-[10px] text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300">
+          Additional diff content was truncated for safe rendering.
+        </div>
+      )}
+    </div>
+  );
+}

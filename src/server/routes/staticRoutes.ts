@@ -27,6 +27,25 @@ function formatContentType(filePath: string): string {
   return mime;
 }
 
+// `script-src 'self'` blocks all inline scripts (theme boot lives in /podium/theme-init.js).
+// `style-src` retains `'unsafe-inline'` because CSP3 applies it to CSSOM `element.style`
+// mutations (used by `theme-init.js` for `colorScheme` and React dynamic zoom/layout styles).
+const PODIUM_HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self'",
+  "connect-src 'self'",
+  "form-action 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'self'",
+].join("; ");
+
+const STATIC_ASSET_EXTENSION_PATTERN =
+  /\.(?:js|mjs|css|map|svg|ico|png|jpg|jpeg|webp|gif|avif|woff|woff2|ttf|wasm|json|txt)$/i;
+
 const MISSING_UI_HTML = `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Agent Maestro Podium</title></head>
@@ -63,13 +82,23 @@ export function registerStaticRoutes(
           }
         } catch {
           // Fall back to SPA index.html for client-side routes like /podium/sessions/...
-          // If the request explicitly looks like a missing asset file, return 404.
-          if (normalizedSubPath.startsWith("assets/")) {
-            return new Response("Not Found", { status: 404 });
+          // If the request explicitly looks like a missing asset/static file, return 404
+          // so missing scripts/styles never receive `200 text/html`.
+          if (
+            normalizedSubPath.startsWith("assets/") ||
+            STATIC_ASSET_EXTENSION_PATTERN.test(normalizedSubPath)
+          ) {
+            return new Response("Not Found", {
+              status: 404,
+              headers: { "X-Content-Type-Options": "nosniff" },
+            });
           }
         }
       } else {
-        return new Response("Forbidden", { status: 403 });
+        return new Response("Forbidden", {
+          status: 403,
+          headers: { "X-Content-Type-Options": "nosniff" },
+        });
       }
     }
 
@@ -80,12 +109,20 @@ export function registerStaticRoutes(
         "Cache-Control": isHashedAsset
           ? "public, max-age=31536000, immutable"
           : "no-cache",
+        "X-Content-Type-Options": "nosniff",
       });
+      if (targetPath === indexPath) {
+        headers.set("Content-Security-Policy", PODIUM_HTML_CSP);
+      }
       return new Response(new Uint8Array(data), { status: 200, headers });
     } catch {
       return new Response(MISSING_UI_HTML, {
         status: 503,
-        headers: { "Content-Type": "text/html; charset=utf-8" },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": PODIUM_HTML_CSP,
+          "X-Content-Type-Options": "nosniff",
+        },
       });
     }
   };
