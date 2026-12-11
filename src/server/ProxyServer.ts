@@ -22,6 +22,10 @@ import {
 } from "../agents/drivers/claudeHookConfig";
 import { CodexDriver } from "../agents/drivers/codexDriver";
 import { CopilotDriver } from "../agents/drivers/copilotDriver";
+import {
+  isWithinRoot,
+  resolveLocalRealpath,
+} from "../agents/drivers/cwdValidation";
 import { SessionHub } from "../agents/sessionHub";
 import { AgentControlError, type PodiumSettings } from "../agents/types";
 import { DEFAULT_CONFIG, readConfiguration } from "../utils/config";
@@ -93,6 +97,10 @@ export interface ProxyServerOptions {
   getCopilotHome?: () => string;
   /** Override `<agyHome>` resolution (useful in tests). */
   getAgyHome?: () => string;
+  /** Override open local workspace folders (useful in tests). */
+  getWorkspaceFolders?: () => Array<{ name: string; path: string }>;
+  /** Override `agent-maestro.allowOutsideWorkspaceAccess` (useful in tests). */
+  getAllowOutsideWorkspaceAccess?: () => boolean;
   /** Override disconnect grace period before releasing external hook prompts (default 15_000ms). */
   awayDisconnectGraceMs?: number;
   /** Override platform for cross-OS hook checks (useful in tests). */
@@ -209,6 +217,11 @@ export class ProxyServer {
   private readonly customGetClaudeHome?: () => string;
   private readonly customGetCopilotHome?: () => string;
   private readonly customGetAgyHome?: () => string;
+  private readonly customGetWorkspaceFolders?: () => Array<{
+    name: string;
+    path: string;
+  }>;
+  private readonly customGetAllowOutsideWorkspaceAccess?: () => boolean;
   private readonly awayDisconnectGraceMs: number;
   private readonly platformOverride?: NodeJS.Platform;
   private readonly serverInstanceId = randomUUID();
@@ -241,6 +254,9 @@ export class ProxyServer {
     this.customGetClaudeHome = options.getClaudeHome;
     this.customGetCopilotHome = options.getCopilotHome;
     this.customGetAgyHome = options.getAgyHome;
+    this.customGetWorkspaceFolders = options.getWorkspaceFolders;
+    this.customGetAllowOutsideWorkspaceAccess =
+      options.getAllowOutsideWorkspaceAccess;
     this.awayDisconnectGraceMs =
       options.awayDisconnectGraceMs ?? DEFAULT_AWAY_DISCONNECT_GRACE_MS;
     this.platformOverride = options.platform;
@@ -339,37 +355,53 @@ export class ProxyServer {
     registerStaticRoutes(this.app, { webDistDir });
   }
 
+  private normalizeConfiguredHome(rawPath: string): string {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      return trimmed;
+    }
+    const platform = this.platformOverride ?? process.platform;
+    const pathApi = platform === "win32" ? path.win32 : path.posix;
+    return pathApi.resolve(trimmed);
+  }
+
   private resolveClaudeHome(): string {
     if (this.customGetClaudeHome) {
-      return this.customGetClaudeHome();
+      return this.normalizeConfiguredHome(this.customGetClaudeHome());
     }
     const configured = readConfiguration().claudeHome.trim();
     if (configured) {
-      return configured;
+      return this.normalizeConfiguredHome(configured);
     }
-    return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+    return this.normalizeConfiguredHome(
+      process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+    );
   }
 
   private resolveCopilotHome(): string {
     if (this.customGetCopilotHome) {
-      return this.customGetCopilotHome();
+      return this.normalizeConfiguredHome(this.customGetCopilotHome());
     }
     const configured = readConfiguration().copilotHome.trim();
     if (configured) {
-      return configured;
+      return this.normalizeConfiguredHome(configured);
     }
-    return process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot");
+    return this.normalizeConfiguredHome(
+      process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot"),
+    );
   }
 
   private resolveAgyHome(): string {
     if (this.customGetAgyHome) {
-      return this.customGetAgyHome();
+      return this.normalizeConfiguredHome(this.customGetAgyHome());
     }
     const configured = readConfiguration().agyHome.trim();
     if (configured) {
-      return configured;
+      return this.normalizeConfiguredHome(configured);
     }
-    return path.join(os.homedir(), ".gemini", "antigravity-cli");
+    return this.normalizeConfiguredHome(
+      path.join(os.homedir(), ".gemini", "antigravity-cli"),
+    );
   }
 
   private createClaudeHookGuardMiddleware(): (
@@ -870,22 +902,76 @@ export class ProxyServer {
     });
   }
 
+  private resolveCodexHome(): string {
+    const configured = readConfiguration().codexHome.trim();
+    if (configured) {
+      return this.normalizeConfiguredHome(configured);
+    }
+    return this.normalizeConfiguredHome(
+      process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+    );
+  }
+
+  private getOpenLocalWorkspaceFolders(): Array<{
+    name: string;
+    path: string;
+  }> {
+    if (this.customGetWorkspaceFolders) {
+      return this.customGetWorkspaceFolders();
+    }
+    // Strictly filter to `file://` folders so virtual workspaces (vscode-vfs://,
+    // memfs://, github://) never masquerade as local host directories.
+    return (vscode.workspace.workspaceFolders ?? [])
+      .filter((folder) => folder.uri.scheme === "file")
+      .map((folder) => ({
+        name: folder.name,
+        path: folder.uri.fsPath,
+      }));
+  }
+
+  private getAllowOutsideWorkspaceAccess(): boolean {
+    if (this.customGetAllowOutsideWorkspaceAccess) {
+      return this.customGetAllowOutsideWorkspaceAccess();
+    }
+    return readConfiguration().allowOutsideWorkspaceAccess;
+  }
+
+  private async isTrustedLocalWorkspacePath(
+    canonicalCwd: string,
+  ): Promise<boolean> {
+    if (!vscode.workspace.isTrusted) {
+      return false;
+    }
+    const folders = this.getOpenLocalWorkspaceFolders();
+    const platform = this.platformOverride ?? process.platform;
+    for (const folder of folders) {
+      try {
+        const canonicalFolder = await resolveLocalRealpath(folder.path, {
+          platform,
+        });
+        if (await isWithinRoot(canonicalFolder, canonicalCwd, { platform })) {
+          return true;
+        }
+      } catch {
+        // Skip invalid/unavailable workspace folder.
+      }
+    }
+    return false;
+  }
+
   private createDefaultSessionHub(): SessionHub {
     const hub = new SessionHub([
       new CodexDriver({
-        getCodexHome: () => {
-          const configured = readConfiguration().codexHome.trim();
-          if (configured) {
-            return configured;
-          }
-          return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-        },
+        getCodexHome: () => this.resolveCodexHome(),
+        platform: this.platformOverride,
       }),
       new ClaudeDriver({
         getClaudeHome: () => this.resolveClaudeHome(),
         platform: this.platformOverride,
         isAwayModeActive: () => this.isAwayModeEffective(),
         getHookSecretGeneration: () => this.claudeHookSecretGeneration,
+        isTrustedWorkspacePath: (canonicalCwd) =>
+          this.isTrustedLocalWorkspacePath(canonicalCwd),
       }),
       new CopilotDriver({
         getCopilotHome: () => this.resolveCopilotHome(),
@@ -908,6 +994,16 @@ export class ProxyServer {
     });
     registerPodiumRoutes(routes, {
       getHub: () => this.sessionHub,
+      getWorkspaceFolders: () => this.getOpenLocalWorkspaceFolders(),
+      getAllowOutsideWorkspaceAccess: () =>
+        this.getAllowOutsideWorkspaceAccess(),
+      getAgentHomes: () => [
+        this.resolveCodexHome(),
+        this.resolveClaudeHome(),
+        this.resolveCopilotHome(),
+        this.resolveAgyHome(),
+      ],
+      platform: this.platformOverride,
       settingsController: {
         getPodiumSettings: () => this.getPodiumSettings(),
         setAwayMode: (awayMode) => this.setAwayMode(awayMode),
@@ -917,7 +1013,10 @@ export class ProxyServer {
     });
     registerInfoRoutes(routes);
     registerLmRoutes(routes);
-    registerWorkspaceRoutes(routes);
+    registerWorkspaceRoutes(routes, {
+      getAllowOutsideWorkspaceAccess: () =>
+        this.getAllowOutsideWorkspaceAccess(),
+    });
     registerFsRoutes(routes);
 
     return routes;

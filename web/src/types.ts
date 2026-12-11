@@ -16,6 +16,7 @@ export interface AgentCapabilities {
   forkSession: boolean;
   renameSession: boolean;
   configureSession: boolean;
+  createSession: boolean;
 }
 
 export interface SessionConfigOption {
@@ -131,6 +132,45 @@ export interface SendMessageResult {
   turnId?: string;
 }
 
+export interface CreateSessionInput {
+  agentId: AgentId;
+  cwd: string;
+  text: string;
+  config?: SessionConfig;
+  clientRequestId?: string;
+}
+
+export interface CreateSessionResult {
+  session: UnifiedSession;
+  turnId?: string;
+}
+
+export interface WorkspaceSuggestion {
+  path: string;
+  name: string;
+  source: "vscode" | "recent";
+  lastUsedAt?: string;
+}
+
+export interface PodiumWorkspacesResponse {
+  vscodeWorkspaces: WorkspaceSuggestion[];
+  recentWorkspaces: WorkspaceSuggestion[];
+  homeDir: string | null;
+  allowOutsideWorkspaceAccess: boolean;
+}
+
+export interface PodiumDirectoryEntry {
+  name: string;
+  path: string;
+}
+
+export interface PodiumDirectoriesResponse {
+  path: string;
+  parent: string | null;
+  directories: PodiumDirectoryEntry[];
+  truncated?: boolean;
+}
+
 export type InteractionReply =
   | { kind: "approval"; decision: ApprovalAction }
   | { kind: "user_input"; answers: Record<string, string[]> }
@@ -149,6 +189,7 @@ export interface UnifiedSession {
   config?: SessionConfig;
   lockState?: SessionLockState;
   lockReason?: string;
+  lastError?: string;
   pendingInteractions?: PendingInteraction[];
   createdAt: string;
   updatedAt: string;
@@ -230,6 +271,7 @@ export interface SessionDelta {
   type: "session_upsert" | "session_removed";
   session?: UnifiedSession;
   sessionId: string;
+  reason?: string;
 }
 
 export interface AuthStatus {

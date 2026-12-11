@@ -38,6 +38,7 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
       forkSession: false,
       renameSession: true,
       configureSession: true,
+      createSession: true,
     },
     config: {
       model: "gpt-6.2-astra",
@@ -221,6 +222,7 @@ describe("SessionConfigToolbar", () => {
         forkSession: false,
         renameSession: false,
         configureSession: false,
+        createSession: false,
       },
       config: {
         model: "claude-opus-5-5",
@@ -312,6 +314,7 @@ describe("SessionConfigToolbar", () => {
       capabilities: {
         ...session.capabilities,
         configureSession: false,
+        createSession: false,
       },
     });
     rerender(<SessionConfigToolbar session={emptySession} options={null} />);

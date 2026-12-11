@@ -45,12 +45,18 @@ export function isCrossOsMount(
 ): boolean {
   if (platform === "linux") {
     const normalized = dirPath.replace(/\\/g, "/");
-    return /^\/mnt\/[a-zA-Z]\//.test(normalized);
+    return /^\/mnt\/[a-zA-Z](?:\/|$)/.test(normalized);
   }
   if (platform === "win32") {
-    const lower = dirPath.toLowerCase();
+    let normalized = dirPath.replace(/\//g, "\\").toLowerCase();
+    if (normalized.startsWith("\\\\?\\unc\\")) {
+      normalized = `\\\\${normalized.slice("\\\\?\\unc\\".length)}`;
+    }
     return (
-      lower.startsWith("\\\\wsl$\\") || lower.startsWith("\\\\wsl.localhost\\")
+      normalized.startsWith("\\\\wsl$\\") ||
+      normalized === "\\\\wsl$" ||
+      normalized.startsWith("\\\\wsl.localhost\\") ||
+      normalized === "\\\\wsl.localhost"
     );
   }
   return false;

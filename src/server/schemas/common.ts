@@ -7,6 +7,10 @@ import { z } from "@hono/zod-openapi";
 export const ErrorResponseSchema = z
   .object({
     message: z.string().describe("Error message"),
+    code: z
+      .string()
+      .optional()
+      .describe("Optional machine-readable error code"),
   })
   .openapi("ErrorResponse");
 

@@ -17,6 +17,7 @@ export interface AgentCapabilities {
   forkSession: boolean;
   renameSession: boolean;
   configureSession: boolean;
+  createSession: boolean;
 }
 
 export interface SessionConfigOption {
@@ -179,6 +180,31 @@ export interface SendMessageResult {
   turnId?: string;
 }
 
+export interface AuthorizedCwdIdentity {
+  canonicalPath: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+export interface CreateSessionInput {
+  agentId: AgentId;
+  /** Canonical absolute path to an existing local directory (validated before driver call). */
+  cwd: string;
+  /** Optional OS filesystem identity captured at authorization time for spawn-time re-verification. */
+  cwdIdentity?: AuthorizedCwdIdentity;
+  /** Initial user prompt text (non-empty after trim). */
+  text: string;
+  /** Optional initial configuration overrides applied before turn 1 starts. */
+  config?: SessionConfig;
+  /** Optional client-generated token for idempotent retry deduplication. */
+  clientRequestId?: string;
+}
+
+export interface CreateSessionResult {
+  session: UnifiedSession;
+  turnId?: string;
+}
+
 export type InteractionReply =
   | { kind: "approval"; decision: ApprovalAction }
   | { kind: "user_input"; answers: Record<string, string[]> }
@@ -187,19 +213,41 @@ export type InteractionReply =
 export type AgentControlErrorCode =
   | "session_not_found"
   | "unsupported"
+  | "invalid_cwd"
+  | "workspace_forbidden"
+  | "idempotency_conflict"
   | "session_busy"
   | "turn_in_progress"
   | "interaction_not_found"
   | "turn_not_running"
   | "runtime_unavailable";
 
+export interface AgentControlErrorOptions {
+  /**
+   * True when a post-dispatch RPC timeout or unexpected transport close leaves
+   * turn-1 execution state uncertain (used by SessionHub idempotency tracking
+   * to return 409 idempotency_conflict instead of blindly re-running turn 1).
+   */
+  uncertainDispatch?: boolean;
+  /** Known session ID (`${agentId}:${nativeId}`) when an uncertain error occurred post-init. */
+  sessionId?: string;
+}
+
 export class AgentControlError extends Error {
   readonly code: AgentControlErrorCode;
+  readonly uncertainDispatch?: boolean;
+  readonly sessionId?: string;
 
-  constructor(code: AgentControlErrorCode, message: string) {
+  constructor(
+    code: AgentControlErrorCode,
+    message: string,
+    options?: AgentControlErrorOptions,
+  ) {
     super(message);
     this.name = "AgentControlError";
     this.code = code;
+    this.uncertainDispatch = options?.uncertainDispatch;
+    this.sessionId = options?.sessionId;
   }
 }
 
@@ -217,6 +265,8 @@ export interface UnifiedSession {
   config?: SessionConfig;
   lockState?: SessionLockState;
   lockReason?: string;
+  /** Most recent terminal runtime error (e.g. turn-1 prompt rejection or session_id mismatch), cleared on next turn start. */
+  lastError?: string;
   pendingInteractions?: PendingInteraction[];
   createdAt: string;
   updatedAt: string;
@@ -298,6 +348,8 @@ export interface SessionDelta {
   type: "session_upsert" | "session_removed";
   session?: UnifiedSession;
   sessionId: string;
+  /** Optional human-readable reason when a fileless session is removed after a terminal failure. */
+  reason?: string;
 }
 
 export type SessionStreamEvent =

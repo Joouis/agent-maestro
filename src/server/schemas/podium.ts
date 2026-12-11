@@ -8,6 +8,12 @@ import {
 
 export const AgentIdSchema = z.enum(AGENT_IDS);
 
+export const MAX_MESSAGE_TEXT_LENGTH = 65_536;
+export const MAX_CWD_PATH_LENGTH = 4_096;
+
+const PATH_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const CLIENT_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
+
 export const AgentCapabilitiesSchema = z.object({
   discoverSessions: z.boolean(),
   liveTail: z.boolean(),
@@ -18,6 +24,7 @@ export const AgentCapabilitiesSchema = z.object({
   forkSession: z.boolean(),
   renameSession: z.boolean(),
   configureSession: z.boolean(),
+  createSession: z.boolean(),
 });
 
 export const SessionConfigOptionSchema = z
@@ -55,40 +62,41 @@ export const SessionConfigOptionsSchema = z
 
 const CONFIG_VALUE_PATTERN = /^[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*$/;
 
-export const UpdateSessionConfigRequestSchema = z
-  .object({
-    model: z
-      .string()
-      .trim()
-      .min(1)
-      .max(200)
-      .regex(
-        CONFIG_VALUE_PATTERN,
-        "Model value cannot start with '-' or contain whitespace/control characters",
-      )
-      .optional(),
-    effort: z
-      .string()
-      .trim()
-      .min(1)
-      .max(64)
-      .regex(
-        CONFIG_VALUE_PATTERN,
-        "Effort value cannot start with '-' or contain whitespace/control characters",
-      )
-      .optional(),
-    permissionMode: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .regex(
-        CONFIG_VALUE_PATTERN,
-        "Permission mode cannot start with '-' or contain whitespace/control characters",
-      )
-      .optional(),
-  })
-  .refine(
+export const SessionConfigOverrideFieldsSchema = z.object({
+  model: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .regex(
+      CONFIG_VALUE_PATTERN,
+      "Model value cannot start with '-' or contain whitespace/control characters",
+    )
+    .optional(),
+  effort: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(
+      CONFIG_VALUE_PATTERN,
+      "Effort value cannot start with '-' or contain whitespace/control characters",
+    )
+    .optional(),
+  permissionMode: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(
+      CONFIG_VALUE_PATTERN,
+      "Permission mode cannot start with '-' or contain whitespace/control characters",
+    )
+    .optional(),
+});
+
+export const UpdateSessionConfigRequestSchema =
+  SessionConfigOverrideFieldsSchema.refine(
     (data) =>
       data.model !== undefined ||
       data.effort !== undefined ||
@@ -97,8 +105,7 @@ export const UpdateSessionConfigRequestSchema = z
       message:
         "At least one configuration field (model, effort, or permissionMode) must be provided",
     },
-  )
-  .openapi("UpdateSessionConfigRequest");
+  ).openapi("UpdateSessionConfigRequest");
 
 export const AgentInfoSchema = z
   .object({
@@ -194,6 +201,7 @@ export const UnifiedSessionSchema = z
     config: SessionConfigSchema.optional(),
     lockState: SessionLockStateSchema.optional(),
     lockReason: z.string().optional(),
+    lastError: z.string().optional(),
     pendingInteractions: z.array(PendingInteractionSchema).optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
@@ -202,10 +210,89 @@ export const UnifiedSessionSchema = z
 
 export const SendMessageRequestSchema = z
   .object({
-    text: z.string().trim().min(1).max(65_536),
+    text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
     mode: z.enum(["auto", "start", "steer"]).optional(),
   })
   .openapi("SendMessageRequest");
+
+export const CreateSessionRequestSchema = z
+  .object({
+    agentId: AgentIdSchema,
+    cwd: z
+      .string()
+      .trim()
+      .min(1, "Working directory cannot be empty")
+      .max(MAX_CWD_PATH_LENGTH)
+      .refine((value) => !PATH_CONTROL_CHAR_PATTERN.test(value), {
+        message: "Working directory cannot contain control characters",
+      }),
+    text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
+    clientRequestId: z
+      .string()
+      .trim()
+      .regex(
+        CLIENT_REQUEST_ID_PATTERN,
+        "clientRequestId must be 8-128 characters using letters, numbers, '.', '_', or '-'",
+      )
+      .optional(),
+    config: SessionConfigOverrideFieldsSchema.optional(),
+  })
+  .openapi("CreateSessionRequest");
+
+export const CreateSessionResponseSchema = z
+  .object({
+    session: UnifiedSessionSchema,
+    turnId: z.string().optional(),
+  })
+  .openapi("CreateSessionResponse");
+
+export const WorkspaceSuggestionSchema = z
+  .object({
+    path: z.string(),
+    name: z.string(),
+    source: z.enum(["vscode", "recent"]),
+    lastUsedAt: z.string().optional(),
+  })
+  .openapi("WorkspaceSuggestion");
+
+export const PodiumWorkspacesResponseSchema = z
+  .object({
+    vscodeWorkspaces: z.array(WorkspaceSuggestionSchema),
+    recentWorkspaces: z.array(WorkspaceSuggestionSchema),
+    homeDir: z.string().nullable(),
+    allowOutsideWorkspaceAccess: z.boolean(),
+  })
+  .openapi("PodiumWorkspacesResponse");
+
+export const PodiumDirectoriesQuerySchema = z.object({
+  path: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_CWD_PATH_LENGTH)
+    .refine((value) => !PATH_CONTROL_CHAR_PATTERN.test(value), {
+      message: "Path cannot contain control characters",
+    })
+    .optional(),
+  showHidden: z
+    .enum(["0", "1", "false", "true"])
+    .optional()
+    .transform((value) => value === "1" || value === "true"),
+});
+
+export const PodiumDirectoryEntrySchema = z.object({
+  name: z.string(),
+  path: z.string(),
+});
+
+export const PodiumDirectoriesResponseSchema = z
+  .object({
+    path: z.string(),
+    parent: z.string().nullable(),
+    directories: z.array(PodiumDirectoryEntrySchema),
+    truncated: z.boolean().optional(),
+  })
+  .openapi("PodiumDirectoriesResponse");
 
 export const RenameSessionRequestSchema = z
   .object({

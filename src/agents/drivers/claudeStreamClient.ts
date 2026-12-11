@@ -37,10 +37,18 @@ export interface ClaudeResultMessage {
 }
 
 export interface ClaudeStreamClientOptions {
-  /** Session ID to resume (omit when `noSessionPersistence` is true for read-only metadata probing). */
+  /** Session ID to resume or create (omit when `noSessionPersistence` is true for read-only metadata probing). */
   sessionId: string;
+  /** `"resume"` passes `--resume <sessionId>` (default); `"create"` passes `--session-id <sessionId>`. */
+  mode?: "resume" | "create";
   cwd: string;
-  claudeHome?: string;
+  /**
+   * Effective custom `CLAUDE_CONFIG_DIR` for this spawn, or `null` to explicitly
+   * select the default `~/.claude` profile (stripping any inherited host
+   * `CLAUDE_CONFIG_DIR` so trust lookup and child runtime always agree).
+   * Omit (`undefined`) to preserve existing behavior when not explicitly specified.
+   */
+  claudeHome?: string | null;
   claudeCommand?: string;
   /** Optional startup overrides passed as CLI flags when spawning `claude`. */
   initialModel?: string;
@@ -93,7 +101,8 @@ export function buildClaudeSpawnSpec(
   sessionId: string,
   options: {
     cwd: string;
-    claudeHome?: string;
+    mode?: "resume" | "create";
+    claudeHome?: string | null;
     baseEnv?: NodeJS.ProcessEnv;
     platform?: NodeJS.Platform;
     initialModel?: string;
@@ -106,6 +115,8 @@ export function buildClaudeSpawnSpec(
   const args = ["-p"];
   if (options.noSessionPersistence) {
     args.push("--no-session-persistence");
+  } else if (options.mode === "create") {
+    args.push("--session-id", sessionId);
   } else {
     args.push("--resume", sessionId);
   }
@@ -135,16 +146,22 @@ export function buildClaudeSpawnSpec(
     args.push("--permission-mode", options.initialPermissionMode);
   }
 
+  const stripEnv =
+    options.claudeHome === null
+      ? [...CLAUDE_STRIPPED_ENV_VARS, "CLAUDE_CONFIG_DIR"]
+      : CLAUDE_STRIPPED_ENV_VARS;
   const setEnv: Record<string, string> = {
     [CLAUDE_MANAGED_SESSION_ENV_VAR]: "1",
-    ...(options.claudeHome ? { CLAUDE_CONFIG_DIR: options.claudeHome } : {}),
+    ...(typeof options.claudeHome === "string" && options.claudeHome.length > 0
+      ? { CLAUDE_CONFIG_DIR: options.claudeHome }
+      : {}),
   };
 
   return buildCliSpawnSpec(command, args, {
     cwd: options.cwd,
     baseEnv: options.baseEnv,
     platform: options.platform,
-    stripEnv: CLAUDE_STRIPPED_ENV_VARS,
+    stripEnv,
     setEnv,
   });
 }
@@ -497,6 +514,7 @@ export class ClaudeStreamClient {
     const command = this.options.claudeCommand ?? "claude";
     const spec = buildClaudeSpawnSpec(command, this.targetSessionId, {
       cwd: this.options.cwd,
+      mode: this.options.mode,
       claudeHome: this.options.claudeHome,
       initialModel: this.options.initialModel,
       initialEffort: this.options.initialEffort,
@@ -607,7 +625,8 @@ export class ClaudeStreamClient {
       const reportedSessionId =
         typeof msg.session_id === "string" ? msg.session_id : undefined;
       if (reportedSessionId && reportedSessionId !== this.targetSessionId) {
-        this.sessionMismatchError = `Claude resumed into unexpected session_id "${reportedSessionId}" (expected "${this.targetSessionId}")`;
+        const verb = this.options.mode === "create" ? "started" : "resumed";
+        this.sessionMismatchError = `Claude ${verb} into unexpected session_id "${reportedSessionId}" (expected "${this.targetSessionId}")`;
         logger.warn(this.sessionMismatchError);
         this.options.onSessionIdMismatch?.(reportedSessionId);
         this.close();

@@ -2,8 +2,12 @@ import type {
   AgentId,
   AgentInfo,
   AuthStatus,
+  CreateSessionInput,
+  CreateSessionResult,
   InteractionReply,
+  PodiumDirectoriesResponse,
   PodiumSettings,
+  PodiumWorkspacesResponse,
   SendMessageMode,
   SendMessageResult,
   SessionConfigOptions,
@@ -14,11 +18,50 @@ import type {
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
+}
+
+/**
+ * Returns true when an error represents an authentication or Origin rejection
+ * that should trigger `checkAuth()`. Explicitly excludes `403 workspace_forbidden`
+ * (boundary/trust denial) so Podium never bounces the user to login.
+ */
+export function isAuthOrOriginError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) {
+    return false;
+  }
+  if (err.status === 401) {
+    return true;
+  }
+  return err.status === 403 && err.code !== "workspace_forbidden";
+}
+
+/**
+ * Generates a client request token safe on plain-HTTP LAN origins where
+ * `crypto.randomUUID()` is unavailable.
+ */
+export function generateClientRequestId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.getRandomValues === "function"
+  ) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 async function requestJson<T>(input: string, init?: RequestInit): Promise<T> {
@@ -33,15 +76,19 @@ async function requestJson<T>(input: string, init?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
+    let code: string | undefined;
     try {
-      const data = (await res.json()) as { message?: string };
+      const data = (await res.json()) as { message?: string; code?: string };
       if (data.message) {
         message = data.message;
+      }
+      if (typeof data.code === "string" && data.code.length > 0) {
+        code = data.code;
       }
     } catch {
       // Fall back to status message.
     }
-    throw new ApiError(res.status, message);
+    throw new ApiError(res.status, message, code);
   }
 
   return (await res.json()) as T;
@@ -213,5 +260,36 @@ export function updateSessionConfig(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     },
+  );
+}
+
+export function createSession(
+  input: CreateSessionInput,
+): Promise<CreateSessionResult> {
+  return requestJson<CreateSessionResult>("/api/v1/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function fetchPodiumWorkspaces(): Promise<PodiumWorkspacesResponse> {
+  return requestJson<PodiumWorkspacesResponse>("/api/v1/podium/workspaces");
+}
+
+export function fetchPodiumDirectories(options?: {
+  path?: string;
+  showHidden?: boolean;
+}): Promise<PodiumDirectoriesResponse> {
+  const params = new URLSearchParams();
+  if (options?.path) {
+    params.set("path", options.path);
+  }
+  if (options?.showHidden) {
+    params.set("showHidden", "1");
+  }
+  const qs = params.toString();
+  return requestJson<PodiumDirectoriesResponse>(
+    `/api/v1/podium/directories${qs ? `?${qs}` : ""}`,
   );
 }

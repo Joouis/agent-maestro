@@ -1,6 +1,8 @@
 import type {
   AgentId,
   AgentInfo,
+  CreateSessionInput,
+  CreateSessionResult,
   InteractionReply,
   PendingInteraction,
   SendMessageInput,
@@ -33,6 +35,9 @@ export interface AgentDriver {
     nativeId: string,
     input: SendMessageInput,
   ): Promise<SendMessageResult>;
+  createSession?(
+    input: Omit<CreateSessionInput, "agentId" | "clientRequestId">,
+  ): Promise<CreateSessionResult>;
   interruptTurn?(nativeId: string): Promise<void>;
   respondInteraction?(
     nativeId: string,

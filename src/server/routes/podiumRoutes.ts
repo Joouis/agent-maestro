@@ -1,6 +1,8 @@
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import type { Context } from "hono";
 import { stream } from "hono/streaming";
+import * as os from "os";
+import * as path from "path";
 
 import {
   ClaudeDriver,
@@ -11,6 +13,16 @@ import {
   CLAUDE_HOOK_MANAGED_HEADER,
   ClaudeHookConfigError,
 } from "../../agents/drivers/claudeHookConfig";
+import {
+  type CwdValidationOptions,
+  captureDirectoryIdentity,
+  isSameDirectory,
+  isUnsafeRecentRoot,
+  isWithinRoot,
+  listAllowedSubdirectories,
+  resolveLocalRealpath,
+  resolveUnsafeRecentAnchors,
+} from "../../agents/drivers/cwdValidation";
 import type { SessionHub } from "../../agents/sessionHub";
 import {
   AgentControlError,
@@ -25,10 +37,15 @@ import {
   AgentIdSchema,
   AgentInfoSchema,
   ClaudePermissionHookPayloadSchema,
+  CreateSessionRequestSchema,
+  CreateSessionResponseSchema,
   InteractionReplyRequestSchema,
   InteractionReplyResponseSchema,
   InterruptTurnResponseSchema,
+  PodiumDirectoriesQuerySchema,
+  PodiumDirectoriesResponseSchema,
   PodiumSettingsSchema,
+  PodiumWorkspacesResponseSchema,
   RenameSessionRequestSchema,
   SendMessageRequestSchema,
   SendMessageResponseSchema,
@@ -40,6 +57,7 @@ import {
 } from "../schemas/podium";
 
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
+const MAX_RECENT_WORKSPACES = 20;
 
 export interface PodiumSettingsController {
   getPodiumSettings(): Promise<PodiumSettings>;
@@ -48,11 +66,26 @@ export interface PodiumSettingsController {
   uninstallClaudeHook(): Promise<PodiumSettings>;
 }
 
+export interface PodiumWorkspaceFolder {
+  name: string;
+  path: string;
+}
+
 export interface PodiumRoutesOptions {
   hub?: SessionHub;
   getHub?: () => SessionHub;
   settingsController?: PodiumSettingsController;
   keepAliveMs?: number;
+  /** Returns currently open local (`file://`) VS Code workspace folders. */
+  getWorkspaceFolders?: () => PodiumWorkspaceFolder[];
+  /** Mirrors `agent-maestro.allowOutsideWorkspaceAccess` (defaults to `false`). */
+  getAllowOutsideWorkspaceAccess?: () => boolean;
+  /** Returns resolved agent storage homes (excluded from eligible recent dirs). */
+  getAgentHomes?: () => string[];
+  /** Optional platform override for deterministic cross-platform tests. */
+  platform?: NodeJS.Platform;
+  /** Optional homedir override for deterministic tests. */
+  getHomedir?: () => string;
 }
 
 const listAgentsRoute = createRoute({
@@ -159,6 +192,174 @@ const listSessionsRoute = createRoute({
         },
       },
       description: "Unified sessions sorted by updatedAt descending",
+    },
+  },
+});
+
+const createSessionRoute = createRoute({
+  method: "post",
+  path: "/sessions",
+  tags: ["Podium"],
+  summary: "Create a new native agent session and submit its initial prompt",
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: CreateSessionRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    201: {
+      content: {
+        "application/json": {
+          schema: CreateSessionResponseSchema,
+        },
+      },
+      description: "New session created and turn 1 submitted",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Invalid working directory, prompt, or configuration",
+    },
+    403: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Workspace directory outside boundary or untrusted",
+    },
+    404: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent driver not registered",
+    },
+    409: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Idempotency key conflict or uncertain prior dispatch",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Agent CLI or runtime unavailable",
+    },
+  },
+});
+
+const getPodiumWorkspacesRoute = createRoute({
+  method: "get",
+  path: "/podium/workspaces",
+  tags: ["Podium"],
+  summary: "List suggested VS Code and recent session workspaces for New Chat",
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: PodiumWorkspacesResponseSchema,
+        },
+      },
+      description: "Suggested workspace directories and boundary policy",
+    },
+    403: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Forbidden",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Service unavailable",
+    },
+  },
+});
+
+const getPodiumDirectoriesRoute = createRoute({
+  method: "get",
+  path: "/podium/directories",
+  tags: ["Podium"],
+  summary: "List subdirectories inside an allowed local workspace directory",
+  request: {
+    query: PodiumDirectoriesQuerySchema,
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: PodiumDirectoriesResponseSchema,
+        },
+      },
+      description: "Canonical path, optional parent, and subdirectories",
+    },
+    400: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Invalid or non-existent directory path",
+    },
+    403: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Directory outside allowed workspace boundary or unreadable",
+    },
+    500: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Unexpected internal error",
+    },
+    503: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description: "Service unavailable",
     },
   },
 });
@@ -814,12 +1015,16 @@ const uninstallClaudeHookRoute = createRoute({
 
 function controlErrorStatus(
   code: AgentControlErrorCode,
-): 400 | 404 | 409 | 503 {
+): 400 | 403 | 404 | 409 | 503 {
   switch (code) {
     case "session_not_found":
       return 404;
     case "unsupported":
+    case "invalid_cwd":
       return 400;
+    case "workspace_forbidden":
+      return 403;
+    case "idempotency_conflict":
     case "session_busy":
     case "interaction_not_found":
     case "turn_not_running":
@@ -834,11 +1039,80 @@ function toControlErrorResponse(
   error: unknown,
   logContext: string,
   fallbackMessage: string,
-): { status: 400 | 404 | 409 | 500 | 503; body: { message: string } } {
+): {
+  status: 400 | 404 | 409 | 500 | 503;
+  body: { message: string; code?: string };
+} {
+  if (error instanceof AgentControlError) {
+    const rawStatus = controlErrorStatus(error.code);
+    return {
+      status: rawStatus === 403 ? 500 : rawStatus,
+      body: { message: error.message, code: error.code },
+    };
+  }
+  logger.error(`${logContext}:`, error);
+  return {
+    status: 500,
+    body: { message: fallbackMessage },
+  };
+}
+
+function toCreateSessionErrorResponse(
+  error: unknown,
+  logContext: string,
+  fallbackMessage: string,
+): {
+  status: 400 | 403 | 404 | 409 | 500 | 503;
+  body: { message: string; code?: string };
+} {
   if (error instanceof AgentControlError) {
     return {
       status: controlErrorStatus(error.code),
-      body: { message: error.message },
+      body: { message: error.message, code: error.code },
+    };
+  }
+  logger.error(`${logContext}:`, error);
+  return {
+    status: 500,
+    body: { message: fallbackMessage },
+  };
+}
+
+function toDirectoriesErrorResponse(
+  error: unknown,
+  logContext: string,
+  fallbackMessage: string,
+): {
+  status: 400 | 403 | 500 | 503;
+  body: { message: string; code?: string };
+} {
+  if (error instanceof AgentControlError) {
+    const rawStatus = controlErrorStatus(error.code);
+    return {
+      status: rawStatus === 404 || rawStatus === 409 ? 500 : rawStatus,
+      body: { message: error.message, code: error.code },
+    };
+  }
+  logger.error(`${logContext}:`, error);
+  return {
+    status: 500,
+    body: { message: fallbackMessage },
+  };
+}
+
+function toWorkspacesErrorResponse(
+  error: unknown,
+  logContext: string,
+  fallbackMessage: string,
+): {
+  status: 403 | 500 | 503;
+  body: { message: string; code?: string };
+} {
+  if (error instanceof AgentControlError) {
+    const rawStatus = controlErrorStatus(error.code);
+    return {
+      status: rawStatus === 403 || rawStatus === 503 ? rawStatus : 500,
+      body: { message: error.message, code: error.code },
     };
   }
   logger.error(`${logContext}:`, error);
@@ -891,12 +1165,12 @@ function toHookConfigErrorResponse(
   error: unknown,
   logContext: string,
   fallbackMessage: string,
-): { status: 400 | 409 | 500 | 503; body: { message: string } } {
+): { status: 400 | 409 | 500 | 503; body: { message: string; code?: string } } {
   if (error instanceof AgentControlError) {
     const status = controlErrorStatus(error.code);
     return {
-      status: status === 404 ? 500 : status,
-      body: { message: error.message },
+      status: status === 403 || status === 404 ? 500 : status,
+      body: { message: error.message, code: error.code },
     };
   }
   if (error instanceof ClaudeHookConfigError) {
@@ -922,6 +1196,162 @@ export function registerPodiumRoutes(
   options: PodiumRoutesOptions,
 ): void {
   const { keepAliveMs = PODIUM_SSE_KEEPALIVE_MS, settingsController } = options;
+  const platform = options.platform ?? process.platform;
+  const getHomedir = options.getHomedir ?? os.homedir;
+  const getWorkspaceFolders = options.getWorkspaceFolders ?? (() => []);
+  const getAllowOutsideWorkspaceAccess =
+    options.getAllowOutsideWorkspaceAccess ?? (() => false);
+  const getAgentHomes = options.getAgentHomes ?? (() => []);
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const validationOptions: CwdValidationOptions = {
+    platform,
+    homedir: getHomedir,
+  };
+
+  const resolveCanonicalVscodeWorkspaces = async (): Promise<
+    Array<{ path: string; name: string; source: "vscode" }>
+  > => {
+    const rawFolders = getWorkspaceFolders();
+    const resolved: Array<{ path: string; name: string; source: "vscode" }> =
+      [];
+    for (const folder of rawFolders) {
+      try {
+        const canonical = await resolveLocalRealpath(
+          folder.path,
+          validationOptions,
+        );
+        let duplicate = false;
+        for (const existing of resolved) {
+          if (
+            await isSameDirectory(existing.path, canonical, validationOptions)
+          ) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (!duplicate) {
+          resolved.push({
+            path: canonical,
+            name: folder.name || pathApi.basename(canonical) || canonical,
+            source: "vscode",
+          });
+        }
+      } catch {
+        // Ignore unavailable/non-local/deleted workspace entries.
+      }
+    }
+    return resolved;
+  };
+
+  const resolveEligibleRecentWorkspaces = async (
+    hub: SessionHub,
+    vscodeWorkspaces: ReadonlyArray<{ path: string }>,
+    optionsArg?: { matchCanonicalCwd?: string },
+  ): Promise<
+    Array<{
+      path: string;
+      name: string;
+      source: "recent";
+      lastUsedAt?: string;
+    }>
+  > => {
+    const sessions = await hub.listSessions({ limit: 50 });
+    const agentHomes = getAgentHomes();
+    const unsafeRecentAnchors = await resolveUnsafeRecentAnchors(
+      agentHomes,
+      validationOptions,
+    );
+    const recentValidationOptions: CwdValidationOptions = {
+      ...validationOptions,
+      unsafeRecentAnchors,
+    };
+    const seenRawCwds = new Set<string>();
+    const recent: Array<{
+      path: string;
+      name: string;
+      source: "recent";
+      lastUsedAt?: string;
+    }> = [];
+
+    for (const session of sessions) {
+      if (
+        !optionsArg?.matchCanonicalCwd &&
+        recent.length >= MAX_RECENT_WORKSPACES
+      ) {
+        break;
+      }
+      const rawCwd = session.cwd?.trim();
+      if (!rawCwd || seenRawCwds.has(rawCwd)) {
+        continue;
+      }
+      seenRawCwds.add(rawCwd);
+      let canonical: string;
+      try {
+        canonical = await resolveLocalRealpath(rawCwd, recentValidationOptions);
+      } catch {
+        continue;
+      }
+      if (
+        await isUnsafeRecentRoot(canonical, agentHomes, recentValidationOptions)
+      ) {
+        continue;
+      }
+      if (optionsArg?.matchCanonicalCwd) {
+        if (
+          await isSameDirectory(
+            canonical,
+            optionsArg.matchCanonicalCwd,
+            recentValidationOptions,
+          )
+        ) {
+          return [
+            {
+              path: canonical,
+              name: pathApi.basename(canonical) || canonical,
+              source: "recent",
+              ...(session.updatedAt ? { lastUsedAt: session.updatedAt } : {}),
+            },
+          ];
+        }
+        continue;
+      }
+      let matchesVscode = false;
+      for (const ws of vscodeWorkspaces) {
+        if (
+          await isSameDirectory(ws.path, canonical, recentValidationOptions)
+        ) {
+          matchesVscode = true;
+          break;
+        }
+      }
+      if (matchesVscode) {
+        continue;
+      }
+      let duplicate = false;
+      for (const existing of recent) {
+        if (
+          await isSameDirectory(
+            existing.path,
+            canonical,
+            recentValidationOptions,
+          )
+        ) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        recent.push({
+          path: canonical,
+          name: pathApi.basename(canonical) || canonical,
+          source: "recent",
+          ...(session.updatedAt ? { lastUsedAt: session.updatedAt } : {}),
+        });
+      }
+    }
+    return recent;
+  };
+
   const resolveHub = (): SessionHub => {
     const resolved = options.getHub ? options.getHub() : options.hub;
     if (!resolved) {
@@ -958,6 +1388,151 @@ export function registerPodiumRoutes(
     const { agentId, limit } = c.req.valid("query");
     const sessions = await resolveHub().listSessions({ agentId, limit });
     return c.json(sessions, 200);
+  });
+
+  app.openapi(createSessionRoute, async (c) => {
+    const body = c.req.valid("json");
+    const hub = resolveHub();
+    try {
+      const canonicalCwd = await resolveLocalRealpath(
+        body.cwd,
+        validationOptions,
+      );
+      const authorizedCwdIdentity = await captureDirectoryIdentity(
+        canonicalCwd,
+        validationOptions,
+      );
+      const allowOutside = getAllowOutsideWorkspaceAccess();
+      if (!allowOutside) {
+        const vscodeWorkspaces = await resolveCanonicalVscodeWorkspaces();
+        let allowed = false;
+        for (const ws of vscodeWorkspaces) {
+          if (await isWithinRoot(ws.path, canonicalCwd, validationOptions)) {
+            allowed = true;
+            break;
+          }
+        }
+        if (!allowed) {
+          const matchedRecent = await resolveEligibleRecentWorkspaces(
+            hub,
+            vscodeWorkspaces,
+            { matchCanonicalCwd: canonicalCwd },
+          );
+          if (matchedRecent.length > 0) {
+            allowed = true;
+          }
+        }
+        if (!allowed) {
+          throw new AgentControlError(
+            "workspace_forbidden",
+            "Directory is outside open VS Code workspaces. Open a folder in VS Code, pick an eligible recent project, or enable 'agent-maestro.allowOutsideWorkspaceAccess' in VS Code settings.",
+          );
+        }
+      }
+
+      const result = await hub.createSession({
+        agentId: body.agentId,
+        cwd: canonicalCwd,
+        cwdIdentity: authorizedCwdIdentity,
+        text: body.text,
+        ...(body.clientRequestId
+          ? { clientRequestId: body.clientRequestId }
+          : {}),
+        ...(body.config ? { config: body.config } : {}),
+      });
+
+      // Log only safe metadata — never log user prompt text.
+      logger.info(
+        `Created Podium session: agentId=${body.agentId} nativeId=${result.session.nativeId} cwd=${canonicalCwd}${body.config ? ` config=${JSON.stringify(body.config)}` : ""}`,
+      );
+      return c.json(result, 201);
+    } catch (error) {
+      const err = toCreateSessionErrorResponse(
+        error,
+        `Failed to create session for agent ${body.agentId}`,
+        "Failed to create session",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(getPodiumWorkspacesRoute, async (c) => {
+    try {
+      const hub = resolveHub();
+      const allowOutsideWorkspaceAccess = getAllowOutsideWorkspaceAccess();
+      const vscodeWorkspaces = await resolveCanonicalVscodeWorkspaces();
+      const recentWorkspaces = await resolveEligibleRecentWorkspaces(
+        hub,
+        vscodeWorkspaces,
+      );
+
+      let homeDir: string | null = null;
+      if (allowOutsideWorkspaceAccess) {
+        try {
+          homeDir = await resolveLocalRealpath(getHomedir(), validationOptions);
+        } catch {
+          homeDir = null;
+        }
+      }
+
+      return c.json(
+        {
+          vscodeWorkspaces,
+          recentWorkspaces,
+          homeDir,
+          allowOutsideWorkspaceAccess,
+        },
+        200,
+      );
+    } catch (error) {
+      const err = toWorkspacesErrorResponse(
+        error,
+        "Failed to discover Podium workspaces",
+        "Failed to load workspace suggestions",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(getPodiumDirectoriesRoute, async (c) => {
+    const { path: rawPath, showHidden } = c.req.valid("query");
+    try {
+      const allowOutside = getAllowOutsideWorkspaceAccess();
+      const vscodeWorkspaces = await resolveCanonicalVscodeWorkspaces();
+      const allowedRoots = vscodeWorkspaces.map((w) => w.path);
+
+      let targetDir: string;
+      if (rawPath) {
+        targetDir = await resolveLocalRealpath(rawPath, validationOptions);
+      } else if (allowedRoots.length > 0) {
+        targetDir = allowedRoots[0];
+      } else if (allowOutside) {
+        targetDir = await resolveLocalRealpath(getHomedir(), validationOptions);
+      } else {
+        throw new AgentControlError(
+          "workspace_forbidden",
+          "Directory is outside open VS Code workspaces. Open a folder in VS Code, pick an eligible recent project, or enable 'agent-maestro.allowOutsideWorkspaceAccess' in VS Code settings.",
+        );
+      }
+
+      const listing = await listAllowedSubdirectories(
+        targetDir,
+        {
+          allowOutsideWorkspaceAccess: allowOutside,
+          allowedRoots,
+          showHidden,
+        },
+        validationOptions,
+      );
+      return c.json(listing, 200);
+    } catch (error) {
+      const err = toDirectoriesErrorResponse(
+        error,
+        "Failed to list Podium directories",
+        "Failed to list directories",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 
   app.openapi(getSessionRoute, async (c) => {

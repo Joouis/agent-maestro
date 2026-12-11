@@ -59,6 +59,7 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
       forkSession: false,
       renameSession: true,
       configureSession: true,
+      createSession: true,
     },
     createdAt: "2026-12-10T23:55:00.000Z",
     updatedAt: "2026-12-10T23:55:00.000Z",
@@ -242,6 +243,7 @@ describe("TranscriptPane", () => {
         forkSession: false,
         renameSession: false,
         configureSession: true,
+        createSession: true,
       },
     });
     const renamable = makeSession({
@@ -374,5 +376,109 @@ describe("TranscriptPane", () => {
     expect(screen.getByTestId("header-config-summary").textContent).toBe(
       "Claude Sonnet 4.6 · High",
     );
+  });
+
+  it("keeps optimistic user bubble through turn_status: running, clears only on user_message, and shows session.lastError with Restore to draft", () => {
+    const onRestore = vi.fn();
+    const { rerender } = render(
+      <TranscriptPane
+        session={makeSession({ status: "running" })}
+        events={[
+          {
+            seq: 1,
+            ts: "2026-12-11T00:00:01.000Z",
+            type: "turn_status",
+            status: "running",
+          },
+        ]}
+        optimisticUserText="My initial prompt"
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onRestoreOptimisticToDraft={onRestore}
+        onBackMobile={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    // Still visible after turn_status: running!
+    expect(screen.getByTestId("optimistic-user-bubble").textContent).toBe(
+      "My initial prompt",
+    );
+
+    // Clears once persisted user_message arrives.
+    rerender(
+      <TranscriptPane
+        session={makeSession({ status: "running" })}
+        events={[
+          {
+            seq: 1,
+            ts: "2026-12-11T00:00:01.000Z",
+            type: "turn_status",
+            status: "running",
+          },
+          {
+            seq: 2,
+            ts: "2026-12-11T00:00:02.000Z",
+            type: "user_message",
+            id: "u1",
+            text: "My initial prompt",
+          },
+        ]}
+        optimisticUserText="My initial prompt"
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onRestoreOptimisticToDraft={onRestore}
+        onBackMobile={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("optimistic-user-bubble")).toBeNull();
+
+    // Renders session.lastError banner with Restore to draft action on terminal error.
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          status: "error",
+          lastError: "Model authentication failed",
+        })}
+        events={[]}
+        optimisticUserText="My initial prompt"
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onRestoreOptimisticToDraft={onRestore}
+        onBackMobile={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("optimistic-user-bubble")).toBeNull();
+    expect(
+      screen.getByTestId("session-last-error-banner").textContent,
+    ).toContain("Model authentication failed");
+    fireEvent.click(screen.getByRole("button", { name: /Restore to draft/i }));
+    expect(onRestore).toHaveBeenCalledTimes(1);
   });
 });

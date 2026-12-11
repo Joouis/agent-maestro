@@ -94,6 +94,9 @@ function capabilityPills(agent: AgentInfo): string[] {
   if (agent.capabilities.configureSession) {
     pills.push("Model / Mode");
   }
+  if (agent.capabilities.createSession) {
+    pills.push("New chat");
+  }
   return pills;
 }
 

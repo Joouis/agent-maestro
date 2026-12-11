@@ -11,6 +11,11 @@ export interface AcpTransport {
   readonly pid?: number;
   readonly usesWindowsCmdWrapper?: boolean;
   send(line: string): void;
+  /**
+   * Writes a single JSON-RPC line and resolves once the underlying stream's
+   * write callback completes (rejecting on immediate broken-pipe/closed errors).
+   */
+  sendAsync?(line: string): Promise<void>;
   close(): void;
   onLine(handler: (line: string) => void): void;
   onClose(handler: (reason?: string) => void): void;
@@ -99,6 +104,30 @@ export class AcpRpcError extends Error {
   }
 }
 
+/**
+ * Thrown by `AcpClient.startPrompt` when the underlying transport write fails
+ * partway through (`sendAsync` rejection after attempting to write the prompt
+ * frame), leaving turn-1 dispatch state uncertain.
+ */
+export class AcpPromptWriteError extends AcpRpcError {
+  constructor(message: string) {
+    super(message);
+    this.name = "AcpPromptWriteError";
+  }
+}
+
+/**
+ * Thrown when a transport refuses a write BEFORE attempting to send any bytes
+ * (e.g. transport already closed or stdin already destroyed), so retrying is
+ * guaranteed safe and never duplicates turn 1.
+ */
+export class AcpPreWriteClosedError extends AcpRpcError {
+  constructor(message: string) {
+    super(message);
+    this.name = "AcpPreWriteClosedError";
+  }
+}
+
 const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
 const LIST_SESSIONS_TIMEOUT_MS = 10_000;
 const CLOSE_SESSION_TIMEOUT_MS = 3_000;
@@ -108,6 +137,8 @@ interface PendingRpc {
   method: string;
   resolve: (result: Record<string, unknown>) => void;
   reject: (err: Error) => void;
+  /** Optional synchronous callback invoked inside `handleLine` BEFORE the next line in the same chunk is parsed. */
+  onResult?: (result: Record<string, unknown>) => void;
   timer?: NodeJS.Timeout;
 }
 
@@ -188,9 +219,50 @@ class StdioAcpTransport implements AcpTransport {
 
   send(line: string): void {
     if (this.closed || !this.child.stdin || this.child.stdin.destroyed) {
-      throw new AcpRpcError("ACP transport is closed");
+      throw new AcpPreWriteClosedError("ACP transport is closed");
     }
     this.child.stdin.write(`${line}\n`);
+  }
+
+  sendAsync(line: string): Promise<void> {
+    if (this.closed || !this.child.stdin || this.child.stdin.destroyed) {
+      return Promise.reject(
+        new AcpPreWriteClosedError("ACP transport is closed"),
+      );
+    }
+    const stdin = this.child.stdin;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: Error | null) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        stdin.off("error", onError);
+        stdin.off("close", onClose);
+        if (err) {
+          reject(
+            err instanceof AcpRpcError
+              ? err
+              : new AcpRpcError(`ACP stdin write failed: ${err.message}`),
+          );
+        } else {
+          resolve();
+        }
+      };
+      const onError = (err: Error) => finish(err);
+      const onClose = () =>
+        finish(new AcpRpcError("ACP transport closed during write"));
+      stdin.once("error", onError);
+      stdin.once("close", onClose);
+      try {
+        stdin.write(`${line}\n`, (err) => {
+          finish(err ?? null);
+        });
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   close(): void {
@@ -377,6 +449,7 @@ export class AcpClient {
   async newSession(params: {
     cwd: string;
     mcpServers?: unknown[];
+    onResult?: (result: Record<string, unknown>) => void;
   }): Promise<Record<string, unknown>> {
     return this.sendRequest(
       "session/new",
@@ -385,6 +458,7 @@ export class AcpClient {
         mcpServers: params.mcpServers ?? [],
       },
       this.controlTimeoutMs,
+      params.onResult,
     );
   }
 
@@ -392,6 +466,7 @@ export class AcpClient {
     sessionId: string;
     configId: string;
     value: string;
+    onResult?: (result: Record<string, unknown>) => void;
   }): Promise<Record<string, unknown>> {
     return this.sendRequest(
       "session/set_config_option",
@@ -401,7 +476,73 @@ export class AcpClient {
         value: params.value,
       },
       this.controlTimeoutMs,
+      params.onResult,
     );
+  }
+
+  /**
+   * Sends `session/prompt` and resolves once the request frame has been written
+   * to the transport without immediate write/EPIPE errors, returning an
+   * asynchronous `completion` promise for the long-running turn result.
+   */
+  async startPrompt(params: {
+    sessionId: string;
+    text: string;
+  }): Promise<{ completion: Promise<AcpPromptResult> }> {
+    if (this.closed) {
+      throw new AcpPreWriteClosedError(`ACP client (${this.label}) is closed`);
+    }
+    const id = this.nextId++;
+    let resolveCompletion!: (raw: Record<string, unknown>) => void;
+    let rejectCompletion!: (err: Error) => void;
+    const rawCompletion = new Promise<Record<string, unknown>>(
+      (resolve, reject) => {
+        resolveCompletion = resolve;
+        rejectCompletion = reject;
+      },
+    );
+
+    const entry: PendingRpc = {
+      method: "session/prompt",
+      resolve: resolveCompletion,
+      reject: rejectCompletion,
+    };
+    this.pending.set(id, entry);
+
+    const frame = JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "session/prompt",
+      params: {
+        sessionId: params.sessionId,
+        prompt: [{ type: "text", text: params.text }],
+      },
+    });
+
+    try {
+      if (this.transport.sendAsync) {
+        await this.transport.sendAsync(frame);
+      } else {
+        this.transport.send(frame);
+      }
+    } catch (err) {
+      this.pending.delete(id);
+      // Avoid unhandled rejection on the unused completion promise.
+      rawCompletion.catch(() => undefined);
+      if (err instanceof AcpPreWriteClosedError) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new AcpPromptWriteError(message);
+    }
+
+    const completion = rawCompletion.then((raw) => ({
+      stopReason: asString(raw.stopReason),
+      usage: asRecord(raw.usage),
+      raw,
+    }));
+
+    return { completion };
   }
 
   /**
@@ -478,6 +619,7 @@ export class AcpClient {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number | null,
+    onResult?: (result: Record<string, unknown>) => void,
   ): Promise<Record<string, unknown>> {
     if (this.closed) {
       return Promise.reject(
@@ -486,7 +628,7 @@ export class AcpClient {
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const entry: PendingRpc = { method, resolve, reject };
+      const entry: PendingRpc = { method, resolve, reject, onResult };
       if (timeoutMs !== null && timeoutMs > 0) {
         entry.timer = setTimeout(() => {
           this.pending.delete(id);
@@ -564,7 +706,18 @@ export class AcpClient {
         entry.reject(new AcpRpcError(message, code, errRec.data));
         return;
       }
-      entry.resolve(asRecord(msg.result) ?? {});
+      const result = asRecord(msg.result) ?? {};
+      if (entry.onResult) {
+        try {
+          entry.onResult(result);
+        } catch (err) {
+          logger.debug(
+            `[acp:${this.label}] onResult callback error for ${entry.method}:`,
+            err,
+          );
+        }
+      }
+      entry.resolve(result);
       return;
     }
 

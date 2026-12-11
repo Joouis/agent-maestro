@@ -4,12 +4,15 @@ import {
   AgentControlError,
   type AgentId,
   type AgentInfo,
+  type CreateSessionInput,
+  type CreateSessionResult,
   type InteractionReply,
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type PodiumSettings,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionConfig,
   type SessionConfigOptions,
   type SessionDelta,
   type SessionStreamEvent,
@@ -22,10 +25,66 @@ import {
 } from "./types";
 
 const DEFAULT_IDLE_GRACE_MS = 60_000;
+const DEFAULT_CREATE_IDEMPOTENCY_TTL_MS = 120_000;
+const MAX_ACTIVE_IDEMPOTENCY_ENTRIES = 512;
+
+interface CreateIdempotencyEntry {
+  fingerprint: string;
+  status: "in_flight" | "succeeded" | "uncertain";
+  promise?: Promise<CreateSessionResult>;
+  result?: CreateSessionResult;
+  sessionId?: string;
+  terminalError?: string;
+  removed?: boolean;
+  expiresAt?: number;
+}
 
 export interface SessionHubOptions {
   /** Idle grace period after the last SSE subscriber disconnects before stopping driver watchers. */
   idleGraceMs?: number;
+  /** Override settled `clientRequestId` idempotency TTL in ms (default 120_000). */
+  createIdempotencyTtlMs?: number;
+  /** Clock injection for unit tests. */
+  now?: () => number;
+}
+
+function normalizeCreateConfig(
+  config?: SessionConfig,
+): SessionConfig | undefined {
+  if (!config) {
+    return undefined;
+  }
+  const normalized: SessionConfig = {};
+  if (config.model !== undefined) {
+    normalized.model = config.model;
+  }
+  if (config.effort !== undefined) {
+    normalized.effort = config.effort;
+  }
+  if (config.permissionMode !== undefined) {
+    normalized.permissionMode = config.permissionMode;
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function buildCreateFingerprint(
+  agentId: AgentId,
+  cwd: string,
+  text: string,
+  config?: SessionConfig,
+): string {
+  return JSON.stringify({
+    agentId,
+    cwd,
+    text,
+    config: config
+      ? {
+          effort: config.effort ?? null,
+          model: config.model ?? null,
+          permissionMode: config.permissionMode ?? null,
+        }
+      : null,
+  });
 }
 
 type GlobalListener = (delta: SessionDelta) => void;
@@ -51,13 +110,22 @@ export class SessionHub {
     Set<SessionEventListener>
   >();
   private readonly disposeListeners = new Set<() => void>();
+  private readonly createIdempotency = new Map<
+    string,
+    CreateIdempotencyEntry
+  >();
   private readonly idleGraceMs: number;
+  private readonly createIdempotencyTtlMs: number;
+  private readonly now: () => number;
   private watching = false;
   private disposed = false;
   private stopTimer?: NodeJS.Timeout;
 
   constructor(drivers: AgentDriver[] = [], options: SessionHubOptions = {}) {
     this.idleGraceMs = options.idleGraceMs ?? DEFAULT_IDLE_GRACE_MS;
+    this.createIdempotencyTtlMs =
+      options.createIdempotencyTtlMs ?? DEFAULT_CREATE_IDEMPOTENCY_TTL_MS;
+    this.now = options.now ?? (() => Date.now());
     for (const driver of drivers) {
       this.registerDriver(driver);
     }
@@ -107,6 +175,7 @@ export class SessionHub {
               forkSession: false,
               renameSession: false,
               configureSession: false,
+              createSession: false,
             },
             warnings: [error instanceof Error ? error.message : String(error)],
           };
@@ -200,6 +269,145 @@ export class SessionHub {
       );
     }
     return driver.sendMessage(nativeId, input);
+  }
+
+  async createSession(input: CreateSessionInput): Promise<CreateSessionResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session hub has been disposed",
+      );
+    }
+    const driver = this.drivers.get(input.agentId);
+    if (!driver) {
+      throw new AgentControlError("session_not_found", "Agent not found");
+    }
+    if (!driver.createSession) {
+      throw new AgentControlError(
+        "unsupported",
+        `Agent "${driver.id}" does not support creating new sessions`,
+      );
+    }
+    const trimmedText = input.text.trim();
+    if (!trimmedText) {
+      throw new AgentControlError(
+        "unsupported",
+        "Message text cannot be empty",
+      );
+    }
+    const normalizedConfig = normalizeCreateConfig(input.config);
+    const clientRequestId = input.clientRequestId?.trim() || undefined;
+
+    if (!clientRequestId) {
+      return driver.createSession({
+        cwd: input.cwd,
+        ...(input.cwdIdentity ? { cwdIdentity: input.cwdIdentity } : {}),
+        text: trimmedText,
+        ...(normalizedConfig ? { config: normalizedConfig } : {}),
+      });
+    }
+
+    this.pruneExpiredIdempotencyEntries();
+
+    const fingerprint = buildCreateFingerprint(
+      input.agentId,
+      input.cwd,
+      trimmedText,
+      normalizedConfig,
+    );
+
+    const existing = this.createIdempotency.get(clientRequestId);
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) {
+        throw new AgentControlError(
+          "idempotency_conflict",
+          "clientRequestId was already used with different session parameters",
+        );
+      }
+      if (existing.status === "in_flight" && existing.promise) {
+        return existing.promise;
+      }
+      if (existing.status === "uncertain") {
+        throw new AgentControlError(
+          "idempotency_conflict",
+          "Turn 1 may already be running after an interrupted creation request; check the session list or submit as a new draft",
+          {
+            uncertainDispatch: true,
+            sessionId: existing.sessionId,
+          },
+        );
+      }
+      if (existing.status === "succeeded" && existing.result) {
+        if (existing.removed) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            existing.terminalError ??
+              "Session failed to start before writing history",
+          );
+        }
+        const live = await this.getSession(existing.result.session.id);
+        if (!live) {
+          existing.removed = true;
+          throw new AgentControlError(
+            "runtime_unavailable",
+            existing.terminalError ??
+              "Session failed to start before writing history",
+          );
+        }
+        return {
+          session: live,
+          ...(existing.result.turnId ? { turnId: existing.result.turnId } : {}),
+        };
+      }
+    }
+
+    if (this.createIdempotency.size >= MAX_ACTIVE_IDEMPOTENCY_ENTRIES) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Too many concurrent or recently settled session creation requests; please retry shortly",
+      );
+    }
+
+    const entry: CreateIdempotencyEntry = {
+      fingerprint,
+      status: "in_flight",
+    };
+
+    const promise = driver
+      .createSession({
+        cwd: input.cwd,
+        ...(input.cwdIdentity ? { cwdIdentity: input.cwdIdentity } : {}),
+        text: trimmedText,
+        ...(normalizedConfig ? { config: normalizedConfig } : {}),
+      })
+      .then((result) => {
+        if (this.createIdempotency.get(clientRequestId) === entry) {
+          entry.status = "succeeded";
+          entry.result = result;
+          entry.sessionId = result.session.id;
+          entry.promise = undefined;
+          entry.expiresAt = this.now() + this.createIdempotencyTtlMs;
+        }
+        return result;
+      })
+      .catch((error: unknown) => {
+        if (this.createIdempotency.get(clientRequestId) === entry) {
+          if (error instanceof AgentControlError && error.uncertainDispatch) {
+            entry.status = "uncertain";
+            entry.sessionId = error.sessionId;
+            entry.terminalError = error.message;
+            entry.promise = undefined;
+            entry.expiresAt = this.now() + this.createIdempotencyTtlMs;
+          } else {
+            this.createIdempotency.delete(clientRequestId);
+          }
+        }
+        throw error;
+      });
+
+    entry.promise = promise;
+    this.createIdempotency.set(clientRequestId, entry);
+    return promise;
   }
 
   async interruptTurn(sessionId: string): Promise<void> {
@@ -469,6 +677,7 @@ export class SessionHub {
     this.podiumStateListeners.clear();
     this.globalClientCountListeners.clear();
     this.sessionListeners.clear();
+    this.createIdempotency.clear();
     for (const cb of Array.from(this.disposeListeners)) {
       this.disposeListeners.delete(cb);
       try {
@@ -566,11 +775,37 @@ export class SessionHub {
   }
 
   private emitGlobal(delta: SessionDelta): void {
+    if (delta.type === "session_removed") {
+      for (const entry of this.createIdempotency.values()) {
+        if (
+          entry.sessionId === delta.sessionId ||
+          entry.result?.session.id === delta.sessionId
+        ) {
+          entry.removed = true;
+          if (delta.reason) {
+            entry.terminalError = delta.reason;
+          }
+        }
+      }
+    }
     for (const listener of this.globalListeners) {
       try {
         listener(delta);
       } catch (error) {
         logger.debug("SessionHub global listener error:", error);
+      }
+    }
+  }
+
+  private pruneExpiredIdempotencyEntries(): void {
+    const now = this.now();
+    for (const [key, entry] of this.createIdempotency.entries()) {
+      if (
+        entry.status !== "in_flight" &&
+        entry.expiresAt !== undefined &&
+        entry.expiresAt <= now
+      ) {
+        this.createIdempotency.delete(key);
       }
     }
   }

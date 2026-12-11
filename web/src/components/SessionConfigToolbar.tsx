@@ -190,7 +190,7 @@ function ensureOptionPresent(
   ];
 }
 
-interface ConfigMenuProps {
+export interface ConfigMenuProps {
   fieldLabel: string;
   placeholder: string;
   value?: string;
@@ -210,7 +210,7 @@ interface ConfigMenuProps {
   onSelect: (value: string) => void;
 }
 
-function ConfigMenu({
+export function ConfigMenu({
   fieldLabel,
   placeholder,
   value,

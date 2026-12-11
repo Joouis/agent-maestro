@@ -59,7 +59,7 @@
         "agent-maestro.allowOutsideWorkspaceAccess": {
           "type": "boolean",
           "default": false,
-          "description": "Allow the extension to access files outside of the current workspace",
+          "description": "Allow the extension to access files, browse/launch Podium New Chat directories, and update VS Code workspace folders outside currently open workspaces",
           "scope": "application"
         },
         "agent-maestro.fallbackModelId": {

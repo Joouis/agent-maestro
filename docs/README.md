@@ -18,6 +18,7 @@ The running `/openapi.json` supplies route schemas. It complements these guides;
 ## Runbooks and Contribution
 
 - [Testing](testing.md): local checks, suite locations, manual validation, and pre-release live CLI regression.
+- [v3 Pre-Release Checklist](v3-release-checklist.md): P0/P1 release gates for v3.0.0 (startup latency, VSIX size vs. v2, resource leaks, security, cross-platform, and upgrade checks).
 - [Codex collaboration E2E](codex-multi-agent-e2e.md): authenticated manual test.
 - [Contributor instructions](../AGENTS.md), [release procedure](../.claude/commands/release.md), and [issue tracker](agents/issue-tracker.md).
 - [Code-review workflow](../.agents/skills/code-review/SKILL.md), [Review-council workflow](../.agents/skills/review-council/SKILL.md), [LLM proxy E2E workflow](../.agents/skills/proxy-e2e/SKILL.md), and [Podium live browser E2E workflow](../.agents/skills/podium-e2e/SKILL.md).
@@ -41,6 +42,7 @@ These explain why a feature was built or deferred. Their status blocks identify 
 | [Podium Phase 3 (Claude Code Integration), 2026-12-10](2026-12-10-podium-phase3-design.md)             | Implemented on `v3`; Phase 3a `~/.claude/projects` live tail, PID guard, and `stream-json` managed control   |
 | [Podium Phase 3b (Claude Approval Hook & Away Mode), 2026-12-10](2026-12-10-podium-phase3b-design.md)  | Implemented on `v3`; opt-in HTTP `PermissionRequest` hook, Away Mode, and remote external approvals          |
 | [Podium Phase 4 (Copilot CLI, Antigravity CLI, & ACP), 2026-12-10](2026-12-10-podium-phase4-design.md) | Implemented on `v3`; shared ACP client/controller, Copilot & Antigravity drivers, 4-agent UI & Remote gating |
+| [Podium New Chat (Multi-Agent Session Creation), 2026-12-11](2026-12-11-podium-new-chat-design.md)     | Implemented on `v3`; deferred Draft View, Workspace Picker, safe defaults, 4-agent creation                  |
 
 ## Maintaining Documentation
 

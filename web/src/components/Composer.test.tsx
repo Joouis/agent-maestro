@@ -35,6 +35,7 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
       forkSession: false,
       renameSession: true,
       configureSession: true,
+      createSession: true,
     },
     createdAt: "2026-12-10T10:00:00.000Z",
     updatedAt: "2026-12-10T10:00:00.000Z",
@@ -126,6 +127,7 @@ describe("Composer", () => {
           forkSession: false,
           renameSession: true,
           configureSession: false,
+          createSession: false,
         },
       });
       const freshStillBusy = makeSession({
@@ -188,6 +190,7 @@ describe("Composer", () => {
         forkSession: false,
         renameSession: true,
         configureSession: false,
+        createSession: false,
       },
     });
 
@@ -235,6 +238,7 @@ describe("Composer", () => {
         forkSession: false,
         renameSession: true,
         configureSession: false,
+        createSession: false,
       },
     });
 
@@ -263,6 +267,7 @@ describe("Composer", () => {
         forkSession: false,
         renameSession: true,
         configureSession: true,
+        createSession: true,
       },
     });
 
@@ -364,6 +369,7 @@ describe("Composer", () => {
           forkSession: false,
           renameSession: true,
           configureSession: false,
+          createSession: false,
         },
       });
       const unlockedSession = makeSession({

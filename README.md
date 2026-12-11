@@ -127,16 +127,16 @@ Run **Agent Maestro: Select Fallback Model** to choose a model for requests whos
 
 Use VS Code settings for the following options. The port can be set per workspace; the other settings have application scope.
 
-| Setting                                     | Default | Purpose                                                                                              |
-| ------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------- |
-| `agent-maestro.proxyServerPort`             | `23333` | Proxy HTTP port                                                                                      |
-| `agent-maestro.fallbackModelId`             | `""`    | Fallback model; configure through the command above                                                  |
-| `agent-maestro.allowOutsideWorkspaceAccess` | `false` | Permit filesystem access outside the workspace                                                       |
-| `agent-maestro.proxyServerCorsOrigins`      | `[]`    | Browser origins allowed; see [Browser Origins](#browser-origins)                                     |
-| `agent-maestro.codexHome`                   | `""`    | Optional override for Codex home directory (defaults to `CODEX_HOME` or `~/.codex`)                  |
-| `agent-maestro.claudeHome`                  | `""`    | Optional override for Claude Code home directory (defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`)    |
-| `agent-maestro.copilotHome`                 | `""`    | Optional override for GitHub Copilot CLI home directory (defaults to `COPILOT_HOME` or `~/.copilot`) |
-| `agent-maestro.agyHome`                     | `""`    | Optional override for Antigravity CLI data directory (defaults to `~/.gemini/antigravity-cli`)       |
+| Setting                                     | Default | Purpose                                                                                                                      |
+| ------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `agent-maestro.proxyServerPort`             | `23333` | Proxy HTTP port                                                                                                              |
+| `agent-maestro.fallbackModelId`             | `""`    | Fallback model; configure through the command above                                                                          |
+| `agent-maestro.allowOutsideWorkspaceAccess` | `false` | Permit filesystem access, Podium New Chat directories, and remote workspace folder updates outside currently open workspaces |
+| `agent-maestro.proxyServerCorsOrigins`      | `[]`    | Browser origins allowed; see [Browser Origins](#browser-origins)                                                             |
+| `agent-maestro.codexHome`                   | `""`    | Optional override for Codex home directory (defaults to `CODEX_HOME` or `~/.codex`)                                          |
+| `agent-maestro.claudeHome`                  | `""`    | Optional override for Claude Code home directory (defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`)                            |
+| `agent-maestro.copilotHome`                 | `""`    | Optional override for GitHub Copilot CLI home directory (defaults to `COPILOT_HOME` or `~/.copilot`)                         |
+| `agent-maestro.agyHome`                     | `""`    | Optional override for Antigravity CLI data directory (defaults to `~/.gemini/antigravity-cli`)                               |
 
 The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. Restart the extension host after changing the port.
 
@@ -148,7 +148,10 @@ The configurator warns about a workspace-root `.env` that can override user sett
 
 ## Podium (Remote Companion UI)
 
-Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port Forwarding / Dev Tunnels) to live-watch and manage local **Codex**, **Claude Code**, **GitHub Copilot CLI** (`copilot --acp`), and **Antigravity CLI** (`agy acp --stdio`) sessions from a desktop or mobile browser. Set an **Admin API Key** before exposing a public Dev Tunnel; `/podium` uses an `HttpOnly` session cookie after sign-in. Supported sessions (Codex, Claude Code, and GitHub Copilot CLI) can be renamed inline from the sidebar or header, writing directly back to each agent's native session metadata. Interactive sessions also display and allow switching the active **Model**, **Reasoning Effort**, and **Permission Mode** directly from the toolbar below the composer (with elevated-risk modes clearly highlighted). Click **Environment Doctor** at the bottom of the sidebar to inspect locally installed agents, CLI versions, session storage paths, capabilities, and active warnings.
+Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port Forwarding / Dev Tunnels) to live-watch, start, and manage local **Codex**, **Claude Code**, **GitHub Copilot CLI** (`copilot --acp`), and **Antigravity CLI** (`agy acp --stdio`) sessions from a desktop or mobile browser. Set an **Admin API Key** before exposing a public Dev Tunnel; `/podium` uses an `HttpOnly` session cookie after sign-in.
+
+- **New Chat:** Click **New chat** in the sidebar to start a brand-new native session for any available agent with workspace picking, model, reasoning effort, and permission mode controls (defaulting to safe permission modes unless explicitly changed). When `agent-maestro.allowOutsideWorkspaceAccess` is `false` (default), New Chat folder browsing is confined to open local VS Code workspace folders, session creation allows open workspaces or exact eligible recent project directories, and remote `POST /api/v1/workspace/updateWorkspaceFolders` is gated. Starting a new headless Claude Code session also requires the target directory to be trusted in Claude Code's active profile (`.claude.json`) or open in a trusted VS Code workspace.
+- **Session Controls & Diagnostics:** Supported sessions (Codex, Claude Code, and GitHub Copilot CLI) can be renamed inline from the sidebar or header, writing directly back to each agent's native session metadata. Interactive sessions display and allow switching the active **Model**, **Reasoning Effort**, and **Permission Mode** directly from the toolbar below the composer (with elevated-risk modes clearly highlighted). Click **Environment Doctor** at the bottom of the sidebar to inspect locally installed agents, CLI versions, session storage paths, capabilities, and active warnings.
 
 ### Opt-in Claude Code Remote Approvals & Away Mode
 

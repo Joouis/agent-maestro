@@ -80,6 +80,7 @@ function createControllableHub() {
       forkSession: false,
       renameSession: true,
       configureSession: true,
+      createSession: true,
     },
     createdAt: "2026-12-09T00:00:00.000Z",
     updatedAt: "2026-12-09T00:01:00.000Z",
@@ -634,6 +635,7 @@ suite(
                 forkSession: false,
                 renameSession: false,
                 configureSession: false,
+                createSession: false,
               },
               warnings: [],
             };
@@ -664,6 +666,7 @@ suite(
                 forkSession: false,
                 renameSession: false,
                 configureSession: false,
+                createSession: false,
               },
               createdAt: "2026-12-09T00:00:00.000Z",
               updatedAt: "2026-12-09T00:01:00.000Z",
@@ -1022,6 +1025,470 @@ suite(
         assert.strictEqual(missingPatch.status, 404);
       } finally {
         hub.dispose();
+      }
+    });
+
+    test("New Chat endpoints enforce workspace boundaries, idempotency, auth, and workspace folder gate", async () => {
+      const tmpBase = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), "am-newchat-routes-")),
+      );
+      const wsRoot = path.join(tmpBase, "workspace-a");
+      const wsSub = path.join(wsRoot, "packages");
+      const recentDir = path.join(tmpBase, "recent-repo");
+      const recentSub = path.join(recentDir, "sub");
+      const outsideDir = path.join(tmpBase, "outside-secret");
+      await fs.mkdir(wsSub, { recursive: true });
+      await fs.mkdir(recentSub, { recursive: true });
+      await fs.mkdir(outsideDir, { recursive: true });
+
+      let allowOutside = false;
+      let createCount = 0;
+      let nextCreateError: Error | undefined;
+      const createdSessions = new Map<string, UnifiedSession>();
+      let nowMs = 1_000_000;
+
+      const driver: AgentDriver = {
+        id: "codex",
+        async probe() {
+          return {
+            id: "codex",
+            displayName: "Codex",
+            installed: true,
+            storageReadable: true,
+            sessionCount: 1,
+            capabilities: {
+              discoverSessions: true,
+              liveTail: true,
+              sendMessage: true,
+              steerTurn: true,
+              approveInteraction: true,
+              interruptTurn: true,
+              forkSession: false,
+              renameSession: true,
+              configureSession: true,
+              createSession: true,
+            },
+            warnings: [],
+          };
+        },
+        async listSessions() {
+          return [
+            {
+              id: "codex:recent-1",
+              agentId: "codex",
+              nativeId: "recent-1",
+              title: "Recent repo work",
+              cwd: recentDir,
+              source: "cli",
+              controlMode: "discovered",
+              status: "idle",
+              capabilities: {
+                discoverSessions: true,
+                liveTail: true,
+                sendMessage: true,
+                steerTurn: true,
+                approveInteraction: true,
+                interruptTurn: true,
+                forkSession: false,
+                renameSession: true,
+                configureSession: true,
+                createSession: true,
+              },
+              createdAt: "2026-12-10T00:00:00.000Z",
+              updatedAt: "2026-12-10T01:00:00.000Z",
+            },
+            ...Array.from(createdSessions.values()),
+          ];
+        },
+        async getSession(nativeId) {
+          return createdSessions.get(nativeId);
+        },
+        async getEvents() {
+          return [];
+        },
+        async createSession(input) {
+          if (nextCreateError) {
+            const err = nextCreateError;
+            nextCreateError = undefined;
+            throw err;
+          }
+          createCount += 1;
+          const nativeId = `created-${createCount}`;
+          const session: UnifiedSession = {
+            id: `codex:${nativeId}`,
+            agentId: "codex",
+            nativeId,
+            title: input.text.slice(0, 60),
+            cwd: input.cwd,
+            source: "cli",
+            controlMode: "managed",
+            status: "running",
+            capabilities: {
+              discoverSessions: true,
+              liveTail: true,
+              sendMessage: true,
+              steerTurn: true,
+              approveInteraction: true,
+              interruptTurn: true,
+              forkSession: false,
+              renameSession: true,
+              configureSession: true,
+              createSession: true,
+            },
+            ...(input.config ? { config: input.config } : {}),
+            createdAt: "2026-12-11T00:00:00.000Z",
+            updatedAt: "2026-12-11T00:00:00.000Z",
+          };
+          createdSessions.set(nativeId, session);
+          return { session, turnId: `turn-${createCount}` };
+        },
+        startWatching() {},
+        stopWatching() {},
+      };
+
+      const hub = new SessionHub([driver], {
+        idleGraceMs: 0,
+        now: () => nowMs,
+      });
+      const server = new ProxyServer(
+        23333,
+        { extensionPath: process.cwd() } as vscode.ExtensionContext,
+        {
+          webDistDir: webDir,
+          sessionHub: hub,
+          getWorkspaceFolders: () => [{ name: "workspace-a", path: wsRoot }],
+          getAllowOutsideWorkspaceAccess: () => allowOutside,
+        },
+      );
+      server.setAdminApiKey(ADMIN);
+      server.setLlmApiKey("llm-only-secret-012345");
+
+      const app = (server as unknown as { app: OpenAPIHono }).app;
+      const adminHeaders = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ADMIN}`,
+      };
+
+      try {
+        // 1. Auth enforcement: missing auth -> 401; LLM key when admin key is set -> 401;
+        //    LLM-only server (no admin key) -> 403.
+        const unauthWs = await app.request(
+          "http://localhost:23333/api/v1/podium/workspaces",
+        );
+        assert.strictEqual(unauthWs.status, 401);
+        const llmKeyRejected = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: "Bearer llm-only-secret-012345",
+            },
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsRoot,
+              text: "Hello",
+            }),
+          },
+        );
+        assert.strictEqual(llmKeyRejected.status, 401);
+
+        server.setAdminApiKey(null);
+        const llmOnlyCreate = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: "Bearer llm-only-secret-012345",
+            },
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsRoot,
+              text: "Hello",
+            }),
+          },
+        );
+        assert.strictEqual(llmOnlyCreate.status, 403);
+        server.setAdminApiKey(ADMIN);
+
+        // 2. GET /podium/workspaces omits homeDir when restricted and surfaces vscode + recent.
+        const wsRes = await app.request(
+          "http://localhost:23333/api/v1/podium/workspaces",
+          { headers: { Authorization: `Bearer ${ADMIN}` } },
+        );
+        assert.strictEqual(wsRes.status, 200);
+        const wsBody = (await wsRes.json()) as {
+          vscodeWorkspaces: Array<{ path: string }>;
+          recentWorkspaces: Array<{ path: string }>;
+          homeDir: string | null;
+          allowOutsideWorkspaceAccess: boolean;
+        };
+        assert.strictEqual(wsBody.allowOutsideWorkspaceAccess, false);
+        assert.strictEqual(wsBody.homeDir, null);
+        assert.deepStrictEqual(
+          wsBody.vscodeWorkspaces.map((w) => w.path),
+          [wsRoot],
+        );
+        assert.deepStrictEqual(
+          wsBody.recentWorkspaces.map((w) => w.path),
+          [recentDir],
+        );
+
+        // 3. GET /podium/directories allows workspace root (parent=null), rejects recentDir with 403 workspace_forbidden.
+        const dirOk = await app.request(
+          `http://localhost:23333/api/v1/podium/directories?path=${encodeURIComponent(wsRoot)}&showHidden=0`,
+          { headers: { Authorization: `Bearer ${ADMIN}` } },
+        );
+        assert.strictEqual(dirOk.status, 200);
+        const dirOkBody = (await dirOk.json()) as {
+          path: string;
+          parent: string | null;
+          directories: Array<{ name: string }>;
+        };
+        assert.strictEqual(dirOkBody.path, wsRoot);
+        assert.strictEqual(dirOkBody.parent, null);
+        assert.deepStrictEqual(
+          dirOkBody.directories.map((d) => d.name),
+          ["packages"],
+        );
+
+        const dirRecentDenied = await app.request(
+          `http://localhost:23333/api/v1/podium/directories?path=${encodeURIComponent(recentDir)}`,
+          { headers: { Authorization: `Bearer ${ADMIN}` } },
+        );
+        assert.strictEqual(dirRecentDenied.status, 403);
+        const dirRecentDeniedBody = (await dirRecentDenied.json()) as {
+          code?: string;
+        };
+        assert.strictEqual(dirRecentDeniedBody.code, "workspace_forbidden");
+
+        // 4. POST /workspace/updateWorkspaceFolders is gated with 403 workspace_forbidden when restricted.
+        const updateWsDenied = await app.request(
+          "http://localhost:23333/api/v1/workspace/updateWorkspaceFolders",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({ folders: [outsideDir] }),
+          },
+        );
+        assert.strictEqual(updateWsDenied.status, 403);
+        assert.strictEqual(
+          ((await updateWsDenied.json()) as { code?: string }).code,
+          "workspace_forbidden",
+        );
+
+        // 5. POST /sessions boundary matrix when restricted.
+        const outsideCreate = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: outsideDir,
+              text: "Hello",
+            }),
+          },
+        );
+        assert.strictEqual(outsideCreate.status, 403);
+        assert.strictEqual(
+          ((await outsideCreate.json()) as { code?: string }).code,
+          "workspace_forbidden",
+        );
+
+        const recentSubCreate = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: recentSub,
+              text: "Hello",
+            }),
+          },
+        );
+        assert.strictEqual(recentSubCreate.status, 403);
+
+        const recentExactCreate = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: recentDir,
+              text: "Work in recent",
+              config: {},
+            }),
+          },
+        );
+        assert.strictEqual(recentExactCreate.status, 201);
+
+        // 6. clientRequestId idempotency & uncertain dispatch tracking.
+        const req1 = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsSub,
+              text: "Build feature",
+              clientRequestId: "req-idempotent-0001",
+            }),
+          },
+        );
+        assert.strictEqual(req1.status, 201);
+        const body1 = (await req1.json()) as { session: UnifiedSession };
+        const countAfterReq1 = createCount;
+
+        const req1Replay = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsSub,
+              text: "Build feature",
+              clientRequestId: "req-idempotent-0001",
+            }),
+          },
+        );
+        assert.strictEqual(req1Replay.status, 201);
+        const body1Replay = (await req1Replay.json()) as {
+          session: UnifiedSession;
+        };
+        assert.strictEqual(body1Replay.session.id, body1.session.id);
+        assert.strictEqual(createCount, countAfterReq1);
+
+        const req1Conflict = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsSub,
+              text: "Different prompt",
+              clientRequestId: "req-idempotent-0001",
+            }),
+          },
+        );
+        assert.strictEqual(req1Conflict.status, 409);
+        assert.strictEqual(
+          ((await req1Conflict.json()) as { code?: string }).code,
+          "idempotency_conflict",
+        );
+
+        // If created session was removed (fileless crash), replay returns 503 instead of resurrecting.
+        createdSessions.delete(body1.session.nativeId);
+        const req1DeadReplay = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsSub,
+              text: "Build feature",
+              clientRequestId: "req-idempotent-0001",
+            }),
+          },
+        );
+        assert.strictEqual(req1DeadReplay.status, 503);
+
+        // Uncertain dispatch error blocks retry with 409 idempotency_conflict during 120s TTL.
+        nextCreateError = new AgentControlError(
+          "runtime_unavailable",
+          "turn/start timed out",
+          { uncertainDispatch: true, sessionId: "codex:uncertain-1" },
+        );
+        const uncertainFirst = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsSub,
+              text: "Uncertain turn",
+              clientRequestId: "req-uncertain-0002",
+            }),
+          },
+        );
+        assert.strictEqual(uncertainFirst.status, 503);
+
+        const uncertainRetry = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsSub,
+              text: "Uncertain turn",
+              clientRequestId: "req-uncertain-0002",
+            }),
+          },
+        );
+        assert.strictEqual(uncertainRetry.status, 409);
+        assert.strictEqual(
+          ((await uncertainRetry.json()) as { code?: string }).code,
+          "idempotency_conflict",
+        );
+
+        // After 120s TTL elapses, key expires and a new attempt succeeds.
+        nowMs += 125_000;
+        const afterTtl = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsSub,
+              text: "Uncertain turn",
+              clientRequestId: "req-uncertain-0002",
+            }),
+          },
+        );
+        assert.strictEqual(afterTtl.status, 201);
+
+        // 7. Unknown agent -> 404; allowOutsideWorkspaceAccess=true unlocks outsideDir.
+        const unknownAgent = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "claude",
+              cwd: wsRoot,
+              text: "Hello",
+            }),
+          },
+        );
+        assert.strictEqual(unknownAgent.status, 404);
+
+        allowOutside = true;
+        const outsideAllowed = await app.request(
+          "http://localhost:23333/api/v1/sessions",
+          {
+            method: "POST",
+            headers: adminHeaders,
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: outsideDir,
+              text: "Allowed now",
+            }),
+          },
+        );
+        assert.strictEqual(outsideAllowed.status, 201);
+      } finally {
+        hub.dispose();
+        await fs.rm(tmpBase, { recursive: true, force: true });
       }
     });
   },

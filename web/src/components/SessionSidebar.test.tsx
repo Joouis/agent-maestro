@@ -31,6 +31,7 @@ function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
       forkSession: false,
       renameSession: true,
       configureSession: true,
+      createSession: true,
     },
     warnings: [],
     ...overrides,
@@ -57,6 +58,7 @@ function makeSession(overrides: Partial<UnifiedSession>): UnifiedSession {
       forkSession: false,
       renameSession: true,
       configureSession: true,
+      createSession: true,
     },
     createdAt: "2026-12-10T10:00:00.000Z",
     updatedAt: "2026-12-10T10:00:00.000Z",
@@ -311,6 +313,7 @@ describe("SessionSidebar", () => {
         forkSession: false,
         renameSession: true,
         configureSession: true,
+        createSession: true,
       },
     });
     const agySession = makeSession({
@@ -327,6 +330,7 @@ describe("SessionSidebar", () => {
         forkSession: false,
         renameSession: false,
         configureSession: true,
+        createSession: true,
       },
     });
 

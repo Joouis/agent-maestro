@@ -36,6 +36,7 @@ function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
       forkSession: false,
       renameSession: true,
       configureSession: true,
+      createSession: true,
     },
     warnings: [],
     ...overrides,
@@ -82,6 +83,7 @@ describe("DoctorModal", () => {
         forkSession: false,
         renameSession: false,
         configureSession: true,
+        createSession: true,
       },
     });
     const codexInstalled = makeAgent({
@@ -122,6 +124,7 @@ describe("DoctorModal", () => {
         forkSession: false,
         renameSession: false,
         configureSession: false,
+        createSession: false,
       },
       warnings: ["Claude CLI not found on PATH — live watch only"],
     });

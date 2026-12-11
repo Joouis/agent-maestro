@@ -5,12 +5,14 @@ import {
   AgentControlError,
   type AgentId,
   type ApprovalAction,
+  type AuthorizedCwdIdentity,
   type InteractionKind,
   type InteractionOutcome,
   type InteractionReply,
   type PendingInteraction,
   type SendMessageInput,
   type SendMessageResult,
+  type SessionConfig,
   type SessionStatus,
   type SessionStreamEvent,
   makeSessionId,
@@ -20,8 +22,12 @@ import {
   type AcpClientOptions,
   type AcpPermissionOption,
   type AcpPermissionRequest,
+  type AcpPromptResult,
+  AcpPromptWriteError,
   AcpRpcError,
 } from "./acpClient";
+import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
+import { isSafeNativeId } from "./pathSafety";
 
 export interface ManagedAcpRuntimeInfo {
   nativeId: string;
@@ -37,6 +43,7 @@ export interface AcpManagedControllerOptions {
   displayName: string;
   busyLockReason: string;
   idleTimeoutMs?: number;
+  platform?: NodeJS.Platform;
   /** Create an AcpClient bound to callbacks for a specific session and working directory. */
   createClient: (
     nativeId: string,
@@ -51,6 +58,17 @@ export interface AcpManagedControllerOptions {
   ) => AcpClient;
   /** Optional pre-spawn/pre-send external lock check. Throw `AgentControlError("session_busy", ...)` if busy. */
   assertNotExternallyLocked: (nativeId: string) => Promise<void>;
+  /** Create an AcpClient bound to callbacks for a new session (nativeId unknown until `session/new`). */
+  createClientForNew?: (
+    cwd: string,
+    callbacks: Pick<
+      AcpClientOptions,
+      | "onPermissionRequest"
+      | "onSessionUpdate"
+      | "onVendorNotification"
+      | "onClose"
+    >,
+  ) => AcpClient;
   /** Optional hook called right before `createClient` + `session/load` (e.g. snapshot pre-spawn lock files). */
   beforeSpawn?: (nativeId: string) => Promise<unknown>;
   /** Optional hook called right after `session/load` succeeds (e.g. record Windows wrapper PID & configOptions). */
@@ -66,10 +84,52 @@ export interface AcpManagedControllerOptions {
       client: AcpClient;
     },
   ) => Promise<void>;
+  /**
+   * Optional hook called after `session/new` succeeds and BEFORE registering
+   * the runtime or dispatching turn 1 (single owner of initial config parsing,
+   * early-update replay, safe permission defaults, and `createdSessions` metadata).
+   */
+  afterCreate?: (
+    nativeId: string,
+    info: {
+      cwd: string;
+      text: string;
+      pid?: number;
+      usesWindowsCmdWrapper: boolean;
+      spawnStartedAtMs: number;
+      createResolvedAtMs: number;
+      newResult: Record<string, unknown>;
+      /** Notifications that arrived BEFORE the `session/new` JSON-RPC reply on the wire. */
+      preReplyUpdates: Array<Record<string, unknown>>;
+      /** Notifications that arrived AFTER the `session/new` JSON-RPC reply (same stdout chunk). */
+      postReplyUpdates: Array<Record<string, unknown>>;
+      client: AcpClient;
+      requestedConfig?: SessionConfig;
+    },
+  ) => Promise<void>;
+  /**
+   * Optional hook invoked synchronously right after `startPrompt` confirms the
+   * turn-1 frame write succeeds, so provisional `createdSessions` entries are
+   * never exposed in public `listSessions`/`getSession` snapshots before turn 1
+   * actually dispatches.
+   */
+  onCreateCommitted?: (nativeId: string) => void;
   /** Optional hook called when `session/update` delivers live config/mode updates. */
   onConfigUpdate?: (nativeId: string, update: Record<string, unknown>) => void;
-  /** Optional hook called when a runtime closes (cleanly or crash) to release tracked PIDs. */
-  onRuntimeClosed?: (nativeId: string, pid?: number) => void;
+  /** Optional hook called when a runtime closes (cleanly or crash) to release tracked PIDs and handle terminal errors. */
+  onRuntimeClosed?: (
+    nativeId: string,
+    pid?: number,
+    terminalError?: string,
+    options?: { silent?: boolean },
+  ) => Promise<void> | void;
+  /** Optional hook called when an active turn rejects with a non-interrupt error (e.g. model/auth error). */
+  onPromptError?: (
+    nativeId: string,
+    errorMessage: string,
+  ) => Promise<{ fileless: boolean }> | { fileless: boolean };
+  /** Optional hook called right before a new turn starts on an existing runtime (e.g. clear prior lastError). */
+  onTurnStart?: (nativeId: string) => void;
   /** Optional predicate returning true when a vendor notification should trigger a disk poll. */
   shouldPollOnVendorNotification?: (
     nativeId: string,
@@ -237,6 +297,8 @@ export class AcpManagedSessionController {
     string,
     Promise<ManagedAcpRuntime>
   >();
+  private readonly connectingClients = new Set<AcpClient>();
+  private readonly creatingSessionIds = new Set<string>();
   private readonly closingRuntimes = new Map<string, Promise<void>>();
   private readonly closingPids = new Set<number>();
   private readonly pendingInteractions = new Map<
@@ -281,6 +343,12 @@ export class AcpManagedSessionController {
     nativeId: string,
     fn: (client: AcpClient) => Promise<T>,
   ): Promise<{ applied: true; result: T } | { applied: false }> {
+    if (this.creatingSessionIds.has(nativeId)) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Session is still initializing; wait a moment before changing configuration",
+      );
+    }
     const rt = this.runtimes.get(nativeId);
     if (!rt || rt.client.isClosed) {
       return { applied: false };
@@ -312,6 +380,7 @@ export class AcpManagedSessionController {
   hasActiveTurn(nativeId: string): boolean {
     if (
       this.inFlightSpawns.has(nativeId) ||
+      this.creatingSessionIds.has(nativeId) ||
       this.closingRuntimes.has(nativeId)
     ) {
       return true;
@@ -329,6 +398,11 @@ export class AcpManagedSessionController {
 
   getOwnedPids(): Set<number> {
     const pids = new Set<number>(this.closingPids);
+    for (const client of this.connectingClients) {
+      if (client.pid !== undefined) {
+        pids.add(client.pid);
+      }
+    }
     for (const rt of this.runtimes.values()) {
       if (rt.client.pid !== undefined) {
         pids.add(rt.client.pid);
@@ -351,6 +425,305 @@ export class AcpManagedSessionController {
     return this.pendingInteractions.size > 0;
   }
 
+  async createSession(
+    cwd: string,
+    text: string,
+    requestedConfig?: SessionConfig,
+    expectedCwdIdentity?: AuthorizedCwdIdentity,
+  ): Promise<{ nativeId: string }> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `${this.opts.displayName} driver has been disposed`,
+      );
+    }
+    if (!this.opts.createClientForNew) {
+      throw new AgentControlError(
+        "unsupported",
+        `${this.opts.displayName} does not support creating new sessions`,
+      );
+    }
+    const platform = this.opts.platform ?? process.platform;
+    let canonicalCwd: string;
+    try {
+      const verified = await verifyAuthorizedDirectoryIdentity(
+        cwd,
+        expectedCwdIdentity,
+        { platform },
+      );
+      canonicalCwd = verified.canonicalPath;
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      throw new AgentControlError(
+        "invalid_cwd",
+        "Working directory does not exist",
+      );
+    }
+
+    const connSeq = this.nextConnSeq++;
+    const spawnStartedAtMs = Date.now();
+    let resolvedNativeId: string | undefined;
+    let newReplyReceived = false;
+    let runtimeRef: ManagedAcpRuntime | undefined;
+    let configuring = false;
+    let promptDispatched = false;
+    let deferredCloseReason: string | undefined;
+    let closedDuringDispatch = false;
+    let runtimeClosedNotified = false;
+    const preReplyUpdates: Array<{
+      sid: string;
+      update: Record<string, unknown>;
+    }> = [];
+    const postReplyUpdates: Array<{
+      sid: string;
+      update: Record<string, unknown>;
+    }> = [];
+
+    const client = this.opts.createClientForNew(canonicalCwd, {
+      onPermissionRequest: (req) => {
+        if (runtimeRef) {
+          this.handlePermissionRequest(runtimeRef, req);
+        } else {
+          client.respondPermission(req.rpcId, { outcome: "cancelled" });
+        }
+      },
+      onSessionUpdate: (sid, update) => {
+        if (runtimeRef) {
+          if (sid === runtimeRef.nativeId) {
+            this.handleSessionUpdate(runtimeRef, update);
+          }
+          return;
+        }
+        if (resolvedNativeId === undefined) {
+          // Preserve exact wire order relative to the `session/new` reply:
+          // notifications arriving BEFORE the reply go into `preReplyUpdates`,
+          // while same-chunk notifications arriving AFTER the reply go into
+          // `postReplyUpdates`.
+          if (!newReplyReceived) {
+            preReplyUpdates.push({ sid, update });
+          } else {
+            postReplyUpdates.push({ sid, update });
+          }
+          return;
+        }
+        if (configuring && sid === resolvedNativeId) {
+          const kind = asString(update.sessionUpdate);
+          if (
+            kind === "config_option_update" ||
+            kind === "current_mode_update"
+          ) {
+            this.opts.onConfigUpdate?.(resolvedNativeId, update);
+          }
+        }
+      },
+      onVendorNotification: (method, params) => {
+        if (
+          runtimeRef &&
+          this.opts.shouldPollOnVendorNotification?.(
+            runtimeRef.nativeId,
+            method,
+            params,
+          )
+        ) {
+          this.scheduleDiskPoll(runtimeRef);
+        }
+      },
+      onClose: (reason) => {
+        if (!runtimeRef) {
+          return;
+        }
+        if (!promptDispatched) {
+          // Defer close handling until `startPrompt` settles so a transport
+          // exit mid-write never double-fires `onRuntimeClosed` or emits
+          // `session_removed` for a session that never returned `201`.
+          closedDuringDispatch = true;
+          deferredCloseReason = reason;
+          return;
+        }
+        this.handleUnexpectedClose(runtimeRef, reason);
+      },
+    });
+
+    this.connectingClients.add(client);
+
+    try {
+      await client.initialize();
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} driver has been disposed`,
+        );
+      }
+
+      const newResult = await client.newSession({
+        cwd: canonicalCwd,
+        mcpServers: [],
+        onResult: () => {
+          newReplyReceived = true;
+        },
+      });
+      const createResolvedAtMs = Date.now();
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} driver has been disposed`,
+        );
+      }
+
+      const nativeId = asString(newResult.sessionId);
+      if (!nativeId || !isSafeNativeId(nativeId)) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} returned an invalid session identifier`,
+        );
+      }
+      if (
+        this.runtimes.has(nativeId) ||
+        this.inFlightSpawns.has(nativeId) ||
+        this.creatingSessionIds.has(nativeId) ||
+        this.closingRuntimes.has(nativeId)
+      ) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} returned a colliding session identifier: ${nativeId}`,
+        );
+      }
+
+      resolvedNativeId = nativeId;
+      configuring = true;
+      this.creatingSessionIds.add(nativeId);
+
+      const matchingPreReplyUpdates = preReplyUpdates
+        .filter((entry) => entry.sid === nativeId)
+        .map((entry) => entry.update);
+      preReplyUpdates.length = 0;
+      const matchingPostReplyUpdates = postReplyUpdates
+        .filter((entry) => entry.sid === nativeId)
+        .map((entry) => entry.update);
+      postReplyUpdates.length = 0;
+
+      await this.opts.afterCreate?.(nativeId, {
+        cwd: canonicalCwd,
+        text,
+        pid: client.pid,
+        usesWindowsCmdWrapper: client.usesWindowsCmdWrapper,
+        spawnStartedAtMs,
+        createResolvedAtMs,
+        newResult,
+        preReplyUpdates: matchingPreReplyUpdates,
+        postReplyUpdates: matchingPostReplyUpdates,
+        client,
+        requestedConfig,
+      });
+
+      if (this.disposed || client.isClosed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} session runtime closed before turn 1 could start`,
+        );
+      }
+
+      const runtime: ManagedAcpRuntime = {
+        nativeId,
+        cwd: canonicalCwd,
+        connSeq,
+        client,
+        status: "running",
+        turnInFlight: true,
+        interruptRequested: false,
+      };
+      configuring = false;
+      runtimeRef = runtime;
+      this.connectingClients.delete(client);
+      this.runtimes.set(nativeId, runtime);
+      this.creatingSessionIds.delete(nativeId);
+
+      let promptCompletion: Promise<AcpPromptResult>;
+      try {
+        const started = await runtime.client.startPrompt({
+          sessionId: nativeId,
+          text,
+        });
+        promptCompletion = started.completion;
+      } catch (err) {
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : `Failed to dispatch initial prompt to ${this.opts.displayName}`;
+        const uncertain = err instanceof AcpPromptWriteError;
+        if (this.runtimes.get(nativeId) === runtime) {
+          this.runtimes.delete(nativeId);
+        }
+        runtimeRef = undefined;
+        client.close();
+        runtimeClosedNotified = true;
+        await this.opts.onRuntimeClosed?.(nativeId, client.pid, errMsg, {
+          silent: true,
+        });
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Failed to dispatch initial prompt to ${this.opts.displayName}: ${errMsg}`,
+          uncertain
+            ? {
+                uncertainDispatch: true,
+                sessionId: makeSessionId(this.opts.agentId, nativeId),
+              }
+            : undefined,
+        );
+      }
+
+      // Publish provisional metadata ONLY after `startPrompt` confirms the frame
+      // write succeeded so a failed write never leaks a provisional sidebar row.
+      this.opts.onCreateCommitted?.(nativeId);
+      promptDispatched = true;
+      this.attachPromptCompletion(runtime, promptCompletion);
+      if (closedDuringDispatch) {
+        // Note: callers (CopilotDriver / AgyDriver) still verify snapshot state
+        // after `createSession` resolves and throw `uncertainDispatch` if the
+        // session closed before returning a snapshot.
+        this.handleUnexpectedClose(runtime, deferredCloseReason);
+      } else {
+        void this.opts.onSessionChanged(nativeId).catch(() => undefined);
+      }
+      return { nativeId };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (runtimeRef === undefined) {
+        // Unified handshake cleanup while `client` remains tracked in `connectingClients`.
+        try {
+          if (resolvedNativeId && !client.isClosed) {
+            await client.closeSession(resolvedNativeId);
+          }
+        } catch {
+          // Best-effort cleanup.
+        } finally {
+          client.close();
+          this.connectingClients.delete(client);
+          if (resolvedNativeId) {
+            this.creatingSessionIds.delete(resolvedNativeId);
+            if (!runtimeClosedNotified) {
+              await this.opts.onRuntimeClosed?.(
+                resolvedNativeId,
+                client.pid,
+                errMsg,
+                { silent: true },
+              );
+            }
+          }
+        }
+      }
+      if (err instanceof AgentControlError) {
+        throw err;
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to create ${this.opts.displayName} ACP session: ${errMsg}`,
+      );
+    }
+  }
+
   async sendMessage(
     nativeId: string,
     cwd: string,
@@ -360,6 +733,12 @@ export class AcpManagedSessionController {
       throw new AgentControlError(
         "runtime_unavailable",
         `${this.opts.displayName} driver has been disposed`,
+      );
+    }
+    if (this.creatingSessionIds.has(nativeId)) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Session is still starting turn 1; wait for completion or click Stop",
       );
     }
     if (input.mode === "steer") {
@@ -419,6 +798,7 @@ export class AcpManagedSessionController {
     runtime.turnInFlight = true;
     runtime.interruptRequested = false;
     runtime.status = "running";
+    this.opts.onTurnStart?.(nativeId);
     void this.opts.onSessionChanged(nativeId);
 
     // Fire `session/prompt` asynchronously without awaiting turn completion so
@@ -429,6 +809,16 @@ export class AcpManagedSessionController {
       text: input.text,
     });
 
+    this.attachPromptCompletion(runtime, promptPromise);
+
+    return { action: "started" };
+  }
+
+  private attachPromptCompletion(
+    runtime: ManagedAcpRuntime,
+    promptPromise: Promise<import("./acpClient").AcpPromptResult>,
+  ): void {
+    const nativeId = runtime.nativeId;
     void promptPromise
       .then(async (result) => {
         if (this.runtimes.get(nativeId) !== runtime) {
@@ -461,6 +851,7 @@ export class AcpManagedSessionController {
           wasInterrupted ? "cancelled" : "expired",
         );
         runtime.status = wasInterrupted ? "idle" : "error";
+        const errorMessage = err instanceof Error ? err.message : String(err);
         if (!wasInterrupted) {
           logger.warn(
             `[${this.opts.agentId}] ACP prompt failed for ${nativeId}:`,
@@ -468,17 +859,30 @@ export class AcpManagedSessionController {
           );
         }
         await this.opts.onPollDisk(nativeId).catch(() => undefined);
+        if (this.runtimes.get(nativeId) !== runtime) {
+          return;
+        }
+        if (!wasInterrupted && this.opts.onPromptError) {
+          const outcome = await this.opts.onPromptError(nativeId, errorMessage);
+          if (outcome.fileless) {
+            this.teardownRuntime(runtime, false, true, errorMessage);
+            return;
+          }
+        }
         if (this.runtimes.get(nativeId) === runtime) {
           if (runtime.client.isClosed) {
             this.runtimes.delete(nativeId);
+            this.opts.onRuntimeClosed?.(
+              nativeId,
+              runtime.client.pid,
+              wasInterrupted ? undefined : errorMessage,
+            );
           } else {
             this.scheduleIdleRelease(runtime);
           }
           await this.opts.onSessionChanged(nativeId).catch(() => undefined);
         }
       });
-
-    return { action: "started" };
   }
 
   async interruptTurn(nativeId: string): Promise<void> {
@@ -611,6 +1015,11 @@ export class AcpManagedSessionController {
 
   dispose(): void {
     this.disposed = true;
+    for (const client of Array.from(this.connectingClients)) {
+      client.close();
+    }
+    this.connectingClients.clear();
+    this.creatingSessionIds.clear();
     for (const runtime of Array.from(this.runtimes.values())) {
       this.teardownRuntime(runtime, true, true);
     }
@@ -622,6 +1031,12 @@ export class AcpManagedSessionController {
     nativeId: string,
     cwd: string,
   ): Promise<ManagedAcpRuntime> {
+    if (this.creatingSessionIds.has(nativeId)) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Session is still initializing; wait for turn 1 to start",
+      );
+    }
     const existing = this.runtimes.get(nativeId);
     if (existing && !existing.client.isClosed) {
       return existing;
@@ -706,12 +1121,13 @@ export class AcpManagedSessionController {
           this.scheduleDiskPoll(runtimeRef);
         }
       },
-      onClose: () => {
+      onClose: (reason) => {
         if (runtimeRef) {
-          this.handleUnexpectedClose(runtimeRef);
+          this.handleUnexpectedClose(runtimeRef, reason);
         }
       },
     });
+    this.connectingClients.add(client);
 
     try {
       await client.initialize();
@@ -763,10 +1179,12 @@ export class AcpManagedSessionController {
         interruptRequested: false,
       };
       runtimeRef = runtime;
+      this.connectingClients.delete(client);
       this.runtimes.set(nativeId, runtime);
       return runtime;
     } catch (err) {
       client.close();
+      this.connectingClients.delete(client);
       this.opts.onRuntimeClosed?.(nativeId, client.pid);
       if (err instanceof AgentControlError) {
         throw err;
@@ -908,7 +1326,10 @@ export class AcpManagedSessionController {
     }
   }
 
-  private handleUnexpectedClose(runtime: ManagedAcpRuntime): void {
+  private handleUnexpectedClose(
+    runtime: ManagedAcpRuntime,
+    reason?: string,
+  ): void {
     if (this.runtimes.get(runtime.nativeId) !== runtime) {
       return;
     }
@@ -918,19 +1339,35 @@ export class AcpManagedSessionController {
       runtime.pollDebounceTimer = undefined;
     }
     const wasRunning = runtime.turnInFlight && !runtime.interruptRequested;
+    const terminalError = wasRunning
+      ? (reason ?? `${this.opts.displayName} process closed unexpectedly`)
+      : undefined;
     runtime.turnInFlight = false;
     runtime.interruptRequested = false;
     runtime.status = wasRunning ? "error" : "idle";
     this.runtimes.delete(runtime.nativeId);
     this.resolvePendingForRuntime(runtime, "expired");
-    this.opts.onRuntimeClosed?.(runtime.nativeId, runtime.client.pid);
-    void this.opts.onSessionChanged(runtime.nativeId).catch(() => undefined);
+    // Let `onRuntimeClosed` own the post-close notification (`session_removed`
+    // for fileless sessions or `session_upsert` for persisted sessions) so a
+    // concurrent `onSessionChanged` never resurrects a removed fileless row.
+    if (this.opts.onRuntimeClosed) {
+      void Promise.resolve(
+        this.opts.onRuntimeClosed(
+          runtime.nativeId,
+          runtime.client.pid,
+          terminalError,
+        ),
+      ).catch(() => undefined);
+    } else {
+      void this.opts.onSessionChanged(runtime.nativeId).catch(() => undefined);
+    }
   }
 
   private teardownRuntime(
     runtime: ManagedAcpRuntime,
     emitSessionChange: boolean,
     immediate = false,
+    terminalError?: string,
   ): void {
     this.clearIdleTimer(runtime);
     if (runtime.pollDebounceTimer) {
@@ -943,9 +1380,18 @@ export class AcpManagedSessionController {
     this.resolvePendingForRuntime(runtime, "expired");
     const pid = runtime.client.pid;
     const nativeId = runtime.nativeId;
+    const notifyClosed = () => {
+      if (this.opts.onRuntimeClosed) {
+        void Promise.resolve(
+          this.opts.onRuntimeClosed(nativeId, pid, terminalError),
+        ).catch(() => undefined);
+      } else if (emitSessionChange && !this.disposed) {
+        void this.opts.onSessionChanged(nativeId).catch(() => undefined);
+      }
+    };
     if (immediate || runtime.client.isClosed) {
       runtime.client.close();
-      this.opts.onRuntimeClosed?.(nativeId, pid);
+      notifyClosed();
     } else {
       if (pid !== undefined) {
         this.closingPids.add(pid);
@@ -958,12 +1404,9 @@ export class AcpManagedSessionController {
         if (this.closingRuntimes.get(nativeId) === closePromise) {
           this.closingRuntimes.delete(nativeId);
         }
-        this.opts.onRuntimeClosed?.(nativeId, pid);
+        notifyClosed();
       });
       this.closingRuntimes.set(nativeId, closePromise);
-    }
-    if (emitSessionChange && !this.disposed) {
-      void this.opts.onSessionChanged(nativeId).catch(() => undefined);
     }
   }
 

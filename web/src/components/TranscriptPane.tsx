@@ -1,9 +1,12 @@
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
   Check,
   Loader2,
+  RotateCcw,
   ShieldAlert,
+  SquarePen,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -33,11 +36,14 @@ interface TranscriptPaneProps {
   configOptions?: SessionConfigOptions | null;
   configOptionsLoading?: boolean;
   events: UnifiedEvent[];
+  optimisticUserText?: string | null;
   pendingInteractions: PendingInteraction[];
   loading: boolean;
   connectionState: ConnectionState;
   globalConnectionState: ConnectionState;
   podiumSettings: PodiumSettings | null;
+  onStartNewChat?: () => void;
+  onRestoreOptimisticToDraft?: () => void;
   onBackMobile: () => void;
   onRenameSession?: (
     sessionId: string,
@@ -91,11 +97,14 @@ export function TranscriptPane({
   configOptions = null,
   configOptionsLoading = false,
   events,
+  optimisticUserText = null,
   pendingInteractions,
   loading,
   connectionState,
   globalConnectionState,
   podiumSettings,
+  onStartNewChat,
+  onRestoreOptimisticToDraft,
   onBackMobile,
   onRenameSession,
   onUpdateSessionConfig,
@@ -320,6 +329,16 @@ export function TranscriptPane({
     };
   }, [session?.id]);
 
+  const hasPersistedUserMessage = useMemo(
+    () => events.some((e) => e.type === "user_message"),
+    [events],
+  );
+  const showOptimisticUserBubble = Boolean(
+    optimisticUserText &&
+    !hasPersistedUserMessage &&
+    !(session?.status === "error" && session.lastError),
+  );
+
   // Auto-scroll when new events, pending interactions, or dock height change while pinned.
   useEffect(() => {
     if (pinnedRef.current) {
@@ -327,6 +346,7 @@ export function TranscriptPane({
     }
   }, [
     events.length,
+    showOptimisticUserBubble,
     pendingInteractions.length,
     bottomDockHeight,
     scrollToBottom,
@@ -371,6 +391,16 @@ export function TranscriptPane({
           sidebar. Messages, reasoning, and tool executions stream
           automatically.
         </p>
+        {onStartNewChat && (
+          <button
+            type="button"
+            onClick={onStartNewChat}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500"
+          >
+            <SquarePen className="h-3.5 w-3.5" />
+            <span>New chat</span>
+          </button>
+        )}
       </main>
     );
   }
@@ -657,12 +687,23 @@ export function TranscriptPane({
             className="mx-auto max-w-3xl space-y-5"
             style={{ paddingBottom: `${bottomDockHeight + 24}px` }}
           >
-            {loading && blocks.length === 0 ? (
+            {showOptimisticUserBubble && optimisticUserText && (
+              <div
+                data-testid="optimistic-user-bubble"
+                className="flex justify-end"
+              >
+                <div className="max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-white shadow-xs dark:bg-indigo-500">
+                  {optimisticUserText}
+                </div>
+              </div>
+            )}
+
+            {loading && blocks.length === 0 && !showOptimisticUserBubble ? (
               <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-500 dark:text-slate-400">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Loading transcript...
               </div>
-            ) : blocks.length === 0 ? (
+            ) : blocks.length === 0 && !showOptimisticUserBubble ? (
               <div className="py-16 text-center text-xs text-slate-500 dark:text-slate-400">
                 Waiting for messages in this session...
               </div>
@@ -678,6 +719,31 @@ export function TranscriptPane({
                   now={todayDate}
                 />
               ))
+            )}
+
+            {session.status === "error" && session.lastError && (
+              <div
+                role="alert"
+                data-testid="session-last-error-banner"
+                className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50/95 px-3.5 py-2.5 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-200"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                  <span className="min-w-0 flex-1 break-words">
+                    {session.lastError}
+                  </span>
+                </div>
+                {optimisticUserText && onRestoreOptimisticToDraft && (
+                  <button
+                    type="button"
+                    onClick={onRestoreOptimisticToDraft}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 transition hover:bg-red-50 dark:border-red-800 dark:bg-red-950 dark:text-red-200 dark:hover:bg-red-900/60"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Restore to draft</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </div>

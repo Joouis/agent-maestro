@@ -1,7 +1,8 @@
-import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
+import { OpenAPIHono, createRoute } from "@hono/zod-openapi";
 import * as fs from "fs/promises";
 import * as vscode from "vscode";
 
+import { readConfiguration } from "../../utils/config";
 import { logger } from "../../utils/logger";
 import { ErrorResponseSchema } from "../schemas/common";
 import {
@@ -9,6 +10,11 @@ import {
   WorkspaceUpdateRequestSchema,
   WorkspaceUpdateResponseSchema,
 } from "../schemas/vsc";
+
+export interface WorkspaceRoutesOptions {
+  /** Override `agent-maestro.allowOutsideWorkspaceAccess` lookup (primarily for tests). */
+  getAllowOutsideWorkspaceAccess?: () => boolean;
+}
 
 // OpenAPI route definitions
 const updateWorkspaceFoldersRoute = createRoute({
@@ -43,6 +49,15 @@ const updateWorkspaceFoldersRoute = createRoute({
         },
       },
       description: "Bad request - invalid parameters",
+    },
+    403: {
+      content: {
+        "application/json": {
+          schema: ErrorResponseSchema,
+        },
+      },
+      description:
+        "Forbidden - outside workspace access is disabled in settings",
     },
     500: {
       content: {
@@ -82,10 +97,28 @@ const closeAllWorkspacesRoute = createRoute({
   },
 });
 
-export function registerWorkspaceRoutes(app: OpenAPIHono) {
+export function registerWorkspaceRoutes(
+  app: OpenAPIHono,
+  options: WorkspaceRoutesOptions = {},
+) {
+  const getAllowOutsideWorkspaceAccess =
+    options.getAllowOutsideWorkspaceAccess ??
+    (() => readConfiguration().allowOutsideWorkspaceAccess);
+
   // POST /api/v1/workspace/updateWorkspaceFolders - Update workspace folders
   app.openapi(updateWorkspaceFoldersRoute, async (c) => {
     try {
+      if (!getAllowOutsideWorkspaceAccess()) {
+        return c.json(
+          {
+            message:
+              "Updating workspace folders remotely requires enabling 'agent-maestro.allowOutsideWorkspaceAccess' in VS Code settings.",
+            code: "workspace_forbidden",
+          },
+          403,
+        );
+      }
+
       const { folders } = await c.req.json();
 
       // Check if all folders exist before proceeding

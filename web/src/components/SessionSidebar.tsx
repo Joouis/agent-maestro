@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  SquarePen,
   Terminal,
   X,
 } from "lucide-react";
@@ -36,6 +37,10 @@ interface SessionSidebarProps {
   sessions: UnifiedSession[];
   agents: AgentInfo[];
   selectedSessionId: string | null;
+  isCreatingChat?: boolean;
+  selectedAgent?: AgentId | "all";
+  onSelectAgentFilter?: (agent: AgentId | "all") => void;
+  onStartNewChat?: () => void;
   connectionState: ConnectionState;
   loading: boolean;
   canLogout: boolean;
@@ -94,6 +99,10 @@ export function SessionSidebar({
   sessions,
   agents,
   selectedSessionId,
+  isCreatingChat = false,
+  selectedAgent: controlledSelectedAgent,
+  onSelectAgentFilter,
+  onStartNewChat,
   connectionState,
   loading,
   canLogout,
@@ -110,7 +119,17 @@ export function SessionSidebar({
   onCycleTheme,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState("");
-  const [selectedAgent, setSelectedAgent] = useState<AgentId | "all">("all");
+  const [uncontrolledSelectedAgent, setUncontrolledSelectedAgent] = useState<
+    AgentId | "all"
+  >("all");
+  const selectedAgent = controlledSelectedAgent ?? uncontrolledSelectedAgent;
+  const setSelectedAgent = (next: AgentId | "all") => {
+    if (onSelectAgentFilter) {
+      onSelectAgentFilter(next);
+    } else {
+      setUncontrolledSelectedAgent(next);
+    }
+  };
   const [awayError, setAwayError] = useState<string | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -174,9 +193,13 @@ export function SessionSidebar({
 
   useEffect(() => {
     if (selectedAgent !== "all" && !presentAgents.includes(selectedAgent)) {
-      setSelectedAgent("all");
+      if (onSelectAgentFilter) {
+        onSelectAgentFilter("all");
+      } else {
+        setUncontrolledSelectedAgent("all");
+      }
     }
-  }, [presentAgents, selectedAgent]);
+  }, [presentAgents, selectedAgent, onSelectAgentFilter]);
 
   const claudeInstalled = useMemo(() => {
     const claudeAgent = agents.find((a) => a.id === "claude");
@@ -448,6 +471,22 @@ export function SessionSidebar({
       )}
 
       <div className="border-b border-slate-200/80 px-3 py-2.5 dark:border-slate-800/80">
+        {onStartNewChat && (
+          <button
+            type="button"
+            data-new-chat-trigger=""
+            onClick={onStartNewChat}
+            aria-pressed={isCreatingChat}
+            className={`mb-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              isCreatingChat
+                ? "border-indigo-400 bg-indigo-50 text-indigo-800 dark:border-indigo-500/70 dark:bg-indigo-500/20 dark:text-indigo-200"
+                : "border-slate-200/90 bg-white text-slate-700 shadow-2xs hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-800 dark:border-slate-700/80 dark:bg-slate-950/60 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-200"
+            }`}
+          >
+            <SquarePen className="h-3.5 w-3.5 shrink-0" />
+            <span>New chat</span>
+          </button>
+        )}
         <div className="flex items-center gap-1.5">
           <div className="relative min-w-0 flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />

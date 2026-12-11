@@ -18,6 +18,8 @@ import {
   AgentControlError,
   type AgentInfo,
   type AssistantMessagePhase,
+  type CreateSessionInput,
+  type CreateSessionResult,
   type InteractionReply,
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
@@ -63,6 +65,7 @@ const READ_ONLY_COPILOT_CAPABILITIES: AgentCapabilities = {
   forkSession: false,
   renameSession: false,
   configureSession: false,
+  createSession: false,
 };
 
 const DISCOVERED_COPILOT_CAPABILITIES: AgentCapabilities = {
@@ -75,6 +78,7 @@ const DISCOVERED_COPILOT_CAPABILITIES: AgentCapabilities = {
   forkSession: false,
   renameSession: true,
   configureSession: true,
+  createSession: true,
 };
 
 const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
@@ -87,6 +91,7 @@ const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
   forkSession: false,
   renameSession: true,
   configureSession: true,
+  createSession: true,
 };
 
 const COPILOT_DANGEROUS_PERMISSION_VALUES = new Set(["on"]);
@@ -838,8 +843,24 @@ export class CopilotDriver implements AgentDriver {
   private readonly managed: AcpManagedSessionController;
 
   private readonly activeTails = new Map<string, CopilotSessionTail>();
+  private readonly pendingTails = new Map<
+    string,
+    Promise<CopilotSessionTail | undefined>
+  >();
   private readonly viewedNativeIds = new Set<string>();
   private readonly lastEmittedState = new Map<string, string>();
+  /** Newly-created fileless session metadata retained until canonical disk records land. */
+  private readonly createdSessions = new Map<
+    string,
+    { cwd: string; title: string; createdAt: string; config?: SessionConfig }
+  >();
+  /** Provisional metadata staged during `afterCreate` and promoted ONLY once `startPrompt` succeeds. */
+  private readonly stagedCreatedSessions = new Map<
+    string,
+    { cwd: string; title: string; createdAt: string; config?: SessionConfig }
+  >();
+  /** Driver-owned terminal runtime error messages surviving ACP runtime close. */
+  private readonly lastErrorBySession = new Map<string, string>();
   /** Extra AM-owned PIDs discovered via Windows `.cmd` wrapper lock window. */
   private readonly extraOwnedPidsBySession = new Map<string, Set<number>>();
   private readonly renameChains = new Map<string, Promise<unknown>>();
@@ -898,8 +919,11 @@ export class CopilotDriver implements AgentDriver {
       displayName: "GitHub Copilot",
       busyLockReason: BUSY_LOCK_REASON,
       idleTimeoutMs: options.idleTimeoutMs,
+      platform: this.platform,
       createClient: (nativeId, cwd, callbacks) =>
         this.createAcpClient(nativeId, cwd, callbacks),
+      createClientForNew: (cwd, callbacks) =>
+        this.createAcpClient("__new__", cwd, callbacks),
       assertNotExternallyLocked: async (nativeId) => {
         const lock = await this.inspectExternalLock(nativeId);
         if (lock.busy) {
@@ -987,26 +1011,179 @@ export class CopilotDriver implements AgentDriver {
           }
         }
       },
-      onConfigUpdate: (nativeId, update) => {
-        if (Array.isArray(update.configOptions)) {
-          const parsed = parseAcpConfigOptionsList(update.configOptions, {
-            permissionConfigId: "allow_all",
-            markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
-          });
-          if (
-            parsed.models.length > 0 ||
-            parsed.efforts.length > 0 ||
-            parsed.permissionModes.length > 0
-          ) {
-            this.acpConfigBySession.set(nativeId, parsed);
-            this.recordSharedCatalog(parsed, false);
-            void this.emitSessionUpdate(nativeId);
+      afterCreate: async (nativeId, info) => {
+        // Apply notifications received BEFORE `session/new` reply first, then
+        // apply `newResult`, then replay notifications received AFTER the reply
+        // so wire receive order is strictly preserved.
+        for (const update of info.preReplyUpdates) {
+          this.applyCopilotConfigUpdate(nativeId, update, false);
+        }
+
+        const parsed = parseAcpLoadConfigState(info.newResult, {
+          permissionConfigId: "allow_all",
+          markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
+        });
+        this.applyParsedCopilotConfigState(nativeId, parsed, false);
+
+        for (const update of info.postReplyUpdates) {
+          this.applyCopilotConfigUpdate(nativeId, update, false);
+        }
+
+        const targetPermission = info.requestedConfig?.permissionMode ?? "off";
+        // Apply model first so effort options/current reflect the selected model.
+        const currentAfterInit = this.acpConfigBySession.get(nativeId)?.current;
+        if (
+          info.requestedConfig?.model &&
+          currentAfterInit?.model !== info.requestedConfig.model
+        ) {
+          try {
+            await this.applyCopilotAcpConfigPatch(nativeId, info.client, {
+              model: info.requestedConfig.model,
+            });
+          } catch (error) {
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Failed to apply Copilot model configuration: ${error.message}`
+                : "Failed to apply Copilot model configuration",
+            );
           }
         }
+
+        const stateAfterModel = this.acpConfigBySession.get(nativeId);
+        const currentAfterModel = stateAfterModel?.current;
+        const remainingPatch: UpdateSessionConfigInput = {};
+        if (
+          info.requestedConfig?.effort &&
+          currentAfterModel?.effort !== info.requestedConfig.effort &&
+          (stateAfterModel === undefined ||
+            stateAfterModel.efforts.length === 0 ||
+            stateAfterModel.efforts.some(
+              (e) => e.value === info.requestedConfig?.effort,
+            ))
+        ) {
+          remainingPatch.effort = info.requestedConfig.effort;
+        }
+        if (currentAfterModel?.permissionMode !== targetPermission) {
+          remainingPatch.permissionMode = targetPermission;
+        }
+
+        if (
+          remainingPatch.effort !== undefined ||
+          remainingPatch.permissionMode !== undefined
+        ) {
+          try {
+            await this.applyCopilotAcpConfigPatch(
+              nativeId,
+              info.client,
+              remainingPatch,
+            );
+          } catch (error) {
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Failed to apply Copilot session configuration: ${error.message}`
+                : "Failed to apply Copilot session configuration",
+            );
+          }
+        }
+
+        // Capture Windows .cmd wrapper lock PIDs BEFORE final permission check so
+        // no await separates final permission verification from `startPrompt`.
+        if (info.usesWindowsCmdWrapper) {
+          const entries = await this.readLockEntries(nativeId);
+          const minTs = info.spawnStartedAtMs - WRAPPER_PID_WINDOW_MS;
+          const maxTs = info.createResolvedAtMs + WRAPPER_PID_WINDOW_MS;
+          for (const entry of entries) {
+            if (entry.mtimeMs >= minTs && entry.mtimeMs <= maxTs) {
+              let set = this.extraOwnedPidsBySession.get(nativeId);
+              if (!set) {
+                set = new Set();
+                this.extraOwnedPidsBySession.set(nativeId, set);
+              }
+              set.add(entry.pid);
+            }
+          }
+        }
+
+        // Verify effective permission mode immediately before `startPrompt` dispatch
+        // (fail closed if missing/undefined OR reverted by a trailing notification).
+        let effectivePerm =
+          this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+        if (effectivePerm !== targetPermission) {
+          try {
+            await this.applyCopilotAcpConfigPatch(nativeId, info.client, {
+              permissionMode: targetPermission,
+            });
+          } catch (error) {
+            throw new AgentControlError(
+              "unsupported",
+              error instanceof Error
+                ? `Copilot rejected permission mode "${targetPermission}": ${error.message}`
+                : `Copilot rejected permission mode "${targetPermission}"`,
+            );
+          }
+          effectivePerm =
+            this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+          if (effectivePerm !== targetPermission) {
+            throw new AgentControlError(
+              "unsupported",
+              `Copilot failed to confirm permission mode "${targetPermission}" (effective: ${effectivePerm ?? "unknown"})`,
+            );
+          }
+        }
+
+        const effectiveConfig = mergeConfigValues(
+          {
+            ...(info.requestedConfig?.model
+              ? { model: info.requestedConfig.model }
+              : {}),
+            ...(info.requestedConfig?.effort
+              ? { effort: info.requestedConfig.effort }
+              : {}),
+            permissionMode: targetPermission,
+          },
+          this.acpConfigBySession.get(nativeId)?.current,
+        );
+        this.lastErrorBySession.delete(nativeId);
+        this.stagedCreatedSessions.set(nativeId, {
+          cwd: info.cwd,
+          title:
+            truncateTitle(info.text) ||
+            `Copilot session ${nativeId.slice(0, 8)}`,
+          createdAt: new Date().toISOString(),
+          ...(effectiveConfig ? { config: effectiveConfig } : {}),
+        });
       },
-      onRuntimeClosed: (nativeId) => {
+      onCreateCommitted: (nativeId) => {
+        const staged = this.stagedCreatedSessions.get(nativeId);
+        if (staged) {
+          this.stagedCreatedSessions.delete(nativeId);
+          this.createdSessions.set(nativeId, staged);
+        }
+      },
+      onConfigUpdate: (nativeId, update) => {
+        this.applyCopilotConfigUpdate(nativeId, update, true);
+      },
+      onTurnStart: (nativeId) => {
+        this.lastErrorBySession.delete(nativeId);
+      },
+      onPromptError: async (nativeId, errorMessage) => {
+        const hasDisk = await this.hasDisplayableDiskSession(nativeId);
+        if (!hasDisk) {
+          return { fileless: true };
+        }
+        this.lastErrorBySession.set(nativeId, errorMessage);
+        return { fileless: false };
+      },
+      onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
         this.extraOwnedPidsBySession.delete(nativeId);
         this.acpConfigBySession.delete(nativeId);
+        await this.handlePostRuntimeClose(
+          nativeId,
+          terminalError,
+          Boolean(closeOpts?.silent),
+        );
       },
       shouldPollOnVendorNotification: (nativeId, method, params) => {
         if (method !== "github.com/copilot/sessionEvent") {
@@ -1120,6 +1297,7 @@ export class CopilotDriver implements AgentDriver {
     const boundedLimit = Math.max(1, Math.min(limit, 500));
     const dirs = await this.discoverSessionDirs();
     const sessions: UnifiedSession[] = [];
+    const seenIds = new Set<string>();
 
     for (const dir of dirs) {
       if (sessions.length >= boundedLimit) {
@@ -1128,10 +1306,24 @@ export class CopilotDriver implements AgentDriver {
       const session = await this.buildSessionSnapshot(dir.nativeId);
       if (session) {
         sessions.push(session);
+        seenIds.add(dir.nativeId);
       }
     }
 
-    return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    for (const nativeId of this.createdSessions.keys()) {
+      if (seenIds.has(nativeId)) {
+        continue;
+      }
+      const session = await this.buildSessionSnapshot(nativeId);
+      if (session) {
+        sessions.push(session);
+        seenIds.add(nativeId);
+      }
+    }
+
+    return sessions
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, boundedLimit);
   }
 
   async getSession(nativeId: string): Promise<UnifiedSession | undefined> {
@@ -1161,6 +1353,95 @@ export class CopilotDriver implements AgentDriver {
 
   hasPendingInteractions(): boolean {
     return this.managed.hasPendingInteractions();
+  }
+
+  async createSession(
+    input: Omit<CreateSessionInput, "agentId" | "clientRequestId">,
+  ): Promise<CreateSessionResult> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+      );
+    }
+    if (isCrossOsMount(this.getCopilotHome(), this.platform)) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    const text = input.text.trim();
+    if (!text) {
+      throw new AgentControlError(
+        "unsupported",
+        "Message text cannot be empty",
+      );
+    }
+    const requestedEffort =
+      input.config?.effort?.trim().toLowerCase() || undefined;
+    if (requestedEffort && !COPILOT_VALID_EFFORT_VALUES.has(requestedEffort)) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Copilot reasoning effort "${input.config?.effort}"`,
+      );
+    }
+    const requestedPermission =
+      input.config?.permissionMode?.trim() || undefined;
+    if (
+      requestedPermission &&
+      !COPILOT_VALID_PERMISSION_VALUES.has(requestedPermission)
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        `Unsupported Copilot permission mode "${requestedPermission}"`,
+      );
+    }
+    const resolvedConfig: SessionConfig = {
+      ...(input.config?.model?.trim()
+        ? { model: input.config.model.trim() }
+        : {}),
+      ...(requestedEffort ? { effort: requestedEffort } : {}),
+      permissionMode: requestedPermission ?? "off",
+    };
+
+    const { nativeId } = await this.managed.createSession(
+      input.cwd.trim(),
+      text,
+      resolvedConfig,
+      input.cwdIdentity,
+    );
+    if (this.watching) {
+      this.ensureSessionStateWatcher();
+    }
+    let session: UnifiedSession | undefined;
+    try {
+      session = await this.buildSessionSnapshot(nativeId);
+    } catch (error) {
+      // Prompt write already succeeded (`managed.createSession` resolved), so
+      // mark failure as uncertainDispatch so `SessionHub` retains the idempotency
+      // key instead of allowing a retry to run turn 1 a second time.
+      throw new AgentControlError(
+        "runtime_unavailable",
+        error instanceof Error
+          ? error.message
+          : "Copilot session snapshot failed after turn 1 dispatch",
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId(this.id, nativeId),
+        },
+      );
+    }
+    if (!session) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot session closed before snapshot could be built",
+        {
+          uncertainDispatch: true,
+          sessionId: makeSessionId(this.id, nativeId),
+        },
+      );
+    }
+    return { session };
   }
 
   async sendMessage(
@@ -1593,7 +1874,19 @@ export class CopilotDriver implements AgentDriver {
       return;
     }
     this.watching = true;
+    this.ensureSessionStateWatcher();
 
+    void this.triggerRescan();
+    this.pollTimer = setInterval(() => {
+      void this.triggerRescan();
+    }, this.pollIntervalMs);
+    this.pollTimer.unref();
+  }
+
+  private ensureSessionStateWatcher(): void {
+    if (!this.watching || this.dirWatcher) {
+      return;
+    }
     const sessionStateDir = path.join(this.getCopilotHome(), "session-state");
     try {
       if (fs.existsSync(sessionStateDir)) {
@@ -1602,17 +1895,12 @@ export class CopilotDriver implements AgentDriver {
         });
         this.dirWatcher.on("error", (err) => {
           logger.debug("CopilotDriver directory watcher error:", err);
+          this.dirWatcher = undefined;
         });
       }
     } catch (err) {
       logger.debug("CopilotDriver failed to watch session-state dir:", err);
     }
-
-    void this.triggerRescan();
-    this.pollTimer = setInterval(() => {
-      void this.triggerRescan();
-    }, this.pollIntervalMs);
-    this.pollTimer.unref();
   }
 
   stopWatching(): void {
@@ -1638,10 +1926,124 @@ export class CopilotDriver implements AgentDriver {
     this.configProbeInFlight = undefined;
     this.managed.dispose();
     this.extraOwnedPidsBySession.clear();
+    this.stagedCreatedSessions.clear();
+    this.createdSessions.clear();
+    this.lastErrorBySession.clear();
+    this.pendingTails.clear();
     this.pendingConfigOverrides.clear();
     this.acpConfigBySession.clear();
     this.latestAcpCatalog = undefined;
     this.stopWatching();
+  }
+
+  private applyParsedCopilotConfigState(
+    nativeId: string,
+    parsed: ParsedAcpSessionConfigState,
+    captureDefaultCurrent: boolean,
+  ): boolean {
+    const hasAnyOptions =
+      parsed.models.length > 0 ||
+      parsed.efforts.length > 0 ||
+      parsed.permissionModes.length > 0;
+    const hasAnyCurrent = Boolean(
+      parsed.current &&
+      (parsed.current.model !== undefined ||
+        parsed.current.effort !== undefined ||
+        parsed.current.permissionMode !== undefined),
+    );
+    if (hasAnyOptions) {
+      this.acpConfigBySession.set(nativeId, parsed);
+      this.recordSharedCatalog(parsed, captureDefaultCurrent);
+      return true;
+    }
+    if (hasAnyCurrent) {
+      const existing = this.acpConfigBySession.get(nativeId);
+      this.acpConfigBySession.set(nativeId, {
+        models: existing?.models ?? this.latestAcpCatalog?.models.slice() ?? [],
+        efforts:
+          existing?.efforts ?? this.latestAcpCatalog?.efforts.slice() ?? [],
+        permissionModes:
+          existing?.permissionModes ??
+          this.latestAcpCatalog?.permissionModes.slice() ??
+          [],
+        current: mergeConfigValues(existing?.current, parsed.current) ?? {},
+        configIds: existing?.configIds ?? parsed.configIds,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  private applyCopilotConfigUpdate(
+    nativeId: string,
+    update: Record<string, unknown>,
+    emitUpdate: boolean,
+  ): void {
+    if (Array.isArray(update.configOptions)) {
+      const parsed = parseAcpConfigOptionsList(update.configOptions, {
+        permissionConfigId: "allow_all",
+        markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
+      });
+      if (this.applyParsedCopilotConfigState(nativeId, parsed, false)) {
+        if (emitUpdate) {
+          void this.emitSessionUpdate(nativeId);
+        }
+      }
+    }
+  }
+
+  private async hasDisplayableDiskSession(nativeId: string): Promise<boolean> {
+    const tail = await this.ensureTail(nativeId);
+    if (!tail) {
+      return false;
+    }
+    await this.pollTail(tail, false);
+    const workspaceMeta = await this.readWorkspaceMeta(nativeId);
+    return (
+      Boolean(workspaceMeta.name) ||
+      tail.events.some(
+        (e) =>
+          e.type === "user_message" ||
+          e.type === "assistant_text" ||
+          e.type === "tool_call",
+      )
+    );
+  }
+
+  private async handlePostRuntimeClose(
+    nativeId: string,
+    terminalError?: string,
+    silent = false,
+  ): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    const hasDisk = await this.hasDisplayableDiskSession(nativeId);
+    if (this.disposed || this.managed.hasRuntime(nativeId)) {
+      return;
+    }
+    this.stagedCreatedSessions.delete(nativeId);
+    if (!hasDisk) {
+      const wasCreated = this.createdSessions.delete(nativeId);
+      this.activeTails.delete(nativeId);
+      this.lastErrorBySession.delete(nativeId);
+      this.lastEmittedState.delete(nativeId);
+      if (wasCreated && !silent) {
+        this.onSessionCb?.({
+          type: "session_removed",
+          sessionId: makeSessionId(this.id, nativeId),
+          ...(terminalError ? { reason: terminalError } : {}),
+        });
+      }
+      return;
+    }
+    if (terminalError) {
+      this.lastErrorBySession.set(nativeId, terminalError);
+    }
+    this.lastEmittedState.delete(nativeId);
+    if (!silent) {
+      await this.emitSessionUpdate(nativeId);
+    }
   }
 
   private recordSharedCatalog(
@@ -1699,25 +2101,23 @@ export class CopilotDriver implements AgentDriver {
     appliedOut: SessionConfig = {},
   ): Promise<SessionConfig> {
     const applyOne = async (configId: string, value: string) => {
-      const res = await client.setConfigOption({
+      // Apply `res.configOptions` synchronously inside `onResult` (wire receive order)
+      // so a newer `session/update` notification in the same stdout chunk can never
+      // be overwritten when this `await` resumes on a later microtask.
+      await client.setConfigOption({
         sessionId: nativeId,
         configId,
         value,
+        onResult: (res) => {
+          if (Array.isArray(res.configOptions)) {
+            const parsed = parseAcpConfigOptionsList(res.configOptions, {
+              permissionConfigId: "allow_all",
+              markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
+            });
+            this.applyParsedCopilotConfigState(nativeId, parsed, false);
+          }
+        },
       });
-      if (Array.isArray(res.configOptions)) {
-        const parsed = parseAcpConfigOptionsList(res.configOptions, {
-          permissionConfigId: "allow_all",
-          markDangerousValues: COPILOT_DANGEROUS_PERMISSION_VALUES,
-        });
-        if (
-          parsed.models.length > 0 ||
-          parsed.efforts.length > 0 ||
-          parsed.permissionModes.length > 0
-        ) {
-          this.acpConfigBySession.set(nativeId, parsed);
-          this.recordSharedCatalog(parsed, false);
-        }
-      }
     };
 
     if (patch.model !== undefined) {
@@ -2282,29 +2682,46 @@ export class CopilotDriver implements AgentDriver {
     if (existing) {
       return existing;
     }
-    const sessionDir = this.getSessionDir(nativeId);
-    const eventsPath = path.join(sessionDir, "events.jsonl");
-    try {
-      const st = await fsPromises.lstat(eventsPath);
-      if (!st.isFile() || st.isSymbolicLink()) {
+    const pending = this.pendingTails.get(nativeId);
+    if (pending) {
+      return pending;
+    }
+    const task = (async (): Promise<CopilotSessionTail | undefined> => {
+      const sessionDir = this.getSessionDir(nativeId);
+      const eventsPath = path.join(sessionDir, "events.jsonl");
+      try {
+        const st = await fsPromises.lstat(eventsPath);
+        if (!st.isFile() || st.isSymbolicLink()) {
+          return undefined;
+        }
+      } catch {
         return undefined;
       }
-    } catch {
-      return undefined;
-    }
 
-    const tail: CopilotSessionTail = {
-      nativeId,
-      sessionDir,
-      eventsPath,
-      tailer: new JsonlTailer(eventsPath),
-      normalizer: createCopilotNormalizerState(),
-      events: [],
-      lastMtimeMs: 0,
-      pendingEmitEvents: false,
-    };
-    this.activeTails.set(nativeId, tail);
-    return tail;
+      const already = this.activeTails.get(nativeId);
+      if (already) {
+        return already;
+      }
+
+      const tail: CopilotSessionTail = {
+        nativeId,
+        sessionDir,
+        eventsPath,
+        tailer: new JsonlTailer(eventsPath),
+        normalizer: createCopilotNormalizerState(),
+        events: [],
+        lastMtimeMs: 0,
+        pendingEmitEvents: false,
+      };
+      this.activeTails.set(nativeId, tail);
+      return tail;
+    })().finally(() => {
+      if (this.pendingTails.get(nativeId) === task) {
+        this.pendingTails.delete(nativeId);
+      }
+    });
+    this.pendingTails.set(nativeId, task);
+    return task;
   }
 
   private async pollSessionTail(
@@ -2370,21 +2787,29 @@ export class CopilotDriver implements AgentDriver {
     nativeId: string,
   ): Promise<UnifiedSession | undefined> {
     const tail = await this.ensureTail(nativeId);
-    if (!tail) {
+    const created = this.createdSessions.get(nativeId);
+    if (tail) {
+      await this.pollTail(tail, false);
+    } else if (!created) {
       return undefined;
     }
-    await this.pollTail(tail, false);
 
     const workspaceMeta = await this.readWorkspaceMeta(nativeId);
     const hasDisplayableContent =
       Boolean(workspaceMeta.name) ||
-      tail.events.some(
-        (e) =>
-          e.type === "user_message" ||
-          e.type === "assistant_text" ||
-          e.type === "tool_call",
+      Boolean(
+        tail?.events.some(
+          (e) =>
+            e.type === "user_message" ||
+            e.type === "assistant_text" ||
+            e.type === "tool_call",
+        ),
       );
-    if (!hasDisplayableContent && !this.managed.hasRuntime(nativeId)) {
+    if (
+      !hasDisplayableContent &&
+      !this.managed.hasRuntime(nativeId) &&
+      !created
+    ) {
       return undefined;
     }
 
@@ -2394,6 +2819,7 @@ export class CopilotDriver implements AgentDriver {
     const runtime = this.managed.getRuntime(nativeId);
     const pendingInteractions = this.managed.getPendingInteractions(nativeId);
     const externalLock = await this.inspectExternalLock(nativeId);
+    const lastError = this.lastErrorBySession.get(nativeId);
 
     const controlMode: SessionControlMode = runtime ? "managed" : "discovered";
 
@@ -2401,16 +2827,18 @@ export class CopilotDriver implements AgentDriver {
     if (runtime) {
       status =
         pendingInteractions.length > 0 ? "waiting_approval" : runtime.status;
+    } else if (lastError) {
+      status = "error";
     } else if (externalLock.busy) {
-      if (tail.normalizer.pendingPermissionIds.size > 0) {
+      if (tail && tail.normalizer.pendingPermissionIds.size > 0) {
         status = "waiting_approval";
-      } else if (tail.normalizer.turnRunning) {
+      } else if (tail?.normalizer.turnRunning) {
         status = "running";
       } else {
-        status = tail.normalizer.sawError ? "error" : "idle";
+        status = tail?.normalizer.sawError ? "error" : "idle";
       }
     } else {
-      status = tail.normalizer.sawError ? "error" : "idle";
+      status = tail?.normalizer.sawError ? "error" : "idle";
     }
 
     let lockState: SessionLockState | undefined;
@@ -2453,40 +2881,51 @@ export class CopilotDriver implements AgentDriver {
       capabilities = { ...DISCOVERED_COPILOT_CAPABILITIES };
     }
 
+    const diskTitle = workspaceMeta.name || tail?.normalizer.firstUserText;
+    const diskCwd = workspaceMeta.cwd ?? tail?.normalizer.startCwd;
+    // Keep provisional metadata until `events.jsonl` tail actually exists on disk
+    // (Copilot CLI writes `workspace.yaml` during `session/new` BEFORE `events.jsonl`
+    // appears, so pruning without `tail` would cause an immediate 404 window).
+    if (created && tail && hasDisplayableContent && diskTitle && diskCwd) {
+      this.createdSessions.delete(nativeId);
+    }
+
     const title = truncateTitle(
-      workspaceMeta.name ||
-        tail.normalizer.firstUserText ||
-        `Copilot session ${nativeId.slice(0, 8)}`,
+      diskTitle || created?.title || `Copilot session ${nativeId.slice(0, 8)}`,
     );
-    const cwd = workspaceMeta.cwd ?? tail.normalizer.startCwd ?? "";
+    const cwd = diskCwd ?? created?.cwd ?? "";
     const source = normalizeCopilotSource(
       workspaceMeta.lastClientName ?? workspaceMeta.clientName,
     );
 
     const createdAt =
       workspaceMeta.createdAt ??
-      tail.normalizer.startTime ??
-      new Date(tail.lastMtimeMs || Date.now()).toISOString();
+      tail?.normalizer.startTime ??
+      created?.createdAt ??
+      new Date(tail?.lastMtimeMs || Date.now()).toISOString();
 
     const yamlUpdatedMs = workspaceMeta.updatedAt
       ? Date.parse(workspaceMeta.updatedAt)
       : NaN;
     const latestMs = Math.max(
       Number.isNaN(yamlUpdatedMs) ? 0 : yamlUpdatedMs,
-      tail.lastMtimeMs,
+      tail?.lastMtimeMs ?? 0,
     );
     const updatedAt =
       latestMs > 0 ? new Date(latestMs).toISOString() : createdAt;
 
     const diskConfig = mergeConfigValues({
-      ...(tail.normalizer.model ? { model: tail.normalizer.model } : {}),
-      ...(tail.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
+      ...(tail?.normalizer.model ? { model: tail.normalizer.model } : {}),
+      ...(tail?.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
     });
     const acpConfig = runtime
       ? this.acpConfigBySession.get(nativeId)?.current
       : undefined;
     const sessionConfig = mergeConfigValues(
-      mergeConfigValues(diskConfig, acpConfig),
+      mergeConfigValues(
+        mergeConfigValues(created?.config, diskConfig),
+        acpConfig,
+      ),
       this.pendingConfigOverrides.get(nativeId),
     );
 
@@ -2503,6 +2942,7 @@ export class CopilotDriver implements AgentDriver {
       ...(sessionConfig ? { config: sessionConfig } : {}),
       ...(lockState ? { lockState } : {}),
       ...(lockReason ? { lockReason } : {}),
+      ...(lastError && status === "error" ? { lastError } : {}),
       ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
       createdAt,
       updatedAt,
@@ -2515,6 +2955,7 @@ export class CopilotDriver implements AgentDriver {
       session.status,
       session.controlMode,
       session.lockState,
+      session.lastError,
       session.updatedAt,
       session.config?.model,
       session.config?.effort,
@@ -2527,8 +2968,20 @@ export class CopilotDriver implements AgentDriver {
     if (!this.watching || !this.onSessionCb) {
       return;
     }
+    const wasCreatedBefore = this.createdSessions.has(nativeId);
     const session = await this.buildSessionSnapshot(nativeId);
     if (!session) {
+      return;
+    }
+    // Guard against an in-flight snapshot racing with fileless close cleanup:
+    // if `createdSessions` was deleted mid-read and there is still no disk tail
+    // and no active runtime, discard the stale snapshot rather than resurrecting.
+    if (
+      wasCreatedBefore &&
+      !this.createdSessions.has(nativeId) &&
+      !this.managed.hasRuntime(nativeId) &&
+      !this.activeTails.has(nativeId)
+    ) {
       return;
     }
     const fingerprint = this.computeSessionFingerprint(session);
@@ -2551,6 +3004,7 @@ export class CopilotDriver implements AgentDriver {
       return this.rescanInFlight;
     }
     const run = async () => {
+      this.ensureSessionStateWatcher();
       const dirs = await this.discoverSessionDirs();
       const hotIds = new Set<string>(
         dirs.slice(0, MAX_HOT_TAILS).map((d) => d.nativeId),
@@ -2558,15 +3012,17 @@ export class CopilotDriver implements AgentDriver {
       for (const viewed of this.viewedNativeIds) {
         hotIds.add(viewed);
       }
+      for (const createdId of this.createdSessions.keys()) {
+        hotIds.add(createdId);
+      }
       for (const nativeId of hotIds) {
         if (!this.watching) {
           break;
         }
         const tail = await this.ensureTail(nativeId);
-        if (!tail) {
-          continue;
+        if (tail) {
+          await this.pollTail(tail, true);
         }
-        await this.pollTail(tail, true);
         await this.emitSessionUpdate(nativeId);
       }
       this.pruneInactiveTails(hotIds);

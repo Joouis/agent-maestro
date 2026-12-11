@@ -47,6 +47,8 @@ export interface CodexRpcTransport {
 export interface CodexAppServerClientOptions {
   mode: CodexAppServerMode;
   codexHome?: string;
+  /** Optional working directory for managed `codex app-server --stdio` child spawn. */
+  cwd?: string;
   /** Daemon control socket path (used when mode === "daemon"). */
   socketPath?: string;
   /** Override executable name/path (default "codex"). */
@@ -89,11 +91,13 @@ export function buildCodexSpawnSpec(
   args: string[],
   options: {
     codexHome?: string;
+    cwd?: string;
     baseEnv?: NodeJS.ProcessEnv;
     platform?: NodeJS.Platform;
   } = {},
 ): ResolvedSpawnSpec {
   return buildCliSpawnSpec(command, args, {
+    cwd: options.cwd,
     baseEnv: options.baseEnv,
     platform: options.platform,
     stripEnv: ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"],
@@ -751,6 +755,7 @@ export class CodexAppServerClient {
     const command = this.options.codexCommand ?? "codex";
     const spec = buildCodexSpawnSpec(command, ["app-server", "--stdio"], {
       codexHome: this.options.codexHome,
+      cwd: this.options.cwd,
     });
     return new StdioChildTransport(spec);
   }

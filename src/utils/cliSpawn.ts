@@ -92,13 +92,33 @@ export function buildCliSpawnSpec(
   const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) };
 
   if (options.stripEnv) {
-    for (const key of options.stripEnv) {
-      delete env[key];
+    if (platform === "win32") {
+      const stripLower = new Set(options.stripEnv.map((k) => k.toLowerCase()));
+      for (const existingKey of Object.keys(env)) {
+        if (stripLower.has(existingKey.toLowerCase())) {
+          delete env[existingKey];
+        }
+      }
+    } else {
+      for (const key of options.stripEnv) {
+        delete env[key];
+      }
     }
   }
   if (options.setEnv) {
     for (const [key, value] of Object.entries(options.setEnv)) {
       if (value !== undefined) {
+        if (platform === "win32") {
+          const targetLower = key.toLowerCase();
+          for (const existingKey of Object.keys(env)) {
+            if (
+              existingKey !== key &&
+              existingKey.toLowerCase() === targetLower
+            ) {
+              delete env[existingKey];
+            }
+          }
+        }
         env[key] = value;
       }
     }

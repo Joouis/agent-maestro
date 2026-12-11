@@ -3,9 +3,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ApiError,
+  createSession,
+  fetchAgentConfigOptions,
   fetchAgents,
   fetchAuthStatus,
   fetchPodiumSettings,
+  fetchPodiumWorkspaces,
   fetchSession,
   fetchSessionConfigOptions,
   fetchSessionEvents,
@@ -14,6 +17,7 @@ import {
   getSessionEventsStreamUrl,
   installClaudeHook,
   interruptSessionTurn,
+  isAuthOrOriginError,
   logoutSession,
   renameSession,
   respondToInteraction,
@@ -24,19 +28,24 @@ import {
 } from "./api";
 import { DoctorModal } from "./components/DoctorModal";
 import { LoginScreen } from "./components/LoginScreen";
+import { NewChatPane, type RestoredDraftState } from "./components/NewChatPane";
 import { RemoteApprovalModal } from "./components/RemoteApprovalModal";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { useTheme } from "./theme";
 import type {
+  AgentId,
   AgentInfo,
   AuthStatus,
   ConnectionState,
+  CreateSessionInput,
   InteractionReply,
   InteractionResolution,
   PendingInteraction,
   PodiumSettings,
+  PodiumWorkspacesResponse,
   SendMessageMode,
+  SessionConfig,
   SessionConfigOptions,
   SessionDelta,
   UnifiedEvent,
@@ -45,6 +54,15 @@ import type {
 } from "./types";
 
 const BANNER_DISMISSED_KEY = "podium.keylessBannerDismissed";
+const AGENT_CONFIG_CACHE_TTL_MS = 60_000;
+
+interface OptimisticUserMessage {
+  sessionId: string;
+  text: string;
+  agentId: AgentId;
+  cwd: string;
+  config?: SessionConfig;
+}
 
 function readSelectedSessionFromUrl(): string | null {
   const params = new URLSearchParams(window.location.search);
@@ -102,6 +120,25 @@ export function App() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     () => readSelectedSessionFromUrl(),
   );
+  const [isCreatingChat, setIsCreatingChat] = useState(false);
+  const [selectedSidebarAgent, setSelectedSidebarAgent] = useState<
+    AgentId | "all"
+  >("all");
+  const [workspaces, setWorkspaces] = useState<PodiumWorkspacesResponse | null>(
+    null,
+  );
+  const [workspacesLoading, setWorkspacesLoading] = useState(false);
+  const [agentConfigOptions, setAgentConfigOptions] = useState<
+    Partial<Record<AgentId, SessionConfigOptions>>
+  >({});
+  const [agentConfigLoading, setAgentConfigLoading] = useState<AgentId | null>(
+    null,
+  );
+  const [optimisticUserMessage, setOptimisticUserMessage] =
+    useState<OptimisticUserMessage | null>(null);
+  const [restoredDraft, setRestoredDraft] = useState<RestoredDraftState | null>(
+    null,
+  );
   const [events, setEvents] = useState<UnifiedEvent[]>([]);
   const [pendingInteractions, setPendingInteractions] = useState<
     PendingInteraction[]
@@ -135,6 +172,21 @@ export function App() {
   const sessionTitleVersionRef = useRef<Map<string, number>>(new Map());
   const sessionConfigVersionRef = useRef<Map<string, number>>(new Map());
   const configFetchEpochRef = useRef(0);
+  const draftNavEpochRef = useRef(0);
+  const workspaceFetchEpochRef = useRef(0);
+  const agentConfigCacheRef = useRef<
+    Partial<
+      Record<AgentId, { options: SessionConfigOptions; fetchedAt: number }>
+    >
+  >({});
+  const agentConfigEpochRef = useRef<Partial<Record<AgentId, number>>>({});
+  const removedSessionReasonsRef = useRef<
+    Map<string, { reason?: string; removedAt: number }>
+  >(new Map());
+  const createdSessionIdsRef = useRef<Set<string>>(new Set());
+  const optimisticUserMessageRef = useRef<OptimisticUserMessage | null>(null);
+  optimisticUserMessageRef.current = optimisticUserMessage;
+  const restoredDraftSeqRef = useRef(1);
   const lastSettingsRef = useRef<{
     serverInstanceId: string;
     version: number;
@@ -180,6 +232,112 @@ export function App() {
   const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
   selectedSessionIdRef.current = selectedSessionId;
 
+  const loadWorkspaces = useCallback(async () => {
+    const epoch = ++workspaceFetchEpochRef.current;
+    setWorkspacesLoading(true);
+    try {
+      const res = await fetchPodiumWorkspaces();
+      if (workspaceFetchEpochRef.current === epoch) {
+        setWorkspaces(res);
+      }
+    } catch (err) {
+      if (isAuthOrOriginError(err)) {
+        void checkAuth();
+      }
+    } finally {
+      if (workspaceFetchEpochRef.current === epoch) {
+        setWorkspacesLoading(false);
+      }
+    }
+  }, [checkAuth]);
+
+  const handleDeadSelectedSession = useCallback(
+    (sessionId: string, reason?: string) => {
+      removedSessionReasonsRef.current.set(sessionId, {
+        reason,
+        removedAt: Date.now(),
+      });
+      createdSessionIdsRef.current.delete(sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+
+      if (selectedSessionIdRef.current !== sessionId) {
+        return;
+      }
+      selectedSessionIdRef.current = null;
+      setSelectedSessionId(null);
+      writeSelectedSessionToUrl(null);
+
+      const pendingOpt = optimisticUserMessageRef.current;
+      if (pendingOpt && pendingOpt.sessionId === sessionId) {
+        setOptimisticUserMessage(null);
+        draftNavEpochRef.current += 1;
+        setIsCreatingChat(true);
+        setRestoredDraft({
+          id: restoredDraftSeqRef.current++,
+          agentId: pendingOpt.agentId,
+          cwd: pendingOpt.cwd,
+          text: pendingOpt.text,
+          config: pendingOpt.config,
+          error: reason || "Session failed to start before writing history",
+        });
+        void loadWorkspaces();
+      }
+    },
+    [loadWorkspaces],
+  );
+
+  const requestAgentConfigOptions = useCallback(
+    (agentId: AgentId) => {
+      const cached = agentConfigCacheRef.current[agentId];
+      if (cached && Date.now() - cached.fetchedAt < AGENT_CONFIG_CACHE_TTL_MS) {
+        setAgentConfigOptions((prev) =>
+          prev[agentId] === cached.options
+            ? prev
+            : { ...prev, [agentId]: cached.options },
+        );
+        return;
+      }
+      const nextEpoch = (agentConfigEpochRef.current[agentId] ?? 0) + 1;
+      agentConfigEpochRef.current[agentId] = nextEpoch;
+      // Clear expired cached options while refreshing so an untouched draft
+      // does not submit a stale permission mode (e.g. old `workspace-write`)
+      // before the refreshed server config arrives.
+      if (cached) {
+        setAgentConfigOptions((prev) => {
+          if (!(agentId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[agentId];
+          return next;
+        });
+      }
+      setAgentConfigLoading(agentId);
+      void fetchAgentConfigOptions(agentId)
+        .then((opts) => {
+          if (agentConfigEpochRef.current[agentId] !== nextEpoch) {
+            return;
+          }
+          agentConfigCacheRef.current[agentId] = {
+            options: opts,
+            fetchedAt: Date.now(),
+          };
+          setAgentConfigOptions((prev) => ({ ...prev, [agentId]: opts }));
+        })
+        .catch((err) => {
+          if (isAuthOrOriginError(err)) {
+            void checkAuth();
+          }
+        })
+        .finally(() => {
+          if (agentConfigEpochRef.current[agentId] === nextEpoch) {
+            setAgentConfigLoading((prev) => (prev === agentId ? null : prev));
+          }
+        });
+    },
+    [checkAuth],
+  );
+
   const loadInitialData = useCallback(async () => {
     const epoch = ++envRefreshEpochRef.current;
     const startTitleVersions = new Map(sessionTitleVersionRef.current);
@@ -199,30 +357,52 @@ export function App() {
         applyPodiumSettings(settings);
       }
       // Apply the list snapshot before any per-session lookup, preserving any
-      // newer title or config delivered by SSE or a completed PATCH while
-      // `loadInitialData` was in flight.
+      // newer title, config, or newly-created session delivered by SSE/201,
+      // and excluding sessions removed while fetchSessions was in flight.
       setSessions((prev) => {
         const prevById = new Map(prev.map((s) => [s.id, s]));
-        return sessionList.map((s) => {
+        const nextList: UnifiedSession[] = [];
+        const includedIds = new Set<string>();
+        for (const s of sessionList) {
+          if (removedSessionReasonsRef.current.has(s.id)) {
+            continue;
+          }
+          includedIds.add(s.id);
           const prevSession = prevById.get(s.id);
           const startedVer = startTitleVersions.get(s.id) ?? 0;
           const currentVer = sessionTitleVersionRef.current.get(s.id) ?? 0;
           const startedCfgVer = startConfigVersions.get(s.id) ?? 0;
           const currentCfgVer = sessionConfigVersionRef.current.get(s.id) ?? 0;
           if (!prevSession) {
-            return s;
+            nextList.push(s);
+            continue;
           }
           const preserveTitle = currentVer > startedVer;
           const preserveConfig = currentCfgVer > startedCfgVer;
           if (preserveTitle || preserveConfig) {
-            return {
+            nextList.push({
               ...s,
               ...(preserveTitle ? { title: prevSession.title } : {}),
               ...(preserveConfig ? { config: prevSession.config } : {}),
-            };
+            });
+          } else {
+            nextList.push(s);
           }
-          return s;
-        });
+        }
+        // Keep newly created sessions that have not yet appeared in the stale snapshot.
+        for (const createdId of createdSessionIdsRef.current) {
+          if (
+            !includedIds.has(createdId) &&
+            !removedSessionReasonsRef.current.has(createdId)
+          ) {
+            const existing = prevById.get(createdId);
+            if (existing) {
+              nextList.push(existing);
+            }
+          }
+        }
+        nextList.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        return nextList;
       });
       const currentSelected = selectedSessionIdRef.current;
       if (
@@ -231,7 +411,13 @@ export function App() {
       ) {
         try {
           const fetched = await fetchSession(currentSelected);
-          if (selectedSessionIdRef.current === currentSelected) {
+          if (envRefreshEpochRef.current !== epoch) {
+            return;
+          }
+          if (
+            selectedSessionIdRef.current === currentSelected &&
+            !removedSessionReasonsRef.current.has(fetched.id)
+          ) {
             setSessions((prev) =>
               mergeSessionList(prev, {
                 type: "session_upsert",
@@ -241,28 +427,28 @@ export function App() {
             );
           }
         } catch (err) {
-          if (
+          if (envRefreshEpochRef.current !== epoch) {
+            return;
+          }
+          if (isAuthOrOriginError(err)) {
+            void checkAuth();
+          } else if (
             err instanceof ApiError &&
             err.status === 404 &&
             selectedSessionIdRef.current === currentSelected
           ) {
-            selectedSessionIdRef.current = null;
-            setSelectedSessionId(null);
-            writeSelectedSessionToUrl(null);
+            handleDeadSelectedSession(currentSelected);
           }
         }
       }
     } catch (err) {
-      if (
-        err instanceof ApiError &&
-        (err.status === 401 || err.status === 403)
-      ) {
+      if (isAuthOrOriginError(err)) {
         void checkAuth();
       }
     } finally {
       setSessionsLoading(false);
     }
-  }, [checkAuth, applyPodiumSettings]);
+  }, [checkAuth, applyPodiumSettings, handleDeadSelectedSession]);
 
   // Initial fetch + global SSE stream for session list updates.
   useEffect(() => {
@@ -303,6 +489,7 @@ export function App() {
           const delta = JSON.parse(raw.data) as SessionDelta;
           if (delta.type === "session_upsert" && delta.session) {
             const incoming = delta.session;
+            removedSessionReasonsRef.current.delete(incoming.id);
             const prevSession = sessionsRef.current.find(
               (s) => s.id === incoming.id,
             );
@@ -324,6 +511,7 @@ export function App() {
                 (sessionConfigVersionRef.current.get(incoming.id) ?? 0) + 1,
               );
             }
+            setSessions((prev) => mergeSessionList(prev, delta));
           } else if (delta.type === "session_removed") {
             sessionTitleVersionRef.current.set(
               delta.sessionId,
@@ -333,15 +521,7 @@ export function App() {
               delta.sessionId,
               (sessionConfigVersionRef.current.get(delta.sessionId) ?? 0) + 1,
             );
-          }
-          setSessions((prev) => mergeSessionList(prev, delta));
-          if (
-            delta.type === "session_removed" &&
-            delta.sessionId === selectedSessionIdRef.current
-          ) {
-            selectedSessionIdRef.current = null;
-            setSelectedSessionId(null);
-            writeSelectedSessionToUrl(null);
+            handleDeadSelectedSession(delta.sessionId, delta.reason);
           }
         } catch {
           // Ignore malformed SSE payload.
@@ -390,7 +570,13 @@ export function App() {
       }
       source?.close();
     };
-  }, [isAuthorized, loadInitialData, checkAuth, applyPodiumSettings]);
+  }, [
+    isAuthorized,
+    loadInitialData,
+    checkAuth,
+    applyPodiumSettings,
+    handleDeadSelectedSession,
+  ]);
 
   const sessionsRef = useRef<UnifiedSession[]>(sessions);
   sessionsRef.current = sessions;
@@ -421,25 +607,20 @@ export function App() {
         if (cancelled) {
           return;
         }
-        if (
-          err instanceof ApiError &&
-          (err.status === 401 || err.status === 403)
-        ) {
+        if (isAuthOrOriginError(err)) {
           void checkAuth();
         } else if (
           err instanceof ApiError &&
           err.status === 404 &&
           selectedSessionIdRef.current === selectedSessionId
         ) {
-          selectedSessionIdRef.current = null;
-          setSelectedSessionId(null);
-          writeSelectedSessionToUrl(null);
+          handleDeadSelectedSession(selectedSessionId);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [isAuthorized, selectedSessionId, checkAuth]);
+  }, [isAuthorized, selectedSessionId, checkAuth, handleDeadSelectedSession]);
 
   // Per-session SSE stream with automatic reconnect from highest received seq.
   useEffect(() => {
@@ -496,6 +677,11 @@ export function App() {
           highestSeqRef.current = ev.seq;
           setEventsLoading(false);
           setEvents((prev) => [...prev, ev]);
+          if (ev.type === "user_message") {
+            setOptimisticUserMessage((prev) =>
+              prev && prev.sessionId === selectedSessionId ? null : prev,
+            );
+          }
           if (ev.type === "turn_status") {
             setSessions((prev) =>
               prev.map((s) =>
@@ -567,11 +753,10 @@ export function App() {
             if (closed) {
               return;
             }
-            if (
-              err instanceof ApiError &&
-              (err.status === 401 || err.status === 403)
-            ) {
+            if (isAuthOrOriginError(err)) {
               void checkAuth();
+            } else if (err instanceof ApiError && err.status === 404) {
+              handleDeadSelectedSession(selectedSessionId);
             }
           });
       });
@@ -598,29 +783,196 @@ export function App() {
       }
       source?.close();
     };
-  }, [isAuthorized, selectedSessionId, checkAuth]);
+  }, [isAuthorized, selectedSessionId, checkAuth, handleDeadSelectedSession]);
+
+  const handleStartNewChat = useCallback(() => {
+    // When Draft View is already active, focus the draft textarea without
+    // advancing `draftNavEpochRef` so an in-flight submission still lands cleanly.
+    if (isCreatingChat && !selectedSessionIdRef.current) {
+      window.requestAnimationFrame(() => {
+        document
+          .querySelector<HTMLTextAreaElement>("[data-draft-prompt]")
+          ?.focus();
+      });
+      return;
+    }
+    draftNavEpochRef.current += 1;
+    selectedSessionIdRef.current = null;
+    setSelectedSessionId(null);
+    writeSelectedSessionToUrl(null);
+    setSessionConfigOptions(null);
+    setOptimisticUserMessage(null);
+    setRestoredDraft(null);
+    setIsCreatingChat(true);
+    void loadWorkspaces();
+  }, [isCreatingChat, loadWorkspaces]);
+
+  // Optional `Alt + N` shortcut when no modal is open and focus is outside text inputs.
+  useEffect(() => {
+    if (!isAuthorized) {
+      return;
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        !e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        e.key.toLowerCase() !== "n"
+      ) {
+        return;
+      }
+      if (doctorModalOpen || remoteModalOpen) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleStartNewChat();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isAuthorized, doctorModalOpen, remoteModalOpen, handleStartNewChat]);
 
   const handleSelectSession = (sessionId: string) => {
+    draftNavEpochRef.current += 1;
+    setIsCreatingChat(false);
+    setRestoredDraft(null);
     if (sessionId !== selectedSessionId) {
       setSessionConfigOptions(null);
+      setOptimisticUserMessage((prev) =>
+        prev && prev.sessionId === sessionId ? prev : null,
+      );
     }
+    selectedSessionIdRef.current = sessionId;
     setSelectedSessionId(sessionId);
     writeSelectedSessionToUrl(sessionId);
   };
 
   const handleBackMobile = () => {
+    const wasCreating = isCreatingChat;
+    draftNavEpochRef.current += 1;
+    setIsCreatingChat(false);
+    setRestoredDraft(null);
     setSessionConfigOptions(null);
+    setOptimisticUserMessage(null);
+    selectedSessionIdRef.current = null;
     setSelectedSessionId(null);
     writeSelectedSessionToUrl(null);
+    if (wasCreating) {
+      window.requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>("[data-new-chat-trigger]")?.focus();
+      });
+    }
   };
+
+  const handleCreateSession = useCallback(
+    async (input: CreateSessionInput) => {
+      const submitEpoch = draftNavEpochRef.current;
+      try {
+        const result = await createSession(input);
+        const created = result.session;
+        const alreadyRemoved = removedSessionReasonsRef.current.get(created.id);
+
+        if (alreadyRemoved) {
+          // Fast-failure `session_removed` arrived BEFORE the `201` HTTP response:
+          // never resurrect the dead row. Keep/restore Draft View with error message.
+          if (draftNavEpochRef.current === submitEpoch) {
+            throw new Error(alreadyRemoved.reason || "Failed to start session");
+          }
+          return;
+        }
+
+        createdSessionIdsRef.current.add(created.id);
+        // Non-destructive insert: keep any newer SSE `session_upsert` if already present.
+        setSessions((prev) => {
+          if (prev.some((s) => s.id === created.id)) {
+            return prev;
+          }
+          const next = [...prev, created];
+          next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+          return next;
+        });
+
+        if (draftNavEpochRef.current === submitEpoch) {
+          setSelectedSidebarAgent((prev) =>
+            prev !== "all" && prev !== created.agentId ? "all" : prev,
+          );
+          const nextOpt = {
+            sessionId: created.id,
+            text: input.text,
+            agentId: input.agentId,
+            cwd: created.cwd || input.cwd,
+            config: input.config,
+          };
+          optimisticUserMessageRef.current = nextOpt;
+          setOptimisticUserMessage(nextOpt);
+          setIsCreatingChat(false);
+          setRestoredDraft(null);
+          selectedSessionIdRef.current = created.id;
+          setSelectedSessionId(created.id);
+          writeSelectedSessionToUrl(created.id);
+        }
+      } catch (err) {
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        }
+        throw err;
+      }
+    },
+    [checkAuth],
+  );
+
+  const handleRestoreOptimisticToDraft = useCallback(() => {
+    const opt = optimisticUserMessageRef.current;
+    if (!opt) {
+      return;
+    }
+    draftNavEpochRef.current += 1;
+    selectedSessionIdRef.current = null;
+    setSelectedSessionId(null);
+    writeSelectedSessionToUrl(null);
+    setOptimisticUserMessage(null);
+    setIsCreatingChat(true);
+    setRestoredDraft({
+      id: restoredDraftSeqRef.current++,
+      agentId: opt.agentId,
+      cwd: opt.cwd,
+      text: opt.text,
+      config: opt.config,
+    });
+    void loadWorkspaces();
+  }, [loadWorkspaces]);
 
   const handleLogout = async () => {
     envRefreshEpochRef.current += 1;
     configFetchEpochRef.current += 1;
+    draftNavEpochRef.current += 1;
+    workspaceFetchEpochRef.current += 1;
+    selectedSessionIdRef.current = null;
+    agentConfigCacheRef.current = {};
+    agentConfigEpochRef.current = {};
+    removedSessionReasonsRef.current.clear();
+    createdSessionIdsRef.current.clear();
     await logoutSession().catch(() => undefined);
     setDoctorModalOpen(false);
     setRemoteModalOpen(false);
     setRemoteModalReturnFocusSelector(undefined);
+    setIsCreatingChat(false);
+    setRestoredDraft(null);
+    setOptimisticUserMessage(null);
+    setWorkspaces(null);
+    setWorkspacesLoading(false);
+    setAgentConfigOptions({});
+    setAgentConfigLoading(null);
     setSessionConfigOptions(null);
     setConfigOptionsLoading(false);
     setSelectedSessionId(null);
@@ -634,10 +986,7 @@ export function App() {
 
   const handleControlError = useCallback(
     (err: unknown) => {
-      if (
-        err instanceof ApiError &&
-        (err.status === 401 || err.status === 403)
-      ) {
+      if (isAuthOrOriginError(err)) {
         void checkAuth();
       }
       if (err instanceof ApiError && err.status === 409) {
@@ -672,10 +1021,14 @@ export function App() {
       // can never erase or overwrite newer interaction_request / interaction_resolved events.
       return fresh;
     } catch (err) {
-      handleControlError(err);
+      if (err instanceof ApiError && err.status === 404) {
+        handleDeadSelectedSession(selectedSessionId);
+      } else {
+        handleControlError(err);
+      }
       throw err;
     }
-  }, [selectedSessionId, handleControlError]);
+  }, [selectedSessionId, handleControlError, handleDeadSelectedSession]);
 
   const handleSendMessage = useCallback(
     async (text: string, mode: SendMessageMode = "auto") => {
@@ -739,10 +1092,7 @@ export function App() {
           setSessionConfigOptions({ sessionId, options: opts });
         }
       } catch (err) {
-        if (
-          err instanceof ApiError &&
-          (err.status === 401 || err.status === 403)
-        ) {
+        if (isAuthOrOriginError(err)) {
           void checkAuth();
         }
         if (
@@ -824,10 +1174,14 @@ export function App() {
     try {
       await interruptSessionTurn(selectedSessionId);
     } catch (err) {
-      handleControlError(err);
+      if (err instanceof ApiError && err.status === 404) {
+        handleDeadSelectedSession(selectedSessionId);
+      } else {
+        handleControlError(err);
+      }
       throw err;
     }
-  }, [selectedSessionId, handleControlError]);
+  }, [selectedSessionId, handleControlError, handleDeadSelectedSession]);
 
   const handleRespondInteraction = useCallback(
     async (requestId: string, reply: InteractionReply) => {
@@ -911,10 +1265,7 @@ export function App() {
     }
 
     if (errors.length > 0) {
-      const authError = errors.find(
-        (err) =>
-          err instanceof ApiError && (err.status === 401 || err.status === 403),
-      );
+      const authError = errors.find((err) => isAuthOrOriginError(err));
       if (authError) {
         void checkAuth();
         throw authError;
@@ -987,13 +1338,17 @@ export function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div
           className={`h-full w-full md:flex md:w-auto ${
-            selectedSessionId ? "hidden md:flex" : "flex"
+            selectedSessionId || isCreatingChat ? "hidden md:flex" : "flex"
           }`}
         >
           <SessionSidebar
             sessions={sessions}
             agents={agents}
             selectedSessionId={selectedSessionId}
+            isCreatingChat={isCreatingChat}
+            selectedAgent={selectedSidebarAgent}
+            onSelectAgentFilter={setSelectedSidebarAgent}
+            onStartNewChat={handleStartNewChat}
             connectionState={globalConn}
             loading={sessionsLoading}
             canLogout={authStatus.authRequired && authStatus.authenticated}
@@ -1020,36 +1375,64 @@ export function App() {
 
         <div
           className={`h-full min-w-0 flex-1 ${
-            selectedSessionId ? "flex" : "hidden md:flex"
+            selectedSessionId || isCreatingChat ? "flex" : "hidden md:flex"
           }`}
         >
-          <TranscriptPane
-            session={selectedSession}
-            configOptions={
-              sessionConfigOptions?.sessionId === selectedSessionId
-                ? sessionConfigOptions.options
-                : null
-            }
-            configOptionsLoading={configOptionsLoading}
-            events={events}
-            pendingInteractions={pendingInteractions}
-            loading={eventsLoading}
-            connectionState={selectedSessionId ? sessionConn : globalConn}
-            globalConnectionState={globalConn}
-            podiumSettings={podiumSettings}
-            onBackMobile={handleBackMobile}
-            onRenameSession={handleRenameSession}
-            onUpdateSessionConfig={handleUpdateSessionConfig}
-            onRefreshSession={handleRefreshSelectedSession}
-            onSendMessage={handleSendMessage}
-            onInterruptTurn={handleInterruptTurn}
-            onRespondInteraction={handleRespondInteraction}
-            onToggleAwayMode={handleToggleAwayMode}
-            onOpenRemoteApprovalModal={() => {
-              setRemoteModalReturnFocusSelector(undefined);
-              setRemoteModalOpen(true);
-            }}
-          />
+          {isCreatingChat ? (
+            <NewChatPane
+              agents={agents}
+              selectedSidebarAgent={selectedSidebarAgent}
+              workspaces={workspaces}
+              workspacesLoading={workspacesLoading}
+              configOptionsByAgent={agentConfigOptions}
+              configLoadingAgent={agentConfigLoading}
+              restoredDraft={restoredDraft}
+              onRequestAgentConfig={requestAgentConfigOptions}
+              onCreateSession={handleCreateSession}
+              onBackMobile={handleBackMobile}
+              onOpenDoctorModal={() => setDoctorModalOpen(true)}
+              onAuthError={(err) => {
+                if (isAuthOrOriginError(err)) {
+                  void checkAuth();
+                }
+              }}
+            />
+          ) : (
+            <TranscriptPane
+              session={selectedSession}
+              configOptions={
+                sessionConfigOptions?.sessionId === selectedSessionId
+                  ? sessionConfigOptions.options
+                  : null
+              }
+              configOptionsLoading={configOptionsLoading}
+              events={events}
+              optimisticUserText={
+                optimisticUserMessage?.sessionId === selectedSessionId
+                  ? optimisticUserMessage.text
+                  : null
+              }
+              pendingInteractions={pendingInteractions}
+              loading={eventsLoading}
+              connectionState={selectedSessionId ? sessionConn : globalConn}
+              globalConnectionState={globalConn}
+              podiumSettings={podiumSettings}
+              onStartNewChat={handleStartNewChat}
+              onRestoreOptimisticToDraft={handleRestoreOptimisticToDraft}
+              onBackMobile={handleBackMobile}
+              onRenameSession={handleRenameSession}
+              onUpdateSessionConfig={handleUpdateSessionConfig}
+              onRefreshSession={handleRefreshSelectedSession}
+              onSendMessage={handleSendMessage}
+              onInterruptTurn={handleInterruptTurn}
+              onRespondInteraction={handleRespondInteraction}
+              onToggleAwayMode={handleToggleAwayMode}
+              onOpenRemoteApprovalModal={() => {
+                setRemoteModalReturnFocusSelector(undefined);
+                setRemoteModalOpen(true);
+              }}
+            />
+          )}
         </div>
       </div>
 
