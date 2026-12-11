@@ -2,8 +2,12 @@ import type {
   AgentId,
   AgentInfo,
   AuthStatus,
+  CreateEndpointInput,
   CreateSessionInput,
   CreateSessionResult,
+  EndpointPublicView,
+  EndpointTestResult,
+  EndpointsListResponse,
   ForkSessionInput,
   ForkSessionResult,
   InteractionReply,
@@ -15,6 +19,7 @@ import type {
   SessionConfigOptions,
   UnifiedEvent,
   UnifiedSession,
+  UpdateEndpointInput,
   UpdateSessionConfigInput,
 } from "./types";
 
@@ -39,7 +44,8 @@ export class ApiError extends Error {
 /**
  * Returns true when an error represents an authentication or Origin rejection
  * that should trigger `checkAuth()`. Explicitly excludes `403 workspace_forbidden`
- * (boundary/trust denial) so Podium never bounces the user to login.
+ * and `403 federation_admin_key_required` so Podium never bounces the user into
+ * a login/checkAuth loop for workspace or keyless-federation notices.
  */
 export function isAuthOrOriginError(err: unknown): boolean {
   if (!(err instanceof ApiError)) {
@@ -48,7 +54,11 @@ export function isAuthOrOriginError(err: unknown): boolean {
   if (err.status === 401) {
     return true;
   }
-  return err.status === 403 && err.code !== "workspace_forbidden";
+  return (
+    err.status === 403 &&
+    err.code !== "workspace_forbidden" &&
+    err.code !== "federation_admin_key_required"
+  );
 }
 
 /**
@@ -133,13 +143,85 @@ export function logoutSession(): Promise<{ authenticated: boolean }> {
 
 export function fetchAgents(options?: {
   refresh?: boolean;
+  endpointId?: string;
 }): Promise<AgentInfo[]> {
-  const qs = options?.refresh ? "?refresh=1" : "";
-  return requestJson<AgentInfo[]>(`/api/v1/agents${qs}`);
+  const params = new URLSearchParams();
+  if (options?.refresh) {
+    params.set("refresh", "1");
+  }
+  if (options?.endpointId && options.endpointId !== "local") {
+    params.set("endpointId", options.endpointId);
+  }
+  const qs = params.toString();
+  return requestJson<AgentInfo[]>(`/api/v1/agents${qs ? `?${qs}` : ""}`);
 }
 
-export function fetchSessions(limit = 50): Promise<UnifiedSession[]> {
-  return requestJson<UnifiedSession[]>(`/api/v1/sessions?limit=${limit}`);
+export function fetchSessions(
+  limit = 50,
+  options?: { endpointId?: string },
+): Promise<UnifiedSession[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (options?.endpointId && options.endpointId !== "local") {
+    params.set("endpointId", options.endpointId);
+  }
+  return requestJson<UnifiedSession[]>(`/api/v1/sessions?${params.toString()}`);
+}
+
+export function fetchEndpoints(): Promise<EndpointsListResponse> {
+  return requestJson<EndpointsListResponse>("/api/v1/endpoints");
+}
+
+export function testCandidateEndpoint(input: {
+  baseUrl: string;
+  apiKey?: string;
+}): Promise<EndpointTestResult> {
+  return requestJson<EndpointTestResult>("/api/v1/endpoints/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function testSavedEndpoint(
+  endpointId: string,
+): Promise<EndpointTestResult> {
+  return requestJson<EndpointTestResult>(
+    `/api/v1/endpoints/${encodeURIComponent(endpointId)}/test`,
+    { method: "POST" },
+  );
+}
+
+export function createEndpoint(
+  input: CreateEndpointInput,
+): Promise<EndpointPublicView> {
+  return requestJson<EndpointPublicView>("/api/v1/endpoints", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateEndpoint(
+  endpointId: string,
+  patch: UpdateEndpointInput,
+): Promise<EndpointPublicView> {
+  return requestJson<EndpointPublicView>(
+    `/api/v1/endpoints/${encodeURIComponent(endpointId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export function deleteEndpoint(
+  endpointId: string,
+): Promise<{ deleted: true; warning?: string }> {
+  return requestJson<{ deleted: true; warning?: string }>(
+    `/api/v1/endpoints/${encodeURIComponent(endpointId)}`,
+    { method: "DELETE" },
+  );
 }
 
 export function fetchSession(sessionId: string): Promise<UnifiedSession> {
@@ -252,9 +334,15 @@ export function uninstallClaudeHook(): Promise<PodiumSettings> {
 
 export function fetchAgentConfigOptions(
   agentId: AgentId,
+  options?: { endpointId?: string },
 ): Promise<SessionConfigOptions> {
+  const params = new URLSearchParams();
+  if (options?.endpointId && options.endpointId !== "local") {
+    params.set("endpointId", options.endpointId);
+  }
+  const qs = params.toString();
   return requestJson<SessionConfigOptions>(
-    `/api/v1/agents/${encodeURIComponent(agentId)}/config-options`,
+    `/api/v1/agents/${encodeURIComponent(agentId)}/config-options${qs ? `?${qs}` : ""}`,
   );
 }
 
@@ -306,13 +394,23 @@ export function forkSession(
   });
 }
 
-export function fetchPodiumWorkspaces(): Promise<PodiumWorkspacesResponse> {
-  return requestJson<PodiumWorkspacesResponse>("/api/v1/podium/workspaces");
+export function fetchPodiumWorkspaces(options?: {
+  endpointId?: string;
+}): Promise<PodiumWorkspacesResponse> {
+  const params = new URLSearchParams();
+  if (options?.endpointId && options.endpointId !== "local") {
+    params.set("endpointId", options.endpointId);
+  }
+  const qs = params.toString();
+  return requestJson<PodiumWorkspacesResponse>(
+    `/api/v1/podium/workspaces${qs ? `?${qs}` : ""}`,
+  );
 }
 
 export function fetchPodiumDirectories(options?: {
   path?: string;
   showHidden?: boolean;
+  endpointId?: string;
 }): Promise<PodiumDirectoriesResponse> {
   const params = new URLSearchParams();
   if (options?.path) {
@@ -320,6 +418,9 @@ export function fetchPodiumDirectories(options?: {
   }
   if (options?.showHidden) {
     params.set("showHidden", "1");
+  }
+  if (options?.endpointId && options.endpointId !== "local") {
+    params.set("endpointId", options.endpointId);
   }
   const qs = params.toString();
   return requestJson<PodiumDirectoriesResponse>(

@@ -105,9 +105,14 @@ type SessionEventListener = (event: SessionStreamEvent) => void;
  */
 export class SessionHub {
   private readonly drivers = new Map<AgentId, AgentDriver>();
-  private readonly globalListeners = new Set<GlobalListener>();
+  private readonly globalListeners = new Map<
+    GlobalListener,
+    { isPeer: boolean }
+  >();
   private readonly podiumStateListeners = new Set<PodiumStateListener>();
   private readonly globalClientCountListeners =
+    new Set<GlobalClientCountListener>();
+  private readonly interactiveGlobalClientCountListeners =
     new Set<GlobalClientCountListener>();
   private readonly sessionListeners = new Map<
     string,
@@ -136,6 +141,11 @@ export class SessionHub {
   }
 
   registerDriver(driver: AgentDriver): void {
+    if ((driver.id as string) === "ep") {
+      throw new Error(
+        'Agent driver id "ep" is reserved for federated sessions',
+      );
+    }
     this.drivers.set(driver.id, driver);
     driver.setOnPendingInteractionsChanged?.(() => {
       this.notifyPendingInteractionsChanged();
@@ -153,9 +163,31 @@ export class SessionHub {
     return this.watching;
   }
 
-  /** Number of active Podium browser tabs subscribed to `/api/v1/events`. */
+  /** Total active subscribers to `/api/v1/events` (interactive browsers + peer hubs). */
   get globalClientCount(): number {
     return this.globalListeners.size;
+  }
+
+  /** Active direct interactive browser subscribers to `/api/v1/events` (excludes peer hubs). */
+  get interactiveGlobalClientCount(): number {
+    let count = 0;
+    for (const meta of this.globalListeners.values()) {
+      if (!meta.isPeer) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /** Active remote peer hub subscribers to `/api/v1/events`. */
+  get peerGlobalClientCount(): number {
+    let count = 0;
+    for (const meta of this.globalListeners.values()) {
+      if (meta.isPeer) {
+        count++;
+      }
+    }
+    return count;
   }
 
   async probeAgents(options?: ProbeOptions): Promise<AgentInfo[]> {
@@ -771,18 +803,26 @@ export class SessionHub {
     return { driver, nativeId: parsed.nativeId };
   }
 
-  subscribeGlobal(listener: GlobalListener): () => void {
+  subscribeGlobal(
+    listener: GlobalListener,
+    options?: { isPeer?: boolean },
+  ): () => void {
     if (this.disposed) {
       return () => undefined;
     }
-    this.globalListeners.add(listener);
+    const isPeer = Boolean(options?.isPeer);
+    const prevTotal = this.globalListeners.size;
+    const prevInteractive = this.interactiveGlobalClientCount;
+    this.globalListeners.set(listener, { isPeer });
     this.ensureWatching();
-    this.notifyGlobalClientCountChanged();
+    this.notifyGlobalClientCountChanged(prevTotal, prevInteractive);
 
     return () => {
+      const prevT = this.globalListeners.size;
+      const prevI = this.interactiveGlobalClientCount;
       const removed = this.globalListeners.delete(listener);
       if (removed && !this.disposed) {
-        this.notifyGlobalClientCountChanged();
+        this.notifyGlobalClientCountChanged(prevT, prevI);
       }
       this.maybeScheduleStop();
     };
@@ -818,6 +858,19 @@ export class SessionHub {
     this.globalClientCountListeners.add(listener);
     return () => {
       this.globalClientCountListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Registers a callback invoked whenever `interactiveGlobalClientCount` changes
+   * during normal operation (excluding peer hub SSE subscribers).
+   */
+  onInteractiveGlobalClientCountChange(
+    listener: GlobalClientCountListener,
+  ): () => void {
+    this.interactiveGlobalClientCountListeners.add(listener);
+    return () => {
+      this.interactiveGlobalClientCountListeners.delete(listener);
     };
   }
 
@@ -911,6 +964,7 @@ export class SessionHub {
     this.globalListeners.clear();
     this.podiumStateListeners.clear();
     this.globalClientCountListeners.clear();
+    this.interactiveGlobalClientCountListeners.clear();
     this.sessionListeners.clear();
     this.mutationIdempotency.clear();
     for (const cb of Array.from(this.disposeListeners)) {
@@ -932,13 +986,33 @@ export class SessionHub {
     return false;
   }
 
-  private notifyGlobalClientCountChanged(): void {
+  private notifyGlobalClientCountChanged(
+    prevTotal: number,
+    prevInteractive: number,
+  ): void {
     const count = this.globalListeners.size;
-    for (const listener of Array.from(this.globalClientCountListeners)) {
-      try {
-        listener(count);
-      } catch (error) {
-        logger.debug("SessionHub global client count listener error:", error);
+    if (count !== prevTotal) {
+      for (const listener of Array.from(this.globalClientCountListeners)) {
+        try {
+          listener(count);
+        } catch (error) {
+          logger.debug("SessionHub global client count listener error:", error);
+        }
+      }
+    }
+    const interactive = this.interactiveGlobalClientCount;
+    if (interactive !== prevInteractive) {
+      for (const listener of Array.from(
+        this.interactiveGlobalClientCountListeners,
+      )) {
+        try {
+          listener(interactive);
+        } catch (error) {
+          logger.debug(
+            "SessionHub interactive global client count listener error:",
+            error,
+          );
+        }
       }
     }
   }
@@ -1023,7 +1097,7 @@ export class SessionHub {
         }
       }
     }
-    for (const listener of this.globalListeners) {
+    for (const listener of this.globalListeners.keys()) {
       try {
         listener(delta);
       } catch (error) {

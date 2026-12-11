@@ -533,4 +533,67 @@ describe("SessionSidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel rename" }));
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it("hides machine filter strip and badges when no remote endpoints exist, and renders them cleanly when endpoints exist", () => {
+    const localSession = makeSession({
+      id: "codex:local-1",
+      title: "Local Task",
+    });
+    const remoteClaude = makeSession({
+      id: "ep:ep123456:claude:remote-1",
+      agentId: "claude",
+      nativeId: "remote-1",
+      title: "Remote Claude Task",
+      endpointId: "ep123456",
+      endpointName: "MacBook Pro",
+    });
+
+    const { rerender } = renderSidebar({
+      sessions: [localSession],
+      agents: [makeAgent({ id: "codex" })],
+      endpoints: [],
+      onOpenEndpointsModal: vi.fn(),
+    });
+    expect(screen.queryByTestId("endpoint-filter-strip")).toBeNull();
+    expect(screen.queryByTestId("session-endpoint-badge")).toBeNull();
+
+    rerender(
+      <SessionSidebar
+        {...buildSidebarProps({
+          sessions: [localSession, remoteClaude],
+          agents: [makeAgent({ id: "codex" })],
+          podiumSettings: makeSettings("installed", false),
+          endpoints: [
+            {
+              id: "ep123456",
+              name: "MacBook Pro",
+              baseUrl: "https://mac.devtunnels.ms",
+              enabled: true,
+              hasApiKey: true,
+              status: "unreachable",
+              lastError: "Connection timed out",
+              createdAt: "2026-12-11T00:00:00.000Z",
+              updatedAt: "2026-12-11T00:00:00.000Z",
+            },
+          ],
+          onOpenEndpointsModal: vi.fn(),
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("endpoint-filter-strip")).toBeTruthy();
+    expect(screen.getByTestId("endpoint-degraded-banner")).toBeTruthy();
+    expect(screen.getByTestId("session-endpoint-badge").textContent).toBe(
+      "MacBook Pro",
+    );
+    // Remote-only Claude session must NOT enable local Away Mode header toggle.
+    expect(screen.queryByRole("switch")).toBeNull();
+
+    // Filtering by endpoint name in search matches remote sessions.
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "macbook" },
+    });
+    expect(screen.queryByText("Local Task")).toBeNull();
+    expect(screen.getByText("Remote Claude Task")).toBeTruthy();
+  });
 });

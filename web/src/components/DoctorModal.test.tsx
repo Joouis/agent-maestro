@@ -441,4 +441,101 @@ describe("DoctorModal", () => {
       ),
     ).toBe(false);
   });
+
+  it("renders machine tabs for enabled remote endpoints and hides local Claude Hook section on remote tabs", async () => {
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const localClaude = makeAgent({
+      id: "claude",
+      displayName: "Claude Code",
+      installed: true,
+    });
+    const remoteClaude = makeAgent({
+      id: "claude",
+      displayName: "Claude Code",
+      installed: true,
+      storagePath: "C:\\Users\\dev\\.claude\\projects",
+    });
+
+    render(
+      <DoctorModal
+        open={true}
+        agents={[localClaude]}
+        endpoints={[
+          {
+            id: "win12345",
+            name: "Win Desktop",
+            baseUrl: "https://win.devtunnels.ms",
+            enabled: true,
+            hasApiKey: true,
+            status: "connected",
+            createdAt: "2026-12-11T00:00:00.000Z",
+            updatedAt: "2026-12-11T00:00:00.000Z",
+          },
+        ]}
+        agentsByEndpoint={{ win12345: [remoteClaude] }}
+        podiumSettings={makeSettings("installed")}
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("doctor-machine-tabs")).toBeTruthy();
+    expect(screen.getByText(/Remote approval hook:/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Win Desktop" }));
+    expect(screen.queryByText(/Remote approval hook:/i)).toBeNull();
+    expect(screen.getByText("C:\\Users\\dev\\.claude\\projects")).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Re-run environment checks/i }),
+    );
+    await waitFor(() => {
+      expect(onRefresh).toHaveBeenCalledWith("win12345");
+    });
+  });
+
+  it("ignores stale remote tab refresh rejections after switching back to Local", async () => {
+    let rejectRemote!: (err: Error) => void;
+    const onRefresh = vi.fn().mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRemote = reject;
+        }),
+    );
+
+    render(
+      <DoctorModal
+        open={true}
+        agents={[makeAgent({ id: "codex" })]}
+        endpoints={[
+          {
+            id: "slow1234",
+            name: "Slow Box",
+            baseUrl: "https://slow.devtunnels.ms",
+            enabled: true,
+            hasApiKey: true,
+            status: "connected",
+            createdAt: "2026-12-11T00:00:00.000Z",
+            updatedAt: "2026-12-11T00:00:00.000Z",
+          },
+        ]}
+        agentsByEndpoint={{}}
+        podiumSettings={null}
+        onClose={vi.fn()}
+        onRefresh={onRefresh}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Slow Box" }));
+    expect(onRefresh).toHaveBeenCalledWith("slow1234");
+
+    // Switch back to Local before Slow Box's probe rejects
+    fireEvent.click(screen.getByRole("tab", { name: "Local" }));
+    rejectRemote(new Error("Slow Box timed out"));
+    await Promise.resolve();
+
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

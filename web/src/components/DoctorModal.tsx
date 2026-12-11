@@ -12,14 +12,21 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { AGENT_ORDER } from "../agentMeta";
-import type { AgentInfo, ClaudeHookState, PodiumSettings } from "../types";
+import type {
+  AgentInfo,
+  ClaudeHookState,
+  EndpointPublicView,
+  PodiumSettings,
+} from "../types";
 
 interface DoctorModalProps {
   open: boolean;
   agents: AgentInfo[];
+  endpoints?: EndpointPublicView[];
+  agentsByEndpoint?: Record<string, AgentInfo[]>;
   podiumSettings: PodiumSettings | null;
   onClose: () => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: (endpointId?: string) => Promise<void>;
   onOpenRemoteApprovalModal: () => void;
 }
 
@@ -131,19 +138,33 @@ function formatSessionCount(count: number, capped?: boolean): string {
 export function DoctorModal({
   open,
   agents,
+  endpoints = [],
+  agentsByEndpoint,
   podiumSettings,
   onClose,
   onRefresh,
   onOpenRemoteApprovalModal,
 }: DoctorModalProps) {
+  const [selectedTab, setSelectedTab] = useState<string>("local");
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+
+  const enabledEndpoints = endpoints.filter((ep) => ep.enabled);
+  const effectiveTab =
+    selectedTab === "local" ||
+    enabledEndpoints.some((ep) => ep.id === selectedTab)
+      ? selectedTab
+      : "local";
+  const isRemoteTab = effectiveTab !== "local";
+  const displayedAgents = isRemoteTab
+    ? (agentsByEndpoint?.[effectiveTab] ?? [])
+    : agents;
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const mountedRef = useRef(true);
-  const openEpochRef = useRef(0);
+  const tabRefreshEpochRef = useRef(0);
   const skipFocusRestoreRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -156,7 +177,7 @@ export function DoctorModal({
   }, []);
 
   useEffect(() => {
-    openEpochRef.current += 1;
+    tabRefreshEpochRef.current += 1;
     setRefreshError(null);
     if (!open) {
       setRefreshing(false);
@@ -256,11 +277,50 @@ export function DoctorModal({
     };
   }, [open]);
 
+  useEffect(() => {
+    if (
+      selectedTab !== "local" &&
+      !endpoints.some((ep) => ep.enabled && ep.id === selectedTab)
+    ) {
+      setSelectedTab("local");
+    }
+  }, [endpoints, selectedTab]);
+
+  const hasRemoteAgents = Boolean(
+    isRemoteTab && agentsByEndpoint && effectiveTab in agentsByEndpoint,
+  );
+
+  useEffect(() => {
+    tabRefreshEpochRef.current += 1;
+    setRefreshError(null);
+    setRefreshing(false);
+    if (!open || !isRemoteTab || hasRemoteAgents) {
+      return;
+    }
+    const epoch = tabRefreshEpochRef.current;
+    setRefreshing(true);
+    void onRefresh(effectiveTab)
+      .catch((err) => {
+        if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+          setRefreshError(
+            err instanceof Error
+              ? err.message
+              : "Failed to check remote environment",
+          );
+        }
+      })
+      .finally(() => {
+        if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
+          setRefreshing(false);
+        }
+      });
+  }, [open, isRemoteTab, effectiveTab, hasRemoteAgents, onRefresh]);
+
   if (!open) {
     return null;
   }
 
-  const installedAgents = agents
+  const installedAgents = displayedAgents
     .filter(isAgentInstalled)
     .sort(
       (a, b) =>
@@ -272,19 +332,19 @@ export function DoctorModal({
     if (refreshing) {
       return;
     }
-    const epoch = openEpochRef.current;
+    const epoch = ++tabRefreshEpochRef.current;
     setRefreshing(true);
     setRefreshError(null);
     try {
-      await onRefresh();
+      await onRefresh(isRemoteTab ? effectiveTab : undefined);
     } catch (err) {
-      if (mountedRef.current && openEpochRef.current === epoch) {
+      if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
         setRefreshError(
           err instanceof Error ? err.message : "Failed to re-check environment",
         );
       }
     } finally {
-      if (mountedRef.current && openEpochRef.current === epoch) {
+      if (mountedRef.current && tabRefreshEpochRef.current === epoch) {
         setRefreshing(false);
       }
     }
@@ -296,7 +356,9 @@ export function DoctorModal({
   );
   const claudeInstalled = installedAgents.some((a) => a.id === "claude");
   const hookDegraded =
-    claudeInstalled && isHookDegraded(podiumSettings?.claudeHook.state);
+    !isRemoteTab &&
+    claudeInstalled &&
+    isHookDegraded(podiumSettings?.claudeHook.state);
 
   return (
     <div
@@ -357,6 +419,51 @@ export function DoctorModal({
           </div>
         </div>
 
+        {enabledEndpoints.length > 0 && (
+          <div
+            role="tablist"
+            aria-label="Inspect machine"
+            data-testid="doctor-machine-tabs"
+            className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-200/80 px-4 py-2 dark:border-slate-800"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveTab === "local"}
+              onClick={() => {
+                setSelectedTab("local");
+                setRefreshError(null);
+              }}
+              className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                effectiveTab === "local"
+                  ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                  : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              }`}
+            >
+              Local
+            </button>
+            {enabledEndpoints.map((ep) => (
+              <button
+                key={ep.id}
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === ep.id}
+                onClick={() => {
+                  setSelectedTab(ep.id);
+                  setRefreshError(null);
+                }}
+                className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  effectiveTab === ep.id
+                    ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                }`}
+              >
+                {ep.name}
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 text-xs text-slate-600 dark:text-slate-300">
           {refreshError && (
             <div
@@ -371,7 +478,9 @@ export function DoctorModal({
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 px-4 py-10 text-center dark:border-slate-800">
               <Terminal className="mb-2 h-6 w-6 text-slate-400" />
               <p className="font-medium text-slate-800 dark:text-slate-200">
-                No local agents detected
+                {isRemoteTab
+                  ? "No remote agents detected"
+                  : "No local agents detected"}
               </p>
               <p className="mt-1 max-w-xs text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                 Install Codex, Claude Code, GitHub Copilot CLI, or Antigravity
@@ -384,7 +493,9 @@ export function DoctorModal({
                 const mode = capabilitySummary(agent);
                 const pills = capabilityPills(agent);
                 const claudeHook =
-                  agent.id === "claude" ? podiumSettings?.claudeHook : null;
+                  !isRemoteTab && agent.id === "claude"
+                    ? podiumSettings?.claudeHook
+                    : null;
                 const hookBadge = claudeHook
                   ? claudeHookSummary(claudeHook.state)
                   : null;
@@ -533,7 +644,9 @@ export function DoctorModal({
               ? "Review warnings above if an agent is read-only or missing sessions."
               : installedAgents.length > 0
                 ? "All detected agents look healthy."
-                : "Only locally installed agents are shown."}
+                : isRemoteTab
+                  ? "Only installed agents on this machine are shown."
+                  : "Only locally installed agents are shown."}
           </span>
           <button
             type="button"

@@ -1,0 +1,3450 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import * as os from "node:os";
+import type * as vscode from "vscode";
+import { z } from "zod";
+
+import {
+  type AgentId,
+  type AgentInfo,
+  type CreateSessionResult,
+  type EndpointPublicView,
+  type EndpointRemovedEvent,
+  type EndpointSessionsSyncEvent,
+  type EndpointStatus,
+  type EndpointStatusEvent,
+  type EndpointTestResult,
+  type ForkSessionResult,
+  type InteractionReply,
+  type PendingInteraction,
+  type PodiumNodeInfo,
+  type SendMessageInput,
+  type SendMessageResult,
+  type SessionConfigOptions,
+  type SessionDelta,
+  type StoredEndpointRecord,
+  type UnifiedEvent,
+  type UnifiedSession,
+  type UpdateSessionConfigInput,
+  isValidEndpointId,
+  makeFederatedSessionId,
+  parseSessionId,
+} from "../../agents/types";
+import {
+  ENDPOINT_API_KEY_SECRET_PREFIX,
+  PODIUM_ENDPOINTS_STATE_KEY,
+  PODIUM_NODE_ID_STATE_KEY,
+} from "../../utils/constant";
+import { logger } from "../../utils/logger";
+import {
+  AgentInfoSchema,
+  CreateSessionResponseSchema,
+  ForkSessionResponseSchema,
+  InteractionReplyResponseSchema,
+  InteractionResolutionSchema,
+  InterruptTurnResponseSchema,
+  PendingInteractionSchema,
+  PodiumDirectoriesResponseSchema,
+  PodiumNodeInfoSchema,
+  PodiumWorkspacesResponseSchema,
+  SendMessageResponseSchema,
+  SessionConfigOptionsSchema,
+  SessionDeltaSchema,
+  UnifiedEventSchema,
+  UnifiedSessionSchema,
+} from "../schemas/podium";
+import {
+  type ParsedSseFrame,
+  PeerSseStatusError,
+  PeerTransportError,
+  type PeerTransportOptions,
+  safePeerJsonRequest,
+  safePeerSseRequest,
+} from "./safePeerTransport";
+import {
+  EndpointUrlValidationError,
+  type NormalizedEndpointUrl,
+  PeerSsrfError,
+  hasApplicableEnvProxy,
+  isDevTunnelAuthRedirectLocation,
+  isDevTunnelHostname,
+  normalizeAndValidateEndpointUrl,
+} from "./urlSafety";
+
+export const MAX_ENDPOINTS = 16;
+export const MAX_UNIFIED_SESSIONS = 500;
+export const MAX_CONCURRENT_PEER_SESSION_STREAMS = 32;
+export const MAX_STREAMS_PER_ENDPOINT = 8;
+export const MAX_SSE_FRAME_BYTES = 2 * 1024 * 1024;
+export const MAX_SYNC_BUFFER_FRAMES = 500;
+export const MAX_SYNC_BUFFER_BYTES = 2 * 1024 * 1024;
+
+const HEALTH_TIMEOUT_MS = 5_000;
+const HEALTH_MAX_BYTES = 16 * 1024;
+const DEFAULT_JSON_TIMEOUT_MS = 15_000;
+const MUTATION_TIMEOUT_MS = 75_000;
+const DEFAULT_JSON_MAX_BYTES = 256 * 1024;
+const SESSIONS_LIST_MAX_BYTES = 2 * 1024 * 1024;
+const SESSION_SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024;
+const DEFAULT_SSE_CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_SSE_IDLE_TIMEOUT_MS = 45_000;
+const DEFAULT_FAST_PROBE_WAIT_MS = 1_500;
+const DEFAULT_CACHE_FRESH_MS = 10_000;
+const DEFAULT_UPSTREAM_IDLE_GRACE_MS = 5_000;
+const DEFAULT_PROBE_ERROR_FLOOR_MS = 250;
+const PROBE_RATE_LIMIT_CAPACITY = 15;
+const PROBE_RATE_LIMIT_WINDOW_MS = 60_000;
+const RECONNECT_BACKOFF_BASE_MS = 1_000;
+const RECONNECT_BACKOFF_MAX_MS = 30_000;
+
+export type PeerHttpStatus = 400 | 403 | 404 | 409 | 429 | 502 | 503 | 504;
+
+export class EndpointOperationError extends Error {
+  readonly status: PeerHttpStatus;
+  readonly code: string;
+  readonly sessionId?: string;
+
+  constructor(
+    status: PeerHttpStatus,
+    code: string,
+    message: string,
+    options?: { sessionId?: string },
+  ) {
+    super(message);
+    this.name = "EndpointOperationError";
+    this.status = status;
+    this.code = code;
+    this.sessionId = options?.sessionId;
+  }
+}
+
+interface StoredSecretEnvelope {
+  v: 1;
+  baseUrl: string;
+  apiKey: string;
+}
+
+interface EndpointRuntimeState {
+  record: StoredEndpointRecord;
+  generation: number;
+  syncVersion: number;
+  status: EndpointStatus;
+  lastError?: string;
+  lastErrorCode?: string;
+  latencyMs?: number;
+  verifiedNodeId?: string;
+  verifiedBaseUrl?: string;
+  version?: string;
+  sessionsCache: UnifiedSession[];
+  syncedAt?: number;
+  inFlightSessionsRefresh?: Promise<UnifiedSession[]>;
+  sseAbort?: AbortController;
+  reconnectTimer?: NodeJS.Timeout;
+  reconnectAttempt: number;
+  sseConnected: boolean;
+  syncingSnapshot: boolean;
+  syncBuffer: Array<{ delta: SessionDelta; bytes: number }>;
+  syncBufferBytes: number;
+  activeSessionStreams: number;
+  sessionStreamControllers: Set<AbortController>;
+}
+
+export type EndpointManagerEvent =
+  | { event: "endpoint_status"; data: EndpointStatusEvent }
+  | { event: "endpoint_sessions_sync"; data: EndpointSessionsSyncEvent }
+  | { event: "endpoint_removed"; data: EndpointRemovedEvent }
+  | { event: "session_upsert"; data: SessionDelta }
+  | { event: "session_removed"; data: SessionDelta };
+
+export type EndpointEventListener = (frame: EndpointManagerEvent) => void;
+
+export interface EndpointManagerOptions {
+  context: vscode.ExtensionContext;
+  getAuthRequired: () => boolean;
+  platform?: NodeJS.Platform;
+  hostname?: string;
+  version?: string;
+  transportOptions?: PeerTransportOptions;
+  /** Idle grace before closing upstream peer SSE when last federated tab closes (default 5_000ms). */
+  upstreamIdleGraceMs?: number;
+  /** Minimum elapsed floor on collapsed pre-/health probe failures (default 250ms; 0 in tests). */
+  probeErrorFloorMs?: number;
+  /** Fast probe wait cap for unified GET /sessions (default 1_500ms). */
+  fastProbeWaitMs?: number;
+  /** Default JSON call timeout (default 15_000ms). */
+  jsonTimeoutMs?: number;
+  /** Mutation call timeout (default 75_000ms). */
+  mutationTimeoutMs?: number;
+  /** SSE connect/header deadline (default 15_000ms). */
+  sseConnectTimeoutMs?: number;
+  /** SSE heartbeat/data idle timeout (default 45_000ms). */
+  sseIdleTimeoutMs?: number;
+  /** Reconnect backoff base (default 1_000ms). */
+  reconnectBackoffBaseMs?: number;
+  /** Clock override for deterministic tests. */
+  now?: () => number;
+}
+
+const HEALTH_BODY_SCHEMA = z.object({
+  name: z.literal("Agent Maestro"),
+});
+
+const REMOTE_ERROR_BODY_SCHEMA = z.object({
+  message: z.string().optional(),
+  code: z.string().optional(),
+  sessionId: z.string().optional(),
+});
+
+const SECRET_ENVELOPE_SCHEMA = z.object({
+  v: z.literal(1),
+  baseUrl: z.string().min(1),
+  apiKey: z.string().min(1),
+});
+
+function generateEndpointId(): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = randomBytes(10);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += alphabet[bytes[i]! % alphabet.length];
+  }
+  return out;
+}
+
+function makeSecretKey(endpointId: string, secretRef: string): string {
+  return `${ENDPOINT_API_KEY_SECRET_PREFIX}${endpointId}.${secretRef}`;
+}
+
+function parseJsonSafe(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeEndpointName(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+function rewriteLocalSessionId(
+  endpointId: string,
+  rawSessionId: string | undefined,
+): string | undefined {
+  if (!rawSessionId || rawSessionId.startsWith("ep:")) {
+    return undefined;
+  }
+  if (!parseSessionId(rawSessionId)) {
+    return undefined;
+  }
+  return makeFederatedSessionId(endpointId, rawSessionId);
+}
+
+/**
+ * Single normative session normalizer for all inbound remote `UnifiedSession`
+ * payloads. Enforces 1-hop anti-loop (rejects `ep:` IDs), rewrites `id`,
+ * `forkedFrom`, and `pendingInteractions[*].sessionId`, and overwrites
+ * `endpointId`/`endpointName` with the local hub's authoritative values.
+ */
+export function federateSession(
+  endpoint: { id: string; name: string },
+  raw: UnifiedSession,
+): UnifiedSession | undefined {
+  const federatedId = rewriteLocalSessionId(endpoint.id, raw.id);
+  if (!federatedId) {
+    return undefined;
+  }
+
+  const forkedFrom = raw.forkedFrom
+    ? rewriteLocalSessionId(endpoint.id, raw.forkedFrom)
+    : undefined;
+
+  let pendingInteractions: PendingInteraction[] | undefined;
+  if (raw.pendingInteractions !== undefined) {
+    pendingInteractions = [];
+    for (const interaction of raw.pendingInteractions) {
+      const rewrittenSessionId = rewriteLocalSessionId(
+        endpoint.id,
+        interaction.sessionId,
+      );
+      if (!rewrittenSessionId) {
+        continue;
+      }
+      pendingInteractions.push({
+        ...interaction,
+        sessionId: rewrittenSessionId,
+      });
+    }
+  }
+
+  return {
+    ...raw,
+    id: federatedId,
+    ...(forkedFrom !== undefined ? { forkedFrom } : { forkedFrom: undefined }),
+    ...(pendingInteractions !== undefined ? { pendingInteractions } : {}),
+    endpointId: endpoint.id,
+    endpointName: endpoint.name,
+  };
+}
+
+export class EndpointManager {
+  private readonly context: vscode.ExtensionContext;
+  private readonly getAuthRequired: () => boolean;
+  private readonly platform: NodeJS.Platform;
+  private readonly hostname: string;
+  private readonly version: string;
+  private readonly transportOptions: PeerTransportOptions;
+  private readonly upstreamIdleGraceMs: number;
+  private readonly probeErrorFloorMs: number;
+  private readonly fastProbeWaitMs: number;
+  private readonly jsonTimeoutMs: number;
+  private readonly mutationTimeoutMs: number;
+  private readonly sseConnectTimeoutMs: number;
+  private readonly sseIdleTimeoutMs: number;
+  private readonly reconnectBackoffBaseMs: number;
+  private readonly now: () => number;
+
+  private nodeId: string;
+  private readonly endpoints = new Map<string, EndpointRuntimeState>();
+  private readonly federatedListeners = new Set<EndpointEventListener>();
+  private readonly activeSessionStreamControllers = new Set<AbortController>();
+  private readonly secretCache = new Map<string, string>();
+  private readonly probeTimestamps: number[] = [];
+  private mutationQueue: Promise<void> = Promise.resolve();
+  private totalActiveSessionStreams = 0;
+  private stopEpoch = 0;
+  private idleGraceTimer?: NodeJS.Timeout;
+  private stopped = false;
+
+  constructor(options: EndpointManagerOptions) {
+    this.context = options.context;
+    this.getAuthRequired = options.getAuthRequired;
+    this.platform = options.platform ?? process.platform;
+    this.hostname = options.hostname ?? os.hostname();
+    this.version =
+      options.version ??
+      (
+        options.context.extension?.packageJSON as
+          { version?: string } | undefined
+      )?.version ??
+      "0.0.0";
+    this.transportOptions = options.transportOptions ?? {};
+    this.upstreamIdleGraceMs =
+      options.upstreamIdleGraceMs ?? DEFAULT_UPSTREAM_IDLE_GRACE_MS;
+    this.probeErrorFloorMs =
+      options.probeErrorFloorMs ?? DEFAULT_PROBE_ERROR_FLOOR_MS;
+    this.fastProbeWaitMs =
+      options.fastProbeWaitMs ?? DEFAULT_FAST_PROBE_WAIT_MS;
+    this.jsonTimeoutMs = options.jsonTimeoutMs ?? DEFAULT_JSON_TIMEOUT_MS;
+    this.mutationTimeoutMs = options.mutationTimeoutMs ?? MUTATION_TIMEOUT_MS;
+    this.sseConnectTimeoutMs =
+      options.sseConnectTimeoutMs ?? DEFAULT_SSE_CONNECT_TIMEOUT_MS;
+    this.sseIdleTimeoutMs =
+      options.sseIdleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS;
+    this.reconnectBackoffBaseMs =
+      options.reconnectBackoffBaseMs ?? RECONNECT_BACKOFF_BASE_MS;
+    this.now = options.now ?? (() => Date.now());
+
+    this.nodeId = this.loadOrCreateNodeId();
+    this.loadPersistedEndpoints();
+  }
+
+  private loadOrCreateNodeId(): string {
+    const existing = this.context.globalState
+      ?.get<string>(PODIUM_NODE_ID_STATE_KEY)
+      ?.trim();
+    if (existing && existing.length >= 8 && existing.length <= 128) {
+      return existing;
+    }
+    const fresh = randomUUID();
+    void Promise.resolve(
+      this.context.globalState?.update(PODIUM_NODE_ID_STATE_KEY, fresh),
+    ).catch((err) => {
+      logger.warn("Failed to persist Podium nodeId:", err);
+    });
+    return fresh;
+  }
+
+  async regenerateNodeId(): Promise<string> {
+    const fresh = randomUUID();
+    this.nodeId = fresh;
+    await this.context.globalState?.update(PODIUM_NODE_ID_STATE_KEY, fresh);
+    return fresh;
+  }
+
+  getLocalNodeInfo(): PodiumNodeInfo {
+    return {
+      nodeId: this.nodeId,
+      hostname: this.hostname,
+      version: this.version,
+      platform: this.platform,
+      pathSeparator: this.platform === "win32" ? "\\" : "/",
+      protocolVersion: 1,
+      authRequired: this.getAuthRequired(),
+    };
+  }
+
+  private loadPersistedEndpoints(): void {
+    const stored =
+      this.context.globalState?.get<StoredEndpointRecord[]>(
+        PODIUM_ENDPOINTS_STATE_KEY,
+      ) ?? [];
+    if (!Array.isArray(stored)) {
+      return;
+    }
+    for (const raw of stored.slice(0, MAX_ENDPOINTS)) {
+      if (
+        !raw ||
+        typeof raw !== "object" ||
+        typeof raw.id !== "string" ||
+        !isValidEndpointId(raw.id) ||
+        typeof raw.name !== "string" ||
+        typeof raw.baseUrl !== "string"
+      ) {
+        continue;
+      }
+      try {
+        const normalized = normalizeAndValidateEndpointUrl(raw.baseUrl);
+        const record: StoredEndpointRecord = {
+          id: raw.id,
+          name: normalizeEndpointName(raw.name) || normalized.host,
+          baseUrl: normalized.baseUrl,
+          enabled: raw.enabled !== false,
+          hasApiKey: Boolean(raw.hasApiKey),
+          ...(typeof raw.secretRef === "string" && raw.secretRef
+            ? { secretRef: raw.secretRef }
+            : {}),
+          ...(raw.allowUnauthenticatedRemote === true &&
+          raw.allowUnauthenticatedBaseUrl === normalized.baseUrl
+            ? {
+                allowUnauthenticatedRemote: true,
+                allowUnauthenticatedBaseUrl: normalized.baseUrl,
+              }
+            : {}),
+          ...(typeof raw.nodeId === "string" ? { nodeId: raw.nodeId } : {}),
+          ...(typeof raw.hostname === "string"
+            ? { hostname: raw.hostname }
+            : {}),
+          ...(typeof raw.version === "string" ? { version: raw.version } : {}),
+          ...(typeof raw.platform === "string"
+            ? { platform: raw.platform }
+            : {}),
+          ...(raw.pathSeparator === "/" || raw.pathSeparator === "\\"
+            ? { pathSeparator: raw.pathSeparator }
+            : {}),
+          createdAt:
+            typeof raw.createdAt === "string"
+              ? raw.createdAt
+              : new Date(this.now()).toISOString(),
+          updatedAt:
+            typeof raw.updatedAt === "string"
+              ? raw.updatedAt
+              : new Date(this.now()).toISOString(),
+        };
+        this.endpoints.set(record.id, {
+          record,
+          generation: 1,
+          syncVersion: 0,
+          status: record.enabled ? "connecting" : "disabled",
+          version: record.version,
+          sessionsCache: [],
+          reconnectAttempt: 0,
+          sseConnected: false,
+          syncingSnapshot: false,
+          syncBuffer: [],
+          syncBufferBytes: 0,
+          activeSessionStreams: 0,
+          sessionStreamControllers: new Set(),
+        });
+      } catch (err) {
+        logger.warn(`Skipping invalid stored endpoint "${raw.id}":`, err);
+      }
+    }
+  }
+
+  private async persistEndpoints(): Promise<void> {
+    const records = Array.from(this.endpoints.values()).map((s) => s.record);
+    await this.context.globalState?.update(PODIUM_ENDPOINTS_STATE_KEY, records);
+  }
+
+  /**
+   * Serializes endpoint CRUD & persistence mutations so concurrent requests
+   * cannot interleave across async handshakes/storage writes, bypass
+   * `MAX_ENDPOINTS` or uniqueness checks, or resurrect deleted endpoints.
+   */
+  private withMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationQueue.then(fn, fn);
+    this.mutationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private allocateUniqueEndpointId(): string {
+    let id = generateEndpointId();
+    while (this.endpoints.has(id)) {
+      id = generateEndpointId();
+    }
+    return id;
+  }
+
+  /** Called from `ProxyServer.watchApiKeySecrets()` when any endpoint secret key changes. */
+  handleSecretChange(secretKey: string): void {
+    if (!secretKey.startsWith(ENDPOINT_API_KEY_SECRET_PREFIX)) {
+      return;
+    }
+    this.secretCache.delete(secretKey);
+    const rest = secretKey.slice(ENDPOINT_API_KEY_SECRET_PREFIX.length);
+    const dotIdx = rest.indexOf(".");
+    const endpointId = dotIdx === -1 ? rest : rest.slice(0, dotIdx);
+    const state = this.endpoints.get(endpointId);
+    if (!state || !state.record.enabled) {
+      return;
+    }
+    if (this.federatedListeners.size > 0 && !this.stopped) {
+      this.restartUpstreamSse(state);
+    }
+  }
+
+  /** Number of active interactive federated browser `/api/v1/events` subscribers. */
+  get federatedClientCount(): number {
+    return this.federatedListeners.size;
+  }
+
+  /** Number of currently open upstream peer global SSE connections (useful for idle-release tests). */
+  get activeUpstreamSseCount(): number {
+    let count = 0;
+    for (const state of this.endpoints.values()) {
+      if (state.sseAbort) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Subscribes an authorized, non-peer-scoped browser client to federated SSE
+   * updates. Synchronously emits current `endpoint_status` and cached
+   * `endpoint_sessions_sync` snapshots BEFORE any subsequent live deltas, and
+   * starts upstream peer SSE connections lazily.
+   */
+  subscribeFederatedEvents(listener: EndpointEventListener): () => void {
+    if (this.stopped) {
+      this.stopped = false;
+    }
+    if (this.idleGraceTimer) {
+      clearTimeout(this.idleGraceTimer);
+      this.idleGraceTimer = undefined;
+    }
+
+    // Deliver mandatory bootstrap status + cached snapshots BEFORE adding to
+    // live broadcast set so live deltas can never overtake the initial state.
+    for (const state of this.endpoints.values()) {
+      this.safeEmitToListener(listener, {
+        event: "endpoint_status",
+        data: this.buildStatusEvent(state),
+      });
+      if (state.record.enabled && state.syncedAt !== undefined) {
+        this.safeEmitToListener(listener, {
+          event: "endpoint_sessions_sync",
+          data: {
+            endpointId: state.record.id,
+            generation: state.generation,
+            sessions: state.sessionsCache,
+          },
+        });
+      }
+    }
+
+    this.federatedListeners.add(listener);
+    this.ensureAllUpstreamSseStarted();
+
+    return () => {
+      this.federatedListeners.delete(listener);
+      if (this.federatedListeners.size === 0) {
+        this.scheduleUpstreamIdleStop();
+      }
+    };
+  }
+
+  /**
+   * Aborts all upstream SSE streams, reconnect timers, and active proxied
+   * session streams without erasing persisted endpoints (safe for `ProxyServer.restart()`).
+   */
+  stop(): void {
+    this.stopped = true;
+    this.stopEpoch++;
+    if (this.idleGraceTimer) {
+      clearTimeout(this.idleGraceTimer);
+      this.idleGraceTimer = undefined;
+    }
+    for (const state of this.endpoints.values()) {
+      this.stopEndpointUpstream(state);
+      state.activeSessionStreams = 0;
+    }
+    for (const ctrl of Array.from(this.activeSessionStreamControllers)) {
+      ctrl.abort();
+    }
+    this.activeSessionStreamControllers.clear();
+    this.totalActiveSessionStreams = 0;
+    this.federatedListeners.clear();
+  }
+
+  /** Re-enables manager after `ProxyServer.restart()`. */
+  resume(): void {
+    this.stopped = false;
+  }
+
+  listPublicEndpoints(): EndpointPublicView[] {
+    return Array.from(this.endpoints.values()).map((s) => this.toPublicView(s));
+  }
+
+  private toPublicView(
+    state: EndpointRuntimeState,
+    replacedEndpointId?: string,
+  ): EndpointPublicView {
+    const r = state.record;
+    return {
+      id: r.id,
+      name: r.name,
+      baseUrl: r.baseUrl,
+      enabled: r.enabled,
+      hasApiKey: r.hasApiKey,
+      status: r.enabled ? state.status : "disabled",
+      ...(state.lastError ? { lastError: state.lastError } : {}),
+      ...(state.lastErrorCode ? { lastErrorCode: state.lastErrorCode } : {}),
+      ...(state.latencyMs !== undefined ? { latencyMs: state.latencyMs } : {}),
+      ...(r.nodeId ? { nodeId: r.nodeId } : {}),
+      ...(r.hostname ? { hostname: r.hostname } : {}),
+      ...((state.version ?? r.version)
+        ? { version: state.version ?? r.version }
+        : {}),
+      ...(r.platform ? { platform: r.platform } : {}),
+      ...(r.pathSeparator ? { pathSeparator: r.pathSeparator } : {}),
+      ...(replacedEndpointId ? { replacedEndpointId } : {}),
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    };
+  }
+
+  private buildStatusEvent(state: EndpointRuntimeState): EndpointStatusEvent {
+    const r = state.record;
+    return {
+      endpointId: r.id,
+      status: r.enabled ? state.status : "disabled",
+      ...(state.latencyMs !== undefined ? { latencyMs: state.latencyMs } : {}),
+      ...(state.lastError ? { lastError: state.lastError } : {}),
+      ...(state.lastErrorCode ? { lastErrorCode: state.lastErrorCode } : {}),
+      ...(r.nodeId || r.hostname || r.platform || state.version
+        ? {
+            node: {
+              ...(r.nodeId ? { nodeId: r.nodeId } : {}),
+              ...(r.hostname ? { hostname: r.hostname } : {}),
+              ...((state.version ?? r.version)
+                ? { version: state.version ?? r.version }
+                : {}),
+              ...(r.platform
+                ? { platform: r.platform as NodeJS.Platform }
+                : {}),
+              ...(r.pathSeparator ? { pathSeparator: r.pathSeparator } : {}),
+            },
+          }
+        : {}),
+    };
+  }
+
+  private setEndpointStatus(
+    state: EndpointRuntimeState,
+    status: EndpointStatus,
+    details?: {
+      lastError?: string;
+      lastErrorCode?: string;
+      latencyMs?: number;
+    },
+  ): void {
+    state.status = status;
+    state.lastError = details?.lastError;
+    state.lastErrorCode = details?.lastErrorCode;
+    if (details?.latencyMs !== undefined) {
+      state.latencyMs = details.latencyMs;
+    }
+    if (status !== "connected") {
+      // Require a fresh §3.4 handshake before transmitting credentials again
+      // after any degraded, offline, auth, or disabled transition.
+      state.verifiedNodeId = undefined;
+      state.verifiedBaseUrl = undefined;
+    }
+    this.broadcast({
+      event: "endpoint_status",
+      data: this.buildStatusEvent(state),
+    });
+  }
+
+  private safeEmitToListener(
+    listener: EndpointEventListener,
+    frame: EndpointManagerEvent,
+  ): void {
+    try {
+      listener(frame);
+    } catch (err) {
+      logger.debug("EndpointManager listener error:", err);
+    }
+  }
+
+  private broadcast(frame: EndpointManagerEvent): void {
+    for (const listener of Array.from(this.federatedListeners)) {
+      this.safeEmitToListener(listener, frame);
+    }
+  }
+
+  private consumeProbeToken(): void {
+    const now = this.now();
+    const cutoff = now - PROBE_RATE_LIMIT_WINDOW_MS;
+    while (
+      this.probeTimestamps.length > 0 &&
+      this.probeTimestamps[0]! <= cutoff
+    ) {
+      this.probeTimestamps.shift();
+    }
+    if (this.probeTimestamps.length >= PROBE_RATE_LIMIT_CAPACITY) {
+      throw new EndpointOperationError(
+        429,
+        "rate_limited",
+        "Too many endpoint probe attempts; please wait a moment and try again",
+      );
+    }
+    this.probeTimestamps.push(now);
+  }
+
+  private async readEndpointSecret(
+    record: StoredEndpointRecord,
+  ): Promise<string | undefined> {
+    if (!record.hasApiKey) {
+      return undefined;
+    }
+    if (!record.secretRef || !this.context.secrets) {
+      throw new EndpointOperationError(
+        503,
+        "endpoint_secret_locked",
+        "Local SecretStorage is locked or missing the saved API key for this endpoint. Re-save the endpoint key to restore access.",
+      );
+    }
+    const key = makeSecretKey(record.id, record.secretRef);
+    const cached = this.secretCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let raw: string | undefined;
+    try {
+      raw = await this.context.secrets.get(key);
+    } catch (err) {
+      logger.error(
+        `Failed to read SecretStorage key for endpoint "${record.id}":`,
+        err,
+      );
+      throw new EndpointOperationError(
+        503,
+        "endpoint_secret_locked",
+        "Local SecretStorage is locked. Unlock VS Code secret storage or re-save the endpoint API key.",
+      );
+    }
+
+    if (!raw) {
+      throw new EndpointOperationError(
+        503,
+        "endpoint_secret_locked",
+        "Saved API key for this endpoint is missing from SecretStorage. Edit the endpoint and re-enter its Admin API Key.",
+      );
+    }
+
+    const parsed = SECRET_ENVELOPE_SCHEMA.safeParse(parseJsonSafe(raw));
+    if (!parsed.success || parsed.data.baseUrl !== record.baseUrl) {
+      throw new EndpointOperationError(
+        503,
+        "endpoint_secret_locked",
+        "Saved API key binding does not match this endpoint URL. Edit the endpoint and re-enter its Admin API Key.",
+      );
+    }
+
+    this.secretCache.set(key, parsed.data.apiKey);
+    return parsed.data.apiKey;
+  }
+
+  private async storeEndpointSecret(
+    endpointId: string,
+    secretRef: string,
+    baseUrl: string,
+    apiKey: string,
+  ): Promise<void> {
+    if (!this.context.secrets) {
+      throw new EndpointOperationError(
+        503,
+        "endpoint_secret_locked",
+        "VS Code SecretStorage is unavailable",
+      );
+    }
+    const key = makeSecretKey(endpointId, secretRef);
+    const envelope: StoredSecretEnvelope = { v: 1, baseUrl, apiKey };
+    try {
+      await this.context.secrets.store(key, JSON.stringify(envelope));
+      this.secretCache.set(key, apiKey);
+    } catch (err) {
+      logger.error(
+        `Failed to store SecretStorage key for endpoint "${endpointId}":`,
+        err,
+      );
+      throw new EndpointOperationError(
+        503,
+        "endpoint_secret_locked",
+        "Failed to save endpoint API key in VS Code SecretStorage",
+      );
+    }
+  }
+
+  private async deleteEndpointSecret(
+    endpointId: string,
+    secretRef: string | undefined,
+  ): Promise<string | undefined> {
+    if (!secretRef || !this.context.secrets) {
+      return undefined;
+    }
+    const key = makeSecretKey(endpointId, secretRef);
+    this.secretCache.delete(key);
+    try {
+      await this.context.secrets.delete(key);
+      return undefined;
+    } catch (err) {
+      logger.warn(
+        `Failed to delete SecretStorage key for endpoint "${endpointId}":`,
+        err,
+      );
+      return "Endpoint was removed, but its previous key could not be deleted from SecretStorage";
+    }
+  }
+
+  private buildPeerHeaders(
+    apiKey: string | undefined,
+    extra?: Record<string, string>,
+  ): Record<string, string> {
+    const headers: Record<string, string> = {
+      "X-AM-Peer-Hop": "1",
+      ...(extra ?? {}),
+    };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    return headers;
+  }
+
+  /**
+   * Executes the mandatory §3.4 two-step handshake:
+   * 1) Unauthenticated `GET /health` with collapsed pre-auth error oracle
+   * 2) Authenticated `GET /api/v1/podium/node` with `X-AM-Peer-Hop: 1`
+   */
+  private async runHandshake(
+    normalized: NormalizedEndpointUrl,
+    apiKey: string | undefined,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ node: PodiumNodeInfo; latencyMs: number }> {
+    const startedAt = this.now();
+
+    const failCollapsedPreAuth = async (
+      code:
+        "endpoint_unreachable" | "tunnel_auth_required" | "proxy_unsupported",
+      message: string,
+      status: PeerHttpStatus = 502,
+    ): Promise<never> => {
+      if (code === "endpoint_unreachable" && this.probeErrorFloorMs > 0) {
+        const elapsed = this.now() - startedAt;
+        if (elapsed < this.probeErrorFloorMs) {
+          await sleepMs(this.probeErrorFloorMs - elapsed);
+        }
+      }
+      throw new EndpointOperationError(status, code, message);
+    };
+
+    let healthRes;
+    try {
+      healthRes = await safePeerJsonRequest(
+        {
+          baseUrl: normalized.baseUrl,
+          path: "/health",
+          method: "GET",
+          timeoutMs: HEALTH_TIMEOUT_MS,
+          maxBodyBytes: HEALTH_MAX_BYTES,
+          signal: options?.signal,
+        },
+        this.transportOptions,
+      );
+    } catch (err) {
+      if (err instanceof PeerSsrfError) {
+        throw new EndpointOperationError(
+          400,
+          "endpoint_ip_blocked",
+          err.message,
+        );
+      }
+      if (err instanceof PeerTransportError && err.code === "ssrf_blocked") {
+        throw new EndpointOperationError(
+          400,
+          "endpoint_ip_blocked",
+          err.message,
+        );
+      }
+      if (err instanceof PeerTransportError && err.code === "aborted") {
+        throw err;
+      }
+      if (hasApplicableEnvProxy(normalized, this.transportOptions.env)) {
+        await failCollapsedPreAuth(
+          "proxy_unsupported",
+          "Could not reach endpoint directly. HTTP_PROXY/HTTPS_PROXY tunneling is not supported for remote endpoints in this version.",
+        );
+      }
+      await failCollapsedPreAuth(
+        "endpoint_unreachable",
+        "Could not reach an Agent Maestro server at this URL",
+      );
+    }
+
+    // Detect Dev Tunnel private OAuth sign-in gate BEFORE sending any credentials.
+    const status = healthRes!.status;
+    const contentType = String(healthRes!.headers["content-type"] ?? "")
+      .toLowerCase()
+      .trim();
+    const location =
+      typeof healthRes!.headers.location === "string"
+        ? healthRes!.headers.location
+        : undefined;
+
+    if (
+      status >= 300 &&
+      status < 400 &&
+      isDevTunnelAuthRedirectLocation(location, normalized.baseUrl)
+    ) {
+      await failCollapsedPreAuth(
+        "tunnel_auth_required",
+        "Endpoint returned a Dev Tunnel sign-in redirect. Set the VS Code Dev Tunnel port visibility to Public and configure an Agent Maestro Admin API Key on the remote host.",
+      );
+    }
+    if (
+      isDevTunnelHostname(normalized.bareHostname) &&
+      contentType.startsWith("text/html")
+    ) {
+      await failCollapsedPreAuth(
+        "tunnel_auth_required",
+        "Endpoint returned a Dev Tunnel HTML sign-in page. Set the VS Code Dev Tunnel port visibility to Public and configure an Agent Maestro Admin API Key on the remote host.",
+      );
+    }
+
+    if (status !== 200) {
+      await failCollapsedPreAuth(
+        "endpoint_unreachable",
+        "Could not reach an Agent Maestro server at this URL",
+      );
+    }
+
+    const parsedHealth = HEALTH_BODY_SCHEMA.safeParse(
+      parseJsonSafe(healthRes!.bodyText),
+    );
+    if (!parsedHealth.success) {
+      await failCollapsedPreAuth(
+        "endpoint_unreachable",
+        "Could not reach an Agent Maestro server at this URL",
+      );
+    }
+
+    // Step 2: Authenticated node identity probe.
+    let nodeRes;
+    try {
+      nodeRes = await safePeerJsonRequest(
+        {
+          baseUrl: normalized.baseUrl,
+          path: "/api/v1/podium/node",
+          method: "GET",
+          headers: this.buildPeerHeaders(apiKey),
+          timeoutMs: this.jsonTimeoutMs,
+          maxBodyBytes: DEFAULT_JSON_MAX_BYTES,
+          signal: options?.signal,
+        },
+        this.transportOptions,
+      );
+    } catch (err) {
+      throw this.mapTransportError(err, false, normalized);
+    }
+
+    if (nodeRes.status !== 200) {
+      if (nodeRes.status === 404) {
+        throw new EndpointOperationError(
+          502,
+          "endpoint_incompatible",
+          "Remote Agent Maestro does not support multi-endpoint peering yet. Update the remote host to v3.",
+        );
+      }
+      throw this.mapUpstreamHttpError(nodeRes, undefined);
+    }
+
+    const parsedNode = PodiumNodeInfoSchema.safeParse(
+      parseJsonSafe(nodeRes.bodyText),
+    );
+    if (!parsedNode.success) {
+      throw new EndpointOperationError(
+        502,
+        "endpoint_invalid_response",
+        "Remote endpoint returned an invalid Podium node descriptor",
+      );
+    }
+
+    const latencyMs = Math.max(0, this.now() - startedAt);
+    return {
+      node: parsedNode.data as PodiumNodeInfo,
+      latencyMs,
+    };
+  }
+
+  private mapTransportError(
+    err: unknown,
+    isMutation: boolean,
+    target?: NormalizedEndpointUrl,
+  ): EndpointOperationError {
+    if (err instanceof EndpointOperationError) {
+      return err;
+    }
+    if (err instanceof EndpointUrlValidationError) {
+      return new EndpointOperationError(400, err.code, err.message);
+    }
+    if (err instanceof PeerSsrfError) {
+      return new EndpointOperationError(
+        400,
+        "endpoint_ip_blocked",
+        err.message,
+      );
+    }
+    if (err instanceof PeerTransportError) {
+      if (err.code === "ssrf_blocked") {
+        return new EndpointOperationError(
+          400,
+          "endpoint_ip_blocked",
+          err.message,
+        );
+      }
+      if (
+        isMutation &&
+        err.afterDispatch &&
+        (err.code === "timeout" || err.code === "network_error")
+      ) {
+        return new EndpointOperationError(
+          504,
+          "endpoint_outcome_unknown",
+          "Remote endpoint timed out or disconnected after receiving the request. Check the session list before retrying.",
+        );
+      }
+      if (err.code === "response_too_large") {
+        return new EndpointOperationError(
+          502,
+          "endpoint_invalid_response",
+          err.message,
+        );
+      }
+      if (
+        target &&
+        err.code === "network_error" &&
+        !err.afterDispatch &&
+        hasApplicableEnvProxy(target, this.transportOptions.env)
+      ) {
+        return new EndpointOperationError(
+          502,
+          "proxy_unsupported",
+          "Could not reach endpoint directly. HTTP_PROXY/HTTPS_PROXY tunneling is not supported in this version.",
+        );
+      }
+      return new EndpointOperationError(
+        502,
+        "endpoint_unreachable",
+        err.message || "Remote endpoint is unreachable",
+      );
+    }
+    return new EndpointOperationError(
+      502,
+      "endpoint_unreachable",
+      err instanceof Error ? err.message : "Remote endpoint is unreachable",
+    );
+  }
+
+  private mapUpstreamHttpError(
+    res: {
+      status: number;
+      headers: Record<string, string | string[] | undefined>;
+      bodyText: string;
+      target?: NormalizedEndpointUrl;
+    },
+    endpointId: string | undefined,
+  ): EndpointOperationError {
+    const status = res.status;
+    const contentType = String(res.headers["content-type"] ?? "")
+      .toLowerCase()
+      .trim();
+    const location =
+      typeof res.headers.location === "string"
+        ? res.headers.location
+        : undefined;
+
+    if (
+      status >= 300 &&
+      status < 400 &&
+      res.target &&
+      isDevTunnelAuthRedirectLocation(location, res.target.baseUrl)
+    ) {
+      return new EndpointOperationError(
+        502,
+        "tunnel_auth_required",
+        "Dev Tunnel appears private — set port visibility to Public and configure an Admin API Key on the remote host.",
+      );
+    }
+    if (
+      res.target &&
+      isDevTunnelHostname(res.target.bareHostname) &&
+      contentType.startsWith("text/html")
+    ) {
+      return new EndpointOperationError(
+        502,
+        "tunnel_auth_required",
+        "Dev Tunnel appears private — set port visibility to Public and configure an Admin API Key on the remote host.",
+      );
+    }
+
+    const parsedBody = REMOTE_ERROR_BODY_SCHEMA.safeParse(
+      parseJsonSafe(res.bodyText),
+    );
+    const body = parsedBody.success ? parsedBody.data : undefined;
+    const message =
+      body?.message?.trim() || `Remote endpoint returned HTTP ${status}`;
+    const code = body?.code?.trim();
+    const rewrittenSessionId =
+      endpointId && body?.sessionId
+        ? rewriteLocalSessionId(endpointId, body.sessionId)
+        : undefined;
+
+    if (status === 401) {
+      return new EndpointOperationError(
+        502,
+        "endpoint_auth_failed",
+        "Remote endpoint rejected the Admin API Key. Check the key in Endpoints settings.",
+      );
+    }
+
+    if (status === 403) {
+      if (code === "workspace_forbidden") {
+        return new EndpointOperationError(403, "workspace_forbidden", message);
+      }
+      if (code === "host_not_allowed" || message === "Host not allowed") {
+        return new EndpointOperationError(
+          502,
+          "endpoint_host_rejected",
+          "Remote host rejected the Host header. Update the remote Agent Maestro or add this host to proxyServerCorsOrigins.",
+        );
+      }
+      if (
+        code === "forbidden" ||
+        message.toLowerCase().includes("admin api key")
+      ) {
+        return new EndpointOperationError(
+          502,
+          "endpoint_admin_key_required",
+          "Remote host requires an Admin API Key. Run 'Agent Maestro: Set Admin API Key' on the remote host.",
+        );
+      }
+      return new EndpointOperationError(
+        502,
+        "endpoint_auth_failed",
+        `Remote endpoint denied access: ${message}`,
+      );
+    }
+
+    if (status === 503) {
+      if (
+        message.toLowerCase().includes("secret storage") ||
+        code === "locked"
+      ) {
+        return new EndpointOperationError(
+          502,
+          "endpoint_secret_locked",
+          "Remote host SecretStorage is locked. Unlock it on the remote VS Code window.",
+        );
+      }
+      return new EndpointOperationError(
+        503,
+        code ?? "runtime_unavailable",
+        message,
+        rewrittenSessionId ? { sessionId: rewrittenSessionId } : undefined,
+      );
+    }
+
+    if (status === 400 || status === 404 || status === 409) {
+      return new EndpointOperationError(
+        status,
+        code ?? (status === 404 ? "session_not_found" : "remote_error"),
+        message,
+        rewrittenSessionId ? { sessionId: rewrittenSessionId } : undefined,
+      );
+    }
+
+    if (status === 429) {
+      return new EndpointOperationError(429, code ?? "rate_limited", message);
+    }
+
+    return new EndpointOperationError(
+      502,
+      "endpoint_unreachable",
+      `Remote endpoint failed with HTTP ${status}`,
+    );
+  }
+
+  private assertNoSelfOrDuplicateNode(
+    remoteNodeId: string,
+    excludeEndpointId?: string,
+  ): void {
+    if (remoteNodeId === this.nodeId) {
+      throw new EndpointOperationError(
+        400,
+        "self_endpoint",
+        "Cannot add this local Agent Maestro instance as a remote endpoint",
+      );
+    }
+    for (const state of this.endpoints.values()) {
+      if (state.record.id === excludeEndpointId) {
+        continue;
+      }
+      if (state.record.nodeId && state.record.nodeId === remoteNodeId) {
+        throw new EndpointOperationError(
+          409,
+          "duplicate_node",
+          `This machine is already registered as "${state.record.name}"`,
+        );
+      }
+    }
+  }
+
+  private assertNoDuplicateBaseUrl(
+    normalizedBaseUrl: string,
+    excludeEndpointId?: string,
+  ): void {
+    for (const state of this.endpoints.values()) {
+      if (state.record.id === excludeEndpointId) {
+        continue;
+      }
+      if (state.record.baseUrl === normalizedBaseUrl) {
+        throw new EndpointOperationError(
+          409,
+          "duplicate_endpoint",
+          `An endpoint with URL "${normalizedBaseUrl}" is already configured`,
+        );
+      }
+    }
+  }
+
+  async testCandidateEndpoint(input: {
+    baseUrl: string;
+    apiKey?: string;
+  }): Promise<EndpointTestResult> {
+    this.consumeProbeToken();
+    let normalized: NormalizedEndpointUrl;
+    try {
+      normalized = normalizeAndValidateEndpointUrl(input.baseUrl);
+    } catch (err) {
+      if (err instanceof PeerSsrfError) {
+        return { ok: false, code: "endpoint_ip_blocked", message: err.message };
+      }
+      return {
+        ok: false,
+        code:
+          err instanceof EndpointUrlValidationError
+            ? err.code
+            : "invalid_endpoint_url",
+        message: err instanceof Error ? err.message : "Invalid endpoint URL",
+      };
+    }
+
+    try {
+      const apiKey = input.apiKey?.trim() || undefined;
+      const { node, latencyMs } = await this.runHandshake(normalized, apiKey);
+      if (node.nodeId === this.nodeId) {
+        return {
+          ok: false,
+          code: "self_endpoint",
+          message:
+            "Cannot add this local Agent Maestro instance as a remote endpoint",
+          latencyMs,
+        };
+      }
+      const unauthenticatedRemoteWarning =
+        !node.authRequired && !normalized.isLoopback;
+      return {
+        ok: true,
+        node,
+        latencyMs,
+        ...(unauthenticatedRemoteWarning
+          ? { unauthenticatedRemoteWarning: true }
+          : {}),
+      };
+    } catch (err) {
+      if (err instanceof EndpointOperationError) {
+        return { ok: false, code: err.code, message: err.message };
+      }
+      return {
+        ok: false,
+        code: "endpoint_unreachable",
+        message: err instanceof Error ? err.message : "Failed to test endpoint",
+      };
+    }
+  }
+
+  async testSavedEndpoint(endpointId: string): Promise<EndpointTestResult> {
+    const state = this.endpoints.get(endpointId);
+    if (!state) {
+      throw new EndpointOperationError(
+        404,
+        "endpoint_not_found",
+        "Endpoint not found",
+      );
+    }
+    this.consumeProbeToken();
+
+    // Snapshot record, URL, and generation atomically BEFORE any async await so
+    // a concurrent PATCH cannot pair an old secret with a new URL or publish
+    // stale probe status onto a mutated endpoint.
+    const snapshotRecord: StoredEndpointRecord = { ...state.record };
+    const startGen = state.generation;
+    const isStillCurrent = () =>
+      this.endpoints.get(endpointId) === state &&
+      state.generation === startGen &&
+      state.record.baseUrl === snapshotRecord.baseUrl &&
+      state.record.secretRef === snapshotRecord.secretRef;
+
+    let apiKey: string | undefined;
+    try {
+      apiKey = await this.readEndpointSecret(snapshotRecord);
+    } catch (err) {
+      if (err instanceof EndpointOperationError) {
+        if (isStillCurrent() && state.record.enabled) {
+          this.setEndpointStatus(state, "secret_locked", {
+            lastError: err.message,
+            lastErrorCode: err.code,
+          });
+        }
+        throw err;
+      }
+      throw err;
+    }
+
+    if (!isStillCurrent()) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "Endpoint configuration changed while preparing connection test; please retry",
+      );
+    }
+
+    const normalized = normalizeAndValidateEndpointUrl(snapshotRecord.baseUrl);
+    try {
+      const { node, latencyMs } = await this.runHandshake(normalized, apiKey);
+      if (node.nodeId === this.nodeId) {
+        if (isStillCurrent() && state.record.enabled) {
+          this.setEndpointStatus(state, "node_mismatch", {
+            lastError: "Endpoint resolved to this local Agent Maestro instance",
+            lastErrorCode: "self_endpoint",
+            latencyMs,
+          });
+        }
+        return {
+          ok: false,
+          code: "self_endpoint",
+          message:
+            "Cannot connect to this local Agent Maestro instance as a remote endpoint",
+          latencyMs,
+        };
+      }
+      if (snapshotRecord.nodeId && node.nodeId !== snapshotRecord.nodeId) {
+        if (isStillCurrent() && state.record.enabled) {
+          this.setEndpointStatus(state, "node_mismatch", {
+            lastError:
+              "Remote endpoint identity changed. Edit or re-pair this endpoint.",
+            lastErrorCode: "node_mismatch",
+            latencyMs,
+          });
+        }
+        return {
+          ok: false,
+          code: "node_mismatch",
+          message:
+            "Remote endpoint identity changed. Edit or re-pair this endpoint.",
+          latencyMs,
+        };
+      }
+      if (
+        !node.authRequired &&
+        !normalized.isLoopback &&
+        !(
+          snapshotRecord.allowUnauthenticatedRemote &&
+          snapshotRecord.allowUnauthenticatedBaseUrl === snapshotRecord.baseUrl
+        )
+      ) {
+        if (isStillCurrent() && state.record.enabled) {
+          this.setEndpointStatus(state, "auth_required_unconfirmed", {
+            lastError:
+              "Remote non-loopback endpoint has no Admin API Key configured.",
+            lastErrorCode: "remote_auth_recommended",
+            latencyMs,
+          });
+        }
+        return {
+          ok: false,
+          code: "remote_auth_recommended",
+          message:
+            "Remote non-loopback endpoint does not require an Admin API Key. Configure an Admin API Key on the remote host or explicitly allow unauthenticated access.",
+          latencyMs,
+        };
+      }
+
+      await this.withMutationLock(async () => {
+        if (!isStillCurrent()) {
+          return;
+        }
+        if (state.record.nodeId && state.record.nodeId !== node.nodeId) {
+          throw new EndpointOperationError(
+            502,
+            "node_mismatch",
+            "Remote endpoint identity changed. Edit or re-pair this endpoint.",
+          );
+        }
+        if (!state.record.nodeId) {
+          this.assertNoSelfOrDuplicateNode(node.nodeId, endpointId);
+        }
+        const prevRecord = { ...state.record };
+        state.record.hostname = node.hostname;
+        state.record.version = node.version;
+        state.record.platform = node.platform;
+        state.record.pathSeparator = node.pathSeparator;
+        if (!state.record.nodeId) {
+          state.record.nodeId = node.nodeId;
+        }
+        try {
+          await this.persistEndpoints();
+        } catch (err) {
+          state.record = prevRecord;
+          throw err;
+        }
+        state.verifiedNodeId = node.nodeId;
+        state.verifiedBaseUrl = state.record.baseUrl;
+        state.version = node.version;
+        if (state.record.enabled) {
+          this.setEndpointStatus(state, "connected", { latencyMs });
+        }
+      });
+      return {
+        ok: true,
+        node,
+        latencyMs,
+        ...(!node.authRequired && !normalized.isLoopback
+          ? { unauthenticatedRemoteWarning: true }
+          : {}),
+      };
+    } catch (err) {
+      if (err instanceof EndpointOperationError) {
+        const mappedStatus = this.errorCodeToStatus(err.code);
+        if (isStillCurrent() && state.record.enabled) {
+          this.setEndpointStatus(state, mappedStatus, {
+            lastError: err.message,
+            lastErrorCode: err.code,
+          });
+        }
+        return { ok: false, code: err.code, message: err.message };
+      }
+      return {
+        ok: false,
+        code: "endpoint_unreachable",
+        message: err instanceof Error ? err.message : "Failed to test endpoint",
+      };
+    }
+  }
+
+  async createEndpoint(input: {
+    name: string;
+    baseUrl: string;
+    apiKey?: string;
+    enabled?: boolean;
+    allowUnauthenticatedRemote?: boolean;
+  }): Promise<EndpointPublicView> {
+    return this.withMutationLock(async () => {
+      if (this.endpoints.size >= MAX_ENDPOINTS) {
+        throw new EndpointOperationError(
+          400,
+          "max_endpoints_reached",
+          `Maximum of ${MAX_ENDPOINTS} remote endpoints reached`,
+        );
+      }
+
+      let normalized: NormalizedEndpointUrl;
+      try {
+        normalized = normalizeAndValidateEndpointUrl(input.baseUrl);
+      } catch (err) {
+        throw this.mapTransportError(err, false);
+      }
+
+      this.assertNoDuplicateBaseUrl(normalized.baseUrl);
+      this.consumeProbeToken();
+
+      const trimmedApiKey = input.apiKey?.trim() || undefined;
+      const { node, latencyMs } = await this.runHandshake(
+        normalized,
+        trimmedApiKey,
+      );
+
+      // Re-validate capacity & uniqueness immediately before commit.
+      if (this.endpoints.size >= MAX_ENDPOINTS) {
+        throw new EndpointOperationError(
+          400,
+          "max_endpoints_reached",
+          `Maximum of ${MAX_ENDPOINTS} remote endpoints reached`,
+        );
+      }
+      this.assertNoDuplicateBaseUrl(normalized.baseUrl);
+      this.assertNoSelfOrDuplicateNode(node.nodeId);
+
+      if (
+        !node.authRequired &&
+        !normalized.isLoopback &&
+        !input.allowUnauthenticatedRemote
+      ) {
+        throw new EndpointOperationError(
+          400,
+          "remote_auth_recommended",
+          "Remote non-loopback endpoint does not require an Admin API Key. Configure an Admin API Key on the remote host or explicitly allow unauthenticated access.",
+        );
+      }
+
+      const id = this.allocateUniqueEndpointId();
+      const nowIso = new Date(this.now()).toISOString();
+      const enabled = input.enabled !== false;
+      const hasApiKey = Boolean(trimmedApiKey);
+      const secretRef = hasApiKey ? randomUUID() : undefined;
+
+      if (hasApiKey && trimmedApiKey && secretRef) {
+        await this.storeEndpointSecret(
+          id,
+          secretRef,
+          normalized.baseUrl,
+          trimmedApiKey,
+        );
+      }
+
+      const record: StoredEndpointRecord = {
+        id,
+        name: normalizeEndpointName(input.name),
+        baseUrl: normalized.baseUrl,
+        enabled,
+        hasApiKey,
+        ...(secretRef ? { secretRef } : {}),
+        ...(input.allowUnauthenticatedRemote && !normalized.isLoopback
+          ? {
+              allowUnauthenticatedRemote: true,
+              allowUnauthenticatedBaseUrl: normalized.baseUrl,
+            }
+          : {}),
+        nodeId: node.nodeId,
+        hostname: node.hostname,
+        version: node.version,
+        platform: node.platform,
+        pathSeparator: node.pathSeparator,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const state: EndpointRuntimeState = {
+        record,
+        generation: 1,
+        syncVersion: 0,
+        status: enabled ? "connected" : "disabled",
+        latencyMs,
+        verifiedNodeId: enabled ? node.nodeId : undefined,
+        verifiedBaseUrl: enabled ? record.baseUrl : undefined,
+        version: node.version,
+        sessionsCache: [],
+        reconnectAttempt: 0,
+        sseConnected: false,
+        syncingSnapshot: false,
+        syncBuffer: [],
+        syncBufferBytes: 0,
+        activeSessionStreams: 0,
+        sessionStreamControllers: new Set(),
+      };
+
+      this.endpoints.set(id, state);
+      try {
+        await this.persistEndpoints();
+      } catch (err) {
+        this.stopEndpointUpstream(state);
+        this.endpoints.delete(id);
+        if (secretRef) {
+          await this.deleteEndpointSecret(id, secretRef);
+        }
+        throw err;
+      }
+
+      this.broadcast({
+        event: "endpoint_status",
+        data: this.buildStatusEvent(state),
+      });
+
+      if (enabled && this.federatedListeners.size > 0 && !this.stopped) {
+        this.startEndpointUpstream(state);
+      }
+
+      return this.toPublicView(state);
+    });
+  }
+
+  async updateEndpoint(
+    endpointId: string,
+    patch: {
+      name?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      clearApiKey?: boolean;
+      enabled?: boolean;
+      allowUnauthenticatedRemote?: boolean;
+    },
+  ): Promise<EndpointPublicView> {
+    return this.withMutationLock(async () => {
+      const existing = this.endpoints.get(endpointId);
+      if (!existing) {
+        throw new EndpointOperationError(
+          404,
+          "endpoint_not_found",
+          "Endpoint not found",
+        );
+      }
+
+      const oldRecord = existing.record;
+      const nextName =
+        patch.name !== undefined
+          ? normalizeEndpointName(patch.name)
+          : oldRecord.name;
+      const nextEnabled =
+        patch.enabled !== undefined ? patch.enabled : oldRecord.enabled;
+
+      let nextNormalized: NormalizedEndpointUrl;
+      try {
+        nextNormalized = normalizeAndValidateEndpointUrl(
+          patch.baseUrl ?? oldRecord.baseUrl,
+        );
+      } catch (err) {
+        throw this.mapTransportError(err, false);
+      }
+
+      const urlChanged = nextNormalized.baseUrl !== oldRecord.baseUrl;
+      if (urlChanged) {
+        this.assertNoDuplicateBaseUrl(nextNormalized.baseUrl, endpointId);
+      }
+
+      const providedApiKey = patch.apiKey?.trim() || undefined;
+      const clearApiKey = Boolean(patch.clearApiKey);
+
+      if (
+        urlChanged &&
+        oldRecord.hasApiKey &&
+        !providedApiKey &&
+        !clearApiKey
+      ) {
+        throw new EndpointOperationError(
+          400,
+          "api_key_required_on_url_change",
+          "Changing the endpoint URL requires providing a new Admin API Key or explicitly clearing the saved key.",
+        );
+      }
+
+      let effectiveApiKey: string | undefined;
+      let nextHasApiKey = oldRecord.hasApiKey;
+      if (clearApiKey) {
+        effectiveApiKey = undefined;
+        nextHasApiKey = false;
+      } else if (providedApiKey !== undefined) {
+        effectiveApiKey = providedApiKey;
+        nextHasApiKey = true;
+      } else if (oldRecord.hasApiKey) {
+        effectiveApiKey = await this.readEndpointSecret(oldRecord);
+        nextHasApiKey = true;
+      }
+
+      const keyChanged = clearApiKey || providedApiKey !== undefined;
+      const needsHandshake =
+        urlChanged ||
+        keyChanged ||
+        (patch.allowUnauthenticatedRemote !== undefined &&
+          patch.allowUnauthenticatedRemote !==
+            Boolean(oldRecord.allowUnauthenticatedRemote));
+
+      let verifiedNode: PodiumNodeInfo | undefined;
+      let latencyMs: number | undefined = existing.latencyMs;
+
+      if (needsHandshake) {
+        this.consumeProbeToken();
+        const handshake = await this.runHandshake(
+          nextNormalized,
+          effectiveApiKey,
+        );
+        verifiedNode = handshake.node;
+        latencyMs = handshake.latencyMs;
+        this.assertNoSelfOrDuplicateNode(verifiedNode.nodeId, endpointId);
+
+        // Same-URL key/consent rotation must never silently rebind an existing
+        // endpoint ID to a different machine identity.
+        if (
+          !urlChanged &&
+          oldRecord.nodeId &&
+          verifiedNode.nodeId !== oldRecord.nodeId
+        ) {
+          throw new EndpointOperationError(
+            409,
+            "node_mismatch",
+            "Remote endpoint identity changed at this URL. Remove and re-add the endpoint or update its URL to pair the new machine.",
+          );
+        }
+
+        // URL change clears prior allowUnauthenticatedRemote consent unless explicitly re-confirmed.
+        const effectiveAllowUnauth = urlChanged
+          ? Boolean(patch.allowUnauthenticatedRemote)
+          : patch.allowUnauthenticatedRemote !== undefined
+            ? patch.allowUnauthenticatedRemote
+            : Boolean(
+                oldRecord.allowUnauthenticatedRemote &&
+                oldRecord.allowUnauthenticatedBaseUrl ===
+                  nextNormalized.baseUrl,
+              );
+
+        if (
+          !verifiedNode.authRequired &&
+          !nextNormalized.isLoopback &&
+          !effectiveAllowUnauth
+        ) {
+          throw new EndpointOperationError(
+            400,
+            "remote_auth_recommended",
+            "Remote non-loopback endpoint does not require an Admin API Key. Configure an Admin API Key on the remote host or explicitly allow unauthenticated access.",
+          );
+        }
+      }
+
+      const nowIso = new Date(this.now()).toISOString();
+      const allowUnauth = urlChanged
+        ? Boolean(patch.allowUnauthenticatedRemote) &&
+          !nextNormalized.isLoopback
+        : patch.allowUnauthenticatedRemote !== undefined
+          ? patch.allowUnauthenticatedRemote && !nextNormalized.isLoopback
+          : Boolean(
+              oldRecord.allowUnauthenticatedRemote &&
+              oldRecord.allowUnauthenticatedBaseUrl === nextNormalized.baseUrl,
+            );
+
+      // If URL changed and the verified remote nodeId differs from the pinned
+      // nodeId (or no nodeId was pinned yet), treat as endpoint replacement
+      // with a fresh endpoint ID so stale deep links or delayed mutations for
+      // machine A can never resolve to machine B.
+      const identityChanged = Boolean(
+        urlChanged &&
+        verifiedNode &&
+        (!oldRecord.nodeId || verifiedNode.nodeId !== oldRecord.nodeId),
+      );
+
+      if (identityChanged && verifiedNode) {
+        const freshId = this.allocateUniqueEndpointId();
+        const freshSecretRef =
+          nextHasApiKey && effectiveApiKey ? randomUUID() : undefined;
+        if (freshSecretRef && effectiveApiKey) {
+          await this.storeEndpointSecret(
+            freshId,
+            freshSecretRef,
+            nextNormalized.baseUrl,
+            effectiveApiKey,
+          );
+        }
+
+        const freshRecord: StoredEndpointRecord = {
+          id: freshId,
+          name: nextName,
+          baseUrl: nextNormalized.baseUrl,
+          enabled: nextEnabled,
+          hasApiKey: nextHasApiKey,
+          ...(freshSecretRef ? { secretRef: freshSecretRef } : {}),
+          ...(allowUnauth
+            ? {
+                allowUnauthenticatedRemote: true,
+                allowUnauthenticatedBaseUrl: nextNormalized.baseUrl,
+              }
+            : {}),
+          nodeId: verifiedNode.nodeId,
+          hostname: verifiedNode.hostname,
+          version: verifiedNode.version,
+          platform: verifiedNode.platform,
+          pathSeparator: verifiedNode.pathSeparator,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        const freshState: EndpointRuntimeState = {
+          record: freshRecord,
+          generation: 1,
+          syncVersion: 0,
+          status: nextEnabled ? "connected" : "disabled",
+          latencyMs,
+          verifiedNodeId: nextEnabled ? verifiedNode.nodeId : undefined,
+          verifiedBaseUrl: nextEnabled ? freshRecord.baseUrl : undefined,
+          version: verifiedNode.version,
+          sessionsCache: [],
+          reconnectAttempt: 0,
+          sseConnected: false,
+          syncingSnapshot: false,
+          syncBuffer: [],
+          syncBufferBytes: 0,
+          activeSessionStreams: 0,
+          sessionStreamControllers: new Set(),
+        };
+
+        // Commit globalState BEFORE retiring old streams/secrets so persistence
+        // failures leave the existing endpoint completely intact.
+        this.endpoints.delete(endpointId);
+        this.endpoints.set(freshId, freshState);
+
+        try {
+          await this.persistEndpoints();
+        } catch (err) {
+          this.stopEndpointUpstream(freshState);
+          this.endpoints.delete(freshId);
+          this.endpoints.set(endpointId, existing);
+          if (freshSecretRef) {
+            await this.deleteEndpointSecret(freshId, freshSecretRef);
+          }
+          throw err;
+        }
+
+        existing.generation++;
+        this.stopEndpointUpstream(existing);
+        await this.deleteEndpointSecret(oldRecord.id, oldRecord.secretRef);
+
+        this.broadcast({
+          event: "endpoint_removed",
+          data: { endpointId: oldRecord.id },
+        });
+        this.broadcast({
+          event: "endpoint_status",
+          data: this.buildStatusEvent(freshState),
+        });
+
+        if (nextEnabled && this.federatedListeners.size > 0 && !this.stopped) {
+          this.startEndpointUpstream(freshState);
+        }
+        return this.toPublicView(freshState, oldRecord.id);
+      }
+
+      // In-place update (same node or metadata/key/enabled change).
+      const oldSecretRef = oldRecord.secretRef;
+      let nextSecretRef = oldRecord.secretRef;
+      let wroteNewSecret = false;
+
+      if (clearApiKey) {
+        nextSecretRef = undefined;
+      } else if (
+        (providedApiKey !== undefined || urlChanged) &&
+        nextHasApiKey &&
+        effectiveApiKey
+      ) {
+        nextSecretRef = randomUUID();
+        await this.storeEndpointSecret(
+          endpointId,
+          nextSecretRef,
+          nextNormalized.baseUrl,
+          effectiveApiKey,
+        );
+        wroteNewSecret = true;
+      }
+
+      const nextRecord: StoredEndpointRecord = {
+        ...oldRecord,
+        name: nextName,
+        baseUrl: nextNormalized.baseUrl,
+        enabled: nextEnabled,
+        hasApiKey: nextHasApiKey,
+        ...(nextSecretRef
+          ? { secretRef: nextSecretRef }
+          : { secretRef: undefined }),
+        allowUnauthenticatedRemote: allowUnauth ? true : undefined,
+        allowUnauthenticatedBaseUrl: allowUnauth
+          ? nextNormalized.baseUrl
+          : undefined,
+        nodeId: verifiedNode?.nodeId ?? oldRecord.nodeId,
+        hostname: verifiedNode?.hostname ?? oldRecord.hostname,
+        version: verifiedNode?.version ?? oldRecord.version,
+        platform: verifiedNode?.platform ?? oldRecord.platform,
+        pathSeparator: verifiedNode?.pathSeparator ?? oldRecord.pathSeparator,
+        updatedAt: nowIso,
+      };
+
+      const prevRecord = existing.record;
+      existing.record = nextRecord;
+
+      try {
+        await this.persistEndpoints();
+      } catch (err) {
+        existing.record = prevRecord;
+        if (wroteNewSecret && nextSecretRef) {
+          await this.deleteEndpointSecret(endpointId, nextSecretRef);
+        }
+        throw err;
+      }
+
+      if (verifiedNode) {
+        existing.verifiedNodeId = nextEnabled ? verifiedNode.nodeId : undefined;
+        existing.verifiedBaseUrl = nextEnabled ? nextRecord.baseUrl : undefined;
+        existing.version = verifiedNode.version;
+        existing.latencyMs = latencyMs;
+        existing.lastError = undefined;
+        existing.lastErrorCode = undefined;
+      }
+
+      // Retire superseded secretRef AFTER globalState commit.
+      if (oldSecretRef && oldSecretRef !== nextSecretRef) {
+        await this.deleteEndpointSecret(endpointId, oldSecretRef);
+      }
+
+      // If renamed, refresh cached session labels so UI updates immediately.
+      if (nextName !== prevRecord.name && existing.sessionsCache.length > 0) {
+        existing.sessionsCache = existing.sessionsCache.map((s) => ({
+          ...s,
+          endpointName: nextName,
+        }));
+        this.broadcast({
+          event: "endpoint_sessions_sync",
+          data: {
+            endpointId,
+            generation: existing.generation,
+            sessions: existing.sessionsCache,
+          },
+        });
+      }
+
+      if (!nextEnabled) {
+        existing.generation++;
+        this.stopEndpointUpstream(existing);
+        existing.sessionsCache = [];
+        existing.syncedAt = undefined;
+        this.setEndpointStatus(existing, "disabled");
+        this.broadcast({
+          event: "endpoint_sessions_sync",
+          data: {
+            endpointId,
+            generation: existing.generation,
+            sessions: [],
+          },
+        });
+      } else if (
+        !prevRecord.enabled ||
+        urlChanged ||
+        keyChanged ||
+        needsHandshake
+      ) {
+        existing.generation++;
+        if (verifiedNode) {
+          this.setEndpointStatus(existing, "connected", { latencyMs });
+        }
+        if (this.federatedListeners.size > 0 && !this.stopped) {
+          this.restartUpstreamSse(existing);
+        } else if (urlChanged || keyChanged) {
+          this.abortEndpointSessionStreams(existing);
+        }
+      }
+
+      return this.toPublicView(existing);
+    });
+  }
+
+  async deleteEndpoint(
+    endpointId: string,
+  ): Promise<{ deleted: true; warning?: string }> {
+    return this.withMutationLock(async () => {
+      const state = this.endpoints.get(endpointId);
+      if (!state) {
+        throw new EndpointOperationError(
+          404,
+          "endpoint_not_found",
+          "Endpoint not found",
+        );
+      }
+
+      // Persist removal BEFORE stopping streams or deleting SecretStorage so
+      // persistence failures roll back cleanly without orphaned/broken state.
+      this.endpoints.delete(endpointId);
+      try {
+        await this.persistEndpoints();
+      } catch (err) {
+        this.endpoints.set(endpointId, state);
+        throw err;
+      }
+
+      state.generation++;
+      this.stopEndpointUpstream(state);
+      const warning = await this.deleteEndpointSecret(
+        endpointId,
+        state.record.secretRef,
+      );
+
+      this.broadcast({
+        event: "endpoint_removed",
+        data: { endpointId },
+      });
+
+      return {
+        deleted: true,
+        ...(warning ? { warning } : {}),
+      };
+    });
+  }
+
+  // ==========================================================================
+  // Runtime Verification & Peer Dispatch
+  // ==========================================================================
+
+  private requireEnabledEndpoint(endpointId: string): EndpointRuntimeState {
+    const state = this.endpoints.get(endpointId);
+    if (!state) {
+      throw new EndpointOperationError(
+        404,
+        "endpoint_not_found",
+        "This remote endpoint was removed",
+      );
+    }
+    if (!state.record.enabled) {
+      throw new EndpointOperationError(
+        503,
+        "endpoint_disabled",
+        `Remote endpoint "${state.record.name}" is disabled`,
+      );
+    }
+    return state;
+  }
+
+  private errorCodeToStatus(code: string): EndpointStatus {
+    switch (code) {
+      case "endpoint_auth_failed":
+      case "endpoint_admin_key_required":
+      case "endpoint_host_rejected":
+      case "tunnel_auth_required":
+        return "auth_error";
+      case "endpoint_secret_locked":
+        return "secret_locked";
+      case "node_mismatch":
+      case "self_endpoint":
+        return "node_mismatch";
+      case "remote_auth_recommended":
+        return "auth_required_unconfirmed";
+      default:
+        return "unreachable";
+    }
+  }
+
+  /**
+   * Ensures the endpoint has passed the full §3.4 handshake (including nodeId
+   * pinning and `allowUnauthenticatedRemote` check) for its current `baseUrl`
+   * before any read, write, or SSE request is dispatched.
+   */
+  private async ensureVerifiedPeer(
+    state: EndpointRuntimeState,
+    options?: { forceReverify?: boolean; signal?: AbortSignal },
+  ): Promise<{
+    normalized: NormalizedEndpointUrl;
+    apiKey: string | undefined;
+  }> {
+    const snapshotRecord: StoredEndpointRecord = { ...state.record };
+    const startGen = state.generation;
+    const isStillCurrent = () =>
+      this.endpoints.get(snapshotRecord.id) === state &&
+      state.generation === startGen &&
+      state.record.baseUrl === snapshotRecord.baseUrl &&
+      state.record.secretRef === snapshotRecord.secretRef;
+
+    const normalized = normalizeAndValidateEndpointUrl(snapshotRecord.baseUrl);
+    let apiKey: string | undefined;
+    try {
+      apiKey = await this.readEndpointSecret(snapshotRecord);
+    } catch (err) {
+      if (err instanceof EndpointOperationError) {
+        if (isStillCurrent()) {
+          this.setEndpointStatus(state, "secret_locked", {
+            lastError: err.message,
+            lastErrorCode: err.code,
+          });
+        }
+      }
+      throw err;
+    }
+
+    if (!isStillCurrent()) {
+      throw new EndpointOperationError(
+        503,
+        "endpoint_disabled",
+        `Remote endpoint "${snapshotRecord.name}" configuration changed`,
+      );
+    }
+
+    if (
+      !options?.forceReverify &&
+      state.verifiedNodeId &&
+      state.verifiedBaseUrl === snapshotRecord.baseUrl &&
+      (!snapshotRecord.nodeId || state.verifiedNodeId === snapshotRecord.nodeId)
+    ) {
+      return { normalized, apiKey };
+    }
+
+    try {
+      const { node, latencyMs } = await this.runHandshake(normalized, apiKey, {
+        signal: options?.signal,
+      });
+      if (!isStillCurrent()) {
+        throw new EndpointOperationError(
+          503,
+          "endpoint_disabled",
+          `Remote endpoint "${snapshotRecord.name}" configuration changed`,
+        );
+      }
+      if (node.nodeId === this.nodeId) {
+        throw new EndpointOperationError(
+          400,
+          "self_endpoint",
+          "Endpoint resolved to this local Agent Maestro instance",
+        );
+      }
+      if (snapshotRecord.nodeId && node.nodeId !== snapshotRecord.nodeId) {
+        throw new EndpointOperationError(
+          502,
+          "node_mismatch",
+          "Remote endpoint identity changed — edit or re-pair this endpoint",
+        );
+      }
+      if (!snapshotRecord.nodeId) {
+        this.assertNoSelfOrDuplicateNode(node.nodeId, snapshotRecord.id);
+      }
+      if (
+        !node.authRequired &&
+        !normalized.isLoopback &&
+        !(
+          snapshotRecord.allowUnauthenticatedRemote &&
+          snapshotRecord.allowUnauthenticatedBaseUrl === snapshotRecord.baseUrl
+        )
+      ) {
+        throw new EndpointOperationError(
+          502,
+          "remote_auth_recommended",
+          "Remote non-loopback endpoint no longer requires an Admin API Key — configure an Admin key on the remote host or confirm unauthenticated access",
+        );
+      }
+
+      const needsFirstPin = !snapshotRecord.nodeId;
+      const needsMetadataUpdate =
+        needsFirstPin ||
+        state.record.hostname !== node.hostname ||
+        state.record.version !== node.version ||
+        state.record.platform !== node.platform ||
+        state.record.pathSeparator !== node.pathSeparator;
+
+      const persistMetadata = async () => {
+        await this.withMutationLock(async () => {
+          if (!isStillCurrent()) {
+            throw new EndpointOperationError(
+              503,
+              "endpoint_disabled",
+              `Remote endpoint "${snapshotRecord.name}" configuration changed`,
+            );
+          }
+          if (state.record.nodeId && state.record.nodeId !== node.nodeId) {
+            throw new EndpointOperationError(
+              502,
+              "node_mismatch",
+              "Remote endpoint identity changed — edit or re-pair this endpoint",
+            );
+          }
+          if (!state.record.nodeId) {
+            this.assertNoSelfOrDuplicateNode(node.nodeId, snapshotRecord.id);
+          }
+          const prevRecord = { ...state.record };
+          state.record.nodeId = state.record.nodeId ?? node.nodeId;
+          state.record.hostname = node.hostname;
+          state.record.version = node.version;
+          state.record.platform = node.platform;
+          state.record.pathSeparator = node.pathSeparator;
+          try {
+            await this.persistEndpoints();
+          } catch (err) {
+            state.record = prevRecord;
+            throw err;
+          }
+        });
+      };
+
+      if (needsFirstPin) {
+        // First-time nodeId pin MUST serialize and commit before publishing
+        // `verifiedNodeId` so two unpinned endpoints can never race onto the
+        // same remote node.
+        await persistMetadata();
+      } else if (needsMetadataUpdate) {
+        void persistMetadata().catch((err) => {
+          logger.debug("Failed to persist refreshed endpoint metadata:", err);
+        });
+      }
+
+      state.verifiedNodeId = node.nodeId;
+      state.verifiedBaseUrl = snapshotRecord.baseUrl;
+      state.version = node.version;
+      state.latencyMs = latencyMs;
+      return { normalized, apiKey };
+    } catch (err) {
+      if (err instanceof EndpointOperationError && isStillCurrent()) {
+        this.setEndpointStatus(state, this.errorCodeToStatus(err.code), {
+          lastError: err.message,
+          lastErrorCode: err.code,
+        });
+      }
+      throw err;
+    }
+  }
+
+  private async requestPeerJson<T>(
+    state: EndpointRuntimeState,
+    input: {
+      path: string;
+      method?: "GET" | "POST" | "PATCH" | "DELETE";
+      body?: unknown;
+      schema: z.ZodType<T>;
+      timeoutMs?: number;
+      maxBodyBytes?: number;
+      isMutation?: boolean;
+      signal?: AbortSignal;
+      forceVerify?: boolean;
+    },
+  ): Promise<T> {
+    const { normalized, apiKey } = await this.ensureVerifiedPeer(state, {
+      forceReverify: input.forceVerify,
+      signal: input.signal,
+    });
+
+    let res;
+    try {
+      res = await safePeerJsonRequest(
+        {
+          baseUrl: normalized.baseUrl,
+          path: input.path,
+          method: input.method ?? "GET",
+          headers: this.buildPeerHeaders(apiKey),
+          body: input.body,
+          timeoutMs:
+            input.timeoutMs ??
+            (input.isMutation ? this.mutationTimeoutMs : this.jsonTimeoutMs),
+          maxBodyBytes: input.maxBodyBytes ?? DEFAULT_JSON_MAX_BYTES,
+          signal: input.signal,
+        },
+        this.transportOptions,
+      );
+    } catch (err) {
+      const mapped = this.mapTransportError(
+        err,
+        Boolean(input.isMutation),
+        normalized,
+      );
+      if (mapped.status === 502) {
+        this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+          lastError: mapped.message,
+          lastErrorCode: mapped.code,
+        });
+      }
+      throw mapped;
+    }
+
+    if (res.status < 200 || res.status >= 300) {
+      const mapped = this.mapUpstreamHttpError(res, state.record.id);
+      if (mapped.status === 502) {
+        this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+          lastError: mapped.message,
+          lastErrorCode: mapped.code,
+        });
+      }
+      throw mapped;
+    }
+
+    const parsed = input.schema.safeParse(parseJsonSafe(res.bodyText));
+    if (!parsed.success) {
+      throw new EndpointOperationError(
+        502,
+        "endpoint_invalid_response",
+        `Remote endpoint "${state.record.name}" returned an unexpected response shape`,
+      );
+    }
+
+    return parsed.data;
+  }
+
+  // ==========================================================================
+  // Sessions Cache & Unified Fan-Out
+  // ==========================================================================
+
+  private async fetchUnfilteredPeerSessions(
+    state: EndpointRuntimeState,
+    options?: { forceVerify?: boolean; signal?: AbortSignal },
+  ): Promise<UnifiedSession[]> {
+    // Dedicated signaled refreshes (used by upstream SSE snapshot sync) do not
+    // share `inFlightSessionsRefresh` so aborting an SSE reconnect cancels the
+    // stalled snapshot socket immediately without cancelling unrelated callers.
+    if (!options?.signal && state.inFlightSessionsRefresh) {
+      return state.inFlightSessionsRefresh;
+    }
+    const gen = state.generation;
+    const startSyncVersion = state.syncVersion;
+    const isDedicatedSync = Boolean(options?.signal);
+    const promise = (async () => {
+      const rawSessions = await this.requestPeerJson(state, {
+        path: "/api/v1/sessions?scope=local&limit=100",
+        method: "GET",
+        schema: z.array(UnifiedSessionSchema),
+        maxBodyBytes: SESSIONS_LIST_MAX_BYTES,
+        forceVerify: options?.forceVerify,
+        signal: options?.signal,
+      });
+
+      const federated: UnifiedSession[] = [];
+      for (const raw of rawSessions) {
+        const normalized = federateSession(state.record, raw);
+        if (normalized) {
+          federated.push(normalized);
+        }
+      }
+
+      // Non-SSE HTTP refreshes must NOT overwrite a newer SSE snapshot/delta
+      // (which could otherwise resurrect a session deleted in the meantime).
+      const canOverwriteCache =
+        !isDedicatedSync &&
+        state.generation === gen &&
+        state.syncVersion === startSyncVersion &&
+        !state.sseConnected &&
+        !state.syncingSnapshot &&
+        this.endpoints.get(state.record.id) === state;
+      if (canOverwriteCache) {
+        state.sessionsCache = federated;
+        state.syncedAt = this.now();
+        if (state.status !== "connected") {
+          this.setEndpointStatus(state, "connected");
+        }
+      }
+      return canOverwriteCache || isDedicatedSync
+        ? federated
+        : state.sessionsCache;
+    })();
+
+    if (options?.signal) {
+      return await promise;
+    }
+    state.inFlightSessionsRefresh = promise;
+    try {
+      return await promise;
+    } finally {
+      if (state.inFlightSessionsRefresh === promise) {
+        state.inFlightSessionsRefresh = undefined;
+      }
+    }
+  }
+
+  private filterCachedSessions(
+    sessions: UnifiedSession[],
+    filter?: { agentId?: AgentId; limit?: number },
+  ): UnifiedSession[] {
+    let list = filter?.agentId
+      ? sessions.filter((s) => s.agentId === filter.agentId)
+      : sessions;
+    if (filter?.limit !== undefined && filter.limit > 0) {
+      list = list.slice(0, filter.limit);
+    }
+    return list;
+  }
+
+  /** Direct coalesced refresh for a single remote endpoint (`?endpointId=<id>`). */
+  async listRemoteEndpointSessions(
+    endpointId: string,
+    filter?: { agentId?: AgentId; limit?: number },
+  ): Promise<UnifiedSession[]> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const all = await this.fetchUnfilteredPeerSessions(state);
+    return this.filterCachedSessions(all, filter);
+  }
+
+  /**
+   * Non-blocking fan-out across all enabled remote endpoints for unified
+   * `GET /api/v1/sessions`. Fresh caches return in 0ms; cold/stale peers get a
+   * bounded fast probe (`1_500ms`) so sleeping peers never block Local rendering.
+   */
+  async listAllRemoteSessionsNonBlocking(filter?: {
+    agentId?: AgentId;
+    limit?: number;
+  }): Promise<UnifiedSession[]> {
+    const enabledStates = Array.from(this.endpoints.values()).filter(
+      (s) => s.record.enabled,
+    );
+    if (enabledStates.length === 0) {
+      return [];
+    }
+
+    const now = this.now();
+    const perPeerResults = await Promise.all(
+      enabledStates.map(async (state): Promise<UnifiedSession[]> => {
+        const isFresh =
+          state.syncedAt !== undefined &&
+          (state.sseConnected || now - state.syncedAt < DEFAULT_CACHE_FRESH_MS);
+        if (isFresh) {
+          return this.filterCachedSessions(state.sessionsCache, filter);
+        }
+
+        const refreshStartSyncVersion = state.syncVersion;
+        const refreshStartGen = state.generation;
+        const refreshPromise = this.fetchUnfilteredPeerSessions(state)
+          .then((sessions) => {
+            if (
+              this.federatedListeners.size > 0 &&
+              state.record.enabled &&
+              state.generation === refreshStartGen &&
+              state.syncVersion === refreshStartSyncVersion &&
+              !state.sseConnected &&
+              !state.syncingSnapshot
+            ) {
+              this.broadcast({
+                event: "endpoint_sessions_sync",
+                data: {
+                  endpointId: state.record.id,
+                  generation: state.generation,
+                  sessions,
+                },
+              });
+            }
+            return sessions;
+          })
+          .catch((err) => {
+            logger.debug(
+              `Fast probe failed for endpoint "${state.record.id}":`,
+              err,
+            );
+            return state.sessionsCache;
+          });
+
+        if (this.fastProbeWaitMs <= 0) {
+          return this.filterCachedSessions(state.sessionsCache, filter);
+        }
+
+        const timed = await Promise.race([
+          refreshPromise.then((sessions) => ({
+            ready: true as const,
+            sessions,
+          })),
+          sleepMs(this.fastProbeWaitMs).then(() => ({ ready: false as const })),
+        ]);
+        if (timed.ready) {
+          return this.filterCachedSessions(timed.sessions, filter);
+        }
+        return this.filterCachedSessions(state.sessionsCache, filter);
+      }),
+    );
+
+    return perPeerResults.flat();
+  }
+
+  // ==========================================================================
+  // Proxied Remote Operations
+  // ==========================================================================
+
+  async proxyListAgents(
+    endpointId: string,
+    refresh?: boolean,
+  ): Promise<AgentInfo[]> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const query = refresh ? "?refresh=1" : "";
+    return this.requestPeerJson(state, {
+      path: `/api/v1/agents${query}`,
+      method: "GET",
+      schema: z.array(AgentInfoSchema),
+    });
+  }
+
+  async proxyGetAgentConfigOptions(
+    endpointId: string,
+    agentId: AgentId,
+  ): Promise<SessionConfigOptions> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    return this.requestPeerJson(state, {
+      path: `/api/v1/agents/${encodeURIComponent(agentId)}/config-options`,
+      method: "GET",
+      schema: SessionConfigOptionsSchema,
+    });
+  }
+
+  async proxyGetWorkspaces(endpointId: string) {
+    const state = this.requireEnabledEndpoint(endpointId);
+    return this.requestPeerJson(state, {
+      path: "/api/v1/podium/workspaces",
+      method: "GET",
+      schema: PodiumWorkspacesResponseSchema,
+    });
+  }
+
+  async proxyGetDirectories(
+    endpointId: string,
+    query: { path?: string; showHidden?: boolean },
+  ) {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const params = new URLSearchParams();
+    if (query.path !== undefined) {
+      params.set("path", query.path);
+    }
+    if (query.showHidden) {
+      params.set("showHidden", "1");
+    }
+    const qs = params.toString();
+    return this.requestPeerJson(state, {
+      path: `/api/v1/podium/directories${qs ? `?${qs}` : ""}`,
+      method: "GET",
+      schema: PodiumDirectoriesResponseSchema,
+    });
+  }
+
+  async proxyCreateSession(
+    endpointId: string,
+    body: {
+      agentId: AgentId;
+      cwd: string;
+      text: string;
+      clientRequestId?: string;
+      config?: UpdateSessionConfigInput;
+    },
+  ): Promise<CreateSessionResult> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: "/api/v1/sessions",
+      method: "POST",
+      body,
+      schema: CreateSessionResponseSchema,
+      isMutation: true,
+    });
+    const session = federateSession(state.record, raw.session);
+    if (!session) {
+      throw new EndpointOperationError(
+        502,
+        "endpoint_invalid_response",
+        "Remote endpoint returned an invalid session identifier",
+      );
+    }
+    return {
+      session,
+      ...(raw.turnId ? { turnId: raw.turnId } : {}),
+    };
+  }
+
+  async proxyGetSession(
+    endpointId: string,
+    remoteSessionId: string,
+  ): Promise<UnifiedSession> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}`,
+      method: "GET",
+      schema: UnifiedSessionSchema,
+    });
+    const session = federateSession(state.record, raw);
+    if (!session) {
+      throw new EndpointOperationError(
+        502,
+        "endpoint_invalid_response",
+        "Remote endpoint returned an invalid session identifier",
+      );
+    }
+    return session;
+  }
+
+  async proxyGetSessionEventsSnapshot(
+    endpointId: string,
+    remoteSessionId: string,
+    afterSeq: number,
+  ): Promise<UnifiedEvent[]> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const query = afterSeq > 0 ? `?afterSeq=${afterSeq}` : "";
+    return this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events${query}`,
+      method: "GET",
+      schema: z.array(UnifiedEventSchema),
+      maxBodyBytes: SESSION_SNAPSHOT_MAX_BYTES,
+    });
+  }
+
+  async proxyRenameSession(
+    endpointId: string,
+    remoteSessionId: string,
+    title: string,
+  ): Promise<UnifiedSession> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}`,
+      method: "PATCH",
+      body: { title },
+      schema: UnifiedSessionSchema,
+    });
+    const session = federateSession(state.record, raw);
+    if (!session) {
+      throw new EndpointOperationError(
+        502,
+        "endpoint_invalid_response",
+        "Remote endpoint returned an invalid session identifier",
+      );
+    }
+    return session;
+  }
+
+  async proxyGetSessionConfigOptions(
+    endpointId: string,
+    remoteSessionId: string,
+  ): Promise<SessionConfigOptions> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    return this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/config-options`,
+      method: "GET",
+      schema: SessionConfigOptionsSchema,
+    });
+  }
+
+  async proxyUpdateSessionConfig(
+    endpointId: string,
+    remoteSessionId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/config`,
+      method: "PATCH",
+      body: patch,
+      schema: UnifiedSessionSchema,
+    });
+    const session = federateSession(state.record, raw);
+    if (!session) {
+      throw new EndpointOperationError(
+        502,
+        "endpoint_invalid_response",
+        "Remote endpoint returned an invalid session identifier",
+      );
+    }
+    return session;
+  }
+
+  async proxySendMessage(
+    endpointId: string,
+    remoteSessionId: string,
+    input: SendMessageInput,
+  ): Promise<SendMessageResult> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    return this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/messages`,
+      method: "POST",
+      body: input,
+      schema: SendMessageResponseSchema,
+      isMutation: true,
+    });
+  }
+
+  async proxyInterruptTurn(
+    endpointId: string,
+    remoteSessionId: string,
+  ): Promise<{ interrupted: boolean }> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    return this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/interrupt`,
+      method: "POST",
+      schema: InterruptTurnResponseSchema,
+    });
+  }
+
+  async proxyForkSession(
+    endpointId: string,
+    remoteSessionId: string,
+    body?: { title?: string; clientRequestId?: string },
+  ): Promise<ForkSessionResult> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/fork`,
+      method: "POST",
+      body: body ?? {},
+      schema: ForkSessionResponseSchema,
+      isMutation: true,
+    });
+    const session = federateSession(state.record, raw.session);
+    const forkedFrom = rewriteLocalSessionId(endpointId, raw.forkedFrom);
+    if (!session || !forkedFrom) {
+      throw new EndpointOperationError(
+        502,
+        "endpoint_invalid_response",
+        "Remote endpoint returned an invalid forked session identifier",
+      );
+    }
+    return { session, forkedFrom };
+  }
+
+  async proxyReplyInteraction(
+    endpointId: string,
+    remoteSessionId: string,
+    requestId: string,
+    reply: InteractionReply,
+  ): Promise<{ resolved: boolean }> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    return this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/interactions/${encodeURIComponent(requestId)}`,
+      method: "POST",
+      body: reply,
+      schema: InteractionReplyResponseSchema,
+    });
+  }
+
+  // ==========================================================================
+  // Proxied Per-Session SSE Stream
+  // ==========================================================================
+
+  /**
+   * Reserves a bounded remote session SSE stream slot and verifies the peer
+   * before `podiumRoutes.ts` commits `200 text/event-stream` response headers.
+   */
+  async prepareRemoteSessionStream(
+    endpointId: string,
+    remoteSessionId: string,
+  ): Promise<{
+    state: EndpointRuntimeState;
+    normalized: NormalizedEndpointUrl;
+    apiKey: string | undefined;
+    federatedId: string;
+    streamCtrl: AbortController;
+    generation: number;
+    release: () => void;
+  }> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    if (
+      this.totalActiveSessionStreams >= MAX_CONCURRENT_PEER_SESSION_STREAMS ||
+      state.activeSessionStreams >= MAX_STREAMS_PER_ENDPOINT
+    ) {
+      throw new EndpointOperationError(
+        429,
+        "too_many_streams",
+        "Too many concurrent remote session streams open",
+      );
+    }
+
+    // Reserve stream slots AND register the AbortController synchronously
+    // BEFORE awaiting the peer handshake so concurrent opens cannot bypass
+    // caps and any in-place URL/key PATCH or delete immediately aborts the
+    // in-flight handshake.
+    const reservedStopEpoch = this.stopEpoch;
+    const startGen = state.generation;
+    const streamCtrl = new AbortController();
+    this.totalActiveSessionStreams++;
+    state.activeSessionStreams++;
+    this.activeSessionStreamControllers.add(streamCtrl);
+    state.sessionStreamControllers.add(streamCtrl);
+
+    let released = false;
+    const release = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.activeSessionStreamControllers.delete(streamCtrl);
+      state.sessionStreamControllers.delete(streamCtrl);
+      if (this.stopEpoch !== reservedStopEpoch) {
+        return;
+      }
+      this.totalActiveSessionStreams = Math.max(
+        0,
+        this.totalActiveSessionStreams - 1,
+      );
+      state.activeSessionStreams = Math.max(0, state.activeSessionStreams - 1);
+    };
+
+    let verified: {
+      normalized: NormalizedEndpointUrl;
+      apiKey: string | undefined;
+    };
+    try {
+      verified = await this.ensureVerifiedPeer(state, {
+        signal: streamCtrl.signal,
+      });
+      if (
+        this.stopped ||
+        streamCtrl.signal.aborted ||
+        this.stopEpoch !== reservedStopEpoch ||
+        state.generation !== startGen ||
+        this.endpoints.get(endpointId) !== state ||
+        !state.record.enabled
+      ) {
+        throw new EndpointOperationError(
+          503,
+          "endpoint_disabled",
+          `Remote endpoint "${state.record.name}" is unavailable`,
+        );
+      }
+    } catch (err) {
+      release();
+      throw err;
+    }
+
+    return {
+      state,
+      normalized: verified.normalized,
+      apiKey: verified.apiKey,
+      federatedId: makeFederatedSessionId(endpointId, remoteSessionId),
+      streamCtrl,
+      generation: startGen,
+      release,
+    };
+  }
+
+  /**
+   * Streams and sanitizes SSE frames from a remote session into `emitFrame`.
+   * Emits a hub-synthesized `peer_error` frame before returning on failure.
+   */
+  async runRemoteSessionStream(input: {
+    prepared: Awaited<
+      ReturnType<EndpointManager["prepareRemoteSessionStream"]>
+    >;
+    remoteSessionId: string;
+    afterSeq: number;
+    signal: AbortSignal;
+    emitFrame: (event: string, data: unknown, id?: string | number) => void;
+  }): Promise<void> {
+    const { prepared, remoteSessionId, afterSeq, signal, emitFrame } = input;
+    const { state, normalized, apiKey, federatedId, streamCtrl, generation } =
+      prepared;
+    const endpointId = state.record.id;
+
+    const onOuterAbort = () => streamCtrl.abort();
+    if (
+      signal.aborted ||
+      streamCtrl.signal.aborted ||
+      this.stopped ||
+      state.generation !== generation ||
+      this.endpoints.get(endpointId) !== state ||
+      !state.record.enabled
+    ) {
+      streamCtrl.abort();
+    } else {
+      signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+
+    const params = new URLSearchParams({ stream: "1" });
+    if (afterSeq > 0) {
+      params.set("afterSeq", String(afterSeq));
+    }
+    const headers = this.buildPeerHeaders(
+      apiKey,
+      afterSeq > 0 ? { "Last-Event-ID": String(afterSeq) } : undefined,
+    );
+
+    try {
+      await safePeerSseRequest(
+        {
+          baseUrl: normalized.baseUrl,
+          path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events?${params.toString()}`,
+          headers,
+          connectTimeoutMs: this.sseConnectTimeoutMs,
+          idleTimeoutMs: this.sseIdleTimeoutMs,
+          maxFrameBytes: MAX_SSE_FRAME_BYTES,
+          signal: streamCtrl.signal,
+          onFrame: (frame) => {
+            this.handleRemoteSessionSseFrame(
+              endpointId,
+              federatedId,
+              frame,
+              emitFrame,
+            );
+          },
+        },
+        this.transportOptions,
+      );
+    } catch (err) {
+      if (streamCtrl.signal.aborted || signal.aborted) {
+        return;
+      }
+      let code = "stream_dropped";
+      let message = "Remote session stream disconnected";
+      if (err instanceof PeerSseStatusError) {
+        const mapped = this.mapUpstreamHttpError(
+          {
+            status: err.status,
+            headers: err.headers,
+            bodyText: err.bodyText,
+            target: normalized,
+          },
+          endpointId,
+        );
+        code = mapped.code;
+        message = mapped.message;
+        if (mapped.status === 502) {
+          this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+            lastError: mapped.message,
+            lastErrorCode: mapped.code,
+          });
+        }
+      } else if (err instanceof PeerTransportError) {
+        code = err.afterDispatch ? "stream_dropped" : "endpoint_unreachable";
+        message = err.message;
+      }
+      emitFrame("peer_error", {
+        sessionId: federatedId,
+        endpointId,
+        code,
+        message,
+      });
+    } finally {
+      signal.removeEventListener("abort", onOuterAbort);
+      prepared.release();
+    }
+  }
+
+  private handleRemoteSessionSseFrame(
+    endpointId: string,
+    federatedId: string,
+    frame: ParsedSseFrame,
+    emitFrame: (event: string, data: unknown, id?: string | number) => void,
+  ): void {
+    const parsedJson = parseJsonSafe(frame.data);
+    if (parsedJson === undefined) {
+      return;
+    }
+
+    switch (frame.event) {
+      case "event": {
+        const ev = UnifiedEventSchema.safeParse(parsedJson);
+        if (!ev.success) {
+          return;
+        }
+        emitFrame("event", ev.data, ev.data.seq);
+        return;
+      }
+      case "interaction_request": {
+        const inter = PendingInteractionSchema.safeParse(parsedJson);
+        if (!inter.success) {
+          return;
+        }
+        const rewrittenSessionId = rewriteLocalSessionId(
+          endpointId,
+          inter.data.sessionId,
+        );
+        if (!rewrittenSessionId) {
+          return;
+        }
+        // Omit SSE id so ephemeral interactions never advance Last-Event-ID.
+        emitFrame("interaction_request", {
+          ...inter.data,
+          sessionId: rewrittenSessionId,
+        });
+        return;
+      }
+      case "interaction_resolved": {
+        const res = InteractionResolutionSchema.safeParse(parsedJson);
+        if (!res.success) {
+          return;
+        }
+        const rewrittenSessionId = rewriteLocalSessionId(
+          endpointId,
+          res.data.sessionId,
+        );
+        if (!rewrittenSessionId) {
+          return;
+        }
+        emitFrame("interaction_resolved", {
+          ...res.data,
+          sessionId: rewrittenSessionId,
+        });
+        return;
+      }
+      case "replay_complete": {
+        const obj = parsedJson as { headSeq?: unknown };
+        const headSeq =
+          typeof obj.headSeq === "number" &&
+          Number.isInteger(obj.headSeq) &&
+          obj.headSeq >= 0
+            ? obj.headSeq
+            : 0;
+        emitFrame("replay_complete", {
+          sessionId: federatedId,
+          headSeq,
+        });
+        return;
+      }
+      case "reset": {
+        emitFrame("reset", { sessionId: federatedId });
+        return;
+      }
+      default:
+        // Allowlist strictly drops unknown events (including upstream podium_state).
+        return;
+    }
+  }
+
+  // ==========================================================================
+  // Lazy Upstream Global SSE Multiplexer (Zero-Idle Compliant)
+  // ==========================================================================
+
+  private ensureAllUpstreamSseStarted(): void {
+    if (this.stopped || this.federatedListeners.size === 0) {
+      return;
+    }
+    for (const state of this.endpoints.values()) {
+      if (state.record.enabled && !state.sseAbort && !state.reconnectTimer) {
+        this.startEndpointUpstream(state);
+      }
+    }
+  }
+
+  private scheduleUpstreamIdleStop(): void {
+    if (this.idleGraceTimer) {
+      return;
+    }
+    const stopAll = () => {
+      this.idleGraceTimer = undefined;
+      if (this.federatedListeners.size > 0) {
+        return;
+      }
+      for (const state of this.endpoints.values()) {
+        this.stopEndpointUpstream(state, { keepSessionStreams: true });
+      }
+    };
+    if (this.upstreamIdleGraceMs <= 0) {
+      stopAll();
+      return;
+    }
+    this.idleGraceTimer = setTimeout(stopAll, this.upstreamIdleGraceMs);
+    this.idleGraceTimer.unref?.();
+  }
+
+  private abortEndpointSessionStreams(state: EndpointRuntimeState): void {
+    for (const ctrl of Array.from(state.sessionStreamControllers)) {
+      ctrl.abort();
+    }
+    state.sessionStreamControllers.clear();
+  }
+
+  private stopEndpointUpstream(
+    state: EndpointRuntimeState,
+    options?: { keepSessionStreams?: boolean },
+  ): void {
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = undefined;
+    }
+    if (state.sseAbort) {
+      state.sseAbort.abort();
+      state.sseAbort = undefined;
+    }
+    if (!options?.keepSessionStreams) {
+      this.abortEndpointSessionStreams(state);
+    }
+    state.sseConnected = false;
+    state.syncingSnapshot = false;
+    state.syncBuffer = [];
+    state.syncBufferBytes = 0;
+  }
+
+  private restartUpstreamSse(state: EndpointRuntimeState): void {
+    this.stopEndpointUpstream(state);
+    state.reconnectAttempt = 0;
+    state.verifiedNodeId = undefined;
+    state.verifiedBaseUrl = undefined;
+    if (
+      state.record.enabled &&
+      this.federatedListeners.size > 0 &&
+      !this.stopped
+    ) {
+      this.startEndpointUpstream(state);
+    }
+  }
+
+  private startEndpointUpstream(state: EndpointRuntimeState): void {
+    if (
+      this.stopped ||
+      !state.record.enabled ||
+      this.federatedListeners.size === 0
+    ) {
+      return;
+    }
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = undefined;
+    }
+    if (state.sseAbort) {
+      state.sseAbort.abort();
+    }
+
+    const gen = state.generation;
+    const ctrl = new AbortController();
+    state.sseAbort = ctrl;
+    state.sseConnected = false;
+    state.syncingSnapshot = false;
+    state.syncBuffer = [];
+    state.syncBufferBytes = 0;
+
+    if (state.status !== "connected") {
+      this.setEndpointStatus(state, "connecting");
+    }
+
+    void this.runEndpointUpstreamLoop(state, gen, ctrl);
+  }
+
+  private async runEndpointUpstreamLoop(
+    state: EndpointRuntimeState,
+    gen: number,
+    ctrl: AbortController,
+  ): Promise<void> {
+    const isStale = () =>
+      this.stopped ||
+      ctrl.signal.aborted ||
+      state.generation !== gen ||
+      !state.record.enabled ||
+      this.endpoints.get(state.record.id) !== state;
+
+    let normalized: NormalizedEndpointUrl;
+    let apiKey: string | undefined;
+    try {
+      const verified = await this.ensureVerifiedPeer(state, {
+        forceReverify: true,
+        signal: ctrl.signal,
+      });
+      if (isStale()) {
+        return;
+      }
+      normalized = verified.normalized;
+      apiKey = verified.apiKey;
+    } catch (err) {
+      if (isStale()) {
+        return;
+      }
+      if (state.sseAbort === ctrl) {
+        state.sseAbort = undefined;
+      }
+      const code =
+        err instanceof EndpointOperationError
+          ? err.code
+          : "endpoint_unreachable";
+      // Do not tight-loop on permanent config/identity/secret failures.
+      if (
+        code === "secret_locked" ||
+        code === "endpoint_secret_locked" ||
+        code === "node_mismatch" ||
+        code === "self_endpoint" ||
+        code === "remote_auth_recommended"
+      ) {
+        return;
+      }
+      this.scheduleReconnect(state, gen);
+      return;
+    }
+
+    let snapshotPromise: Promise<void> | undefined;
+    let retryRequested = false;
+    const requestRetry = () => {
+      retryRequested = true;
+      ctrl.abort();
+    };
+
+    try {
+      await safePeerSseRequest(
+        {
+          baseUrl: normalized.baseUrl,
+          path: "/api/v1/events?scope=local",
+          headers: this.buildPeerHeaders(apiKey),
+          connectTimeoutMs: this.sseConnectTimeoutMs,
+          idleTimeoutMs: this.sseIdleTimeoutMs,
+          maxFrameBytes: MAX_SSE_FRAME_BYTES,
+          signal: ctrl.signal,
+          onOpen: () => {
+            if (isStale()) {
+              ctrl.abort();
+              return;
+            }
+            state.sseConnected = true;
+            state.syncingSnapshot = true;
+            state.syncVersion++;
+            state.syncBuffer = [];
+            state.syncBufferBytes = 0;
+            this.setEndpointStatus(state, "connected");
+
+            // Buffer incoming deltas while taking the fresh unfiltered snapshot,
+            // then atomically swap cache + apply buffered deltas in order.
+            snapshotPromise = this.syncSnapshotAfterOpen(
+              state,
+              gen,
+              ctrl,
+              requestRetry,
+            );
+          },
+          onFrame: (frame) => {
+            if (isStale()) {
+              return;
+            }
+            this.handleUpstreamGlobalFrame(state, gen, frame, requestRetry);
+          },
+        },
+        this.transportOptions,
+      );
+    } catch (err) {
+      if (isStale()) {
+        if (!retryRequested) {
+          return;
+        }
+      } else {
+        state.sseConnected = false;
+        state.syncingSnapshot = false;
+        state.syncBuffer = [];
+        state.syncBufferBytes = 0;
+
+        if (err instanceof PeerSseStatusError) {
+          const mapped = this.mapUpstreamHttpError(
+            {
+              status: err.status,
+              headers: err.headers,
+              bodyText: err.bodyText,
+              target: normalized,
+            },
+            state.record.id,
+          );
+          this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+            lastError: mapped.message,
+            lastErrorCode: mapped.code,
+          });
+        } else {
+          const mapped = this.mapTransportError(err, false, normalized);
+          this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+            lastError: mapped.message,
+            lastErrorCode: mapped.code,
+          });
+        }
+      }
+    } finally {
+      if (snapshotPromise) {
+        await snapshotPromise.catch(() => undefined);
+      }
+      if (state.sseAbort === ctrl) {
+        state.sseAbort = undefined;
+      }
+      state.sseConnected = false;
+      state.syncingSnapshot = false;
+      state.syncBuffer = [];
+      state.syncBufferBytes = 0;
+    }
+
+    const canReconnect =
+      !this.stopped &&
+      state.generation === gen &&
+      state.record.enabled &&
+      this.endpoints.get(state.record.id) === state &&
+      this.federatedListeners.size > 0 &&
+      (!ctrl.signal.aborted || retryRequested);
+    if (canReconnect) {
+      this.scheduleReconnect(state, gen);
+    }
+  }
+
+  private async syncSnapshotAfterOpen(
+    state: EndpointRuntimeState,
+    gen: number,
+    ctrl: AbortController,
+    requestRetry: () => void,
+  ): Promise<void> {
+    try {
+      const snapshot = await this.fetchUnfilteredPeerSessions(state, {
+        signal: ctrl.signal,
+      });
+      if (
+        this.stopped ||
+        ctrl.signal.aborted ||
+        state.generation !== gen ||
+        this.endpoints.get(state.record.id) !== state
+      ) {
+        return;
+      }
+
+      const merged = new Map<string, UnifiedSession>();
+      for (const session of snapshot) {
+        merged.set(session.id, session);
+      }
+      // Apply buffered deltas in order so concurrent deletes/updates during the
+      // snapshot GET are never resurrected or lost.
+      for (const item of state.syncBuffer) {
+        if (item.delta.type === "session_removed") {
+          merged.delete(item.delta.sessionId);
+        } else if (item.delta.session) {
+          merged.set(item.delta.session.id, item.delta.session);
+        }
+      }
+
+      const sorted = Array.from(merged.values()).sort((a, b) =>
+        b.updatedAt.localeCompare(a.updatedAt),
+      );
+      state.sessionsCache = sorted;
+      state.syncedAt = this.now();
+      state.syncVersion++;
+      state.reconnectAttempt = 0;
+      state.syncBuffer = [];
+      state.syncBufferBytes = 0;
+      state.syncingSnapshot = false;
+
+      this.broadcast({
+        event: "endpoint_sessions_sync",
+        data: {
+          endpointId: state.record.id,
+          generation: gen,
+          sessions: sorted,
+        },
+      });
+    } catch (err) {
+      if (!ctrl.signal.aborted) {
+        logger.debug(
+          `Snapshot sync failed for endpoint "${state.record.id}"; reconnecting:`,
+          err,
+        );
+        requestRetry();
+      }
+    }
+  }
+
+  private handleUpstreamGlobalFrame(
+    state: EndpointRuntimeState,
+    gen: number,
+    frame: ParsedSseFrame,
+    requestRetry: () => void,
+  ): void {
+    // Strictly allowlist session_upsert and session_removed (never podium_state).
+    if (frame.event !== "session_upsert" && frame.event !== "session_removed") {
+      return;
+    }
+    const parsed = SessionDeltaSchema.safeParse(parseJsonSafe(frame.data));
+    if (!parsed.success || parsed.data.type !== frame.event) {
+      return;
+    }
+
+    const endpointId = state.record.id;
+    const rewrittenId = rewriteLocalSessionId(
+      endpointId,
+      parsed.data.sessionId,
+    );
+    if (!rewrittenId) {
+      return;
+    }
+
+    let federatedSession: UnifiedSession | undefined;
+    if (frame.event === "session_upsert") {
+      if (!parsed.data.session) {
+        return;
+      }
+      federatedSession = federateSession(state.record, parsed.data.session);
+      if (!federatedSession || federatedSession.id !== rewrittenId) {
+        return;
+      }
+    }
+
+    const delta: SessionDelta = {
+      type: frame.event,
+      sessionId: rewrittenId,
+      ...(federatedSession ? { session: federatedSession } : {}),
+      ...(parsed.data.reason ? { reason: parsed.data.reason } : {}),
+    };
+
+    if (state.generation !== gen) {
+      return;
+    }
+
+    if (state.syncingSnapshot) {
+      const approxBytes = Buffer.byteLength(frame.data, "utf8");
+      if (
+        state.syncBuffer.length >= MAX_SYNC_BUFFER_FRAMES ||
+        state.syncBufferBytes + approxBytes > MAX_SYNC_BUFFER_BYTES
+      ) {
+        logger.warn(
+          `Reconnect sync buffer overflow for endpoint "${endpointId}"; aborting sync and reconnecting`,
+        );
+        state.syncBuffer = [];
+        state.syncBufferBytes = 0;
+        requestRetry();
+        return;
+      }
+      state.syncBuffer.push({ delta, bytes: approxBytes });
+      state.syncBufferBytes += approxBytes;
+      return;
+    }
+
+    // Update live cache and forward delta.
+    if (delta.type === "session_removed") {
+      state.sessionsCache = state.sessionsCache.filter(
+        (s) => s.id !== delta.sessionId,
+      );
+    } else if (delta.session) {
+      const next = state.sessionsCache.filter(
+        (s) => s.id !== delta.session!.id,
+      );
+      next.push(delta.session);
+      next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      state.sessionsCache = next;
+    }
+    state.syncVersion++;
+    state.syncedAt = this.now();
+
+    this.broadcast({
+      event: delta.type,
+      data: delta,
+    });
+  }
+
+  private scheduleReconnect(state: EndpointRuntimeState, gen: number): void {
+    if (
+      this.stopped ||
+      state.generation !== gen ||
+      !state.record.enabled ||
+      this.federatedListeners.size === 0
+    ) {
+      return;
+    }
+    if (state.reconnectTimer) {
+      return;
+    }
+    const attempt = state.reconnectAttempt++;
+    const delay = Math.min(
+      RECONNECT_BACKOFF_MAX_MS,
+      this.reconnectBackoffBaseMs * Math.pow(2, Math.min(attempt, 5)),
+    );
+    state.reconnectTimer = setTimeout(() => {
+      state.reconnectTimer = undefined;
+      if (
+        !this.stopped &&
+        state.generation === gen &&
+        state.record.enabled &&
+        this.federatedListeners.size > 0
+      ) {
+        this.startEndpointUpstream(state);
+      }
+    }, delay);
+    state.reconnectTimer.unref?.();
+  }
+}

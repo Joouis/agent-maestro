@@ -26,6 +26,7 @@ import {
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
+  isRemoteSession,
   normalizeSessionTitle,
 } from "../types";
 import { BrandIcon } from "./BrandIcon";
@@ -46,6 +47,9 @@ interface TranscriptPaneProps {
   globalConnectionState: ConnectionState;
   podiumSettings: PodiumSettings | null;
   resolvedTheme?: ResolvedTheme;
+  hasRemoteEndpoints?: boolean;
+  streamError?: { code: string; message: string } | null;
+  onRetryStream?: () => void;
   onStartNewChat?: () => void;
   onRestoreOptimisticToDraft?: () => void;
   onBackMobile: () => void;
@@ -114,6 +118,9 @@ export function TranscriptPane({
   globalConnectionState,
   podiumSettings,
   resolvedTheme = "light",
+  hasRemoteEndpoints = false,
+  streamError = null,
+  onRetryStream,
   onStartNewChat,
   onRestoreOptimisticToDraft,
   onBackMobile,
@@ -632,6 +639,20 @@ export function TranscriptPane({
             <span className="shrink-0 font-medium uppercase tracking-wide text-slate-600 dark:text-slate-300">
               {formatAgentSourceBadge(session.agentId, session.source)}
             </span>
+            {hasRemoteEndpoints && (
+              <span
+                data-testid="transcript-endpoint-badge"
+                className={`max-w-[120px] shrink-0 truncate rounded-md border px-1.5 py-0.2 text-[10px] font-medium ${
+                  isRemoteSession(session)
+                    ? "border-sky-200/80 bg-sky-50 text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
+                    : "border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                }`}
+              >
+                {isRemoteSession(session)
+                  ? (session.endpointName ?? "Remote")
+                  : "Local"}
+              </span>
+            )}
             {session.cwd && (
               <>
                 <span aria-hidden="true" className="shrink-0 opacity-40">
@@ -739,6 +760,28 @@ export function TranscriptPane({
           </div>
         </div>
       </header>
+
+      {streamError && (
+        <div
+          role="alert"
+          data-testid="peer-stream-error-banner"
+          className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 md:px-6 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-200"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 break-words">{streamError.message}</span>
+          </div>
+          {onRetryStream && (
+            <button
+              type="button"
+              onClick={onRetryStream}
+              className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900 transition hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:hover:bg-amber-900/60"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
 
       {forkError && (
         <div

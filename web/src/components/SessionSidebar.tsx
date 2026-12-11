@@ -8,6 +8,7 @@ import {
   Pencil,
   RefreshCw,
   Search,
+  Server,
   Settings2,
   SquarePen,
   Terminal,
@@ -25,9 +26,12 @@ import {
   type AgentId,
   type AgentInfo,
   type ConnectionState,
+  type EndpointPublicView,
   MAX_SESSION_TITLE_LENGTH,
   type PodiumSettings,
   type UnifiedSession,
+  getSessionEndpointId,
+  isRemoteSession,
   normalizeSessionTitle,
 } from "../types";
 import { BrandIcon } from "./BrandIcon";
@@ -36,6 +40,9 @@ import { hasDoctorWarnings } from "./DoctorModal";
 interface SessionSidebarProps {
   sessions: UnifiedSession[];
   agents: AgentInfo[];
+  endpoints?: EndpointPublicView[];
+  selectedEndpointFilter?: string;
+  onSelectEndpointFilter?: (endpointId: string) => void;
   selectedSessionId: string | null;
   isCreatingChat?: boolean;
   selectedAgent?: AgentId | "all";
@@ -57,6 +64,7 @@ interface SessionSidebarProps {
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
   onOpenRemoteApprovalModal: () => void;
   onOpenDoctorModal: () => void;
+  onOpenEndpointsModal?: () => void;
   onCycleTheme: () => void;
 }
 
@@ -98,6 +106,9 @@ function shortWorkspace(cwd: string): string {
 export function SessionSidebar({
   sessions,
   agents,
+  endpoints = [],
+  selectedEndpointFilter: controlledEndpointFilter,
+  onSelectEndpointFilter,
   selectedSessionId,
   isCreatingChat = false,
   selectedAgent: controlledSelectedAgent,
@@ -116,18 +127,30 @@ export function SessionSidebar({
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
   onOpenDoctorModal,
+  onOpenEndpointsModal,
   onCycleTheme,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState("");
   const [uncontrolledSelectedAgent, setUncontrolledSelectedAgent] = useState<
     AgentId | "all"
   >("all");
+  const [uncontrolledEndpointFilter, setUncontrolledEndpointFilter] =
+    useState<string>("all");
   const selectedAgent = controlledSelectedAgent ?? uncontrolledSelectedAgent;
   const setSelectedAgent = (next: AgentId | "all") => {
     if (onSelectAgentFilter) {
       onSelectAgentFilter(next);
     } else {
       setUncontrolledSelectedAgent(next);
+    }
+  };
+  const selectedEndpointFilter =
+    controlledEndpointFilter ?? uncontrolledEndpointFilter;
+  const setSelectedEndpointFilter = (next: string) => {
+    if (onSelectEndpointFilter) {
+      onSelectEndpointFilter(next);
+    } else {
+      setUncontrolledEndpointFilter(next);
     }
   };
   const [awayError, setAwayError] = useState<string | null>(null);
@@ -201,20 +224,55 @@ export function SessionSidebar({
     }
   }, [presentAgents, selectedAgent, onSelectAgentFilter]);
 
+  // Inspect LOCAL agents & LOCAL sessions only so remote Claude sessions never
+  // surface local-only Away Mode / Claude Hook header controls.
   const claudeInstalled = useMemo(() => {
     const claudeAgent = agents.find((a) => a.id === "claude");
     return Boolean(
       claudeAgent?.installed ||
       claudeAgent?.storageReadable ||
-      sessions.some((s) => s.agentId === "claude"),
+      sessions.some((s) => !isRemoteSession(s) && s.agentId === "claude"),
     );
   }, [agents, sessions]);
+
+  const enabledEndpoints = useMemo(
+    () => endpoints.filter((ep) => ep.enabled),
+    [endpoints],
+  );
+  const degradedEndpoints = useMemo(
+    () =>
+      enabledEndpoints.filter(
+        (ep) => ep.status !== "connected" && ep.status !== "connecting",
+      ),
+    [enabledEndpoints],
+  );
+  const hasRemoteEndpoints = endpoints.length > 0;
+
+  useEffect(() => {
+    if (
+      selectedEndpointFilter !== "all" &&
+      selectedEndpointFilter !== "local" &&
+      !enabledEndpoints.some((ep) => ep.id === selectedEndpointFilter)
+    ) {
+      if (onSelectEndpointFilter) {
+        onSelectEndpointFilter("all");
+      } else {
+        setUncontrolledEndpointFilter("all");
+      }
+    }
+  }, [enabledEndpoints, selectedEndpointFilter, onSelectEndpointFilter]);
 
   const filtered = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
     return sessions.filter((s) => {
       if (selectedAgent !== "all" && s.agentId !== selectedAgent) {
         return false;
+      }
+      if (selectedEndpointFilter !== "all") {
+        const epId = getSessionEndpointId(s);
+        if (epId !== selectedEndpointFilter) {
+          return false;
+        }
       }
       if (!trimmed) {
         return true;
@@ -225,11 +283,12 @@ export function SessionSidebar({
         s.cwd.toLowerCase().includes(trimmed) ||
         s.source.toLowerCase().includes(trimmed) ||
         s.agentId.toLowerCase().includes(trimmed) ||
+        (s.endpointName?.toLowerCase().includes(trimmed) ?? false) ||
         meta.label.toLowerCase().includes(trimmed) ||
         meta.searchAliases.some((alias) => alias.includes(trimmed))
       );
     });
-  }, [sessions, query, selectedAgent]);
+  }, [sessions, query, selectedAgent, selectedEndpointFilter]);
 
   useEffect(() => {
     if (!editingSessionId) {
@@ -513,6 +572,76 @@ export function SessionSidebar({
           </button>
         </div>
 
+        {enabledEndpoints.length > 0 && (
+          <div
+            role="group"
+            aria-label="Filter by machine"
+            data-testid="endpoint-filter-strip"
+            className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={selectedEndpointFilter === "all"}
+              onClick={() => setSelectedEndpointFilter("all")}
+              className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                selectedEndpointFilter === "all"
+                  ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                  : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              }`}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              aria-pressed={selectedEndpointFilter === "local"}
+              onClick={() => setSelectedEndpointFilter("local")}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                selectedEndpointFilter === "local"
+                  ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                  : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+              />
+              <span>Local</span>
+            </button>
+            {enabledEndpoints.map((ep) => {
+              const active = selectedEndpointFilter === ep.id;
+              const dotClass =
+                ep.status === "connected"
+                  ? "bg-emerald-500"
+                  : ep.status === "connecting"
+                    ? "bg-amber-500 motion-safe:animate-pulse"
+                    : ep.status === "auth_error" ||
+                        ep.status === "secret_locked" ||
+                        ep.status === "node_mismatch"
+                      ? "bg-red-500"
+                      : "bg-amber-500";
+              return (
+                <button
+                  key={ep.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setSelectedEndpointFilter(ep.id)}
+                  className={`inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                    active
+                      ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                      : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}
+                  />
+                  <span className="truncate">{ep.name}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {presentAgents.length >= 2 && (
           <div
             role="group"
@@ -554,6 +683,39 @@ export function SessionSidebar({
       </div>
 
       <div className="flex-1 overflow-y-auto p-2">
+        {degradedEndpoints.length > 0 && (
+          <div
+            role="status"
+            data-testid="endpoint-degraded-banner"
+            className="mb-2 flex items-start justify-between gap-2 rounded-xl border border-amber-200/90 bg-amber-50/90 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+          >
+            <div className="flex min-w-0 items-start gap-1.5">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="min-w-0">
+                <p className="font-medium leading-snug">
+                  {degradedEndpoints.length === 1
+                    ? `${degradedEndpoints[0].name} unavailable`
+                    : `${degradedEndpoints.length} endpoints unavailable`}
+                </p>
+                {degradedEndpoints[0]?.lastError && (
+                  <p className="mt-0.5 line-clamp-2 text-[10.5px] opacity-90">
+                    {degradedEndpoints[0].lastError}
+                  </p>
+                )}
+              </div>
+            </div>
+            {onOpenEndpointsModal && (
+              <button
+                type="button"
+                onClick={onOpenEndpointsModal}
+                className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-amber-900 transition hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:hover:bg-amber-900/60"
+              >
+                Manage
+              </button>
+            )}
+          </div>
+        )}
+
         {warnings.length > 0 && sessions.length === 0 && (
           <div className="mb-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
             {warnings.map((w, idx) => (
@@ -567,17 +729,24 @@ export function SessionSidebar({
             <Terminal className="mb-2 h-6 w-6 opacity-40" />
             <p className="font-medium text-slate-700 dark:text-slate-300">
               {loading
-                ? "Scanning local sessions..."
-                : query.trim() || selectedAgent !== "all"
+                ? hasRemoteEndpoints
+                  ? "Scanning sessions..."
+                  : "Scanning local sessions..."
+                : query.trim() ||
+                    selectedAgent !== "all" ||
+                    selectedEndpointFilter !== "all"
                   ? "No matching sessions"
                   : "No sessions discovered yet"}
             </p>
-            {!loading && !query.trim() && selectedAgent === "all" && (
-              <p className="mt-1 leading-relaxed">
-                Start a conversation in Codex, Claude Code, Copilot, or
-                Antigravity — it will appear here automatically.
-              </p>
-            )}
+            {!loading &&
+              !query.trim() &&
+              selectedAgent === "all" &&
+              selectedEndpointFilter === "all" && (
+                <p className="mt-1 leading-relaxed">
+                  Start a conversation in Codex, Claude Code, Copilot, or
+                  Antigravity — it will appear here automatically.
+                </p>
+              )}
           </div>
         ) : (
           <ul className="space-y-1">
@@ -748,6 +917,17 @@ export function SessionSidebar({
                                 session.source,
                               )}
                             </span>
+                            {hasRemoteEndpoints &&
+                              isRemoteSession(session) &&
+                              session.endpointName && (
+                                <span
+                                  data-testid="session-endpoint-badge"
+                                  title={`Machine: ${session.endpointName}`}
+                                  className="max-w-[96px] shrink-0 truncate rounded-md border border-sky-200/80 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
+                                >
+                                  {session.endpointName}
+                                </span>
+                              )}
                             {session.cwd && (
                               <span
                                 title={session.cwd}
@@ -792,7 +972,7 @@ export function SessionSidebar({
         )}
       </div>
 
-      <footer className="flex shrink-0 items-center justify-between border-t border-slate-200/80 px-3 py-2 dark:border-slate-800/80">
+      <footer className="flex shrink-0 items-center justify-between gap-1 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800/80">
         <button
           type="button"
           data-doctor-trigger=""
@@ -807,13 +987,13 @@ export function SessionSidebar({
               ? "Environment Doctor (warnings detected)"
               : "Environment Doctor"
           }
-          className="inline-flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+          className="inline-flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
         >
-          <span className="flex items-center gap-1.5">
+          <span className="flex min-w-0 items-center gap-1.5">
             <Activity className="h-3.5 w-3.5 shrink-0" />
-            <span>Environment Doctor</span>
+            <span className="truncate">Environment Doctor</span>
           </span>
-          <span className="flex items-center gap-1.5 text-[10.5px]">
+          <span className="flex shrink-0 items-center gap-1 text-[10.5px]">
             {doctorHasWarnings ? (
               <>
                 <span
@@ -832,6 +1012,30 @@ export function SessionSidebar({
             ) : null}
           </span>
         </button>
+
+        {onOpenEndpointsModal && (
+          <button
+            type="button"
+            data-endpoints-trigger=""
+            onClick={onOpenEndpointsModal}
+            title="Manage remote Agent Maestro endpoints"
+            aria-label="Manage remote Agent Maestro endpoints"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+          >
+            <Server className="h-3.5 w-3.5 shrink-0" />
+            <span>Endpoints</span>
+            {degradedEndpoints.length > 0 ? (
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-amber-500"
+              />
+            ) : enabledEndpoints.length > 0 ? (
+              <span className="rounded bg-slate-100 px-1 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                {enabledEndpoints.length}
+              </span>
+            ) : null}
+          </button>
+        )}
       </footer>
     </aside>
   );

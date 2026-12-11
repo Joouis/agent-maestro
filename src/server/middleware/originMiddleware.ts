@@ -1,7 +1,9 @@
 import type { Context, Next } from "hono";
 import { cors } from "hono/cors";
 
+import { constantTimeEqual } from "../../utils/crypto";
 import { logger } from "../../utils/logger";
+import { type ApiKeys, readAdminCredentials } from "./authMiddleware";
 
 export function isOriginAllowed(origin: string, allowlist: string[]): boolean {
   return allowlist.includes("*") || allowlist.includes(origin);
@@ -96,12 +98,12 @@ function isOriginTrustedOrAllowed(
   return isTrustedSameOriginUrl(origin) || isOriginAllowed(origin, allowlist);
 }
 
-/**
- * Validates both the real `Host` header (which browser JS cannot spoof) and any
- * `X-Forwarded-Host` header against trusted local/tunnel hosts or the explicit
- * CORS allowlist, blocking DNS rebinding even on `Origin`-less same-origin GETs.
- */
-export function isRequestHostTrusted(c: Context, allowlist: string[]): boolean {
+function getRequestHostParts(c: Context): {
+  urlProto?: string;
+  proto?: string;
+  rawHost?: string;
+  forwardedHost?: string;
+} {
   let urlProto: string | undefined;
   let urlHost: string | undefined;
   try {
@@ -122,6 +124,31 @@ export function isRequestHostTrusted(c: Context, allowlist: string[]): boolean {
   const forwardedHost = normalizeHeaderValue(
     c.req.header("x-forwarded-host"),
   )?.toLowerCase();
+
+  return { urlProto, proto, rawHost, forwardedHost };
+}
+
+function isForwardedHostAbsentOrTrusted(
+  c: Context,
+  allowlist: string[],
+): boolean {
+  const { proto, forwardedHost } = getRequestHostParts(c);
+  if (!forwardedHost) {
+    return true;
+  }
+  if (!proto) {
+    return false;
+  }
+  return isOriginTrustedOrAllowed(`${proto}://${forwardedHost}`, allowlist);
+}
+
+/**
+ * Validates both the real `Host` header (which browser JS cannot spoof) and any
+ * `X-Forwarded-Host` header against trusted local/tunnel hosts or the explicit
+ * CORS allowlist, blocking DNS rebinding even on `Origin`-less same-origin GETs.
+ */
+export function isRequestHostTrusted(c: Context, allowlist: string[]): boolean {
+  const { urlProto, proto, rawHost, forwardedHost } = getRequestHostParts(c);
 
   if (!proto || !rawHost) {
     return false;
@@ -147,6 +174,52 @@ export function isRequestHostTrusted(c: Context, allowlist: string[]): boolean {
   return true;
 }
 
+export type NonBrowserAdminHostResult = "allow" | "unauthorized" | "reject";
+
+function evaluateNonBrowserAdminHostAccess(
+  c: Context,
+  allowlist: string[],
+  getApiKeys?: () => ApiKeys,
+): NonBrowserAdminHostResult {
+  if (!getApiKeys) {
+    return "reject";
+  }
+  if (!c.req.path.startsWith("/api/v1/")) {
+    return "reject";
+  }
+  if (!isForwardedHostAbsentOrTrusted(c, allowlist)) {
+    return "reject";
+  }
+  // Never bypass Host checks for browser requests carrying Origin, Cookie, or Sec-Fetch-* headers.
+  if (
+    c.req.header("origin") !== undefined ||
+    c.req.header("cookie") !== undefined ||
+    c.req.header("sec-fetch-mode") !== undefined ||
+    c.req.header("sec-fetch-site") !== undefined ||
+    c.req.header("sec-fetch-dest") !== undefined
+  ) {
+    return "reject";
+  }
+
+  const keys = getApiKeys();
+  if (keys.admin.status !== "set" || keys.admin.value.length === 0) {
+    return "reject";
+  }
+  const adminKeyValue = keys.admin.value;
+
+  const provided = readAdminCredentials((name) => c.req.header(name));
+  const nonEmpty = provided.filter(
+    (value): value is string => value !== undefined && value.length > 0,
+  );
+  if (nonEmpty.length === 0) {
+    return "reject";
+  }
+  if (nonEmpty.some((value) => constantTimeEqual(value, adminKeyValue))) {
+    return "allow";
+  }
+  return "unauthorized";
+}
+
 export function isSameOrigin(origin: string, c: Context): boolean {
   const requestOrigin = getRequestOrigin(c);
   if (requestOrigin === undefined) {
@@ -169,6 +242,7 @@ export function isSameOrigin(origin: string, c: Context): boolean {
 export function createOriginGuardMiddleware(
   getAllowlist: () => string[],
   exemptPaths: string[],
+  options?: { getApiKeys?: () => ApiKeys },
 ): (c: Context, next: Next) => Promise<Response | void> {
   return async (c: Context, next: Next) => {
     if (exemptPaths.includes(c.req.path)) {
@@ -177,10 +251,26 @@ export function createOriginGuardMiddleware(
 
     const allowlist = getAllowlist();
     if (isHostGuardedPath(c.req.path) && !isRequestHostTrusted(c, allowlist)) {
-      logger.warn(
-        `Rejected request to ${c.req.path} with untrusted Host: ${c.req.header("host") ?? "unknown"}`,
+      const adminBypass = evaluateNonBrowserAdminHostAccess(
+        c,
+        allowlist,
+        options?.getApiKeys,
       );
-      return c.json({ message: "Host not allowed" }, 403);
+      if (adminBypass === "unauthorized") {
+        logger.warn(
+          `Rejected non-browser Admin API request to ${c.req.path} with invalid key on non-loopback Host: ${c.req.header("host") ?? "unknown"}`,
+        );
+        return c.json({ message: "Invalid or missing Admin API Key" }, 401);
+      }
+      if (adminBypass !== "allow") {
+        logger.warn(
+          `Rejected request to ${c.req.path} with untrusted Host: ${c.req.header("host") ?? "unknown"}`,
+        );
+        return c.json(
+          { message: "Host not allowed", code: "host_not_allowed" },
+          403,
+        );
+      }
     }
 
     const origin = c.req.header("origin");

@@ -3,10 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ApiError,
+  createEndpoint,
   createSession,
+  deleteEndpoint,
   fetchAgentConfigOptions,
   fetchAgents,
   fetchAuthStatus,
+  fetchEndpoints,
   fetchPodiumSettings,
   fetchPodiumWorkspaces,
   fetchSession,
@@ -24,35 +27,53 @@ import {
   renameSession,
   respondToInteraction,
   sendSessionMessage,
+  testCandidateEndpoint,
+  testSavedEndpoint,
   uninstallClaudeHook,
+  updateEndpoint,
   updatePodiumSettings,
   updateSessionConfig,
 } from "./api";
 import { DoctorModal } from "./components/DoctorModal";
+import { EndpointsModal } from "./components/EndpointsModal";
 import { LoginScreen } from "./components/LoginScreen";
-import { NewChatPane, type RestoredDraftState } from "./components/NewChatPane";
+import {
+  NewChatPane,
+  type RestoredDraftState,
+  purgeEndpointDraftStorage,
+} from "./components/NewChatPane";
 import { RemoteApprovalModal } from "./components/RemoteApprovalModal";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { useTheme } from "./theme";
-import type {
-  AgentId,
-  AgentInfo,
-  AuthStatus,
-  ConnectionState,
-  CreateSessionInput,
-  InteractionReply,
-  InteractionResolution,
-  PendingInteraction,
-  PodiumSettings,
-  PodiumWorkspacesResponse,
-  SendMessageMode,
-  SessionConfig,
-  SessionConfigOptions,
-  SessionDelta,
-  UnifiedEvent,
-  UnifiedSession,
-  UpdateSessionConfigInput,
+import {
+  type AgentId,
+  type AgentInfo,
+  type AuthStatus,
+  type ConnectionState,
+  type CreateEndpointInput,
+  type CreateSessionInput,
+  type EndpointPublicView,
+  type EndpointRemovedEvent,
+  type EndpointSessionsSyncEvent,
+  type EndpointStatus,
+  type EndpointStatusEvent,
+  type InteractionReply,
+  type InteractionResolution,
+  type PeerStreamErrorEvent,
+  type PendingInteraction,
+  type PodiumNodeInfo,
+  type PodiumSettings,
+  type PodiumWorkspacesResponse,
+  type SendMessageMode,
+  type SessionConfig,
+  type SessionConfigOptions,
+  type SessionDelta,
+  type UnifiedEvent,
+  type UnifiedSession,
+  type UpdateEndpointInput,
+  type UpdateSessionConfigInput,
+  getSessionEndpointId,
 } from "./types";
 
 const BANNER_DISMISSED_KEY = "podium.keylessBannerDismissed";
@@ -60,10 +81,30 @@ const AGENT_CONFIG_CACHE_TTL_MS = 60_000;
 
 interface OptimisticUserMessage {
   sessionId: string;
+  endpointId?: string;
   text: string;
   agentId: AgentId;
   cwd: string;
   config?: SessionConfig;
+}
+
+function getEndpointIdFromSessionId(sessionId: string | null): string {
+  if (!sessionId || !sessionId.startsWith("ep:")) {
+    return "local";
+  }
+  const second = sessionId.indexOf(":", 3);
+  return second > 3 ? sessionId.slice(3, second) : "local";
+}
+
+function isEndpointStatusDegraded(status: EndpointStatus | undefined): boolean {
+  return (
+    status === "disabled" ||
+    status === "auth_error" ||
+    status === "secret_locked" ||
+    status === "unreachable" ||
+    status === "node_mismatch" ||
+    status === "auth_required_unconfirmed"
+  );
 }
 
 function readSelectedSessionFromUrl(): string | null {
@@ -117,6 +158,25 @@ export function App() {
   const { theme, resolvedTheme, cycleTheme } = useTheme();
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [agentsByEndpoint, setAgentsByEndpoint] = useState<
+    Record<string, AgentInfo[]>
+  >({});
+  const [localNode, setLocalNode] = useState<PodiumNodeInfo | null>(null);
+  const [endpoints, setEndpoints] = useState<EndpointPublicView[]>([]);
+  const [federationAllowed, setFederationAllowed] = useState(true);
+  const [selectedEndpointFilter, setSelectedEndpointFilter] =
+    useState<string>("all");
+  const [newChatEndpointId, setNewChatEndpointId] = useState<string>("local");
+  const [remoteAgentsError, setRemoteAgentsError] = useState<string | null>(
+    null,
+  );
+  const [endpointsModalOpen, setEndpointsModalOpen] = useState(false);
+  const [peerStreamError, setPeerStreamError] = useState<{
+    sessionId: string;
+    code: string;
+    message: string;
+  } | null>(null);
+  const [streamRetryNonce, setStreamRetryNonce] = useState(0);
   const [sessions, setSessions] = useState<UnifiedSession[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
@@ -175,18 +235,27 @@ export function App() {
   });
 
   const highestSeqRef = useRef(0);
+  const prevStreamSessionIdRef = useRef<string | null>(null);
   const envRefreshEpochRef = useRef(0);
   const sessionTitleVersionRef = useRef<Map<string, number>>(new Map());
   const sessionConfigVersionRef = useRef<Map<string, number>>(new Map());
+  const inFlightTitleRenamesRef = useRef<Set<string>>(new Set());
+  const inFlightConfigUpdatesRef = useRef<Set<string>>(new Set());
   const configFetchEpochRef = useRef(0);
   const draftNavEpochRef = useRef(0);
   const workspaceFetchEpochRef = useRef(0);
   const agentConfigCacheRef = useRef<
-    Partial<
-      Record<AgentId, { options: SessionConfigOptions; fetchedAt: number }>
-    >
+    Record<string, { options: SessionConfigOptions; fetchedAt: number }>
   >({});
-  const agentConfigEpochRef = useRef<Partial<Record<AgentId, number>>>({});
+  const agentConfigEpochRef = useRef<Record<string, number>>({});
+  const endpointsRef = useRef<EndpointPublicView[]>(endpoints);
+  endpointsRef.current = endpoints;
+  const newChatEndpointIdRef = useRef<string>(newChatEndpointId);
+  newChatEndpointIdRef.current = newChatEndpointId;
+  const deletedEndpointsRef = useRef<Set<string>>(new Set());
+  const endpointListMutationVersionRef = useRef(0);
+  const endpointSessionsSyncVersionRef = useRef<Map<string, number>>(new Map());
+  const remoteAgentsEpochRef = useRef<Record<string, number>>({});
   const removedSessionReasonsRef = useRef<
     Map<string, { reason?: string; removedAt: number }>
   >(new Map());
@@ -245,24 +314,125 @@ export function App() {
   const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
   selectedSessionIdRef.current = selectedSessionId;
 
-  const loadWorkspaces = useCallback(async () => {
-    const epoch = ++workspaceFetchEpochRef.current;
-    setWorkspacesLoading(true);
-    try {
-      const res = await fetchPodiumWorkspaces();
-      if (workspaceFetchEpochRef.current === epoch) {
-        setWorkspaces(res);
+  const loadWorkspaces = useCallback(
+    async (endpointId = "local") => {
+      const epoch = ++workspaceFetchEpochRef.current;
+      setWorkspacesLoading(true);
+      setWorkspaces(null);
+      try {
+        const res = await fetchPodiumWorkspaces(
+          endpointId !== "local" ? { endpointId } : undefined,
+        );
+        if (workspaceFetchEpochRef.current === epoch) {
+          setWorkspaces(res);
+        }
+      } catch (err) {
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        }
+      } finally {
+        if (workspaceFetchEpochRef.current === epoch) {
+          setWorkspacesLoading(false);
+        }
       }
-    } catch (err) {
-      if (isAuthOrOriginError(err)) {
-        void checkAuth();
+    },
+    [checkAuth],
+  );
+
+  const loadRemoteAgents = useCallback(
+    async (endpointId: string, refresh = false) => {
+      if (!endpointId || endpointId === "local") {
+        setRemoteAgentsError(null);
+        return;
       }
-    } finally {
-      if (workspaceFetchEpochRef.current === epoch) {
-        setWorkspacesLoading(false);
+      const nextEpoch = (remoteAgentsEpochRef.current[endpointId] ?? 0) + 1;
+      remoteAgentsEpochRef.current[endpointId] = nextEpoch;
+      setRemoteAgentsError(null);
+      try {
+        const list = await fetchAgents({ endpointId, refresh });
+        if (remoteAgentsEpochRef.current[endpointId] === nextEpoch) {
+          setAgentsByEndpoint((prev) => ({ ...prev, [endpointId]: list }));
+          setRemoteAgentsError(null);
+        }
+      } catch (err) {
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        }
+        if (remoteAgentsEpochRef.current[endpointId] === nextEpoch) {
+          setRemoteAgentsError(
+            err instanceof Error
+              ? err.message
+              : "Failed to load agents from remote endpoint",
+          );
+        }
+        throw err;
       }
-    }
-  }, [checkAuth]);
+    },
+    [checkAuth],
+  );
+
+  const clearDisabledEndpointSelections = useCallback(
+    (endpointId: string) => {
+      if (!endpointId || endpointId === "local") {
+        return;
+      }
+      setSessions((prev) =>
+        prev.filter((s) => getSessionEndpointId(s) !== endpointId),
+      );
+      setSelectedEndpointFilter((prev) => (prev === endpointId ? "all" : prev));
+      setNewChatEndpointId((prev) => {
+        if (prev === endpointId) {
+          setAgentConfigOptions({});
+          setAgentConfigLoading(null);
+          setRemoteAgentsError(null);
+          void loadWorkspaces("local");
+          return "local";
+        }
+        return prev;
+      });
+      setOptimisticUserMessage((prev) =>
+        prev &&
+        (prev.endpointId === endpointId ||
+          getEndpointIdFromSessionId(prev.sessionId) === endpointId)
+          ? null
+          : prev,
+      );
+      if (
+        getEndpointIdFromSessionId(selectedSessionIdRef.current) === endpointId
+      ) {
+        selectedSessionIdRef.current = null;
+        setSelectedSessionId(null);
+        writeSelectedSessionToUrl(null);
+        setPeerStreamError(null);
+      }
+    },
+    [loadWorkspaces],
+  );
+
+  const purgeEndpointState = useCallback(
+    (endpointId: string) => {
+      if (!endpointId || endpointId === "local") {
+        return;
+      }
+      deletedEndpointsRef.current.add(endpointId);
+      purgeEndpointDraftStorage(endpointId);
+      for (const key of Object.keys(agentConfigCacheRef.current)) {
+        if (key.startsWith(`${endpointId}:`)) {
+          delete agentConfigCacheRef.current[key];
+        }
+      }
+      setAgentsByEndpoint((prev) => {
+        if (!(endpointId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[endpointId];
+        return next;
+      });
+      clearDisabledEndpointSelections(endpointId);
+    },
+    [clearDisabledEndpointSelections],
+  );
 
   const handleDeadSelectedSession = useCallback(
     (sessionId: string, reason?: string) => {
@@ -282,40 +452,51 @@ export function App() {
 
       const pendingOpt = optimisticUserMessageRef.current;
       if (pendingOpt && pendingOpt.sessionId === sessionId) {
+        const targetEp =
+          pendingOpt.endpointId ?? getEndpointIdFromSessionId(sessionId);
         setOptimisticUserMessage(null);
+        // Never restore draft onto an endpoint that was deleted or disabled.
+        if (
+          targetEp !== "local" &&
+          !endpointsRef.current.some((ep) => ep.id === targetEp && ep.enabled)
+        ) {
+          return;
+        }
         draftNavEpochRef.current += 1;
+        setNewChatEndpointId(targetEp);
         setIsCreatingChat(true);
         setRestoredDraft({
           id: restoredDraftSeqRef.current++,
+          endpointId: targetEp,
           agentId: pendingOpt.agentId,
           cwd: pendingOpt.cwd,
           text: pendingOpt.text,
           config: pendingOpt.config,
           error: reason || "Session failed to start before writing history",
         });
-        void loadWorkspaces();
+        void loadWorkspaces(targetEp);
       }
     },
     [loadWorkspaces],
   );
 
   const requestAgentConfigOptions = useCallback(
-    (agentId: AgentId) => {
-      const cached = agentConfigCacheRef.current[agentId];
+    (agentId: AgentId, endpointId = "local") => {
+      const cacheKey = `${endpointId}:${agentId}`;
+      const cached = agentConfigCacheRef.current[cacheKey];
       if (cached && Date.now() - cached.fetchedAt < AGENT_CONFIG_CACHE_TTL_MS) {
-        setAgentConfigOptions((prev) =>
-          prev[agentId] === cached.options
-            ? prev
-            : { ...prev, [agentId]: cached.options },
-        );
+        if (newChatEndpointIdRef.current === endpointId) {
+          setAgentConfigOptions((prev) =>
+            prev[agentId] === cached.options
+              ? prev
+              : { ...prev, [agentId]: cached.options },
+          );
+        }
         return;
       }
-      const nextEpoch = (agentConfigEpochRef.current[agentId] ?? 0) + 1;
-      agentConfigEpochRef.current[agentId] = nextEpoch;
-      // Clear expired cached options while refreshing so an untouched draft
-      // does not submit a stale permission mode (e.g. old `workspace-write`)
-      // before the refreshed server config arrives.
-      if (cached) {
+      const nextEpoch = (agentConfigEpochRef.current[cacheKey] ?? 0) + 1;
+      agentConfigEpochRef.current[cacheKey] = nextEpoch;
+      if (cached && newChatEndpointIdRef.current === endpointId) {
         setAgentConfigOptions((prev) => {
           if (!(agentId in prev)) {
             return prev;
@@ -325,17 +506,24 @@ export function App() {
           return next;
         });
       }
-      setAgentConfigLoading(agentId);
-      void fetchAgentConfigOptions(agentId)
+      if (newChatEndpointIdRef.current === endpointId) {
+        setAgentConfigLoading(agentId);
+      }
+      void fetchAgentConfigOptions(
+        agentId,
+        endpointId !== "local" ? { endpointId } : undefined,
+      )
         .then((opts) => {
-          if (agentConfigEpochRef.current[agentId] !== nextEpoch) {
+          if (agentConfigEpochRef.current[cacheKey] !== nextEpoch) {
             return;
           }
-          agentConfigCacheRef.current[agentId] = {
+          agentConfigCacheRef.current[cacheKey] = {
             options: opts,
             fetchedAt: Date.now(),
           };
-          setAgentConfigOptions((prev) => ({ ...prev, [agentId]: opts }));
+          if (newChatEndpointIdRef.current === endpointId) {
+            setAgentConfigOptions((prev) => ({ ...prev, [agentId]: opts }));
+          }
         })
         .catch((err) => {
           if (isAuthOrOriginError(err)) {
@@ -343,7 +531,10 @@ export function App() {
           }
         })
         .finally(() => {
-          if (agentConfigEpochRef.current[agentId] === nextEpoch) {
+          if (
+            agentConfigEpochRef.current[cacheKey] === nextEpoch &&
+            newChatEndpointIdRef.current === endpointId
+          ) {
             setAgentConfigLoading((prev) => (prev === agentId ? null : prev));
           }
         });
@@ -355,13 +546,19 @@ export function App() {
     const epoch = ++envRefreshEpochRef.current;
     const startTitleVersions = new Map(sessionTitleVersionRef.current);
     const startConfigVersions = new Map(sessionConfigVersionRef.current);
+    const startEndpointListVersion = endpointListMutationVersionRef.current;
+    const startEndpointSyncVersions = new Map(
+      endpointSessionsSyncVersionRef.current,
+    );
     setSessionsLoading(true);
     try {
-      const [agentList, sessionList, settings] = await Promise.all([
-        fetchAgents(),
-        fetchSessions(50),
-        fetchPodiumSettings().catch(() => null),
-      ]);
+      const [agentList, sessionList, settings, endpointsResp] =
+        await Promise.all([
+          fetchAgents(),
+          fetchSessions(50),
+          fetchPodiumSettings().catch(() => null),
+          fetchEndpoints().catch(() => null),
+        ]);
       if (envRefreshEpochRef.current !== epoch) {
         return;
       }
@@ -369,15 +566,67 @@ export function App() {
       if (settings) {
         applyPodiumSettings(settings);
       }
+      if (endpointsResp) {
+        setLocalNode(endpointsResp.local);
+        setFederationAllowed(endpointsResp.federationAllowed);
+        // Only overwrite the endpoint list wholesale if no SSE removal/status
+        // or CRUD mutation happened while the initial fetch was in flight.
+        if (
+          endpointListMutationVersionRef.current === startEndpointListVersion
+        ) {
+          const filteredEndpoints = endpointsResp.endpoints.filter(
+            (ep) => !deletedEndpointsRef.current.has(ep.id),
+          );
+          setEndpoints(filteredEndpoints);
+        }
+      }
       // Apply the list snapshot before any per-session lookup, preserving any
-      // newer title, config, or newly-created session delivered by SSE/201,
-      // and excluding sessions removed while fetchSessions was in flight.
+      // newer title, config, newly-created session, or newer per-endpoint SSE
+      // `endpoint_sessions_sync`, and excluding removed/disabled endpoints.
       setSessions((prev) => {
         const prevById = new Map(prev.map((s) => [s.id, s]));
+        const newerSyncedEndpoints = new Set<string>();
+        for (const [
+          epId,
+          currentVer,
+        ] of endpointSessionsSyncVersionRef.current) {
+          if (currentVer > (startEndpointSyncVersions.get(epId) ?? 0)) {
+            newerSyncedEndpoints.add(epId);
+          }
+        }
+        const disabledEndpointIds = new Set(
+          endpointsRef.current.filter((ep) => !ep.enabled).map((ep) => ep.id),
+        );
         const nextList: UnifiedSession[] = [];
         const includedIds = new Set<string>();
+
+        // Keep authoritative sessions for any endpoint that already received a
+        // newer `endpoint_sessions_sync` while `fetchSessions()` was in flight.
+        for (const s of prev) {
+          const epId = getSessionEndpointId(s);
+          if (
+            epId !== "local" &&
+            newerSyncedEndpoints.has(epId) &&
+            !deletedEndpointsRef.current.has(epId) &&
+            !disabledEndpointIds.has(epId) &&
+            !removedSessionReasonsRef.current.has(s.id)
+          ) {
+            nextList.push(s);
+            includedIds.add(s.id);
+          }
+        }
+
         for (const s of sessionList) {
           if (removedSessionReasonsRef.current.has(s.id)) {
+            continue;
+          }
+          const epId = getSessionEndpointId(s);
+          if (
+            epId !== "local" &&
+            (deletedEndpointsRef.current.has(epId) ||
+              disabledEndpointIds.has(epId) ||
+              newerSyncedEndpoints.has(epId))
+          ) {
             continue;
           }
           includedIds.add(s.id);
@@ -404,9 +653,13 @@ export function App() {
         }
         // Keep newly created sessions that have not yet appeared in the stale snapshot.
         for (const createdId of createdSessionIdsRef.current) {
+          const epId = getEndpointIdFromSessionId(createdId);
           if (
             !includedIds.has(createdId) &&
-            !removedSessionReasonsRef.current.has(createdId)
+            !removedSessionReasonsRef.current.has(createdId) &&
+            (epId === "local" ||
+              (!deletedEndpointsRef.current.has(epId) &&
+                !disabledEndpointIds.has(epId)))
           ) {
             const existing = prevById.get(createdId);
             if (existing) {
@@ -502,6 +755,10 @@ export function App() {
           const delta = JSON.parse(raw.data) as SessionDelta;
           if (delta.type === "session_upsert" && delta.session) {
             const incoming = delta.session;
+            const epId = getSessionEndpointId(incoming);
+            if (epId !== "local" && deletedEndpointsRef.current.has(epId)) {
+              return;
+            }
             removedSessionReasonsRef.current.delete(incoming.id);
             const prevSession = sessionsRef.current.find(
               (s) => s.id === incoming.id,
@@ -550,11 +807,203 @@ export function App() {
         }
       };
 
+      const handleEndpointStatus = (raw: MessageEvent) => {
+        try {
+          const ev = JSON.parse(raw.data) as EndpointStatusEvent;
+          if (ev.endpointId === "*" && ev.status === "federation_unavailable") {
+            setFederationAllowed(false);
+            return;
+          }
+          if (deletedEndpointsRef.current.has(ev.endpointId)) {
+            return;
+          }
+          const known = endpointsRef.current.some(
+            (ep) => ep.id === ev.endpointId,
+          );
+          if (!known) {
+            // Endpoint was added or replaced in another tab — fetch and merge
+            // ONLY the missing endpoint so concurrent status updates for other
+            // endpoints are never rolled back.
+            const hydrateEpoch = envRefreshEpochRef.current;
+            const targetId = ev.endpointId;
+            void fetchEndpoints()
+              .then((resp) => {
+                if (
+                  closed ||
+                  envRefreshEpochRef.current !== hydrateEpoch ||
+                  deletedEndpointsRef.current.has(targetId)
+                ) {
+                  return;
+                }
+                const missing = resp.endpoints.find((ep) => ep.id === targetId);
+                if (!missing) {
+                  return;
+                }
+                endpointListMutationVersionRef.current += 1;
+                setLocalNode(resp.local);
+                setFederationAllowed(resp.federationAllowed);
+                setEndpoints((prev) =>
+                  prev.some((ep) => ep.id === targetId)
+                    ? prev
+                    : [...prev, missing],
+                );
+              })
+              .catch(() => undefined);
+            return;
+          }
+          endpointListMutationVersionRef.current += 1;
+          setEndpoints((prev) =>
+            prev.map((ep) =>
+              ep.id === ev.endpointId
+                ? {
+                    ...ep,
+                    enabled: ev.status !== "disabled",
+                    status: ev.status,
+                    lastError: ev.lastError,
+                    lastErrorCode: ev.lastErrorCode,
+                    ...(ev.latencyMs !== undefined
+                      ? { latencyMs: ev.latencyMs }
+                      : {}),
+                    ...(ev.node?.hostname
+                      ? { hostname: ev.node.hostname }
+                      : {}),
+                    ...(ev.node?.version ? { version: ev.node.version } : {}),
+                    ...(ev.node?.platform
+                      ? { platform: ev.node.platform }
+                      : {}),
+                    ...(ev.node?.pathSeparator
+                      ? { pathSeparator: ev.node.pathSeparator }
+                      : {}),
+                    ...(ev.node?.nodeId ? { nodeId: ev.node.nodeId } : {}),
+                  }
+                : ep,
+            ),
+          );
+          if (ev.status === "disabled") {
+            clearDisabledEndpointSelections(ev.endpointId);
+          }
+        } catch {
+          // Ignore malformed endpoint_status payload.
+        }
+      };
+
+      const handleEndpointSessionsSync = (raw: MessageEvent) => {
+        try {
+          const ev = JSON.parse(raw.data) as EndpointSessionsSyncEvent;
+          if (deletedEndpointsRef.current.has(ev.endpointId)) {
+            return;
+          }
+          endpointSessionsSyncVersionRef.current.set(
+            ev.endpointId,
+            (endpointSessionsSyncVersionRef.current.get(ev.endpointId) ?? 0) +
+              1,
+          );
+          setSessions((prev) => {
+            const otherEndpointSessions = prev.filter(
+              (s) => getSessionEndpointId(s) !== ev.endpointId,
+            );
+            const prevForEndpoint = new Map(
+              prev
+                .filter((s) => getSessionEndpointId(s) === ev.endpointId)
+                .map((s) => [s.id, s]),
+            );
+            const syncedList: UnifiedSession[] = [];
+            const includedIds = new Set<string>();
+            for (const s of ev.sessions) {
+              if (removedSessionReasonsRef.current.has(s.id)) {
+                continue;
+              }
+              includedIds.add(s.id);
+              const existing = prevForEndpoint.get(s.id);
+              const keepInFlightTitle =
+                existing !== undefined &&
+                inFlightTitleRenamesRef.current.has(s.id);
+              const keepInFlightConfig =
+                existing !== undefined &&
+                inFlightConfigUpdatesRef.current.has(s.id);
+
+              if (
+                !keepInFlightTitle &&
+                existing &&
+                existing.title !== s.title
+              ) {
+                sessionTitleVersionRef.current.set(
+                  s.id,
+                  (sessionTitleVersionRef.current.get(s.id) ?? 0) + 1,
+                );
+              }
+              if (
+                !keepInFlightConfig &&
+                existing &&
+                (existing.config?.model !== s.config?.model ||
+                  existing.config?.effort !== s.config?.effort ||
+                  existing.config?.permissionMode !== s.config?.permissionMode)
+              ) {
+                sessionConfigVersionRef.current.set(
+                  s.id,
+                  (sessionConfigVersionRef.current.get(s.id) ?? 0) + 1,
+                );
+              }
+
+              if (keepInFlightTitle || keepInFlightConfig) {
+                syncedList.push({
+                  ...s,
+                  ...(keepInFlightTitle ? { title: existing.title } : {}),
+                  ...(keepInFlightConfig ? { config: existing.config } : {}),
+                });
+              } else {
+                syncedList.push(s);
+              }
+            }
+            // Preserve newly created sessions or a deep-linked selected session
+            // outside the peer's top-100 sync snapshot.
+            const selectedId = selectedSessionIdRef.current;
+            for (const [id, existing] of prevForEndpoint.entries()) {
+              if (
+                !includedIds.has(id) &&
+                !removedSessionReasonsRef.current.has(id) &&
+                (id === selectedId || createdSessionIdsRef.current.has(id))
+              ) {
+                syncedList.push(existing);
+              }
+            }
+            return [...otherEndpointSessions, ...syncedList].sort((a, b) =>
+              b.updatedAt.localeCompare(a.updatedAt),
+            );
+          });
+        } catch {
+          // Ignore malformed endpoint_sessions_sync payload.
+        }
+      };
+
+      const handleEndpointRemoved = (raw: MessageEvent) => {
+        try {
+          const ev = JSON.parse(raw.data) as EndpointRemovedEvent;
+          endpointListMutationVersionRef.current += 1;
+          setEndpoints((prev) => prev.filter((ep) => ep.id !== ev.endpointId));
+          purgeEndpointState(ev.endpointId);
+        } catch {
+          // Ignore malformed endpoint_removed payload.
+        }
+      };
+
       source.addEventListener("session_upsert", handleDelta as EventListener);
       source.addEventListener("session_removed", handleDelta as EventListener);
       source.addEventListener(
         "podium_state",
         handlePodiumState as EventListener,
+      );
+      source.addEventListener(
+        "endpoint_status",
+        handleEndpointStatus as EventListener,
+      );
+      source.addEventListener(
+        "endpoint_sessions_sync",
+        handleEndpointSessionsSync as EventListener,
+      );
+      source.addEventListener(
+        "endpoint_removed",
+        handleEndpointRemoved as EventListener,
       );
 
       source.onerror = () => {
@@ -589,6 +1038,8 @@ export function App() {
     checkAuth,
     applyPodiumSettings,
     handleDeadSelectedSession,
+    purgeEndpointState,
+    clearDisabledEndpointSelections,
   ]);
 
   const sessionsRef = useRef<UnifiedSession[]>(sessions);
@@ -635,27 +1086,61 @@ export function App() {
     };
   }, [isAuthorized, selectedSessionId, checkAuth, handleDeadSelectedSession]);
 
+  const selectedSessionEndpointId =
+    getEndpointIdFromSessionId(selectedSessionId);
+  const selectedEndpointStatus =
+    selectedSessionEndpointId !== "local"
+      ? endpoints.find((ep) => ep.id === selectedSessionEndpointId)?.status
+      : undefined;
+  const selectedEndpointDegraded = isEndpointStatusDegraded(
+    selectedEndpointStatus,
+  );
+  const selectedEndpointDegradedRef = useRef(selectedEndpointDegraded);
+  selectedEndpointDegradedRef.current = selectedEndpointDegraded;
+
   // Per-session SSE stream with automatic reconnect from highest received seq.
   useEffect(() => {
     if (!isAuthorized || !selectedSessionId) {
+      prevStreamSessionIdRef.current = null;
       setEvents([]);
       setPendingInteractions([]);
+      setPeerStreamError(null);
       highestSeqRef.current = 0;
       setSessionConn("offline");
+      return;
+    }
+
+    const sessionChanged = prevStreamSessionIdRef.current !== selectedSessionId;
+    if (selectedEndpointDegraded) {
+      if (sessionChanged) {
+        prevStreamSessionIdRef.current = selectedSessionId;
+        setEvents([]);
+        setPendingInteractions([]);
+        highestSeqRef.current = 0;
+      }
+      setSessionConn("offline");
+      setEventsLoading(false);
       return;
     }
 
     let closed = false;
     let source: EventSource | null = null;
     let reconnectTimer: number | undefined;
+    let dropRetryAttempt = 0;
+    let errorRetryAttempt = 0;
+    const isRemote = selectedSessionId.startsWith("ep:");
 
-    setEvents([]);
-    const initialSnapshot = sessionsRef.current.find(
-      (s) => s.id === selectedSessionId,
-    );
-    setPendingInteractions(initialSnapshot?.pendingInteractions ?? []);
-    highestSeqRef.current = 0;
-    setEventsLoading(true);
+    if (sessionChanged) {
+      prevStreamSessionIdRef.current = selectedSessionId;
+      setEvents([]);
+      const initialSnapshot = sessionsRef.current.find(
+        (s) => s.id === selectedSessionId,
+      );
+      setPendingInteractions(initialSnapshot?.pendingInteractions ?? []);
+      highestSeqRef.current = 0;
+      setEventsLoading(true);
+    }
+    setPeerStreamError(null);
     setSessionConn("reconnecting");
 
     const openStream = (afterSeq: number, isReconnect: boolean) => {
@@ -663,6 +1148,8 @@ export function App() {
         return;
       }
       let replayComplete = false;
+      let terminalPeerError = false;
+      let handledPeerError = false;
       if (isReconnect) {
         // Clear stale cards before the fresh stream replays currently pending interactions.
         setPendingInteractions([]);
@@ -674,14 +1161,82 @@ export function App() {
 
       source.onopen = () => {
         if (!closed) {
+          if (!isRemote) {
+            dropRetryAttempt = 0;
+            errorRetryAttempt = 0;
+          }
+          setPeerStreamError(null);
           setSessionConn("connected");
           setEventsLoading(false);
         }
       };
 
+      source.addEventListener("peer_error", (raw: MessageEvent) => {
+        if (closed) {
+          return;
+        }
+        try {
+          const payload = JSON.parse(raw.data) as PeerStreamErrorEvent;
+          handledPeerError = true;
+          source?.close();
+          source = null;
+
+          if (
+            payload.code === "session_not_found" ||
+            payload.code === "endpoint_not_found"
+          ) {
+            terminalPeerError = true;
+            setSessionConn("offline");
+            handleDeadSelectedSession(selectedSessionId, payload.message);
+            return;
+          }
+
+          if (payload.code === "stream_dropped") {
+            if (selectedEndpointDegradedRef.current) {
+              setSessionConn("offline");
+              setPeerStreamError({
+                sessionId: selectedSessionId,
+                code: payload.code,
+                message: payload.message,
+              });
+              return;
+            }
+            const delay = Math.min(
+              15_000,
+              2_000 * Math.pow(2, dropRetryAttempt++),
+            );
+            setSessionConn("reconnecting");
+            setPeerStreamError({
+              sessionId: selectedSessionId,
+              code: payload.code,
+              message: `${payload.message} — reconnecting...`,
+            });
+            reconnectTimer = window.setTimeout(() => {
+              openStream(highestSeqRef.current, true);
+            }, delay);
+            return;
+          }
+
+          // Endpoint-degraded / too_many_streams: pause reconnect spin until
+          // endpoint returns to `connected` or user clicks Retry.
+          terminalPeerError = true;
+          setSessionConn("offline");
+          setEventsLoading(false);
+          setPeerStreamError({
+            sessionId: selectedSessionId,
+            code: payload.code,
+            message: payload.message,
+          });
+        } catch {
+          // Ignore malformed peer_error payload.
+        }
+      });
+
       source.addEventListener("replay_complete", () => {
         if (!closed) {
           replayComplete = true;
+          dropRetryAttempt = 0;
+          errorRetryAttempt = 0;
         }
       });
 
@@ -784,19 +1339,82 @@ export function App() {
       });
 
       source.onerror = () => {
-        if (closed) {
+        if (closed || terminalPeerError || handledPeerError) {
           return;
         }
-        setSessionConn("reconnecting");
+        if (selectedEndpointDegradedRef.current) {
+          setSessionConn("offline");
+          setEventsLoading(false);
+          source?.close();
+          source = null;
+          return;
+        }
         source?.close();
         source = null;
-        reconnectTimer = window.setTimeout(() => {
-          openStream(highestSeqRef.current, true);
-        }, 2000);
+
+        const scheduleRetry = () => {
+          if (
+            closed ||
+            terminalPeerError ||
+            selectedEndpointDegradedRef.current
+          ) {
+            return;
+          }
+          const delay = isRemote
+            ? Math.min(15_000, 2_000 * Math.pow(2, errorRetryAttempt++))
+            : 2_000;
+          setSessionConn("reconnecting");
+          reconnectTimer = window.setTimeout(() => {
+            openStream(highestSeqRef.current, true);
+          }, delay);
+        };
+
+        if (!isRemote) {
+          scheduleRetry();
+          return;
+        }
+
+        // Probe once via JSON GET to classify non-200 SSE rejections (404/403/502/503)
+        // that EventSource masks behind a generic onerror callback.
+        void fetchSession(selectedSessionId)
+          .then(() => {
+            scheduleRetry();
+          })
+          .catch((err) => {
+            if (closed) {
+              return;
+            }
+            if (isAuthOrOriginError(err)) {
+              void checkAuth();
+              return;
+            }
+            if (err instanceof ApiError && err.status === 404) {
+              terminalPeerError = true;
+              setSessionConn("offline");
+              setEventsLoading(false);
+              handleDeadSelectedSession(selectedSessionId, err.message);
+              return;
+            }
+            if (
+              err instanceof ApiError &&
+              (err.status === 403 || err.status === 502 || err.status === 503)
+            ) {
+              terminalPeerError = true;
+              setSessionConn("offline");
+              setEventsLoading(false);
+              setPeerStreamError({
+                sessionId: selectedSessionId,
+                code: err.code ?? "endpoint_unreachable",
+                message: err.message,
+              });
+              return;
+            }
+            scheduleRetry();
+          });
       };
     };
 
-    openStream(0, false);
+    openStream(highestSeqRef.current, !sessionChanged);
 
     return () => {
       closed = true;
@@ -805,7 +1423,28 @@ export function App() {
       }
       source?.close();
     };
-  }, [isAuthorized, selectedSessionId, checkAuth, handleDeadSelectedSession]);
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    selectedEndpointDegraded,
+    streamRetryNonce,
+    checkAuth,
+    handleDeadSelectedSession,
+  ]);
+
+  const handleSelectNewChatEndpoint = useCallback(
+    (endpointId: string) => {
+      setNewChatEndpointId(endpointId);
+      setAgentConfigOptions({});
+      setAgentConfigLoading(null);
+      setRemoteAgentsError(null);
+      void loadWorkspaces(endpointId);
+      if (endpointId !== "local") {
+        void loadRemoteAgents(endpointId).catch(() => undefined);
+      }
+    },
+    [loadWorkspaces, loadRemoteAgents],
+  );
 
   const handleStartNewChat = useCallback(() => {
     // When Draft View is already active, focus the draft textarea without
@@ -818,6 +1457,14 @@ export function App() {
       });
       return;
     }
+    const defaultTarget =
+      selectedEndpointFilter !== "all" &&
+      selectedEndpointFilter !== "local" &&
+      endpointsRef.current.some(
+        (ep) => ep.id === selectedEndpointFilter && ep.enabled,
+      )
+        ? selectedEndpointFilter
+        : "local";
     draftNavEpochRef.current += 1;
     pendingForkRef.current = null;
     selectedSessionIdRef.current = null;
@@ -826,9 +1473,20 @@ export function App() {
     setSessionConfigOptions(null);
     setOptimisticUserMessage(null);
     setRestoredDraft(null);
+    setNewChatEndpointId(defaultTarget);
+    setAgentConfigOptions({});
+    setRemoteAgentsError(null);
     setIsCreatingChat(true);
-    void loadWorkspaces();
-  }, [isCreatingChat, loadWorkspaces]);
+    void loadWorkspaces(defaultTarget);
+    if (defaultTarget !== "local") {
+      void loadRemoteAgents(defaultTarget).catch(() => undefined);
+    }
+  }, [
+    isCreatingChat,
+    selectedEndpointFilter,
+    loadWorkspaces,
+    loadRemoteAgents,
+  ]);
 
   // Optional `Alt + N` shortcut when no modal is open and focus is outside text inputs.
   useEffect(() => {
@@ -848,6 +1506,7 @@ export function App() {
       if (
         doctorModalOpen ||
         remoteModalOpen ||
+        endpointsModalOpen ||
         document.querySelector('[role="dialog"][aria-modal="true"]') !== null
       ) {
         return;
@@ -867,7 +1526,13 @@ export function App() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isAuthorized, doctorModalOpen, remoteModalOpen, handleStartNewChat]);
+  }, [
+    isAuthorized,
+    doctorModalOpen,
+    remoteModalOpen,
+    endpointsModalOpen,
+    handleStartNewChat,
+  ]);
 
   const handleSelectSession = (sessionId: string) => {
     draftNavEpochRef.current += 1;
@@ -920,6 +1585,17 @@ export function App() {
           return;
         }
 
+        const createdEpId = getSessionEndpointId(created);
+        if (
+          createdEpId !== "local" &&
+          (deletedEndpointsRef.current.has(createdEpId) ||
+            !endpointsRef.current.some(
+              (ep) => ep.id === createdEpId && ep.enabled,
+            ))
+        ) {
+          return;
+        }
+
         createdSessionIdsRef.current.add(created.id);
         // Non-destructive insert: keep any newer SSE `session_upsert` if already present.
         setSessions((prev) => {
@@ -937,6 +1613,7 @@ export function App() {
           );
           const nextOpt = {
             sessionId: created.id,
+            endpointId: input.endpointId ?? getSessionEndpointId(created),
             text: input.text,
             agentId: input.agentId,
             cwd: created.cwd || input.cwd,
@@ -965,22 +1642,34 @@ export function App() {
     if (!opt) {
       return;
     }
+    const rawTargetEp = opt.endpointId ?? "local";
+    const targetEp =
+      rawTargetEp === "local" ||
+      endpointsRef.current.some((ep) => ep.id === rawTargetEp && ep.enabled)
+        ? rawTargetEp
+        : "local";
     draftNavEpochRef.current += 1;
     pendingForkRef.current = null;
     selectedSessionIdRef.current = null;
     setSelectedSessionId(null);
     writeSelectedSessionToUrl(null);
     setOptimisticUserMessage(null);
+    setNewChatEndpointId(targetEp);
+    setRemoteAgentsError(null);
     setIsCreatingChat(true);
     setRestoredDraft({
       id: restoredDraftSeqRef.current++,
+      endpointId: targetEp,
       agentId: opt.agentId,
-      cwd: opt.cwd,
+      cwd: targetEp === rawTargetEp ? opt.cwd : "",
       text: opt.text,
-      config: opt.config,
+      config: targetEp === rawTargetEp ? opt.config : undefined,
     });
-    void loadWorkspaces();
-  }, [loadWorkspaces]);
+    void loadWorkspaces(targetEp);
+    if (targetEp !== "local") {
+      void loadRemoteAgents(targetEp).catch(() => undefined);
+    }
+  }, [loadWorkspaces, loadRemoteAgents]);
 
   const handleLogout = async () => {
     envRefreshEpochRef.current += 1;
@@ -992,6 +1681,10 @@ export function App() {
     agentConfigEpochRef.current = {};
     removedSessionReasonsRef.current.clear();
     createdSessionIdsRef.current.clear();
+    deletedEndpointsRef.current.clear();
+    endpointListMutationVersionRef.current += 1;
+    endpointSessionsSyncVersionRef.current.clear();
+    remoteAgentsEpochRef.current = {};
     forkingSessionIdRef.current = null;
     pendingForkRef.current = null;
     await logoutSession().catch(() => undefined);
@@ -999,7 +1692,15 @@ export function App() {
     setPendingComposerDraft(null);
     setDoctorModalOpen(false);
     setRemoteModalOpen(false);
+    setEndpointsModalOpen(false);
     setRemoteModalReturnFocusSelector(undefined);
+    setLocalNode(null);
+    setEndpoints([]);
+    setAgentsByEndpoint({});
+    setSelectedEndpointFilter("all");
+    setNewChatEndpointId("local");
+    setRemoteAgentsError(null);
+    setPeerStreamError(null);
     setIsCreatingChat(false);
     setRestoredDraft(null);
     setOptimisticUserMessage(null);
@@ -1106,6 +1807,16 @@ export function App() {
         const result = await forkSession(sourceSessionId, { clientRequestId });
         const forked = result.session;
         pendingForkRef.current = null;
+        const forkedEpId = getSessionEndpointId(forked);
+        if (
+          forkedEpId !== "local" &&
+          (deletedEndpointsRef.current.has(forkedEpId) ||
+            !endpointsRef.current.some(
+              (ep) => ep.id === forkedEpId && ep.enabled,
+            ))
+        ) {
+          return;
+        }
         createdSessionIdsRef.current.add(forked.id);
         setSessions((prev) =>
           mergeSessionList(prev, {
@@ -1167,6 +1878,7 @@ export function App() {
     async (sessionId: string, title: string) => {
       const startTitleVersion =
         sessionTitleVersionRef.current.get(sessionId) ?? 0;
+      inFlightTitleRenamesRef.current.add(sessionId);
       try {
         const updated = await renameSession(sessionId, title);
         // If an SSE title update (either from this rename or a newer external rename)
@@ -1189,6 +1901,8 @@ export function App() {
       } catch (err) {
         handleControlError(err);
         throw err;
+      } finally {
+        inFlightTitleRenamesRef.current.delete(sessionId);
       }
     },
     [handleControlError],
@@ -1257,6 +1971,7 @@ export function App() {
     async (sessionId: string, patch: UpdateSessionConfigInput) => {
       const startConfigVersion =
         sessionConfigVersionRef.current.get(sessionId) ?? 0;
+      inFlightConfigUpdatesRef.current.add(sessionId);
       try {
         const updated = await updateSessionConfig(sessionId, patch);
         if (
@@ -1280,6 +1995,8 @@ export function App() {
       } catch (err) {
         handleControlError(err);
         throw err;
+      } finally {
+        inFlightConfigUpdatesRef.current.delete(sessionId);
       }
     },
     [handleControlError],
@@ -1355,42 +2072,129 @@ export function App() {
     }
   }, [applyPodiumSettings, handleControlError]);
 
-  const handleRefreshEnvironment = useCallback(async () => {
-    const epoch = ++envRefreshEpochRef.current;
-    const [agentsResult, settingsResult] = await Promise.allSettled([
-      fetchAgents({ refresh: true }),
-      fetchPodiumSettings(),
-    ]);
-
-    // Ignore stale responses if a newer refresh started or the user logged out.
-    if (envRefreshEpochRef.current !== epoch) {
-      return;
-    }
-
-    if (agentsResult.status === "fulfilled") {
-      setAgents(agentsResult.value);
-    }
-    if (settingsResult.status === "fulfilled") {
-      applyPodiumSettings(settingsResult.value);
-    }
-
-    const errors: unknown[] = [];
-    if (agentsResult.status === "rejected") {
-      errors.push(agentsResult.reason);
-    }
-    if (settingsResult.status === "rejected") {
-      errors.push(settingsResult.reason);
-    }
-
-    if (errors.length > 0) {
-      const authError = errors.find((err) => isAuthOrOriginError(err));
-      if (authError) {
-        void checkAuth();
-        throw authError;
+  const handleRefreshEnvironment = useCallback(
+    async (endpointId?: string) => {
+      if (endpointId && endpointId !== "local") {
+        await loadRemoteAgents(endpointId, true);
+        return;
       }
-      throw errors[0];
+      const epoch = ++envRefreshEpochRef.current;
+      const [agentsResult, settingsResult] = await Promise.allSettled([
+        fetchAgents({ refresh: true }),
+        fetchPodiumSettings(),
+      ]);
+
+      // Ignore stale responses if a newer refresh started or the user logged out.
+      if (envRefreshEpochRef.current !== epoch) {
+        return;
+      }
+
+      if (agentsResult.status === "fulfilled") {
+        setAgents(agentsResult.value);
+      }
+      if (settingsResult.status === "fulfilled") {
+        applyPodiumSettings(settingsResult.value);
+      }
+
+      const errors: unknown[] = [];
+      if (agentsResult.status === "rejected") {
+        errors.push(agentsResult.reason);
+      }
+      if (settingsResult.status === "rejected") {
+        errors.push(settingsResult.reason);
+      }
+
+      if (errors.length > 0) {
+        const authError = errors.find((err) => isAuthOrOriginError(err));
+        if (authError) {
+          void checkAuth();
+          throw authError;
+        }
+        throw errors[0];
+      }
+    },
+    [applyPodiumSettings, checkAuth, loadRemoteAgents],
+  );
+
+  const handleCreateEndpoint = useCallback(
+    async (input: CreateEndpointInput) => {
+      const created = await createEndpoint(input);
+      endpointListMutationVersionRef.current += 1;
+      deletedEndpointsRef.current.delete(created.id);
+      setEndpoints((prev) => [
+        ...prev.filter((ep) => ep.id !== created.id),
+        created,
+      ]);
+      void loadInitialData();
+      return created;
+    },
+    [loadInitialData],
+  );
+
+  const handleUpdateEndpoint = useCallback(
+    async (endpointId: string, patch: UpdateEndpointInput) => {
+      const updated = await updateEndpoint(endpointId, patch);
+      endpointListMutationVersionRef.current += 1;
+      if (updated.replacedEndpointId) {
+        purgeEndpointState(updated.replacedEndpointId);
+      }
+      deletedEndpointsRef.current.delete(updated.id);
+      setEndpoints((prev) => {
+        if (!updated.replacedEndpointId) {
+          let replacedInPlace = false;
+          const mapped = prev.map((ep) => {
+            if (ep.id === updated.id) {
+              replacedInPlace = true;
+              return updated;
+            }
+            return ep;
+          });
+          return replacedInPlace ? mapped : [...mapped, updated];
+        }
+        return [
+          ...prev.filter(
+            (ep) =>
+              ep.id !== endpointId &&
+              ep.id !== updated.replacedEndpointId &&
+              ep.id !== updated.id,
+          ),
+          updated,
+        ];
+      });
+      if (!updated.enabled) {
+        clearDisabledEndpointSelections(updated.id);
+      }
+      return updated;
+    },
+    [purgeEndpointState, clearDisabledEndpointSelections],
+  );
+
+  const handleDeleteEndpoint = useCallback(
+    async (endpointId: string) => {
+      const res = await deleteEndpoint(endpointId);
+      endpointListMutationVersionRef.current += 1;
+      setEndpoints((prev) => prev.filter((ep) => ep.id !== endpointId));
+      purgeEndpointState(endpointId);
+      return res;
+    },
+    [purgeEndpointState],
+  );
+
+  const handleTestSavedEndpoint = useCallback(async (endpointId: string) => {
+    const result = await testSavedEndpoint(endpointId);
+    const startVersion = endpointListMutationVersionRef.current;
+    const refreshed = await fetchEndpoints().catch(() => null);
+    if (refreshed && endpointListMutationVersionRef.current === startVersion) {
+      setLocalNode(refreshed.local);
+      setEndpoints(
+        refreshed.endpoints.filter(
+          (ep) => !deletedEndpointsRef.current.has(ep.id),
+        ),
+      );
+      setFederationAllowed(refreshed.federationAllowed);
     }
-  }, [applyPodiumSettings, checkAuth]);
+    return result;
+  }, []);
 
   const dismissBanner = () => {
     setBannerDismissed(true);
@@ -1462,6 +2266,9 @@ export function App() {
           <SessionSidebar
             sessions={sessions}
             agents={agents}
+            endpoints={endpoints}
+            selectedEndpointFilter={selectedEndpointFilter}
+            onSelectEndpointFilter={setSelectedEndpointFilter}
             selectedSessionId={selectedSessionId}
             isCreatingChat={isCreatingChat}
             selectedAgent={selectedSidebarAgent}
@@ -1487,6 +2294,7 @@ export function App() {
               setRemoteModalOpen(true);
             }}
             onOpenDoctorModal={() => setDoctorModalOpen(true)}
+            onOpenEndpointsModal={() => setEndpointsModalOpen(true)}
             onCycleTheme={cycleTheme}
           />
         </div>
@@ -1498,7 +2306,17 @@ export function App() {
         >
           {isCreatingChat ? (
             <NewChatPane
-              agents={agents}
+              agents={
+                newChatEndpointId === "local"
+                  ? agents
+                  : (agentsByEndpoint[newChatEndpointId] ?? [])
+              }
+              endpoints={endpoints}
+              targetEndpointId={newChatEndpointId}
+              remoteAgentsError={
+                newChatEndpointId !== "local" ? remoteAgentsError : null
+              }
+              onSelectTargetEndpoint={handleSelectNewChatEndpoint}
               selectedSidebarAgent={selectedSidebarAgent}
               workspaces={workspaces}
               workspacesLoading={workspacesLoading}
@@ -1536,6 +2354,19 @@ export function App() {
               globalConnectionState={globalConn}
               podiumSettings={podiumSettings}
               resolvedTheme={resolvedTheme}
+              hasRemoteEndpoints={endpoints.length > 0}
+              streamError={
+                peerStreamError?.sessionId === selectedSessionId
+                  ? {
+                      code: peerStreamError.code,
+                      message: peerStreamError.message,
+                    }
+                  : null
+              }
+              onRetryStream={() => {
+                setPeerStreamError(null);
+                setStreamRetryNonce((n) => n + 1);
+              }}
               onStartNewChat={handleStartNewChat}
               onRestoreOptimisticToDraft={handleRestoreOptimisticToDraft}
               onBackMobile={handleBackMobile}
@@ -1571,6 +2402,8 @@ export function App() {
       <DoctorModal
         open={doctorModalOpen}
         agents={agents}
+        endpoints={endpoints}
+        agentsByEndpoint={agentsByEndpoint}
         podiumSettings={podiumSettings}
         onClose={() => setDoctorModalOpen(false)}
         onRefresh={handleRefreshEnvironment}
@@ -1578,6 +2411,19 @@ export function App() {
           setRemoteModalReturnFocusSelector("[data-doctor-trigger]");
           setRemoteModalOpen(true);
         }}
+      />
+
+      <EndpointsModal
+        open={endpointsModalOpen}
+        localNode={localNode}
+        endpoints={endpoints}
+        federationAllowed={federationAllowed}
+        onClose={() => setEndpointsModalOpen(false)}
+        onTestCandidate={testCandidateEndpoint}
+        onTestSaved={handleTestSavedEndpoint}
+        onCreateEndpoint={handleCreateEndpoint}
+        onUpdateEndpoint={handleUpdateEndpoint}
+        onDeleteEndpoint={handleDeleteEndpoint}
       />
 
       <RemoteApprovalModal

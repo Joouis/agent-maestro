@@ -30,15 +30,27 @@ import {
   type PodiumSettings,
   type SessionDelta,
   type SessionStreamEvent,
+  isValidEndpointId,
+  parseFederatedSessionId,
 } from "../../agents/types";
 import { logger } from "../../utils/logger";
+import {
+  EndpointManager,
+  EndpointOperationError,
+  MAX_UNIFIED_SESSIONS,
+} from "../endpoints/endpointManager";
 import { ErrorResponseSchema } from "../schemas/common";
 import {
   AgentIdSchema,
   AgentInfoSchema,
   ClaudePermissionHookPayloadSchema,
+  CreateEndpointRequestSchema,
   CreateSessionRequestSchema,
   CreateSessionResponseSchema,
+  DeleteEndpointResponseSchema,
+  EndpointPublicViewSchema,
+  EndpointTestResponseSchema,
+  EndpointsListResponseSchema,
   ForkSessionRequestSchema,
   ForkSessionResponseSchema,
   InteractionReplyRequestSchema,
@@ -46,20 +58,69 @@ import {
   InterruptTurnResponseSchema,
   PodiumDirectoriesQuerySchema,
   PodiumDirectoriesResponseSchema,
+  PodiumNodeInfoSchema,
   PodiumSettingsSchema,
   PodiumWorkspacesResponseSchema,
   RenameSessionRequestSchema,
   SendMessageRequestSchema,
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
+  TestEndpointRequestSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
+  UpdateEndpointRequestSchema,
   UpdatePodiumSettingsRequestSchema,
   UpdateSessionConfigRequestSchema,
 } from "../schemas/podium";
 
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
 const MAX_RECENT_WORKSPACES = 20;
+const MAX_SSE_QUEUED_BYTES = 4 * 1024 * 1024;
+const MAX_GLOBAL_SSE_QUEUED_BYTES = 32 * 1024 * 1024;
+
+interface ActiveSseTracker {
+  getQueuedBytes: () => number;
+  close: () => void;
+}
+
+const FEDERATION_ERROR_RESPONSES = {
+  400: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Invalid request or peer hop forbidden",
+  },
+  403: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Forbidden",
+  },
+  404: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Not found",
+  },
+  409: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Conflict",
+  },
+  429: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Rate limited or too many streams",
+  },
+  500: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Unexpected internal error",
+  },
+  502: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Remote endpoint error",
+  },
+  503: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Service or endpoint unavailable",
+  },
+  504: {
+    content: { "application/json": { schema: ErrorResponseSchema } },
+    description: "Remote mutation outcome unknown",
+  },
+};
 
 export interface PodiumSettingsController {
   getPodiumSettings(): Promise<PodiumSettings>;
@@ -77,6 +138,11 @@ export interface PodiumRoutesOptions {
   hub?: SessionHub;
   getHub?: () => SessionHub;
   settingsController?: PodiumSettingsController;
+  endpointManager?: EndpointManager;
+  /** Returns whether the incoming request is allowed to access remote peer federation. */
+  checkFederationAccess?: (c: Context) => boolean;
+  /** Registers an active SSE stream closer so ProxyServer can close streams on API key changes. */
+  registerClientSseCloser?: (close: () => void) => () => void;
   keepAliveMs?: number;
   /** Returns currently open local (`file://`) VS Code workspace folders. */
   getWorkspaceFolders?: () => PodiumWorkspaceFolder[];
@@ -90,14 +156,140 @@ export interface PodiumRoutesOptions {
   getHomedir?: () => string;
 }
 
+const getPodiumNodeRoute = createRoute({
+  method: "get",
+  path: "/podium/node",
+  tags: ["Podium"],
+  summary: "Return this Agent Maestro node identity and platform metadata",
+  responses: {
+    200: {
+      content: { "application/json": { schema: PodiumNodeInfoSchema } },
+      description: "Local node metadata",
+    },
+    503: FEDERATION_ERROR_RESPONSES[503],
+  },
+});
+
+const listEndpointsRoute = createRoute({
+  method: "get",
+  path: "/endpoints",
+  tags: ["Podium"],
+  summary: "List local node info and configured remote Agent Maestro endpoints",
+  responses: {
+    200: {
+      content: { "application/json": { schema: EndpointsListResponseSchema } },
+      description: "Local node metadata and remote endpoint views",
+    },
+    400: FEDERATION_ERROR_RESPONSES[400],
+    503: FEDERATION_ERROR_RESPONSES[503],
+  },
+});
+
+const testCandidateEndpointRoute = createRoute({
+  method: "post",
+  path: "/endpoints/test",
+  tags: ["Podium"],
+  summary: "Test connectivity and identity for a candidate remote endpoint",
+  request: {
+    body: {
+      content: { "application/json": { schema: TestEndpointRequestSchema } },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: EndpointTestResponseSchema } },
+      description: "Endpoint connectivity test result",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const testSavedEndpointRoute = createRoute({
+  method: "post",
+  path: "/endpoints/{id}/test",
+  tags: ["Podium"],
+  summary: "Re-test an already saved remote endpoint using its stored API key",
+  request: {
+    params: z.object({ id: z.string().min(1) }),
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: EndpointTestResponseSchema } },
+      description: "Saved endpoint connectivity test result",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const createEndpointRoute = createRoute({
+  method: "post",
+  path: "/endpoints",
+  tags: ["Podium"],
+  summary: "Verify and register a remote Agent Maestro endpoint",
+  request: {
+    body: {
+      content: { "application/json": { schema: CreateEndpointRequestSchema } },
+      required: true,
+    },
+  },
+  responses: {
+    201: {
+      content: { "application/json": { schema: EndpointPublicViewSchema } },
+      description: "Created remote endpoint",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const updateEndpointRoute = createRoute({
+  method: "patch",
+  path: "/endpoints/{id}",
+  tags: ["Podium"],
+  summary: "Update a remote Agent Maestro endpoint",
+  request: {
+    params: z.object({ id: z.string().min(1) }),
+    body: {
+      content: { "application/json": { schema: UpdateEndpointRequestSchema } },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: EndpointPublicViewSchema } },
+      description: "Updated remote endpoint",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const deleteEndpointRoute = createRoute({
+  method: "delete",
+  path: "/endpoints/{id}",
+  tags: ["Podium"],
+  summary: "Remove a remote Agent Maestro endpoint and its stored API key",
+  request: {
+    params: z.object({ id: z.string().min(1) }),
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: DeleteEndpointResponseSchema } },
+      description: "Deleted remote endpoint",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
 const listAgentsRoute = createRoute({
   method: "get",
   path: "/agents",
   tags: ["Podium"],
-  summary: "Probe registered local agent drivers and capabilities",
+  summary:
+    "Probe registered agent drivers and capabilities (local or remote endpoint)",
   request: {
     query: z.object({
       refresh: z.string().optional(),
+      endpointId: z.string().trim().min(1).max(32).optional(),
     }),
   },
   responses: {
@@ -109,6 +301,7 @@ const listAgentsRoute = createRoute({
       },
       description: "Agent probe results",
     },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -122,6 +315,9 @@ const getAgentConfigOptionsRoute = createRoute({
     params: z.object({
       agentId: AgentIdSchema,
     }),
+    query: z.object({
+      endpointId: z.string().trim().min(1).max(32).optional(),
+    }),
   },
   responses: {
     200: {
@@ -132,46 +328,7 @@ const getAgentConfigOptionsRoute = createRoute({
       },
       description: "Available configuration options for the agent",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unsupported operation",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent not found",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session state conflict",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent runtime unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -179,11 +336,13 @@ const listSessionsRoute = createRoute({
   method: "get",
   path: "/sessions",
   tags: ["Podium"],
-  summary: "List discovered sessions across agents",
+  summary: "List discovered sessions across local and enabled remote endpoints",
   request: {
     query: z.object({
       agentId: AgentIdSchema.optional(),
       limit: z.coerce.number().int().min(1).max(500).optional(),
+      endpointId: z.string().trim().min(1).max(32).optional(),
+      scope: z.enum(["local"]).optional(),
     }),
   },
   responses: {
@@ -195,6 +354,7 @@ const listSessionsRoute = createRoute({
       },
       description: "Unified sessions sorted by updatedAt descending",
     },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -222,54 +382,7 @@ const createSessionRoute = createRoute({
       },
       description: "New session created and turn 1 submitted",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Invalid working directory, prompt, or configuration",
-    },
-    403: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Workspace directory outside boundary or untrusted",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent driver not registered",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Idempotency key conflict or uncertain prior dispatch",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent CLI or runtime unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -278,6 +391,11 @@ const getPodiumWorkspacesRoute = createRoute({
   path: "/podium/workspaces",
   tags: ["Podium"],
   summary: "List suggested VS Code and recent session workspaces for New Chat",
+  request: {
+    query: z.object({
+      endpointId: z.string().trim().min(1).max(32).optional(),
+    }),
+  },
   responses: {
     200: {
       content: {
@@ -287,30 +405,7 @@ const getPodiumWorkspacesRoute = createRoute({
       },
       description: "Suggested workspace directories and boundary policy",
     },
-    403: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Forbidden",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Service unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -318,7 +413,7 @@ const getPodiumDirectoriesRoute = createRoute({
   method: "get",
   path: "/podium/directories",
   tags: ["Podium"],
-  summary: "List subdirectories inside an allowed local workspace directory",
+  summary: "List subdirectories inside an allowed workspace directory",
   request: {
     query: PodiumDirectoriesQuerySchema,
   },
@@ -331,38 +426,7 @@ const getPodiumDirectoriesRoute = createRoute({
       },
       description: "Canonical path, optional parent, and subdirectories",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Invalid or non-existent directory path",
-    },
-    403: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Directory outside allowed workspace boundary or unreadable",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Service unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -385,14 +449,7 @@ const getSessionRoute = createRoute({
       },
       description: "Session metadata",
     },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session not found",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -424,56 +481,7 @@ const forkSessionRoute = createRoute({
       },
       description: "Forked session created",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description:
-        "Invalid request body, invalid cwd, or session cannot be forked",
-    },
-    403: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description:
-        "Session workspace is outside allowed workspace boundary or untrusted",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Source session not found",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Idempotency key conflict or uncertain prior fork",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent CLI or runtime unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -504,46 +512,7 @@ const renameSessionRoute = createRoute({
       },
       description: "Updated session metadata",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Invalid title or agent does not support renaming",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session not found",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session is busy or a turn is in progress",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent runtime unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -567,46 +536,7 @@ const getSessionConfigOptionsRoute = createRoute({
       },
       description: "Available configuration options for this session",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unsupported operation",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session not found",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session state conflict",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent runtime unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -637,46 +567,7 @@ const updateSessionConfigRoute = createRoute({
       },
       description: "Updated session metadata",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Invalid configuration value or unsupported option",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session not found",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session is busy or a turn is in progress",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent runtime unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -706,14 +597,7 @@ const getSessionEventsRoute = createRoute({
       },
       description: "Session event list or live SSE stream",
     },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session not found",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -721,7 +605,12 @@ const globalEventsRoute = createRoute({
   method: "get",
   path: "/events",
   tags: ["Podium"],
-  summary: "Global SSE stream for session list updates",
+  summary: "Global SSE stream for session list and endpoint status updates",
+  request: {
+    query: z.object({
+      scope: z.enum(["local"]).optional(),
+    }),
+  },
   responses: {
     200: {
       content: {
@@ -761,46 +650,7 @@ const sendMessageRoute = createRoute({
       },
       description: "Message sent or steered",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Invalid request or unsupported operation",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session not found",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session writer lock held elsewhere or turn state conflict",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent runtime unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -823,46 +673,7 @@ const interruptTurnRoute = createRoute({
       },
       description: "Turn interrupted",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unsupported operation",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session not found",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Turn is not currently running",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent runtime unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -894,46 +705,7 @@ const respondInteractionRoute = createRoute({
       },
       description: "Interaction response delivered",
     },
-    400: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Invalid reply for interaction kind",
-    },
-    404: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Session not found",
-    },
-    409: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Pending interaction not found or already resolved",
-    },
-    500: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Unexpected internal error",
-    },
-    503: {
-      content: {
-        "application/json": {
-          schema: ErrorResponseSchema,
-        },
-      },
-      description: "Agent runtime disconnected or unavailable",
-    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -1118,36 +890,33 @@ function controlErrorStatus(
   }
 }
 
+type PodiumErrorStatus = 400 | 403 | 404 | 409 | 429 | 500 | 502 | 503 | 504;
+
+function toEndpointErrorResponse(error: EndpointOperationError): {
+  status: PodiumErrorStatus;
+  body: { message: string; code?: string; sessionId?: string };
+} {
+  return {
+    status: error.status,
+    body: {
+      message: error.message,
+      code: error.code,
+      ...(error.sessionId ? { sessionId: error.sessionId } : {}),
+    },
+  };
+}
+
 function toControlErrorResponse(
   error: unknown,
   logContext: string,
   fallbackMessage: string,
 ): {
-  status: 400 | 404 | 409 | 500 | 503;
-  body: { message: string; code?: string };
-} {
-  if (error instanceof AgentControlError) {
-    const rawStatus = controlErrorStatus(error.code);
-    return {
-      status: rawStatus === 403 ? 500 : rawStatus,
-      body: { message: error.message, code: error.code },
-    };
-  }
-  logger.error(`${logContext}:`, error);
-  return {
-    status: 500,
-    body: { message: fallbackMessage },
-  };
-}
-
-function toMutationErrorResponse(
-  error: unknown,
-  logContext: string,
-  fallbackMessage: string,
-): {
-  status: 400 | 403 | 404 | 409 | 500 | 503;
+  status: PodiumErrorStatus;
   body: { message: string; code?: string; sessionId?: string };
 } {
+  if (error instanceof EndpointOperationError) {
+    return toEndpointErrorResponse(error);
+  }
   if (error instanceof AgentControlError) {
     return {
       status: controlErrorStatus(error.code),
@@ -1165,26 +934,26 @@ function toMutationErrorResponse(
   };
 }
 
+function toMutationErrorResponse(
+  error: unknown,
+  logContext: string,
+  fallbackMessage: string,
+): {
+  status: PodiumErrorStatus;
+  body: { message: string; code?: string; sessionId?: string };
+} {
+  return toControlErrorResponse(error, logContext, fallbackMessage);
+}
+
 function toDirectoriesErrorResponse(
   error: unknown,
   logContext: string,
   fallbackMessage: string,
 ): {
-  status: 400 | 403 | 500 | 503;
-  body: { message: string; code?: string };
+  status: PodiumErrorStatus;
+  body: { message: string; code?: string; sessionId?: string };
 } {
-  if (error instanceof AgentControlError) {
-    const rawStatus = controlErrorStatus(error.code);
-    return {
-      status: rawStatus === 404 || rawStatus === 409 ? 500 : rawStatus,
-      body: { message: error.message, code: error.code },
-    };
-  }
-  logger.error(`${logContext}:`, error);
-  return {
-    status: 500,
-    body: { message: fallbackMessage },
-  };
+  return toControlErrorResponse(error, logContext, fallbackMessage);
 }
 
 function toWorkspacesErrorResponse(
@@ -1192,21 +961,26 @@ function toWorkspacesErrorResponse(
   logContext: string,
   fallbackMessage: string,
 ): {
-  status: 403 | 500 | 503;
-  body: { message: string; code?: string };
+  status: PodiumErrorStatus;
+  body: { message: string; code?: string; sessionId?: string };
 } {
-  if (error instanceof AgentControlError) {
-    const rawStatus = controlErrorStatus(error.code);
-    return {
-      status: rawStatus === 403 || rawStatus === 503 ? rawStatus : 500,
-      body: { message: error.message, code: error.code },
-    };
+  return toControlErrorResponse(error, logContext, fallbackMessage);
+}
+
+function isPeerScopedRequest(c: Context): boolean {
+  const hop = c.req.header("x-am-peer-hop")?.trim();
+  const scope = c.req.query("scope")?.trim().toLowerCase();
+  return Boolean(hop) || scope === "local";
+}
+
+function isPeerHubSubscriber(c: Context): boolean {
+  const hop = c.req.header("x-am-peer-hop")?.trim();
+  if (!hop) {
+    return false;
   }
-  logger.error(`${logContext}:`, error);
-  return {
-    status: 500,
-    body: { message: fallbackMessage },
-  };
+  return (
+    c.req.header("origin") === undefined && c.req.header("cookie") === undefined
+  );
 }
 
 function formatSseFrame(
@@ -1235,6 +1009,7 @@ function getNodeOutgoingResponse(c: Context):
   | {
       once?: (ev: string, cb: () => void) => void;
       off?: (ev: string, cb: () => void) => void;
+      destroy?: () => void;
     }
   | undefined {
   const env = c.env as
@@ -1242,6 +1017,7 @@ function getNodeOutgoingResponse(c: Context):
         outgoing?: {
           once?: (ev: string, cb: () => void) => void;
           off?: (ev: string, cb: () => void) => void;
+          destroy?: () => void;
         };
       }
     | undefined;
@@ -1282,7 +1058,161 @@ export function registerPodiumRoutes(
   app: OpenAPIHono,
   options: PodiumRoutesOptions,
 ): void {
-  const { keepAliveMs = PODIUM_SSE_KEEPALIVE_MS, settingsController } = options;
+  const {
+    keepAliveMs = PODIUM_SSE_KEEPALIVE_MS,
+    settingsController,
+    endpointManager,
+    checkFederationAccess = () => true,
+    registerClientSseCloser,
+  } = options;
+  const activeSseTrackers = new Set<ActiveSseTracker>();
+
+  const enforceGlobalSseMemoryBudget = () => {
+    let total = 0;
+    for (const tracker of activeSseTrackers) {
+      total += tracker.getQueuedBytes();
+    }
+    while (total > MAX_GLOBAL_SSE_QUEUED_BYTES && activeSseTrackers.size > 0) {
+      let victim: ActiveSseTracker | undefined;
+      let maxBytes = -1;
+      for (const tracker of activeSseTrackers) {
+        const bytes = tracker.getQueuedBytes();
+        if (bytes > maxBytes) {
+          maxBytes = bytes;
+          victim = tracker;
+        }
+      }
+      if (!victim || maxBytes <= 0) {
+        break;
+      }
+      logger.warn(
+        `Closing stalled SSE stream (${maxBytes} bytes queued) to enforce global SSE memory cap`,
+      );
+      activeSseTrackers.delete(victim);
+      total -= maxBytes;
+      victim.close();
+    }
+  };
+
+  const resolveRemoteEndpointParam = (
+    c: Context,
+    rawEndpointId: string | undefined,
+  ):
+    | { scope: "local" }
+    | { scope: "remote"; endpointId: string; manager: EndpointManager } => {
+    if (!rawEndpointId || rawEndpointId === "local") {
+      return { scope: "local" };
+    }
+    if (isPeerScopedRequest(c)) {
+      throw new EndpointOperationError(
+        400,
+        "peer_hop_forbidden",
+        "Remote federation is not permitted on peer-scoped requests",
+      );
+    }
+    if (!checkFederationAccess(c)) {
+      throw new EndpointOperationError(
+        403,
+        "federation_admin_key_required",
+        "Set a local Admin API Key in VS Code before accessing remote endpoints over a tunnel or LAN",
+      );
+    }
+    if (!endpointManager) {
+      throw new EndpointOperationError(
+        503,
+        "endpoints_unavailable",
+        "Multi-endpoint manager is unavailable",
+      );
+    }
+    if (!isValidEndpointId(rawEndpointId)) {
+      throw new EndpointOperationError(
+        404,
+        "endpoint_not_found",
+        "Endpoint not found",
+      );
+    }
+    return {
+      scope: "remote",
+      endpointId: rawEndpointId,
+      manager: endpointManager,
+    };
+  };
+
+  const resolveSessionTarget = (
+    c: Context,
+    rawId: string,
+  ):
+    | { scope: "local"; localSessionId: string }
+    | {
+        scope: "remote";
+        endpointId: string;
+        remoteSessionId: string;
+        manager: EndpointManager;
+      } => {
+    const parsed = parseFederatedSessionId(rawId);
+    if (!parsed) {
+      throw new EndpointOperationError(
+        404,
+        "session_not_found",
+        "Session not found",
+      );
+    }
+    if (parsed.scope === "local") {
+      return parsed;
+    }
+    if (isPeerScopedRequest(c)) {
+      throw new EndpointOperationError(
+        400,
+        "peer_hop_forbidden",
+        "Remote federated session IDs are not permitted on peer-scoped requests",
+      );
+    }
+    if (!checkFederationAccess(c)) {
+      throw new EndpointOperationError(
+        403,
+        "federation_admin_key_required",
+        "Set a local Admin API Key in VS Code before accessing remote sessions over a tunnel or LAN",
+      );
+    }
+    if (!endpointManager) {
+      throw new EndpointOperationError(
+        503,
+        "endpoints_unavailable",
+        "Multi-endpoint manager is unavailable",
+      );
+    }
+    return {
+      scope: "remote",
+      endpointId: parsed.endpointId,
+      remoteSessionId: parsed.remoteSessionId,
+      manager: endpointManager,
+    };
+  };
+
+  const requireEndpointManagementAccess = (c: Context): EndpointManager => {
+    if (isPeerScopedRequest(c)) {
+      throw new EndpointOperationError(
+        400,
+        "peer_hop_forbidden",
+        "Endpoint management is not permitted on peer-scoped requests",
+      );
+    }
+    if (!checkFederationAccess(c)) {
+      throw new EndpointOperationError(
+        403,
+        "federation_admin_key_required",
+        "Set a local Admin API Key in VS Code before managing remote endpoints over a tunnel or LAN",
+      );
+    }
+    if (!endpointManager) {
+      throw new EndpointOperationError(
+        503,
+        "endpoints_unavailable",
+        "Multi-endpoint manager is unavailable",
+      );
+    }
+    return endpointManager;
+  };
   const platform = options.platform ?? process.platform;
   const getHomedir = options.getHomedir ?? os.homedir;
   const getWorkspaceFolders = options.getWorkspaceFolders ?? (() => []);
@@ -1447,18 +1377,167 @@ export function registerPodiumRoutes(
     return resolved;
   };
 
-  app.openapi(listAgentsRoute, async (c) => {
-    const { refresh } = c.req.valid("query");
-    const forceRefresh = refresh === "1" || refresh === "true";
-    const agents = await resolveHub().probeAgents(
-      forceRefresh ? { refresh: true } : undefined,
+  app.openapi(getPodiumNodeRoute, (c) => {
+    if (!endpointManager) {
+      return c.json({ message: "Podium node info unavailable" }, 503);
+    }
+    return c.json(endpointManager.getLocalNodeInfo(), 200);
+  });
+
+  app.openapi(listEndpointsRoute, (c) => {
+    if (isPeerScopedRequest(c)) {
+      return c.json(
+        {
+          message: "Endpoint listing is not permitted on peer-scoped requests",
+          code: "peer_hop_forbidden",
+        },
+        400,
+      );
+    }
+    if (!endpointManager) {
+      return c.json({ message: "Multi-endpoint manager is unavailable" }, 503);
+    }
+    const local = endpointManager.getLocalNodeInfo();
+    if (!checkFederationAccess(c)) {
+      return c.json(
+        {
+          local,
+          endpoints: [],
+          federationAllowed: false,
+          federationReason: "admin_key_required" as const,
+        },
+        200,
+      );
+    }
+    return c.json(
+      {
+        local,
+        endpoints: endpointManager.listPublicEndpoints(),
+        federationAllowed: true,
+      },
+      200,
     );
-    return c.json(agents, 200);
+  });
+
+  app.openapi(testCandidateEndpointRoute, async (c) => {
+    const body = c.req.valid("json");
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      const result = await manager.testCandidateEndpoint(body);
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to test candidate endpoint",
+        "Failed to test endpoint",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(testSavedEndpointRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      const result = await manager.testSavedEndpoint(id);
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to test saved endpoint ${id}`,
+        "Failed to test endpoint",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(createEndpointRoute, async (c) => {
+    const body = c.req.valid("json");
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      const created = await manager.createEndpoint(body);
+      return c.json(created, 201);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to create remote endpoint",
+        "Failed to create endpoint",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(updateEndpointRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const body = c.req.valid("json");
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      const updated = await manager.updateEndpoint(id, body);
+      return c.json(updated, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to update remote endpoint ${id}`,
+        "Failed to update endpoint",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(deleteEndpointRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    try {
+      const manager = requireEndpointManagementAccess(c);
+      const deleted = await manager.deleteEndpoint(id);
+      return c.json(deleted, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to delete remote endpoint ${id}`,
+        "Failed to delete endpoint",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(listAgentsRoute, async (c) => {
+    const { refresh, endpointId } = c.req.valid("query");
+    const forceRefresh = refresh === "1" || refresh === "true";
+    try {
+      const target = resolveRemoteEndpointParam(c, endpointId);
+      if (target.scope === "remote") {
+        const remoteAgents = await target.manager.proxyListAgents(
+          target.endpointId,
+          forceRefresh,
+        );
+        return c.json(remoteAgents, 200);
+      }
+      const agents = await resolveHub().probeAgents(
+        forceRefresh ? { refresh: true } : undefined,
+      );
+      return c.json(agents, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to list agents${endpointId ? ` for endpoint ${endpointId}` : ""}`,
+        "Failed to list agents",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 
   app.openapi(getAgentConfigOptionsRoute, async (c) => {
     const { agentId } = c.req.valid("param");
+    const { endpointId } = c.req.valid("query");
     try {
+      const target = resolveRemoteEndpointParam(c, endpointId);
+      if (target.scope === "remote") {
+        const remoteOptions = await target.manager.proxyGetAgentConfigOptions(
+          target.endpointId,
+          agentId,
+        );
+        return c.json(remoteOptions, 200);
+      }
       const options = await resolveHub().getAgentConfigOptions(agentId);
       return c.json(options, 200);
     } catch (error) {
@@ -1472,9 +1551,61 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(listSessionsRoute, async (c) => {
-    const { agentId, limit } = c.req.valid("query");
-    const sessions = await resolveHub().listSessions({ agentId, limit });
-    return c.json(sessions, 200);
+    const { agentId, limit, endpointId } = c.req.valid("query");
+    try {
+      if (endpointId !== undefined) {
+        const target = resolveRemoteEndpointParam(c, endpointId);
+        if (target.scope === "remote") {
+          const remoteSessions =
+            await target.manager.listRemoteEndpointSessions(target.endpointId, {
+              agentId,
+              limit,
+            });
+          return c.json(remoteSessions, 200);
+        }
+        const localOnly = await resolveHub().listSessions({ agentId, limit });
+        return c.json(localOnly, 200);
+      }
+
+      const effectiveLimit = limit ?? 50;
+      const localSessions = await resolveHub().listSessions({
+        agentId,
+        limit: effectiveLimit,
+      });
+      // Unified default degrades gracefully to local-only for peer-scoped
+      // requests or when keyless primary is accessed over a non-loopback tunnel.
+      if (
+        !endpointManager ||
+        isPeerScopedRequest(c) ||
+        !checkFederationAccess(c)
+      ) {
+        return c.json(localSessions, 200);
+      }
+
+      const remoteSessions =
+        await endpointManager.listAllRemoteSessionsNonBlocking({
+          agentId,
+          limit: effectiveLimit,
+        });
+      if (remoteSessions.length === 0) {
+        return c.json(localSessions, 200);
+      }
+      const mergedLimit =
+        limit !== undefined
+          ? Math.min(limit, MAX_UNIFIED_SESSIONS)
+          : MAX_UNIFIED_SESSIONS;
+      const merged = [...localSessions, ...remoteSessions]
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, mergedLimit);
+      return c.json(merged, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to list sessions${endpointId ? ` for endpoint ${endpointId}` : ""}`,
+        "Failed to list sessions",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 
   const authorizeWorkspaceCwd = async (
@@ -1523,6 +1654,24 @@ export function registerPodiumRoutes(
     const body = c.req.valid("json");
     const hub = resolveHub();
     try {
+      const target = resolveRemoteEndpointParam(c, body.endpointId);
+      if (target.scope === "remote") {
+        // Remote endpoint validates cwd against its own OS & workspace boundary.
+        const remoteResult = await target.manager.proxyCreateSession(
+          target.endpointId,
+          {
+            agentId: body.agentId,
+            cwd: body.cwd,
+            text: body.text,
+            ...(body.clientRequestId
+              ? { clientRequestId: body.clientRequestId }
+              : {}),
+            ...(body.config ? { config: body.config } : {}),
+          },
+        );
+        return c.json(remoteResult, 201);
+      }
+
       const { canonicalCwd, cwdIdentity: authorizedCwdIdentity } =
         await authorizeWorkspaceCwd(hub, body.cwd);
 
@@ -1553,7 +1702,16 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(getPodiumWorkspacesRoute, async (c) => {
+    const { endpointId } = c.req.valid("query");
     try {
+      const target = resolveRemoteEndpointParam(c, endpointId);
+      if (target.scope === "remote") {
+        const remoteWorkspaces = await target.manager.proxyGetWorkspaces(
+          target.endpointId,
+        );
+        return c.json(remoteWorkspaces, 200);
+      }
+
       const hub = resolveHub();
       const allowOutsideWorkspaceAccess = getAllowOutsideWorkspaceAccess();
       const vscodeWorkspaces = await resolveCanonicalVscodeWorkspaces();
@@ -1591,8 +1749,19 @@ export function registerPodiumRoutes(
   });
 
   app.openapi(getPodiumDirectoriesRoute, async (c) => {
-    const { path: rawPath, showHidden } = c.req.valid("query");
+    const { path: rawPath, showHidden, endpointId } = c.req.valid("query");
     try {
+      const target = resolveRemoteEndpointParam(c, endpointId);
+      if (target.scope === "remote") {
+        // Skip local cwdValidation so Windows/macOS/Linux remote paths are
+        // validated by the owning remote host's own platform.
+        const remoteListing = await target.manager.proxyGetDirectories(
+          target.endpointId,
+          { path: rawPath, showHidden },
+        );
+        return c.json(remoteListing, 200);
+      }
+
       const allowOutside = getAllowOutsideWorkspaceAccess();
       const vscodeWorkspaces = await resolveCanonicalVscodeWorkspaces();
       const allowedRoots = vscodeWorkspaces.map((w) => w.path);
@@ -1633,11 +1802,28 @@ export function registerPodiumRoutes(
 
   app.openapi(getSessionRoute, async (c) => {
     const { id } = c.req.valid("param");
-    const session = await resolveHub().getSession(id);
-    if (!session) {
-      return c.json({ message: "Session not found" }, 404);
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const remoteSession = await target.manager.proxyGetSession(
+          target.endpointId,
+          target.remoteSessionId,
+        );
+        return c.json(remoteSession, 200);
+      }
+      const session = await resolveHub().getSession(target.localSessionId);
+      if (!session) {
+        return c.json({ message: "Session not found" }, 404);
+      }
+      return c.json(session, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to get session ${id}`,
+        "Failed to load session",
+      );
+      return c.json(err.body, err.status);
     }
-    return c.json(session, 200);
   });
 
   // Normalize empty/whitespace POST bodies on `/sessions/:id/fork` before
@@ -1768,26 +1954,45 @@ export function registerPodiumRoutes(
     const body = c.req.valid("json") ?? {};
     const hub = resolveHub();
     try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const remoteFork = await target.manager.proxyForkSession(
+          target.endpointId,
+          target.remoteSessionId,
+          {
+            ...(body.title !== undefined ? { title: body.title } : {}),
+            ...(body.clientRequestId !== undefined
+              ? { clientRequestId: body.clientRequestId }
+              : {}),
+          },
+        );
+        return c.json(remoteFork, 201);
+      }
+
       // Check idempotency BEFORE looking up or authorizing the source session
       // so retries still replay (or surface 409 uncertain/conflict) even if the
       // source session was deleted or rotated after the original fork.
       if (body.clientRequestId !== undefined) {
-        const replayed = await hub.tryReplayForkIdempotency(id, {
-          ...(body.title !== undefined ? { title: body.title } : {}),
-          clientRequestId: body.clientRequestId,
-        });
+        const replayed = await hub.tryReplayForkIdempotency(
+          target.localSessionId,
+          {
+            ...(body.title !== undefined ? { title: body.title } : {}),
+            clientRequestId: body.clientRequestId,
+          },
+        );
         if (replayed) {
           return c.json(replayed, 201);
         }
       }
 
-      const sourceSession = await hub.getSession(id);
+      const sourceSession = await hub.getSession(target.localSessionId);
       if (!sourceSession) {
         throw new AgentControlError("session_not_found", "Session not found");
       }
       let rawCwd = sourceSession.cwd?.trim() || "";
       if (!rawCwd) {
-        rawCwd = (await hub.hydrateSessionCwd(id))?.trim() || "";
+        rawCwd =
+          (await hub.hydrateSessionCwd(target.localSessionId))?.trim() || "";
       }
       if (!rawCwd) {
         throw new AgentControlError(
@@ -1801,7 +2006,7 @@ export function registerPodiumRoutes(
         rawCwd,
       );
 
-      const result = await hub.forkSession(id, {
+      const result = await hub.forkSession(target.localSessionId, {
         canonicalCwd,
         cwdIdentity,
         ...(body.title !== undefined ? { title: body.title } : {}),
@@ -1811,7 +2016,7 @@ export function registerPodiumRoutes(
       });
 
       logger.info(
-        `Forked Podium session: source=${id} child=${result.session.id} cwd=${canonicalCwd}`,
+        `Forked Podium session: source=${target.localSessionId} child=${result.session.id} cwd=${canonicalCwd}`,
       );
       return c.json(result, 201);
     } catch (error) {
@@ -1828,7 +2033,19 @@ export function registerPodiumRoutes(
     const { id } = c.req.valid("param");
     const { title } = c.req.valid("json");
     try {
-      const updated = await resolveHub().renameSession(id, title);
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const updated = await target.manager.proxyRenameSession(
+          target.endpointId,
+          target.remoteSessionId,
+          title,
+        );
+        return c.json(updated, 200);
+      }
+      const updated = await resolveHub().renameSession(
+        target.localSessionId,
+        title,
+      );
       return c.json(updated, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -1843,7 +2060,17 @@ export function registerPodiumRoutes(
   app.openapi(getSessionConfigOptionsRoute, async (c) => {
     const { id } = c.req.valid("param");
     try {
-      const options = await resolveHub().getSessionConfigOptions(id);
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const remoteOptions = await target.manager.proxyGetSessionConfigOptions(
+          target.endpointId,
+          target.remoteSessionId,
+        );
+        return c.json(remoteOptions, 200);
+      }
+      const options = await resolveHub().getSessionConfigOptions(
+        target.localSessionId,
+      );
       return c.json(options, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -1859,7 +2086,19 @@ export function registerPodiumRoutes(
     const { id } = c.req.valid("param");
     const patch = c.req.valid("json");
     try {
-      const updated = await resolveHub().updateSessionConfig(id, patch);
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const updated = await target.manager.proxyUpdateSessionConfig(
+          target.endpointId,
+          target.remoteSessionId,
+          patch,
+        );
+        return c.json(updated, 200);
+      }
+      const updated = await resolveHub().updateSessionConfig(
+        target.localSessionId,
+        patch,
+      );
       return c.json(updated, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -1873,6 +2112,11 @@ export function registerPodiumRoutes(
 
   app.openapi(globalEventsRoute, (c) => {
     const hub = resolveHub();
+    const isPeer = isPeerHubSubscriber(c);
+    const peerScoped = isPeerScopedRequest(c);
+    const canFederate =
+      Boolean(endpointManager) && !peerScoped && checkFederationAccess(c);
+
     c.header("Content-Type", "text/event-stream; charset=utf-8");
     c.header("Cache-Control", "no-cache, no-transform");
     c.header("Connection", "keep-alive");
@@ -1880,23 +2124,41 @@ export function registerPodiumRoutes(
 
     return stream(c, async (sseStream) => {
       let closed = false;
+      let queuedBytes = 0;
       let writeChain: Promise<void> = Promise.resolve();
       let unsubscribePodiumState: (() => void) | undefined;
       let unsubscribeGlobal: (() => void) | undefined;
+      let unsubscribeEndpoints: (() => void) | undefined;
+      let unregisterClientCloser: (() => void) | undefined;
       let keepAliveTimer: NodeJS.Timeout | undefined;
       let offDispose: (() => void) | undefined;
       let resolveFinish: (() => void) | undefined;
 
       const outgoing = getNodeOutgoingResponse(c);
+      let evicted = false;
+      const tracker: ActiveSseTracker = {
+        getQueuedBytes: () => queuedBytes,
+        close: () => {
+          evicted = true;
+          done();
+          outgoing?.destroy?.();
+          void sseStream.close().catch(() => undefined);
+        },
+      };
+
       const done = () => {
         if (closed) {
           return;
         }
         closed = true;
+        queuedBytes = 0;
+        activeSseTrackers.delete(tracker);
         if (keepAliveTimer) {
           clearInterval(keepAliveTimer);
           keepAliveTimer = undefined;
         }
+        unregisterClientCloser?.();
+        unregisterClientCloser = undefined;
         offDispose?.();
         offDispose = undefined;
         outgoing?.off?.("close", done);
@@ -1905,6 +2167,8 @@ export function registerPodiumRoutes(
         unsubscribePodiumState = undefined;
         unsubscribeGlobal?.();
         unsubscribeGlobal = undefined;
+        unsubscribeEndpoints?.();
+        unsubscribeEndpoints = undefined;
         resolveFinish?.();
       };
 
@@ -1917,6 +2181,22 @@ export function registerPodiumRoutes(
           done();
           return;
         }
+        const chunkBytes = Buffer.byteLength(chunk, "utf8");
+        if (queuedBytes + chunkBytes > MAX_SSE_QUEUED_BYTES) {
+          logger.warn(
+            "Closing stalled global SSE client after exceeding queued byte limit",
+          );
+          evicted = true;
+          done();
+          outgoing?.destroy?.();
+          void sseStream.close().catch(() => undefined);
+          return;
+        }
+        queuedBytes += chunkBytes;
+        enforceGlobalSseMemoryBudget();
+        if (closed) {
+          return;
+        }
         writeChain = writeChain
           .then(async () => {
             if (closed || sseStream.aborted) {
@@ -1924,6 +2204,7 @@ export function registerPodiumRoutes(
               return;
             }
             await sseStream.write(chunk);
+            queuedBytes = Math.max(0, queuedBytes - chunkBytes);
             if (sseStream.aborted) {
               done();
             }
@@ -1940,6 +2221,8 @@ export function registerPodiumRoutes(
       }
 
       try {
+        activeSseTrackers.add(tracker);
+        unregisterClientCloser = registerClientSseCloser?.(done);
         offDispose = hub.onDispose(done);
         sseStream.onAbort(done);
         // Bind Node ServerResponse `close` (never `incoming.close`, which fires
@@ -1952,24 +2235,58 @@ export function registerPodiumRoutes(
         }, keepAliveMs);
         keepAliveTimer.unref();
 
-        // Register listeners BEFORE calling `enqueue` so an immediate abort
-        // during `enqueue` cannot leak subscriptions registered afterwards.
-        unsubscribePodiumState = hub.subscribePodiumState(
-          (settings: PodiumSettings) => {
-            enqueue(formatSseFrame("podium_state", settings));
-          },
-        );
+        // Peer hub subscribers do NOT subscribe to `podium_state` (saving hook
+        // disk checks on peer hosts and preventing local settings leakage).
+        if (!isPeer) {
+          unsubscribePodiumState = hub.subscribePodiumState(
+            (settings: PodiumSettings) => {
+              enqueue(formatSseFrame("podium_state", settings));
+            },
+          );
+        }
 
-        unsubscribeGlobal = hub.subscribeGlobal((delta: SessionDelta) => {
-          enqueue(formatSseFrame(delta.type, delta));
-        });
+        unsubscribeGlobal = hub.subscribeGlobal(
+          (delta: SessionDelta) => {
+            enqueue(formatSseFrame(delta.type, delta));
+          },
+          { isPeer },
+        );
 
         // Send initial comment so proxies flush response headers immediately.
         enqueue(": connected\n\n");
 
+        // Subscribe authorized federated browser tabs to remote peer fan-out
+        // (emits mandatory initial `endpoint_status` + cached `endpoint_sessions_sync`
+        // BEFORE live deltas). Keyless tunnel tabs and `?scope=local` tabs never
+        // start upstream connections or receive remote snapshots.
+        if (canFederate && endpointManager && !closed) {
+          unsubscribeEndpoints = endpointManager.subscribeFederatedEvents(
+            (frame) => {
+              enqueue(formatSseFrame(frame.event, frame.data));
+            },
+          );
+        } else if (
+          !peerScoped &&
+          !isPeer &&
+          endpointManager &&
+          !checkFederationAccess(c) &&
+          !closed
+        ) {
+          // Signal graceful local-only degradation over keyless non-loopback tunnels.
+          enqueue(
+            formatSseFrame("endpoint_status", {
+              endpointId: "*",
+              status: "federation_unavailable",
+              lastErrorCode: "federation_admin_key_required",
+              lastError:
+                "Set a local Admin API Key to enable multi-endpoint federation over a tunnel or LAN",
+            }),
+          );
+        }
+
         if (c.req.raw.signal.aborted || sseStream.aborted) {
           done();
-        } else if (settingsController && !closed) {
+        } else if (!isPeer && settingsController && !closed) {
           // Push an initial `podium_state` snapshot reflecting post-subscribe
           // `activeClients` so slow startup GET responses cannot race ahead.
           void settingsController
@@ -1988,7 +2305,9 @@ export function registerPodiumRoutes(
         }
 
         await finishPromise;
-        await writeChain;
+        if (!evicted) {
+          await writeChain;
+        }
       } finally {
         done();
       }
@@ -2009,15 +2328,215 @@ export function registerPodiumRoutes(
     const lastEventIdSeq = parseNonNegativeInt(c.req.header("last-event-id"));
     const afterSeq = Math.max(queryAfterSeq ?? 0, lastEventIdSeq);
 
+    let target: ReturnType<typeof resolveSessionTarget>;
+    try {
+      target = resolveSessionTarget(c, id);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to resolve session ${id}`,
+        "Failed to resolve session",
+      );
+      return c.json(err.body, err.status);
+    }
+
+    if (target.scope === "remote") {
+      if (!wantsSse) {
+        try {
+          const remoteEvents =
+            await target.manager.proxyGetSessionEventsSnapshot(
+              target.endpointId,
+              target.remoteSessionId,
+              afterSeq,
+            );
+          return c.json(remoteEvents, 200);
+        } catch (error) {
+          const err = toControlErrorResponse(
+            error,
+            `Failed to load remote events for session ${id}`,
+            "Failed to load session events",
+          );
+          return c.json(err.body, err.status);
+        }
+      }
+
+      let prepared: Awaited<
+        ReturnType<EndpointManager["prepareRemoteSessionStream"]>
+      >;
+      try {
+        prepared = await target.manager.prepareRemoteSessionStream(
+          target.endpointId,
+          target.remoteSessionId,
+        );
+      } catch (error) {
+        if (
+          error instanceof EndpointOperationError &&
+          error.code === "too_many_streams" &&
+          accept.includes("text/event-stream")
+        ) {
+          // Browser `EventSource` hides non-200 HTTP statuses; emit the
+          // normative `peer_error` frame on an immediate-close SSE response
+          // while preserving `429` JSON for non-EventSource API clients.
+          c.header("Content-Type", "text/event-stream; charset=utf-8");
+          c.header("Cache-Control", "no-cache, no-transform");
+          c.header("Connection", "close");
+          c.header("X-Accel-Buffering", "no");
+          return stream(c, async (sseStream) => {
+            await sseStream.write(
+              formatSseFrame("peer_error", {
+                sessionId: id,
+                endpointId: target.endpointId,
+                code: "too_many_streams",
+                message: error.message,
+              }),
+            );
+          }) as never;
+        }
+        const err = toControlErrorResponse(
+          error,
+          `Failed to open remote SSE stream for session ${id}`,
+          "Failed to open session stream",
+        );
+        return c.json(err.body, err.status);
+      }
+
+      c.header("Content-Type", "text/event-stream; charset=utf-8");
+      c.header("Cache-Control", "no-cache, no-transform");
+      c.header("Connection", "keep-alive");
+      c.header("X-Accel-Buffering", "no");
+
+      return stream(c, async (sseStream) => {
+        let closed = false;
+        let queuedBytes = 0;
+        let writeChain: Promise<void> = Promise.resolve();
+        let keepAliveTimer: NodeJS.Timeout | undefined;
+        let offDispose: (() => void) | undefined;
+        let unregisterClientCloser: (() => void) | undefined;
+        const streamAbort = new AbortController();
+
+        const outgoing = getNodeOutgoingResponse(c);
+        let evicted = false;
+        const tracker: ActiveSseTracker = {
+          getQueuedBytes: () => queuedBytes,
+          close: () => {
+            evicted = true;
+            done();
+            outgoing?.destroy?.();
+            void sseStream.close().catch(() => undefined);
+          },
+        };
+
+        const done = () => {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          queuedBytes = 0;
+          activeSseTrackers.delete(tracker);
+          if (keepAliveTimer) {
+            clearInterval(keepAliveTimer);
+            keepAliveTimer = undefined;
+          }
+          unregisterClientCloser?.();
+          unregisterClientCloser = undefined;
+          offDispose?.();
+          offDispose = undefined;
+          outgoing?.off?.("close", done);
+          c.req.raw.signal.removeEventListener("abort", done);
+          streamAbort.abort();
+        };
+
+        const enqueue = (chunk: string) => {
+          if (closed || sseStream.aborted) {
+            done();
+            return;
+          }
+          const chunkBytes = Buffer.byteLength(chunk, "utf8");
+          if (queuedBytes + chunkBytes > MAX_SSE_QUEUED_BYTES) {
+            logger.warn(
+              `Closing stalled remote session SSE client for ${id} after exceeding queued byte limit`,
+            );
+            evicted = true;
+            done();
+            outgoing?.destroy?.();
+            void sseStream.close().catch(() => undefined);
+            return;
+          }
+          queuedBytes += chunkBytes;
+          enforceGlobalSseMemoryBudget();
+          if (closed) {
+            return;
+          }
+          writeChain = writeChain
+            .then(async () => {
+              if (closed || sseStream.aborted) {
+                done();
+                return;
+              }
+              await sseStream.write(chunk);
+              queuedBytes = Math.max(0, queuedBytes - chunkBytes);
+              if (sseStream.aborted) {
+                done();
+              }
+            })
+            .catch((error) => {
+              logger.debug(`Remote session SSE write failed for ${id}:`, error);
+              done();
+            });
+        };
+
+        if (c.req.raw.signal.aborted || sseStream.aborted) {
+          done();
+          prepared.release();
+          return;
+        }
+
+        try {
+          activeSseTrackers.add(tracker);
+          unregisterClientCloser = registerClientSseCloser?.(done);
+          offDispose = hub.onDispose(done);
+          sseStream.onAbort(done);
+          outgoing?.once?.("close", done);
+          c.req.raw.signal.addEventListener("abort", done, { once: true });
+
+          keepAliveTimer = setInterval(() => {
+            enqueue(": keep-alive\n\n");
+          }, keepAliveMs);
+          keepAliveTimer.unref();
+
+          enqueue(": connected\n\n");
+
+          await target.manager.runRemoteSessionStream({
+            prepared,
+            remoteSessionId: target.remoteSessionId,
+            afterSeq,
+            signal: streamAbort.signal,
+            emitFrame: (eventName, data, frameId) => {
+              enqueue(formatSseFrame(eventName, data, frameId));
+            },
+          });
+
+          if (!evicted) {
+            await writeChain;
+          }
+        } finally {
+          done();
+          prepared.release();
+        }
+      }) as never;
+    }
+
+    const localId = target.localSessionId;
+
     if (!wantsSse) {
-      const events = await hub.getEvents(id, afterSeq);
+      const events = await hub.getEvents(localId, afterSeq);
       if (events === undefined) {
         return c.json({ message: "Session not found" }, 404);
       }
       return c.json(events, 200);
     }
 
-    const session = await hub.getSession(id);
+    const session = await hub.getSession(localId);
     if (!session) {
       return c.json({ message: "Session not found" }, 404);
     }
@@ -2029,25 +2548,42 @@ export function registerPodiumRoutes(
 
     return stream(c, async (sseStream) => {
       let closed = false;
+      let queuedBytes = 0;
       let highestSentSeq = afterSeq;
       let buffering = true;
       const liveBuffer: SessionStreamEvent[] = [];
       let writeChain: Promise<void> = Promise.resolve();
       let unsubscribeSession: (() => void) | undefined;
+      let unregisterClientCloser: (() => void) | undefined;
       let keepAliveTimer: NodeJS.Timeout | undefined;
       let offDispose: (() => void) | undefined;
       let resolveFinish: (() => void) | undefined;
 
       const outgoing = getNodeOutgoingResponse(c);
+      let evicted = false;
+      const tracker: ActiveSseTracker = {
+        getQueuedBytes: () => queuedBytes,
+        close: () => {
+          evicted = true;
+          done();
+          outgoing?.destroy?.();
+          void sseStream.close().catch(() => undefined);
+        },
+      };
+
       const done = () => {
         if (closed) {
           return;
         }
         closed = true;
+        queuedBytes = 0;
+        activeSseTrackers.delete(tracker);
         if (keepAliveTimer) {
           clearInterval(keepAliveTimer);
           keepAliveTimer = undefined;
         }
+        unregisterClientCloser?.();
+        unregisterClientCloser = undefined;
         offDispose?.();
         offDispose = undefined;
         outgoing?.off?.("close", done);
@@ -2066,6 +2602,22 @@ export function registerPodiumRoutes(
           done();
           return;
         }
+        const chunkBytes = Buffer.byteLength(chunk, "utf8");
+        if (queuedBytes + chunkBytes > MAX_SSE_QUEUED_BYTES) {
+          logger.warn(
+            `Closing stalled session SSE client for ${localId} after exceeding queued byte limit`,
+          );
+          evicted = true;
+          done();
+          outgoing?.destroy?.();
+          void sseStream.close().catch(() => undefined);
+          return;
+        }
+        queuedBytes += chunkBytes;
+        enforceGlobalSseMemoryBudget();
+        if (closed) {
+          return;
+        }
         writeChain = writeChain
           .then(async () => {
             if (closed || sseStream.aborted) {
@@ -2073,12 +2625,16 @@ export function registerPodiumRoutes(
               return;
             }
             await sseStream.write(chunk);
+            queuedBytes = Math.max(0, queuedBytes - chunkBytes);
             if (sseStream.aborted) {
               done();
             }
           })
           .catch((error) => {
-            logger.debug(`Session SSE stream write failed for ${id}:`, error);
+            logger.debug(
+              `Session SSE stream write failed for ${localId}:`,
+              error,
+            );
             done();
           });
       };
@@ -2086,7 +2642,7 @@ export function registerPodiumRoutes(
       const emitStreamEvent = (item: SessionStreamEvent) => {
         if (item.kind === "reset") {
           highestSentSeq = 0;
-          enqueue(formatSseFrame("reset", { sessionId: id }));
+          enqueue(formatSseFrame("reset", { sessionId: localId }));
           return;
         }
         if (item.kind === "interaction_request") {
@@ -2112,9 +2668,11 @@ export function registerPodiumRoutes(
       }
 
       try {
+        activeSseTrackers.add(tracker);
+        unregisterClientCloser = registerClientSseCloser?.(done);
         // Subscribe before reading the snapshot so live appends during the async
         // snapshot read are buffered and replayed in order without gaps.
-        unsubscribeSession = hub.subscribeSession(id, (item) => {
+        unsubscribeSession = hub.subscribeSession(localId, (item) => {
           if (buffering) {
             liveBuffer.push(item);
           } else {
@@ -2146,7 +2704,7 @@ export function registerPodiumRoutes(
 
         enqueue(": connected\n\n");
 
-        const initialEvents = (await hub.getEvents(id, afterSeq)) ?? [];
+        const initialEvents = (await hub.getEvents(localId, afterSeq)) ?? [];
         for (const ev of initialEvents) {
           if (closed) {
             break;
@@ -2158,7 +2716,7 @@ export function registerPodiumRoutes(
         }
 
         // Replay any currently pending interactions without advancing `highestSentSeq`.
-        const initialPending = hub.getPendingInteractions(id);
+        const initialPending = hub.getPendingInteractions(localId);
         const replayedPendingIds = new Set<string>();
         for (const interaction of initialPending) {
           if (closed) {
@@ -2171,7 +2729,7 @@ export function registerPodiumRoutes(
         if (!closed) {
           enqueue(
             formatSseFrame("replay_complete", {
-              sessionId: id,
+              sessionId: localId,
               headSeq: highestSentSeq,
             }),
           );
@@ -2193,7 +2751,9 @@ export function registerPodiumRoutes(
         liveBuffer.length = 0;
 
         await finishPromise;
-        await writeChain;
+        if (!evicted) {
+          await writeChain;
+        }
       } finally {
         done();
       }
@@ -2204,7 +2764,19 @@ export function registerPodiumRoutes(
     const { id } = c.req.valid("param");
     const body = c.req.valid("json");
     try {
-      const result = await resolveHub().sendMessage(id, body);
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxySendMessage(
+          target.endpointId,
+          target.remoteSessionId,
+          body,
+        );
+        return c.json(result, 200);
+      }
+      const result = await resolveHub().sendMessage(
+        target.localSessionId,
+        body,
+      );
       return c.json(result, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -2219,7 +2791,15 @@ export function registerPodiumRoutes(
   app.openapi(interruptTurnRoute, async (c) => {
     const { id } = c.req.valid("param");
     try {
-      await resolveHub().interruptTurn(id);
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyInterruptTurn(
+          target.endpointId,
+          target.remoteSessionId,
+        );
+        return c.json(result, 200);
+      }
+      await resolveHub().interruptTurn(target.localSessionId);
       return c.json({ interrupted: true }, 200);
     } catch (error) {
       const err = toControlErrorResponse(
@@ -2235,7 +2815,21 @@ export function registerPodiumRoutes(
     const { id, requestId } = c.req.valid("param");
     const body = c.req.valid("json");
     try {
-      await resolveHub().respondInteraction(id, requestId, body);
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyReplyInteraction(
+          target.endpointId,
+          target.remoteSessionId,
+          requestId,
+          body,
+        );
+        return c.json(result, 200);
+      }
+      await resolveHub().respondInteraction(
+        target.localSessionId,
+        requestId,
+        body,
+      );
       return c.json({ resolved: true }, 200);
     } catch (error) {
       const err = toControlErrorResponse(

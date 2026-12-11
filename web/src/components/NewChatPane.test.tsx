@@ -251,6 +251,56 @@ describe("NewChatPane", () => {
     expect(onOpenDoctorModal).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps Target Machine selector visible and shows remoteAgentsError when remote machine has zero creatable agents", () => {
+    const onSelectTargetEndpoint = vi.fn();
+    render(
+      <NewChatPane
+        agents={[AGENTS[1]]}
+        endpoints={[
+          {
+            id: "ep12345678",
+            name: "Remote Box",
+            baseUrl: "https://remote.devtunnels.ms",
+            enabled: true,
+            hasApiKey: true,
+            status: "connected",
+            createdAt: "2026-12-11T00:00:00.000Z",
+            updatedAt: "2026-12-11T00:00:00.000Z",
+          },
+        ]}
+        targetEndpointId="ep12345678"
+        remoteAgentsError="Remote endpoint is temporarily unreachable"
+        onSelectTargetEndpoint={onSelectTargetEndpoint}
+        selectedSidebarAgent="all"
+        workspaces={WORKSPACES}
+        workspacesLoading={false}
+        configOptionsByAgent={{}}
+        configLoadingAgent={null}
+        restoredDraft={null}
+        onRequestAgentConfig={vi.fn()}
+        onCreateSession={vi.fn(async () => undefined)}
+        onBackMobile={vi.fn()}
+        onOpenDoctorModal={vi.fn()}
+      />,
+    );
+
+    const select = screen.getByTestId(
+      "new-chat-endpoint-select",
+    ) as HTMLSelectElement;
+    expect(select.value).toBe("ep12345678");
+    expect(screen.getByTestId("new-chat-remote-error").textContent).toContain(
+      "Remote endpoint is temporarily unreachable",
+    );
+    expect(
+      screen.getByText(
+        /No agents on this machine are currently available for creating new chats/i,
+      ),
+    ).toBeTruthy();
+
+    fireEvent.change(select, { target: { value: "local" } });
+    expect(onSelectTargetEndpoint).toHaveBeenCalledWith("local");
+  });
+
   it("disables Send and shows guidance on fresh-install restricted state with zero eligible workspaces", () => {
     render(
       <NewChatPane
@@ -542,5 +592,97 @@ describe("NewChatPane", () => {
     });
     expect(calls[1]?.clientRequestId).toBe(calls[0]?.clientRequestId);
     expect(calls[1]?.config).toEqual(calls[0]?.config);
+  });
+
+  it("isolates Target Machine workspaces, resets cwd on machine switch, and includes endpointId on submit", async () => {
+    const onCreateSession = vi.fn().mockResolvedValue(undefined);
+    const onSelectTargetEndpoint = vi.fn();
+    const onRequestAgentConfig = vi.fn();
+    const winWorkspaces = {
+      vscodeWorkspaces: [
+        {
+          path: "C:\\Users\\dev\\win-repo",
+          name: "win-repo",
+          source: "vscode" as const,
+        },
+      ],
+      recentWorkspaces: [],
+      homeDir: "C:\\Users\\dev",
+      allowOutsideWorkspaceAccess: false,
+    };
+    const endpoints = [
+      {
+        id: "win98765",
+        name: "Win Box",
+        baseUrl: "https://win.devtunnels.ms",
+        enabled: true,
+        hasApiKey: true,
+        status: "connected" as const,
+        createdAt: "2026-12-11T00:00:00.000Z",
+        updatedAt: "2026-12-11T00:00:00.000Z",
+      },
+    ];
+
+    const { rerender } = render(
+      <NewChatPane
+        agents={AGENTS}
+        endpoints={endpoints}
+        targetEndpointId="local"
+        onSelectTargetEndpoint={onSelectTargetEndpoint}
+        selectedSidebarAgent="all"
+        workspaces={WORKSPACES}
+        workspacesLoading={false}
+        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
+        configLoadingAgent={null}
+        restoredDraft={null}
+        onRequestAgentConfig={onRequestAgentConfig}
+        onCreateSession={onCreateSession}
+        onBackMobile={vi.fn()}
+        onOpenDoctorModal={vi.fn()}
+      />,
+    );
+
+    const select = screen.getByTestId("new-chat-endpoint-select");
+    fireEvent.change(select, { target: { value: "win98765" } });
+    expect(onSelectTargetEndpoint).toHaveBeenCalledWith("win98765");
+
+    rerender(
+      <NewChatPane
+        agents={AGENTS}
+        endpoints={endpoints}
+        targetEndpointId="win98765"
+        onSelectTargetEndpoint={onSelectTargetEndpoint}
+        selectedSidebarAgent="all"
+        workspaces={winWorkspaces}
+        workspacesLoading={false}
+        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
+        configLoadingAgent={null}
+        restoredDraft={null}
+        onRequestAgentConfig={onRequestAgentConfig}
+        onCreateSession={onCreateSession}
+        onBackMobile={vi.fn()}
+        onOpenDoctorModal={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onRequestAgentConfig).toHaveBeenCalledWith("codex", "win98765");
+    });
+
+    fireEvent.change(screen.getByLabelText("Initial prompt"), {
+      target: { value: "Run on Windows remote" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start new chat" }));
+
+    await waitFor(() => {
+      expect(onCreateSession).toHaveBeenCalledTimes(1);
+    });
+    expect(onCreateSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        endpointId: "win98765",
+        cwd: "C:\\Users\\dev\\win-repo",
+        text: "Run on Windows remote",
+      }),
+    );
   });
 });

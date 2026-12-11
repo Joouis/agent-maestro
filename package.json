@@ -183,6 +183,11 @@
         "command": "agent-maestro.setExaApiKey",
         "title": "Set Exa API Key",
         "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.regeneratePodiumNodeId",
+        "title": "Regenerate Podium Node ID",
+        "category": "Agent Maestro"
       }
     ]
   },

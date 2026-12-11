@@ -25,7 +25,7 @@ Run this workflow when explicitly requested to verify Podium's real-time web UI 
    ```bash
    pnpm build:prod
    ```
-2. Verify port `33333` is free (`ss -tlnp | grep 33333` or `lsof -i :33333`). Never stop `:23333`.
+2. Verify ports `33333` and `33334` are free (`ss -tlnp | grep -E '33333|33334'` or `lsof -i :33333 -i :33334`). Never stop `:23333`.
 3. Verify `codex --version` is available and check whether a browser is ready:
    - If native Chrome/Edge exists in the OS environment, note `--browser chrome` / `--browser msedge`.
    - Else check `~/.cache/ms-playwright/chromium_headless_shell-*`; if absent, run `pnpm dlx @playwright/cli install-browser chromium --only-shell`.
@@ -226,9 +226,36 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
         - Expand the `apply_patch` tool card and verify `[data-testid="diff-view"]` renders with `[data-testid="diff-file-header"]`, truthful `+N`/`-M` badges, working `[data-testid="tool-diff-toggle"]` (`Diff` <-> `Raw`), and fenced ` ```diff ` renders `[data-testid="diff-view"]`.
         - Verify opening the Mermaid session fetches the single local lazy chunk (`200`, `Cache-Control: immutable`) with **zero** non-same-origin network requests (proving Google Fonts `@import` and `evil.invalid` never fired), **zero** `securitypolicyviolation` events, **zero** unexpected `<script>` / `<foreignObject>` / `<style>` DOM mutations in `document.body`, and **zero** dialogs.
         - Verify normal, adversarial, and live-turn Mermaid blocks render via `<img src="blob:...">` (`img.complete && img.naturalWidth > 0`, zero inline `<svg>` inside `[data-testid="mermaid-svg-container"]`) and Podium UI computed styles remain unaffected after rendering the adversarial diagram, toggling Light <-> Dark re-renders with a fresh `blob:` URL, **Source / Diagram** (`[data-testid="mermaid-toggle-source"]`) toggles cleanly, **Expand** (`[data-testid="mermaid-expand"]`) opens `[data-testid="mermaid-lightbox"]` with `#root` `inert`, zoom in/reset/out, bidirectional `Tab`/`Shift+Tab` trap, zero duplicate `[id]` elements, and `Escape` focus restore, and the unsupported `pie` block renders `[data-testid="mermaid-error"]` alongside its raw source.
-11. Test responsive mobile viewport:
+11. _(Multi-AM Endpoints — Server-Side Peer Hub & Unified Multi-Machine Control)_ Compile the standalone test/peer build (`pnpm run build-tests`) and launch an isolated loopback-bound second Agent Maestro peer on `127.0.0.1:33334` using `scripts/podium-peer-harness.cjs` (with a `trap` to stop it cleanly on exit), distinct `nodeId`, freshly generated per-run `--admin-key`, isolated temp `--codex-home` seeded with a remote Codex rollout fixture + dedicated `--workspace`:
+    ```bash
+    E2E_PEER_KEY=$(openssl rand -hex 24)
+    node scripts/podium-peer-harness.cjs \
+      --host 127.0.0.1 \
+      --port 33334 \
+      --admin-key "$E2E_PEER_KEY" \
+      --codex-home "$TMP_REMOTE_CODEX_HOME" \
+      --workspace "$TMP_REMOTE_WS" \
+      --hostname "e2e-remote-peer"
+    ```
+    Verify directly in real Chromium on `:33333` (without reloading unless noted):
+    - **Zero-clutter default:** With 0 remote endpoints configured, verify `[data-testid="endpoint-filter-strip"]` and `[data-testid="session-endpoint-badge"]` are absent, and `[data-endpoints-trigger]` is visible in the sidebar footer beside **Environment Doctor**.
+    - **Pairing, Security Guards & Modal Accessibility:**
+      - Click `[data-endpoints-trigger]` to open `[data-testid="endpoints-modal"]` (`role="dialog"`, `aria-modal="true"`, `#root` `inert`).
+      - Click **Add Endpoint**, test self-peer (`http://127.0.0.1:33333`) and confirm `self_endpoint` rejection inline.
+      - Test `http://127.0.0.1:33334` with an incorrect Admin API Key and confirm `endpoint_auth_failed` appears inline without logging out local Podium (zero auth-screen bounces).
+      - Test and save `http://127.0.0.1:33334` with the valid Admin API Key and display name `Remote Box`, verify the card shows `Connected`, then press `Escape` and verify modal closes cleanly and restores focus to `[data-endpoints-trigger]`.
+    - **Unified Fleet Sidebar, Remote Transcript, Rename, Fork & Target Machine New Chat:**
+      - Verify `[data-testid="endpoint-filter-strip"]` renders `All`, `Local`, and `Remote Box`, and the seeded remote session appears automatically with `[data-testid="session-endpoint-badge"]` (`Remote Box`).
+      - Click the remote session row, verify `[data-testid="transcript-endpoint-badge"]` renders `Remote Box`, live transcript events stream cleanly over SSE, inline **Rename** (`PATCH`) updates the remote session title across sidebar & header, and **Fork** (`POST .../fork`) returns `201` with a federated `ep:<id>:...` session ID and federated `forkedFrom`.
+      - Open **New chat**, switch `[data-testid="new-chat-endpoint-select"]` to `Remote Box`, open the **Workspace** picker, and confirm `$TMP_REMOTE_WS` (the remote peer's workspace — NOT the primary's workspace) is listed.
+      - Open **Environment Doctor** (`[data-doctor-trigger]`), verify `[data-testid="doctor-machine-tabs"]` lists `Local` and `Remote Box`, and confirm the `Remote Box` tab omits local Claude Hook controls.
+      - Verify at the API level that `GET http://127.0.0.1:33333/api/v1/endpoints` with header `X-AM-Peer-Hop: 1` returns `400` (`code: "peer_hop_forbidden"`).
+    - **Isolated Failure Degradation & Clean Removal:**
+      - Stop the `:33334` peer harness process and confirm `[data-testid="endpoint-degraded-banner"]` appears in the sidebar while Local sessions remain fully accessible and healthy.
+      - Reopen `[data-testid="endpoints-modal"]`, click **Remove** on `Remote Box`, confirm the endpoint card, `[data-testid="endpoint-filter-strip"]`, `[data-testid="endpoint-degraded-banner"]`, and all remote sessions are cleanly purged back to single-machine state.
+12. Test responsive mobile viewport:
     - `$PW resize 390 844`, verify single-column transcript view + Composer + Back button (`aria-label="Back to sessions"`), click Back, and confirm the sidebar returns.
-    - Verify `document.documentElement.scrollWidth <= window.innerWidth` on mobile (`390x844`) for `DiffView`, `MermaidBlock`, and an open `[data-testid="mermaid-lightbox"]`.
+    - Verify `document.documentElement.scrollWidth <= window.innerWidth` on mobile (`390x844`) for `DiffView`, `MermaidBlock`, an open `[data-testid="mermaid-lightbox"]`, `[data-testid="endpoint-filter-strip"]`, and an open `[data-testid="endpoints-modal"]`.
     - Also click **New chat** in mobile viewport, verify Draft View renders full-width with bottom-anchored composer + Workspace Picker sheet (no clipped popovers), click Back, and confirm focus returns to the sidebar **New chat** button.
 
 ### 5. Cleanup and report
@@ -238,7 +265,7 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
    pnpm dlx @playwright/cli -s=podium-e2e close
    ```
 2. Stop the `codex app-server daemon` (`codex app-server daemon stop`) **only if this test started it**, and confirm no leftover `codex app-server` (including `pid-update-loop` updater helpers from temp/test runs) or test `claude` child processes remain.
-3. Stop only the test-owned VS Code Insiders server on `:33333` and verify port `33333` is no longer listening while `:23333` remains untouched.
+3. Stop only the test-owned VS Code Insiders server on `:33333` AND any `:33334` peer harness process, remove any leftover persisted test endpoints on `:33333` before stopping if still registered, and verify both ports `33333` and `33334` are no longer listening while `:23333` remains untouched.
 4. Restore Insiders `settings.json` (removing any temporary `agent-maestro.codexHome` / `agent-maestro.claudeHome` / `agent-maestro.copilotHome` / `agent-maestro.agyHome` overrides), delete any remaining undeleted probe `agy` session IDs (e.g. `<newAgyProbeId>`, `<forkedAgyProbeId>`; skip `<probeId>` if already deleted in Step 8) via `agy conversations clean --yes <id>`, and remove temporary screenshot/log/temp-home directories created for the run (report any generated `~/.codex/sessions/.../rollout-*.jsonl` paths from Step 4; `<tmpCodexHome>/sessions/...` rollouts are cleaned up with the temp dirs).
 5. Report a concise verification table covering:
    - Browser engine used, Insiders version & port, Codex, Claude, Copilot, & Antigravity versions/models
@@ -251,4 +278,5 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
    - Phase 4b Antigravity CLI (`agy`) checks: discovery & live watch (`<USER_REQUEST>` unwrapped), `Managed` ACP follow-up, inline ACP approval card, `Stop` cancel, external `flock` presence lock `409` busy UI + Retry stays locked & recovers, multi-agent filter strip & search aliases, probe session cleaned up
    - New Chat checks: Draft View (`New chat` / `Alt+N`), WorkspacePicker (`parent: null` root cap, `403 workspace_forbidden` non-logout handling, `updateWorkspaceFolders` 403 gate), dangerous-mode confirmation non-persistence, real `201` creation + optimistic-to-live stream + follow-up on Codex, Claude (untrusted 403 + trusted 201), Copilot, and Antigravity (probe cleaned up)
    - Transcript polish, Doctor, Rename, Config, Fork & Diff/Mermaid checks: hover copy (`Copied` + clipboard text match) + timestamps + >1h/day-crossing time dividers, Environment Doctor modal (**Re-check** `/agents?refresh=1` + `/podium/settings` + CLI versions + capability pills including `Fork` + `Escape` focus restore), native Rename (`PATCH /sessions/:id` SSE + native disk persistence + reload across Codex/Claude/Copilot + Antigravity `400 unsupported`), existing session Config Toolbar (`PATCH /sessions/:id/config` model/effort/permission cold & hot switching + `header-config-summary` + `role="separator"` / `High risk` styling + `400 unsupported` + `409` running/busy guards), Session Fork (`POST /sessions/:id/fork` busy takeover across Codex/Claude/Copilot keeping source locked/alive, idle fork across all 4 agents with safe permission sanitization & context recall, idempotency `201`/`409`, untrusted Claude `403` non-logout, `<forkedAgyProbeId>` cleaned up), and Diff & Mermaid rendering (strict CSP + `/podium/theme-init.js` `200`, cold-load zero Mermaid chunk, `apply_patch` + fenced `diff` `DiffView` & `Diff`/`Raw` toggle, lazy local chunk `200 immutable`, zero external traffic / CSP violations / hostile DOM mutations, sanitized `<img src="blob:">` decode on normal + adversarial + live-turn diagrams, Light/Dark re-render, Source/Diagram toggle, accessible Portal lightbox `inert` + `Tab` trap + zoom + `Escape` focus restore, unsupported diagram fallback)
-   - Mobile layout check (transcript + Diff/Mermaid/Lightbox zero horizontal overflow + New Chat Draft View Back focus restore) and cleanup confirmation.
+   - Multi-AM Endpoints checks: zero-clutter default, self-peer (`self_endpoint`) & wrong-key (`endpoint_auth_failed` no-logout) checks, pairing `:33334` peer + `Escape` focus restore, unified sidebar filter strip & remote badge, live remote transcript / rename / fork (`ep:` ID & `forkedFrom`), New Chat Target Machine workspace isolation, Doctor remote tab (local Claude Hook omitted), `X-AM-Peer-Hop: 1` `400 peer_hop_forbidden`, stopped-peer isolated degraded banner, and clean endpoint removal purge
+   - Mobile layout check (transcript + Diff/Mermaid/Lightbox + machine filter strip + Endpoints modal zero horizontal overflow + New Chat Draft View Back focus restore) and cleanup confirmation.

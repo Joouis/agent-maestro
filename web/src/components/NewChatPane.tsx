@@ -23,6 +23,7 @@ import type {
   AgentId,
   AgentInfo,
   CreateSessionInput,
+  EndpointPublicView,
   PodiumWorkspacesResponse,
   SessionConfig,
   SessionConfigOption,
@@ -41,8 +42,35 @@ const STORAGE_LAST_CWD_KEY = "podium.newChat.lastCwd";
 const STORAGE_MODEL_BY_AGENT_KEY = "podium.newChat.modelByAgent";
 const STORAGE_EFFORT_BY_AGENT_KEY = "podium.newChat.effortByAgent";
 
+function scopedStorageKey(baseKey: string, endpointId: string): string {
+  return endpointId === "local" ? baseKey : `${baseKey}.${endpointId}`;
+}
+
+export function purgeEndpointDraftStorage(endpointId: string): void {
+  if (!endpointId || endpointId === "local") {
+    return;
+  }
+  try {
+    window.localStorage.removeItem(
+      scopedStorageKey(STORAGE_LAST_AGENT_KEY, endpointId),
+    );
+    window.localStorage.removeItem(
+      scopedStorageKey(STORAGE_LAST_CWD_KEY, endpointId),
+    );
+    window.localStorage.removeItem(
+      scopedStorageKey(STORAGE_MODEL_BY_AGENT_KEY, endpointId),
+    );
+    window.localStorage.removeItem(
+      scopedStorageKey(STORAGE_EFFORT_BY_AGENT_KEY, endpointId),
+    );
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 export interface RestoredDraftState {
   id: number;
+  endpointId?: string;
   agentId: AgentId;
   cwd: string;
   text: string;
@@ -52,13 +80,17 @@ export interface RestoredDraftState {
 
 export interface NewChatPaneProps {
   agents: AgentInfo[];
+  endpoints?: EndpointPublicView[];
+  targetEndpointId?: string;
+  remoteAgentsError?: string | null;
+  onSelectTargetEndpoint?: (endpointId: string) => void;
   selectedSidebarAgent: AgentId | "all";
   workspaces: PodiumWorkspacesResponse | null;
   workspacesLoading: boolean;
   configOptionsByAgent: Partial<Record<AgentId, SessionConfigOptions>>;
   configLoadingAgent: AgentId | null;
   restoredDraft: RestoredDraftState | null;
-  onRequestAgentConfig: (agentId: AgentId) => void;
+  onRequestAgentConfig: (agentId: AgentId, endpointId?: string) => void;
   onCreateSession: (input: CreateSessionInput) => Promise<void>;
   onBackMobile: () => void;
   onOpenDoctorModal: () => void;
@@ -156,6 +188,7 @@ export function resolveSafeDraftPermissionMode(
 function pickInitialAgent(
   agents: AgentInfo[],
   selectedSidebarAgent: AgentId | "all",
+  endpointId = "local",
 ): AgentId {
   const eligible = (id: AgentId) =>
     agents.find((a) => a.id === id)?.capabilities.createSession === true;
@@ -163,7 +196,9 @@ function pickInitialAgent(
   if (selectedSidebarAgent !== "all" && eligible(selectedSidebarAgent)) {
     return selectedSidebarAgent;
   }
-  const saved = readStorageString(STORAGE_LAST_AGENT_KEY) as AgentId | null;
+  const saved = readStorageString(
+    scopedStorageKey(STORAGE_LAST_AGENT_KEY, endpointId),
+  ) as AgentId | null;
   if (saved && AGENT_ORDER.includes(saved) && eligible(saved)) {
     return saved;
   }
@@ -171,11 +206,17 @@ function pickInitialAgent(
   return firstEligible ?? AGENT_ORDER[0];
 }
 
-function pickInitialCwd(workspaces: PodiumWorkspacesResponse | null): string {
+function pickInitialCwd(
+  workspaces: PodiumWorkspacesResponse | null,
+  endpointId = "local",
+): string {
   if (!workspaces) {
     return "";
   }
-  const saved = readStorageString(STORAGE_LAST_CWD_KEY)?.trim() ?? "";
+  const saved =
+    readStorageString(
+      scopedStorageKey(STORAGE_LAST_CWD_KEY, endpointId),
+    )?.trim() ?? "";
   if (saved) {
     const inSuggested =
       workspaces.vscodeWorkspaces.some((w) => w.path === saved) ||
@@ -195,6 +236,10 @@ function pickInitialCwd(workspaces: PodiumWorkspacesResponse | null): string {
 
 export function NewChatPane({
   agents,
+  endpoints = [],
+  targetEndpointId = "local",
+  remoteAgentsError = null,
+  onSelectTargetEndpoint,
   selectedSidebarAgent,
   workspaces,
   workspacesLoading,
@@ -207,13 +252,19 @@ export function NewChatPane({
   onOpenDoctorModal,
   onAuthError,
 }: NewChatPaneProps) {
+  const enabledEndpoints = useMemo(
+    () => endpoints.filter((ep) => ep.enabled),
+    [endpoints],
+  );
   const [agentId, setAgentId] = useState<AgentId>(() =>
     restoredDraft
       ? restoredDraft.agentId
-      : pickInitialAgent(agents, selectedSidebarAgent),
+      : pickInitialAgent(agents, selectedSidebarAgent, targetEndpointId),
   );
   const [cwd, setCwd] = useState<string>(() =>
-    restoredDraft ? restoredDraft.cwd : pickInitialCwd(workspaces),
+    restoredDraft
+      ? restoredDraft.cwd
+      : pickInitialCwd(workspaces, targetEndpointId),
   );
   const [text, setText] = useState<string>(() => restoredDraft?.text ?? "");
   const [draftConfig, setDraftConfig] = useState<SessionConfig>(
@@ -237,6 +288,7 @@ export function NewChatPane({
     Boolean(restoredDraft?.config?.permissionMode),
   );
   const restoredIdRef = useRef<number | null>(restoredDraft?.id ?? null);
+  const prevTargetEndpointRef = useRef<string>(targetEndpointId);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -245,6 +297,26 @@ export function NewChatPane({
       mountedRef.current = false;
     };
   }, []);
+
+  // Reset cwd, draft config, idempotency token, and dangerous confirmation
+  // whenever the user switches Target Machine so paths & modes never cross OSes.
+  useEffect(() => {
+    if (prevTargetEndpointRef.current === targetEndpointId) {
+      return;
+    }
+    prevTargetEndpointRef.current = targetEndpointId;
+    userTouchedCwdRef.current = false;
+    userTouchedAgentRef.current = false;
+    userTouchedPermRef.current = false;
+    pendingSubmissionRef.current = null;
+    setCwd("");
+    setDraftConfig({});
+    setDangerousConfirmed(false);
+    setOpenMenu(null);
+    setSubmitError(null);
+    setIdempotencyConflict(false);
+    setTimeoutHint(false);
+  }, [targetEndpointId]);
 
   // Apply restored draft when triggered after a fileless turn-1 failure.
   useEffect(() => {
@@ -281,38 +353,46 @@ export function NewChatPane({
     }
     const currentAgentInfo = agents.find((a) => a.id === agentId);
     if (!currentAgentInfo?.capabilities.createSession) {
-      const next = pickInitialAgent(agents, selectedSidebarAgent);
+      const next = pickInitialAgent(
+        agents,
+        selectedSidebarAgent,
+        targetEndpointId,
+      );
       if (next !== agentId) {
         setAgentId(next);
       }
     }
-  }, [agents, agentId, selectedSidebarAgent]);
+  }, [agents, agentId, selectedSidebarAgent, targetEndpointId]);
 
   // Populate default cwd once workspace suggestions arrive.
   useEffect(() => {
     if (userTouchedCwdRef.current || cwd) {
       return;
     }
-    const next = pickInitialCwd(workspaces);
+    const next = pickInitialCwd(workspaces, targetEndpointId);
     if (next) {
       setCwd(next);
     }
-  }, [workspaces, cwd]);
+  }, [workspaces, cwd, targetEndpointId]);
 
-  // Fetch config options whenever selected agent changes (cached in App).
+  // Fetch config options whenever selected agent or target machine changes.
   useEffect(() => {
     const info = agents.find((a) => a.id === agentId);
     if (info?.capabilities.createSession) {
-      onRequestAgentConfig(agentId);
+      onRequestAgentConfig(agentId, targetEndpointId);
     }
-  }, [agentId, agents, onRequestAgentConfig]);
+  }, [agentId, agents, onRequestAgentConfig, targetEndpointId]);
 
   const options = configOptionsByAgent[agentId] ?? null;
 
   // Initialize model / effort / sanitized safe permissionMode when agent or options change.
   useEffect(() => {
-    const savedModels = readStorageRecord(STORAGE_MODEL_BY_AGENT_KEY);
-    const savedEfforts = readStorageRecord(STORAGE_EFFORT_BY_AGENT_KEY);
+    const savedModels = readStorageRecord(
+      scopedStorageKey(STORAGE_MODEL_BY_AGENT_KEY, targetEndpointId),
+    );
+    const savedEfforts = readStorageRecord(
+      scopedStorageKey(STORAGE_EFFORT_BY_AGENT_KEY, targetEndpointId),
+    );
     setDraftConfig((prev) => {
       const next: SessionConfig = { ...prev };
 
@@ -379,7 +459,7 @@ export function NewChatPane({
 
       return next;
     });
-  }, [agentId, options]);
+  }, [agentId, options, targetEndpointId]);
 
   // Dismiss open config popovers on outside click.
   useEffect(() => {
@@ -485,7 +565,10 @@ export function NewChatPane({
     setOpenMenu(null);
     setSubmitError(null);
     resetIdempotencyIfDraftChanged();
-    writeStorageString(STORAGE_LAST_AGENT_KEY, nextAgent);
+    writeStorageString(
+      scopedStorageKey(STORAGE_LAST_AGENT_KEY, targetEndpointId),
+      nextAgent,
+    );
   };
 
   const handleSelectCwd = (nextCwd: string) => {
@@ -497,11 +580,18 @@ export function NewChatPane({
       setSubmitError(null);
       resetIdempotencyIfDraftChanged();
     }
-    writeStorageString(STORAGE_LAST_CWD_KEY, nextCwd);
+    writeStorageString(
+      scopedStorageKey(STORAGE_LAST_CWD_KEY, targetEndpointId),
+      nextCwd,
+    );
   };
 
   const handleSelectModel = (nextModel: string) => {
-    writeStorageRecord(STORAGE_MODEL_BY_AGENT_KEY, agentId, nextModel);
+    writeStorageRecord(
+      scopedStorageKey(STORAGE_MODEL_BY_AGENT_KEY, targetEndpointId),
+      agentId,
+      nextModel,
+    );
     if (nextModel === draftConfig.model) {
       return;
     }
@@ -532,7 +622,11 @@ export function NewChatPane({
   };
 
   const handleSelectEffort = (nextEffort: string) => {
-    writeStorageRecord(STORAGE_EFFORT_BY_AGENT_KEY, agentId, nextEffort);
+    writeStorageRecord(
+      scopedStorageKey(STORAGE_EFFORT_BY_AGENT_KEY, targetEndpointId),
+      agentId,
+      nextEffort,
+    );
     if (nextEffort === draftConfig.effort) {
       return;
     }
@@ -605,6 +699,9 @@ export function NewChatPane({
         text: trimmedText,
         clientRequestId: generateClientRequestId(),
         ...(payloadConfig ? { config: payloadConfig } : {}),
+        ...(targetEndpointId !== "local"
+          ? { endpointId: targetEndpointId }
+          : {}),
       };
       pendingSubmissionRef.current = submission;
     }
@@ -686,10 +783,54 @@ export function NewChatPane({
             Choose an agent and workspace, then send your first prompt.
           </p>
 
+          {enabledEndpoints.length > 0 && onSelectTargetEndpoint && (
+            <div className="mt-5 w-full rounded-2xl border border-slate-200/90 bg-white/95 px-3.5 py-2.5 shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
+              <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
+                <label
+                  htmlFor="new-chat-endpoint-select"
+                  className="w-20 shrink-0 text-xs font-medium text-slate-500 dark:text-slate-400"
+                >
+                  Machine
+                </label>
+                <select
+                  id="new-chat-endpoint-select"
+                  data-testid="new-chat-endpoint-select"
+                  disabled={submitting}
+                  value={targetEndpointId}
+                  onChange={(e) => onSelectTargetEndpoint(e.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border border-slate-200/90 bg-slate-50/80 px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none transition hover:border-slate-300 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-60 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100"
+                >
+                  <option value="local">Local</option>
+                  {enabledEndpoints.map((ep) => (
+                    <option key={ep.id} value={ep.id}>
+                      {ep.name}
+                      {ep.status !== "connected" ? ` (${ep.status})` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          {remoteAgentsError && targetEndpointId !== "local" && (
+            <div
+              role="alert"
+              data-testid="new-chat-remote-error"
+              className="mt-3 flex w-full items-start gap-2 rounded-xl border border-red-200 bg-red-50/95 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-300"
+            >
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 break-words">
+                {remoteAgentsError}
+              </span>
+            </div>
+          )}
+
           {agents.length > 0 && eligibleAgentsCount === 0 ? (
-            <div className="mt-5 w-full rounded-xl border border-amber-200 bg-amber-50/90 p-4 text-center text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
+            <div className="mt-3 w-full rounded-xl border border-amber-200 bg-amber-50/90 p-4 text-center text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
               <p className="font-medium">
-                No local agents are currently available for creating new chats.
+                {targetEndpointId === "local"
+                  ? "No local agents are currently available for creating new chats."
+                  : "No agents on this machine are currently available for creating new chats."}
               </p>
               <p className="mt-1 text-[11px] opacity-90">
                 Check CLI installation paths and storage warnings in Environment
@@ -705,7 +846,9 @@ export function NewChatPane({
               </button>
             </div>
           ) : (
-            <div className="mt-5 w-full space-y-3 rounded-2xl border border-slate-200/90 bg-white/95 p-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
+            <div
+              className={`${enabledEndpoints.length > 0 && onSelectTargetEndpoint ? "mt-3" : "mt-5"} w-full space-y-3 rounded-2xl border border-slate-200/90 bg-white/95 p-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900/90`}
+            >
               <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
                 <span className="w-20 shrink-0 text-xs font-medium text-slate-500 dark:text-slate-400">
                   Agent
@@ -760,7 +903,9 @@ export function NewChatPane({
                   Workspace
                 </span>
                 <WorkspacePicker
+                  key={targetEndpointId}
                   value={cwd}
+                  endpointId={targetEndpointId}
                   workspaces={workspaces}
                   loading={workspacesLoading}
                   disabled={submitting}

@@ -88,6 +88,28 @@ export function registerProxyCommands(
         );
       }, "Failed to get proxy server status"),
     ),
+
+    vscode.commands.registerCommand(
+      "agent-maestro.regeneratePodiumNodeId",
+      createCommandHandler(async () => {
+        if (!proxy) {
+          vscode.window.showErrorMessage("Proxy server not initialized");
+          return;
+        }
+        const confirmed = await vscode.window.showWarningMessage(
+          "Regenerating the Podium Node ID will cause other Agent Maestro hosts paired with this machine to report a node mismatch until re-paired. Continue?",
+          { modal: true },
+          "Regenerate",
+        );
+        if (confirmed !== "Regenerate") {
+          return;
+        }
+        const newNodeId = await proxy.regeneratePodiumNodeId();
+        vscode.window.showInformationMessage(
+          `Podium Node ID regenerated: ${newNodeId.slice(0, 8)}...`,
+        );
+      }, "Failed to regenerate Podium Node ID"),
+    ),
   ];
 
   context.subscriptions.push(...disposables);

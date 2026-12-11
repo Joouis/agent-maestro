@@ -20,6 +20,7 @@ import type {
 
 export interface WorkspacePickerProps {
   value: string;
+  endpointId?: string;
   workspaces: PodiumWorkspacesResponse | null;
   loading?: boolean;
   disabled?: boolean;
@@ -38,6 +39,7 @@ function basenameOf(rawPath: string): string {
 
 export function WorkspacePicker({
   value,
+  endpointId = "local",
   workspaces,
   loading = false,
   disabled = false,
@@ -76,6 +78,16 @@ export function WorkspacePicker({
   const allowOutside = Boolean(workspaces?.allowOutsideWorkspaceAccess);
   const canBrowse = vscodeWorkspaces.length > 0 || allowOutside;
 
+  // Reset browse state and advance epoch whenever endpointId changes so a
+  // delayed Linux listing can never populate a Windows remote picker.
+  useEffect(() => {
+    browseEpochRef.current += 1;
+    setListing(null);
+    setBrowseError(null);
+    setBrowseLoading(false);
+    setTab("suggested");
+  }, [endpointId]);
+
   const loadDirectory = useCallback(
     async (targetPath?: string, nextShowHidden = showHidden) => {
       const epoch = ++browseEpochRef.current;
@@ -85,6 +97,7 @@ export function WorkspacePicker({
         const res = await fetchPodiumDirectories({
           path: targetPath || undefined,
           showHidden: nextShowHidden,
+          endpointId: endpointId !== "local" ? endpointId : undefined,
         });
         if (mountedRef.current && browseEpochRef.current === epoch) {
           setListing(res);
@@ -103,7 +116,7 @@ export function WorkspacePicker({
         }
       }
     },
-    [showHidden, onAuthError],
+    [showHidden, onAuthError, endpointId],
   );
 
   // Close on click outside (desktop popover) or Escape.

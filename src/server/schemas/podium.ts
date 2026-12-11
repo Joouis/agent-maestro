@@ -204,6 +204,8 @@ export const UnifiedSessionSchema = z
     lastError: z.string().optional(),
     forkedFrom: z.string().optional(),
     pendingInteractions: z.array(PendingInteractionSchema).optional(),
+    endpointId: z.string().optional(),
+    endpointName: z.string().optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
   })
@@ -237,6 +239,7 @@ export const CreateSessionRequestSchema = z
       )
       .optional(),
     config: SessionConfigOverrideFieldsSchema.optional(),
+    endpointId: z.string().trim().min(1).max(32).optional(),
   })
   .openapi("CreateSessionRequest");
 
@@ -309,6 +312,7 @@ export const PodiumDirectoriesQuerySchema = z.object({
     .enum(["0", "1", "false", "true"])
     .optional()
     .transform((value) => value === "1" || value === "true"),
+  endpointId: z.string().trim().min(1).max(32).optional(),
 });
 
 export const PodiumDirectoryEntrySchema = z.object({
@@ -518,4 +522,145 @@ export const ClaudePermissionHookPayloadSchema = z.object({
   tool_name: z.string().min(1),
   tool_input: z.record(z.string(), z.unknown()).optional(),
   permission_suggestions: z.array(z.unknown()).optional(),
+});
+
+// ============================================================================
+// MULTI-ENDPOINT FEDERATION SCHEMAS
+// ============================================================================
+
+export const EndpointStatusSchema = z.enum([
+  "connecting",
+  "connected",
+  "unreachable",
+  "auth_error",
+  "secret_locked",
+  "node_mismatch",
+  "auth_required_unconfirmed",
+  "disabled",
+  "federation_unavailable",
+]);
+
+export const PodiumNodeInfoSchema = z
+  .object({
+    nodeId: z.string().min(1).max(128),
+    hostname: z.string().max(256),
+    version: z.string().max(64),
+    platform: z.string().max(32),
+    pathSeparator: z.enum(["/", "\\"]),
+    protocolVersion: z.literal(1),
+    authRequired: z.boolean(),
+  })
+  .openapi("PodiumNodeInfo");
+
+export const EndpointPublicViewSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    baseUrl: z.string(),
+    enabled: z.boolean(),
+    hasApiKey: z.boolean(),
+    status: EndpointStatusSchema,
+    lastError: z.string().optional(),
+    lastErrorCode: z.string().optional(),
+    latencyMs: z.number().nonnegative().optional(),
+    nodeId: z.string().optional(),
+    hostname: z.string().optional(),
+    version: z.string().optional(),
+    platform: z.string().optional(),
+    pathSeparator: z.enum(["/", "\\"]).optional(),
+    replacedEndpointId: z.string().optional(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("EndpointPublicView");
+
+export const EndpointsListResponseSchema = z
+  .object({
+    local: PodiumNodeInfoSchema,
+    endpoints: z.array(EndpointPublicViewSchema),
+    federationAllowed: z.boolean(),
+    federationReason: z.literal("admin_key_required").optional(),
+  })
+  .openapi("EndpointsListResponse");
+
+export const TestEndpointRequestSchema = z
+  .object({
+    baseUrl: z.string().trim().min(1).max(2048),
+    apiKey: z.string().max(4096).optional(),
+  })
+  .openapi("TestEndpointRequest");
+
+export const EndpointTestResponseSchema = z
+  .union([
+    z.object({
+      ok: z.literal(true),
+      node: PodiumNodeInfoSchema,
+      latencyMs: z.number().nonnegative(),
+      unauthenticatedRemoteWarning: z.boolean().optional(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.string(),
+      message: z.string(),
+      latencyMs: z.number().nonnegative().optional(),
+    }),
+  ])
+  .openapi("EndpointTestResponse");
+
+const ENDPOINT_NAME_SCHEMA = z
+  .string()
+  .transform((value) => value.replace(/\s+/g, " ").trim())
+  .refine((value) => value.length >= 1, {
+    message: "Endpoint name cannot be empty",
+  })
+  .refine((value) => value.length <= 60, {
+    message: "Endpoint name must be 60 characters or fewer",
+  });
+
+export const CreateEndpointRequestSchema = z
+  .object({
+    name: ENDPOINT_NAME_SCHEMA,
+    baseUrl: z.string().trim().min(1).max(2048),
+    apiKey: z.string().max(4096).optional(),
+    enabled: z.boolean().optional(),
+    allowUnauthenticatedRemote: z.boolean().optional(),
+  })
+  .openapi("CreateEndpointRequest");
+
+export const UpdateEndpointRequestSchema = z
+  .object({
+    name: ENDPOINT_NAME_SCHEMA.optional(),
+    baseUrl: z.string().trim().min(1).max(2048).optional(),
+    apiKey: z.string().max(4096).optional(),
+    clearApiKey: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+    allowUnauthenticatedRemote: z.boolean().optional(),
+  })
+  .openapi("UpdateEndpointRequest");
+
+export const DeleteEndpointResponseSchema = z
+  .object({
+    deleted: z.literal(true),
+    warning: z.string().optional(),
+  })
+  .openapi("DeleteEndpointResponse");
+
+export const InteractionResolutionSchema = z.object({
+  requestId: z.string(),
+  sessionId: z.string(),
+  outcome: z.enum([
+    "accepted",
+    "declined",
+    "cancelled",
+    "answered",
+    "resolved_elsewhere",
+    "expired",
+  ]),
+});
+
+export const SessionDeltaSchema = z.object({
+  type: z.enum(["session_upsert", "session_removed"]),
+  session: UnifiedSessionSchema.optional(),
+  sessionId: z.string(),
+  reason: z.string().optional(),
 });

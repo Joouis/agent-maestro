@@ -12,3 +12,9 @@ export const EXA_API_KEY_SECRET_KEY = "agent-maestro.exaApiKey";
 export const CLAUDE_HOOK_SECRET_KEY = "agent-maestro.claudeHookSecret";
 
 export const PODIUM_AWAY_MODE_STATE_KEY = "agent-maestro.podiumAwayMode";
+
+export const PODIUM_NODE_ID_STATE_KEY = "agent-maestro.podiumNodeId";
+
+export const PODIUM_ENDPOINTS_STATE_KEY = "agent-maestro.podiumEndpoints";
+
+export const ENDPOINT_API_KEY_SECRET_PREFIX = "agent-maestro.endpointApiKey.";

@@ -13,13 +13,14 @@ import { useEffect, useRef, useState } from "react";
 
 import { hasObservableExternalLock } from "../agentMeta";
 import { ApiError } from "../api";
-import type {
-  ConnectionState,
-  PodiumSettings,
-  SendMessageMode,
-  SessionConfigOptions,
-  UnifiedSession,
-  UpdateSessionConfigInput,
+import {
+  type ConnectionState,
+  type PodiumSettings,
+  type SendMessageMode,
+  type SessionConfigOptions,
+  type UnifiedSession,
+  type UpdateSessionConfigInput,
+  isRemoteSession,
 } from "../types";
 import { SessionConfigToolbar } from "./SessionConfigToolbar";
 
@@ -160,7 +161,9 @@ export function Composer({
             : "Running..."
           : "Send a follow-up message... (Ctrl/Cmd+Enter to send)";
 
+  // Claude PermissionRequest HTTP Hook & Away Mode remain local-only in v1.
   const showClaudeHookHint =
+    !isRemoteSession(session) &&
     session.agentId === "claude" &&
     session.lockState === "busy" &&
     !isWaitingInteraction &&

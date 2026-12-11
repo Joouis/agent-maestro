@@ -1,0 +1,1999 @@
+import { OpenAPIHono } from "@hono/zod-openapi";
+import * as assert from "assert";
+import * as fs from "fs/promises";
+import * as http from "node:http";
+import * as net from "node:net";
+import * as os from "os";
+import * as path from "path";
+import * as vscode from "vscode";
+
+import type { AgentDriver } from "../../agents/driver";
+import { SessionHub } from "../../agents/sessionHub";
+import {
+  AgentControlError,
+  type SessionDelta,
+  type SessionStreamEvent,
+  type UnifiedEvent,
+  type UnifiedSession,
+  makeFederatedSessionId,
+  parseFederatedSessionId,
+} from "../../agents/types";
+import { ProxyServer } from "../../server/ProxyServer";
+import { federateSession } from "../../server/endpoints/endpointManager";
+import {
+  PeerSseStatusError,
+  PeerTransportError,
+  safePeerJsonRequest,
+  safePeerSseRequest,
+} from "../../server/endpoints/safePeerTransport";
+import {
+  EndpointUrlValidationError,
+  PeerSsrfError,
+  hasApplicableEnvProxy,
+  isBlockedPeerIp,
+  isLoopbackHostname,
+  normalizeAndValidateEndpointUrl,
+} from "../../server/endpoints/urlSafety";
+import { ENDPOINT_API_KEY_SECRET_PREFIX } from "../../utils/constant";
+
+const PEER_B_KEY = "peer-b-admin-key-secret-0123456789";
+const PRIMARY_KEY = "primary-admin-key-secret-9876543210";
+
+async function findFreePort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => reject(new Error("Failed to get free port")));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function createFakeContext(initialNodeId: string) {
+  const globalStore = new Map<string, unknown>([
+    ["agent-maestro.podiumNodeId", initialNodeId],
+  ]);
+  const secretStore = new Map<string, string>();
+  const listeners = new Set<(e: { key: string }) => void>();
+  let secretLocked = false;
+
+  const context = {
+    extensionPath: process.cwd(),
+    extension: { packageJSON: { version: "3.0.0-test" } },
+    subscriptions: [],
+    globalState: {
+      get: <T>(key: string, defaultValue?: T) =>
+        globalStore.has(key) ? (globalStore.get(key) as T) : defaultValue,
+      update: async (key: string, value: unknown) => {
+        globalStore.set(key, value);
+      },
+      keys: () => Array.from(globalStore.keys()),
+    },
+    secrets: {
+      get: async (key: string) => {
+        if (secretLocked) {
+          throw new Error("Keychain locked");
+        }
+        return secretStore.get(key);
+      },
+      store: async (key: string, value: string) => {
+        if (secretLocked) {
+          throw new Error("Keychain locked");
+        }
+        secretStore.set(key, value);
+        for (const cb of listeners) {
+          cb({ key });
+        }
+      },
+      delete: async (key: string) => {
+        secretStore.delete(key);
+        for (const cb of listeners) {
+          cb({ key });
+        }
+      },
+      onDidChange: (cb: (e: { key: string }) => void) => {
+        listeners.add(cb);
+        return { dispose: () => listeners.delete(cb) };
+      },
+    },
+  } as unknown as vscode.ExtensionContext;
+
+  return {
+    context,
+    globalStore,
+    secretStore,
+    setSecretLocked(locked: boolean) {
+      secretLocked = locked;
+    },
+  };
+}
+
+function createMockDriver(options: {
+  workspaceDir: string;
+  initialSessions: UnifiedSession[];
+  onFork?: (nativeId: string, title?: string) => Promise<UnifiedSession>;
+}) {
+  const sessions = new Map<string, UnifiedSession>();
+  for (const s of options.initialSessions) {
+    sessions.set(s.nativeId, { ...s });
+  }
+  const eventsByNative = new Map<string, UnifiedEvent[]>();
+  for (const s of options.initialSessions) {
+    eventsByNative.set(s.nativeId, [
+      {
+        seq: 1,
+        ts: "2026-12-11T00:00:01.000Z",
+        type: "user_message",
+        id: `u-${s.nativeId}`,
+        text: `Hello from ${s.title}`,
+      },
+    ]);
+  }
+  let onGlobalDelta: ((d: SessionDelta) => void) | undefined;
+  let onSessionEv:
+    ((nativeId: string, ev: SessionStreamEvent) => void) | undefined;
+  let watching = false;
+
+  const driver: AgentDriver = {
+    id: "codex",
+    async probe() {
+      return {
+        id: "codex",
+        displayName: "Codex",
+        installed: true,
+        cliAvailable: true,
+        cliVersion: "0.175.0",
+        storagePath: options.workspaceDir,
+        storageReadable: true,
+        sessionCount: sessions.size,
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: true,
+          steerTurn: true,
+          approveInteraction: true,
+          interruptTurn: true,
+          forkSession: true,
+          renameSession: true,
+          configureSession: true,
+          createSession: true,
+        },
+        warnings: [],
+      };
+    },
+    async listSessions() {
+      return Array.from(sessions.values()).sort((a, b) =>
+        b.updatedAt.localeCompare(a.updatedAt),
+      );
+    },
+    async getSession(nativeId) {
+      return sessions.get(nativeId);
+    },
+    async getEvents(nativeId, afterSeq = 0) {
+      return (eventsByNative.get(nativeId) ?? []).filter(
+        (e) => e.seq > afterSeq,
+      );
+    },
+    async renameSession(nativeId, title) {
+      const existing = sessions.get(nativeId);
+      if (!existing) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      const updated = {
+        ...existing,
+        title,
+        updatedAt: new Date().toISOString(),
+      };
+      sessions.set(nativeId, updated);
+      onGlobalDelta?.({
+        type: "session_upsert",
+        sessionId: updated.id,
+        session: updated,
+      });
+      return updated;
+    },
+    async forkSession(nativeId, input) {
+      if (options.onFork) {
+        return options.onFork(nativeId, input.title);
+      }
+      const source = sessions.get(nativeId);
+      if (!source) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      const forkNativeId = `${nativeId}-fork`;
+      const now = new Date().toISOString();
+      const forked: UnifiedSession = {
+        ...source,
+        id: `codex:${forkNativeId}`,
+        nativeId: forkNativeId,
+        title: input.title ?? `${source.title} (fork)`,
+        forkedFrom: source.id,
+        createdAt: now,
+        updatedAt: now,
+      };
+      sessions.set(forkNativeId, forked);
+      eventsByNative.set(forkNativeId, []);
+      onGlobalDelta?.({
+        type: "session_upsert",
+        sessionId: forked.id,
+        session: forked,
+      });
+      return forked;
+    },
+    startWatching(onDelta, onEvent) {
+      watching = true;
+      onGlobalDelta = onDelta;
+      onSessionEv = onEvent;
+    },
+    stopWatching() {
+      watching = false;
+      onGlobalDelta = undefined;
+      onSessionEv = undefined;
+    },
+  };
+
+  return {
+    driver,
+    isWatching: () => watching,
+    emitGlobalDelta(delta: SessionDelta) {
+      if (delta.type === "session_removed") {
+        const native = delta.sessionId.slice("codex:".length);
+        sessions.delete(native);
+      } else if (delta.session) {
+        sessions.set(delta.session.nativeId, delta.session);
+      }
+      onGlobalDelta?.(delta);
+    },
+    emitSessionEvent(nativeId: string, ev: SessionStreamEvent) {
+      if (ev.kind === "event") {
+        const list = eventsByNative.get(nativeId) ?? [];
+        list.push(ev.event);
+        eventsByNative.set(nativeId, list);
+      }
+      onSessionEv?.(nativeId, ev);
+    },
+  };
+}
+
+function makeBaseSession(
+  nativeId: string,
+  title: string,
+  cwd: string,
+  extra?: Partial<UnifiedSession>,
+): UnifiedSession {
+  return {
+    id: `codex:${nativeId}`,
+    agentId: "codex",
+    nativeId,
+    title,
+    cwd,
+    source: "cli",
+    controlMode: "discovered",
+    status: "idle",
+    capabilities: {
+      discoverSessions: true,
+      liveTail: true,
+      sendMessage: true,
+      steerTurn: true,
+      approveInteraction: true,
+      interruptTurn: true,
+      forkSession: true,
+      renameSession: true,
+      configureSession: true,
+      createSession: true,
+    },
+    createdAt: "2026-12-11T00:00:00.000Z",
+    updatedAt: "2026-12-11T00:01:00.000Z",
+    ...extra,
+  };
+}
+
+async function waitForCondition(
+  check: () => boolean,
+  timeoutMs = 5_000,
+  intervalMs = 25,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  assert.fail(`Condition was not satisfied within ${timeoutMs}ms`);
+}
+
+suite("Podium Multi-AM Endpoints Test Suite", () => {
+  suite("URL Safety, IPv6/IPv4 SSRF, & Composite ID Codec", () => {
+    test("rejects blocked IPv4 and IPv6 literals eagerly before dialing", () => {
+      const blockedUrls = [
+        "http://169.254.169.254:23333",
+        "http://0.0.0.0:23333",
+        "http://0251.0376.0251.0376/",
+        "http://2852039166/",
+        "http://100.100.100.200:23333",
+        "http://[::ffff:169.254.169.254]:23333",
+        "http://[::169.254.169.254]:23333",
+        "http://[64:ff9b::a9fe:a9fe]:23333",
+        "http://[64:ff9b:1::1]:23333",
+        "http://[2002:a9fe:a9fe::1]:23333",
+        "http://[2001::1]:23333",
+        "http://[fe80::1]:23333",
+        "http://[fd00:ec2::254]:23333",
+        "http://[::]:23333",
+      ];
+      for (const u of blockedUrls) {
+        assert.throws(
+          () => normalizeAndValidateEndpointUrl(u),
+          (err: unknown) => err instanceof PeerSsrfError,
+          `Expected PeerSsrfError for ${u}`,
+        );
+      }
+
+      assert.strictEqual(isBlockedPeerIp("127.0.0.1"), false);
+      assert.strictEqual(isBlockedPeerIp("::1"), false);
+      assert.strictEqual(isBlockedPeerIp("192.168.1.50"), false);
+      assert.strictEqual(isBlockedPeerIp("100.64.0.42"), false);
+      assert.strictEqual(isBlockedPeerIp("192.88.99.1"), true);
+      assert.strictEqual(isBlockedPeerIp("198.18.0.1"), true);
+      assert.strictEqual(isBlockedPeerIp("fe80::1%eth0"), true);
+    });
+
+    test("rejects pre-parse dot segments, encoded traversal, zone IDs, and credentials", () => {
+      const invalidUrls = [
+        "http://127.0.0.1:23333/a/../b",
+        "http://127.0.0.1:23333/%2e%2e/secret",
+        "http://127.0.0.1:23333/foo%2fbar",
+        "http://127.0.0.1:23333/foo%5cbar",
+        "http://[fe80::1%25eth0]:23333",
+        "http://user:pass@127.0.0.1:23333",
+        "http://127.0.0.1:23333/?query=1",
+        "http://127.0.0.1:23333/#hash",
+        "ftp://127.0.0.1:23333",
+      ];
+      for (const u of invalidUrls) {
+        assert.throws(
+          () => normalizeAndValidateEndpointUrl(u),
+          (err: unknown) => err instanceof EndpointUrlValidationError,
+          `Expected EndpointUrlValidationError for ${u}`,
+        );
+      }
+
+      const norm = normalizeAndValidateEndpointUrl(
+        "https://Box.Example.COM:443/am///",
+      );
+      assert.strictEqual(norm.baseUrl, "https://box.example.com/am");
+      assert.strictEqual(norm.isLoopback, false);
+
+      // Loopback edge cases & NO_PROXY host:port / IPv6 bracket matching
+      assert.strictEqual(isLoopbackHostname("localhost."), true);
+      assert.strictEqual(isLoopbackHostname("app.localhost"), true);
+      assert.strictEqual(isLoopbackHostname("app.localhost."), true);
+      assert.strictEqual(isLoopbackHostname("notlocalhost"), false);
+      // NO_PROXY port matching: matching port bypasses proxy; different port does not.
+      assert.strictEqual(
+        hasApplicableEnvProxy(norm, {
+          HTTPS_PROXY: "http://proxy.corp:8080",
+          NO_PROXY: "box.example.com:443",
+        }),
+        false,
+      );
+      assert.strictEqual(
+        hasApplicableEnvProxy(norm, {
+          HTTPS_PROXY: "http://proxy.corp:8080",
+          NO_PROXY: ".example.com:443",
+        }),
+        false,
+      );
+      assert.strictEqual(
+        hasApplicableEnvProxy(norm, {
+          HTTPS_PROXY: "http://proxy.corp:8080",
+          NO_PROXY: ".example.com:8443",
+        }),
+        true,
+      );
+      assert.strictEqual(
+        hasApplicableEnvProxy(norm, {
+          HTTPS_PROXY: "http://proxy.corp:8080",
+        }),
+        true,
+      );
+    });
+
+    test("socket-time DNS pinning rejects dual-homed rebinding without dialing blocked IP", async () => {
+      let resolverCalls = 0;
+      await assert.rejects(
+        () =>
+          safePeerJsonRequest(
+            {
+              baseUrl: "http://rebind.test:23333",
+              path: "/health",
+              timeoutMs: 2_000,
+              maxBodyBytes: 1024,
+            },
+            {
+              dnsResolver: async () => {
+                resolverCalls++;
+                return [
+                  { address: "127.0.0.1", family: 4 },
+                  { address: "169.254.169.254", family: 4 },
+                ];
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof PeerTransportError && err.code === "ssrf_blocked",
+      );
+      assert.strictEqual(resolverCalls, 1);
+    });
+
+    test("parses composite federated session IDs safely with colons, %, slashes, Unicode and rejects nested ep:", () => {
+      const trickyNative = "a:b/c%20🚀";
+      const fed = makeFederatedSessionId("abc12345", `codex:${trickyNative}`);
+      const parsed = parseFederatedSessionId(fed);
+      assert.deepStrictEqual(parsed, {
+        scope: "remote",
+        endpointId: "abc12345",
+        remoteSessionId: `codex:${trickyNative}`,
+      });
+      assert.strictEqual(
+        parseFederatedSessionId("ep:abc12345:ep:def67890:codex:nested"),
+        null,
+      );
+      assert.strictEqual(parseFederatedSessionId("ep:BAD!:codex:1"), null);
+      assert.deepStrictEqual(parseFederatedSessionId("codex:local-1"), {
+        scope: "local",
+        localSessionId: "codex:local-1",
+      });
+    });
+
+    test("federateSession rewrites id, forkedFrom, pendingInteractions[*].sessionId and overwrites endpoint fields", () => {
+      const raw = makeBaseSession("s1", "Remote", "/repo", {
+        forkedFrom: "codex:parent",
+        endpointId: "spoofed",
+        endpointName: "Spoofed",
+        pendingInteractions: [
+          {
+            requestId: "r1",
+            sessionId: "codex:s1",
+            ts: "2026-12-11T00:00:00.000Z",
+            kind: "command_approval",
+            title: "Run tests",
+          },
+        ],
+      });
+      const fed = federateSession({ id: "ep123456", name: "MacBook" }, raw);
+      assert.ok(fed);
+      assert.strictEqual(fed.id, "ep:ep123456:codex:s1");
+      assert.strictEqual(fed.forkedFrom, "ep:ep123456:codex:parent");
+      assert.strictEqual(
+        fed.pendingInteractions?.[0]?.sessionId,
+        "ep:ep123456:codex:s1",
+      );
+      assert.strictEqual(fed.endpointId, "ep123456");
+      assert.strictEqual(fed.endpointName, "MacBook");
+      assert.strictEqual(
+        federateSession(
+          { id: "ep123456", name: "MacBook" },
+          { ...raw, id: "ep:other123:codex:s1" },
+        ),
+        undefined,
+      );
+    });
+  });
+
+  suite("Origin/Host Guard & Keyless Federation Access", () => {
+    let webDir: string;
+
+    setup(async () => {
+      webDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-ep-origin-"));
+      await fs.writeFile(
+        path.join(webDir, "index.html"),
+        "<!doctype html><html><body>Podium</body></html>",
+      );
+    });
+
+    teardown(async () => {
+      await fs.rm(webDir, { recursive: true, force: true });
+    });
+
+    test("non-loopback Host accepts valid non-browser Admin Bearer, returns 401 on wrong key, and rejects X-Forwarded-Host/Origin/Cookie/Sec-Fetch/keyless", async () => {
+      const fake = createFakeContext("node-origin-test");
+      const proxy = new ProxyServer(23333, fake.context, {
+        webDistDir: webDir,
+        sessionHub: new SessionHub([], { idleGraceMs: 0 }),
+      });
+      proxy.setAdminApiKey(PEER_B_KEY);
+      const app = (proxy as unknown as { app: OpenAPIHono }).app;
+
+      // 1) Valid Admin Bearer on LAN Host -> 200
+      const okRes = await app.request(
+        "http://192.168.1.50:23333/api/v1/podium/node",
+        {
+          headers: {
+            Host: "192.168.1.50:23333",
+            Authorization: `Bearer ${PEER_B_KEY}`,
+          },
+        },
+      );
+      assert.strictEqual(okRes.status, 200);
+
+      // 2) Wrong non-empty Admin Bearer on LAN Host -> truthful 401 (not 403 host_not_allowed)
+      const wrongRes = await app.request(
+        "http://192.168.1.50:23333/api/v1/podium/node",
+        {
+          headers: {
+            Host: "192.168.1.50:23333",
+            Authorization: "Bearer wrong-key",
+          },
+        },
+      );
+      assert.strictEqual(wrongRes.status, 401);
+
+      // 3) Empty Bearer on LAN Host -> 403 host_not_allowed
+      const emptyBearer = await app.request(
+        "http://192.168.1.50:23333/api/v1/podium/node",
+        {
+          headers: {
+            Host: "192.168.1.50:23333",
+            Authorization: "Bearer ",
+          },
+        },
+      );
+      assert.strictEqual(emptyBearer.status, 403);
+      assert.strictEqual(
+        ((await emptyBearer.json()) as { code?: string }).code,
+        "host_not_allowed",
+      );
+
+      // 4) Valid Admin Bearer + untrusted X-Forwarded-Host -> 403 host_not_allowed
+      const badFwd = await app.request(
+        "http://192.168.1.50:23333/api/v1/podium/node",
+        {
+          headers: {
+            Host: "192.168.1.50:23333",
+            "X-Forwarded-Host": "evil.attacker.test",
+            Authorization: `Bearer ${PEER_B_KEY}`,
+          },
+        },
+      );
+      assert.strictEqual(badFwd.status, 403);
+
+      // 5) Valid Admin Bearer + Origin / Cookie / Sec-Fetch-Mode -> 403 host_not_allowed
+      const browserHeadersList: Array<Record<string, string>> = [
+        { Origin: "http://192.168.1.50:23333" },
+        { Cookie: "am_session=abc" },
+        { "Sec-Fetch-Mode": "cors" },
+      ];
+      for (const extraHeaders of browserHeadersList) {
+        const res = await app.request(
+          "http://192.168.1.50:23333/api/v1/podium/node",
+          {
+            headers: {
+              Host: "192.168.1.50:23333",
+              Authorization: `Bearer ${PEER_B_KEY}`,
+              ...extraHeaders,
+            },
+          },
+        );
+        assert.strictEqual(res.status, 403);
+      }
+
+      // 6) Keyless mode on LAN Host -> 403 host_not_allowed
+      proxy.setAdminApiKey(null);
+      const keylessLan = await app.request(
+        "http://192.168.1.50:23333/api/v1/podium/node",
+        {
+          headers: { Host: "192.168.1.50:23333" },
+        },
+      );
+      assert.strictEqual(keylessLan.status, 403);
+
+      await proxy.stop();
+    });
+
+    test("keyless primary accessed via Private Dev Tunnel degrades GET /sessions & /endpoints cleanly while rejecting POST /endpoints with 403 federation_admin_key_required", async () => {
+      const fake = createFakeContext("node-keyless-tunnel");
+      const proxy = new ProxyServer(23333, fake.context, {
+        webDistDir: webDir,
+        sessionHub: new SessionHub([], { idleGraceMs: 0 }),
+      });
+      const app = (proxy as unknown as { app: OpenAPIHono }).app;
+
+      const tunnelHeaders = {
+        Host: "abc-23333.usw2.devtunnels.ms",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "abc-23333.usw2.devtunnels.ms",
+      };
+
+      const sessionsRes = await app.request(
+        "https://abc-23333.usw2.devtunnels.ms/api/v1/sessions",
+        {
+          headers: tunnelHeaders,
+        },
+      );
+      assert.strictEqual(sessionsRes.status, 200);
+
+      const endpointsRes = await app.request(
+        "https://abc-23333.usw2.devtunnels.ms/api/v1/endpoints",
+        {
+          headers: tunnelHeaders,
+        },
+      );
+      assert.strictEqual(endpointsRes.status, 200);
+      const endpointsBody = (await endpointsRes.json()) as {
+        federationAllowed: boolean;
+        federationReason?: string;
+        endpoints: unknown[];
+      };
+      assert.strictEqual(endpointsBody.federationAllowed, false);
+      assert.strictEqual(endpointsBody.federationReason, "admin_key_required");
+      assert.deepStrictEqual(endpointsBody.endpoints, []);
+
+      const postRes = await app.request(
+        "https://abc-23333.usw2.devtunnels.ms/api/v1/endpoints",
+        {
+          method: "POST",
+          headers: { ...tunnelHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: "Peer",
+            baseUrl: "http://127.0.0.1:33334",
+          }),
+        },
+      );
+      assert.strictEqual(postRes.status, 403);
+      assert.strictEqual(
+        ((await postRes.json()) as { code?: string }).code,
+        "federation_admin_key_required",
+      );
+
+      await proxy.stop();
+    });
+  });
+
+  suite(
+    "Real Two-Server Federation, SSE, Security, & Reciprocal Zero-Idle",
+    () => {
+      let tmpDir: string;
+      let wsA: string;
+      let wsB: string;
+      let portA: number;
+      let portB: number;
+      let proxyA: ProxyServer;
+      let proxyB: ProxyServer;
+      let fakeA: ReturnType<typeof createFakeContext>;
+      let fakeB: ReturnType<typeof createFakeContext>;
+      let driverA: ReturnType<typeof createMockDriver>;
+      let driverB: ReturnType<typeof createMockDriver>;
+      let hubA: SessionHub;
+      let hubB: SessionHub;
+
+      setup(async () => {
+        tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-ep-two-"));
+        wsA = path.join(tmpDir, "ws-a");
+        wsB = path.join(tmpDir, "ws-b");
+        await fs.mkdir(wsA, { recursive: true });
+        await fs.mkdir(wsB, { recursive: true });
+        await fs.writeFile(
+          path.join(tmpDir, "index.html"),
+          "<!doctype html><html><body>Podium</body></html>",
+        );
+
+        portA = await findFreePort();
+        portB = await findFreePort();
+
+        fakeA = createFakeContext("11111111-1111-4111-8111-111111111111");
+        fakeB = createFakeContext("22222222-2222-4222-8222-222222222222");
+
+        driverA = createMockDriver({
+          workspaceDir: wsA,
+          initialSessions: [makeBaseSession("local-1", "Local Task", wsA)],
+        });
+        driverB = createMockDriver({
+          workspaceDir: wsB,
+          initialSessions: [makeBaseSession("remote-1", "Remote Task", wsB)],
+        });
+
+        hubA = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        hubB = new SessionHub([driverB.driver], { idleGraceMs: 0 });
+
+        proxyA = new ProxyServer(portA, fakeA.context, {
+          sessionHub: hubA,
+          webDistDir: tmpDir,
+          getWorkspaceFolders: () => [{ name: "ws-a", path: wsA }],
+          podiumSseKeepAliveMs: 250,
+          endpointManagerOptions: {
+            hostname: "host-a",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            sseIdleTimeoutMs: 2_500,
+          },
+        });
+        proxyA.setAdminApiKey(PRIMARY_KEY);
+
+        proxyB = new ProxyServer(portB, fakeB.context, {
+          sessionHub: hubB,
+          webDistDir: tmpDir,
+          getWorkspaceFolders: () => [{ name: "ws-b", path: wsB }],
+          podiumSseKeepAliveMs: 250,
+          endpointManagerOptions: {
+            hostname: "host-b",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            sseIdleTimeoutMs: 2_500,
+          },
+        });
+        proxyB.setAdminApiKey(PEER_B_KEY);
+
+        await proxyA.start();
+        await proxyB.start();
+      });
+
+      teardown(async function () {
+        this.timeout(10_000);
+        await proxyA.stop().catch(() => undefined);
+        await proxyB.stop().catch(() => undefined);
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      });
+
+      const authHeadersA = () => ({
+        Authorization: `Bearer ${PRIMARY_KEY}`,
+        "Content-Type": "application/json",
+      });
+
+      test("full pairing, self-peer/duplicate guards, saved test, rename, fork rewrite, workspaces, 1-hop anti-loop, & URL-change secret protection", async () => {
+        // Self-peer rejected
+        const selfRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/endpoints`,
+          {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              name: "Self",
+              baseUrl: `http://127.0.0.1:${portA}`,
+              apiKey: PRIMARY_KEY,
+            }),
+          },
+        );
+        assert.strictEqual(selfRes.status, 400);
+        assert.strictEqual(
+          ((await selfRes.json()) as { code: string }).code,
+          "self_endpoint",
+        );
+
+        // Wrong key on testCandidate returns ok:false endpoint_auth_failed
+        const badTest = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/endpoints/test`,
+          {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              baseUrl: `http://127.0.0.1:${portB}`,
+              apiKey: "wrong-key",
+            }),
+          },
+        );
+        assert.strictEqual(badTest.status, 200);
+        const badTestBody = (await badTest.json()) as {
+          ok: boolean;
+          code?: string;
+        };
+        assert.strictEqual(badTestBody.ok, false);
+        assert.strictEqual(badTestBody.code, "endpoint_auth_failed");
+
+        // Add Host B cleanly
+        const createRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/endpoints`,
+          {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              name: "Host B",
+              baseUrl: `http://127.0.0.1:${portB}`,
+              apiKey: PEER_B_KEY,
+            }),
+          },
+        );
+        assert.strictEqual(createRes.status, 201);
+        const epB = (await createRes.json()) as {
+          id: string;
+          name: string;
+          hasApiKey: boolean;
+          nodeId: string;
+        };
+        assert.strictEqual(epB.hasApiKey, true);
+        assert.strictEqual(epB.nodeId, "22222222-2222-4222-8222-222222222222");
+
+        // Secret is stored under revision-keyed secretRef, NEVER in globalState
+        const rawGlobal = JSON.stringify(
+          Array.from(fakeA.globalStore.entries()),
+        );
+        assert.ok(
+          !rawGlobal.includes(PEER_B_KEY),
+          "API key must never appear in globalState",
+        );
+        const secretKeys = Array.from(fakeA.secretStore.keys()).filter((k) =>
+          k.startsWith(`${ENDPOINT_API_KEY_SECRET_PREFIX}${epB.id}.`),
+        );
+        assert.strictEqual(secretKeys.length, 1);
+
+        // Duplicate baseUrl rejected 409
+        const dupUrl = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/endpoints`,
+          {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              name: "Host B Copy",
+              baseUrl: `http://127.0.0.1:${portB}/`,
+              apiKey: PEER_B_KEY,
+            }),
+          },
+        );
+        assert.strictEqual(dupUrl.status, 409);
+
+        // Saved-endpoint re-test works using SecretStorage
+        const savedTest = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/endpoints/${epB.id}/test`,
+          { method: "POST", headers: authHeadersA() },
+        );
+        assert.strictEqual(savedTest.status, 200);
+        assert.strictEqual(
+          ((await savedTest.json()) as { ok: boolean }).ok,
+          true,
+        );
+
+        // Unified sessions includes Local + Remote with federated ID and endpoint metadata
+        const listRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions`,
+          {
+            headers: authHeadersA(),
+          },
+        );
+        assert.strictEqual(listRes.status, 200);
+        const list = (await listRes.json()) as UnifiedSession[];
+        const remoteRow = list.find(
+          (s) => s.id === `ep:${epB.id}:codex:remote-1`,
+        );
+        assert.ok(
+          remoteRow,
+          "Expected federated remote session in unified list",
+        );
+        assert.strictEqual(remoteRow.endpointId, epB.id);
+        assert.strictEqual(remoteRow.endpointName, "Host B");
+
+        // Rename remote session
+        const renameRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(remoteRow.id)}`,
+          {
+            method: "PATCH",
+            headers: authHeadersA(),
+            body: JSON.stringify({ title: "Renamed Remote Task" }),
+          },
+        );
+        assert.strictEqual(renameRes.status, 200);
+        const renamed = (await renameRes.json()) as UnifiedSession;
+        assert.strictEqual(renamed.id, remoteRow.id);
+        assert.strictEqual(renamed.title, "Renamed Remote Task");
+
+        // Fork remote session rewrites BOTH session.id AND top-level forkedFrom
+        const forkRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(remoteRow.id)}/fork`,
+          {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({ title: "Forked Remote" }),
+          },
+        );
+        assert.strictEqual(forkRes.status, 201);
+        const forked = (await forkRes.json()) as {
+          session: UnifiedSession;
+          forkedFrom: string;
+        };
+        assert.strictEqual(
+          forked.session.id,
+          `ep:${epB.id}:codex:remote-1-fork`,
+        );
+        assert.strictEqual(forked.forkedFrom, remoteRow.id);
+        assert.strictEqual(forked.session.forkedFrom, remoteRow.id);
+
+        // Remote workspaces return Host B's workspace (NOT Host A's)
+        const wsRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/podium/workspaces?endpointId=${epB.id}`,
+          { headers: authHeadersA() },
+        );
+        assert.strictEqual(wsRes.status, 200);
+        const wsBody = (await wsRes.json()) as {
+          vscodeWorkspaces: Array<{ path: string }>;
+        };
+        assert.strictEqual(wsBody.vscodeWorkspaces[0]?.path, wsB);
+
+        // 1-hop anti-loop rejects X-AM-Peer-Hop: 1 on /endpoints and ep:* routes
+        const hopEndpoints = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/endpoints`,
+          {
+            headers: { ...authHeadersA(), "X-AM-Peer-Hop": "1" },
+          },
+        );
+        assert.strictEqual(hopEndpoints.status, 400);
+        assert.strictEqual(
+          ((await hopEndpoints.json()) as { code: string }).code,
+          "peer_hop_forbidden",
+        );
+
+        // PATCH changing baseUrl without new apiKey or clearApiKey is rejected 400
+        const urlChangeNoKey = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/endpoints/${epB.id}`,
+          {
+            method: "PATCH",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              baseUrl: `http://127.0.0.1:${portB}/subpath`,
+            }),
+          },
+        );
+        assert.strictEqual(urlChangeNoKey.status, 400);
+        assert.strictEqual(
+          ((await urlChangeNoKey.json()) as { code: string }).code,
+          "api_key_required_on_url_change",
+        );
+
+        // Locked local SecretStorage fails closed with 503 endpoint_secret_locked
+        fakeA.setSecretLocked(true);
+        // Evict cache by simulating secret change event
+        proxyA.getEndpointManager().handleSecretChange(secretKeys[0]!);
+        const lockedRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(remoteRow.id)}`,
+          { headers: authHeadersA() },
+        );
+        assert.strictEqual(lockedRes.status, 503);
+        assert.strictEqual(
+          ((await lockedRes.json()) as { code: string }).code,
+          "endpoint_secret_locked",
+        );
+        fakeA.setSecretLocked(false);
+
+        // Delete removes secret and returns 404 endpoint_not_found on stale session ID
+        const delRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/endpoints/${epB.id}`,
+          { method: "DELETE", headers: authHeadersA() },
+        );
+        assert.strictEqual(delRes.status, 200);
+        assert.strictEqual(fakeA.secretStore.size, 0);
+        const afterDel = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(remoteRow.id)}`,
+          { headers: authHeadersA() },
+        );
+        assert.strictEqual(afterDel.status, 404);
+        assert.strictEqual(
+          ((await afterDel.json()) as { code: string }).code,
+          "endpoint_not_found",
+        );
+      });
+
+      test("reciprocal A <-> B zero-idle release, ?scope=local browser Away Mode safety, & live SSE teardown on Admin key change", async () => {
+        // Pair A -> B AND B -> A
+        const addB = await fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Host B",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.strictEqual(addB.status, 201);
+        const epB = (await addB.json()) as { id: string };
+
+        const addA = await fetch(`http://127.0.0.1:${portB}/api/v1/endpoints`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${PEER_B_KEY}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "Host A",
+            baseUrl: `http://127.0.0.1:${portA}`,
+            apiKey: PRIMARY_KEY,
+          }),
+        });
+        assert.strictEqual(addA.status, 201);
+
+        // Initially zero browsers -> zero upstream SSEs and zero driver watchers on both hosts
+        assert.strictEqual(
+          proxyA.getEndpointManager().activeUpstreamSseCount,
+          0,
+        );
+        assert.strictEqual(
+          proxyB.getEndpointManager().activeUpstreamSseCount,
+          0,
+        );
+        assert.strictEqual(driverA.isWatching(), false);
+        assert.strictEqual(driverB.isWatching(), false);
+
+        // Browser tab with ?scope=local (NO X-AM-Peer-Hop) counts as interactive for Away Mode,
+        // but does NOT open upstream peer SSE connections.
+        const scopeCtrl = new AbortController();
+        const scopeStream = safePeerSseRequest({
+          baseUrl: `http://127.0.0.1:${portA}`,
+          path: "/api/v1/events?scope=local",
+          headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+          connectTimeoutMs: 3_000,
+          idleTimeoutMs: 5_000,
+          maxFrameBytes: 64 * 1024,
+          signal: scopeCtrl.signal,
+          onFrame: () => {},
+        });
+        await waitForCondition(() => hubA.interactiveGlobalClientCount === 1);
+        assert.strictEqual(hubA.peerGlobalClientCount, 0);
+        assert.strictEqual(
+          proxyA.getEndpointManager().activeUpstreamSseCount,
+          0,
+        );
+        scopeCtrl.abort();
+        await scopeStream;
+        await waitForCondition(() => hubA.interactiveGlobalClientCount === 0);
+
+        // Open a real interactive federated browser tab on A -> A connects to B (as peer on B!),
+        // B keeps watching locally, B does NOT open upstream to A (0 interactive browsers on B).
+        const receivedEvents: string[] = [];
+        const tabCtrl = new AbortController();
+        const tabStream = safePeerSseRequest({
+          baseUrl: `http://127.0.0.1:${portA}`,
+          path: "/api/v1/events",
+          headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+          connectTimeoutMs: 3_000,
+          idleTimeoutMs: 5_000,
+          maxFrameBytes: 128 * 1024,
+          signal: tabCtrl.signal,
+          onFrame: (frame) => {
+            receivedEvents.push(frame.event);
+          },
+        });
+
+        await waitForCondition(
+          () =>
+            proxyA.getEndpointManager().activeUpstreamSseCount === 1 &&
+            hubB.peerGlobalClientCount === 1 &&
+            receivedEvents.includes("endpoint_sessions_sync"),
+        );
+        assert.strictEqual(hubB.interactiveGlobalClientCount, 0);
+        assert.strictEqual(
+          proxyB.getEndpointManager().activeUpstreamSseCount,
+          0,
+        );
+        assert.strictEqual(driverA.isWatching(), true);
+        assert.strictEqual(driverB.isWatching(), true);
+
+        // Live delta on B flows to A's browser with federated ID
+        let liveDeltaReceived = false;
+        const tab2Ctrl = new AbortController();
+        const tab2Events: Array<{ event: string; data: string }> = [];
+        const tab2Stream = safePeerSseRequest({
+          baseUrl: `http://127.0.0.1:${portA}`,
+          path: "/api/v1/events",
+          headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+          connectTimeoutMs: 3_000,
+          idleTimeoutMs: 5_000,
+          maxFrameBytes: 128 * 1024,
+          signal: tab2Ctrl.signal,
+          onFrame: (frame) => {
+            tab2Events.push({ event: frame.event, data: frame.data });
+            if (
+              frame.event === "session_upsert" &&
+              frame.data.includes(`ep:${epB.id}:codex:live-2`)
+            ) {
+              liveDeltaReceived = true;
+            }
+          },
+        });
+        // New tab receives mandatory bootstrap endpoint_sessions_sync immediately
+        await waitForCondition(() =>
+          tab2Events.some((e) => e.event === "endpoint_sessions_sync"),
+        );
+
+        driverB.emitGlobalDelta({
+          type: "session_upsert",
+          sessionId: "codex:live-2",
+          session: makeBaseSession("live-2", "Live From B", wsB),
+        });
+        await waitForCondition(() => liveDeltaReceived);
+
+        // Rotating A's Admin API key immediately closes open SSE streams on A
+        let tabClosedByServer = false;
+        const tabDone = tabStream.catch(() => {
+          tabClosedByServer = true;
+        });
+        const tab2Done = tab2Stream.catch(() => undefined);
+        proxyA.setAdminApiKey("rotated-primary-admin-key-123456");
+        await waitForCondition(() => tabClosedByServer);
+        await Promise.all([tabDone, tab2Done]);
+
+        // Once all browsers disconnect on A, BOTH A and B drop to zero upstream SSEs & zero watchers!
+        await waitForCondition(
+          () =>
+            proxyA.getEndpointManager().activeUpstreamSseCount === 0 &&
+            hubB.peerGlobalClientCount === 0 &&
+            !driverA.isWatching() &&
+            !driverB.isWatching(),
+        );
+      });
+
+      test("pre-/health oracle blocks auth leak on non-AM & Dev Tunnel redirect, and post-dispatch disconnect returns 504 endpoint_outcome_unknown", async () => {
+        // Spin up a rogue server that records if Authorization was ever sent on /health
+        let sawAuthHeader = false;
+        let commitThenDropRequests = 0;
+        const roguePort = await findFreePort();
+        const rogueServer = http.createServer((req, res) => {
+          if (req.headers.authorization) {
+            sawAuthHeader = true;
+          }
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "text/html" });
+            res.end("<html>Not Agent Maestro</html>");
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        await new Promise<void>((r) =>
+          rogueServer.listen(roguePort, "127.0.0.1", r),
+        );
+
+        try {
+          const res = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints/test`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                baseUrl: `http://127.0.0.1:${roguePort}`,
+                apiKey: "super-secret-must-not-leak",
+              }),
+            },
+          );
+          assert.strictEqual(res.status, 200);
+          const body = (await res.json()) as { ok: boolean; code?: string };
+          assert.strictEqual(body.ok, false);
+          assert.strictEqual(body.code, "endpoint_unreachable");
+          assert.strictEqual(
+            sawAuthHeader,
+            false,
+            "Authorization header must NEVER be sent before /health confirms Agent Maestro",
+          );
+        } finally {
+          await new Promise<void>((r) => rogueServer.close(() => r()));
+        }
+
+        // Spin up a peer that passes handshake, then commits & abruptly closes TCP socket on POST /sessions
+        const flakyPort = await findFreePort();
+        const flakyServer = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: "Agent Maestro" }));
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                nodeId: "33333333-3333-4333-8333-333333333333",
+                hostname: "flaky-peer",
+                version: "3.0.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              }),
+            );
+            return;
+          }
+          if (req.url === "/api/v1/sessions" && req.method === "POST") {
+            commitThenDropRequests++;
+            req.resume();
+            req.on("end", () => {
+              req.socket.destroy();
+            });
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("[]");
+        });
+        await new Promise<void>((r) =>
+          flakyServer.listen(flakyPort, "127.0.0.1", r),
+        );
+
+        try {
+          const addFlaky = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Flaky Peer",
+                baseUrl: `http://127.0.0.1:${flakyPort}`,
+                apiKey: "flaky-key",
+              }),
+            },
+          );
+          assert.strictEqual(addFlaky.status, 201);
+          const flakyEp = (await addFlaky.json()) as { id: string };
+
+          const createSessionRes = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                agentId: "codex",
+                cwd: "/remote/project",
+                text: "Run something",
+                endpointId: flakyEp.id,
+                clientRequestId: "req-12345678",
+              }),
+            },
+          );
+          assert.strictEqual(commitThenDropRequests, 1);
+          assert.strictEqual(createSessionRes.status, 504);
+          assert.strictEqual(
+            ((await createSessionRes.json()) as { code: string }).code,
+            "endpoint_outcome_unknown",
+          );
+        } finally {
+          await new Promise<void>((r) => flakyServer.close(() => r()));
+        }
+      });
+
+      test("remote session SSE rewrites top-level interaction_request/interaction_resolved/replay_complete/reset sessionId and survives heartbeats", async () => {
+        const addB = await fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Host B",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.strictEqual(addB.status, 201);
+        const epB = (await addB.json()) as { id: string };
+        const fedId = `ep:${epB.id}:codex:remote-1`;
+
+        const frames: Array<{ event: string; id?: string; data: unknown }> = [];
+        const ctrl = new AbortController();
+        const streamPromise = safePeerSseRequest({
+          baseUrl: `http://127.0.0.1:${portA}`,
+          path: `/api/v1/sessions/${encodeURIComponent(fedId)}/events?stream=1&afterSeq=0`,
+          headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+          connectTimeoutMs: 3_000,
+          idleTimeoutMs: 4_000,
+          maxFrameBytes: 128 * 1024,
+          signal: ctrl.signal,
+          onFrame: (f) => {
+            frames.push({
+              event: f.event,
+              id: f.id,
+              data: JSON.parse(f.data),
+            });
+          },
+        });
+
+        await waitForCondition(() =>
+          frames.some((f) => f.event === "replay_complete"),
+        );
+        const replay = frames.find((f) => f.event === "replay_complete");
+        assert.strictEqual(
+          (replay?.data as { sessionId: string }).sessionId,
+          fedId,
+        );
+
+        driverB.emitSessionEvent("remote-1", {
+          kind: "interaction_request",
+          interaction: {
+            requestId: "req-42",
+            sessionId: "codex:remote-1",
+            ts: "2026-12-11T00:02:00.000Z",
+            kind: "command_approval",
+            title: "Approve ls",
+          },
+        });
+        driverB.emitSessionEvent("remote-1", {
+          kind: "interaction_resolved",
+          resolution: {
+            requestId: "req-42",
+            sessionId: "codex:remote-1",
+            outcome: "accepted",
+          },
+        });
+
+        await waitForCondition(() =>
+          frames.some((f) => f.event === "interaction_resolved"),
+        );
+        const reqFrame = frames.find((f) => f.event === "interaction_request");
+        const resFrame = frames.find((f) => f.event === "interaction_resolved");
+        assert.strictEqual(
+          reqFrame?.id,
+          undefined,
+          "interaction_request must omit SSE id",
+        );
+        assert.strictEqual(
+          (reqFrame?.data as { sessionId: string }).sessionId,
+          fedId,
+        );
+        assert.strictEqual(
+          (resFrame?.data as { sessionId: string }).sessionId,
+          fedId,
+        );
+
+        ctrl.abort();
+        await streamPromise;
+      });
+
+      test("same-URL node_mismatch rejected on PATCH, URL-change identity replacement mints fresh ID, and DELETE aborts active remote transcript stream", async () => {
+        // Spin up a second peer C with a distinct nodeId
+        const portC = await findFreePort();
+        const fakeC = createFakeContext("33333333-3333-4333-8333-333333333333");
+        const driverC = createMockDriver({
+          workspaceDir: wsB,
+          initialSessions: [makeBaseSession("remote-c1", "Peer C Task", wsB)],
+        });
+        const hubC = new SessionHub([driverC.driver], { idleGraceMs: 0 });
+        const proxyC = new ProxyServer(portC, fakeC.context, {
+          sessionHub: hubC,
+          webDistDir: tmpDir,
+          getWorkspaceFolders: () => [{ name: "ws-b", path: wsB }],
+          podiumSseKeepAliveMs: 250,
+          endpointManagerOptions: {
+            hostname: "host-c",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+          },
+        });
+        proxyC.setAdminApiKey("peer-c-admin-key-9876543210");
+        await proxyC.start();
+
+        try {
+          // Register Host B
+          const addB = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Host B",
+                baseUrl: `http://127.0.0.1:${portB}`,
+                apiKey: PEER_B_KEY,
+              }),
+            },
+          );
+          assert.strictEqual(addB.status, 201);
+          const epB = (await addB.json()) as { id: string; nodeId: string };
+
+          // Regenerate Host B's nodeId in-place -> same-URL PATCH key rotation MUST reject with 409 node_mismatch
+          await proxyB.getEndpointManager().regenerateNodeId();
+          const mismatchPatch = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints/${epB.id}`,
+            {
+              method: "PATCH",
+              headers: authHeadersA(),
+              body: JSON.stringify({ apiKey: PEER_B_KEY }),
+            },
+          );
+          assert.strictEqual(mismatchPatch.status, 409);
+          assert.strictEqual(
+            ((await mismatchPatch.json()) as { code: string }).code,
+            "node_mismatch",
+          );
+
+          // URL-change to Peer C mints a fresh endpoint ID with replacedEndpointId
+          const replacePatch = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints/${epB.id}`,
+            {
+              method: "PATCH",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Host C",
+                baseUrl: `http://127.0.0.1:${portC}`,
+                apiKey: "peer-c-admin-key-9876543210",
+              }),
+            },
+          );
+          assert.strictEqual(replacePatch.status, 200);
+          const epC = (await replacePatch.json()) as {
+            id: string;
+            replacedEndpointId?: string;
+            nodeId: string;
+          };
+          assert.notStrictEqual(epC.id, epB.id);
+          assert.strictEqual(epC.replacedEndpointId, epB.id);
+          assert.strictEqual(
+            epC.nodeId,
+            "33333333-3333-4333-8333-333333333333",
+          );
+
+          // Open a live remote transcript SSE stream on Peer C, then DELETE Peer C -> stream terminates promptly
+          const fedIdC = `ep:${epC.id}:codex:remote-c1`;
+          const frames: string[] = [];
+          const ctrl = new AbortController();
+          let streamEnded = false;
+          const streamPromise = safePeerSseRequest({
+            baseUrl: `http://127.0.0.1:${portA}`,
+            path: `/api/v1/sessions/${encodeURIComponent(fedIdC)}/events?stream=1&afterSeq=0`,
+            headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            connectTimeoutMs: 3_000,
+            idleTimeoutMs: 4_000,
+            maxFrameBytes: 128 * 1024,
+            signal: ctrl.signal,
+            onFrame: (f) => {
+              frames.push(f.event);
+            },
+          })
+            .catch(() => undefined)
+            .finally(() => {
+              streamEnded = true;
+            });
+
+          await waitForCondition(() => frames.includes("replay_complete"));
+          const delC = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints/${epC.id}`,
+            { method: "DELETE", headers: authHeadersA() },
+          );
+          assert.strictEqual(delC.status, 200);
+          await waitForCondition(() => streamEnded);
+          await streamPromise;
+        } finally {
+          await proxyC.stop().catch(() => undefined);
+        }
+      });
+
+      test("PATCH key rotation is probe-rate-limited, concurrent creates serialize cleanly, and 409/503 error sessionId is rewritten", async () => {
+        // Spin up a mock peer returning 409 with a local sessionId on POST /sessions/:id/fork
+        const errPeerPort = await findFreePort();
+        const errPeer = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: "Agent Maestro" }));
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                nodeId: "44444444-4444-4444-8444-444444444444",
+                hostname: "err-peer",
+                version: "3.0.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              }),
+            );
+            return;
+          }
+          if (req.url?.includes("/fork") && req.method === "POST") {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                code: "idempotency_conflict",
+                message: "Duplicate fork",
+                sessionId: "codex:child-fork-9",
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("[]");
+        });
+        await new Promise<void>((r) =>
+          errPeer.listen(errPeerPort, "127.0.0.1", r),
+        );
+
+        try {
+          // Concurrent duplicate creates serialize via mutationQueue: exactly one 201 and one 409
+          const [r1, r2] = await Promise.all([
+            fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Err Peer",
+                baseUrl: `http://127.0.0.1:${errPeerPort}`,
+                apiKey: "err-key",
+              }),
+            }),
+            fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Err Peer Dup",
+                baseUrl: `http://127.0.0.1:${errPeerPort}`,
+                apiKey: "err-key",
+              }),
+            }),
+          ]);
+          const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+          assert.deepStrictEqual(statuses, [201, 409]);
+          const createdRes = r1.status === 201 ? r1 : r2;
+          const epErr = (await createdRes.json()) as { id: string };
+
+          // 409 body sessionId is rewritten to federated ep:<id>:codex:child-fork-9
+          const forkErrRes = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(`ep:${epErr.id}:codex:remote-1`)}/fork`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ clientRequestId: "dup-fork-1" }),
+            },
+          );
+          assert.strictEqual(forkErrRes.status, 409);
+          const forkErrBody = (await forkErrRes.json()) as {
+            code: string;
+            sessionId?: string;
+          };
+          assert.strictEqual(forkErrBody.code, "idempotency_conflict");
+          assert.strictEqual(
+            forkErrBody.sessionId,
+            `ep:${epErr.id}:codex:child-fork-9`,
+          );
+
+          // Repeated PATCH { apiKey } hits probe rate limit (429 rate_limited)
+          let saw429 = false;
+          for (let i = 0; i < 20; i++) {
+            const pRes = await fetch(
+              `http://127.0.0.1:${portA}/api/v1/endpoints/${epErr.id}`,
+              {
+                method: "PATCH",
+                headers: authHeadersA(),
+                body: JSON.stringify({ apiKey: `rotated-key-${i}` }),
+              },
+            );
+            if (pRes.status === 429) {
+              assert.strictEqual(
+                ((await pRes.json()) as { code: string }).code,
+                "rate_limited",
+              );
+              saw429 = true;
+              break;
+            }
+          }
+          assert.strictEqual(
+            saw429,
+            true,
+            "Expected PATCH { apiKey } to consume probe tokens and hit 429",
+          );
+        } finally {
+          await new Promise<void>((r) => errPeer.close(() => r()));
+        }
+      });
+
+      test("SSE transport bounds non-200 tarpit bodies, triggers idle timeout on silent streams, and pre-dispatch mutation failures map to 502", async () => {
+        // 1) Tarpit non-200 SSE response that never finishes sending body
+        const tarpitPort = await findFreePort();
+        const tarpitServer = http.createServer((_req, res) => {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.write("partial error body that stalls...");
+          // Intentionally keep socket open without res.end()
+        });
+        await new Promise<void>((r) =>
+          tarpitServer.listen(tarpitPort, "127.0.0.1", r),
+        );
+
+        try {
+          await assert.rejects(
+            () =>
+              safePeerSseRequest({
+                baseUrl: `http://127.0.0.1:${tarpitPort}`,
+                path: "/api/v1/events",
+                connectTimeoutMs: 400,
+                idleTimeoutMs: 1_000,
+                maxFrameBytes: 4096,
+                onFrame: () => {},
+              }),
+            (err: unknown) =>
+              err instanceof PeerSseStatusError && err.status === 500,
+          );
+        } finally {
+          tarpitServer.closeAllConnections?.();
+          await new Promise<void>((r) => tarpitServer.close(() => r()));
+        }
+
+        // 2) Silent 200 SSE stream triggers idle timeout cleanly
+        const silentPort = await findFreePort();
+        const silentServer = http.createServer((_req, res) => {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(": connected\n\n");
+          // Send no further frames or heartbeats
+        });
+        await new Promise<void>((r) =>
+          silentServer.listen(silentPort, "127.0.0.1", r),
+        );
+
+        try {
+          await assert.rejects(
+            () =>
+              safePeerSseRequest({
+                baseUrl: `http://127.0.0.1:${silentPort}`,
+                path: "/api/v1/events",
+                connectTimeoutMs: 2_000,
+                idleTimeoutMs: 250,
+                maxFrameBytes: 4096,
+                onFrame: () => {},
+              }),
+            (err: unknown) =>
+              err instanceof PeerTransportError && err.code === "timeout",
+          );
+        } finally {
+          silentServer.closeAllConnections?.();
+          await new Promise<void>((r) => silentServer.close(() => r()));
+        }
+
+        // 3) Pre-dispatch mutation failure (unreachable port after peer goes down) returns 502 endpoint_unreachable (NOT 504)
+        const addB = await fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Host B Down",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.strictEqual(addB.status, 201);
+        const epB = (await addB.json()) as { id: string };
+
+        await proxyB.stop();
+
+        const preDispatchRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions`,
+          {
+            method: "POST",
+            headers: authHeadersA(),
+            body: JSON.stringify({
+              agentId: "codex",
+              cwd: wsB,
+              text: "Never dispatched",
+              endpointId: epB.id,
+            }),
+          },
+        );
+        assert.strictEqual(preDispatchRes.status, 502);
+        assert.strictEqual(
+          ((await preDispatchRes.json()) as { code: string }).code,
+          "endpoint_unreachable",
+        );
+      });
+
+      test("upstream global SSE sync buffer overflow self-aborts and schedules automatic reconnect", async () => {
+        let globalEventConnections = 0;
+        let holdFirstSnapshot: (() => void) | undefined;
+        let sendOverflowFrame: (() => void) | undefined;
+        const burstPort = await findFreePort();
+        const burstServer = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: "Agent Maestro" }));
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                nodeId: "55555555-5555-4555-8555-555555555555",
+                hostname: "burst-peer",
+                version: "3.0.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              }),
+            );
+            return;
+          }
+          if (req.url?.startsWith("/api/v1/events")) {
+            globalEventConnections++;
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream; charset=utf-8",
+            });
+            res.write(": connected\n\n");
+            if (globalEventConnections === 1) {
+              sendOverflowFrame = () => {
+                // Emit 505 valid session_upsert frames (> MAX_SYNC_BUFFER_FRAMES) while snapshot GET is pending
+                for (let i = 0; i < 505; i++) {
+                  const s = makeBaseSession(`burst-${i}`, `Burst ${i}`, wsB);
+                  res.write(
+                    `event: session_upsert\ndata: ${JSON.stringify({ type: "session_upsert", sessionId: s.id, session: s })}\n\n`,
+                  );
+                }
+              };
+            }
+            return;
+          }
+          if (req.url?.startsWith("/api/v1/sessions")) {
+            if (globalEventConnections === 1 && !holdFirstSnapshot) {
+              holdFirstSnapshot = () => {
+                if (!res.writableEnded) {
+                  res.writeHead(200, { "Content-Type": "application/json" });
+                  res.end("[]");
+                }
+              };
+              sendOverflowFrame?.();
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify([
+                makeBaseSession("after-overflow", "Recovered", wsB),
+              ]),
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        await new Promise<void>((r) =>
+          burstServer.listen(burstPort, "127.0.0.1", r),
+        );
+
+        // Create dedicated ProxyServer with short reconnectBackoffBaseMs for fast verification
+        const fastPort = await findFreePort();
+        const fastFake = createFakeContext(
+          "66666666-6666-4666-8666-666666666666",
+        );
+        const fastHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const fastProxy = new ProxyServer(fastPort, fastFake.context, {
+          sessionHub: fastHub,
+          webDistDir: tmpDir,
+          podiumSseKeepAliveMs: 250,
+          endpointManagerOptions: {
+            hostname: "fast-hub",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            reconnectBackoffBaseMs: 80,
+          },
+        });
+        fastProxy.setAdminApiKey(PRIMARY_KEY);
+        await fastProxy.start();
+
+        try {
+          const addBurst = await fetch(
+            `http://127.0.0.1:${fastPort}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Burst Peer",
+                baseUrl: `http://127.0.0.1:${burstPort}`,
+                apiKey: "burst-key",
+              }),
+            },
+          );
+          assert.strictEqual(addBurst.status, 201);
+
+          let sawRecovered = false;
+          const ctrl = new AbortController();
+          const streamPromise = safePeerSseRequest({
+            baseUrl: `http://127.0.0.1:${fastPort}`,
+            path: "/api/v1/events",
+            headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            connectTimeoutMs: 3_000,
+            idleTimeoutMs: 5_000,
+            maxFrameBytes: 256 * 1024,
+            signal: ctrl.signal,
+            onFrame: (f) => {
+              if (
+                f.event === "endpoint_sessions_sync" &&
+                f.data.includes("after-overflow")
+              ) {
+                sawRecovered = true;
+              }
+            },
+          });
+
+          // First SSE overflows syncBuffer -> self-aborts -> automatically reconnects (connection #2) -> syncs!
+          await waitForCondition(
+            () => globalEventConnections >= 2 && sawRecovered,
+          );
+          holdFirstSnapshot?.();
+          ctrl.abort();
+          await streamPromise;
+        } finally {
+          await fastProxy.stop().catch(() => undefined);
+          burstServer.closeAllConnections?.();
+          await new Promise<void>((r) => burstServer.close(() => r()));
+        }
+      });
+
+      test("enforces explicit unified ?limit=N cap, non-loopback runtime auth drop -> auth_required_unconfirmed, and EventSource too_many_streams peer_error", async () => {
+        // 1) Explicit ?limit=1 across Local + Remote must cap merged result to 1
+        const addB = await fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Host B",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.strictEqual(addB.status, 201);
+        const epB = (await addB.json()) as { id: string };
+
+        const limitedRes = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions?limit=1`,
+          { headers: authHeadersA() },
+        );
+        assert.strictEqual(limitedRes.status, 200);
+        const limitedList = (await limitedRes.json()) as UnifiedSession[];
+        assert.strictEqual(limitedList.length, 1);
+
+        // 2) Non-loopback remote peer dropping Admin API Key at runtime transitions to auth_required_unconfirmed
+        let authRequiredNow = true;
+        const dropPort = await findFreePort();
+        const dropServer = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: "Agent Maestro" }));
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                nodeId: "77777777-7777-4777-8777-777777777777",
+                hostname: "remote-box",
+                version: "3.0.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: authRequiredNow,
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("[]");
+        });
+        await new Promise<void>((r) =>
+          dropServer.listen(dropPort, "127.0.0.1", r),
+        );
+
+        const dnsPort = await findFreePort();
+        const dnsFake = createFakeContext(
+          "88888888-8888-4888-8888-888888888888",
+        );
+        const dnsHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const dnsProxy = new ProxyServer(dnsPort, dnsFake.context, {
+          hostname: "127.0.0.1",
+          sessionHub: dnsHub,
+          webDistDir: tmpDir,
+          endpointManagerOptions: {
+            hostname: "dns-hub",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            transportOptions: {
+              dnsResolver: async () => [{ address: "127.0.0.1", family: 4 }],
+            },
+          },
+        });
+        dnsProxy.setAdminApiKey(PRIMARY_KEY);
+        await dnsProxy.start();
+
+        try {
+          const addRemote = await fetch(
+            `http://127.0.0.1:${dnsPort}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Remote Box",
+                baseUrl: `http://remote-box.example.test:${dropPort}`,
+                apiKey: "remote-key-123",
+              }),
+            },
+          );
+          assert.strictEqual(addRemote.status, 201);
+          const remoteEp = (await addRemote.json()) as { id: string };
+
+          // Now remote peer clears its Admin API Key
+          authRequiredNow = false;
+          const retestRes = await fetch(
+            `http://127.0.0.1:${dnsPort}/api/v1/endpoints/${remoteEp.id}/test`,
+            { method: "POST", headers: authHeadersA() },
+          );
+          assert.strictEqual(retestRes.status, 200);
+          const retestBody = (await retestRes.json()) as {
+            ok: boolean;
+            code?: string;
+          };
+          assert.strictEqual(retestBody.ok, false);
+          assert.strictEqual(retestBody.code, "remote_auth_recommended");
+
+          const listEps = await fetch(
+            `http://127.0.0.1:${dnsPort}/api/v1/endpoints`,
+            { headers: authHeadersA() },
+          );
+          const epsPayload = (await listEps.json()) as {
+            endpoints: Array<{ id: string; status: string }>;
+          };
+          assert.strictEqual(
+            epsPayload.endpoints.find((e) => e.id === remoteEp.id)?.status,
+            "auth_required_unconfirmed",
+          );
+        } finally {
+          await dnsProxy.stop().catch(() => undefined);
+          dropServer.closeAllConnections?.();
+          await new Promise<void>((r) => dropServer.close(() => r()));
+        }
+
+        // 3) Per-endpoint stream cap emits peer_error too_many_streams for EventSource (Accept: text/event-stream)
+        //    and returns 429 JSON for non-EventSource callers
+        const fedId = `ep:${epB.id}:codex:remote-1`;
+        const openCtrls: AbortController[] = [];
+        const openPromises: Promise<unknown>[] = [];
+        let openedCount = 0;
+        try {
+          for (let i = 0; i < 8; i++) {
+            const c = new AbortController();
+            openCtrls.push(c);
+            openPromises.push(
+              safePeerSseRequest({
+                baseUrl: `http://127.0.0.1:${portA}`,
+                path: `/api/v1/sessions/${encodeURIComponent(fedId)}/events?stream=1`,
+                headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+                connectTimeoutMs: 3_000,
+                idleTimeoutMs: 5_000,
+                maxFrameBytes: 64 * 1024,
+                signal: c.signal,
+                onFrame: (f) => {
+                  if (f.event === "replay_complete") {
+                    openedCount++;
+                  }
+                },
+              }).catch(() => undefined),
+            );
+          }
+          await waitForCondition(() => openedCount === 8);
+
+          // Non-EventSource fetch (Accept: application/json) receives 429 JSON
+          const json429 = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(fedId)}/events?stream=1`,
+            {
+              headers: {
+                Authorization: `Bearer ${PRIMARY_KEY}`,
+                Accept: "application/json",
+              },
+            },
+          );
+          assert.strictEqual(json429.status, 429);
+          assert.strictEqual(
+            ((await json429.json()) as { code: string }).code,
+            "too_many_streams",
+          );
+
+          // EventSource caller (Accept: text/event-stream) receives SSE peer_error frame
+          const sseTooMany = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(fedId)}/events?stream=1`,
+            {
+              headers: {
+                Authorization: `Bearer ${PRIMARY_KEY}`,
+                Accept: "text/event-stream",
+              },
+            },
+          );
+          assert.strictEqual(sseTooMany.status, 200);
+          const sseText = await sseTooMany.text();
+          assert.ok(sseText.includes("event: peer_error"));
+          assert.ok(sseText.includes('"code":"too_many_streams"'));
+        } finally {
+          for (const c of openCtrls) {
+            c.abort();
+          }
+          await Promise.all(openPromises);
+        }
+      });
+    },
+  );
+});

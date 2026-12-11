@@ -33,6 +33,7 @@ import {
   ADMIN_API_KEY_SECRET_KEY,
   ANOTHER_INSTANCE_RUNNING_MESSAGE,
   CLAUDE_HOOK_SECRET_KEY,
+  ENDPOINT_API_KEY_SECRET_PREFIX,
   EXA_API_KEY_SECRET_KEY,
   LLM_API_KEY_SECRET_KEY,
   PODIUM_AWAY_MODE_STATE_KEY,
@@ -41,6 +42,10 @@ import {
 import { constantTimeEqual } from "../utils/crypto";
 import { logger } from "../utils/logger";
 import { analyzePortUsage } from "../utils/portUtils";
+import {
+  EndpointManager,
+  type EndpointManagerOptions,
+} from "./endpoints/endpointManager";
 import {
   type ApiKeyState,
   type ApiKeys,
@@ -91,6 +96,10 @@ export interface ProxyServerOptions {
   sessionHub?: SessionHub;
   /** Override the built Podium web assets directory (useful in tests). */
   webDistDir?: string;
+  /** Override the listen bind address (default `undefined` / all interfaces; use `"127.0.0.1"` in harnesses). */
+  hostname?: string;
+  /** Override `<codexHome>` resolution (useful in tests and harnesses). */
+  getCodexHome?: () => string;
   /** Override `<claudeHome>` resolution (useful in tests). */
   getClaudeHome?: () => string;
   /** Override `<copilotHome>` resolution (useful in tests). */
@@ -105,6 +114,12 @@ export interface ProxyServerOptions {
   awayDisconnectGraceMs?: number;
   /** Override platform for cross-OS hook checks (useful in tests). */
   platform?: NodeJS.Platform;
+  /** Override EndpointManager options (timeouts, DNS resolver, idle grace in tests). */
+  endpointManagerOptions?: Partial<
+    Omit<EndpointManagerOptions, "context" | "getAuthRequired" | "platform">
+  >;
+  /** Override keep-alive interval for Podium SSE streams (useful in tests). */
+  podiumSseKeepAliveMs?: number;
 }
 
 function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
@@ -214,6 +229,8 @@ export class ProxyServer {
   private readonly webSearchProvider: ExaMcpWebSearchProvider;
   private readonly sessionStore = new SessionTokenStore();
   private readonly customSessionHub: boolean;
+  private readonly listenHostname?: string;
+  private readonly customGetCodexHome?: () => string;
   private readonly customGetClaudeHome?: () => string;
   private readonly customGetCopilotHome?: () => string;
   private readonly customGetAgyHome?: () => string;
@@ -224,7 +241,10 @@ export class ProxyServer {
   private readonly customGetAllowOutsideWorkspaceAccess?: () => boolean;
   private readonly awayDisconnectGraceMs: number;
   private readonly platformOverride?: NodeJS.Platform;
+  private readonly podiumSseKeepAliveMs?: number;
   private readonly serverInstanceId = randomUUID();
+  private readonly endpointManager: EndpointManager;
+  private readonly clientSseClosers = new Set<() => void>();
   private sessionHub: SessionHub;
   private offClientCountChange?: () => void;
   private hubDisposed = false;
@@ -251,6 +271,8 @@ export class ProxyServer {
     this.context = context;
     this.port = port;
     this.customSessionHub = options.sessionHub !== undefined;
+    this.listenHostname = options.hostname;
+    this.customGetCodexHome = options.getCodexHome;
     this.customGetClaudeHome = options.getClaudeHome;
     this.customGetCopilotHome = options.getCopilotHome;
     this.customGetAgyHome = options.getAgyHome;
@@ -260,11 +282,18 @@ export class ProxyServer {
     this.awayDisconnectGraceMs =
       options.awayDisconnectGraceMs ?? DEFAULT_AWAY_DISCONNECT_GRACE_MS;
     this.platformOverride = options.platform;
+    this.podiumSseKeepAliveMs = options.podiumSseKeepAliveMs;
     this.awayModePreference =
       this.context.globalState?.get<boolean>(
         PODIUM_AWAY_MODE_STATE_KEY,
         false,
       ) ?? false;
+    this.endpointManager = new EndpointManager({
+      context: this.context,
+      getAuthRequired: () => this.apiKeys.admin.status === "set",
+      platform: this.platformOverride,
+      ...(options.endpointManagerOptions ?? {}),
+    });
     this.sessionHub = options.sessionHub ?? this.createDefaultSessionHub();
     this.bindSessionHubListeners(this.sessionHub);
     const exaMcpClient = new ExaMcpClient({
@@ -309,14 +338,18 @@ export class ProxyServer {
     // Origin checks run before compression, auth, and handlers so a rejected
     // browser request never reaches route code.
     const getCorsOrigins = () => readConfiguration().proxyServerCorsOrigins;
-    this.app.use(createOriginGuardMiddleware(getCorsOrigins, [HEALTH_PATH]));
+    const getApiKeys = () => this.apiKeys;
+    this.app.use(
+      createOriginGuardMiddleware(getCorsOrigins, [HEALTH_PATH], {
+        getApiKeys,
+      }),
+    );
     this.app.use(createCorsMiddleware(getCorsOrigins));
     this.app.use(createConditionalCompressMiddleware());
 
     // Port-conflict detection probes this route, so it needs no key.
     this.app.get(HEALTH_PATH, (c) => c.json({ name: "Agent Maestro" }));
 
-    const getApiKeys = () => this.apiKeys;
     this.app.use("/api/anthropic/*", createAnthropicAuthMiddleware(getApiKeys));
     this.app.use("/api/openai/*", createOpenAIAuthMiddleware(getApiKeys));
     this.app.use("/api/gemini/*", createGeminiAuthMiddleware(getApiKeys));
@@ -474,7 +507,7 @@ export class ProxyServer {
     return (
       !this.stopping &&
       this.awayModePreference &&
-      this.sessionHub.globalClientCount > 0
+      this.sessionHub.interactiveGlobalClientCount > 0
     );
   }
 
@@ -485,19 +518,67 @@ export class ProxyServer {
 
   private bindSessionHubListeners(hub: SessionHub): void {
     this.offClientCountChange?.();
-    this.offClientCountChange = hub.onGlobalClientCountChange((count) => {
-      if (this.stopping || hub !== this.sessionHub) {
-        return;
+    this.offClientCountChange = hub.onInteractiveGlobalClientCountChange(
+      (count) => {
+        if (this.stopping || hub !== this.sessionHub) {
+          return;
+        }
+        if (count > 0) {
+          this.disconnectEpoch++;
+          this.clearDisconnectGraceTimer();
+        } else {
+          this.scheduleDisconnectGraceRelease();
+        }
+        this.settingsVersion++;
+        void this.broadcastCurrentPodiumState();
+      },
+    );
+  }
+
+  private checkFederationAccess(c: Context): boolean {
+    if (this.apiKeys.admin.status === "set") {
+      // Request has already passed createAdminAuthMiddleware.
+      return true;
+    }
+    if (
+      this.apiKeys.admin.status !== "unset" ||
+      this.apiKeys.llm.status !== "unset"
+    ) {
+      return false;
+    }
+    // Keyless mode allows federation ONLY on strictly local loopback connections
+    // with no proxy forwarding headers (same boundary as Claude hook guard).
+    return (
+      isLoopbackRemoteAddress(getIncomingRemoteAddress(c)) &&
+      !hasProxyForwardingHeader(c.req.raw.headers) &&
+      isStrictLoopbackHostHeader(c.req.header("host"))
+    );
+  }
+
+  private registerClientSseCloser(close: () => void): () => void {
+    this.clientSseClosers.add(close);
+    return () => {
+      this.clientSseClosers.delete(close);
+    };
+  }
+
+  private closeAllClientSseStreams(): void {
+    for (const close of Array.from(this.clientSseClosers)) {
+      try {
+        close();
+      } catch {
+        // Ignore SSE teardown errors.
       }
-      if (count > 0) {
-        this.disconnectEpoch++;
-        this.clearDisconnectGraceTimer();
-      } else {
-        this.scheduleDisconnectGraceRelease();
-      }
-      this.settingsVersion++;
-      void this.broadcastCurrentPodiumState();
-    });
+    }
+    this.clientSseClosers.clear();
+  }
+
+  getEndpointManager(): EndpointManager {
+    return this.endpointManager;
+  }
+
+  async regeneratePodiumNodeId(): Promise<string> {
+    return this.endpointManager.regenerateNodeId();
   }
 
   private clearDisconnectGraceTimer(): void {
@@ -522,7 +603,7 @@ export class ProxyServer {
       if (
         this.stopping ||
         epoch !== this.disconnectEpoch ||
-        this.sessionHub.globalClientCount > 0
+        this.sessionHub.interactiveGlobalClientCount > 0
       ) {
         return;
       }
@@ -584,7 +665,7 @@ export class ProxyServer {
     // emit a torn snapshot.
     const version = this.settingsVersion;
     const awayMode = this.awayModePreference;
-    const activeClients = this.sessionHub.globalClientCount;
+    const activeClients = this.sessionHub.interactiveGlobalClientCount;
     const stoppingAtStart = this.stopping;
     const claudeHook = await inspectClaudePermissionHookStatus({
       claudeHome: this.resolveClaudeHome(),
@@ -903,6 +984,9 @@ export class ProxyServer {
   }
 
   private resolveCodexHome(): string {
+    if (this.customGetCodexHome) {
+      return this.normalizeConfiguredHome(this.customGetCodexHome());
+    }
     const configured = readConfiguration().codexHome.trim();
     if (configured) {
       return this.normalizeConfiguredHome(configured);
@@ -994,6 +1078,10 @@ export class ProxyServer {
     });
     registerPodiumRoutes(routes, {
       getHub: () => this.sessionHub,
+      endpointManager: this.endpointManager,
+      checkFederationAccess: (c) => this.checkFederationAccess(c),
+      registerClientSseCloser: (close) => this.registerClientSseCloser(close),
+      keepAliveMs: this.podiumSseKeepAliveMs,
       getWorkspaceFolders: () => this.getOpenLocalWorkspaceFolders(),
       getAllowOutsideWorkspaceAccess: () =>
         this.getAllowOutsideWorkspaceAccess(),
@@ -1115,6 +1203,7 @@ export class ProxyServer {
       return { started: false, reason: "Proxy server is already running" };
     }
     this.stopping = false;
+    this.endpointManager.resume();
     if (this.hubDisposed) {
       if (!this.customSessionHub) {
         this.sessionHub = this.createDefaultSessionHub();
@@ -1138,11 +1227,13 @@ export class ProxyServer {
           this.server = serve({
             fetch: this.app.fetch,
             port: this.port,
+            ...(this.listenHostname ? { hostname: this.listenHostname } : {}),
           });
           this.isRunning = true;
-          logger.info(`Server started on http://0.0.0.0:${this.port}`);
+          const displayHost = this.listenHostname ?? "0.0.0.0";
+          logger.info(`Server started on http://${displayHost}:${this.port}`);
           logger.info(
-            `API documentation: http://0.0.0.0:${this.port}/openapi.json`,
+            `API documentation: http://${displayHost}:${this.port}/openapi.json`,
           );
           return {
             started: true,
@@ -1191,6 +1282,8 @@ export class ProxyServer {
 
     // Stop port monitoring if active
     this.stopPortMonitoring();
+    this.closeAllClientSseStreams();
+    this.endpointManager.stop();
     this.sessionHub.dispose();
     this.hubDisposed = true;
 
@@ -1204,11 +1297,20 @@ export class ProxyServer {
       this.server = undefined;
       this.isRunning = false;
       if (server) {
-        // Close idle keep-alive sockets so port rebinding on restart is
-        // immediate, while letting any active LLM inference streams drain.
-        (server as HttpServer).closeIdleConnections?.();
+        // Close idle keep-alive sockets immediately; if open streams do not
+        // close within a short grace window, force-close remaining sockets so
+        // shutdown/restart never hangs on wedged connections.
+        const httpServer = server as HttpServer;
+        httpServer.closeIdleConnections?.();
         await new Promise<void>((resolve) => {
-          server.close(() => resolve());
+          const forceTimer = setTimeout(() => {
+            httpServer.closeAllConnections?.();
+          }, 1_000);
+          forceTimer.unref?.();
+          server.close(() => {
+            clearTimeout(forceTimer);
+            resolve();
+          });
         });
       }
       logger.info("Server stopped");
@@ -1320,20 +1422,31 @@ export class ProxyServer {
   }
 
   private updateApiKeys(next: ApiKeys): void {
+    const prev = this.apiKeys;
     const changed = (Object.keys(next) as (keyof ApiKeys)[]).filter(
-      (kind) => !sameKeyState(this.apiKeys[kind], next[kind]),
+      (kind) => !sameKeyState(prev[kind], next[kind]),
     );
     this.apiKeys = next;
     if (changed.length === 0) {
       return;
     }
+    let shouldCloseSse = false;
     for (const kind of changed) {
       logger.info(`${KEY_LABELS[kind]} API key is now ${next[kind].status}`);
       if (kind === "admin") {
-        // Invalidate existing browser session cookies whenever the Admin key
-        // is rotated, cleared, or locked.
+        // Invalidate existing browser session cookies and open SSE streams
+        // whenever the Admin key is set, rotated, cleared, or locked.
         this.sessionStore.clear();
+        shouldCloseSse = true;
+      } else if (
+        kind === "llm" &&
+        (next.llm.status === "set" || next.llm.status === "locked")
+      ) {
+        shouldCloseSse = true;
       }
+    }
+    if (shouldCloseSse) {
+      this.closeAllClientSseStreams();
     }
     this.warnIfWildcardWithoutKeys();
   }
@@ -1400,6 +1513,10 @@ export class ProxyServer {
     return this.context.secrets.onDidChange((event) => {
       if (event.key === CLAUDE_HOOK_SECRET_KEY) {
         void this.refreshClaudeHookSecret();
+        return;
+      }
+      if (event.key.startsWith(ENDPOINT_API_KEY_SECRET_PREFIX)) {
+        this.endpointManager.handleSecretChange(event.key);
         return;
       }
       for (const kind of Object.keys(SECRET_KEYS) as (keyof ApiKeys)[]) {

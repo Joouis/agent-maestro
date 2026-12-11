@@ -138,6 +138,7 @@ export interface CreateSessionInput {
   text: string;
   config?: SessionConfig;
   clientRequestId?: string;
+  endpointId?: string;
 }
 
 export interface CreateSessionResult {
@@ -202,6 +203,8 @@ export interface UnifiedSession {
   lastError?: string;
   forkedFrom?: string;
   pendingInteractions?: PendingInteraction[];
+  endpointId?: string;
+  endpointName?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -318,4 +321,133 @@ export interface PodiumSettings {
   awayModeEffective: boolean;
   activeClients: number;
   claudeHook: ClaudeHookStatus;
+}
+
+export interface PodiumNodeInfo {
+  nodeId: string;
+  hostname: string;
+  version: string;
+  platform: string;
+  pathSeparator: "/" | "\\";
+  protocolVersion: 1;
+  authRequired: boolean;
+}
+
+export type EndpointStatus =
+  | "connecting"
+  | "connected"
+  | "unreachable"
+  | "auth_error"
+  | "secret_locked"
+  | "node_mismatch"
+  | "auth_required_unconfirmed"
+  | "disabled"
+  | "federation_unavailable";
+
+export interface EndpointPublicView {
+  id: string;
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+  hasApiKey: boolean;
+  status: EndpointStatus;
+  lastError?: string;
+  lastErrorCode?: string;
+  latencyMs?: number;
+  nodeId?: string;
+  hostname?: string;
+  version?: string;
+  platform?: string;
+  pathSeparator?: "/" | "\\";
+  replacedEndpointId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EndpointsListResponse {
+  local: PodiumNodeInfo;
+  endpoints: EndpointPublicView[];
+  federationAllowed: boolean;
+  federationReason?: "admin_key_required";
+}
+
+export type EndpointTestResult =
+  | {
+      ok: true;
+      node: PodiumNodeInfo;
+      latencyMs: number;
+      unauthenticatedRemoteWarning?: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      latencyMs?: number;
+    };
+
+export interface CreateEndpointInput {
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+  enabled?: boolean;
+  allowUnauthenticatedRemote?: boolean;
+}
+
+export interface UpdateEndpointInput {
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  enabled?: boolean;
+  allowUnauthenticatedRemote?: boolean;
+}
+
+export interface EndpointStatusEvent {
+  endpointId: string;
+  status: EndpointStatus;
+  latencyMs?: number;
+  lastError?: string;
+  lastErrorCode?: string;
+  node?: Partial<PodiumNodeInfo>;
+}
+
+export interface EndpointSessionsSyncEvent {
+  endpointId: string;
+  generation: number;
+  sessions: UnifiedSession[];
+}
+
+export interface EndpointRemovedEvent {
+  endpointId: string;
+}
+
+export interface PeerStreamErrorEvent {
+  sessionId: string;
+  endpointId: string;
+  code: string;
+  message: string;
+}
+
+export function getSessionEndpointId(
+  session: Pick<UnifiedSession, "id" | "endpointId"> | null | undefined,
+): string {
+  if (!session) {
+    return "local";
+  }
+  if (session.endpointId && session.endpointId !== "local") {
+    return session.endpointId;
+  }
+  if (session.id.startsWith("ep:")) {
+    const second = session.id.indexOf(":", 3);
+    if (second > 3) {
+      return session.id.slice(3, second);
+    }
+  }
+  return "local";
+}
+
+export function isRemoteSession(
+  session: Pick<UnifiedSession, "id" | "endpointId"> | null | undefined,
+): boolean {
+  return getSessionEndpointId(session) !== "local";
 }

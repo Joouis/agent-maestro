@@ -292,6 +292,10 @@ export interface UnifiedSession {
   /** Canonical session ID (`${agentId}:${nativeId}`) this session was forked from, when applicable. */
   forkedFrom?: string;
   pendingInteractions?: PendingInteraction[];
+  /** Owning endpoint identifier ("local" or remote endpoint ID). */
+  endpointId?: string;
+  /** Human-readable owning endpoint label (set for remote federated sessions). */
+  endpointName?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -400,3 +404,150 @@ export function parseSessionId(
   }
   return { agentId: agentId as AgentId, nativeId };
 }
+
+export const ENDPOINT_ID_PATTERN = /^[a-z0-9]{8,16}$/;
+
+export function isValidEndpointId(id: string): boolean {
+  return ENDPOINT_ID_PATTERN.test(id);
+}
+
+export function makeFederatedSessionId(
+  endpointId: string,
+  remoteSessionId: string,
+): string {
+  return `ep:${endpointId}:${remoteSessionId}`;
+}
+
+export type ParsedFederatedSessionId =
+  | { scope: "local"; localSessionId: string }
+  | { scope: "remote"; endpointId: string; remoteSessionId: string };
+
+/**
+ * Parses either a local session ID (`<agentId>:<nativeId>`) or a 1-hop remote
+ * federated session ID (`ep:<endpointId>:<remoteSessionId>`). Rejects nested
+ * `ep:` IDs and malformed endpoint/session identifiers.
+ */
+export function parseFederatedSessionId(
+  raw: string,
+): ParsedFederatedSessionId | null {
+  if (!raw) {
+    return null;
+  }
+  if (!raw.startsWith("ep:")) {
+    return { scope: "local", localSessionId: raw };
+  }
+  const secondColon = raw.indexOf(":", 3);
+  if (secondColon === -1) {
+    return null;
+  }
+  const endpointId = raw.slice(3, secondColon);
+  const remoteSessionId = raw.slice(secondColon + 1);
+  if (
+    !ENDPOINT_ID_PATTERN.test(endpointId) ||
+    remoteSessionId.length === 0 ||
+    remoteSessionId.startsWith("ep:") ||
+    parseSessionId(remoteSessionId) === undefined
+  ) {
+    return null;
+  }
+  return { scope: "remote", endpointId, remoteSessionId };
+}
+
+export interface PodiumNodeInfo {
+  nodeId: string;
+  hostname: string;
+  version: string;
+  platform: NodeJS.Platform;
+  pathSeparator: "/" | "\\";
+  protocolVersion: 1;
+  authRequired: boolean;
+}
+
+export type EndpointStatus =
+  | "connecting"
+  | "connected"
+  | "unreachable"
+  | "auth_error"
+  | "secret_locked"
+  | "node_mismatch"
+  | "auth_required_unconfirmed"
+  | "disabled"
+  | "federation_unavailable";
+
+export interface StoredEndpointRecord {
+  id: string;
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+  hasApiKey: boolean;
+  secretRef?: string;
+  allowUnauthenticatedRemote?: boolean;
+  allowUnauthenticatedBaseUrl?: string;
+  nodeId?: string;
+  hostname?: string;
+  version?: string;
+  platform?: string;
+  pathSeparator?: "/" | "\\";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EndpointPublicView {
+  id: string;
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+  hasApiKey: boolean;
+  status: EndpointStatus;
+  lastError?: string;
+  lastErrorCode?: string;
+  latencyMs?: number;
+  nodeId?: string;
+  hostname?: string;
+  version?: string;
+  platform?: string;
+  pathSeparator?: "/" | "\\";
+  replacedEndpointId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EndpointStatusEvent {
+  endpointId: string;
+  status: EndpointStatus;
+  latencyMs?: number;
+  lastError?: string;
+  lastErrorCode?: string;
+  node?: Partial<PodiumNodeInfo>;
+}
+
+export interface EndpointSessionsSyncEvent {
+  endpointId: string;
+  generation: number;
+  sessions: UnifiedSession[];
+}
+
+export interface EndpointRemovedEvent {
+  endpointId: string;
+}
+
+export interface EndpointsListResponse {
+  local: PodiumNodeInfo;
+  endpoints: EndpointPublicView[];
+  federationAllowed: boolean;
+  federationReason?: "admin_key_required";
+}
+
+export type EndpointTestResult =
+  | {
+      ok: true;
+      node: PodiumNodeInfo;
+      latencyMs: number;
+      unauthenticatedRemoteWarning?: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      latencyMs?: number;
+    };
