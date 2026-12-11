@@ -19,6 +19,7 @@ The running `/openapi.json` supplies route schemas. It complements these guides;
 
 - [Testing](testing.md): local checks, suite locations, manual validation, and pre-release live CLI regression.
 - [v3 Pre-Release Checklist](v3-release-checklist.md): P0/P1 release gates for v3.0.0 (startup latency, VSIX size vs. v2, resource leaks, security, cross-platform, and upgrade checks).
+- [v3 Startup Latency & VSIX Size Evaluation](2026-12-11-v3-startup-size-evaluation.md): Quantitative P0 #1 comparison of v3 vs. v2.18.1 (`dist/extension.cjs`, `dist/web/` code-splitting, `.vscodeignore` audit, VS Code cold/warm activation, and zero-idle verification).
 - [Codex collaboration E2E](codex-multi-agent-e2e.md): authenticated manual test.
 - [Contributor instructions](../AGENTS.md), [release procedure](../.claude/commands/release.md), and [issue tracker](agents/issue-tracker.md).
 - [Code-review workflow](../.agents/skills/code-review/SKILL.md), [Review-council workflow](../.agents/skills/review-council/SKILL.md), [LLM proxy E2E workflow](../.agents/skills/proxy-e2e/SKILL.md), and [Podium live browser E2E workflow](../.agents/skills/podium-e2e/SKILL.md).

@@ -1,5 +1,12 @@
 import { ShieldAlert, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import {
   ApiError,
@@ -34,15 +41,12 @@ import {
   updatePodiumSettings,
   updateSessionConfig,
 } from "./api";
-import { DoctorModal } from "./components/DoctorModal";
-import { EndpointsModal } from "./components/EndpointsModal";
 import { LoginScreen } from "./components/LoginScreen";
 import {
   NewChatPane,
   type RestoredDraftState,
   purgeEndpointDraftStorage,
 } from "./components/NewChatPane";
-import { RemoteApprovalModal } from "./components/RemoteApprovalModal";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { useTheme } from "./theme";
@@ -75,6 +79,20 @@ import {
   type UpdateSessionConfigInput,
   getSessionEndpointId,
 } from "./types";
+
+const DoctorModal = lazy(() =>
+  import("./components/DoctorModal").then((m) => ({ default: m.DoctorModal })),
+);
+const EndpointsModal = lazy(() =>
+  import("./components/EndpointsModal").then((m) => ({
+    default: m.EndpointsModal,
+  })),
+);
+const RemoteApprovalModal = lazy(() =>
+  import("./components/RemoteApprovalModal").then((m) => ({
+    default: m.RemoteApprovalModal,
+  })),
+);
 
 const BANNER_DISMISSED_KEY = "podium.keylessBannerDismissed";
 const AGENT_CONFIG_CACHE_TTL_MS = 60_000;
@@ -2399,45 +2417,57 @@ export function App() {
         </div>
       </div>
 
-      <DoctorModal
-        open={doctorModalOpen}
-        agents={agents}
-        endpoints={endpoints}
-        agentsByEndpoint={agentsByEndpoint}
-        podiumSettings={podiumSettings}
-        onClose={() => setDoctorModalOpen(false)}
-        onRefresh={handleRefreshEnvironment}
-        onOpenRemoteApprovalModal={() => {
-          setRemoteModalReturnFocusSelector("[data-doctor-trigger]");
-          setRemoteModalOpen(true);
-        }}
-      />
+      {doctorModalOpen && (
+        <Suspense fallback={null}>
+          <DoctorModal
+            open={doctorModalOpen}
+            agents={agents}
+            endpoints={endpoints}
+            agentsByEndpoint={agentsByEndpoint}
+            podiumSettings={podiumSettings}
+            onClose={() => setDoctorModalOpen(false)}
+            onRefresh={handleRefreshEnvironment}
+            onOpenRemoteApprovalModal={() => {
+              setRemoteModalReturnFocusSelector("[data-doctor-trigger]");
+              setRemoteModalOpen(true);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <EndpointsModal
-        open={endpointsModalOpen}
-        localNode={localNode}
-        endpoints={endpoints}
-        federationAllowed={federationAllowed}
-        onClose={() => setEndpointsModalOpen(false)}
-        onTestCandidate={testCandidateEndpoint}
-        onTestSaved={handleTestSavedEndpoint}
-        onCreateEndpoint={handleCreateEndpoint}
-        onUpdateEndpoint={handleUpdateEndpoint}
-        onDeleteEndpoint={handleDeleteEndpoint}
-      />
+      {endpointsModalOpen && (
+        <Suspense fallback={null}>
+          <EndpointsModal
+            open={endpointsModalOpen}
+            localNode={localNode}
+            endpoints={endpoints}
+            federationAllowed={federationAllowed}
+            onClose={() => setEndpointsModalOpen(false)}
+            onTestCandidate={testCandidateEndpoint}
+            onTestSaved={handleTestSavedEndpoint}
+            onCreateEndpoint={handleCreateEndpoint}
+            onUpdateEndpoint={handleUpdateEndpoint}
+            onDeleteEndpoint={handleDeleteEndpoint}
+          />
+        </Suspense>
+      )}
 
-      <RemoteApprovalModal
-        open={remoteModalOpen}
-        settings={podiumSettings}
-        returnFocusSelector={remoteModalReturnFocusSelector}
-        onClose={() => {
-          setRemoteModalOpen(false);
-          setRemoteModalReturnFocusSelector(undefined);
-        }}
-        onInstallHook={handleInstallClaudeHook}
-        onUninstallHook={handleUninstallClaudeHook}
-        onToggleAwayMode={handleToggleAwayMode}
-      />
+      {remoteModalOpen && (
+        <Suspense fallback={null}>
+          <RemoteApprovalModal
+            open={remoteModalOpen}
+            settings={podiumSettings}
+            returnFocusSelector={remoteModalReturnFocusSelector}
+            onClose={() => {
+              setRemoteModalOpen(false);
+              setRemoteModalReturnFocusSelector(undefined);
+            }}
+            onInstallHook={handleInstallClaudeHook}
+            onUninstallHook={handleUninstallClaudeHook}
+            onToggleAwayMode={handleToggleAwayMode}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

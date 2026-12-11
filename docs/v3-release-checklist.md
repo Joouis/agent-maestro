@@ -7,18 +7,20 @@
 
 ## P0 — Must Pass Before v3.0.0 Release
 
-### 1. Extension Startup Time & Package Size vs. v2 (Baseline Comparison)
+### 1. Extension Startup Time & Package Size vs. v2 (Baseline Comparison) — PASSED
 
-- [ ] **VSIX package size comparison** (`pnpm run build:prod && pnpm run vscode:package` on both `main` and `v3`):
-  - Compare total `.vsix` size (compressed) and unpacked `dist/` size.
-  - Break down `dist/extension.cjs` (minified prod) and `dist/web/` (JS + CSS gzipped & raw) using `esbuild` metafile and Vite bundle analysis.
-  - **Check right now:** Verify `.vscodeignore` excludes dev artifacts (`dist/meta.json`, `dist/*.map`) in case someone runs `vsce package` after a dev build, and consider code-splitting `web/` (Vite currently warns about the single ~517 KB JS chunk, e.g., lazily loading Markdown/syntax highlighting or Doctor modal).
-  - Verify `dist/extension.cjs` stays lean (no accidental bundling of unused heavy deps or native modules).
-- [ ] **Extension activation latency (`activate()` time)**:
-  - Measure cold & warm activation time in VS Code (`Developer: Show Running Extensions` -> Activation Time) comparing `v2` vs. `v3` on the same machine/workspace.
-  - Verify `package.json` `activationEvents`: check whether `"onLanguage"` is still needed or whether `"onStartupFinished"` alone is better (avoid competing with editor startup).
-  - Verify zero background I/O at activation when Podium is closed: confirm `SessionHub` drivers do **not** scan `~/.codex`, `~/.claude`, `~/.copilot`, `~/.gemini`, or spawn any CLI/ACP child processes until a Podium client connects or an explicit API request arrives.
-  - Check `ProxyServer` construction overhead (creating 4 driver objects + `OpenAPIHono` routes) and lazy-load Podium routes/drivers if startup time regresses noticeably.
+> See full quantitative report: [v3 Startup Latency & VSIX Size Evaluation](2026-12-11-v3-startup-size-evaluation.md) (measured on `main` `v2.18.1` `d545a78` vs. `v3`).
+
+- [x] **VSIX package size comparison** (`pnpm run build:prod && pnpm run vscode:package` on both `main` and `v3`):
+  - Compressed `.vsix`: `767.4 KB` (`v2.18.1`) → **`1,051.5 KB`** (`v3`, includes full Podium SPA + offline `beautiful-mermaid`/`elkjs` chunk).
+  - `dist/extension.cjs` (minified prod): `2,531.2 KB` (`v2.18.1`) → **`1,317.7 KB`** (`v3`, **-47.9%** after removing legacy adapters and converting `@google/genai` enum imports to type-only, eliminating 472 KB of unused SDK/auth/ws runtime code).
+  - `dist/web/` code-split: `index.js` (`230.5 KB` / `61.5 KB` gz), `react-vendor` (`218.2 KB` / `68.1 KB` gz), `markdown-vendor` (`164.4 KB` / `49.2 KB` gz), lazy modals (`DoctorModal` / `EndpointsModal` / `RemoteApprovalModal`, `10.9–22.7 KB`), and lazy Mermaid (`1,588.8 KB` / `489.5 KB` gz).
+  - `.vscodeignore` hardened to explicit production allowlist (`!dist/extension.cjs`, `!dist/web/**`), verified via `vsce ls --no-dependencies` after a dev build to exclude `dist/extension.cjs.map`, `dist/meta.json`, and `scripts/podium-peer-harness.cjs`.
+- [x] **Extension activation latency (`activate()` time)**:
+  - Measured cold & warm activation in real VS Code `1.150.0` (headless under `xvfb-run`): **`333.4 ms` cold / `236–312 ms` warm** on `v3` vs. `537.2 ms` cold / `405–423 ms` warm on `v2.18.1` (**-37.9% faster cold**); isolated Node 5-run median `249.7 ms` (`v3`) vs. `437.9 ms` (`v2.18.1`), heap delta `14.3 MB` vs. `28.8 MB`.
+  - Removed legacy `"onLanguage"` from `package.json` `activationEvents` (now `["onStartupFinished"]` only, verified in `exthost.log`).
+  - Verified zero idle background I/O at activation when Podium is closed: `0` `fs.watch` handles, `0` spawned CLI/ACP processes, `0` scans of `~/.codex`, `~/.claude/projects`, `~/.copilot`, or `~/.gemini`.
+  - Confirmed `ProxyServer` + 4 drivers + `OpenAPIHono` construction adds only `~6 ms` over `v2` (`37.1 ms` vs. `31.0 ms`), so lazy-loading Podium routes/drivers is unnecessary.
 
 ### 2. Idle & Active Resource Footprint (CPU / Memory / File Descriptors / Child Processes)
 

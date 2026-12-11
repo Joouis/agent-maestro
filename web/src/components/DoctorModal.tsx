@@ -11,7 +11,12 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { AGENT_ORDER } from "../agentMeta";
+import {
+  AGENT_ORDER,
+  hasDoctorWarnings,
+  isAgentInstalled,
+  isHookDegraded,
+} from "../agentMeta";
 import type {
   AgentInfo,
   ClaudeHookState,
@@ -35,27 +40,7 @@ const FOCUSABLE_SELECTOR =
 
 const AGENT_ORDER_INDEX = new Map(AGENT_ORDER.map((id, idx) => [id, idx]));
 
-export function isAgentInstalled(agent: AgentInfo): boolean {
-  return Boolean(agent.installed);
-}
-
-export function isHookDegraded(state: ClaudeHookState | undefined): boolean {
-  return (
-    state !== undefined && state !== "installed" && state !== "not_installed"
-  );
-}
-
-export function hasDoctorWarnings(
-  agents: AgentInfo[],
-  podiumSettings: PodiumSettings | null,
-): boolean {
-  const installedAgents = agents.filter(isAgentInstalled);
-  if (installedAgents.some((a) => a.warnings.length > 0)) {
-    return true;
-  }
-  const hasClaude = installedAgents.some((a) => a.id === "claude");
-  return hasClaude && isHookDegraded(podiumSettings?.claudeHook.state);
-}
+export { hasDoctorWarnings, isAgentInstalled, isHookDegraded };
 
 function capabilitySummary(agent: AgentInfo): {
   label: string;

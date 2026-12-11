@@ -20,6 +20,7 @@ import {
   AGENT_DISPLAY,
   AGENT_ORDER,
   formatAgentSourceBadge,
+  hasDoctorWarnings,
 } from "../agentMeta";
 import { THEME_META, type ThemePreference } from "../theme";
 import {
@@ -35,7 +36,6 @@ import {
   normalizeSessionTitle,
 } from "../types";
 import { BrandIcon } from "./BrandIcon";
-import { hasDoctorWarnings } from "./DoctorModal";
 
 interface SessionSidebarProps {
   sessions: UnifiedSession[];

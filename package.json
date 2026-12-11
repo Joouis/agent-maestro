@@ -192,7 +192,6 @@
     ]
   },
   "activationEvents": [
-    "onLanguage",
     "onStartupFinished"
   ],
   "dependencies": {
