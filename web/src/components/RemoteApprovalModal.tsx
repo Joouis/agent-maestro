@@ -16,6 +16,8 @@ import type { ClaudeHookState, PodiumSettings } from "../types";
 interface RemoteApprovalModalProps {
   open: boolean;
   settings: PodiumSettings | null;
+  /** Preferred fallback focus selector when the original trigger element unmounted (e.g. opened from Doctor). */
+  returnFocusSelector?: string;
   onClose: () => void;
   onInstallHook: () => Promise<void>;
   onUninstallHook: () => Promise<void>;
@@ -80,6 +82,7 @@ function statusBadge(state: ClaudeHookState): {
 export function RemoteApprovalModal({
   open,
   settings,
+  returnFocusSelector,
   onClose,
   onInstallHook,
   onUninstallHook,
@@ -99,6 +102,12 @@ export function RemoteApprovalModal({
   busyActionRef.current = busyAction;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  // Snapshot the preferred fallback selector while open so clearing the prop
+  // alongside `open={false}` does not erase it before close cleanup runs.
+  const openReturnFocusSelectorRef = useRef<string | undefined>(undefined);
+  if (open) {
+    openReturnFocusSelectorRef.current = returnFocusSelector;
+  }
 
   // Manage initial focus, Tab focus trap, Escape dismissal, and focus restoration
   // on close. Reset transient feedback when closed.
@@ -169,19 +178,36 @@ export function RemoteApprovalModal({
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       const prev = previouslyFocusedRef.current;
-      if (prev && prev.isConnected && prev.getClientRects().length > 0) {
+      if (
+        prev &&
+        prev !== document.body &&
+        prev.isConnected &&
+        prev.getClientRects().length > 0
+      ) {
         prev.focus();
       } else {
-        const candidates = document.querySelectorAll<HTMLElement>(
-          "[data-remote-approval-trigger], [data-modal-focus-fallback]",
-        );
-        for (const el of candidates) {
-          if (!el.hasAttribute("disabled") && el.getClientRects().length > 0) {
-            el.focus();
-            break;
+        // Check preferred fallback selector first (e.g. Doctor trigger when opened via Configure)
+        // before generic triggers so DOM order in the sidebar never steals focus.
+        const fallbackSelectors = [
+          openReturnFocusSelectorRef.current,
+          "[data-remote-approval-trigger]",
+          "[data-doctor-trigger]",
+          "[data-modal-focus-fallback]",
+        ].filter((s): s is string => Boolean(s));
+        outer: for (const selector of fallbackSelectors) {
+          const candidates = document.querySelectorAll<HTMLElement>(selector);
+          for (const el of candidates) {
+            if (
+              !el.hasAttribute("disabled") &&
+              el.getClientRects().length > 0
+            ) {
+              el.focus();
+              break outer;
+            }
           }
         }
       }
+      openReturnFocusSelectorRef.current = undefined;
       previouslyFocusedRef.current = null;
     };
   }, [open]);

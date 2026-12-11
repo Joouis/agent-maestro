@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   LogOut,
@@ -23,6 +24,7 @@ import type {
   UnifiedSession,
 } from "../types";
 import { BrandIcon } from "./BrandIcon";
+import { hasDoctorWarnings } from "./DoctorModal";
 
 interface SessionSidebarProps {
   sessions: UnifiedSession[];
@@ -39,6 +41,7 @@ interface SessionSidebarProps {
   onLogout: () => void;
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
   onOpenRemoteApprovalModal: () => void;
+  onOpenDoctorModal: () => void;
   onCycleTheme: () => void;
 }
 
@@ -92,6 +95,7 @@ export function SessionSidebar({
   onLogout,
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
+  onOpenDoctorModal,
   onCycleTheme,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState("");
@@ -151,7 +155,18 @@ export function SessionSidebar({
     });
   }, [sessions, query, selectedAgent]);
 
-  const warnings = useMemo(() => agents.flatMap((a) => a.warnings), [agents]);
+  const warnings = useMemo(
+    () => agents.filter((a) => a.installed).flatMap((a) => a.warnings),
+    [agents],
+  );
+  const doctorHasWarnings = useMemo(
+    () => hasDoctorWarnings(agents, podiumSettings),
+    [agents, podiumSettings],
+  );
+  const installedAgentCount = useMemo(
+    () => agents.filter((a) => a.installed).length,
+    [agents],
+  );
 
   const handleToggleAway = async (nextAwayMode: boolean) => {
     const startEpoch = awaySettingsEpochRef.current;
@@ -365,8 +380,8 @@ export function SessionSidebar({
       <div className="flex-1 overflow-y-auto p-2">
         {warnings.length > 0 && sessions.length === 0 && (
           <div className="mb-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
-            {warnings.map((w) => (
-              <p key={w}>{w}</p>
+            {warnings.map((w, idx) => (
+              <p key={`${idx}-${w}`}>{w}</p>
             ))}
           </div>
         )}
@@ -494,6 +509,48 @@ export function SessionSidebar({
           </ul>
         )}
       </div>
+
+      <footer className="flex shrink-0 items-center justify-between border-t border-slate-200/80 px-3 py-2 dark:border-slate-800/80">
+        <button
+          type="button"
+          data-doctor-trigger=""
+          onClick={onOpenDoctorModal}
+          title={
+            doctorHasWarnings
+              ? "Environment Doctor — warnings detected"
+              : "Environment Doctor"
+          }
+          aria-label={
+            doctorHasWarnings
+              ? "Environment Doctor (warnings detected)"
+              : "Environment Doctor"
+          }
+          className="inline-flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+        >
+          <span className="flex items-center gap-1.5">
+            <Activity className="h-3.5 w-3.5 shrink-0" />
+            <span>Environment Doctor</span>
+          </span>
+          <span className="flex items-center gap-1.5 text-[10.5px]">
+            {doctorHasWarnings ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                />
+                <span className="text-amber-700 dark:text-amber-400">
+                  Warnings
+                </span>
+              </>
+            ) : installedAgentCount > 0 ? (
+              <span className="text-slate-400 dark:text-slate-500">
+                {installedAgentCount}{" "}
+                {installedAgentCount === 1 ? "agent" : "agents"}
+              </span>
+            ) : null}
+          </span>
+        </button>
+      </footer>
     </aside>
   );
 }

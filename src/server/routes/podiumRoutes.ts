@@ -57,6 +57,11 @@ const listAgentsRoute = createRoute({
   path: "/agents",
   tags: ["Podium"],
   summary: "Probe registered local agent drivers and capabilities",
+  request: {
+    query: z.object({
+      refresh: z.string().optional(),
+    }),
+  },
   responses: {
     200: {
       content: {
@@ -657,7 +662,11 @@ export function registerPodiumRoutes(
   };
 
   app.openapi(listAgentsRoute, async (c) => {
-    const agents = await resolveHub().probeAgents();
+    const { refresh } = c.req.valid("query");
+    const forceRefresh = refresh === "1" || refresh === "true";
+    const agents = await resolveHub().probeAgents(
+      forceRefresh ? { refresh: true } : undefined,
+    );
     return c.json(agents, 200);
   });
 

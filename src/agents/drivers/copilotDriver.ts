@@ -3,9 +3,14 @@ import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import { buildCliSpawnSpec, isCliAvailable } from "../../utils/cliSpawn";
+import {
+  buildCliSpawnSpec,
+  createCliVersionCache,
+  isCliAvailable,
+  probeCliVersion,
+} from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
-import type { AgentDriver } from "../driver";
+import type { AgentDriver, ProbeOptions } from "../driver";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -98,6 +103,8 @@ export interface CopilotDriverOptions {
   platform?: NodeJS.Platform;
   /** Injectable CLI availability check for tests. */
   checkCliAvailable?: () => Promise<boolean>;
+  /** Injectable CLI version check for tests. */
+  getCliVersion?: () => Promise<string | undefined>;
   /** Injectable PID liveness check for tests. */
   isPidAlive?: (pid: number) => boolean;
   /** Injectable ACP transport factory for unit tests. */
@@ -574,6 +581,9 @@ export class CopilotDriver implements AgentDriver {
   private readonly pollIntervalMs: number;
   private readonly platform: NodeJS.Platform;
   private readonly checkCliAvailableFn: () => Promise<boolean>;
+  private readonly getCliVersionCached: (
+    force?: boolean,
+  ) => Promise<string | undefined>;
   private readonly isPidAliveFn: (pid: number) => boolean;
   private readonly createTransportFn?: (
     nativeId: string,
@@ -605,6 +615,14 @@ export class CopilotDriver implements AgentDriver {
     this.checkCliAvailableFn =
       options.checkCliAvailable ??
       (() => isCliAvailable(this.copilotCommand, this.platform));
+    // Skip spawning `--version` when unit tests stub `checkCliAvailable` without `getCliVersion`.
+    const rawVersionProbe =
+      options.getCliVersion ??
+      (options.checkCliAvailable
+        ? async () => undefined
+        : () =>
+            probeCliVersion(this.copilotCommand, { platform: this.platform }));
+    this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.isPidAliveFn = options.isPidAlive ?? isPidAlive;
     this.createTransportFn = options.createTransport;
 
@@ -687,21 +705,34 @@ export class CopilotDriver implements AgentDriver {
     this.managed.setOnPendingInteractionsChanged(cb);
   }
 
-  async probe(): Promise<AgentInfo> {
+  async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const copilotHome = this.getCopilotHome();
     const sessionStateDir = path.join(copilotHome, "session-state");
     const crossOs = isCrossOsMount(copilotHome, this.platform);
     const cliAvailable = await this.isCliAvailableCached(true);
+    const cliVersionPromise = cliAvailable
+      ? this.getCliVersionCached(Boolean(options?.refresh))
+      : Promise.resolve(undefined);
 
     const warnings: string[] = [];
     let storageReadable = false;
+    let storageReadError = false;
     let sessionCount = 0;
 
     try {
       const st = await fsPromises.stat(sessionStateDir);
-      if (st.isDirectory()) {
+      if (!st.isDirectory()) {
+        storageReadError = true;
+        warnings.push(
+          `Copilot session storage path is not a directory (${sessionStateDir})`,
+        );
+      } else {
+        await fsPromises.access(
+          sessionStateDir,
+          fs.constants.R_OK | fs.constants.X_OK,
+        );
+        const dirs = await this.discoverSessionDirs(true);
         storageReadable = true;
-        const dirs = await this.discoverSessionDirs();
         let validCount = 0;
         for (const dir of dirs) {
           if (await this.buildSessionSnapshot(dir.nativeId)) {
@@ -712,25 +743,34 @@ export class CopilotDriver implements AgentDriver {
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        storageReadError = true;
         warnings.push(
           `Unable to read Copilot session storage (${sessionStateDir}): ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
+      } else if (cliAvailable) {
+        warnings.push(
+          `Copilot session storage directory not found at ${sessionStateDir}`,
+        );
       }
     }
 
-    if (crossOs) {
+    const installed = cliAvailable || storageReadable || storageReadError;
+    if (crossOs && installed) {
       warnings.push(CROSS_OS_MOUNT_WARNING);
-    } else if (!cliAvailable && storageReadable) {
+    } else if (!cliAvailable && (storageReadable || storageReadError)) {
       warnings.push(CLI_MISSING_REASON);
     }
 
     const canControl = cliAvailable && !crossOs;
+    const cliVersion = await cliVersionPromise;
     return {
       id: this.id,
       displayName: "GitHub Copilot",
-      installed: cliAvailable || storageReadable,
+      installed,
+      cliAvailable,
+      ...(cliVersion ? { cliVersion } : {}),
       storagePath: sessionStateDir,
       storageReadable,
       sessionCount,
@@ -951,16 +991,19 @@ export class CopilotDriver implements AgentDriver {
     return path.join(this.getCopilotHome(), "session-state", nativeId);
   }
 
-  private async discoverSessionDirs(): Promise<
-    Array<{ nativeId: string; eventsPath: string; mtimeMs: number }>
-  > {
+  private async discoverSessionDirs(
+    throwOnError = false,
+  ): Promise<Array<{ nativeId: string; eventsPath: string; mtimeMs: number }>> {
     const sessionStateDir = path.join(this.getCopilotHome(), "session-state");
     let entries: fs.Dirent[];
     try {
       entries = await fsPromises.readdir(sessionStateDir, {
         withFileTypes: true,
       });
-    } catch {
+    } catch (err) {
+      if (throwOnError) {
+        throw err;
+      }
       return [];
     }
 

@@ -1,5 +1,5 @@
 import { logger } from "../utils/logger";
-import type { AgentDriver } from "./driver";
+import type { AgentDriver, ProbeOptions } from "./driver";
 import {
   AgentControlError,
   type AgentId,
@@ -82,10 +82,10 @@ export class SessionHub {
     return this.globalListeners.size;
   }
 
-  async probeAgents(): Promise<AgentInfo[]> {
+  async probeAgents(options?: ProbeOptions): Promise<AgentInfo[]> {
     const results = await Promise.all(
       Array.from(this.drivers.values()).map((driver) =>
-        driver.probe().catch((error): AgentInfo => {
+        driver.probe(options).catch((error): AgentInfo => {
           logger.error(`Agent driver "${driver.id}" probe failed:`, error);
           return {
             id: driver.id,

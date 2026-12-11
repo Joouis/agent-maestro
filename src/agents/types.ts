@@ -15,9 +15,13 @@ export interface AgentInfo {
   id: AgentId;
   displayName: string;
   installed: boolean;
+  cliAvailable?: boolean;
+  cliVersion?: string;
   storagePath?: string;
   storageReadable: boolean;
   sessionCount: number;
+  /** True when `sessionCount` hit the driver's probe scan cap (display as `N+`). */
+  sessionCountCapped?: boolean;
   capabilities: AgentCapabilities;
   warnings: string[];
 }

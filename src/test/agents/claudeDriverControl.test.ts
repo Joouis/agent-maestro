@@ -898,11 +898,124 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       getClaudeHome: () => "/mnt/c/Users/dev/.claude",
       platform: "linux",
       checkCliAvailable: async () => true,
+      getCliVersion: async () => "2.1.333",
     });
     const probeInfo = await crossOsDriver.probe();
+    assert.strictEqual(probeInfo.cliAvailable, true);
+    assert.strictEqual(probeInfo.cliVersion, "2.1.333");
     assert.strictEqual(probeInfo.capabilities.sendMessage, false);
     assert.ok(probeInfo.warnings.some((w) => w.includes("cross-OS mount")));
     crossOsDriver.dispose();
+
+    // Uninstalled Claude (no CLI, no dir) must emit no noisy warnings, even on cross-OS path.
+    const uninstalledClaude = new ClaudeDriver({
+      getClaudeHome: () => path.join(tmpDir, "missing-claude-home"),
+      platform: "linux",
+      checkCliAvailable: async () => false,
+    });
+    const uninstalledInfo = await uninstalledClaude.probe();
+    assert.strictEqual(uninstalledInfo.installed, false);
+    assert.strictEqual(uninstalledInfo.cliAvailable, false);
+    assert.strictEqual(uninstalledInfo.cliVersion, undefined);
+    assert.deepStrictEqual(uninstalledInfo.warnings, []);
+    uninstalledClaude.dispose();
+
+    // Regular file at projectsRoot must report storageReadable: false with warning.
+    const fileClaudeHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-claude-file-"),
+    );
+    try {
+      await fs.writeFile(path.join(fileClaudeHome, "projects"), "not-a-dir");
+      const fileClaude = new ClaudeDriver({
+        getClaudeHome: () => fileClaudeHome,
+        platform: "linux",
+        checkCliAvailable: async () => true,
+      });
+      try {
+        const fileInfo = await fileClaude.probe();
+        assert.strictEqual(fileInfo.storageReadable, false);
+        assert.ok(fileInfo.warnings.some((w) => w.includes("not a directory")));
+      } finally {
+        fileClaude.dispose();
+      }
+    } finally {
+      await fs.rm(fileClaudeHome, { recursive: true, force: true });
+    }
+
+    // Overflow boundary: 50 valid Claude sessions + 1 zero-byte stub -> exact 50 (not capped);
+    // adding a 51st valid session -> 50 with sessionCountCapped: true.
+    const capClaudeHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-claude-cap-"),
+    );
+    try {
+      const projDir = path.join(capClaudeHome, "projects", "demo");
+      await fs.mkdir(projDir, { recursive: true });
+      await fs.writeFile(
+        path.join(projDir, "00000000-0000-4000-8000-000000000000.jsonl"),
+        "",
+      );
+      for (let i = 1; i <= 50; i++) {
+        const pad = String(i).padStart(2, "0");
+        const id = `10000000-0000-4000-8000-0000000000${pad}`;
+        await fs.writeFile(
+          path.join(projDir, `${id}.jsonl`),
+          `${JSON.stringify({
+            type: "user",
+            uuid: `u-${i}`,
+            timestamp: "2026-12-10T01:00:00.000Z",
+            cwd: "/repo",
+            message: { role: "user", content: `Prompt ${i}` },
+          })}\n`,
+        );
+      }
+      const capClaude = new ClaudeDriver({
+        getClaudeHome: () => capClaudeHome,
+        platform: "linux",
+        checkCliAvailable: async () => true,
+      });
+      try {
+        const fiftyInfo = await capClaude.probe();
+        assert.strictEqual(fiftyInfo.sessionCount, 50);
+        assert.strictEqual(fiftyInfo.sessionCountCapped, undefined);
+
+        const id51 = "10000000-0000-4000-8000-000000000051";
+        await fs.writeFile(
+          path.join(projDir, `${id51}.jsonl`),
+          `${JSON.stringify({
+            type: "user",
+            uuid: "u-51",
+            timestamp: "2026-12-10T02:00:00.000Z",
+            cwd: "/repo",
+            message: { role: "user", content: "Prompt 51" },
+          })}\n`,
+        );
+        const cappedInfo = await capClaude.probe();
+        assert.strictEqual(cappedInfo.sessionCount, 50);
+        assert.strictEqual(cappedInfo.sessionCountCapped, true);
+      } finally {
+        capClaude.dispose();
+      }
+    } finally {
+      await fs.rm(capClaudeHome, { recursive: true, force: true });
+    }
+
+    // Claude installed via readable storage only (CLI missing) emits CLI warning, not "directory not found".
+    const watchOnlyClaude = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      platform: "linux",
+      checkCliAvailable: async () => false,
+    });
+    const watchOnlyInfo = await watchOnlyClaude.probe();
+    assert.strictEqual(watchOnlyInfo.installed, true);
+    assert.strictEqual(watchOnlyInfo.cliAvailable, false);
+    assert.strictEqual(watchOnlyInfo.storageReadable, true);
+    assert.ok(
+      watchOnlyInfo.warnings.some((w) => w.includes("Claude CLI not found")),
+    );
+    assert.ok(
+      !watchOnlyInfo.warnings.some((w) => w.includes("directory not found")),
+    );
+    watchOnlyClaude.dispose();
 
     // 2. Foreign pidDomain in sessions/*.json marks session busy even if isPidAlive returns false
     await writePidFile(tmpDir, 7777, {

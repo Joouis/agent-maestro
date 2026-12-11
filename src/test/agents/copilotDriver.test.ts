@@ -298,6 +298,7 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
     const driver = new CopilotDriver({
       getCopilotHome: () => tmpDir,
       checkCliAvailable: async () => true,
+      getCliVersion: async () => "1.0.124",
       isPidAlive: (pid) => alivePids.has(pid),
     });
 
@@ -305,6 +306,8 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       const info = await driver.probe();
       assert.strictEqual(info.id, "copilot");
       assert.strictEqual(info.installed, true);
+      assert.strictEqual(info.cliAvailable, true);
+      assert.strictEqual(info.cliVersion, "1.0.124");
       assert.strictEqual(info.storageReadable, true);
       assert.strictEqual(info.sessionCount, 1);
 
@@ -339,6 +342,74 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
         },
       ],
     });
+
+    // Uninstalled Copilot on a cross-OS path emits no warnings.
+    const uninstalledCrossOs = new CopilotDriver({
+      getCopilotHome: () => "/mnt/c/Users/dev/nonexistent-copilot-home",
+      platform: "linux",
+      checkCliAvailable: async () => false,
+    });
+    const uninstalledProbe = await uninstalledCrossOs.probe();
+    assert.strictEqual(uninstalledProbe.installed, false);
+    assert.deepStrictEqual(uninstalledProbe.warnings, []);
+    uninstalledCrossOs.dispose();
+
+    // Unreadable / non-traversable session-state directory (chmod 0400) reports storageReadable: false with warning (POSIX non-root).
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const restrictedHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-copilot-perm-"),
+      );
+      const restrictedState = path.join(restrictedHome, "session-state");
+      await fs.mkdir(restrictedState, { recursive: true });
+      await fs.chmod(restrictedState, 0o400);
+      try {
+        const permDriver = new CopilotDriver({
+          getCopilotHome: () => restrictedHome,
+          checkCliAvailable: async () => true,
+        });
+        try {
+          const permProbe = await permDriver.probe();
+          assert.strictEqual(permProbe.installed, true);
+          assert.strictEqual(permProbe.storageReadable, false);
+          assert.ok(
+            permProbe.warnings.some((w) =>
+              w.includes("Unable to read Copilot session storage"),
+            ),
+          );
+        } finally {
+          permDriver.dispose();
+        }
+      } finally {
+        await fs.chmod(restrictedState, 0o755);
+        await fs.rm(restrictedHome, { recursive: true, force: true });
+      }
+    }
+
+    // Regular file at session-state path must emit not-a-directory warning.
+    const fileCopilotHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-copilot-file-"),
+    );
+    try {
+      await fs.writeFile(
+        path.join(fileCopilotHome, "session-state"),
+        "not-a-dir",
+      );
+      const fileDriver = new CopilotDriver({
+        getCopilotHome: () => fileCopilotHome,
+        checkCliAvailable: async () => true,
+      });
+      try {
+        const fileProbe = await fileDriver.probe();
+        assert.strictEqual(fileProbe.storageReadable, false);
+        assert.ok(
+          fileProbe.warnings.some((w) => w.includes("not a directory")),
+        );
+      } finally {
+        fileDriver.dispose();
+      }
+    } finally {
+      await fs.rm(fileCopilotHome, { recursive: true, force: true });
+    }
 
     // Bidirectional cross-OS probe disables sendMessage with warning (Linux /mnt/<drive> & Windows UNC WSL).
     const crossOsLinux = new CopilotDriver({

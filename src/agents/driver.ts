@@ -11,9 +11,14 @@ import type {
   UnifiedSession,
 } from "./types";
 
+export interface ProbeOptions {
+  /** Bypass short-lived CLI version caches (used by explicit Environment Doctor Re-check). */
+  refresh?: boolean;
+}
+
 export interface AgentDriver {
   readonly id: AgentId;
-  probe(): Promise<AgentInfo>;
+  probe(options?: ProbeOptions): Promise<AgentInfo>;
   listSessions(limit?: number): Promise<UnifiedSession[]>;
   getSession(nativeId: string): Promise<UnifiedSession | undefined>;
   getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;

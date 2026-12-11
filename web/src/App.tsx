@@ -19,6 +19,7 @@ import {
   uninstallClaudeHook,
   updatePodiumSettings,
 } from "./api";
+import { DoctorModal } from "./components/DoctorModal";
 import { LoginScreen } from "./components/LoginScreen";
 import { RemoteApprovalModal } from "./components/RemoteApprovalModal";
 import { SessionSidebar } from "./components/SessionSidebar";
@@ -108,6 +109,9 @@ export function App() {
   );
   const [awayToggling, setAwayToggling] = useState(false);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteModalReturnFocusSelector, setRemoteModalReturnFocusSelector] =
+    useState<string | undefined>(undefined);
+  const [doctorModalOpen, setDoctorModalOpen] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(() => {
     try {
       return window.localStorage.getItem(BANNER_DISMISSED_KEY) === "1";
@@ -117,6 +121,7 @@ export function App() {
   });
 
   const highestSeqRef = useRef(0);
+  const envRefreshEpochRef = useRef(0);
   const lastSettingsRef = useRef<{
     serverInstanceId: string;
     version: number;
@@ -163,6 +168,7 @@ export function App() {
   selectedSessionIdRef.current = selectedSessionId;
 
   const loadInitialData = useCallback(async () => {
+    const epoch = ++envRefreshEpochRef.current;
     setSessionsLoading(true);
     try {
       const [agentList, sessionList, settings] = await Promise.all([
@@ -170,6 +176,9 @@ export function App() {
         fetchSessions(50),
         fetchPodiumSettings().catch(() => null),
       ]);
+      if (envRefreshEpochRef.current !== epoch) {
+        return;
+      }
       setAgents(agentList);
       if (settings) {
         applyPodiumSettings(settings);
@@ -531,9 +540,14 @@ export function App() {
   };
 
   const handleLogout = async () => {
+    envRefreshEpochRef.current += 1;
     await logoutSession().catch(() => undefined);
+    setDoctorModalOpen(false);
+    setRemoteModalOpen(false);
+    setRemoteModalReturnFocusSelector(undefined);
     setSelectedSessionId(null);
     writeSelectedSessionToUrl(null);
+    setAgents([]);
     setSessions([]);
     setEvents([]);
     setPendingInteractions([]);
@@ -666,6 +680,46 @@ export function App() {
     }
   }, [applyPodiumSettings, handleControlError]);
 
+  const handleRefreshEnvironment = useCallback(async () => {
+    const epoch = ++envRefreshEpochRef.current;
+    const [agentsResult, settingsResult] = await Promise.allSettled([
+      fetchAgents({ refresh: true }),
+      fetchPodiumSettings(),
+    ]);
+
+    // Ignore stale responses if a newer refresh started or the user logged out.
+    if (envRefreshEpochRef.current !== epoch) {
+      return;
+    }
+
+    if (agentsResult.status === "fulfilled") {
+      setAgents(agentsResult.value);
+    }
+    if (settingsResult.status === "fulfilled") {
+      applyPodiumSettings(settingsResult.value);
+    }
+
+    const errors: unknown[] = [];
+    if (agentsResult.status === "rejected") {
+      errors.push(agentsResult.reason);
+    }
+    if (settingsResult.status === "rejected") {
+      errors.push(settingsResult.reason);
+    }
+
+    if (errors.length > 0) {
+      const authError = errors.find(
+        (err) =>
+          err instanceof ApiError && (err.status === 401 || err.status === 403),
+      );
+      if (authError) {
+        void checkAuth();
+        throw authError;
+      }
+      throw errors[0];
+    }
+  }, [applyPodiumSettings, checkAuth]);
+
   const dismissBanner = () => {
     setBannerDismissed(true);
     try {
@@ -751,7 +805,11 @@ export function App() {
               void handleLogout();
             }}
             onToggleAwayMode={handleToggleAwayMode}
-            onOpenRemoteApprovalModal={() => setRemoteModalOpen(true)}
+            onOpenRemoteApprovalModal={() => {
+              setRemoteModalReturnFocusSelector(undefined);
+              setRemoteModalOpen(true);
+            }}
+            onOpenDoctorModal={() => setDoctorModalOpen(true)}
             onCycleTheme={cycleTheme}
           />
         </div>
@@ -775,15 +833,34 @@ export function App() {
             onInterruptTurn={handleInterruptTurn}
             onRespondInteraction={handleRespondInteraction}
             onToggleAwayMode={handleToggleAwayMode}
-            onOpenRemoteApprovalModal={() => setRemoteModalOpen(true)}
+            onOpenRemoteApprovalModal={() => {
+              setRemoteModalReturnFocusSelector(undefined);
+              setRemoteModalOpen(true);
+            }}
           />
         </div>
       </div>
 
+      <DoctorModal
+        open={doctorModalOpen}
+        agents={agents}
+        podiumSettings={podiumSettings}
+        onClose={() => setDoctorModalOpen(false)}
+        onRefresh={handleRefreshEnvironment}
+        onOpenRemoteApprovalModal={() => {
+          setRemoteModalReturnFocusSelector("[data-doctor-trigger]");
+          setRemoteModalOpen(true);
+        }}
+      />
+
       <RemoteApprovalModal
         open={remoteModalOpen}
         settings={podiumSettings}
-        onClose={() => setRemoteModalOpen(false)}
+        returnFocusSelector={remoteModalReturnFocusSelector}
+        onClose={() => {
+          setRemoteModalOpen(false);
+          setRemoteModalReturnFocusSelector(undefined);
+        }}
         onInstallHook={handleInstallClaudeHook}
         onUninstallHook={handleUninstallClaudeHook}
         onToggleAwayMode={handleToggleAwayMode}

@@ -94,6 +94,7 @@ function buildSidebarProps(
     onLogout: vi.fn(),
     onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
     onOpenRemoteApprovalModal: vi.fn(),
+    onOpenDoctorModal: vi.fn(),
     onCycleTheme: vi.fn(),
     ...overrides,
   };
@@ -244,5 +245,39 @@ describe("SessionSidebar", () => {
       podiumSettings: makeSettings("port_mismatch"),
     });
     expect(screen.getByRole("button", { name: "Hook" })).toBeTruthy();
+  });
+
+  it("shows Doctor trigger button with warning indicator only for installed agents and calls onOpenDoctorModal", () => {
+    const installedWithWarn = makeAgent({
+      id: "copilot",
+      installed: true,
+      warnings: ["Copilot CLI not found on PATH"],
+    });
+    const uninstalledWithWarn = makeAgent({
+      id: "claude",
+      installed: false,
+      warnings: ["Stale warning on uninstalled agent"],
+    });
+
+    const { props, rerenderWith } = renderSidebar({
+      agents: [uninstalledWithWarn],
+      podiumSettings: makeSettings("not_installed"),
+    });
+
+    // Uninstalled agent warnings must NOT trigger the Doctor warning indicator.
+    const cleanBtn = screen.getByRole("button", { name: "Environment Doctor" });
+    fireEvent.click(cleanBtn);
+    expect(props.onOpenDoctorModal).toHaveBeenCalledTimes(1);
+
+    // Installed agent with warning switches accessible label & title to warnings detected.
+    rerenderWith({
+      agents: [uninstalledWithWarn, installedWithWarn],
+      podiumSettings: makeSettings("not_installed"),
+    });
+    expect(
+      screen.getByRole("button", {
+        name: "Environment Doctor (warnings detected)",
+      }),
+    ).toBeTruthy();
   });
 });

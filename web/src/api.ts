@@ -64,8 +64,11 @@ export function logoutSession(): Promise<{ authenticated: boolean }> {
   });
 }
 
-export function fetchAgents(): Promise<AgentInfo[]> {
-  return requestJson<AgentInfo[]>("/api/v1/agents");
+export function fetchAgents(options?: {
+  refresh?: boolean;
+}): Promise<AgentInfo[]> {
+  const qs = options?.refresh ? "?refresh=1" : "";
+  return requestJson<AgentInfo[]>(`/api/v1/agents${qs}`);
 }
 
 export function fetchSessions(limit = 50): Promise<UnifiedSession[]> {

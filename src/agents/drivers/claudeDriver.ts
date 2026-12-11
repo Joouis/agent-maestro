@@ -4,8 +4,9 @@ import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
+import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
-import type { AgentDriver } from "../driver";
+import type { AgentDriver, ProbeOptions } from "../driver";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -166,6 +167,8 @@ export interface ClaudeDriverOptions {
   claudeCommand?: string;
   /** Override CLI availability probe (for unit tests). */
   checkCliAvailable?: () => Promise<boolean>;
+  /** Override CLI version probe (for unit tests). */
+  getCliVersion?: () => Promise<string | undefined>;
   /** Override OS PID liveness probe (for unit tests). */
   isPidAlive?: (pid: number) => boolean;
   /** Override ClaudeStreamClient factory (for unit tests). */
@@ -1283,6 +1286,9 @@ export class ClaudeDriver implements AgentDriver {
   private onPendingInteractionsChangedFn?: () => void;
   private readonly claudeCommand: string;
   private readonly checkCliAvailableFn: () => Promise<boolean>;
+  private readonly getCliVersionCached: (
+    force?: boolean,
+  ) => Promise<string | undefined>;
   private readonly isPidAliveFn: (pid: number) => boolean;
   private readonly createClientFn: (
     options: ClaudeStreamClientOptions,
@@ -1361,6 +1367,14 @@ export class ClaudeDriver implements AgentDriver {
     this.checkCliAvailableFn =
       options.checkCliAvailable ??
       (() => isClaudeCliAvailable(this.claudeCommand, this.platform));
+    // Skip spawning `--version` when unit tests stub `checkCliAvailable` without `getCliVersion`.
+    const rawVersionProbe =
+      options.getCliVersion ??
+      (options.checkCliAvailable
+        ? async () => undefined
+        : () =>
+            probeCliVersion(this.claudeCommand, { platform: this.platform }));
+    this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.isPidAliveFn = options.isPidAlive ?? defaultIsPidAlive;
     this.createClientFn =
       options.createStreamClient ?? ((opts) => new ClaudeStreamClient(opts));
@@ -1712,20 +1726,17 @@ export class ClaudeDriver implements AgentDriver {
     });
   }
 
-  async probe(): Promise<AgentInfo> {
+  async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const claudeHome = this.getClaudeHome();
     const projectsRoot = this.getProjectsRoot();
     const warnings: string[] = [];
 
     this.cliAvailable = await this.checkCliAvailableFn();
-    if (!this.cliAvailable) {
-      warnings.push(CLI_MISSING_REASON);
-    }
+    const cliVersionPromise = this.cliAvailable
+      ? this.getCliVersionCached(Boolean(options?.refresh))
+      : Promise.resolve(undefined);
 
     const crossOsMount = this.isCrossOsMount();
-    if (crossOsMount) {
-      warnings.push(CROSS_OS_MOUNT_WARNING);
-    }
 
     let homeExists = false;
     try {
@@ -1737,30 +1748,57 @@ export class ClaudeDriver implements AgentDriver {
 
     let storageReadable = false;
     let sessionCount = 0;
+    let sessionCountCapped = false;
     try {
-      await fsPromises.access(projectsRoot, fs.constants.R_OK);
-      storageReadable = true;
-      const sessions = await this.listSessions(DEFAULT_LIST_LIMIT);
-      sessionCount = sessions.length;
+      const st = await fsPromises.stat(projectsRoot);
+      if (!st.isDirectory()) {
+        warnings.push(
+          `Claude projects path is not a directory at ${projectsRoot}`,
+        );
+      } else {
+        // Require both read and traverse (search) permission on POSIX so a
+        // mode-0400 directory is not misreported as healthy with 0 sessions.
+        await fsPromises.access(
+          projectsRoot,
+          fs.constants.R_OK | fs.constants.X_OK,
+        );
+        await fsPromises.readdir(projectsRoot);
+        storageReadable = true;
+        const counted = await this.countRecentSessions(DEFAULT_LIST_LIMIT);
+        sessionCount = counted.count;
+        sessionCountCapped = counted.capped;
+      }
     } catch {
       storageReadable = false;
-      if (!homeExists) {
-        warnings.push(`Claude directory not found at ${claudeHome}`);
-      } else {
+      if (homeExists) {
         warnings.push(
           `Claude projects directory not readable at ${projectsRoot}`,
         );
+      } else if (this.cliAvailable) {
+        warnings.push(`Claude directory not found at ${claudeHome}`);
       }
     }
 
+    const installed = this.cliAvailable || homeExists || storageReadable;
+    if (crossOsMount && installed) {
+      warnings.push(CROSS_OS_MOUNT_WARNING);
+    }
+    if (!this.cliAvailable && installed) {
+      warnings.push(CLI_MISSING_REASON);
+    }
+
     const canControl = this.cliAvailable && !crossOsMount;
+    const cliVersion = await cliVersionPromise;
     return {
       id: "claude",
       displayName: "Claude Code",
-      installed: this.cliAvailable || homeExists || storageReadable,
+      installed,
+      cliAvailable: this.cliAvailable,
+      ...(cliVersion ? { cliVersion } : {}),
       storagePath: projectsRoot,
       storageReadable,
       sessionCount,
+      ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities: canControl
         ? { ...DISCOVERED_CLAUDE_CAPABILITIES }
         : { ...READ_ONLY_CLAUDE_CAPABILITIES },
@@ -3446,6 +3484,38 @@ export class ClaudeDriver implements AgentDriver {
 
     allFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
     return allFiles.slice(0, limit).map((f) => f.filePath);
+  }
+
+  /**
+   * Counts valid indexable sessions (plus active transient sessions) up to `limit`,
+   * scanning past unreadable/boilerplate candidates before concluding whether the
+   * count exceeds `limit`.
+   */
+  private async countRecentSessions(
+    limit: number,
+  ): Promise<{ count: number; capped: boolean }> {
+    const candidates = await this.collectRecentSessionFiles(
+      Number.MAX_SAFE_INTEGER,
+      { refreshAllMtimes: false },
+    );
+    const seenIds = new Set<string>();
+    for (const filePath of candidates) {
+      const indexed = await this.indexFileMetadata(filePath);
+      if (!indexed || indexed.size === 0) {
+        continue;
+      }
+      seenIds.add(indexed.nativeId);
+      if (seenIds.size > limit) {
+        return { count: limit, capped: true };
+      }
+    }
+    for (const nativeId of this.transientSessions.keys()) {
+      seenIds.add(nativeId);
+      if (seenIds.size > limit) {
+        return { count: limit, capped: true };
+      }
+    }
+    return { count: seenIds.size, capped: false };
   }
 
   private async indexFileMetadata(

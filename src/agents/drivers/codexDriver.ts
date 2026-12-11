@@ -3,8 +3,9 @@ import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
+import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
-import type { AgentDriver } from "../driver";
+import type { AgentDriver, ProbeOptions } from "../driver";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -67,7 +68,7 @@ const WATCH_DEBOUNCE_MS = 150;
 const FALLBACK_POLL_MS = 2_000;
 const DEFAULT_MANAGED_IDLE_TIMEOUT_MS = 60_000;
 const BUSY_LOCK_REASON = "Open in another Codex window — live watch only";
-const CLI_MISSING_REASON = "Codex CLI not found in PATH";
+const CLI_MISSING_REASON = "Codex CLI not found on PATH — live watch only";
 const TITLE_MAX_LENGTH = 140;
 /**
  * Upper bound when reading prefix metadata from a rollout file for the session
@@ -86,6 +87,8 @@ export interface CodexDriverOptions {
   getCodexHome?: () => string;
   /** Override current time (for deterministic unit tests). */
   now?: () => number;
+  /** Override platform for deterministic cross-platform tests. */
+  platform?: NodeJS.Platform;
   /** Debounce window for fs.watch bursts (ms). */
   watchDebounceMs?: number;
   /** Fallback stat poll interval for actively watched files (ms). */
@@ -96,6 +99,8 @@ export interface CodexDriverOptions {
   codexCommand?: string;
   /** Override CLI availability probe (primarily for deterministic unit tests). */
   checkCliAvailable?: () => Promise<boolean>;
+  /** Override CLI version probe (for deterministic unit tests). */
+  getCliVersion?: () => Promise<string | undefined>;
   /** Override daemon socket existence probe (primarily for deterministic unit tests). */
   checkDaemonSocket?: (codexHome: string) => Promise<boolean>;
   /** Factory override for creating CodexAppServerClient instances (for unit tests). */
@@ -1303,11 +1308,15 @@ export class CodexDriver implements AgentDriver {
 
   private readonly getCodexHome: () => string;
   private readonly now: () => number;
+  private readonly platform: NodeJS.Platform;
   private readonly watchDebounceMs: number;
   private readonly fallbackPollMs: number;
   private readonly managedIdleTimeoutMs: number;
   private readonly codexCommand: string;
   private readonly checkCliAvailableFn: () => Promise<boolean>;
+  private readonly getCliVersionCached: (
+    force?: boolean,
+  ) => Promise<string | undefined>;
   private readonly checkDaemonSocketFn: (codexHome: string) => Promise<boolean>;
   private readonly createClientFn: (
     options: CodexAppServerClientOptions,
@@ -1358,6 +1367,7 @@ export class CodexDriver implements AgentDriver {
       options.getCodexHome ??
       (() => process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
     this.now = options.now ?? Date.now;
+    this.platform = options.platform ?? process.platform;
     this.watchDebounceMs = options.watchDebounceMs ?? WATCH_DEBOUNCE_MS;
     this.fallbackPollMs = options.fallbackPollMs ?? FALLBACK_POLL_MS;
     this.managedIdleTimeoutMs =
@@ -1365,7 +1375,15 @@ export class CodexDriver implements AgentDriver {
     this.codexCommand = options.codexCommand ?? "codex";
     this.checkCliAvailableFn =
       options.checkCliAvailable ??
-      (() => isCodexCliAvailable(this.codexCommand));
+      (() => isCodexCliAvailable(this.codexCommand, this.platform));
+    // Skip spawning `--version` when unit tests stub `checkCliAvailable` without `getCliVersion`.
+    const rawVersionProbe =
+      options.getCliVersion ??
+      (options.checkCliAvailable
+        ? async () => undefined
+        : () =>
+            probeCliVersion(this.codexCommand, { platform: this.platform }));
+    this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.checkDaemonSocketFn =
       options.checkDaemonSocket ?? ((home) => hasCodexDaemonSocket(home));
     this.createClientFn =
@@ -1450,15 +1468,15 @@ export class CodexDriver implements AgentDriver {
     });
   }
 
-  async probe(): Promise<AgentInfo> {
+  async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const codexHome = this.getCodexHome();
     const sessionsRoot = this.getSessionsRoot();
     const warnings: string[] = [];
 
     this.cliAvailable = await this.checkCliAvailableFn();
-    if (!this.cliAvailable) {
-      warnings.push(CLI_MISSING_REASON);
-    }
+    const cliVersionPromise = this.cliAvailable
+      ? this.getCliVersionCached(Boolean(options?.refresh))
+      : Promise.resolve(undefined);
 
     let homeExists = false;
     try {
@@ -1470,29 +1488,55 @@ export class CodexDriver implements AgentDriver {
 
     let storageReadable = false;
     let sessionCount = 0;
+    let sessionCountCapped = false;
     try {
-      await fsPromises.access(sessionsRoot, fs.constants.R_OK);
-      storageReadable = true;
-      const sessions = await this.listSessions(DEFAULT_LIST_LIMIT);
-      sessionCount = sessions.length;
+      const st = await fsPromises.stat(sessionsRoot);
+      if (!st.isDirectory()) {
+        warnings.push(
+          `Codex sessions path is not a directory at ${sessionsRoot}`,
+        );
+      } else {
+        // Require both read and traverse (search) permission on POSIX so a
+        // mode-0400 directory is not misreported as healthy with 0 sessions.
+        await fsPromises.access(
+          sessionsRoot,
+          fs.constants.R_OK | fs.constants.X_OK,
+        );
+        await fsPromises.readdir(sessionsRoot);
+        storageReadable = true;
+        const counted = await this.countRecentSessions(
+          sessionsRoot,
+          DEFAULT_LIST_LIMIT,
+        );
+        sessionCount = counted.count;
+        sessionCountCapped = counted.capped;
+      }
     } catch {
       storageReadable = false;
-      if (!homeExists) {
-        warnings.push(`Codex directory not found at ${codexHome}`);
-      } else {
+      if (homeExists) {
         warnings.push(
           `Codex sessions directory not readable at ${sessionsRoot}`,
         );
+      } else if (this.cliAvailable) {
+        warnings.push(`Codex directory not found at ${codexHome}`);
       }
     }
 
+    if (!this.cliAvailable && (homeExists || storageReadable)) {
+      warnings.push(CLI_MISSING_REASON);
+    }
+
+    const cliVersion = await cliVersionPromise;
     return {
       id: "codex",
       displayName: "Codex",
       installed: this.cliAvailable || homeExists || storageReadable,
+      cliAvailable: this.cliAvailable,
+      ...(cliVersion ? { cliVersion } : {}),
       storagePath: sessionsRoot,
       storageReadable,
       sessionCount,
+      ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities: this.cliAvailable
         ? { ...INTERACTIVE_CODEX_CAPABILITIES }
         : { ...READ_ONLY_CODEX_CAPABILITIES },
@@ -2589,6 +2633,45 @@ export class CodexDriver implements AgentDriver {
     }
 
     return files;
+  }
+
+  /**
+   * Counts valid indexable sessions up to `limit`, detecting overflow (`capped: true`)
+   * even when earlier candidate files fail metadata indexing.
+   */
+  private async countRecentSessions(
+    sessionsRoot: string,
+    limit: number,
+  ): Promise<{ count: number; capped: boolean }> {
+    let count = 0;
+    const years = await listSortedSubdirsDesc(sessionsRoot);
+
+    for (const year of years) {
+      const yearDir = path.join(sessionsRoot, year);
+      const months = await listSortedSubdirsDesc(yearDir);
+      for (const month of months) {
+        const monthDir = path.join(yearDir, month);
+        const days = await listSortedSubdirsDesc(monthDir);
+        for (const day of days) {
+          const dayDir = path.join(monthDir, day);
+          const names = await listRolloutFilesDesc(dayDir);
+          for (const name of names) {
+            const indexed = await this.indexFileMetadata(
+              path.join(dayDir, name),
+            );
+            if (!indexed || indexed.size === 0) {
+              continue;
+            }
+            count += 1;
+            if (count > limit) {
+              return { count: limit, capped: true };
+            }
+          }
+        }
+      }
+    }
+
+    return { count, capped: false };
   }
 
   private async indexFileMetadata(

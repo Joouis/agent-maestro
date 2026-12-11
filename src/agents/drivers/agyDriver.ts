@@ -4,9 +4,14 @@ import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import { buildCliSpawnSpec, isCliAvailable } from "../../utils/cliSpawn";
+import {
+  buildCliSpawnSpec,
+  createCliVersionCache,
+  isCliAvailable,
+  probeCliVersion,
+} from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
-import type { AgentDriver } from "../driver";
+import type { AgentDriver, ProbeOptions } from "../driver";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -108,6 +113,8 @@ export interface AgyDriverOptions {
   platform?: NodeJS.Platform;
   /** Injectable CLI availability check for tests. */
   checkCliAvailable?: () => Promise<boolean>;
+  /** Injectable CLI version check for tests. */
+  getCliVersion?: () => Promise<string | undefined>;
   /** Injectable external lock check for tests (`true` = locked by external process). */
   isPresenceLocked?: (lockPath: string, nativeId: string) => Promise<boolean>;
   /** Injectable ACP `session/list` metadata loader for tests. */
@@ -588,6 +595,9 @@ export class AgyDriver implements AgentDriver {
   private readonly pollIntervalMs: number;
   private readonly platform: NodeJS.Platform;
   private readonly checkCliAvailableFn: () => Promise<boolean>;
+  private readonly getCliVersionCached: (
+    force?: boolean,
+  ) => Promise<string | undefined>;
   private readonly isPresenceLockedOverride?: (
     lockPath: string,
     nativeId: string,
@@ -645,6 +655,13 @@ export class AgyDriver implements AgentDriver {
     this.checkCliAvailableFn =
       options.checkCliAvailable ??
       (() => isCliAvailable(this.agyCommand, this.platform));
+    // Skip spawning `--version` when unit tests stub `checkCliAvailable` without `getCliVersion`.
+    const rawVersionProbe =
+      options.getCliVersion ??
+      (options.checkCliAvailable
+        ? async () => undefined
+        : () => probeCliVersion(this.agyCommand, { platform: this.platform }));
+    this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.isPresenceLockedOverride = options.isPresenceLocked;
     this.fetchAcpSessionListOverride = options.fetchAcpSessionList;
     this.createTransportFn = options.createTransport;
@@ -679,22 +696,35 @@ export class AgyDriver implements AgentDriver {
     this.managed.setOnPendingInteractionsChanged(cb);
   }
 
-  async probe(): Promise<AgentInfo> {
+  async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const agyHome = this.getAgyHome();
     const brainDir = path.join(agyHome, "brain");
     const crossOs = isCrossOsMount(agyHome, this.platform);
     const cliAvailable = await this.isCliAvailableCached(true);
+    const cliVersionPromise = cliAvailable
+      ? this.getCliVersionCached(Boolean(options?.refresh))
+      : Promise.resolve(undefined);
     const homeFlags = resolveAgyHomeCliFlags(agyHome);
 
     const warnings: string[] = [];
     let storageReadable = false;
+    let storageReadError = false;
     let sessionCount = 0;
 
     try {
       const st = await fsPromises.stat(brainDir);
-      if (st.isDirectory()) {
+      if (!st.isDirectory()) {
+        storageReadError = true;
+        warnings.push(
+          `Antigravity storage path is not a directory (${brainDir})`,
+        );
+      } else {
+        await fsPromises.access(
+          brainDir,
+          fs.constants.R_OK | fs.constants.X_OK,
+        );
+        const dirs = await this.discoverBrainSessions(true);
         storageReadable = true;
-        const dirs = await this.discoverBrainSessions();
         let validCount = 0;
         for (const dir of dirs) {
           if (await this.buildSessionSnapshot(dir.nativeId, false)) {
@@ -705,23 +735,23 @@ export class AgyDriver implements AgentDriver {
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        storageReadError = true;
         warnings.push(
           `Unable to read Antigravity storage (${brainDir}): ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
+      } else if (cliAvailable) {
+        warnings.push(`Antigravity storage directory not found at ${brainDir}`);
       }
     }
 
-    if (crossOs) {
+    const installed = cliAvailable || storageReadable || storageReadError;
+    if (crossOs && installed) {
       warnings.push(CROSS_OS_MOUNT_WARNING);
-    } else if (!cliAvailable && storageReadable) {
+    } else if (!cliAvailable && (storageReadable || storageReadError)) {
       warnings.push(CLI_MISSING_REASON);
-    } else if (
-      !homeFlags.supported &&
-      !this.createTransportFn &&
-      storageReadable
-    ) {
+    } else if (!homeFlags.supported && !this.createTransportFn && installed) {
       warnings.push(CUSTOM_HOME_WATCH_ONLY_WARNING);
     }
 
@@ -729,11 +759,14 @@ export class AgyDriver implements AgentDriver {
       cliAvailable &&
       !crossOs &&
       (homeFlags.supported || Boolean(this.createTransportFn));
+    const cliVersion = await cliVersionPromise;
 
     return {
       id: this.id,
       displayName: "Antigravity",
-      installed: cliAvailable || storageReadable,
+      installed,
+      cliAvailable,
+      ...(cliVersion ? { cliVersion } : {}),
       storagePath: brainDir,
       storageReadable,
       sessionCount,
@@ -994,7 +1027,9 @@ export class AgyDriver implements AgentDriver {
     );
   }
 
-  private async discoverBrainSessions(): Promise<
+  private async discoverBrainSessions(
+    throwOnError = false,
+  ): Promise<
     Array<{ nativeId: string; transcriptPath: string; mtimeMs: number }>
   > {
     const agyHome = this.getAgyHome();
@@ -1002,7 +1037,10 @@ export class AgyDriver implements AgentDriver {
     let entries: fs.Dirent[];
     try {
       entries = await fsPromises.readdir(brainDir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      if (throwOnError) {
+        throw err;
+      }
       return [];
     }
 

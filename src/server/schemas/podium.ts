@@ -19,9 +19,12 @@ export const AgentInfoSchema = z
     id: AgentIdSchema,
     displayName: z.string(),
     installed: z.boolean(),
+    cliAvailable: z.boolean().optional(),
+    cliVersion: z.string().optional(),
     storagePath: z.string().optional(),
     storageReadable: z.boolean(),
     sessionCount: z.number().int().nonnegative(),
+    sessionCountCapped: z.boolean().optional(),
     capabilities: AgentCapabilitiesSchema,
     warnings: z.array(z.string()),
   })

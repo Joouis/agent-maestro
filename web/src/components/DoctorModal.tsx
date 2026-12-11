@@ -1,0 +1,540 @@
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Eye,
+  FolderOpen,
+  RefreshCw,
+  Shield,
+  Terminal,
+  X,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+import { AGENT_ORDER } from "../agentMeta";
+import type { AgentInfo, ClaudeHookState, PodiumSettings } from "../types";
+
+interface DoctorModalProps {
+  open: boolean;
+  agents: AgentInfo[];
+  podiumSettings: PodiumSettings | null;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+  onOpenRemoteApprovalModal: () => void;
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+const AGENT_ORDER_INDEX = new Map(AGENT_ORDER.map((id, idx) => [id, idx]));
+
+export function isAgentInstalled(agent: AgentInfo): boolean {
+  return Boolean(agent.installed);
+}
+
+export function isHookDegraded(state: ClaudeHookState | undefined): boolean {
+  return (
+    state !== undefined && state !== "installed" && state !== "not_installed"
+  );
+}
+
+export function hasDoctorWarnings(
+  agents: AgentInfo[],
+  podiumSettings: PodiumSettings | null,
+): boolean {
+  const installedAgents = agents.filter(isAgentInstalled);
+  if (installedAgents.some((a) => a.warnings.length > 0)) {
+    return true;
+  }
+  const hasClaude = installedAgents.some((a) => a.id === "claude");
+  return hasClaude && isHookDegraded(podiumSettings?.claudeHook.state);
+}
+
+function capabilitySummary(agent: AgentInfo): {
+  label: string;
+  interactive: boolean;
+} {
+  if (agent.capabilities.sendMessage) {
+    return {
+      label: agent.capabilities.steerTurn
+        ? "Interactive · steer"
+        : "Interactive",
+      interactive: true,
+    };
+  }
+  return {
+    label: "Watch only",
+    interactive: false,
+  };
+}
+
+function capabilityPills(agent: AgentInfo): string[] {
+  const pills: string[] = [];
+  if (agent.capabilities.liveTail) {
+    pills.push("Live watch");
+  }
+  if (agent.capabilities.sendMessage) {
+    pills.push("Send");
+  }
+  if (agent.capabilities.steerTurn) {
+    pills.push("Steer");
+  }
+  if (agent.capabilities.approveInteraction) {
+    pills.push("Approvals");
+  }
+  if (agent.capabilities.interruptTurn) {
+    pills.push("Stop");
+  }
+  if (agent.capabilities.forkSession) {
+    pills.push("Fork");
+  }
+  return pills;
+}
+
+function claudeHookSummary(state: ClaudeHookState): {
+  label: string;
+  tone: "ok" | "muted" | "warn";
+} {
+  switch (state) {
+    case "installed":
+      return { label: "Configured", tone: "ok" };
+    case "not_installed":
+      return { label: "Not configured", tone: "muted" };
+    case "port_mismatch":
+    case "secret_mismatch":
+      return { label: "Needs update", tone: "warn" };
+    case "secret_locked":
+      return { label: "SecretStorage locked", tone: "warn" };
+    case "invalid_settings":
+      return { label: "Invalid settings.json", tone: "warn" };
+    case "unsupported":
+      return { label: "Unsupported", tone: "warn" };
+  }
+}
+
+function formatSessionCount(count: number, capped?: boolean): string {
+  if (capped) {
+    return `${count}+ sessions`;
+  }
+  return `${count} ${count === 1 ? "session" : "sessions"}`;
+}
+
+export function DoctorModal({
+  open,
+  agents,
+  podiumSettings,
+  onClose,
+  onRefresh,
+  onOpenRemoteApprovalModal,
+}: DoctorModalProps) {
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const mountedRef = useRef(true);
+  const openEpochRef = useRef(0);
+  const skipFocusRestoreRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    openEpochRef.current += 1;
+    setRefreshError(null);
+    if (!open) {
+      setRefreshing(false);
+      return;
+    }
+
+    skipFocusRestoreRef.current = false;
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    const focusTarget = closeButtonRef.current ?? dialogRef.current;
+    focusTarget?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+
+      if (event.key !== "Tab") {
+        return;
+      }
+
+      const container = dialogRef.current;
+      if (!container) {
+        return;
+      }
+      const focusables = Array.from(
+        container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      );
+      if (focusables.length === 0) {
+        event.preventDefault();
+        container.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (
+          !container.contains(active) ||
+          active === container ||
+          active === first
+        ) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (
+        !container.contains(active) ||
+        active === container ||
+        active === last
+      ) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      // `skipFocusRestoreRef` is required when handing off to another modal
+      // (e.g. Configure -> RemoteApprovalModal) because React runs this cleanup
+      // before the sibling modal's effect mounts its dialog into the DOM.
+      const shouldSkipRestore =
+        skipFocusRestoreRef.current ||
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
+      skipFocusRestoreRef.current = false;
+      if (!shouldSkipRestore) {
+        const prev = previouslyFocusedRef.current;
+        if (
+          prev &&
+          prev !== document.body &&
+          prev.isConnected &&
+          prev.getClientRects().length > 0
+        ) {
+          prev.focus();
+        } else {
+          const candidates = document.querySelectorAll<HTMLElement>(
+            "[data-doctor-trigger], [data-modal-focus-fallback]",
+          );
+          for (const el of candidates) {
+            if (
+              !el.hasAttribute("disabled") &&
+              el.getClientRects().length > 0
+            ) {
+              el.focus();
+              break;
+            }
+          }
+        }
+      }
+      previouslyFocusedRef.current = null;
+    };
+  }, [open]);
+
+  if (!open) {
+    return null;
+  }
+
+  const installedAgents = agents
+    .filter(isAgentInstalled)
+    .sort(
+      (a, b) =>
+        (AGENT_ORDER_INDEX.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+        (AGENT_ORDER_INDEX.get(b.id) ?? Number.MAX_SAFE_INTEGER),
+    );
+
+  const handleRefresh = async () => {
+    if (refreshing) {
+      return;
+    }
+    const epoch = openEpochRef.current;
+    setRefreshing(true);
+    setRefreshError(null);
+    try {
+      await onRefresh();
+    } catch (err) {
+      if (mountedRef.current && openEpochRef.current === epoch) {
+        setRefreshError(
+          err instanceof Error ? err.message : "Failed to re-check environment",
+        );
+      }
+    } finally {
+      if (mountedRef.current && openEpochRef.current === epoch) {
+        setRefreshing(false);
+      }
+    }
+  };
+
+  const warningCount = installedAgents.reduce(
+    (acc, a) => acc + a.warnings.length,
+    0,
+  );
+  const claudeInstalled = installedAgents.some((a) => a.id === "claude");
+  const hookDegraded =
+    claudeInstalled && isHookDegraded(podiumSettings?.claudeHook.state);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="doctor-modal-title"
+        tabIndex={-1}
+        className="flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl outline-none dark:border-slate-800 dark:bg-slate-900 dark:shadow-2xl dark:shadow-black/50 dark:ring-1 dark:ring-white/10"
+      >
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Activity className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+            <h2
+              id="doctor-modal-title"
+              className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+            >
+              Environment Doctor
+            </h2>
+            {installedAgents.length > 0 && (
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                {installedAgents.length}{" "}
+                {installedAgents.length === 1 ? "agent" : "agents"}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+              title="Re-run environment checks"
+              aria-label="Re-run environment checks"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
+              />
+              <span>Re-check</span>
+            </button>
+            <button
+              ref={closeButtonRef}
+              type="button"
+              onClick={onClose}
+              aria-label="Close environment doctor"
+              className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 text-xs text-slate-600 dark:text-slate-300">
+          {refreshError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+            >
+              {refreshError}
+            </div>
+          )}
+
+          {installedAgents.length === 0 ? (
+            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 px-4 py-10 text-center dark:border-slate-800">
+              <Terminal className="mb-2 h-6 w-6 text-slate-400" />
+              <p className="font-medium text-slate-800 dark:text-slate-200">
+                No local agents detected
+              </p>
+              <p className="mt-1 max-w-xs text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                Install Codex, Claude Code, GitHub Copilot CLI, or Antigravity
+                CLI on this machine, then click Re-check.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {installedAgents.map((agent) => {
+                const mode = capabilitySummary(agent);
+                const pills = capabilityPills(agent);
+                const claudeHook =
+                  agent.id === "claude" ? podiumSettings?.claudeHook : null;
+                const hookBadge = claudeHook
+                  ? claudeHookSummary(claudeHook.state)
+                  : null;
+
+                return (
+                  <section
+                    key={agent.id}
+                    aria-label={agent.displayName}
+                    className="rounded-xl border border-slate-200/90 bg-slate-50/75 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
+                          {agent.displayName}
+                        </span>
+                        {agent.cliVersion ? (
+                          <span className="rounded-md bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            v{agent.cliVersion}
+                          </span>
+                        ) : agent.cliAvailable === false ? (
+                          <span className="rounded-md bg-amber-100/80 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:bg-amber-950/70 dark:text-amber-300">
+                            CLI not on PATH
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                          mode.interactive
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300"
+                            : "border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                        }`}
+                      >
+                        {mode.interactive ? (
+                          <CheckCircle2 className="h-3 w-3" />
+                        ) : (
+                          <Eye className="h-3 w-3" />
+                        )}
+                        {mode.label}
+                      </span>
+                    </div>
+
+                    <div className="mt-2 space-y-1.5 text-[11px]">
+                      {agent.storagePath && (
+                        <div className="flex items-start gap-1.5">
+                          <FolderOpen className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-slate-700 dark:text-slate-300">
+                                Storage:
+                              </span>
+                              <span
+                                className={
+                                  agent.storageReadable
+                                    ? "font-medium text-emerald-700 dark:text-emerald-400"
+                                    : "font-medium text-amber-700 dark:text-amber-400"
+                                }
+                              >
+                                {agent.storageReadable
+                                  ? `Readable · ${formatSessionCount(agent.sessionCount, agent.sessionCountCapped)}`
+                                  : "Not readable"}
+                              </span>
+                            </div>
+                            <code className="mt-0.5 block break-all font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                              {agent.storagePath}
+                            </code>
+                          </div>
+                        </div>
+                      )}
+
+                      {pills.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          {pills.map((pill) => (
+                            <span
+                              key={pill}
+                              className="rounded-md border border-slate-200/80 bg-white px-1.5 py-0.5 text-[10.5px] font-medium text-slate-600 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300"
+                            >
+                              {pill}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {claudeHook && hookBadge && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-900/70">
+                          <div className="flex items-center gap-1.5">
+                            <Shield className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                            <span className="font-medium text-slate-700 dark:text-slate-300">
+                              Remote approval hook:
+                            </span>
+                            <span
+                              className={
+                                hookBadge.tone === "ok"
+                                  ? "font-medium text-emerald-700 dark:text-emerald-400"
+                                  : hookBadge.tone === "warn"
+                                    ? "font-medium text-amber-700 dark:text-amber-400"
+                                    : "text-slate-500 dark:text-slate-400"
+                              }
+                            >
+                              {hookBadge.label}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              skipFocusRestoreRef.current = true;
+                              onClose();
+                              onOpenRemoteApprovalModal();
+                            }}
+                            className="font-medium text-indigo-600 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-800 dark:text-indigo-400 dark:decoration-indigo-500/60 dark:hover:text-indigo-200"
+                          >
+                            Configure
+                          </button>
+                        </div>
+                      )}
+
+                      {claudeHook?.warning && (
+                        <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span className="leading-relaxed">
+                            {claudeHook.warning}
+                          </span>
+                        </div>
+                      )}
+
+                      {agent.warnings.map((warning, idx) => (
+                        <div
+                          key={`${agent.id}-warn-${idx}`}
+                          className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+                        >
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span className="leading-relaxed">{warning}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-200/80 px-4 py-3 dark:border-slate-800">
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            {warningCount > 0 || hookDegraded
+              ? "Review warnings above if an agent is read-only or missing sessions."
+              : installedAgents.length > 0
+                ? "All detected agents look healthy."
+                : "Only locally installed agents are shown."}
+          </span>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-8 shrink-0 items-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

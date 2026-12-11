@@ -172,6 +172,246 @@ export async function isCliAvailable(
   return false;
 }
 
+const DEFAULT_VERSION_TIMEOUT_MS = 3_000;
+const VERSION_OUTPUT_MAX_BYTES = 4_096;
+const VERSION_CACHE_TTL_MS = 60_000;
+// Match CSI (including private-mode `?` params) and OSC ANSI escape sequences.
+const ANSI_ESCAPE_PATTERN =
+  /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+// Matches 3-part semver (optional `v`/`V` prefix, optional prerelease/build),
+// excluding 4-part strings such as IPv4 addresses.
+const SEMVER_PATTERN =
+  /(?:^|[^\w.])[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![\w-]|\.\d)/;
+
+/**
+ * Extracts a clean 3-part semantic version string from typical CLI `--version` output
+ * (e.g. `"codex-cli 0.175.0"`, `"2.1.333 (Claude Code)"`, `"GitHub Copilot CLI 1.0.124."`, `"1.5.28"`).
+ */
+export function parseCliVersionOutput(raw: string): string | undefined {
+  const cleaned = raw.replace(ANSI_ESCAPE_PATTERN, "").trim();
+  if (!cleaned) {
+    return undefined;
+  }
+  const firstLine =
+    cleaned
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? "";
+  const match = SEMVER_PATTERN.exec(firstLine) ?? SEMVER_PATTERN.exec(cleaned);
+  return match?.[1];
+}
+
+function appendCappedBuffer(
+  chunks: Buffer[],
+  currentBytes: number,
+  chunk: Buffer | string,
+  maxBytes: number,
+): number {
+  const remaining = maxBytes - currentBytes;
+  if (remaining <= 0) {
+    return currentBytes;
+  }
+  const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+  const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+  chunks.push(slice);
+  return currentBytes + slice.length;
+}
+
+/**
+ * Probes a CLI binary's version via `<command> --version` with a short timeout
+ * and strict byte cap. Prefers `stdout` over `stderr` so runtime deprecation
+ * warnings on `stderr` cannot shadow the binary's own version. Never throws.
+ */
+export async function probeCliVersion(
+  command: string,
+  options: {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+  } = {},
+): Promise<string | undefined> {
+  const platform = options.platform ?? process.platform;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_VERSION_TIMEOUT_MS;
+  const spec = buildCliSpawnSpec(command, ["--version"], {
+    platform,
+    baseEnv: options.env,
+  });
+
+  return new Promise<string | undefined>((resolve) => {
+    let settled = false;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let killTimer: NodeJS.Timeout | undefined;
+    let child: ChildProcess;
+
+    const clearKillTimer = () => {
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+
+    const destroyStreams = () => {
+      child.stdout?.removeAllListeners("data");
+      child.stderr?.removeAllListeners("data");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+
+    const finish = (value: string | undefined, timedOut = false) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) {
+        destroyStreams();
+      }
+      resolve(value);
+    };
+
+    const isPosixProcessGroup = platform !== "win32";
+    const killProcessGroup = (signal: NodeJS.Signals) => {
+      if (isPosixProcessGroup && child.pid) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // Fall through to killing the direct child PID.
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Ignore kill error if process already exited.
+      }
+    };
+
+    try {
+      child = spawn(spec.command, spec.args, {
+        env: spec.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        // Run in its own process group on POSIX so timeout termination kills
+        // wrapper descendants (e.g. shell -> child binary) cleanly too.
+        detached: isPosixProcessGroup,
+        windowsHide: true,
+        ...(spec.windowsVerbatimArguments
+          ? { windowsVerbatimArguments: true }
+          : {}),
+      });
+    } catch {
+      resolve(undefined);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (isPosixProcessGroup && child.pid) {
+        const pgid = child.pid;
+        killProcessGroup("SIGTERM");
+        // Keep the SIGKILL escalation independent of `child`'s exit so a
+        // descendant in `-pgid` that ignores SIGTERM is still killed even if
+        // its shell wrapper exited promptly on SIGTERM.
+        const pgKillTimer = setTimeout(() => {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // ESRCH: entire process group already exited.
+          }
+        }, 250);
+        pgKillTimer.unref();
+      } else {
+        killTimer = terminateChildProcess(child, {
+          usesWindowsCmdWrapper: spec.usesWindowsCmdWrapper,
+          platform,
+          // `stdio[0]` is ignored (stdin is null), so Windows `.cmd` wrappers
+          // will not exit on stdin EOF; escalate immediately to taskkill on timeout.
+          graceMs: spec.usesWindowsCmdWrapper ? 0 : 250,
+        });
+      }
+      finish(undefined, true);
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdoutBytes = appendCappedBuffer(
+        stdoutChunks,
+        stdoutBytes,
+        chunk,
+        VERSION_OUTPUT_MAX_BYTES,
+      );
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderrBytes = appendCappedBuffer(
+        stderrChunks,
+        stderrBytes,
+        chunk,
+        VERSION_OUTPUT_MAX_BYTES,
+      );
+    });
+    child.once("exit", clearKillTimer);
+    child.once("error", () => {
+      clearKillTimer();
+      finish(undefined);
+    });
+    child.once("close", (code) => {
+      clearKillTimer();
+      if (code !== 0) {
+        finish(undefined);
+        return;
+      }
+      const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
+      const parsed =
+        parseCliVersionOutput(stdoutText) ??
+        parseCliVersionOutput(Buffer.concat(stderrChunks).toString("utf8"));
+      finish(parsed);
+    });
+  });
+}
+
+/**
+ * Coalesces concurrent non-forced version probes and caches settled lookups
+ * for a short TTL so repeated `/api/v1/agents` requests across tabs do not
+ * spawn duplicate `<cli> --version` subprocesses. Explicit Doctor re-checks
+ * pass `force: true` to bypass both the cache and any stale in-flight probe,
+ * using a monotonic generation so earlier probes never overwrite newer results.
+ */
+export function createCliVersionCache(
+  probeFn: () => Promise<string | undefined>,
+  ttlMs = VERSION_CACHE_TTL_MS,
+): (force?: boolean) => Promise<string | undefined> {
+  let cached: { value: string | undefined; checkedAt: number } | undefined;
+  let inFlight: Promise<string | undefined> | undefined;
+  let generation = 0;
+
+  return (force = false) => {
+    const now = Date.now();
+    if (!force && cached && now - cached.checkedAt < ttlMs) {
+      return Promise.resolve(cached.value);
+    }
+    if (!force && inFlight) {
+      return inFlight;
+    }
+    const gen = ++generation;
+    const run = probeFn()
+      .catch(() => undefined)
+      .then((value) => {
+        if (gen === generation) {
+          cached = { value, checkedAt: Date.now() };
+        }
+        return value;
+      })
+      .finally(() => {
+        if (inFlight === run) {
+          inFlight = undefined;
+        }
+      });
+    inFlight = run;
+    return run;
+  };
+}
+
 export interface TerminateChildOptions {
   /** Whether the child was spawned via a Windows `cmd.exe` wrapper. */
   usesWindowsCmdWrapper?: boolean;

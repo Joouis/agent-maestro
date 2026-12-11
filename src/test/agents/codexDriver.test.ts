@@ -629,5 +629,137 @@ suite("CodexDriver Test Suite", () => {
         driver.stopWatching();
       }
     });
+
+    test("probe() reports cliAvailable/cliVersion, caches versions until refreshed, and gates warnings on installation", async () => {
+      const missingHome = path.join(tmpDir, "missing-codex-home");
+      const uninstalled = new CodexDriver({
+        getCodexHome: () => missingHome,
+        checkCliAvailable: async () => false,
+        getCliVersion: async () => "0.175.0",
+      });
+      const uninstalledInfo = await uninstalled.probe();
+      assert.strictEqual(uninstalledInfo.installed, false);
+      assert.strictEqual(uninstalledInfo.cliAvailable, false);
+      assert.strictEqual(uninstalledInfo.cliVersion, undefined);
+      assert.deepStrictEqual(uninstalledInfo.warnings, []);
+      uninstalled.dispose();
+
+      // Home exists with readable sessions dir, but CLI missing -> installed watch-only with CLI warning.
+      await fs.mkdir(path.join(tmpDir, "sessions"), { recursive: true });
+      const watchOnly = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => false,
+      });
+      const watchOnlyInfo = await watchOnly.probe();
+      assert.strictEqual(watchOnlyInfo.installed, true);
+      assert.strictEqual(watchOnlyInfo.cliAvailable, false);
+      assert.strictEqual(watchOnlyInfo.capabilities.sendMessage, false);
+      assert.ok(
+        watchOnlyInfo.warnings.some((w) => w.includes("Codex CLI not found")),
+      );
+      watchOnly.dispose();
+
+      // Installed with CLI: caches version probe across default calls, refreshes when requested.
+      let versionCalls = 0;
+      const installed = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        getCliVersion: async () => {
+          versionCalls += 1;
+          return `0.175.${versionCalls}`;
+        },
+      });
+      const firstInfo = await installed.probe();
+      assert.strictEqual(firstInfo.installed, true);
+      assert.strictEqual(firstInfo.cliAvailable, true);
+      assert.strictEqual(firstInfo.cliVersion, "0.175.1");
+      assert.deepStrictEqual(firstInfo.warnings, []);
+
+      const secondInfo = await installed.probe();
+      assert.strictEqual(secondInfo.cliVersion, "0.175.1");
+      assert.strictEqual(versionCalls, 1);
+
+      // Regular file at sessionsRoot must report storageReadable: false with warning.
+      const fileHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-codex-file-"),
+      );
+      try {
+        await fs.writeFile(path.join(fileHome, "sessions"), "not-a-dir");
+        const fileDriver = new CodexDriver({
+          getCodexHome: () => fileHome,
+          checkCliAvailable: async () => true,
+        });
+        try {
+          const fileInfo = await fileDriver.probe();
+          assert.strictEqual(fileInfo.storageReadable, false);
+          assert.ok(
+            fileInfo.warnings.some((w) => w.includes("not a directory")),
+          );
+        } finally {
+          fileDriver.dispose();
+        }
+      } finally {
+        await fs.rm(fileHome, { recursive: true, force: true });
+      }
+
+      // Overflow boundary: 50 valid rollouts + 1 zero-byte stub -> exact 50 (not capped);
+      // adding a 51st valid rollout -> 50 with sessionCountCapped: true.
+      const capHome = await fs.mkdtemp(path.join(os.tmpdir(), "am-codex-cap-"));
+      try {
+        const dayDir = path.join(capHome, "sessions", "2026", "12", "10");
+        await fs.mkdir(dayDir, { recursive: true });
+        await fs.writeFile(
+          path.join(dayDir, "rollout-2026-12-10T00-00-00-empty-stub.jsonl"),
+          "",
+        );
+        for (let i = 1; i <= 50; i++) {
+          const pad = String(i).padStart(2, "0");
+          const id = `00000000-0000-4000-8000-0000000000${pad}`;
+          await writeJsonl(
+            path.join(dayDir, `rollout-2026-12-10T01-${pad}-00-${id}.jsonl`),
+            [
+              {
+                timestamp: "2026-12-10T01:00:00.000Z",
+                type: "session_meta",
+                payload: { id, cwd: "/repo", source: "cli" },
+              },
+            ],
+          );
+        }
+        const capDriver = new CodexDriver({
+          getCodexHome: () => capHome,
+          checkCliAvailable: async () => true,
+        });
+        try {
+          const fiftyInfo = await capDriver.probe();
+          assert.strictEqual(fiftyInfo.sessionCount, 50);
+          assert.strictEqual(fiftyInfo.sessionCountCapped, undefined);
+
+          const id51 = "00000000-0000-4000-8000-000000000051";
+          await writeJsonl(
+            path.join(dayDir, `rollout-2026-12-10T02-00-00-${id51}.jsonl`),
+            [
+              {
+                timestamp: "2026-12-10T02:00:00.000Z",
+                type: "session_meta",
+                payload: { id: id51, cwd: "/repo", source: "cli" },
+              },
+            ],
+          );
+          const cappedInfo = await capDriver.probe();
+          assert.strictEqual(cappedInfo.sessionCount, 50);
+          assert.strictEqual(cappedInfo.sessionCountCapped, true);
+        } finally {
+          capDriver.dispose();
+        }
+      } finally {
+        await fs.rm(capHome, { recursive: true, force: true });
+      }
+
+      const refreshedInfo = await installed.probe({ refresh: true });
+      assert.strictEqual(refreshedInfo.cliVersion, "0.175.2");
+      assert.strictEqual(versionCalls, 2);
+      installed.dispose();
+    });
   });
 });

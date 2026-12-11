@@ -307,6 +307,7 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
         ];
       },
       // Inject createTransport so custom tmpDir doesn't downgrade to watch-only.
+      getCliVersion: async () => "1.5.28",
       createTransport: () => {
         throw new Error("should not spawn during discovery");
       },
@@ -316,6 +317,8 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       const probe = await driver.probe();
       assert.strictEqual(probe.id, "antigravity");
       assert.strictEqual(probe.installed, true);
+      assert.strictEqual(probe.cliAvailable, true);
+      assert.strictEqual(probe.cliVersion, "1.5.28");
       assert.strictEqual(probe.sessionCount, 1);
 
       const sessions = await driver.listSessions(20);
@@ -368,6 +371,71 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
   });
 
   test("degrades gracefully to watch-only on cross-OS mounts and prefers latest history.jsonl display title", async () => {
+    // Uninstalled Agy on a cross-OS path emits no warnings.
+    const uninstalledCrossOs = new AgyDriver({
+      getAgyHome: () => "/mnt/c/Users/dev/nonexistent-agy-home",
+      platform: "linux",
+      checkCliAvailable: async () => false,
+    });
+    const uninstalledProbe = await uninstalledCrossOs.probe();
+    assert.strictEqual(uninstalledProbe.installed, false);
+    assert.deepStrictEqual(uninstalledProbe.warnings, []);
+    uninstalledCrossOs.dispose();
+
+    // Unreadable / non-traversable brain directory (chmod 0400) reports storageReadable: false with warning (POSIX non-root).
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const restrictedHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-agy-perm-"),
+      );
+      const restrictedBrain = path.join(restrictedHome, "brain");
+      await fs.mkdir(restrictedBrain, { recursive: true });
+      await fs.chmod(restrictedBrain, 0o400);
+      try {
+        const permDriver = new AgyDriver({
+          getAgyHome: () => restrictedHome,
+          checkCliAvailable: async () => true,
+        });
+        try {
+          const permProbe = await permDriver.probe();
+          assert.strictEqual(permProbe.installed, true);
+          assert.strictEqual(permProbe.storageReadable, false);
+          assert.ok(
+            permProbe.warnings.some((w) =>
+              w.includes("Unable to read Antigravity storage"),
+            ),
+          );
+        } finally {
+          permDriver.dispose();
+        }
+      } finally {
+        await fs.chmod(restrictedBrain, 0o755);
+        await fs.rm(restrictedHome, { recursive: true, force: true });
+      }
+    }
+
+    // Regular file at brain path must emit not-a-directory warning.
+    const fileAgyHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-agy-file-"),
+    );
+    try {
+      await fs.writeFile(path.join(fileAgyHome, "brain"), "not-a-dir");
+      const fileDriver = new AgyDriver({
+        getAgyHome: () => fileAgyHome,
+        checkCliAvailable: async () => true,
+      });
+      try {
+        const fileProbe = await fileDriver.probe();
+        assert.strictEqual(fileProbe.storageReadable, false);
+        assert.ok(
+          fileProbe.warnings.some((w) => w.includes("not a directory")),
+        );
+      } finally {
+        fileDriver.dispose();
+      }
+    } finally {
+      await fs.rm(fileAgyHome, { recursive: true, force: true });
+    }
+
     const crossOsLinux = new AgyDriver({
       getAgyHome: () => "/mnt/c/Users/dev/.gemini/antigravity-cli",
       platform: "linux",
