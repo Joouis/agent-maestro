@@ -507,7 +507,7 @@ describe("Composer", () => {
     });
   });
 
-  it("renders busy-lock Fork CTA alongside Retry, carries initialDraft on mount, and surfaces inline error on fork failure", async () => {
+  it("hydrates initialDraft, reports draft changes, and omits duplicate Fork button when busy", () => {
     const busySession = makeSession({
       id: "codex:busy-1",
       agentId: "codex",
@@ -527,41 +527,23 @@ describe("Composer", () => {
       },
     });
 
-    const onFork = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("Outside workspace boundary"))
-      .mockResolvedValueOnce(undefined);
+    const onDraftChange = vi.fn();
     const onConsumed = vi.fn();
 
     renderComposer(busySession, {
       initialDraft: "Carry this draft",
       onInitialDraftConsumed: onConsumed,
-      onForkSession: onFork,
+      onDraftChange,
     });
 
     expect(onConsumed).toHaveBeenCalledTimes(1);
+    expect(onDraftChange).toHaveBeenCalledWith("Carry this draft");
     const textarea = screen.getByLabelText(
       "Message input",
     ) as HTMLTextAreaElement;
     expect(textarea.value).toBe("Carry this draft");
 
-    const busyForkBtn = screen.getByTestId("busy-fork-button");
-    expect(busyForkBtn).toBeTruthy();
+    expect(screen.queryByTestId("busy-fork-button")).toBeNull();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-
-    fireEvent.click(busyForkBtn);
-    await waitFor(() => {
-      expect(screen.getByRole("alert").textContent).toContain(
-        "Outside workspace boundary",
-      );
-    });
-    expect(onFork).toHaveBeenCalledWith("Carry this draft");
-    // Draft stays intact on error.
-    expect(textarea.value).toBe("Carry this draft");
-
-    fireEvent.click(busyForkBtn);
-    await waitFor(() => {
-      expect(onFork).toHaveBeenCalledTimes(2);
-    });
   });
 });

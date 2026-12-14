@@ -168,6 +168,7 @@ export function TranscriptPane({
   const restoreFocusOnCloseRef = useRef(false);
   const renameEpochRef = useRef(0);
   const forkEpochRef = useRef(0);
+  const composerDraftRef = useRef("");
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -196,6 +197,7 @@ export function TranscriptPane({
     restoreFocusOnCloseRef.current = false;
     renameEpochRef.current += 1;
     forkEpochRef.current += 1;
+    composerDraftRef.current = "";
     setEditingTitle(false);
     setTitleSaving(false);
     setTitleError(null);
@@ -709,7 +711,10 @@ export function TranscriptPane({
               onClick={() => {
                 const startForkEpoch = forkEpochRef.current;
                 setForkError(null);
-                void onForkSession(session.id).catch((err) => {
+                const carryDraft = composerDraftRef.current.trim()
+                  ? composerDraftRef.current
+                  : undefined;
+                void onForkSession(session.id, carryDraft).catch((err) => {
                   if (
                     mountedRef.current &&
                     forkEpochRef.current === startForkEpoch
@@ -971,32 +976,9 @@ export function TranscriptPane({
             globalConnectionState={globalConnectionState}
             initialDraft={initialComposerDraft}
             onInitialDraftConsumed={onInitialComposerDraftConsumed}
-            forking={forking}
-            forkDisabled={forkDisabled}
-            onForkSession={
-              onForkSession
-                ? async (carryDraft) => {
-                    const startForkEpoch = forkEpochRef.current;
-                    setForkError(null);
-                    try {
-                      await onForkSession(session.id, carryDraft);
-                    } catch (err) {
-                      if (
-                        mountedRef.current &&
-                        forkEpochRef.current === startForkEpoch &&
-                        err instanceof ApiError &&
-                        err.sessionId
-                      ) {
-                        setForkError({
-                          message: err.message,
-                          sessionId: err.sessionId,
-                        });
-                      }
-                      throw err;
-                    }
-                  }
-                : undefined
-            }
+            onDraftChange={(nextDraft) => {
+              composerDraftRef.current = nextDraft;
+            }}
             onRefreshSession={onRefreshSession}
             onSendMessage={onSendMessage}
             onUpdateSessionConfig={onUpdateSessionConfig}

@@ -13,7 +13,11 @@ import {
   createOpenAIAuthMiddleware,
 } from "../server/middleware/authMiddleware";
 import { isOriginAllowed } from "../server/middleware/originMiddleware";
-import { generateApiKey, validateAdminApiKey } from "../utils/apiKeys";
+import {
+  generateApiKey,
+  validateAdminApiKey,
+  validateLlmApiKey,
+} from "../utils/apiKeys";
 import { CONFIG_KEYS } from "../utils/config";
 
 const LLM = "llm-key-0123456789";
@@ -497,6 +501,15 @@ suite("API Authentication Test Suite", () => {
       assert.ok(validateAdminApiKey("abcdefghijklmnop\u0007"));
       assert.ok(validateAdminApiKey("密钥".repeat(8)));
       assert.ok(validateAdminApiKey("abcdefghijklmnopé"));
+    });
+
+    test("manual LLM keys require non-empty printable ASCII without spaces", () => {
+      assert.strictEqual(validateLlmApiKey("my-key"), undefined);
+      assert.strictEqual(validateLlmApiKey("k"), undefined);
+      assert.ok(validateLlmApiKey(""));
+      assert.ok(validateLlmApiKey("has space"));
+      assert.ok(validateLlmApiKey("has\ttab"));
+      assert.ok(validateLlmApiKey("密钥"));
     });
   });
 });

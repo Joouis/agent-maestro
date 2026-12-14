@@ -544,7 +544,7 @@ describe("TranscriptPane", () => {
         "Workspace not trusted",
       );
     });
-    expect(onFork).toHaveBeenCalledWith("antigravity:fork-1");
+    expect(onFork).toHaveBeenCalledWith("antigravity:fork-1", undefined);
 
     // Disabled when capabilities.forkSession is false
     rerender(
@@ -716,8 +716,58 @@ describe("TranscriptPane", () => {
     expect(
       (screen.getByTestId("fork-session-button") as HTMLButtonElement).disabled,
     ).toBe(true);
-    expect(
-      (screen.getByTestId("busy-fork-button") as HTMLButtonElement).disabled,
-    ).toBe(true);
+    expect(screen.queryByTestId("busy-fork-button")).toBeNull();
+  });
+
+  it("carries the current Composer draft into onForkSession when clicking the header Fork button", async () => {
+    const onFork = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <TranscriptPane
+        session={makeSession({
+          id: "codex:draft-fork",
+          lockState: "available",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: false,
+            configureSession: true,
+            createSession: true,
+          },
+        })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onForkSession={onFork}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    const textarea = screen.getByLabelText(
+      "Message input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Carry this draft" } });
+    fireEvent.click(screen.getByTestId("fork-session-button"));
+
+    await waitFor(() => {
+      expect(onFork).toHaveBeenCalledWith(
+        "codex:draft-fork",
+        "Carry this draft",
+      );
+    });
   });
 });
