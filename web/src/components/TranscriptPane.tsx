@@ -56,6 +56,7 @@ interface TranscriptPaneProps {
   forking?: boolean;
   forkDisabled?: boolean;
   onForkSession?: (sessionId: string, carryDraft?: string) => Promise<void>;
+  onComposerDraftChange?: (sessionId: string, draft: string) => void;
   onSelectSession?: (sessionId: string) => void;
   initialComposerDraft?: string;
   onInitialComposerDraftConsumed?: () => void;
@@ -127,6 +128,7 @@ export function TranscriptPane({
   forking = false,
   forkDisabled = false,
   onForkSession,
+  onComposerDraftChange,
   onSelectSession,
   initialComposerDraft,
   onInitialComposerDraftConsumed,
@@ -168,7 +170,9 @@ export function TranscriptPane({
   const restoreFocusOnCloseRef = useRef(false);
   const renameEpochRef = useRef(0);
   const forkEpochRef = useRef(0);
-  const composerDraftRef = useRef("");
+  const composerDraftRef = useRef<{ sessionId: string; text: string } | null>(
+    null,
+  );
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -197,7 +201,11 @@ export function TranscriptPane({
     restoreFocusOnCloseRef.current = false;
     renameEpochRef.current += 1;
     forkEpochRef.current += 1;
-    composerDraftRef.current = "";
+    if (!session?.id || composerDraftRef.current?.sessionId !== session.id) {
+      composerDraftRef.current = session?.id
+        ? { sessionId: session.id, text: "" }
+        : null;
+    }
     setEditingTitle(false);
     setTitleSaving(false);
     setTitleError(null);
@@ -711,9 +719,11 @@ export function TranscriptPane({
               onClick={() => {
                 const startForkEpoch = forkEpochRef.current;
                 setForkError(null);
-                const carryDraft = composerDraftRef.current.trim()
-                  ? composerDraftRef.current
-                  : undefined;
+                const activeDraft =
+                  composerDraftRef.current?.sessionId === session.id
+                    ? composerDraftRef.current.text
+                    : "";
+                const carryDraft = activeDraft.trim() ? activeDraft : undefined;
                 void onForkSession(session.id, carryDraft).catch((err) => {
                   if (
                     mountedRef.current &&
@@ -827,7 +837,7 @@ export function TranscriptPane({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="flex-1 overflow-y-auto px-3 pt-5 md:px-6"
+          className="flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
         >
           <div
             className="mx-auto max-w-3xl space-y-5"
@@ -838,7 +848,7 @@ export function TranscriptPane({
                 data-testid="optimistic-user-bubble"
                 className="flex justify-end"
               >
-                <div className="max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-white shadow-xs dark:bg-indigo-500">
+                <div className="min-w-0 max-w-[85%] rounded-2xl bg-indigo-600 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-white shadow-xs dark:bg-indigo-500">
                   {optimisticUserText}
                 </div>
               </div>
@@ -977,7 +987,11 @@ export function TranscriptPane({
             initialDraft={initialComposerDraft}
             onInitialDraftConsumed={onInitialComposerDraftConsumed}
             onDraftChange={(nextDraft) => {
-              composerDraftRef.current = nextDraft;
+              composerDraftRef.current = {
+                sessionId: session.id,
+                text: nextDraft,
+              };
+              onComposerDraftChange?.(session.id, nextDraft);
             }}
             onRefreshSession={onRefreshSession}
             onSendMessage={onSendMessage}

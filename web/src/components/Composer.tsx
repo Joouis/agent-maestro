@@ -111,26 +111,6 @@ export function Composer({
     }
   }, [session.lockState, retryUnlocked]);
 
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) {
-      return;
-    }
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [draft]);
-
-  const scheduleFocusTextarea = () => {
-    if (focusTimerRef.current !== undefined) {
-      window.clearTimeout(focusTimerRef.current);
-    }
-    focusTimerRef.current = window.setTimeout(() => {
-      if (mountedRef.current) {
-        textareaRef.current?.focus();
-      }
-    }, 0);
-  };
-
   const isBusyLocked = session.lockState === "busy" && !retryUnlocked;
   const canSend = isBusyLocked
     ? false
@@ -147,6 +127,34 @@ export function Composer({
     (!isRunning || session.capabilities.steerTurn);
   const canInterrupt =
     session.capabilities.interruptTurn && (isRunning || isWaitingInteraction);
+  const hasDraftText = draft.trim().length > 0;
+  const isCompactReadOnlyBar = (isBusyLocked || !canSend) && !hasDraftText;
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) {
+      return;
+    }
+    if (isCompactReadOnlyBar) {
+      // Keep disabled empty inputs single-line so long read-only lock reasons
+      // never inflate the bottom dock to 3+ rows on narrow mobile viewports.
+      el.style.height = "";
+      return;
+    }
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [draft, isCompactReadOnlyBar]);
+
+  const scheduleFocusTextarea = () => {
+    if (focusTimerRef.current !== undefined) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
+        textareaRef.current?.focus();
+      }
+    }, 0);
+  };
 
   const placeholder = isBusyLocked
     ? session.lockReason || DEFAULT_BUSY_PLACEHOLDER
@@ -389,7 +397,9 @@ export function Composer({
           })()}
 
         <div
-          className={`flex items-end gap-2 rounded-2xl border px-3.5 py-2 backdrop-blur-xl transition ${
+          className={`flex gap-2 rounded-2xl border px-3.5 backdrop-blur-xl transition ${
+            isCompactReadOnlyBar ? "items-center py-1.5" : "items-end py-2"
+          } ${
             isBusyLocked || !canSend
               ? "border-slate-200/90 bg-white/75 shadow-sm shadow-slate-900/5 dark:border-slate-800/90 dark:bg-slate-900/75 dark:shadow-lg dark:shadow-black/30"
               : "border-slate-200/95 bg-white/85 shadow-lg shadow-slate-900/8 focus-within:border-indigo-400 focus-within:bg-white/95 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-900/80 dark:shadow-xl dark:shadow-black/40 dark:ring-1 dark:ring-white/5 dark:focus-within:border-indigo-400/70 dark:focus-within:bg-slate-900/95 dark:focus-within:ring-indigo-400/20"
@@ -409,8 +419,13 @@ export function Composer({
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
+            title={isCompactReadOnlyBar ? placeholder : undefined}
             aria-label="Message input"
-            className="max-h-40 min-h-8 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
+            className={
+              isCompactReadOnlyBar
+                ? "h-8 min-w-0 flex-1 resize-none overflow-hidden bg-transparent py-1.5 text-xs leading-5 whitespace-nowrap text-slate-400 outline-none placeholder:truncate placeholder:text-slate-400 disabled:cursor-not-allowed sm:text-sm dark:text-slate-400 dark:placeholder:text-slate-500"
+                : "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
+            }
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -446,12 +461,10 @@ export function Composer({
               </button>
             )}
 
-            {(!canInterrupt || canSteer) && (
+            {(!canInterrupt || canSteer) && canSubmitNow && (
               <button
                 type="button"
-                disabled={
-                  !canSubmitNow || sending || configUpdating || !draft.trim()
-                }
+                disabled={sending || configUpdating || !draft.trim()}
                 onClick={() => void submitMessage()}
                 title={
                   canSteer

@@ -546,4 +546,52 @@ describe("Composer", () => {
     expect(screen.queryByTestId("busy-fork-button")).toBeNull();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
   });
+
+  it("renders a single-line compact read-only bar without an inert Send button when locked with no draft", () => {
+    const busyAgy = makeSession({
+      id: "antigravity:busy-1",
+      agentId: "antigravity",
+      lockState: "busy",
+      lockReason: "Open in another Antigravity window — live watch only",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: false,
+        steerTurn: false,
+        approveInteraction: false,
+        interruptTurn: false,
+        forkSession: true,
+        renameSession: false,
+        configureSession: false,
+        createSession: false,
+      },
+    });
+
+    renderComposer(busyAgy);
+    const textarea = screen.getByLabelText(
+      "Message input",
+    ) as HTMLTextAreaElement;
+    expect(textarea.disabled).toBe(true);
+    expect(textarea.placeholder).toBe(
+      "Open in another Antigravity window — live watch only",
+    );
+    expect(textarea.title).toBe(
+      "Open in another Antigravity window — live watch only",
+    );
+    expect(textarea.className).toContain("whitespace-nowrap");
+    expect(textarea.className).toContain("h-8");
+    expect(textarea.style.height).toBe("");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
+
+    // Even when a locked session preserves a non-empty draft (e.g. after 409 conflict),
+    // the inert Send button stays hidden while submission is unavailable.
+    cleanup();
+    renderComposer(busyAgy, { initialDraft: "Preserved draft" });
+    expect(
+      (screen.getByLabelText("Message input") as HTMLTextAreaElement).value,
+    ).toBe("Preserved draft");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
+  });
 });

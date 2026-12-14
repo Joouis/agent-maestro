@@ -846,4 +846,78 @@ describe("TranscriptBlockView", () => {
     createUrlSpy.mockRestore();
     revokeUrlSpy.mockRestore();
   });
+
+  it("keeps WorkLog summary and long unbroken user messages constrained against mobile horizontal overflow", () => {
+    const workBlock: TranscriptBlock = {
+      kind: "work_log",
+      key: "work-mobile-1",
+      isActive: false,
+      steps: [
+        {
+          kind: "tool",
+          seq: 1,
+          ts: localIso(2026, 12, 14, 11, 0),
+          callId: "c1",
+          name: "edit",
+          toolKind: "file_edit",
+          status: "done",
+        },
+        {
+          kind: "tool",
+          seq: 2,
+          ts: localIso(2026, 12, 14, 11, 0),
+          callId: "c2",
+          name: "cmd",
+          toolKind: "command",
+          status: "done",
+        },
+        {
+          kind: "tool",
+          seq: 3,
+          ts: localIso(2026, 12, 14, 11, 0),
+          callId: "c3",
+          name: "read",
+          toolKind: "file_read",
+          status: "done",
+        },
+        {
+          kind: "tool",
+          seq: 4,
+          ts: localIso(2026, 12, 14, 11, 0),
+          callId: "c4",
+          name: "web",
+          toolKind: "web",
+          status: "done",
+        },
+      ],
+    };
+
+    const { container: workContainer } = render(
+      <TranscriptBlockView block={workBlock} />,
+    );
+    const summarySpan = workContainer.querySelector("button span.truncate");
+    expect(summarySpan).toBeTruthy();
+    expect(summarySpan?.className).toContain("min-w-0");
+    expect(summarySpan?.className).toContain("truncate");
+    expect(workContainer.firstElementChild?.className).toContain(
+      "overflow-hidden",
+    );
+
+    const longToken = "https://example.com/" + "a".repeat(160);
+    const { container: userContainer } = render(
+      <TranscriptBlockView
+        block={{
+          kind: "user_message",
+          seq: 5,
+          ts: localIso(2026, 12, 14, 11, 1),
+          id: "u-long",
+          text: longToken,
+          showTimeDivider: false,
+        }}
+      />,
+    );
+    const bubble = userContainer.querySelector("div.wrap-anywhere");
+    expect(bubble?.textContent).toBe(longToken);
+    expect(bubble?.className).toContain("max-w-full");
+  });
 });

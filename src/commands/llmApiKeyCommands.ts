@@ -105,10 +105,27 @@ export function registerLlmApiKeyCommands(
         return;
       }
 
+      if (picked.action === "generate") {
+        try {
+          await vscode.env.clipboard.writeText(key);
+        } catch (error) {
+          logger.error(
+            "Failed to copy generated LLM API key to clipboard:",
+            error,
+          );
+          vscode.window.showErrorMessage(
+            "Failed to copy the generated LLM API key to the clipboard. Your existing key was not changed.",
+          );
+          return;
+        }
+      }
+
       proxy.setLlmApiKey(key);
+      let persisted = true;
       try {
         await context.secrets.store(LLM_API_KEY_SECRET_KEY, key);
       } catch (error) {
+        persisted = false;
         logger.error("Failed to store LLM API key in secrets storage:", error);
         vscode.window.showWarningMessage(
           "LLM API key set for this session, but failed to save to secure storage. The key will not persist after restart.",
@@ -116,7 +133,6 @@ export function registerLlmApiKeyCommands(
       }
 
       if (picked.action === "generate") {
-        await vscode.env.clipboard.writeText(key);
         const copy = "Copy Again";
         const choice = await vscode.window.showInformationMessage(
           "A new LLM API key was generated and copied to the clipboard. It will not be shown again; generate a new one if it is lost.",
@@ -125,7 +141,7 @@ export function registerLlmApiKeyCommands(
         if (choice === copy) {
           await vscode.env.clipboard.writeText(key);
         }
-      } else {
+      } else if (persisted) {
         vscode.window.showInformationMessage(
           "LLM API key has been set. All LLM API requests now require authentication.",
         );

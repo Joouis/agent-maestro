@@ -8,8 +8,9 @@ import * as vscode from "vscode";
 import type { AgentDriver } from "../../agents/driver";
 import { SessionHub } from "../../agents/sessionHub";
 import type { SessionStreamEvent, UnifiedSession } from "../../agents/types";
-import { ProxyServer } from "../../server/ProxyServer";
+import { ProxyServer, type ProxyServerOptions } from "../../server/ProxyServer";
 import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
+import { getEffectiveBrowserOrigin } from "../../server/middleware/originMiddleware";
 
 const ADMIN = "admin-key-0123456789";
 const LLM = "llm-key-0123456789";
@@ -93,11 +94,15 @@ function createTestHub() {
   };
 }
 
-function createServer(webDistDir: string, hub?: SessionHub) {
+function createServer(
+  webDistDir: string,
+  hub?: SessionHub,
+  extraOptions?: ProxyServerOptions,
+) {
   const proxy = new ProxyServer(
     23333,
     { extensionPath: process.cwd() } as vscode.ExtensionContext,
-    { webDistDir, sessionHub: hub },
+    { webDistDir, sessionHub: hub, ...extraOptions },
   );
   const app = (proxy as unknown as { app: OpenAPIHono }).app;
   return { proxy, app };
@@ -171,6 +176,264 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     assert.strictEqual(sameOriginTunnel.status, 200);
     const tunnelCookie = sameOriginTunnel.headers.get("set-cookie") ?? "";
     assert.match(tunnelCookie, /;\s*Secure/i);
+
+    // Real VS Code Dev Tunnels rewrites `Origin` to match the local `Host`
+    // (`http://localhost:<port>`) while sending `X-Forwarded-Proto: https`,
+    // `X-Forwarded-Host: <id>.<region>.devtunnels.ms`, and `Sec-Fetch-Site: same-origin`.
+    // Same-origin module/CSS loads and POSTs must pass without 403, while
+    // cross-site / missing Sec-Fetch-Site / spoofed / mismatched origins stay 403.
+    const devTunnelRewrittenAsset = await app.request(
+      "http://localhost:23333/podium/assets/app.js",
+      {
+        method: "GET",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:23333",
+        },
+      },
+    );
+    assert.strictEqual(devTunnelRewrittenAsset.status, 200);
+
+    const devTunnelRewrittenPost = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:23333",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(devTunnelRewrittenPost.status, 200);
+    assert.match(
+      devTunnelRewrittenPost.headers.get("set-cookie") ?? "",
+      /;\s*Secure/i,
+    );
+
+    // Cross-site request from another machine's localhost:<port> (Sec-Fetch-Site: cross-site
+    // or missing Sec-Fetch-Site) MUST be rejected with 403 even with matching loopback Origin.
+    const devTunnelCrossSiteLocalhost = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms",
+          "sec-fetch-site": "cross-site",
+          origin: "http://localhost:23333",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(devTunnelCrossSiteLocalhost.status, 403);
+
+    const devTunnelMissingFetchSite = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms",
+          origin: "http://localhost:23333",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(devTunnelMissingFetchSite.status, 403);
+
+    // Must reject mismatched port, mismatched loopback host, non-HTTPS tunnel,
+    // loopback X-Forwarded-Host, or untrusted X-Forwarded-Host.
+    const devTunnelWrongPortOrigin = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:9999",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(devTunnelWrongPortOrigin.status, 403);
+
+    const devTunnelWrongLoopbackHost = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms",
+          "sec-fetch-site": "same-origin",
+          origin: "http://127.0.0.1:23333",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(devTunnelWrongLoopbackHost.status, 403);
+
+    const devTunnelHttpProto = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "http",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:23333",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(devTunnelHttpProto.status, 403);
+
+    const devTunnelLoopbackForwardedHost = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "localhost:9999",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:23333",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(devTunnelLoopbackForwardedHost.status, 403);
+
+    const devTunnelUntrustedForwardedHost = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "evil.example",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:23333",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(devTunnelUntrustedForwardedHost.status, 403);
+
+    // Effective browser origin resolution preserves CORS/Vite origins and substitutes
+    // the public forwarded HTTPS origin only on verified Dev Tunnel rewrites.
+    const originCheckApp = new OpenAPIHono();
+    originCheckApp.get("/effective-origin", (c) =>
+      c.json({ origin: getEffectiveBrowserOrigin(c) }),
+    );
+    const tunnelEffective = (await (
+      await originCheckApp.request("http://localhost:23333/effective-origin", {
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:23333",
+        },
+      })
+    ).json()) as { origin?: string };
+    assert.strictEqual(
+      tunnelEffective.origin,
+      "https://ms902300-23333.usw2.devtunnels.ms",
+    );
+
+    // Explicit default port (:443 for https, :80 for http) must canonicalize
+    // cleanly so Dev Tunnels / reverse proxies sending `:443` pass both
+    // originless GET /podium and rewritten same-origin requests.
+    const defaultPortPodiumGet = await app.request(
+      "http://localhost:23333/podium",
+      {
+        method: "GET",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms:443",
+        },
+      },
+    );
+    assert.strictEqual(defaultPortPodiumGet.status, 200);
+
+    const defaultPortRewrittenPost = await app.request(
+      "http://localhost:23333/api/v1/auth/session",
+      {
+        method: "POST",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms:443",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:23333",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ apiKey: ADMIN }),
+      },
+    );
+    assert.strictEqual(defaultPortRewrittenPost.status, 200);
+
+    const defaultPortEffective = (await (
+      await originCheckApp.request("http://localhost:23333/effective-origin", {
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms:443",
+          "sec-fetch-site": "same-origin",
+          origin: "http://localhost:23333",
+        },
+      })
+    ).json()) as { origin?: string };
+    assert.strictEqual(
+      defaultPortEffective.origin,
+      "https://ms902300-23333.usw2.devtunnels.ms",
+    );
+
+    // Malformed authority (path/userinfo/non-default port mismatch) must still reject.
+    const spoofedPathTunnel = await app.request(
+      "http://localhost:23333/podium",
+      {
+        method: "GET",
+        headers: {
+          host: "localhost:23333",
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "ms902300-23333.usw2.devtunnels.ms:443/evil",
+        },
+      },
+    );
+    assert.strictEqual(spoofedPathTunnel.status, 403);
+
+    const corsEffective = (await (
+      await originCheckApp.request("http://127.0.0.1:23333/effective-origin", {
+        headers: {
+          host: "127.0.0.1:23333",
+          origin: "http://localhost:5173",
+        },
+      })
+    ).json()) as { origin?: string };
+    assert.strictEqual(corsEffective.origin, "http://localhost:5173");
 
     // Cross-origin POST remains blocked with 403.
     const crossOrigin = await app.request(
@@ -559,5 +822,671 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     abortController.abort();
     await reader.cancel().catch(() => undefined);
     hub.dispose();
+  });
+
+  test("SSE session stream replays >4 MiB history cleanly via cooperative backpressure without evicting active reader", async () => {
+    const largeChunkText = "x".repeat(64 * 1024);
+    const totalEvents = 80; // ~5.2 MiB > 4 MiB MAX_SSE_QUEUED_BYTES
+    const largeEvents = Array.from({ length: totalEvents }, (_, idx) => ({
+      seq: idx + 1,
+      ts: "2026-12-09T00:00:01.000Z",
+      type: "assistant_text" as const,
+      id: `a-${idx + 1}`,
+      text: largeChunkText,
+    }));
+    const session: UnifiedSession = {
+      id: "codex:large",
+      agentId: "codex",
+      nativeId: "large",
+      title: "Large session",
+      cwd: "/tmp/large",
+      source: "cli",
+      controlMode: "discovered",
+      status: "idle",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: false,
+        steerTurn: false,
+        approveInteraction: false,
+        interruptTurn: false,
+        forkSession: false,
+        renameSession: false,
+        configureSession: false,
+        createSession: false,
+      },
+      createdAt: "2026-12-09T00:00:00.000Z",
+      updatedAt: "2026-12-09T00:01:00.000Z",
+    };
+    const driver: AgentDriver = {
+      id: "codex",
+      async probe() {
+        return {
+          id: "codex",
+          displayName: "Codex",
+          installed: true,
+          storageReadable: true,
+          sessionCount: 1,
+          capabilities: session.capabilities,
+          warnings: [],
+        };
+      },
+      async listSessions() {
+        return [session];
+      },
+      async getSession(nativeId) {
+        return nativeId === "large" ? session : undefined;
+      },
+      async getEvents(nativeId, afterSeq = 0) {
+        return nativeId === "large"
+          ? largeEvents.filter((e) => e.seq > afterSeq)
+          : [];
+      },
+      startWatching() {},
+      stopWatching() {},
+    };
+    const hub = new SessionHub([driver], { idleGraceMs: 0 });
+    const { app } = createServer(webDir, hub);
+
+    const abortController = new AbortController();
+    const res = await app.request(
+      "/api/v1/sessions/codex:large/events?stream=1",
+      {
+        headers: { accept: "text/event-stream" },
+        signal: abortController.signal,
+      },
+    );
+    assert.strictEqual(res.status, 200);
+
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let sawReplayComplete = false;
+    let totalReadBytes = 0;
+    let tailWindow = "";
+    const deadline = Date.now() + 5000;
+    while (!sawReplayComplete && Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      totalReadBytes += value.byteLength;
+      tailWindow = (tailWindow + decoder.decode(value, { stream: true })).slice(
+        -256,
+      );
+      if (tailWindow.includes("event: replay_complete")) {
+        sawReplayComplete = true;
+      }
+    }
+
+    assert.strictEqual(
+      sawReplayComplete,
+      true,
+      `Expected replay_complete for >4 MiB session, read ${totalReadBytes} bytes`,
+    );
+    assert.ok(totalReadBytes > 4 * 1024 * 1024);
+
+    abortController.abort();
+    await reader.cancel().catch(() => undefined);
+    hub.dispose();
+  });
+
+  test("SSE local session replay preserves strict liveBuffer ordering across async drain, slices >4 MiB single frames, and evicts stalled readers", async () => {
+    // 1) Ordering across async liveBuffer drain + >4 MiB single frame slicing
+    //    with supplementary Unicode (surrogate-pair emoji) spanning slice boundaries
+    let emitEventCb:
+      ((nativeId: string, ev: SessionStreamEvent) => void) | undefined;
+    // Place surrogate-pair emoji across multiple 87_381-code-unit slice boundaries
+    const hugeSingleText = "🚀z".repeat(1_600_000); // ~4.8M UTF-16 code units, ~8 MiB UTF-8
+    const initialEvents = [
+      {
+        seq: 1,
+        ts: "2026-12-14T00:00:01.000Z",
+        type: "assistant_text" as const,
+        id: "huge-1",
+        text: hugeSingleText,
+      },
+    ];
+    const session: UnifiedSession = {
+      id: "codex:ordered",
+      agentId: "codex",
+      nativeId: "ordered",
+      title: "Ordered replay",
+      cwd: "/tmp/ordered",
+      source: "cli",
+      controlMode: "discovered",
+      status: "running",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: false,
+        steerTurn: false,
+        approveInteraction: false,
+        interruptTurn: false,
+        forkSession: false,
+        renameSession: false,
+        configureSession: false,
+        createSession: false,
+      },
+      createdAt: "2026-12-14T00:00:00.000Z",
+      updatedAt: "2026-12-14T00:00:01.000Z",
+    };
+
+    let releaseGetEvents!: () => void;
+    const getEventsGate = new Promise<void>((resolve) => {
+      releaseGetEvents = resolve;
+    });
+    const driver: AgentDriver = {
+      id: "codex",
+      async probe() {
+        return {
+          id: "codex",
+          displayName: "Codex",
+          installed: true,
+          storageReadable: true,
+          sessionCount: 1,
+          capabilities: session.capabilities,
+          warnings: [],
+        };
+      },
+      async listSessions() {
+        return [session];
+      },
+      async getSession(nativeId) {
+        return nativeId === "ordered" ? session : undefined;
+      },
+      async getEvents(nativeId, afterSeq = 0) {
+        if (nativeId !== "ordered") {
+          return [];
+        }
+        await getEventsGate;
+        return initialEvents.filter((e) => e.seq > afterSeq);
+      },
+      startWatching(_onSession, onEvent) {
+        emitEventCb = onEvent;
+      },
+      stopWatching() {
+        emitEventCb = undefined;
+      },
+    };
+
+    const hub = new SessionHub([driver], { idleGraceMs: 0 });
+    const { app } = createServer(webDir, hub, {
+      podiumSseStallTimeoutMs: 5_000,
+    });
+    const abortController = new AbortController();
+    const resPromise = app.request(
+      "/api/v1/sessions/codex:ordered/events?stream=1",
+      {
+        headers: { accept: "text/event-stream" },
+        signal: abortController.signal,
+      },
+    );
+
+    // Wait briefly so subscribeSession is active while getEvents is pending,
+    // then buffer several large events (~2.5 MiB) that force an async liveBuffer drain.
+    await new Promise((r) => setTimeout(r, 20));
+    const medText = "m".repeat(700 * 1024);
+    for (const seq of [2, 3, 4]) {
+      emitEventCb?.("ordered", {
+        kind: "event",
+        event: {
+          seq,
+          ts: "2026-12-14T00:00:02.000Z",
+          type: "assistant_text",
+          id: `buf-${seq}`,
+          text: medText,
+        },
+      });
+    }
+    releaseGetEvents();
+    // Emit seq 5 & 6 right after releasing so they arrive while liveBuffer is draining.
+    setTimeout(() => {
+      for (const seq of [5, 6]) {
+        emitEventCb?.("ordered", {
+          kind: "event",
+          event: {
+            seq,
+            ts: "2026-12-14T00:00:03.000Z",
+            type: "assistant_text",
+            id: `live-${seq}`,
+            text: `live-${seq}`,
+          },
+        });
+      }
+    }, 5);
+
+    const res = await resPromise;
+    assert.strictEqual(res.status, 200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let seenSeqs: number[] = [];
+    let decodedHugeText: string | undefined;
+    let partial = "";
+    const deadline = Date.now() + 8_000;
+    while (seenSeqs.length < 6 && Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      partial += decoder.decode(value, { stream: true });
+      let idx = partial.indexOf("\n\n");
+      while (idx !== -1) {
+        const frame = partial.slice(0, idx);
+        partial = partial.slice(idx + 2);
+        const idMatch = frame.match(/^id:\s*(\d+)/m);
+        if (idMatch && frame.includes("event: event")) {
+          const seqNum = Number(idMatch[1]);
+          seenSeqs.push(seqNum);
+          if (seqNum === 1) {
+            const dataMatch = frame.match(/^data:\s*(.+)$/m);
+            if (dataMatch) {
+              decodedHugeText = (JSON.parse(dataMatch[1]) as { text: string })
+                .text;
+            }
+          }
+        }
+        idx = partial.indexOf("\n\n");
+      }
+    }
+
+    assert.deepStrictEqual(
+      seenSeqs,
+      [1, 2, 3, 4, 5, 6],
+      "Buffered and live events must arrive strictly in order with zero drops, including >4 MiB single frames",
+    );
+    assert.strictEqual(
+      decodedHugeText,
+      hugeSingleText,
+      "Oversized single frame with surrogate-pair emoji across slice boundaries must decode intact without replacement characters",
+    );
+    abortController.abort();
+    await reader.cancel().catch(() => undefined);
+    hub.dispose();
+
+    // 2) Stalled local reader that never consumes is evicted by sseStallTimeoutMs
+    const stallEvents = Array.from({ length: 40 }, (_, idx) => ({
+      seq: idx + 1,
+      ts: "2026-12-14T00:00:01.000Z",
+      type: "assistant_text" as const,
+      id: `s-${idx + 1}`,
+      text: "s".repeat(128 * 1024),
+    }));
+    const stallDriver: AgentDriver = {
+      id: "codex",
+      async probe() {
+        return {
+          id: "codex",
+          displayName: "Codex",
+          installed: true,
+          storageReadable: true,
+          sessionCount: 1,
+          capabilities: session.capabilities,
+          warnings: [],
+        };
+      },
+      async listSessions() {
+        return [{ ...session, id: "codex:stall", nativeId: "stall" }];
+      },
+      async getSession(nativeId) {
+        return nativeId === "stall"
+          ? { ...session, id: "codex:stall", nativeId: "stall" }
+          : undefined;
+      },
+      async getEvents(nativeId) {
+        return nativeId === "stall" ? stallEvents : [];
+      },
+      startWatching() {},
+      stopWatching() {},
+    };
+    const stallHub = new SessionHub([stallDriver], { idleGraceMs: 0 });
+    const { app: stallApp } = createServer(webDir, stallHub, {
+      podiumSseStallTimeoutMs: 120,
+    });
+    const stallRes = await stallApp.request(
+      "/api/v1/sessions/codex:stall/events?stream=1",
+      { headers: { accept: "text/event-stream" } },
+    );
+    assert.strictEqual(stallRes.status, 200);
+    // Intentionally do NOT read for 300ms so sseStream.write() stalls past 120ms timeout.
+    await new Promise((r) => setTimeout(r, 350));
+    const stallReader = stallRes.body!.getReader();
+    let ended = false;
+    const endDeadline = Date.now() + 2_000;
+    while (!ended && Date.now() < endDeadline) {
+      const chunk = await stallReader.read().catch(() => ({ done: true }));
+      if (chunk.done) {
+        ended = true;
+      }
+    }
+    assert.strictEqual(
+      ended,
+      true,
+      "Stalled local replay stream must close after sseStallTimeoutMs",
+    );
+    stallHub.dispose();
+  });
+
+  test("SSE cold driver emitting >4 MiB initial history during watchSession does not evict reader and preserves concurrent live events", async function () {
+    this.timeout(10_000);
+    // Reproduces Codex/Claude/Copilot/Agy cold `watchSession({ emitInitial: true })`
+    // emitting >4 MiB of existing history via `onEvent` while `getEvents()` is pending,
+    // plus a genuine new event (`seq: 61`) appended before snapshot catch-up finishes.
+    let emitEventCb:
+      ((nativeId: string, ev: SessionStreamEvent) => void) | undefined;
+    const chunkText = "h".repeat(100 * 1024); // ~100 KiB per event -> 60 events ≈ 6 MiB (> 4 MiB cap)
+    const historyEvents = Array.from({ length: 60 }, (_, idx) => ({
+      seq: idx + 1,
+      ts: "2026-12-14T00:00:01.000Z",
+      type: "assistant_text" as const,
+      id: `hist-${idx + 1}`,
+      text: chunkText,
+    }));
+    const liveEvent61 = {
+      seq: 61,
+      ts: "2026-12-14T00:00:02.000Z",
+      type: "turn_status" as const,
+      status: "running" as const,
+    };
+    const liveEvent62 = {
+      seq: 62,
+      ts: "2026-12-14T00:00:03.000Z",
+      type: "assistant_text" as const,
+      id: "live-62",
+      text: "l".repeat(120 * 1024),
+    };
+    const allDiskEvents: Array<
+      (typeof historyEvents)[number] | typeof liveEvent61
+    > = [...historyEvents];
+    let getEventsCalls = 0;
+
+    const coldSession: UnifiedSession = {
+      id: "codex:cold-big",
+      agentId: "codex",
+      nativeId: "cold-big",
+      title: "Cold large transcript",
+      cwd: "/tmp/cold-big",
+      source: "cli",
+      controlMode: "discovered",
+      status: "idle",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: false,
+        steerTurn: false,
+        approveInteraction: false,
+        interruptTurn: false,
+        forkSession: false,
+        renameSession: false,
+        configureSession: false,
+        createSession: false,
+      },
+      createdAt: "2026-12-14T00:00:00.000Z",
+      updatedAt: "2026-12-14T00:00:01.000Z",
+    };
+
+    const coldDriver: AgentDriver = {
+      id: "codex",
+      async probe() {
+        return {
+          id: "codex",
+          displayName: "Codex",
+          installed: true,
+          storageReadable: true,
+          sessionCount: 1,
+          capabilities: coldSession.capabilities,
+          warnings: [],
+        };
+      },
+      async listSessions() {
+        return [coldSession];
+      },
+      async getSession(nativeId) {
+        return nativeId === "cold-big" ? coldSession : undefined;
+      },
+      async getEvents(nativeId, afterSeq = 0) {
+        if (nativeId !== "cold-big") {
+          return [];
+        }
+        getEventsCalls++;
+        if (getEventsCalls === 1) {
+          // Simulate slow initial snapshot read while watchSession floods onEvent.
+          await new Promise((r) => setTimeout(r, 40));
+          // Return initial 60 events; liveEvent61 lands right after initial snapshot read
+          // so only catch-up or liveBuffer can deliver it.
+          const snapshot = allDiskEvents.slice(0, 60);
+          allDiskEvents.push(liveEvent61);
+          return snapshot.filter((e) => e.seq > afterSeq);
+        }
+        return allDiskEvents.filter((e) => e.seq > afterSeq);
+      },
+      watchSession(nativeId) {
+        if (nativeId !== "cold-big") {
+          return;
+        }
+        // Emit >6 MiB of existing history + a live event while getEvents() is pending.
+        setTimeout(() => {
+          for (const ev of historyEvents) {
+            emitEventCb?.("cold-big", { kind: "event", event: ev });
+          }
+          emitEventCb?.("cold-big", { kind: "event", event: liveEvent61 });
+        }, 5);
+      },
+      startWatching(_onSession, onEvent) {
+        emitEventCb = onEvent;
+      },
+      stopWatching() {
+        emitEventCb = undefined;
+      },
+    };
+
+    const hub = new SessionHub([coldDriver], { idleGraceMs: 0 });
+    const { app } = createServer(webDir, hub, {
+      podiumSseStallTimeoutMs: 5_000,
+    });
+    const abortController = new AbortController();
+    const res = await app.request(
+      "/api/v1/sessions/codex:cold-big/events?stream=1",
+      {
+        headers: { accept: "text/event-stream" },
+        signal: abortController.signal,
+      },
+    );
+    assert.strictEqual(res.status, 200);
+
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    const seenSeqs: number[] = [];
+    const seqsBeforeReplayComplete: number[] = [];
+    const seqsAfterReplayComplete: number[] = [];
+    let sawReplayComplete = false;
+    let emittedDuringReplay = false;
+    let partial = "";
+    const deadline = Date.now() + 8_000;
+    while (
+      (!sawReplayComplete || seenSeqs.length < 62) &&
+      Date.now() < deadline
+    ) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      partial += decoder.decode(value, { stream: true });
+      let idx = partial.indexOf("\n\n");
+      while (idx !== -1) {
+        const frame = partial.slice(0, idx);
+        partial = partial.slice(idx + 2);
+        if (frame.includes("event: replay_complete")) {
+          sawReplayComplete = true;
+        } else {
+          const idMatch = frame.match(/^id:\s*(\d+)/m);
+          if (idMatch && frame.includes("event: event")) {
+            const seqNum = Number(idMatch[1]);
+            seenSeqs.push(seqNum);
+            if (sawReplayComplete) {
+              seqsAfterReplayComplete.push(seqNum);
+            } else {
+              seqsBeforeReplayComplete.push(seqNum);
+            }
+            // Mid-replay, emit a trailing duplicate (seq 10) AND a brand-new 120 KiB
+            // live event (seq 62): previously a near-full snapshot liveBuffer would
+            // immediately evict the reader here.
+            if (!emittedDuringReplay && seqNum === 10) {
+              emittedDuringReplay = true;
+              emitEventCb?.("cold-big", {
+                kind: "event",
+                event: historyEvents[9],
+              });
+              allDiskEvents.push(liveEvent62);
+              emitEventCb?.("cold-big", {
+                kind: "event",
+                event: liveEvent62,
+              });
+            }
+          }
+        }
+        idx = partial.indexOf("\n\n");
+      }
+    }
+
+    assert.strictEqual(sawReplayComplete, true);
+    assert.deepStrictEqual(
+      seenSeqs,
+      Array.from({ length: 62 }, (_, i) => i + 1),
+      "Cold driver emitting >4 MiB initial history must not evict reader or drop live events",
+    );
+    assert.strictEqual(
+      seqsBeforeReplayComplete[seqsBeforeReplayComplete.length - 1],
+      60,
+      "Snapshot replay_complete boundary must remain at initial snapshot head (seq 60)",
+    );
+    assert.deepStrictEqual(
+      seqsAfterReplayComplete,
+      [61, 62],
+      "Post-snapshot live turn_status (61) and mid-replay live event (62) must arrive after replay_complete",
+    );
+    assert.ok(
+      getEventsCalls >= 2,
+      "Expected post-snapshot catch-up getEvents() call after snapshotPhase overflow",
+    );
+
+    abortController.abort();
+    await reader.cancel().catch(() => undefined);
+    hub.dispose();
+
+    // 2) Buffered reset + >4 MiB replacement transcript during snapshotPhase must
+    //    replay the complete replacement transcript from seq 1 after emitting reset.
+    let resetEmitCb:
+      ((nativeId: string, ev: SessionStreamEvent) => void) | undefined;
+    const replacementEvents = Array.from({ length: 60 }, (_, idx) => ({
+      seq: idx + 1,
+      ts: "2026-12-14T00:00:05.000Z",
+      type: "assistant_text" as const,
+      id: `rep-${idx + 1}`,
+      text: chunkText,
+    }));
+    const resetSession: UnifiedSession = {
+      ...coldSession,
+      id: "codex:cold-reset",
+      nativeId: "cold-reset",
+    };
+    const resetDriver: AgentDriver = {
+      id: "codex",
+      async probe() {
+        return {
+          id: "codex",
+          displayName: "Codex",
+          installed: true,
+          storageReadable: true,
+          sessionCount: 1,
+          capabilities: resetSession.capabilities,
+          warnings: [],
+        };
+      },
+      async listSessions() {
+        return [resetSession];
+      },
+      async getSession(nativeId) {
+        return nativeId === "cold-reset" ? resetSession : undefined;
+      },
+      async getEvents(nativeId, afterSeq = 0) {
+        if (nativeId !== "cold-reset") {
+          return [];
+        }
+        if (afterSeq > 0) {
+          // Resuming at afterSeq=100 while file was truncated and replaced with 1..60.
+          await new Promise((r) => setTimeout(r, 40));
+          return [];
+        }
+        return replacementEvents;
+      },
+      watchSession(nativeId) {
+        if (nativeId !== "cold-reset") {
+          return;
+        }
+        setTimeout(() => {
+          resetEmitCb?.("cold-reset", { kind: "reset" });
+          for (const ev of replacementEvents) {
+            resetEmitCb?.("cold-reset", { kind: "event", event: ev });
+          }
+        }, 5);
+      },
+      startWatching(_onSession, onEvent) {
+        resetEmitCb = onEvent;
+      },
+      stopWatching() {
+        resetEmitCb = undefined;
+      },
+    };
+
+    const resetHub = new SessionHub([resetDriver], { idleGraceMs: 0 });
+    const { app: resetApp } = createServer(webDir, resetHub, {
+      podiumSseStallTimeoutMs: 5_000,
+    });
+    const resetAbort = new AbortController();
+    const resetRes = await resetApp.request(
+      "/api/v1/sessions/codex:cold-reset/events?stream=1&afterSeq=100",
+      {
+        headers: { accept: "text/event-stream" },
+        signal: resetAbort.signal,
+      },
+    );
+    assert.strictEqual(resetRes.status, 200);
+    const resetReader = resetRes.body!.getReader();
+    const resetDecoder = new TextDecoder();
+    let sawResetFrame = false;
+    const postResetSeqs: number[] = [];
+    let resetPartial = "";
+    const resetDeadline = Date.now() + 8_000;
+    while (postResetSeqs.length < 60 && Date.now() < resetDeadline) {
+      const { value, done } = await resetReader.read();
+      if (done) {
+        break;
+      }
+      resetPartial += resetDecoder.decode(value, { stream: true });
+      let idx = resetPartial.indexOf("\n\n");
+      while (idx !== -1) {
+        const frame = resetPartial.slice(0, idx);
+        resetPartial = resetPartial.slice(idx + 2);
+        if (frame.includes("event: reset")) {
+          sawResetFrame = true;
+        } else if (sawResetFrame && frame.includes("event: event")) {
+          const idMatch = frame.match(/^id:\s*(\d+)/m);
+          if (idMatch) {
+            postResetSeqs.push(Number(idMatch[1]));
+          }
+        }
+        idx = resetPartial.indexOf("\n\n");
+      }
+    }
+
+    assert.strictEqual(sawResetFrame, true);
+    assert.deepStrictEqual(
+      postResetSeqs,
+      Array.from({ length: 60 }, (_, i) => i + 1),
+      "Buffered reset with >4 MiB replacement transcript must replay seq 1..60 without gaps",
+    );
+    resetAbort.abort();
+    await resetReader.cancel().catch(() => undefined);
+    resetHub.dispose();
   });
 });

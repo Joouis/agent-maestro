@@ -689,7 +689,7 @@ export function SessionSidebar({
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-2">
+      <div className="flex-1 overflow-x-hidden overflow-y-auto p-2">
         {degradedEndpoints.length > 0 && (
           <div
             role="status"

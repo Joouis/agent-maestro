@@ -771,7 +771,7 @@ export function NewChatPane({
         </h2>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-6 md:px-6">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-6 md:px-6">
         <div className="mx-auto flex w-full max-w-2xl flex-col items-center">
           <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-slate-200/80 bg-white shadow-xs ring-1 ring-amber-400/20 dark:border-slate-800 dark:bg-slate-900 dark:ring-amber-300/15">
             <BrandIcon className="h-7 w-7" />

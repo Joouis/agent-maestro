@@ -449,6 +449,229 @@ describe("NotificationsModal", () => {
     await waitFor(() => {
       expect(screen.getByTestId("enable-push-button")).toBeTruthy();
       expect(screen.getByTestId("send-test-push-button")).toBeTruthy();
+      expect(screen.getByTestId("push-muted-paused-hint")).toBeTruthy();
+      expect(
+        (screen.getByTestId("pref-approval") as HTMLInputElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-approval") as HTMLInputElement).checked,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-error") as HTMLInputElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-turnComplete") as HTMLInputElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-muted") as HTMLInputElement).disabled,
+      ).toBe(false);
     });
+  });
+
+  it("toggles Mute on/off while disabling triggers and preserving mixed preferences for both Web Push and Foreground Fallback", async () => {
+    const subUnmuted: PushSubscriptionPublicView = makeSub({
+      id: "sub-mute-toggle",
+      preferences: {
+        approval: true,
+        error: false,
+        turnComplete: true,
+        muted: false,
+      },
+    });
+    const subMuted: PushSubscriptionPublicView = {
+      ...subUnmuted,
+      preferences: { ...subUnmuted.preferences, muted: true },
+    };
+
+    const browserSub = makeFakeBrowserSubscription(
+      "https://fcm.googleapis.com/fcm/send/mute-toggle",
+    );
+    stubServiceWorker({ existingSub: browserSub });
+    mockApi.fetchNotificationsConfig.mockResolvedValue(
+      makeConfig({ subscriptions: [subUnmuted] }),
+    );
+    mockApi.lookupPushSubscription.mockResolvedValue({
+      subscription: subUnmuted,
+    });
+    mockApi.updatePushSubscription
+      .mockResolvedValueOnce(subMuted)
+      .mockResolvedValueOnce(subUnmuted);
+
+    render(
+      <NotificationsModal
+        open={true}
+        onClose={vi.fn()}
+        fallbackEnabled={false}
+        fallbackPrefs={DEFAULT_NOTIFICATION_PREFERENCES}
+        onUpdateFallback={vi.fn()}
+        onSyncComplete={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+
+    const muteBox = (await screen.findByTestId(
+      "pref-muted",
+    )) as HTMLInputElement;
+    expect(muteBox.checked).toBe(false);
+    expect(
+      (screen.getByTestId("pref-approval") as HTMLInputElement).disabled,
+    ).toBe(false);
+    expect((screen.getByTestId("pref-error") as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect(
+      (screen.getByTestId("pref-turnComplete") as HTMLInputElement).checked,
+    ).toBe(true);
+
+    // Toggle Mute ON -> PATCHes only { muted: true }, dims/disables all 3 triggers, preserves mixed checked values
+    fireEvent.click(muteBox);
+    await waitFor(() => {
+      expect(mockApi.updatePushSubscription).toHaveBeenCalledWith(
+        "sub-mute-toggle",
+        { preferences: { muted: true } },
+      );
+      expect(screen.getByTestId("push-muted-paused-hint")).toBeTruthy();
+      expect(
+        (screen.getByTestId("pref-approval") as HTMLInputElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-approval") as HTMLInputElement).checked,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-error") as HTMLInputElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-error") as HTMLInputElement).checked,
+      ).toBe(false);
+      expect(
+        (screen.getByTestId("pref-turnComplete") as HTMLInputElement).disabled,
+      ).toBe(true);
+      expect(
+        (screen.getByTestId("pref-turnComplete") as HTMLInputElement).checked,
+      ).toBe(true);
+      expect(
+        screen.getByTestId("pref-approval").getAttribute("aria-describedby"),
+      ).toBe("push-muted-paused-hint");
+    });
+
+    // Toggle Mute OFF -> re-enables triggers with original mixed preferences intact
+    fireEvent.click(screen.getByTestId("pref-muted"));
+    await waitFor(() => {
+      expect(mockApi.updatePushSubscription).toHaveBeenCalledWith(
+        "sub-mute-toggle",
+        { preferences: { muted: false } },
+      );
+      expect(screen.queryByTestId("push-muted-paused-hint")).toBeNull();
+      expect(
+        (screen.getByTestId("pref-approval") as HTMLInputElement).disabled,
+      ).toBe(false);
+      expect(
+        (screen.getByTestId("pref-error") as HTMLInputElement).checked,
+      ).toBe(false);
+      expect(
+        (screen.getByTestId("pref-turnComplete") as HTMLInputElement).checked,
+      ).toBe(true);
+    });
+
+    // Foreground Browser Fallback Mute toggle (no active Web Push subscription)
+    cleanup();
+    stubServiceWorker({ existingSub: null });
+    mockApi.fetchNotificationsConfig.mockResolvedValue(
+      makeConfig({ subscriptions: [] }),
+    );
+    const onUpdateFallback = vi.fn();
+    const initialFallbackPrefs = {
+      approval: true,
+      error: false,
+      turnComplete: true,
+      muted: false,
+    };
+    const { rerender } = render(
+      <NotificationsModal
+        open={true}
+        onClose={vi.fn()}
+        fallbackEnabled={true}
+        fallbackPrefs={initialFallbackPrefs}
+        onUpdateFallback={onUpdateFallback}
+        onSyncComplete={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+
+    const fbMute = (await screen.findByTestId(
+      "fallback-pref-muted",
+    )) as HTMLInputElement;
+    fireEvent.click(fbMute);
+    expect(onUpdateFallback).toHaveBeenCalledWith(true, {
+      ...initialFallbackPrefs,
+      muted: true,
+    });
+
+    rerender(
+      <NotificationsModal
+        open={true}
+        onClose={vi.fn()}
+        fallbackEnabled={true}
+        fallbackPrefs={{ ...initialFallbackPrefs, muted: true }}
+        onUpdateFallback={onUpdateFallback}
+        onSyncComplete={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("fallback-muted-paused-hint")).toBeTruthy();
+    expect(
+      (screen.getByTestId("fallback-pref-approval") as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByTestId("fallback-pref-error") as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(
+      (screen.getByTestId("fallback-pref-turnComplete") as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+
+    // Toggle Mute OFF -> triggers re-enable with their original mixed values intact
+    onUpdateFallback.mockClear();
+    fireEvent.click(screen.getByTestId("fallback-pref-muted"));
+    expect(onUpdateFallback).toHaveBeenCalledWith(true, {
+      ...initialFallbackPrefs,
+      muted: false,
+    });
+
+    rerender(
+      <NotificationsModal
+        open={true}
+        onClose={vi.fn()}
+        fallbackEnabled={true}
+        fallbackPrefs={{ ...initialFallbackPrefs, muted: false }}
+        onUpdateFallback={onUpdateFallback}
+        onSyncComplete={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("fallback-muted-paused-hint")).toBeNull();
+    expect(
+      (screen.getByTestId("fallback-pref-approval") as HTMLInputElement)
+        .disabled,
+    ).toBe(false);
+    expect(
+      (screen.getByTestId("fallback-pref-approval") as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+    expect(
+      (screen.getByTestId("fallback-pref-error") as HTMLInputElement).disabled,
+    ).toBe(false);
+    expect(
+      (screen.getByTestId("fallback-pref-error") as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(
+      (screen.getByTestId("fallback-pref-turnComplete") as HTMLInputElement)
+        .disabled,
+    ).toBe(false);
+    expect(
+      (screen.getByTestId("fallback-pref-turnComplete") as HTMLInputElement)
+        .checked,
+    ).toBe(true);
   });
 });

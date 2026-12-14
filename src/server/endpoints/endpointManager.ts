@@ -55,6 +55,7 @@ import {
 import {
   type ParsedSseFrame,
   PeerSseStatusError,
+  type PeerSseStreamControls,
   PeerTransportError,
   type PeerTransportOptions,
   safePeerJsonRequest,
@@ -2848,9 +2849,11 @@ export class EndpointManager {
     remoteSessionId: string;
     afterSeq: number;
     signal: AbortSignal;
+    onOpen?: (controls: PeerSseStreamControls) => void;
     emitFrame: (event: string, data: unknown, id?: string | number) => void;
   }): Promise<void> {
-    const { prepared, remoteSessionId, afterSeq, signal, emitFrame } = input;
+    const { prepared, remoteSessionId, afterSeq, signal, onOpen, emitFrame } =
+      input;
     const { state, normalized, apiKey, federatedId, streamCtrl, generation } =
       prepared;
     const endpointId = state.record.id;
@@ -2888,6 +2891,9 @@ export class EndpointManager {
           idleTimeoutMs: this.sseIdleTimeoutMs,
           maxFrameBytes: MAX_SSE_FRAME_BYTES,
           signal: streamCtrl.signal,
+          onOpen: (_response, controls) => {
+            onOpen?.(controls);
+          },
           onFrame: (frame) => {
             this.handleRemoteSessionSseFrame(
               endpointId,

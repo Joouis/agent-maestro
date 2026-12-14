@@ -63,6 +63,127 @@ export interface NotificationsModalProps {
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+const TRIGGER_PREFERENCE_ITEMS = [
+  { key: "approval", label: "Approvals & questions" },
+  { key: "error", label: "Session errors" },
+  { key: "turnComplete", label: "Reply finished (optional)" },
+] as const;
+
+function formatPermissionRejectedMessage(
+  permission: NotificationPermission,
+  standalone: boolean,
+  forFallback: boolean,
+): string {
+  if (permission === "denied") {
+    return standalone
+      ? "Notification permission is blocked. Enable notifications for Podium in your device Settings (Notifications > Podium) and try again."
+      : "Notification permission is blocked in browser settings. Click the site info icon next to the URL, allow Notifications for this site, and try again.";
+  }
+  if (standalone) {
+    return forFallback
+      ? "Allow notifications for Podium in your device Settings to use foreground alerts."
+      : "Notification permission was dismissed. Try again or enable notifications for Podium in your device Settings.";
+  }
+  return forFallback
+    ? "Allow browser notifications to use foreground desktop alerts. If no prompt appeared, check the address bar for a quiet notification icon."
+    : "Notification permission was dismissed. If no prompt appeared, check the address bar for a quiet notification icon or allow Notifications in site permissions.";
+}
+
+function NotificationPreferenceControls({
+  preferences,
+  disabled,
+  testIdPrefix,
+  pausedHintTestId,
+  pausedHintId,
+  surfaceClass,
+  headerLabel,
+  onToggle,
+}: {
+  preferences: NotificationPreferences;
+  disabled: boolean;
+  testIdPrefix: string;
+  pausedHintTestId: string;
+  pausedHintId: string;
+  surfaceClass: string;
+  headerLabel: string;
+  onToggle: (key: keyof NotificationPreferences) => void;
+}) {
+  const muted = preferences.muted;
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+          {headerLabel}
+        </div>
+        {muted && (
+          <span
+            id={pausedHintId}
+            data-testid={pausedHintTestId}
+            className="text-[10.5px] font-medium text-amber-700 dark:text-amber-300"
+          >
+            Paused while muted
+          </span>
+        )}
+      </div>
+      <label
+        className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 transition ${
+          disabled ? "cursor-not-allowed opacity-70" : "cursor-pointer"
+        } ${
+          muted
+            ? "border-amber-200 bg-amber-50/80 dark:border-amber-800/70 dark:bg-amber-950/50"
+            : surfaceClass
+        }`}
+      >
+        <span
+          className={`text-[11.5px] font-medium ${
+            muted
+              ? "text-amber-900 dark:text-amber-200"
+              : "text-slate-700 dark:text-slate-200"
+          }`}
+        >
+          Mute (Do Not Disturb)
+        </span>
+        <input
+          type="checkbox"
+          data-testid={`${testIdPrefix}-muted`}
+          checked={muted}
+          disabled={disabled}
+          onChange={() => onToggle("muted")}
+          className="h-3.5 w-3.5 rounded accent-amber-600 disabled:cursor-not-allowed"
+        />
+      </label>
+      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+        {TRIGGER_PREFERENCE_ITEMS.map(({ key, label }) => {
+          const itemDisabled = disabled || muted;
+          return (
+            <label
+              key={key}
+              className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 transition ${
+                itemDisabled
+                  ? "cursor-not-allowed border-slate-200/60 bg-slate-100/70 opacity-50 dark:border-slate-800/60 dark:bg-slate-900/40"
+                  : `cursor-pointer ${surfaceClass}`
+              }`}
+            >
+              <span className="text-[11.5px] text-slate-700 dark:text-slate-200">
+                {label}
+              </span>
+              <input
+                type="checkbox"
+                data-testid={`${testIdPrefix}-${key}`}
+                checked={preferences[key]}
+                disabled={itemDisabled}
+                aria-describedby={muted ? pausedHintId : undefined}
+                onChange={() => onToggle(key)}
+                className="h-3.5 w-3.5 rounded accent-indigo-600 disabled:cursor-not-allowed"
+              />
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function formatShortTime(iso: string | undefined): string {
   if (!iso) {
     return "";
@@ -364,9 +485,11 @@ export function NotificationsModal({
           permission,
         });
         setError(
-          permission === "denied"
-            ? "Notification permission is blocked in browser settings. Enable notifications for this site and try again."
-            : "Notification permission was dismissed.",
+          formatPermissionRejectedMessage(
+            permission,
+            updatedCaps.isStandalone,
+            false,
+          ),
         );
         return;
       }
@@ -500,6 +623,9 @@ export function NotificationsModal({
     sub: PushSubscriptionPublicView,
     key: keyof NotificationPreferences,
   ) => {
+    if (key !== "muted" && sub.preferences.muted) {
+      return;
+    }
     setBusyAction(`pref:${sub.id}:${key}`);
     setError(null);
     try {
@@ -675,7 +801,7 @@ export function NotificationsModal({
       });
       if (perm !== "granted") {
         setError(
-          "Allow browser notifications to use foreground desktop alerts.",
+          formatPermissionRejectedMessage(perm, caps.isStandalone, true),
         );
         return;
       }
@@ -688,6 +814,9 @@ export function NotificationsModal({
   };
 
   const handleToggleFallbackPref = (key: keyof NotificationPreferences) => {
+    if (key !== "muted" && fallbackPrefs.muted) {
+      return;
+    }
     const nextPrefs: NotificationPreferences = {
       ...fallbackPrefs,
       [key]: !fallbackPrefs[key],
@@ -1051,48 +1180,19 @@ export function NotificationsModal({
                     )}
 
                     {currentSub && (
-                      <div className="space-y-2 border-t border-slate-200/80 pt-2.5 dark:border-slate-800">
-                        <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                          Alert triggers for this device
-                        </div>
-                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                          {(
-                            [
-                              {
-                                key: "approval",
-                                label: "Approvals & questions",
-                              },
-                              { key: "error", label: "Session errors" },
-                              {
-                                key: "turnComplete",
-                                label: "Reply finished (optional)",
-                              },
-                              { key: "muted", label: "Mute (Do Not Disturb)" },
-                            ] as const
-                          ).map(({ key, label }) => {
-                            const checked = currentSub.preferences[key];
-                            return (
-                              <label
-                                key={key}
-                                className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-900"
-                              >
-                                <span className="text-[11.5px] text-slate-700 dark:text-slate-200">
-                                  {label}
-                                </span>
-                                <input
-                                  type="checkbox"
-                                  data-testid={`pref-${key}`}
-                                  checked={checked}
-                                  disabled={busyAction !== null}
-                                  onChange={() =>
-                                    void handleTogglePref(currentSub, key)
-                                  }
-                                  className="h-3.5 w-3.5 rounded accent-indigo-600"
-                                />
-                              </label>
-                            );
-                          })}
-                        </div>
+                      <div className="border-t border-slate-200/80 pt-2.5 dark:border-slate-800">
+                        <NotificationPreferenceControls
+                          preferences={currentSub.preferences}
+                          disabled={busyAction !== null}
+                          testIdPrefix="pref"
+                          pausedHintTestId="push-muted-paused-hint"
+                          pausedHintId="push-muted-paused-hint"
+                          surfaceClass="border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900"
+                          headerLabel="Alert triggers for this device"
+                          onToggle={(key) =>
+                            void handleTogglePref(currentSub, key)
+                          }
+                        />
                       </div>
                     )}
                   </>
@@ -1137,34 +1237,16 @@ export function NotificationsModal({
                   )}
 
                   {fallbackEnabled && !currentSub && (
-                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                      {(
-                        [
-                          { key: "approval", label: "Approvals & questions" },
-                          { key: "error", label: "Session errors" },
-                          {
-                            key: "turnComplete",
-                            label: "Reply finished (optional)",
-                          },
-                          { key: "muted", label: "Mute" },
-                        ] as const
-                      ).map(({ key, label }) => (
-                        <label
-                          key={key}
-                          className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950/60"
-                        >
-                          <span className="text-[11.5px] text-slate-700 dark:text-slate-200">
-                            {label}
-                          </span>
-                          <input
-                            type="checkbox"
-                            checked={fallbackPrefs[key]}
-                            onChange={() => handleToggleFallbackPref(key)}
-                            className="h-3.5 w-3.5 rounded accent-indigo-600"
-                          />
-                        </label>
-                      ))}
-                    </div>
+                    <NotificationPreferenceControls
+                      preferences={fallbackPrefs}
+                      disabled={false}
+                      testIdPrefix="fallback-pref"
+                      pausedHintTestId="fallback-muted-paused-hint"
+                      pausedHintId="fallback-muted-paused-hint"
+                      surfaceClass="border-slate-200/80 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60"
+                      headerLabel="Alert triggers for this tab"
+                      onToggle={handleToggleFallbackPref}
+                    />
                   )}
                 </section>
               )}

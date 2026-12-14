@@ -1452,6 +1452,302 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         }
       });
 
+      test("safePeerSseRequest pause/resume suspends idle timeout and remote session SSE relays >5 MiB replay with backpressure", async function () {
+        this.timeout(10_000);
+        // 1) Unit verification of safePeerSseRequest pause/resume:
+        //    - stops dispatching remaining frames already inside the SAME TCP chunk
+        //    - suspends idle timeout while paused and delivers deferred frames on resume()
+        const pausePort = await findFreePort();
+        const pauseServer = http.createServer((_req, res) => {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(": connected\n\n");
+          // Coalesce three frames into a single write so frame 2 & 3 sit in the same chunk.
+          res.write(
+            'event: ping\ndata: {"n":1}\n\nevent: ping\ndata: {"n":2}\n\nevent: ping\ndata: {"n":3}\n\n',
+          );
+          setTimeout(() => {
+            if (!res.writableEnded) {
+              res.write('event: ping\ndata: {"n":4}\n\n');
+            }
+          }, 350);
+        });
+        await new Promise<void>((r) =>
+          pauseServer.listen(pausePort, "127.0.0.1", r),
+        );
+
+        try {
+          const seen: number[] = [];
+          const ctrl = new AbortController();
+          let controls: { pause: () => void; resume: () => void } | undefined;
+          let seenDuringPause = -1;
+          const streamPromise = safePeerSseRequest({
+            baseUrl: `http://127.0.0.1:${pausePort}`,
+            path: "/api/v1/events",
+            connectTimeoutMs: 2_000,
+            // Shorter than the 400ms pause window so idle timeout would fire unless pause suspends it.
+            idleTimeoutMs: 180,
+            maxFrameBytes: 4096,
+            signal: ctrl.signal,
+            onOpen: (_res, c) => {
+              controls = c;
+            },
+            onFrame: (f) => {
+              const parsed = JSON.parse(f.data) as { n: number };
+              seen.push(parsed.n);
+              if (parsed.n === 1) {
+                controls?.pause();
+                setTimeout(() => {
+                  // Must NOT have dispatched frames 2 or 3 from the same chunk while paused.
+                  seenDuringPause = seen.length;
+                  controls?.resume();
+                }, 400);
+              }
+            },
+          });
+
+          await waitForCondition(() => seen.includes(4), 3_000);
+          assert.strictEqual(
+            seenDuringPause,
+            1,
+            "pause() must halt parsing remaining frames in the current TCP chunk",
+          );
+          assert.deepStrictEqual(seen, [1, 2, 3, 4]);
+          ctrl.abort();
+          await streamPromise;
+        } finally {
+          pauseServer.closeAllConnections?.();
+          await new Promise<void>((r) => pauseServer.close(() => r()));
+        }
+
+        // 2) End-to-end remote relay of a >5 MiB session replay with a paused downstream reader
+        //    plus write-drain stall timeout eviction on a permanently stalled client.
+        const bigPeerPort = await findFreePort();
+        const totalEvents = 55;
+        const payloadText = "x".repeat(100 * 1024); // ~5.5 MiB total (> MAX_SSE_QUEUED_BYTES 4 MiB)
+        let upstreamDrainWaits = 0;
+        let stallUpstreamClosed = false;
+        const bigPeer = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: "Agent Maestro" }));
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                nodeId: "66666666-6666-4666-8666-666666666666",
+                hostname: "big-peer",
+                version: "3.0.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              }),
+            );
+            return;
+          }
+          if (
+            req.url?.includes("/sessions/codex%3Abig-1/events") ||
+            req.url?.includes("/sessions/codex%3Astall-1/events")
+          ) {
+            const isStallSession = req.url.includes("stall-1");
+            const count = isStallSession ? 250 : totalEvents;
+            if (isStallSession) {
+              res.on("close", () => {
+                stallUpstreamClosed = true;
+              });
+            }
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream; charset=utf-8",
+            });
+            res.write(": connected\n\n");
+            let idx = 1;
+            const pump = () => {
+              while (idx <= count && !res.destroyed) {
+                const ev = {
+                  seq: idx,
+                  ts: "2026-12-14T00:00:00.000Z",
+                  type: "assistant_text",
+                  id: `msg-${idx}`,
+                  text: payloadText,
+                };
+                const ok = res.write(
+                  `id: ${idx}\nevent: event\ndata: ${JSON.stringify(ev)}\n\n`,
+                );
+                idx++;
+                if (!ok) {
+                  upstreamDrainWaits++;
+                  res.once("drain", pump);
+                  return;
+                }
+              }
+              if (!res.destroyed) {
+                res.write(
+                  `event: replay_complete\ndata: ${JSON.stringify({ sessionId: isStallSession ? "codex:stall-1" : "codex:big-1", headSeq: count })}\n\n`,
+                );
+              }
+            };
+            pump();
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("[]");
+        });
+        await new Promise<void>((r) =>
+          bigPeer.listen(bigPeerPort, "127.0.0.1", r),
+        );
+
+        const stallPortalPort = await findFreePort();
+        const fakeStall = createFakeContext(
+          "77777777-7777-4777-8777-777777777777",
+        );
+        const hubStall = new SessionHub([], { idleGraceMs: 0 });
+        const stallPortal = new ProxyServer(
+          stallPortalPort,
+          fakeStall.context,
+          {
+            sessionHub: hubStall,
+            webDistDir: tmpDir,
+            podiumSseKeepAliveMs: 250,
+            podiumSseStallTimeoutMs: 250,
+            endpointManagerOptions: {
+              hostname: "stall-portal",
+              upstreamIdleGraceMs: 0,
+              probeErrorFloorMs: 0,
+            },
+          },
+        );
+        stallPortal.setAdminApiKey(PRIMARY_KEY);
+        await stallPortal.start();
+
+        try {
+          const addBig = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Big Peer",
+                baseUrl: `http://127.0.0.1:${bigPeerPort}`,
+                apiKey: "big-key",
+              }),
+            },
+          );
+          assert.strictEqual(addBig.status, 201);
+          const epBig = (await addBig.json()) as { id: string };
+          const fedId = `ep:${epBig.id}:codex:big-1`;
+
+          let receivedEvents = 0;
+          let replayDone = false;
+          let peerError = false;
+          const ctrl = new AbortController();
+          const streamPromise = safePeerSseRequest({
+            baseUrl: `http://127.0.0.1:${portA}`,
+            path: `/api/v1/sessions/${encodeURIComponent(fedId)}/events?stream=1&afterSeq=0`,
+            headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            connectTimeoutMs: 3_000,
+            idleTimeoutMs: 10_000,
+            maxFrameBytes: 256 * 1024,
+            signal: ctrl.signal,
+            onOpen: (_res, clientControls) => {
+              // Pause downstream immediately so Portal's outgoing socket fills and
+              // triggers upstream backpressure before resuming.
+              clientControls.pause();
+              setTimeout(() => {
+                if (!ctrl.signal.aborted) {
+                  clientControls.resume();
+                }
+              }, 200);
+            },
+            onFrame: (f) => {
+              if (f.event === "event") {
+                receivedEvents++;
+              } else if (f.event === "replay_complete") {
+                replayDone = true;
+              } else if (f.event === "peer_error") {
+                peerError = true;
+              }
+            },
+          });
+
+          await waitForCondition(() => replayDone || peerError, 10_000);
+          assert.strictEqual(
+            peerError,
+            false,
+            "Large remote replay must not abort with peer_error",
+          );
+          assert.strictEqual(replayDone, true);
+          assert.strictEqual(receivedEvents, totalEvents);
+          assert.ok(
+            upstreamDrainWaits > 0,
+            "Expected upstream peer write backpressure to engage while downstream client was paused",
+          );
+          ctrl.abort();
+          await streamPromise;
+
+          // 3) Permanently stalled downstream reader on short stall timeout gets evicted cleanly
+          //    and releases its upstream peer SSE stream.
+          const addStallPeer = await fetch(
+            `http://127.0.0.1:${stallPortalPort}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Big Peer Stall",
+                baseUrl: `http://127.0.0.1:${bigPeerPort}`,
+                apiKey: "big-key",
+              }),
+            },
+          );
+          assert.strictEqual(addStallPeer.status, 201);
+          const epStall = (await addStallPeer.json()) as { id: string };
+          const stallFedId = `ep:${epStall.id}:codex:stall-1`;
+
+          let stallClientRes: http.IncomingMessage | undefined;
+          let stallStreamEnded = false;
+          const stallReq = http.get(
+            {
+              hostname: "127.0.0.1",
+              port: stallPortalPort,
+              path: `/api/v1/sessions/${encodeURIComponent(stallFedId)}/events?stream=1&afterSeq=0`,
+              headers: {
+                Authorization: `Bearer ${PRIMARY_KEY}`,
+                Accept: "text/event-stream",
+              },
+            },
+            (res) => {
+              stallClientRes = res;
+              // Never read from `res` until eviction so downstream TCP buffers fill and stall.
+              res.pause();
+              res.on("aborted", () => {
+                stallStreamEnded = true;
+              });
+              res.on("end", () => {
+                stallStreamEnded = true;
+              });
+              res.on("close", () => {
+                stallStreamEnded = true;
+              });
+            },
+          );
+          stallReq.on("error", () => {
+            stallStreamEnded = true;
+          });
+          // Verify Portal evicted the stalled relay and tore down the upstream peer stream
+          // even while the stalled client socket is still paused with unread bytes in kernel buffers.
+          await waitForCondition(() => stallUpstreamClosed, 4_000);
+          // Once the client resumes reading its buffered bytes, it immediately sees stream termination.
+          stallClientRes?.resume();
+          await waitForCondition(() => stallStreamEnded, 4_000);
+          stallReq.destroy();
+        } finally {
+          await stallPortal.stop().catch(() => undefined);
+          bigPeer.closeAllConnections?.();
+          await new Promise<void>((r) => bigPeer.close(() => r()));
+        }
+      });
+
       test("PATCH key rotation is probe-rate-limited, concurrent creates serialize cleanly, and 409/503 error sessionId is rewritten", async () => {
         // Spin up a mock peer returning 409 with a local sessionId on POST /sessions/:id/fork
         const errPeerPort = await findFreePort();

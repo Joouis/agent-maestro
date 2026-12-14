@@ -705,7 +705,7 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
     (step.output !== undefined && step.output !== "");
 
   return (
-    <div className="rounded-lg border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900/90">
+    <div className="min-w-0 overflow-hidden rounded-lg border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900/90">
       <button
         type="button"
         disabled={!hasDetails}
@@ -764,7 +764,7 @@ function ThinkingStepRow({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
 
   return (
-    <div className="rounded-lg border border-slate-200/75 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
+    <div className="min-w-0 overflow-hidden rounded-lg border border-slate-200/75 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -784,7 +784,7 @@ function ThinkingStepRow({ text }: { text: string }) {
         )}
       </button>
       {open && (
-        <div className="border-t border-slate-200/75 px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap text-slate-600 dark:border-slate-800 dark:text-slate-300">
+        <div className="border-t border-slate-200/75 px-3 py-2 text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-600 dark:border-slate-800 dark:text-slate-300">
           {text}
         </div>
       )}
@@ -796,7 +796,7 @@ function CommentaryStepRow({ text }: { text: string }) {
   return (
     <div className="flex items-start gap-2 px-1 py-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
       <MessageSquareText className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-60" />
-      <p className="min-w-0 flex-1 whitespace-pre-wrap">{text}</p>
+      <p className="min-w-0 flex-1 wrap-anywhere whitespace-pre-wrap">{text}</p>
     </div>
   );
 }
@@ -818,12 +818,12 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
         : undefined;
 
   return (
-    <div className="rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/45">
+    <div className="overflow-hidden rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/45">
       <button
         type="button"
         onClick={() => setUserToggled(!isOpen)}
         aria-expanded={isOpen}
-        className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs transition hover:bg-slate-100/90 dark:hover:bg-slate-800/50"
+        className="flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left text-xs transition hover:bg-slate-100/90 dark:hover:bg-slate-800/50"
       >
         {isOpen ? (
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
@@ -839,7 +839,7 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
           <Sparkles className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
         )}
 
-        <span className="shrink-0 font-medium text-slate-700 dark:text-slate-200">
+        <span className="min-w-0 truncate font-medium text-slate-700 sm:max-w-[65%] sm:shrink-0 dark:text-slate-200">
           {block.isActive ? "Working" : "Worked"} · {summary}
         </span>
 
@@ -1013,8 +1013,8 @@ export function TranscriptBlockView({
             </div>
           )}
           <div className="flex justify-end">
-            <div className="group flex max-w-[88%] flex-col items-end md:max-w-[78%]">
-              <div className="rounded-2xl rounded-br-sm border border-indigo-200/80 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-slate-900 shadow-2xs dark:border-indigo-400/25 dark:bg-indigo-500/20 dark:text-slate-100">
+            <div className="group flex max-w-[88%] min-w-0 flex-col items-end md:max-w-[78%]">
+              <div className="max-w-full rounded-2xl rounded-br-sm border border-indigo-200/80 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 shadow-2xs dark:border-indigo-400/25 dark:bg-indigo-500/20 dark:text-slate-100">
                 {block.text}
               </div>
               <MessageActionBar text={block.text} ts={block.ts} align="right" />

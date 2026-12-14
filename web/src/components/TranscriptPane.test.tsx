@@ -770,4 +770,92 @@ describe("TranscriptPane", () => {
       );
     });
   });
+
+  it("preserves an inherited initialComposerDraft across session switch and reports live edits via onComposerDraftChange", async () => {
+    const onFork1 = vi.fn().mockResolvedValue(undefined);
+    const onDraftChange = vi.fn();
+
+    const makeForkable = (id: string) =>
+      makeSession({
+        id,
+        lockState: "available",
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: true,
+          steerTurn: false,
+          approveInteraction: true,
+          interruptTurn: true,
+          forkSession: true,
+          renameSession: false,
+          configureSession: true,
+          createSession: true,
+        },
+      });
+
+    const baseProps = {
+      events: [],
+      pendingInteractions: [],
+      loading: false,
+      connectionState: "connected" as const,
+      globalConnectionState: "connected" as const,
+      podiumSettings: null,
+      onBackMobile: vi.fn(),
+      onForkSession: onFork1,
+      onComposerDraftChange: onDraftChange,
+      onRefreshSession: vi.fn(),
+      onSendMessage: vi.fn(),
+      onInterruptTurn: vi.fn(),
+      onRespondInteraction: vi.fn(),
+      onToggleAwayMode: vi.fn(),
+      onOpenRemoteApprovalModal: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <TranscriptPane {...baseProps} session={makeForkable("codex:s1")} />,
+    );
+
+    const textarea1 = screen.getByLabelText(
+      "Message input",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(textarea1, { target: { value: "Initial draft" } });
+    fireEvent.click(screen.getByTestId("fork-session-button"));
+    await waitFor(() => {
+      expect(onFork1).toHaveBeenCalledWith("codex:s1", "Initial draft");
+    });
+    // Edits made while fork is in flight continue streaming to parent via onComposerDraftChange.
+    fireEvent.change(textarea1, {
+      target: { value: "Initial draft + in-flight edit" },
+    });
+    expect(onDraftChange).toHaveBeenLastCalledWith(
+      "codex:s1",
+      "Initial draft + in-flight edit",
+    );
+
+    // Switch to the forked session carrying the draft into initialComposerDraft,
+    // then immediately click Fork again WITHOUT typing in the textarea.
+    const onFork2 = vi.fn().mockResolvedValue(undefined);
+    rerender(
+      <TranscriptPane
+        {...baseProps}
+        session={makeForkable("codex:s2")}
+        initialComposerDraft="Initial draft + in-flight edit"
+        onInitialComposerDraftConsumed={vi.fn()}
+        onForkSession={onFork2}
+      />,
+    );
+
+    const textarea2 = screen.getByLabelText(
+      "Message input",
+    ) as HTMLTextAreaElement;
+    expect(textarea2.value).toBe("Initial draft + in-flight edit");
+
+    fireEvent.click(screen.getByTestId("fork-session-button"));
+    await waitFor(() => {
+      expect(onFork2).toHaveBeenCalledWith(
+        "codex:s2",
+        "Initial draft + in-flight edit",
+      );
+    });
+  });
 });

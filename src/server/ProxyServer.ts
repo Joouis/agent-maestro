@@ -134,6 +134,8 @@ export interface ProxyServerOptions {
   >;
   /** Override keep-alive interval for Podium SSE streams (useful in tests). */
   podiumSseKeepAliveMs?: number;
+  /** Override write-drain stall timeout for Podium SSE streams (useful in tests). */
+  podiumSseStallTimeoutMs?: number;
 }
 
 function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
@@ -256,6 +258,7 @@ export class ProxyServer {
   private readonly awayDisconnectGraceMs: number;
   private readonly platformOverride?: NodeJS.Platform;
   private readonly podiumSseKeepAliveMs?: number;
+  private readonly podiumSseStallTimeoutMs?: number;
   private readonly serverInstanceId = randomUUID();
   private readonly endpointManager: EndpointManager;
   private readonly notificationManager: NotificationManager;
@@ -299,6 +302,7 @@ export class ProxyServer {
       options.awayDisconnectGraceMs ?? DEFAULT_AWAY_DISCONNECT_GRACE_MS;
     this.platformOverride = options.platform;
     this.podiumSseKeepAliveMs = options.podiumSseKeepAliveMs;
+    this.podiumSseStallTimeoutMs = options.podiumSseStallTimeoutMs;
     this.awayModePreference =
       this.context.globalState?.get<boolean>(
         PODIUM_AWAY_MODE_STATE_KEY,
@@ -1144,6 +1148,7 @@ export class ProxyServer {
       checkFederationAccess: (c) => this.checkFederationAccess(c),
       registerClientSseCloser: (close) => this.registerClientSseCloser(close),
       keepAliveMs: this.podiumSseKeepAliveMs,
+      sseStallTimeoutMs: this.podiumSseStallTimeoutMs,
       getWorkspaceFolders: () => this.getOpenLocalWorkspaceFolders(),
       getAllowOutsideWorkspaceAccess: () =>
         this.getAllowOutsideWorkspaceAccess(),

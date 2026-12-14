@@ -1828,4 +1828,121 @@ suite("NotificationManager & Podium Notifications API", () => {
     assert.strictEqual(recovered.subscription.preferences.muted, true);
     mgr.stop();
   });
+
+  test("POST /api/v1/notifications/subscriptions records forwarded HTTPS origin behind Dev Tunnel and preserves CORS Origin otherwise", async () => {
+    const secrets = createMockSecretStorage();
+    const adminSecret = "tunnel-origin-admin-0123456789";
+    await secrets.secrets.store("agent-maestro.adminApiKey", adminSecret);
+    const ctx = createMockContext(tmpDir, secrets);
+    const { hub } = createControllableHub();
+    const proxy = new ProxyServer(34014, ctx, {
+      sessionHub: hub,
+      notificationManagerOptions: { storageDir: tmpDir },
+    });
+    await proxy.restoreApiKeys();
+    await proxy.getNotificationManager().start(hub);
+    const app = (proxy as unknown as { app: { request: typeof fetch } }).app;
+
+    try {
+      const client1 = createClientKeys();
+      const tunnelRes = await app.request(
+        "http://localhost:34014/api/v1/notifications/subscriptions",
+        {
+          method: "POST",
+          headers: {
+            host: "localhost:34014",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "ms902300-34014.usw2.devtunnels.ms",
+            "sec-fetch-site": "same-origin",
+            origin: "http://localhost:34014",
+            authorization: `Bearer ${adminSecret}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            endpoint: "https://fcm.googleapis.com/fcm/send/tunnel-origin-1",
+            keys: { p256dh: client1.p256dh, auth: client1.authB64 },
+            label: "Tunnel Phone",
+          }),
+        },
+      );
+      assert.strictEqual(tunnelRes.status, 201);
+      const tunnelSub = (await tunnelRes.json()) as {
+        registeredOrigin?: string;
+      };
+      assert.strictEqual(
+        tunnelSub.registeredOrigin,
+        "https://ms902300-34014.usw2.devtunnels.ms",
+      );
+
+      // Direct loopback request without Dev Tunnel rewrite keeps exact browser Origin
+      const client2 = createClientKeys();
+      const directRes = await app.request(
+        "http://127.0.0.1:34014/api/v1/notifications/subscriptions",
+        {
+          method: "POST",
+          headers: {
+            host: "127.0.0.1:34014",
+            origin: "http://127.0.0.1:34014",
+            authorization: `Bearer ${adminSecret}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            endpoint: "https://fcm.googleapis.com/fcm/send/direct-origin-1",
+            keys: { p256dh: client2.p256dh, auth: client2.authB64 },
+            label: "Local Desktop",
+          }),
+        },
+      );
+      assert.strictEqual(directRes.status, 201);
+      const directSub = (await directRes.json()) as {
+        registeredOrigin?: string;
+      };
+      assert.strictEqual(directSub.registeredOrigin, "http://127.0.0.1:34014");
+
+      // CORS-allowlisted cross-origin frontend (distinct from API host) preserves browser Origin
+      const config = vscode.workspace.getConfiguration("agent-maestro");
+      const prevCorsGlobal = config.inspect<string[]>(
+        "proxyServerCorsOrigins",
+      )?.globalValue;
+      await config.update(
+        "proxyServerCorsOrigins",
+        ["http://localhost:5173"],
+        vscode.ConfigurationTarget.Global,
+      );
+      try {
+        const client3 = createClientKeys();
+        const corsRes = await app.request(
+          "http://127.0.0.1:34014/api/v1/notifications/subscriptions",
+          {
+            method: "POST",
+            headers: {
+              host: "127.0.0.1:34014",
+              origin: "http://localhost:5173",
+              authorization: `Bearer ${adminSecret}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              endpoint: "https://fcm.googleapis.com/fcm/send/cors-origin-1",
+              keys: { p256dh: client3.p256dh, auth: client3.authB64 },
+              label: "Vite Dev Frontend",
+            }),
+          },
+        );
+        assert.strictEqual(corsRes.status, 201);
+        const corsSub = (await corsRes.json()) as {
+          registeredOrigin?: string;
+        };
+        assert.strictEqual(corsSub.registeredOrigin, "http://localhost:5173");
+      } finally {
+        await config.update(
+          "proxyServerCorsOrigins",
+          prevCorsGlobal,
+          vscode.ConfigurationTarget.Global,
+        );
+      }
+    } finally {
+      proxy.getNotificationManager().stop();
+      hub.dispose();
+    }
+  });
 });

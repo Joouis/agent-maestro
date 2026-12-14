@@ -325,6 +325,10 @@ export function App() {
   >(new Map());
   const createdSessionIdsRef = useRef<Set<string>>(new Set());
   const forkingSessionIdRef = useRef<string | null>(null);
+  const activeComposerDraftRef = useRef<{
+    sessionId: string;
+    text: string;
+  } | null>(null);
   const pendingForkRef = useRef<{
     sourceSessionId: string;
     navEpoch: number;
@@ -2334,6 +2338,7 @@ export function App() {
     endpointSessionsSyncVersionRef.current.clear();
     remoteAgentsEpochRef.current = {};
     forkingSessionIdRef.current = null;
+    activeComposerDraftRef.current = null;
     pendingForkRef.current = null;
     // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
     try {
@@ -2520,12 +2525,18 @@ export function App() {
           draftNavEpochRef.current === navEpoch &&
           selectedSessionIdRef.current === sourceSessionId
         ) {
+          // Prefer the latest live draft edited on the source session while the
+          // fork RPC was in flight; fall back to the draft captured at click time.
+          const liveDraft =
+            activeComposerDraftRef.current?.sessionId === sourceSessionId
+              ? activeComposerDraftRef.current.text
+              : carryDraft;
           setIsCreatingChat(false);
           setOptimisticUserMessage(null);
           setRestoredDraft(null);
           setPendingComposerDraft(
-            carryDraft && carryDraft.trim().length > 0
-              ? { sessionId: forked.id, text: carryDraft }
+            liveDraft && liveDraft.trim().length > 0
+              ? { sessionId: forked.id, text: liveDraft }
               : null,
           );
           selectedSessionIdRef.current = forked.id;
@@ -3076,6 +3087,9 @@ export function App() {
               }
               forkDisabled={forkingSessionId !== null}
               onForkSession={handleForkSession}
+              onComposerDraftChange={(sessionId, draft) => {
+                activeComposerDraftRef.current = { sessionId, text: draft };
+              }}
               onSelectSession={handleSelectSession}
               initialComposerDraft={
                 pendingComposerDraft?.sessionId === selectedSessionId

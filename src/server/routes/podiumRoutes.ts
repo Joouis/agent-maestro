@@ -39,6 +39,8 @@ import {
   EndpointOperationError,
   MAX_UNIFIED_SESSIONS,
 } from "../endpoints/endpointManager";
+import type { PeerSseStreamControls } from "../endpoints/safePeerTransport";
+import { getEffectiveBrowserOrigin } from "../middleware/originMiddleware";
 import {
   type NotificationManager,
   NotificationOperationError,
@@ -90,6 +92,11 @@ import {
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
 const MAX_RECENT_WORKSPACES = 20;
 const MAX_SSE_QUEUED_BYTES = 4 * 1024 * 1024;
+const SSE_BACKPRESSURE_HIGH_WATER_BYTES = Math.floor(MAX_SSE_QUEUED_BYTES / 2);
+const SSE_BACKPRESSURE_LOW_WATER_BYTES = Math.floor(MAX_SSE_QUEUED_BYTES / 4);
+const SSE_WRITE_SLICE_BYTES = 256 * 1024;
+const SSE_STALL_TIMEOUT_MS = 60_000;
+const MAX_LOCAL_LIVE_BUFFER_BYTES = 4 * 1024 * 1024;
 const MAX_GLOBAL_SSE_QUEUED_BYTES = 32 * 1024 * 1024;
 
 interface ActiveSseTracker {
@@ -159,6 +166,8 @@ export interface PodiumRoutesOptions {
   /** Registers an active SSE stream closer so ProxyServer can close streams on API key changes. */
   registerClientSseCloser?: (close: () => void) => () => void;
   keepAliveMs?: number;
+  /** Optional no-progress write stall timeout override (ms) for deterministic tests. */
+  sseStallTimeoutMs?: number;
   /** Returns currently open local (`file://`) VS Code workspace folders. */
   getWorkspaceFolders?: () => PodiumWorkspaceFolder[];
   /** Mirrors `agent-maestro.allowOutsideWorkspaceAccess` (defaults to `false`). */
@@ -1245,6 +1254,7 @@ export function registerPodiumRoutes(
 ): void {
   const {
     keepAliveMs = PODIUM_SSE_KEEPALIVE_MS,
+    sseStallTimeoutMs = SSE_STALL_TIMEOUT_MS,
     settingsController,
     endpointManager,
     notificationManager,
@@ -1845,7 +1855,7 @@ export function registerPodiumRoutes(
           keys: body.keys,
           label: body.label,
           preferences: body.preferences,
-          originHeader: c.req.header("origin"),
+          originHeader: getEffectiveBrowserOrigin(c),
         },
         admittedAuthGen,
       );
@@ -2876,6 +2886,9 @@ export function registerPodiumRoutes(
         let keepAliveTimer: NodeJS.Timeout | undefined;
         let offDispose: (() => void) | undefined;
         let unregisterClientCloser: (() => void) | undefined;
+        let upstreamControls: PeerSseStreamControls | undefined;
+        let upstreamPaused = false;
+        let stallTimer: NodeJS.Timeout | undefined;
         const streamAbort = new AbortController();
 
         const outgoing = getNodeOutgoingResponse(c);
@@ -2890,12 +2903,60 @@ export function registerPodiumRoutes(
           },
         };
 
+        const clearStallTimer = () => {
+          if (stallTimer) {
+            clearTimeout(stallTimer);
+            stallTimer = undefined;
+          }
+        };
+
+        const armStallTimer = () => {
+          clearStallTimer();
+          if (closed || queuedBytes <= 0 || sseStallTimeoutMs <= 0) {
+            return;
+          }
+          stallTimer = setTimeout(() => {
+            if (closed || queuedBytes <= 0) {
+              return;
+            }
+            logger.warn(
+              `Closing stalled remote session SSE client for ${id} after write drain timeout`,
+            );
+            evicted = true;
+            done();
+            outgoing?.destroy?.();
+            void sseStream.close().catch(() => undefined);
+          }, sseStallTimeoutMs);
+          stallTimer.unref?.();
+        };
+
+        const pauseUpstream = () => {
+          if (closed || upstreamPaused || !upstreamControls) {
+            return;
+          }
+          upstreamPaused = true;
+          upstreamControls.pause();
+        };
+
+        const resumeUpstream = () => {
+          if (!upstreamPaused) {
+            return;
+          }
+          upstreamPaused = false;
+          if (!closed) {
+            upstreamControls?.resume();
+          }
+        };
+
         const done = () => {
           if (closed) {
             return;
           }
           closed = true;
           queuedBytes = 0;
+          upstreamPaused = false;
+          upstreamControls = undefined;
+          clearStallTimer();
           activeSseTrackers.delete(tracker);
           if (keepAliveTimer) {
             clearInterval(keepAliveTimer);
@@ -2926,10 +2987,17 @@ export function registerPodiumRoutes(
             void sseStream.close().catch(() => undefined);
             return;
           }
+          const wasIdle = queuedBytes === 0;
           queuedBytes += chunkBytes;
           enforceGlobalSseMemoryBudget();
           if (closed) {
             return;
+          }
+          if (wasIdle) {
+            armStallTimer();
+          }
+          if (queuedBytes >= SSE_BACKPRESSURE_HIGH_WATER_BYTES) {
+            pauseUpstream();
           }
           writeChain = writeChain
             .then(async () => {
@@ -2938,7 +3006,21 @@ export function registerPodiumRoutes(
                 return;
               }
               await sseStream.write(chunk);
+              if (closed) {
+                return;
+              }
               queuedBytes = Math.max(0, queuedBytes - chunkBytes);
+              if (queuedBytes === 0) {
+                clearStallTimer();
+              } else {
+                armStallTimer();
+              }
+              if (
+                upstreamPaused &&
+                queuedBytes <= SSE_BACKPRESSURE_LOW_WATER_BYTES
+              ) {
+                resumeUpstream();
+              }
               if (sseStream.aborted) {
                 done();
               }
@@ -2964,7 +3046,9 @@ export function registerPodiumRoutes(
           c.req.raw.signal.addEventListener("abort", done, { once: true });
 
           keepAliveTimer = setInterval(() => {
-            enqueue(": keep-alive\n\n");
+            if (queuedBytes === 0) {
+              enqueue(": keep-alive\n\n");
+            }
           }, keepAliveMs);
           keepAliveTimer.unref();
 
@@ -2975,12 +3059,19 @@ export function registerPodiumRoutes(
             remoteSessionId: target.remoteSessionId,
             afterSeq,
             signal: streamAbort.signal,
+            onOpen: (controls) => {
+              upstreamControls = controls;
+              upstreamPaused = false;
+              if (queuedBytes >= SSE_BACKPRESSURE_HIGH_WATER_BYTES) {
+                pauseUpstream();
+              }
+            },
             emitFrame: (eventName, data, frameId) => {
               enqueue(formatSseFrame(eventName, data, frameId));
             },
           });
 
-          if (!evicted) {
+          if (!evicted && !closed) {
             await writeChain;
           }
         } finally {
@@ -3013,20 +3104,40 @@ export function registerPodiumRoutes(
     return stream(c, async (sseStream) => {
       let closed = false;
       let queuedBytes = 0;
+      let liveBufferBytes = 0;
+      let retainedFrameBytes = 0;
+      let snapshotPhase = true;
+      let snapshotOverflowed = false;
+      let snapshotHeadSeq = afterSeq;
+      let sawReset = false;
       let highestSentSeq = afterSeq;
       let buffering = true;
-      const liveBuffer: SessionStreamEvent[] = [];
+      const liveBuffer: Array<{ item: SessionStreamEvent; bytes: number }> = [];
       let writeChain: Promise<void> = Promise.resolve();
       let unsubscribeSession: (() => void) | undefined;
       let unregisterClientCloser: (() => void) | undefined;
       let keepAliveTimer: NodeJS.Timeout | undefined;
+      let stallTimer: NodeJS.Timeout | undefined;
       let offDispose: (() => void) | undefined;
       let resolveFinish: (() => void) | undefined;
 
       const outgoing = getNodeOutgoingResponse(c);
       let evicted = false;
+      const evictClient = (reason: string) => {
+        if (closed) {
+          return;
+        }
+        logger.warn(
+          `Closing stalled session SSE client for ${localId} ${reason}`,
+        );
+        evicted = true;
+        done();
+        outgoing?.destroy?.();
+        void sseStream.close().catch(() => undefined);
+      };
       const tracker: ActiveSseTracker = {
-        getQueuedBytes: () => queuedBytes,
+        getQueuedBytes: () =>
+          queuedBytes + liveBufferBytes + retainedFrameBytes,
         close: () => {
           evicted = true;
           done();
@@ -3035,12 +3146,37 @@ export function registerPodiumRoutes(
         },
       };
 
+      const clearStallTimer = () => {
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = undefined;
+        }
+      };
+
+      const armStallTimer = () => {
+        clearStallTimer();
+        if (closed || queuedBytes <= 0 || sseStallTimeoutMs <= 0) {
+          return;
+        }
+        stallTimer = setTimeout(() => {
+          if (closed || queuedBytes <= 0) {
+            return;
+          }
+          evictClient("after write drain timeout");
+        }, sseStallTimeoutMs);
+        stallTimer.unref?.();
+      };
+
       const done = () => {
         if (closed) {
           return;
         }
         closed = true;
         queuedBytes = 0;
+        liveBufferBytes = 0;
+        retainedFrameBytes = 0;
+        liveBuffer.length = 0;
+        clearStallTimer();
         activeSseTrackers.delete(tracker);
         if (keepAliveTimer) {
           clearInterval(keepAliveTimer);
@@ -3068,19 +3204,17 @@ export function registerPodiumRoutes(
         }
         const chunkBytes = Buffer.byteLength(chunk, "utf8");
         if (queuedBytes + chunkBytes > MAX_SSE_QUEUED_BYTES) {
-          logger.warn(
-            `Closing stalled session SSE client for ${localId} after exceeding queued byte limit`,
-          );
-          evicted = true;
-          done();
-          outgoing?.destroy?.();
-          void sseStream.close().catch(() => undefined);
+          evictClient("after exceeding queued byte limit");
           return;
         }
+        const wasIdle = queuedBytes === 0;
         queuedBytes += chunkBytes;
         enforceGlobalSseMemoryBudget();
         if (closed) {
           return;
+        }
+        if (wasIdle) {
+          armStallTimer();
         }
         writeChain = writeChain
           .then(async () => {
@@ -3089,7 +3223,15 @@ export function registerPodiumRoutes(
               return;
             }
             await sseStream.write(chunk);
+            if (closed) {
+              return;
+            }
             queuedBytes = Math.max(0, queuedBytes - chunkBytes);
+            if (queuedBytes === 0) {
+              clearStallTimer();
+            } else {
+              armStallTimer();
+            }
             if (sseStream.aborted) {
               done();
             }
@@ -3101,6 +3243,103 @@ export function registerPodiumRoutes(
             );
             done();
           });
+      };
+
+      // Write replay chunks with cooperative backpressure so large sessions (>4 MiB)
+      // and oversized single frames (>4 MiB) flush to the socket in bounded slices
+      // instead of overflowing `MAX_SSE_QUEUED_BYTES` synchronously.
+      const writeChunkWithBackpressure = async (
+        chunk: string,
+      ): Promise<boolean> => {
+        if (closed || sseStream.aborted) {
+          done();
+          return false;
+        }
+        const totalBytes = Buffer.byteLength(chunk, "utf8");
+        const flushPendingWrites = async (): Promise<boolean> => {
+          if (queuedBytes <= 0) {
+            return !closed;
+          }
+          await Promise.race([writeChain, finishPromise]);
+          if (closed || sseStream.aborted) {
+            done();
+            return false;
+          }
+          return true;
+        };
+
+        if (totalBytes <= SSE_BACKPRESSURE_HIGH_WATER_BYTES) {
+          if (
+            queuedBytes > 0 &&
+            queuedBytes + totalBytes > SSE_BACKPRESSURE_HIGH_WATER_BYTES
+          ) {
+            if (!(await flushPendingWrites())) {
+              return false;
+            }
+          }
+          enqueue(chunk);
+          return !closed;
+        }
+
+        // Oversized single SSE frame: slice the UTF-16 string incrementally so
+        // only one ~256 KiB slice is UTF-8 encoded in flight at a time (avoiding
+        // full-frame Buffer copies per reader) while never splitting surrogate pairs.
+        // Because each UTF-16 code unit encodes to at most 3 UTF-8 bytes (and a
+        // surrogate pair to 4 bytes), stepping by `floor(SSE_WRITE_SLICE_BYTES / 3)`
+        // guarantees every slice stays <= `SSE_WRITE_SLICE_BYTES`.
+        const maxCodeUnitsPerSlice = Math.max(
+          2,
+          Math.floor(SSE_WRITE_SLICE_BYTES / 3),
+        );
+        // Account for the un-enqueued remainder of this oversized frame string
+        // inside the global SSE memory tracker while awaiting slice writes.
+        retainedFrameBytes = totalBytes;
+        enforceGlobalSseMemoryBudget();
+        if (closed) {
+          retainedFrameBytes = 0;
+          return false;
+        }
+        let offset = 0;
+        try {
+          while (offset < chunk.length) {
+            let end = Math.min(chunk.length, offset + maxCodeUnitsPerSlice);
+            if (end < chunk.length) {
+              const lastCode = chunk.charCodeAt(end - 1);
+              // Keep UTF-16 high/low surrogate pair together.
+              if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+                end =
+                  end > offset + 1 ? end - 1 : Math.min(chunk.length, end + 1);
+              }
+            }
+            const slice = chunk.slice(offset, end);
+            offset = end;
+            const sliceBytes = Buffer.byteLength(slice, "utf8");
+            if (
+              queuedBytes > 0 &&
+              queuedBytes + sliceBytes > SSE_BACKPRESSURE_HIGH_WATER_BYTES
+            ) {
+              if (!(await flushPendingWrites())) {
+                return false;
+              }
+            }
+            retainedFrameBytes = Math.max(0, retainedFrameBytes - sliceBytes);
+            enqueue(slice);
+            if (closed) {
+              return false;
+            }
+          }
+        } finally {
+          retainedFrameBytes = 0;
+        }
+        return !closed;
+      };
+
+      const estimateStreamItemBytes = (item: SessionStreamEvent): number => {
+        try {
+          return Buffer.byteLength(JSON.stringify(item), "utf8") + 64;
+        } catch {
+          return 256;
+        }
       };
 
       const emitStreamEvent = (item: SessionStreamEvent) => {
@@ -3134,11 +3373,86 @@ export function registerPodiumRoutes(
       try {
         activeSseTrackers.add(tracker);
         unregisterClientCloser = registerClientSseCloser?.(done);
+        // Drop buffered `kind: "event"` items up to `seqCutoff` that sit BEFORE
+        // the first buffered `reset` (post-reset events use a new sequence space
+        // starting at 1 and must not be pruned against pre-reset cursors).
+        const pruneBufferedEventsUpTo = (seqCutoff: number): void => {
+          let writeIdx = 0;
+          let hitReset = false;
+          for (let readIdx = 0; readIdx < liveBuffer.length; readIdx++) {
+            const entry = liveBuffer[readIdx];
+            if (!hitReset && entry.item.kind === "reset") {
+              hitReset = true;
+            }
+            if (
+              !hitReset &&
+              entry.item.kind === "event" &&
+              entry.item.event.seq <= seqCutoff
+            ) {
+              liveBufferBytes = Math.max(0, liveBufferBytes - entry.bytes);
+              continue;
+            }
+            liveBuffer[writeIdx++] = entry;
+          }
+          liveBuffer.length = writeIdx;
+        };
+
         // Subscribe before reading the snapshot so live appends during the async
         // snapshot read are buffered and replayed in order without gaps.
+        // Cold drivers (`watchSession`) may emit existing >4 MiB history through
+        // `onEvent` while `hub.getEvents()` is pending (or still winding down);
+        // during `snapshotPhase`, drop recoverable `kind: "event"` entries rather
+        // than evicting the reader, then prune duplicates covered by the snapshot
+        // and run catch-up after `replay_complete` (or after a buffered `reset`).
         unsubscribeSession = hub.subscribeSession(localId, (item) => {
+          if (closed) {
+            return;
+          }
           if (buffering) {
-            liveBuffer.push(item);
+            if (item.kind === "reset") {
+              sawReset = true;
+            } else if (
+              !snapshotPhase &&
+              !sawReset &&
+              item.kind === "event" &&
+              item.event.seq <= snapshotHeadSeq
+            ) {
+              // Ignore trailing cold-driver history duplicates already covered
+              // by `initialEvents` so they never consume `liveBufferBytes`.
+              return;
+            }
+            const bytes = estimateStreamItemBytes(item);
+            if (snapshotPhase) {
+              if (
+                item.kind === "event" &&
+                bytes > MAX_LOCAL_LIVE_BUFFER_BYTES
+              ) {
+                snapshotOverflowed = true;
+                return;
+              }
+              while (liveBufferBytes + bytes > MAX_LOCAL_LIVE_BUFFER_BYTES) {
+                const dropIdx = liveBuffer.findIndex(
+                  (entry) => entry.item.kind === "event",
+                );
+                if (dropIdx === -1) {
+                  if (item.kind === "event") {
+                    snapshotOverflowed = true;
+                    return;
+                  }
+                  break;
+                }
+                const [dropped] = liveBuffer.splice(dropIdx, 1);
+                liveBufferBytes = Math.max(0, liveBufferBytes - dropped.bytes);
+                snapshotOverflowed = true;
+              }
+            }
+            if (liveBufferBytes + bytes > MAX_LOCAL_LIVE_BUFFER_BYTES) {
+              evictClient("after exceeding live replay buffer limit");
+              return;
+            }
+            liveBuffer.push({ item, bytes });
+            liveBufferBytes += bytes;
+            enforceGlobalSseMemoryBudget();
           } else {
             emitStreamEvent(item);
           }
@@ -3155,7 +3469,9 @@ export function registerPodiumRoutes(
         c.req.raw.signal.addEventListener("abort", done, { once: true });
 
         keepAliveTimer = setInterval(() => {
-          enqueue(": keep-alive\n\n");
+          if (queuedBytes === 0) {
+            enqueue(": keep-alive\n\n");
+          }
         }, keepAliveMs);
         keepAliveTimer.unref();
 
@@ -3170,14 +3486,36 @@ export function registerPodiumRoutes(
 
         const initialEvents = (await hub.getEvents(localId, afterSeq)) ?? [];
         for (const ev of initialEvents) {
-          if (closed) {
-            break;
-          }
-          if (ev.seq > highestSentSeq) {
-            highestSentSeq = ev.seq;
-            enqueue(formatSseFrame("event", ev, ev.seq));
+          if (ev.seq > snapshotHeadSeq) {
+            snapshotHeadSeq = ev.seq;
           }
         }
+        // Release buffered history duplicates already covered by `initialEvents`
+        // before leaving `snapshotPhase` so genuine live events arriving during
+        // async replay have the full `MAX_LOCAL_LIVE_BUFFER_BYTES` headroom.
+        pruneBufferedEventsUpTo(snapshotHeadSeq);
+        snapshotPhase = false;
+
+        const replayEvents = async (
+          events: typeof initialEvents,
+        ): Promise<void> => {
+          for (const ev of events) {
+            if (closed) {
+              break;
+            }
+            if (ev.seq > highestSentSeq) {
+              highestSentSeq = ev.seq;
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("event", ev, ev.seq),
+                ))
+              ) {
+                break;
+              }
+            }
+          }
+        };
+        await replayEvents(initialEvents);
 
         // Replay any currently pending interactions without advancing `highestSentSeq`.
         const initialPending = hub.getPendingInteractions(localId);
@@ -3187,11 +3525,17 @@ export function registerPodiumRoutes(
             break;
           }
           replayedPendingIds.add(interaction.requestId);
-          enqueue(formatSseFrame("interaction_request", interaction));
+          if (
+            !(await writeChunkWithBackpressure(
+              formatSseFrame("interaction_request", interaction),
+            ))
+          ) {
+            break;
+          }
         }
 
         if (!closed) {
-          enqueue(
+          await writeChunkWithBackpressure(
             formatSseFrame("replay_complete", {
               sessionId: localId,
               headSeq: highestSentSeq,
@@ -3199,23 +3543,83 @@ export function registerPodiumRoutes(
           );
         }
 
-        buffering = false;
-        for (const buffered of liveBuffer) {
-          if (closed) {
-            break;
-          }
+        // If `snapshotPhase` overflowed and no `reset` is pending in `liveBuffer`,
+        // catch up any live events newer than the snapshot head AFTER emitting
+        // `replay_complete` so live `turn_status` transitions preserve the client's
+        // post-replay boundary. If a `reset` is queued, catch-up runs from seq 0
+        // right after the `reset` frame is emitted in the drain loop below.
+        if (
+          snapshotOverflowed &&
+          !closed &&
+          !liveBuffer.some((entry) => entry.item.kind === "reset")
+        ) {
+          const catchupEvents =
+            (await hub.getEvents(localId, highestSentSeq)) ?? [];
+          await replayEvents(catchupEvents);
+          pruneBufferedEventsUpTo(highestSentSeq);
+        }
+
+        // Keep `buffering = true` across every async drain step so newly arriving
+        // live events stay strictly ordered behind buffered events; flip to false
+        // synchronously only once `liveBuffer` is completely empty.
+        while (!closed && liveBuffer.length > 0) {
+          const entry = liveBuffer.shift()!;
+          liveBufferBytes = Math.max(0, liveBufferBytes - entry.bytes);
+          const buffered = entry.item;
           if (
             buffered.kind === "interaction_request" &&
             replayedPendingIds.has(buffered.interaction.requestId)
           ) {
             continue;
           }
-          emitStreamEvent(buffered);
+          if (buffered.kind === "reset") {
+            highestSentSeq = 0;
+            if (
+              !(await writeChunkWithBackpressure(
+                formatSseFrame("reset", { sessionId: localId }),
+              ))
+            ) {
+              break;
+            }
+            if (snapshotOverflowed && !closed) {
+              const postResetEvents = (await hub.getEvents(localId, 0)) ?? [];
+              await replayEvents(postResetEvents);
+              pruneBufferedEventsUpTo(highestSentSeq);
+            }
+          } else if (buffered.kind === "interaction_request") {
+            if (
+              !(await writeChunkWithBackpressure(
+                formatSseFrame("interaction_request", buffered.interaction),
+              ))
+            ) {
+              break;
+            }
+          } else if (buffered.kind === "interaction_resolved") {
+            if (
+              !(await writeChunkWithBackpressure(
+                formatSseFrame("interaction_resolved", buffered.resolution),
+              ))
+            ) {
+              break;
+            }
+          } else {
+            if (buffered.event.seq <= highestSentSeq) {
+              continue;
+            }
+            highestSentSeq = buffered.event.seq;
+            if (
+              !(await writeChunkWithBackpressure(
+                formatSseFrame("event", buffered.event, buffered.event.seq),
+              ))
+            ) {
+              break;
+            }
+          }
         }
-        liveBuffer.length = 0;
+        buffering = false;
 
         await finishPromise;
-        if (!evicted) {
+        if (!evicted && !closed) {
           await writeChain;
         }
       } finally {

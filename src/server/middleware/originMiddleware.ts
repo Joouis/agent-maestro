@@ -6,7 +6,21 @@ import { logger } from "../../utils/logger";
 import { type ApiKeys, readAdminCredentials } from "./authMiddleware";
 
 export function isOriginAllowed(origin: string, allowlist: string[]): boolean {
-  return allowlist.includes("*") || allowlist.includes(origin);
+  if (allowlist.includes("*")) {
+    return true;
+  }
+  if (allowlist.includes(origin)) {
+    return true;
+  }
+  const canonical = parseCanonicalOriginUrl(origin)?.origin;
+  if (!canonical) {
+    return false;
+  }
+  return allowlist.some(
+    (entry) =>
+      entry === canonical ||
+      parseCanonicalOriginUrl(entry)?.origin === canonical,
+  );
 }
 
 function normalizeHeaderValue(value: string | undefined): string | undefined {
@@ -18,68 +32,110 @@ function normalizeHeaderValue(value: string | undefined): string | undefined {
 }
 
 /**
- * Computes the effective origin of the incoming request, honoring reverse-proxy
- * headers (`X-Forwarded-Proto`, `X-Forwarded-Host`) used by VS Code Dev Tunnels
- * and falling back to the request URL scheme and `Host` header.
+ * Parses and canonicalizes an authority-only `http:` / `https:` origin string,
+ * rejecting userinfo, paths, query strings, fragments, or malformed host headers.
+ * Strips an explicit default port (`:80` for `http:`, `:443` for `https:`) so
+ * reverse-proxy headers like `X-Forwarded-Host: foo.devtunnels.ms:443` match
+ * canonical browser `Origin` (`https://foo.devtunnels.ms`).
  */
-export function getRequestOrigin(c: Context): string | undefined {
-  let urlProto: string | undefined;
-  let urlHost: string | undefined;
-  try {
-    const parsed = new URL(c.req.url);
-    urlProto = parsed.protocol.replace(/:$/, "");
-    urlHost = parsed.host;
-  } catch {
-    // Fall back to headers below.
+function parseCanonicalOriginUrl(urlStr: string): URL | null {
+  const lower = urlStr.toLowerCase();
+  const schemeSep = lower.indexOf("://");
+  if (schemeSep === -1) {
+    return null;
+  }
+  const scheme = lower.slice(0, schemeSep);
+  if (scheme !== "http" && scheme !== "https") {
+    return null;
+  }
+  const authority = lower.slice(schemeSep + 3);
+  if (
+    !authority ||
+    authority.includes("/") ||
+    authority.includes("?") ||
+    authority.includes("#") ||
+    authority.includes("@") ||
+    /\s/.test(authority)
+  ) {
+    return null;
   }
 
-  const proto =
-    normalizeHeaderValue(c.req.header("x-forwarded-proto")) ?? urlProto;
-  const host =
-    normalizeHeaderValue(c.req.header("x-forwarded-host")) ??
-    normalizeHeaderValue(c.req.header("host")) ??
-    urlHost;
+  let parsed: URL;
+  try {
+    parsed = new URL(lower);
+  } catch {
+    return null;
+  }
 
+  if (
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/" ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return null;
+  }
+
+  const defaultPort = parsed.protocol === "https:" ? ":443" : ":80";
+  const expectedWithoutDefault = parsed.origin.toLowerCase();
+  const expectedWithDefault =
+    parsed.port === "" ? `${expectedWithoutDefault}${defaultPort}` : null;
+  if (lower !== expectedWithoutDefault && lower !== expectedWithDefault) {
+    return null;
+  }
+  return parsed;
+}
+
+/**
+ * Computes the effective canonical origin of the incoming request, honoring
+ * reverse-proxy headers (`X-Forwarded-Proto`, `X-Forwarded-Host`) used by
+ * VS Code Dev Tunnels and falling back to the request URL scheme and `Host`.
+ */
+export function getRequestOrigin(c: Context): string | undefined {
+  const { proto, rawHost, forwardedHost } = getRequestHostParts(c);
+  const host = forwardedHost ?? rawHost;
   if (!proto || !host) {
     return undefined;
   }
-  return `${proto.toLowerCase()}://${host.toLowerCase()}`;
+  return parseCanonicalOriginUrl(`${proto}://${host}`)?.origin;
 }
 
-function isTrustedSameOriginUrl(urlStr: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlStr);
-  } catch {
+function isLoopbackOriginUrl(urlStr: string): boolean {
+  const parsed = parseCanonicalOriginUrl(urlStr);
+  if (!parsed) {
     return false;
   }
 
-  const protocol = parsed.protocol;
   const hostname = parsed.hostname.toLowerCase();
+  return (
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]" ||
+    hostname === "::1"
+  );
+}
 
-  if (
-    (protocol === "http:" || protocol === "https:") &&
-    (hostname === "localhost" ||
-      hostname.endsWith(".localhost") ||
-      hostname === "127.0.0.1" ||
-      hostname === "[::1]" ||
-      hostname === "::1")
-  ) {
-    return true;
+function isTrustedTunnelOriginUrl(urlStr: string): boolean {
+  const parsed = parseCanonicalOriginUrl(urlStr);
+  if (!parsed) {
+    return false;
   }
 
+  const hostname = parsed.hostname.toLowerCase();
   // VS Code Dev Tunnels / GitHub Codespaces reverse proxies always use HTTPS.
-  if (
-    protocol === "https:" &&
+  return (
+    parsed.protocol === "https:" &&
     ((hostname.endsWith(".devtunnels.ms") &&
       hostname.length > ".devtunnels.ms".length) ||
       (hostname.endsWith(".github.dev") &&
         hostname.length > ".github.dev".length))
-  ) {
-    return true;
-  }
+  );
+}
 
-  return false;
+function isTrustedSameOriginUrl(urlStr: string): boolean {
+  return isLoopbackOriginUrl(urlStr) || isTrustedTunnelOriginUrl(urlStr);
 }
 
 function isHostGuardedPath(reqPath: string): boolean {
@@ -220,15 +276,75 @@ function evaluateNonBrowserAdminHostAccess(
   return "unauthorized";
 }
 
+/**
+ * Detects a same-origin browser request whose `Origin` header was rewritten by
+ * VS Code Dev Tunnels / Codespaces to the local loopback `Host` (`http://localhost:<port>`).
+ * Requires positive `Sec-Fetch-Site: same-origin` (or `none`) so a cross-site page
+ * running on a remote machine's own `localhost:<port>` cannot exploit the rewrite.
+ */
+export function isRewrittenTunnelSameOrigin(
+  origin: string,
+  c: Context,
+): boolean {
+  const { urlProto, proto, rawHost, forwardedHost } = getRequestHostParts(c);
+  if (!forwardedHost || proto !== "https" || !urlProto || !rawHost) {
+    return false;
+  }
+
+  const secFetchSite = normalizeHeaderValue(
+    c.req.header("sec-fetch-site"),
+  )?.toLowerCase();
+  if (secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+
+  const forwardedOrigin = `${proto}://${forwardedHost}`;
+  const localHostOrigin = `${urlProto.toLowerCase()}://${rawHost}`;
+  const canonicalLocal = parseCanonicalOriginUrl(localHostOrigin)?.origin;
+  const canonicalOrigin = parseCanonicalOriginUrl(origin)?.origin;
+  return (
+    canonicalLocal !== undefined &&
+    canonicalOrigin === canonicalLocal &&
+    isTrustedTunnelOriginUrl(forwardedOrigin) &&
+    isLoopbackOriginUrl(localHostOrigin)
+  );
+}
+
+/**
+ * Resolves the browser origin to persist with a Web Push enrollment:
+ * - For a verified Dev Tunnel rewritten same-origin request, uses the public
+ *   forwarded HTTPS origin (`https://*.devtunnels.ms`) matching `window.location.origin`.
+ * - Otherwise preserves the accepted browser `Origin` header (supporting CORS-allowlisted
+ *   frontends and Vite dev proxy) and falls back to `getRequestOrigin(c)` only when absent.
+ */
+export function getEffectiveBrowserOrigin(c: Context): string | undefined {
+  const origin = normalizeHeaderValue(c.req.header("origin"));
+  if (origin && isRewrittenTunnelSameOrigin(origin, c)) {
+    return getRequestOrigin(c);
+  }
+  if (origin) {
+    return parseCanonicalOriginUrl(origin)?.origin ?? origin;
+  }
+  return getRequestOrigin(c);
+}
+
 export function isSameOrigin(origin: string, c: Context): boolean {
   const requestOrigin = getRequestOrigin(c);
   if (requestOrigin === undefined) {
     return false;
   }
-  const normalizedOrigin = origin.toLowerCase();
-  return (
-    normalizedOrigin === requestOrigin && isTrustedSameOriginUrl(requestOrigin)
-  );
+  const canonicalOrigin =
+    parseCanonicalOriginUrl(origin)?.origin ?? origin.toLowerCase();
+  if (
+    canonicalOrigin === requestOrigin &&
+    isTrustedSameOriginUrl(requestOrigin)
+  ) {
+    return true;
+  }
+
+  // VS Code Dev Tunnels forwards `X-Forwarded-Proto: https` + `X-Forwarded-Host: *.devtunnels.ms`
+  // while rewriting same-origin `Origin` to the local loopback `Host`.
+  return isRewrittenTunnelSameOrigin(canonicalOrigin, c);
 }
 
 /**

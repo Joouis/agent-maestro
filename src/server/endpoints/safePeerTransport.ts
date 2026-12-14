@@ -76,6 +76,11 @@ export interface ParsedSseFrame {
   data: string;
 }
 
+export interface PeerSseStreamControls {
+  pause: () => void;
+  resume: () => void;
+}
+
 export interface PeerSseRequestInput {
   baseUrl: string;
   path: string;
@@ -84,10 +89,13 @@ export interface PeerSseRequestInput {
   idleTimeoutMs: number;
   maxFrameBytes: number;
   signal?: AbortSignal;
-  onOpen?: (response: {
-    status: number;
-    headers: http.IncomingHttpHeaders;
-  }) => void;
+  onOpen?: (
+    response: {
+      status: number;
+      headers: http.IncomingHttpHeaders;
+    },
+    controls: PeerSseStreamControls,
+  ) => void;
   onFrame: (frame: ParsedSseFrame) => void;
 }
 
@@ -489,6 +497,7 @@ export async function safePeerSseRequest(
     let connectTimer: NodeJS.Timeout | undefined;
     let errorBodyTimer: NodeJS.Timeout | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
+    let pausedByConsumer = false;
 
     const cleanup = () => {
       if (connectTimer) {
@@ -528,11 +537,16 @@ export async function safePeerSseRequest(
       reject(err);
     };
 
-    const resetIdleTimer = () => {
+    const clearIdleTimer = () => {
       if (idleTimer) {
         clearTimeout(idleTimer);
+        idleTimer = undefined;
       }
-      if (input.idleTimeoutMs <= 0) {
+    };
+
+    const resetIdleTimer = () => {
+      clearIdleTimer();
+      if (pausedByConsumer || input.idleTimeoutMs <= 0) {
         return;
       }
       idleTimer = setTimeout(() => {
@@ -662,21 +676,15 @@ export async function safePeerSseRequest(
           return;
         }
 
-        try {
-          input.onOpen?.({ status, headers: incoming.headers });
-        } catch (err) {
-          fail(err instanceof Error ? err : new Error(String(err)));
-          return;
-        }
-
-        resetIdleTimer();
-
         let remainder = "";
         let remainderBytes = 0;
         let eventName = "message";
         let eventId: string | undefined;
         let dataLines: string[] = [];
         let frameBytes = 0;
+        let drainingRemainder = false;
+        let resumeScheduled = false;
+        let streamEndedWhilePaused = false;
 
         const dispatchEvent = () => {
           if (dataLines.length === 0) {
@@ -741,6 +749,78 @@ export async function safePeerSseRequest(
           }
         };
 
+        const drainBufferedLines = () => {
+          if (drainingRemainder || settled || pausedByConsumer) {
+            return;
+          }
+          drainingRemainder = true;
+          try {
+            let newlineIdx = remainder.indexOf("\n");
+            while (newlineIdx !== -1 && !settled && !pausedByConsumer) {
+              const line = remainder.slice(0, newlineIdx);
+              remainder = remainder.slice(newlineIdx + 1);
+              remainderBytes = Math.max(
+                0,
+                remainderBytes - (Buffer.byteLength(line, "utf8") + 1),
+              );
+              processLine(line);
+              newlineIdx = remainder.indexOf("\n");
+            }
+          } finally {
+            drainingRemainder = false;
+          }
+          if (!settled && !pausedByConsumer && streamEndedWhilePaused) {
+            fail(
+              new PeerTransportError(
+                "network_error",
+                "Peer SSE stream ended unexpectedly",
+                { afterDispatch: true },
+              ),
+            );
+          }
+        };
+
+        const controls: PeerSseStreamControls = {
+          pause: () => {
+            if (settled || pausedByConsumer) {
+              return;
+            }
+            pausedByConsumer = true;
+            clearIdleTimer();
+            incoming.pause();
+          },
+          resume: () => {
+            if (settled || !pausedByConsumer) {
+              return;
+            }
+            pausedByConsumer = false;
+            resetIdleTimer();
+            if (resumeScheduled) {
+              return;
+            }
+            resumeScheduled = true;
+            queueMicrotask(() => {
+              resumeScheduled = false;
+              if (settled || pausedByConsumer) {
+                return;
+              }
+              drainBufferedLines();
+              if (!settled && !pausedByConsumer) {
+                incoming.resume();
+              }
+            });
+          },
+        };
+
+        try {
+          input.onOpen?.({ status, headers: incoming.headers }, controls);
+        } catch (err) {
+          fail(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+
+        resetIdleTimer();
+
         incoming.setEncoding("utf8");
         incoming.on("data", (chunk: string) => {
           if (settled) {
@@ -760,21 +840,15 @@ export async function safePeerSseRequest(
           }
           remainder += chunk;
           remainderBytes += chunkBytes;
-          let newlineIdx = remainder.indexOf("\n");
-          while (newlineIdx !== -1 && !settled) {
-            const line = remainder.slice(0, newlineIdx);
-            remainder = remainder.slice(newlineIdx + 1);
-            remainderBytes = Math.max(
-              0,
-              remainderBytes - (Buffer.byteLength(line, "utf8") + 1),
-            );
-            processLine(line);
-            newlineIdx = remainder.indexOf("\n");
-          }
+          drainBufferedLines();
         });
 
         incoming.on("end", () => {
           if (settled) {
+            return;
+          }
+          if (pausedByConsumer && remainder.includes("\n")) {
+            streamEndedWhilePaused = true;
             return;
           }
           fail(
