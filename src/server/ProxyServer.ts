@@ -37,6 +37,9 @@ import {
   EXA_API_KEY_SECRET_KEY,
   LLM_API_KEY_SECRET_KEY,
   PODIUM_AWAY_MODE_STATE_KEY,
+  PODIUM_PUSH_AUTH_STATE_SECRET_PREFIX,
+  PODIUM_PUSH_SUB_SECRET_PREFIX,
+  PODIUM_VAPID_SECRET_PREFIX,
   PORT_MONITOR_INTERVAL_MS,
 } from "../utils/constant";
 import { constantTimeEqual } from "../utils/crypto";
@@ -59,6 +62,10 @@ import {
   createCorsMiddleware,
   createOriginGuardMiddleware,
 } from "./middleware/originMiddleware";
+import {
+  NotificationManager,
+  type NotificationManagerOptions,
+} from "./notifications/notificationManager";
 import { registerAnthropicRoutes } from "./routes/anthropicRoutes";
 import { registerAuthRoutes } from "./routes/authRoutes";
 import { registerFsRoutes } from "./routes/fsRoutes";
@@ -117,6 +124,13 @@ export interface ProxyServerOptions {
   /** Override EndpointManager options (timeouts, DNS resolver, idle grace in tests). */
   endpointManagerOptions?: Partial<
     Omit<EndpointManagerOptions, "context" | "getAuthRequired" | "platform">
+  >;
+  /** Override NotificationManager options (storageDir, loopback push transport, mock sender in tests). */
+  notificationManagerOptions?: Partial<
+    Omit<
+      NotificationManagerOptions,
+      "context" | "port" | "endpointManager" | "getApiKeys"
+    >
   >;
   /** Override keep-alive interval for Podium SSE streams (useful in tests). */
   podiumSseKeepAliveMs?: number;
@@ -244,9 +258,11 @@ export class ProxyServer {
   private readonly podiumSseKeepAliveMs?: number;
   private readonly serverInstanceId = randomUUID();
   private readonly endpointManager: EndpointManager;
+  private readonly notificationManager: NotificationManager;
   private readonly clientSseClosers = new Set<() => void>();
   private sessionHub: SessionHub;
   private offClientCountChange?: () => void;
+  private offApprovalResponderChange?: () => void;
   private hubDisposed = false;
   private stopping = false;
 
@@ -294,6 +310,17 @@ export class ProxyServer {
       platform: this.platformOverride,
       ...(options.endpointManagerOptions ?? {}),
     });
+    this.notificationManager = new NotificationManager({
+      context: this.context,
+      port: this.port,
+      endpointManager: this.endpointManager,
+      getApiKeys: () => this.apiKeys,
+      ...(options.notificationManagerOptions ?? {}),
+    });
+    this.offApprovalResponderChange =
+      this.notificationManager.onApprovalResponderChange(() => {
+        this.handleRemoteResponderAvailabilityChanged();
+      });
     this.sessionHub = options.sessionHub ?? this.createDefaultSessionHub();
     this.bindSessionHubListeners(this.sessionHub);
     const exaMcpClient = new ExaMcpClient({
@@ -503,12 +530,33 @@ export class ProxyServer {
     };
   }
 
+  private hasActiveRemoteResponder(): boolean {
+    return (
+      this.sessionHub.interactiveGlobalClientCount > 0 ||
+      this.notificationManager.hasActiveApprovalPushSubscriber()
+    );
+  }
+
   private isAwayModeEffective(): boolean {
     return (
       !this.stopping &&
       this.awayModePreference &&
-      this.sessionHub.interactiveGlobalClientCount > 0
+      this.hasActiveRemoteResponder()
     );
+  }
+
+  private handleRemoteResponderAvailabilityChanged(): void {
+    if (this.stopping) {
+      return;
+    }
+    if (this.hasActiveRemoteResponder()) {
+      this.disconnectEpoch++;
+      this.clearDisconnectGraceTimer();
+    } else {
+      this.scheduleDisconnectGraceRelease();
+    }
+    this.settingsVersion++;
+    void this.broadcastCurrentPodiumState();
   }
 
   private getClaudeDriver(): ClaudeDriver | undefined {
@@ -518,21 +566,12 @@ export class ProxyServer {
 
   private bindSessionHubListeners(hub: SessionHub): void {
     this.offClientCountChange?.();
-    this.offClientCountChange = hub.onInteractiveGlobalClientCountChange(
-      (count) => {
-        if (this.stopping || hub !== this.sessionHub) {
-          return;
-        }
-        if (count > 0) {
-          this.disconnectEpoch++;
-          this.clearDisconnectGraceTimer();
-        } else {
-          this.scheduleDisconnectGraceRelease();
-        }
-        this.settingsVersion++;
-        void this.broadcastCurrentPodiumState();
-      },
-    );
+    this.offClientCountChange = hub.onInteractiveGlobalClientCountChange(() => {
+      if (this.stopping || hub !== this.sessionHub) {
+        return;
+      }
+      this.handleRemoteResponderAvailabilityChanged();
+    });
   }
 
   private checkFederationAccess(c: Context): boolean {
@@ -577,6 +616,24 @@ export class ProxyServer {
     return this.endpointManager;
   }
 
+  getNotificationManager(): NotificationManager {
+    return this.notificationManager;
+  }
+
+  async clearPushSubscriptions(options?: {
+    resetCorruptVapid?: boolean;
+  }): Promise<{ deletedCount: number; warning?: string }> {
+    if (!this.isRunning) {
+      throw new Error(
+        `This VS Code window is no longer serving Agent Maestro on port ${this.port}`,
+      );
+    }
+    return this.notificationManager.clearAllSubscriptions({
+      ...options,
+      requireStartedOwnership: true,
+    });
+  }
+
   async regeneratePodiumNodeId(): Promise<string> {
     return this.endpointManager.regenerateNodeId();
   }
@@ -603,7 +660,7 @@ export class ProxyServer {
       if (
         this.stopping ||
         epoch !== this.disconnectEpoch ||
-        this.sessionHub.interactiveGlobalClientCount > 0
+        this.hasActiveRemoteResponder()
       ) {
         return;
       }
@@ -666,6 +723,9 @@ export class ProxyServer {
     const version = this.settingsVersion;
     const awayMode = this.awayModePreference;
     const activeClients = this.sessionHub.interactiveGlobalClientCount;
+    const pushResponderActive =
+      this.notificationManager.hasActiveApprovalPushSubscriber();
+    const hasRemoteResponder = activeClients > 0 || pushResponderActive;
     const stoppingAtStart = this.stopping;
     const claudeHook = await inspectClaudePermissionHookStatus({
       claudeHome: this.resolveClaudeHome(),
@@ -677,8 +737,9 @@ export class ProxyServer {
       serverInstanceId: this.serverInstanceId,
       version,
       awayMode,
-      awayModeEffective: !stoppingAtStart && awayMode && activeClients > 0,
+      awayModeEffective: !stoppingAtStart && awayMode && hasRemoteResponder,
       activeClients,
+      ...(pushResponderActive ? { pushResponderActive: true } : {}),
       claudeHook,
     };
   }
@@ -1079,6 +1140,7 @@ export class ProxyServer {
     registerPodiumRoutes(routes, {
       getHub: () => this.sessionHub,
       endpointManager: this.endpointManager,
+      notificationManager: this.notificationManager,
       checkFederationAccess: (c) => this.checkFederationAccess(c),
       registerClientSseCloser: (close) => this.registerClientSseCloser(close),
       keepAliveMs: this.podiumSseKeepAliveMs,
@@ -1221,15 +1283,40 @@ export class ProxyServer {
     logger.debug(`Port analysis for ${this.port}:`, analysis);
 
     switch (analysis.action) {
+      // Confirmed bind before starting background push watchers & loading per-port disk state.
       case "use":
         // Port is available, proceed normally
         try {
-          this.server = serve({
-            fetch: this.app.fetch,
-            port: this.port,
-            ...(this.listenHostname ? { hostname: this.listenHostname } : {}),
+          let boundResolve: (() => void) | undefined;
+          let boundReject: ((err: Error) => void) | undefined;
+          const boundPromise = new Promise<void>((resolve, reject) => {
+            boundResolve = resolve;
+            boundReject = reject;
           });
+          const onBindError = (err: unknown) => {
+            boundReject?.(err instanceof Error ? err : new Error(String(err)));
+          };
+          const server = serve(
+            {
+              fetch: this.app.fetch,
+              port: this.port,
+              ...(this.listenHostname ? { hostname: this.listenHostname } : {}),
+            },
+            () => {
+              server.off("error", onBindError);
+              boundResolve?.();
+            },
+          );
+          server.once("error", onBindError);
+          await boundPromise;
+          this.server = server;
           this.isRunning = true;
+          void this.notificationManager.start(this.sessionHub).catch((err) => {
+            logger.warn(
+              "Failed to initialize Podium notification manager:",
+              err,
+            );
+          });
           const displayHost = this.listenHostname ?? "0.0.0.0";
           logger.info(`Server started on http://${displayHost}:${this.port}`);
           logger.info(
@@ -1282,10 +1369,16 @@ export class ProxyServer {
 
     // Stop port monitoring if active
     this.stopPortMonitoring();
+    this.notificationManager.stop();
     this.closeAllClientSseStreams();
     this.endpointManager.stop();
     this.sessionHub.dispose();
     this.hubDisposed = true;
+
+    // Wait for any already-admitted notification storage mutations (e.g. a running
+    // Clear command deleting secrets/VAPID) to settle BEFORE releasing the port so
+    // a subsequent port owner can never race with our cleanup writes.
+    await this.notificationManager.waitForIdleMutations();
 
     if (!this.isRunning) {
       logger.warn("Server is not running");
@@ -1421,7 +1514,10 @@ export class ProxyServer {
     this.updateApiKeys({ ...this.apiKeys, [kind]: state });
   }
 
-  private updateApiKeys(next: ApiKeys): void {
+  private updateApiKeys(
+    next: ApiKeys,
+    options?: { isInitialRestore?: boolean },
+  ): void {
     const prev = this.apiKeys;
     const changed = (Object.keys(next) as (keyof ApiKeys)[]).filter(
       (kind) => !sameKeyState(prev[kind], next[kind]),
@@ -1431,6 +1527,7 @@ export class ProxyServer {
       return;
     }
     let shouldCloseSse = false;
+    let adminChanged = false;
     for (const kind of changed) {
       logger.info(`${KEY_LABELS[kind]} API key is now ${next[kind].status}`);
       if (kind === "admin") {
@@ -1438,6 +1535,7 @@ export class ProxyServer {
         // whenever the Admin key is set, rotated, cleared, or locked.
         this.sessionStore.clear();
         shouldCloseSse = true;
+        adminChanged = true;
       } else if (
         kind === "llm" &&
         (next.llm.status === "set" || next.llm.status === "locked")
@@ -1448,6 +1546,22 @@ export class ProxyServer {
     if (shouldCloseSse) {
       this.closeAllClientSseStreams();
     }
+    const hadPushResponderBefore =
+      this.notificationManager.hasActiveApprovalPushSubscriber();
+    this.notificationManager.onApiKeysChanged({
+      adminChanged,
+      isInitialRestore: Boolean(options?.isInitialRestore),
+    });
+    // `onApiKeysChanged()` already invokes `handleRemoteResponderAvailabilityChanged()`
+    // via `onApprovalResponderChange` whenever push responder state transitioned.
+    // Only call it explicitly if push responder state did not change (e.g. SSE was closed).
+    if (
+      !hadPushResponderBefore &&
+      !this.notificationManager.hasActiveApprovalPushSubscriber() &&
+      shouldCloseSse
+    ) {
+      this.handleRemoteResponderAvailabilityChanged();
+    }
     this.warnIfWildcardWithoutKeys();
   }
 
@@ -1457,8 +1571,8 @@ export class ProxyServer {
    * silently opening.
    */
   restoreApiKeys(): Promise<void> {
-    void this.refreshApiKey("llm");
-    return this.refreshApiKey("admin");
+    void this.refreshApiKey("llm", { isInitialRestore: true });
+    return this.refreshApiKey("admin", { isInitialRestore: true });
   }
 
   /**
@@ -1472,11 +1586,14 @@ export class ProxyServer {
    * once no refresh is in flight, so activation never starts on superseded
    * state.
    */
-  refreshApiKey(kind: keyof ApiKeys): Promise<void> {
+  refreshApiKey(
+    kind: keyof ApiKeys,
+    options?: { isInitialRestore?: boolean },
+  ): Promise<void> {
     const generation = ++this.keyGeneration[kind];
     const run = this.readStoredApiKey(kind).then((state) => {
       if (generation === this.keyGeneration[kind]) {
-        this.updateApiKeys({ ...this.apiKeys, [kind]: state });
+        this.updateApiKeys({ ...this.apiKeys, [kind]: state }, options);
       }
     });
     this.pendingRefreshes = Promise.all([this.pendingRefreshes, run]).then(
@@ -1517,6 +1634,14 @@ export class ProxyServer {
       }
       if (event.key.startsWith(ENDPOINT_API_KEY_SECRET_PREFIX)) {
         this.endpointManager.handleSecretChange(event.key);
+        return;
+      }
+      if (
+        event.key.startsWith(PODIUM_VAPID_SECRET_PREFIX) ||
+        event.key.startsWith(PODIUM_PUSH_AUTH_STATE_SECRET_PREFIX) ||
+        event.key.startsWith(PODIUM_PUSH_SUB_SECRET_PREFIX)
+      ) {
+        this.notificationManager.handleSecretChange(event.key);
         return;
       }
       for (const kind of Object.keys(SECRET_KEYS) as (keyof ApiKeys)[]) {

@@ -30,6 +30,7 @@ function parseArgs(argv) {
     hostname: "e2e-remote-peer",
     nodeId: randomUUID(),
     allowOutside: false,
+    allowLoopbackPush: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -77,6 +78,9 @@ function parseArgs(argv) {
         break;
       case "--allow-outside":
         args.allowOutside = true;
+        break;
+      case "--allow-loopback-push":
+        args.allowLoopbackPush = true;
         break;
       default:
         break;
@@ -188,6 +192,7 @@ const secretListeners = new Set();
 
 const fakeContext = {
   extensionPath: repoRoot,
+  globalStorageUri: { fsPath: path.join(emptyHome, "storage") },
   extension: { packageJSON: { version: pkgJson.version || "0.0.0" } },
   subscriptions: [],
   globalState: {
@@ -233,6 +238,12 @@ const server = new ProxyServer(config.port, fakeContext, {
     version: pkgJson.version || "0.0.0",
     upstreamIdleGraceMs: 0,
     probeErrorFloorMs: 0,
+  },
+  notificationManagerOptions: {
+    storageDir: path.join(emptyHome, "storage"),
+    transportOptions: {
+      allowLoopbackForTesting: config.allowLoopbackPush,
+    },
   },
 });
 

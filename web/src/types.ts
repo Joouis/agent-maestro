@@ -320,6 +320,7 @@ export interface PodiumSettings {
   awayMode: boolean;
   awayModeEffective: boolean;
   activeClients: number;
+  pushResponderActive?: boolean;
   claudeHook: ClaudeHookStatus;
 }
 
@@ -383,6 +384,65 @@ export type EndpointTestResult =
       code: string;
       message: string;
       latencyMs?: number;
+    };
+
+export interface NotificationPreferences {
+  approval: boolean;
+  error: boolean;
+  turnComplete: boolean;
+  muted: boolean;
+}
+
+export interface PushSubscriptionPublicView {
+  id: string;
+  label: string;
+  endpointHost: string;
+  registeredOrigin?: string;
+  preferences: NotificationPreferences;
+  reauthRequired: boolean;
+  watcherEligible?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastAcceptedAt?: string;
+  lastErrorAt?: string;
+  lastErrorCode?: string;
+  consecutiveFailures: number;
+}
+
+export interface NotificationsConfigResponse {
+  notificationsAllowed: boolean;
+  notificationsReason?: "admin_key_required";
+  vapidPublicKey: string | null;
+  vapidReady: boolean;
+  secretLocked?: boolean;
+  secretCorrupt?: boolean;
+  authRequired: boolean;
+  subscriptions: PushSubscriptionPublicView[];
+}
+
+export interface UpsertPushSubscriptionInput {
+  endpoint: string;
+  previousEndpoint?: string;
+  replaceOnly?: boolean;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  label?: string;
+  preferences?: Partial<NotificationPreferences>;
+}
+
+export type PushTestResult =
+  | {
+      ok: true;
+      status: number;
+      latencyMs: number;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      removed?: boolean;
     };
 
 export interface CreateEndpointInput {

@@ -24,6 +24,7 @@ export const MIME_TYPES: Record<string, string> = {
   ".ts": "application/typescript",
   ".tsx": "text/tsx",
   ".json": "application/json",
+  ".webmanifest": "application/manifest+json",
   ".json5": "application/json5",
   ".jsonc": "application/jsonc",
 

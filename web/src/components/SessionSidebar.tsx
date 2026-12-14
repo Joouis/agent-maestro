@@ -2,6 +2,8 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  Bell,
+  BellOff,
   Check,
   Loader2,
   LogOut,
@@ -35,6 +37,7 @@ import {
   isRemoteSession,
   normalizeSessionTitle,
 } from "../types";
+import type { NotificationBellStatus } from "../utils/notifications";
 import { BrandIcon } from "./BrandIcon";
 
 interface SessionSidebarProps {
@@ -65,6 +68,8 @@ interface SessionSidebarProps {
   onOpenRemoteApprovalModal: () => void;
   onOpenDoctorModal: () => void;
   onOpenEndpointsModal?: () => void;
+  onOpenNotificationsModal?: () => void;
+  notificationBellStatus?: NotificationBellStatus;
   onCycleTheme: () => void;
 }
 
@@ -128,6 +133,8 @@ export function SessionSidebar({
   onOpenRemoteApprovalModal,
   onOpenDoctorModal,
   onOpenEndpointsModal,
+  onOpenNotificationsModal,
+  notificationBellStatus = "off",
   onCycleTheme,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState("");
@@ -1034,6 +1041,53 @@ export function SessionSidebar({
                 {enabledEndpoints.length}
               </span>
             ) : null}
+          </button>
+        )}
+
+        {onOpenNotificationsModal && (
+          <button
+            type="button"
+            data-notifications-trigger=""
+            onClick={onOpenNotificationsModal}
+            title={
+              notificationBellStatus === "active"
+                ? "Remote Notifications (Active)"
+                : notificationBellStatus === "muted"
+                  ? "Remote Notifications (Muted)"
+                  : notificationBellStatus === "attention"
+                    ? "Remote Notifications (Needs attention)"
+                    : "Remote Notifications & PWA"
+            }
+            aria-label={
+              notificationBellStatus === "active"
+                ? "Remote Notifications (Active)"
+                : notificationBellStatus === "muted"
+                  ? "Remote Notifications (Muted)"
+                  : notificationBellStatus === "attention"
+                    ? "Remote Notifications (Needs attention)"
+                    : "Remote Notifications"
+            }
+            className="relative inline-flex shrink-0 items-center justify-center rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+          >
+            {notificationBellStatus === "muted" ? (
+              <BellOff className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <Bell className="h-3.5 w-3.5 shrink-0" />
+            )}
+            {notificationBellStatus === "active" && (
+              <span
+                data-testid="notifications-dot-active"
+                aria-hidden="true"
+                className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-indigo-500"
+              />
+            )}
+            {notificationBellStatus === "attention" && (
+              <span
+                data-testid="notifications-dot-attention"
+                aria-hidden="true"
+                className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-500"
+              />
+            )}
           </button>
         )}
       </footer>

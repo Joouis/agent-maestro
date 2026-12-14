@@ -596,4 +596,19 @@ describe("SessionSidebar", () => {
     expect(screen.queryByText("Local Task")).toBeNull();
     expect(screen.getByText("Remote Claude Task")).toBeTruthy();
   });
+
+  it("renders footer Notifications bell button with status dot and opens modal on click", () => {
+    const onOpenNotificationsModal = vi.fn();
+    renderSidebar({
+      notificationBellStatus: "active",
+      onOpenNotificationsModal,
+    });
+
+    const bellBtn = document.querySelector<HTMLButtonElement>(
+      "[data-notifications-trigger]",
+    );
+    expect(bellBtn).toBeTruthy();
+    fireEvent.click(bellBtn!);
+    expect(onOpenNotificationsModal).toHaveBeenCalledTimes(1);
+  });
 });

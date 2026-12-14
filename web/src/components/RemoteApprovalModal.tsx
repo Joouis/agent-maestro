@@ -311,9 +311,9 @@ export function RemoteApprovalModal({
         <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-4 py-4 text-xs text-slate-600 dark:text-slate-300">
           <div className="space-y-1.5 leading-relaxed">
             <p>
-              When <strong>Away Mode is OFF</strong> (or no Podium browser is
-              connected), external Claude Code CLI and Desktop sessions behave
-              normally on your desktop.
+              When <strong>Away Mode is OFF</strong> (or no Podium browser tab
+              or verified Web Push device is active), external Claude Code CLI
+              and Desktop sessions behave normally on your desktop.
             </p>
             <p>
               When <strong>Away Mode is ON</strong>, blocked permission prompts
@@ -388,9 +388,11 @@ export function RemoteApprovalModal({
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   {awayEffective
-                    ? "Active — external prompts are forwarded here"
+                    ? settings?.pushResponderActive
+                      ? "Active — forwarded to open Podium tabs and verified push devices (even while locked)"
+                      : "Active — external prompts are forwarded here"
                     : awayMode
-                      ? "Saved ON — activates while Podium is connected"
+                      ? "Saved ON — activates while Podium is connected or a verified push device is enrolled"
                       : "Off — local Claude prompts stay on your desktop"}
                 </div>
               </div>

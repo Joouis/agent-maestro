@@ -11,9 +11,13 @@ import type {
   ForkSessionInput,
   ForkSessionResult,
   InteractionReply,
+  NotificationPreferences,
+  NotificationsConfigResponse,
   PodiumDirectoriesResponse,
   PodiumSettings,
   PodiumWorkspacesResponse,
+  PushSubscriptionPublicView,
+  PushTestResult,
   SendMessageMode,
   SendMessageResult,
   SessionConfigOptions,
@@ -21,6 +25,7 @@ import type {
   UnifiedSession,
   UpdateEndpointInput,
   UpdateSessionConfigInput,
+  UpsertPushSubscriptionInput,
 } from "./types";
 
 export class ApiError extends Error {
@@ -43,9 +48,9 @@ export class ApiError extends Error {
 
 /**
  * Returns true when an error represents an authentication or Origin rejection
- * that should trigger `checkAuth()`. Explicitly excludes `403 workspace_forbidden`
- * and `403 federation_admin_key_required` so Podium never bounces the user into
- * a login/checkAuth loop for workspace or keyless-federation notices.
+ * that should trigger `checkAuth()`. Explicitly excludes `403 workspace_forbidden`,
+ * `403 federation_admin_key_required`, and `403 notifications_admin_key_required`
+ * so Podium never bounces the user into a login/checkAuth loop.
  */
 export function isAuthOrOriginError(err: unknown): boolean {
   if (!(err instanceof ApiError)) {
@@ -57,7 +62,8 @@ export function isAuthOrOriginError(err: unknown): boolean {
   return (
     err.status === 403 &&
     err.code !== "workspace_forbidden" &&
-    err.code !== "federation_admin_key_required"
+    err.code !== "federation_admin_key_required" &&
+    err.code !== "notifications_admin_key_required"
   );
 }
 
@@ -425,5 +431,87 @@ export function fetchPodiumDirectories(options?: {
   const qs = params.toString();
   return requestJson<PodiumDirectoriesResponse>(
     `/api/v1/podium/directories${qs ? `?${qs}` : ""}`,
+  );
+}
+
+export function fetchNotificationsConfig(): Promise<NotificationsConfigResponse> {
+  return requestJson<NotificationsConfigResponse>(
+    "/api/v1/notifications/config",
+  );
+}
+
+export function ensureVapidKey(): Promise<{ vapidPublicKey: string }> {
+  return requestJson<{ vapidPublicKey: string }>(
+    "/api/v1/notifications/vapid-key",
+    { method: "POST" },
+  );
+}
+
+export function upsertPushSubscription(
+  input: UpsertPushSubscriptionInput,
+): Promise<PushSubscriptionPublicView> {
+  return requestJson<PushSubscriptionPublicView>(
+    "/api/v1/notifications/subscriptions",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function lookupPushSubscription(
+  endpoint: string,
+): Promise<{ subscription: PushSubscriptionPublicView | null }> {
+  return requestJson<{ subscription: PushSubscriptionPublicView | null }>(
+    "/api/v1/notifications/subscriptions/lookup",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint }),
+    },
+  );
+}
+
+export function updatePushSubscription(
+  id: string,
+  patch: {
+    label?: string;
+    preferences?: Partial<NotificationPreferences>;
+  },
+): Promise<PushSubscriptionPublicView> {
+  return requestJson<PushSubscriptionPublicView>(
+    `/api/v1/notifications/subscriptions/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export function deletePushSubscription(
+  id: string,
+): Promise<{ deleted: true; warning?: string }> {
+  return requestJson<{ deleted: true; warning?: string }>(
+    `/api/v1/notifications/subscriptions/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function clearAllPushSubscriptions(): Promise<{
+  deletedCount: number;
+  warning?: string;
+}> {
+  return requestJson<{ deletedCount: number; warning?: string }>(
+    "/api/v1/notifications/subscriptions",
+    { method: "DELETE" },
+  );
+}
+
+export function testPushSubscription(id: string): Promise<PushTestResult> {
+  return requestJson<PushTestResult>(
+    `/api/v1/notifications/subscriptions/${encodeURIComponent(id)}/test`,
+    { method: "POST" },
   );
 }

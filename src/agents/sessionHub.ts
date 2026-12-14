@@ -107,7 +107,7 @@ export class SessionHub {
   private readonly drivers = new Map<AgentId, AgentDriver>();
   private readonly globalListeners = new Map<
     GlobalListener,
-    { isPeer: boolean }
+    { isPeer: boolean; isBackground: boolean }
   >();
   private readonly podiumStateListeners = new Set<PodiumStateListener>();
   private readonly globalClientCountListeners =
@@ -168,11 +168,11 @@ export class SessionHub {
     return this.globalListeners.size;
   }
 
-  /** Active direct interactive browser subscribers to `/api/v1/events` (excludes peer hubs). */
+  /** Active direct interactive browser subscribers to `/api/v1/events` (excludes peer hubs and background services). */
   get interactiveGlobalClientCount(): number {
     let count = 0;
     for (const meta of this.globalListeners.values()) {
-      if (!meta.isPeer) {
+      if (!meta.isPeer && !meta.isBackground) {
         count++;
       }
     }
@@ -805,15 +805,16 @@ export class SessionHub {
 
   subscribeGlobal(
     listener: GlobalListener,
-    options?: { isPeer?: boolean },
+    options?: { isPeer?: boolean; isBackground?: boolean },
   ): () => void {
     if (this.disposed) {
       return () => undefined;
     }
     const isPeer = Boolean(options?.isPeer);
+    const isBackground = Boolean(options?.isBackground);
     const prevTotal = this.globalListeners.size;
     const prevInteractive = this.interactiveGlobalClientCount;
-    this.globalListeners.set(listener, { isPeer });
+    this.globalListeners.set(listener, { isPeer, isBackground });
     this.ensureWatching();
     this.notifyGlobalClientCountChanged(prevTotal, prevInteractive);
 
@@ -823,6 +824,24 @@ export class SessionHub {
       const removed = this.globalListeners.delete(listener);
       if (removed && !this.disposed) {
         this.notifyGlobalClientCountChanged(prevT, prevI);
+      }
+      if (
+        isBackground &&
+        this.globalListeners.size === 0 &&
+        this.sessionListeners.size === 0 &&
+        !this.hasAnyPendingInteractions()
+      ) {
+        if (this.stopTimer) {
+          clearTimeout(this.stopTimer);
+          this.stopTimer = undefined;
+        }
+        if (this.watching) {
+          this.watching = false;
+          for (const driver of this.drivers.values()) {
+            driver.stopWatching();
+          }
+        }
+        return;
       }
       this.maybeScheduleStop();
     };

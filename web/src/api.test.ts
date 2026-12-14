@@ -15,6 +15,15 @@ describe("api error and idempotency helpers", () => {
     ).toBe(false);
     expect(
       isAuthOrOriginError(
+        new ApiError(
+          403,
+          "Admin API Key required",
+          "notifications_admin_key_required",
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isAuthOrOriginError(
         new ApiError(409, "Conflict", "idempotency_conflict"),
       ),
     ).toBe(false);

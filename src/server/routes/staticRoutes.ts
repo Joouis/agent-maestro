@@ -20,6 +20,7 @@ function formatContentType(filePath: string): string {
     mime.startsWith("text/") ||
     mime === "application/javascript" ||
     mime === "application/json" ||
+    mime === "application/manifest+json" ||
     mime === "image/svg+xml"
   ) {
     return `${mime}; charset=utf-8`;
@@ -37,14 +38,23 @@ const PODIUM_HTML_CSP = [
   "img-src 'self' data: blob:",
   "font-src 'self'",
   "connect-src 'self'",
+  "manifest-src 'self'",
+  "worker-src 'self'",
   "form-action 'self'",
   "object-src 'none'",
   "base-uri 'self'",
   "frame-ancestors 'self'",
 ].join("; ");
 
+const PODIUM_SW_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "connect-src 'self'",
+  "img-src 'self'",
+].join("; ");
+
 const STATIC_ASSET_EXTENSION_PATTERN =
-  /\.(?:js|mjs|css|map|svg|ico|png|jpg|jpeg|webp|gif|avif|woff|woff2|ttf|wasm|json|txt)$/i;
+  /\.(?:js|mjs|css|map|svg|ico|png|jpg|jpeg|webp|gif|avif|woff|woff2|ttf|wasm|json|webmanifest|txt)$/i;
 
 const MISSING_UI_HTML = `<!doctype html>
 <html lang="en">
@@ -128,6 +138,34 @@ export function registerStaticRoutes(
   };
 
   app.get("/podium", () => servePodium(""));
+  app.get("/podium/sw.js", async () => {
+    const swPath = path.join(resolvedRoot, "sw.js");
+    try {
+      const stat = await fs.stat(swPath);
+      if (!stat.isFile()) {
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "X-Content-Type-Options": "nosniff" },
+        });
+      }
+      const data = await fs.readFile(swPath);
+      return new Response(new Uint8Array(data), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "Service-Worker-Allowed": "/podium",
+          "Content-Security-Policy": PODIUM_SW_CSP,
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    } catch {
+      return new Response("Not Found", {
+        status: 404,
+        headers: { "X-Content-Type-Options": "nosniff" },
+      });
+    }
+  });
   app.get("/podium/*", (c) => {
     const rawPath = c.req.path.slice("/podium".length);
     return servePodium(rawPath);

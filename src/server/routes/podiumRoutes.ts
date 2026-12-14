@@ -39,15 +39,21 @@ import {
   EndpointOperationError,
   MAX_UNIFIED_SESSIONS,
 } from "../endpoints/endpointManager";
+import {
+  type NotificationManager,
+  NotificationOperationError,
+} from "../notifications/notificationManager";
 import { ErrorResponseSchema } from "../schemas/common";
 import {
   AgentIdSchema,
   AgentInfoSchema,
   ClaudePermissionHookPayloadSchema,
+  ClearPushSubscriptionsResponseSchema,
   CreateEndpointRequestSchema,
   CreateSessionRequestSchema,
   CreateSessionResponseSchema,
   DeleteEndpointResponseSchema,
+  DeletePushSubscriptionResponseSchema,
   EndpointPublicViewSchema,
   EndpointTestResponseSchema,
   EndpointsListResponseSchema,
@@ -56,11 +62,16 @@ import {
   InteractionReplyRequestSchema,
   InteractionReplyResponseSchema,
   InterruptTurnResponseSchema,
+  LookupPushSubscriptionRequestSchema,
+  LookupPushSubscriptionResponseSchema,
+  NotificationsConfigResponseSchema,
   PodiumDirectoriesQuerySchema,
   PodiumDirectoriesResponseSchema,
   PodiumNodeInfoSchema,
   PodiumSettingsSchema,
   PodiumWorkspacesResponseSchema,
+  PushSubscriptionPublicViewSchema,
+  PushTestResponseSchema,
   RenameSessionRequestSchema,
   SendMessageRequestSchema,
   SendMessageResponseSchema,
@@ -70,7 +81,10 @@ import {
   UnifiedSessionSchema,
   UpdateEndpointRequestSchema,
   UpdatePodiumSettingsRequestSchema,
+  UpdatePushSubscriptionRequestSchema,
   UpdateSessionConfigRequestSchema,
+  UpsertPushSubscriptionRequestSchema,
+  VapidKeyResponseSchema,
 } from "../schemas/podium";
 
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
@@ -139,6 +153,7 @@ export interface PodiumRoutesOptions {
   getHub?: () => SessionHub;
   settingsController?: PodiumSettingsController;
   endpointManager?: EndpointManager;
+  notificationManager?: NotificationManager;
   /** Returns whether the incoming request is allowed to access remote peer federation. */
   checkFederationAccess?: (c: Context) => boolean;
   /** Registers an active SSE stream closer so ProxyServer can close streams on API key changes. */
@@ -275,6 +290,167 @@ const deleteEndpointRoute = createRoute({
     200: {
       content: { "application/json": { schema: DeleteEndpointResponseSchema } },
       description: "Deleted remote endpoint",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const getNotificationsConfigRoute = createRoute({
+  method: "get",
+  path: "/notifications/config",
+  tags: ["Podium"],
+  summary: "Read Web Push notification config and enrolled device views",
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: NotificationsConfigResponseSchema },
+      },
+      description: "Notification configuration and device list",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const ensureVapidKeyRoute = createRoute({
+  method: "post",
+  path: "/notifications/vapid-key",
+  tags: ["Podium"],
+  summary: "Ensure and return the port-scoped VAPID public key",
+  responses: {
+    200: {
+      content: { "application/json": { schema: VapidKeyResponseSchema } },
+      description: "VAPID public key",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const upsertPushSubscriptionRoute = createRoute({
+  method: "post",
+  path: "/notifications/subscriptions",
+  tags: ["Podium"],
+  summary: "Enroll, update, or conditionally replace a Web Push subscription",
+  request: {
+    body: {
+      content: {
+        "application/json": { schema: UpsertPushSubscriptionRequestSchema },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: PushSubscriptionPublicViewSchema },
+      },
+      description: "Updated push subscription",
+    },
+    201: {
+      content: {
+        "application/json": { schema: PushSubscriptionPublicViewSchema },
+      },
+      description: "Created push subscription",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const lookupPushSubscriptionRoute = createRoute({
+  method: "post",
+  path: "/notifications/subscriptions/lookup",
+  tags: ["Podium"],
+  summary: "Look up the current browser's push subscription by endpoint",
+  request: {
+    body: {
+      content: {
+        "application/json": { schema: LookupPushSubscriptionRequestSchema },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: LookupPushSubscriptionResponseSchema },
+      },
+      description: "Matching subscription view or null",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const updatePushSubscriptionRoute = createRoute({
+  method: "patch",
+  path: "/notifications/subscriptions/{id}",
+  tags: ["Podium"],
+  summary: "Update device label or notification preferences",
+  request: {
+    params: z.object({ id: z.string().min(1) }),
+    body: {
+      content: {
+        "application/json": { schema: UpdatePushSubscriptionRequestSchema },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: PushSubscriptionPublicViewSchema },
+      },
+      description: "Updated push subscription",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const deletePushSubscriptionRoute = createRoute({
+  method: "delete",
+  path: "/notifications/subscriptions/{id}",
+  tags: ["Podium"],
+  summary: "Remove a push subscription and its stored encryption keys",
+  request: {
+    params: z.object({ id: z.string().min(1) }),
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: DeletePushSubscriptionResponseSchema },
+      },
+      description: "Deleted push subscription",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const clearPushSubscriptionsRoute = createRoute({
+  method: "delete",
+  path: "/notifications/subscriptions",
+  tags: ["Podium"],
+  summary: "Revoke and remove all push subscriptions for this port",
+  responses: {
+    200: {
+      content: {
+        "application/json": { schema: ClearPushSubscriptionsResponseSchema },
+      },
+      description: "All push subscriptions cleared",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const testPushSubscriptionRoute = createRoute({
+  method: "post",
+  path: "/notifications/subscriptions/{id}/test",
+  tags: ["Podium"],
+  summary: "Send an encrypted RFC 8291 test push notification to a device",
+  request: {
+    params: z.object({ id: z.string().min(1) }),
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: PushTestResponseSchema } },
+      description: "Push gateway delivery result",
     },
     ...FEDERATION_ERROR_RESPONSES,
   },
@@ -914,6 +1090,15 @@ function toControlErrorResponse(
   status: PodiumErrorStatus;
   body: { message: string; code?: string; sessionId?: string };
 } {
+  if (error instanceof NotificationOperationError) {
+    return {
+      status: error.status,
+      body: {
+        message: error.message,
+        code: error.code,
+      },
+    };
+  }
   if (error instanceof EndpointOperationError) {
     return toEndpointErrorResponse(error);
   }
@@ -1062,6 +1247,7 @@ export function registerPodiumRoutes(
     keepAliveMs = PODIUM_SSE_KEEPALIVE_MS,
     settingsController,
     endpointManager,
+    notificationManager,
     checkFederationAccess = () => true,
     registerClientSseCloser,
   } = options;
@@ -1495,6 +1681,272 @@ export function registerPodiumRoutes(
         error,
         `Failed to delete remote endpoint ${id}`,
         "Failed to delete endpoint",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  const requireNotificationManagementAccess = (
+    c: Context,
+  ): NotificationManager => {
+    if (isPeerScopedRequest(c)) {
+      throw new NotificationOperationError(
+        400,
+        "peer_hop_forbidden",
+        "Notification management is not permitted on peer-scoped requests",
+      );
+    }
+    if (!checkFederationAccess(c)) {
+      throw new NotificationOperationError(
+        403,
+        "notifications_admin_key_required",
+        "Set a local Admin API Key in VS Code before enabling push notifications over a tunnel or LAN",
+      );
+    }
+    if (!notificationManager) {
+      throw new NotificationOperationError(
+        503,
+        "notifications_unavailable",
+        "Push notification manager is unavailable",
+      );
+    }
+    return notificationManager;
+  };
+
+  const getStampedNotificationAuthGen = (
+    c: Context,
+    manager: NotificationManager,
+  ): number => {
+    const stampedGen = c.get("notificationAuthGeneration" as never) as
+      number | undefined;
+    return typeof stampedGen === "number" ? stampedGen : manager.authGeneration;
+  };
+
+  // Enforce peer-hop guard, federation access (for non-config routes), and stamp
+  // `authGeneration` synchronously right after auth middleware and strictly BEFORE
+  // `@hono/zod-openapi` asynchronously reads any request body.
+  app.use("/notifications/*", async (c, next) => {
+    if (isPeerScopedRequest(c)) {
+      return c.json(
+        {
+          message:
+            "Notification management is not permitted on peer-scoped requests",
+          code: "peer_hop_forbidden",
+        },
+        400,
+      );
+    }
+    if (!notificationManager) {
+      return c.json(
+        {
+          message: "Push notification manager is unavailable",
+          code: "notifications_unavailable",
+        },
+        503,
+      );
+    }
+    // `GET /notifications/config` returns a graceful 200 degraded payload over keyless
+    // non-loopback tunnels; every other notification endpoint enforces access pre-parse.
+    const isConfigGet =
+      c.req.method === "GET" && c.req.path.endsWith("/notifications/config");
+    if (!isConfigGet && !checkFederationAccess(c)) {
+      return c.json(
+        {
+          message:
+            "Set a local Admin API Key in VS Code before enabling push notifications over a tunnel or LAN",
+          code: "notifications_admin_key_required",
+        },
+        403,
+      );
+    }
+    c.set(
+      "notificationAuthGeneration" as never,
+      notificationManager.authGeneration as never,
+    );
+    return next();
+  });
+
+  app.openapi(getNotificationsConfigRoute, async (c) => {
+    if (isPeerScopedRequest(c)) {
+      return c.json(
+        {
+          message:
+            "Notification config is not permitted on peer-scoped requests",
+          code: "peer_hop_forbidden",
+        },
+        400,
+      );
+    }
+    if (!notificationManager) {
+      return c.json(
+        {
+          message: "Push notification manager is unavailable",
+          code: "notifications_unavailable",
+        },
+        503,
+      );
+    }
+    if (!checkFederationAccess(c)) {
+      return c.json(
+        {
+          notificationsAllowed: false,
+          notificationsReason: "admin_key_required" as const,
+          vapidPublicKey: null,
+          vapidReady: false,
+          authRequired: false,
+          subscriptions: [],
+        },
+        200,
+      );
+    }
+    try {
+      const admittedAuthGen = getStampedNotificationAuthGen(
+        c,
+        notificationManager,
+      );
+      const config = await notificationManager.getConfig(admittedAuthGen);
+      return c.json(config, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to load notification configuration",
+        "Failed to load notification configuration",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(ensureVapidKeyRoute, async (c) => {
+    try {
+      const manager = requireNotificationManagementAccess(c);
+      const admittedAuthGen = getStampedNotificationAuthGen(c, manager);
+      const result = await manager.ensurePublicVapidKey(admittedAuthGen);
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to initialize VAPID key",
+        "Failed to initialize push notification key",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(upsertPushSubscriptionRoute, async (c) => {
+    const body = c.req.valid("json");
+    try {
+      const manager = requireNotificationManagementAccess(c);
+      const admittedAuthGen = getStampedNotificationAuthGen(c, manager);
+      const result = await manager.upsertSubscription(
+        {
+          endpoint: body.endpoint,
+          previousEndpoint: body.previousEndpoint,
+          replaceOnly: body.replaceOnly,
+          keys: body.keys,
+          label: body.label,
+          preferences: body.preferences,
+          originHeader: c.req.header("origin"),
+        },
+        admittedAuthGen,
+      );
+      return c.json(result.subscription, result.created ? 201 : 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to enroll push subscription",
+        "Failed to save push subscription",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(lookupPushSubscriptionRoute, async (c) => {
+    const body = c.req.valid("json");
+    try {
+      const manager = requireNotificationManagementAccess(c);
+      const admittedAuthGen = getStampedNotificationAuthGen(c, manager);
+      const result = await manager.lookupSubscription(
+        body.endpoint,
+        admittedAuthGen,
+      );
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to look up push subscription",
+        "Failed to look up push subscription",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(updatePushSubscriptionRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const body = c.req.valid("json");
+    try {
+      const manager = requireNotificationManagementAccess(c);
+      const admittedAuthGen = getStampedNotificationAuthGen(c, manager);
+      const updated = await manager.updateSubscription(
+        id,
+        body,
+        admittedAuthGen,
+      );
+      return c.json(updated, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to update push subscription ${id}`,
+        "Failed to update push subscription",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(deletePushSubscriptionRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    try {
+      const manager = requireNotificationManagementAccess(c);
+      const admittedAuthGen = getStampedNotificationAuthGen(c, manager);
+      const deleted = await manager.deleteSubscription(id, admittedAuthGen);
+      return c.json(deleted, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to delete push subscription ${id}`,
+        "Failed to delete push subscription",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(clearPushSubscriptionsRoute, async (c) => {
+    try {
+      const manager = requireNotificationManagementAccess(c);
+      const admittedAuthGen = getStampedNotificationAuthGen(c, manager);
+      const result = await manager.clearAllSubscriptions({ admittedAuthGen });
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to clear push subscriptions",
+        "Failed to clear push subscriptions",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(testPushSubscriptionRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    try {
+      const manager = requireNotificationManagementAccess(c);
+      const admittedAuthGen = getStampedNotificationAuthGen(c, manager);
+      const result = await manager.sendTestNotification(id, admittedAuthGen);
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to test push subscription ${id}`,
+        "Failed to send test push notification",
       );
       return c.json(err.body, err.status);
     }
@@ -2262,7 +2714,19 @@ export function registerPodiumRoutes(
         if (canFederate && endpointManager && !closed) {
           unsubscribeEndpoints = endpointManager.subscribeFederatedEvents(
             (frame) => {
-              enqueue(formatSseFrame(frame.event, frame.data));
+              if (frame.event === "endpoint_sessions_sync") {
+                // Strip internal NotificationManager metadata before emitting browser SSE.
+                const {
+                  isCachedReplay: _cached,
+                  upstreamActive: _upstreamActive,
+                  liveRequestKeys: _liveKeys,
+                  bufferedRemovedErrors: _remErrors,
+                  ...publicSync
+                } = frame.data;
+                enqueue(formatSseFrame(frame.event, publicSync));
+              } else {
+                enqueue(formatSseFrame(frame.event, frame.data));
+              }
             },
           );
         } else if (

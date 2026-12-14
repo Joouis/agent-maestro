@@ -49,6 +49,7 @@
 - [ ] **Mobile & Desktop Browser verification (iOS Safari, Android Chrome, Desktop Chrome/Safari/Firefox):**
   - Layout responsiveness (narrow portrait screens, virtual keyboard open, bottom composer & upward popover clipping/scrolling, safe-area insets).
   - SSE reconnection after mobile backgrounding / network switch (Wi-Fi <-> 5G).
+  - Real-device **iOS standalone PWA (Add to Home Screen)** Web Push smoke test over an authenticated HTTPS Dev Tunnel (verify isolated cookie jar sign-in, gesture-safe permission prompt, lock-screen redacted delivery, and tap-to-open session deep-link).
 
 ### 5. v2 -> v3 Upgrade & Breaking-Change Readiness
 

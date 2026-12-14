@@ -430,6 +430,58 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     const missingAsset = await app.request("/podium/assets/missing.js");
     assert.strictEqual(missingAsset.status, 404);
 
+    // HTML CSP must allow PWA manifest and Service Worker on 'self'
+    assert.match(spaCsp, /manifest-src 'self'/);
+    assert.match(spaCsp, /worker-src 'self'/);
+
+    // /podium/sw.js returns 404 (NEVER SPA HTML fallback) when absent
+    const missingSw = await app.request("/podium/sw.js");
+    assert.strictEqual(missingSw.status, 404);
+
+    // When sw.js, manifest.webmanifest, and PNG icons exist, verify PWA headers & MIME types
+    await fs.writeFile(
+      path.join(webDir, "sw.js"),
+      "self.addEventListener('push', () => {});",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(webDir, "manifest.webmanifest"),
+      JSON.stringify({
+        name: "Podium",
+        start_url: "/podium",
+        scope: "/podium",
+      }),
+      "utf8",
+    );
+    await fs.mkdir(path.join(webDir, "icons"), { recursive: true });
+    await fs.writeFile(
+      path.join(webDir, "icons", "icon-192.png"),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    );
+
+    const swRes = await app.request("/podium/sw.js");
+    assert.strictEqual(swRes.status, 200);
+    assert.match(swRes.headers.get("content-type") ?? "", /javascript/);
+    assert.strictEqual(swRes.headers.get("cache-control"), "no-cache");
+    assert.strictEqual(swRes.headers.get("service-worker-allowed"), "/podium");
+    assert.strictEqual(swRes.headers.get("x-content-type-options"), "nosniff");
+    assert.match(
+      swRes.headers.get("content-security-policy") ?? "",
+      /default-src 'self'/,
+    );
+
+    const manifestRes = await app.request("/podium/manifest.webmanifest");
+    assert.strictEqual(manifestRes.status, 200);
+    assert.match(
+      manifestRes.headers.get("content-type") ?? "",
+      /application\/manifest\+json/,
+    );
+    assert.strictEqual(manifestRes.headers.get("cache-control"), "no-cache");
+
+    const iconRes = await app.request("/podium/icons/icon-192.png");
+    assert.strictEqual(iconRes.status, 200);
+    assert.strictEqual(iconRes.headers.get("content-type"), "image/png");
+
     // Missing dist/web build emits 503 HTML with the same CSP and nosniff headers.
     const { app: missingUiApp } = createServer(
       path.join(webDir, "nonexistent"),

@@ -13,10 +13,12 @@ import {
   createEndpoint,
   createSession,
   deleteEndpoint,
+  deletePushSubscription,
   fetchAgentConfigOptions,
   fetchAgents,
   fetchAuthStatus,
   fetchEndpoints,
+  fetchNotificationsConfig,
   fetchPodiumSettings,
   fetchPodiumWorkspaces,
   fetchSession,
@@ -31,6 +33,7 @@ import {
   interruptSessionTurn,
   isAuthOrOriginError,
   logoutSession,
+  lookupPushSubscription,
   renameSession,
   respondToInteraction,
   sendSessionMessage,
@@ -40,6 +43,7 @@ import {
   updateEndpoint,
   updatePodiumSettings,
   updateSessionConfig,
+  upsertPushSubscription,
 } from "./api";
 import { LoginScreen } from "./components/LoginScreen";
 import {
@@ -64,11 +68,13 @@ import {
   type EndpointStatusEvent,
   type InteractionReply,
   type InteractionResolution,
+  type NotificationPreferences,
   type PeerStreamErrorEvent,
   type PendingInteraction,
   type PodiumNodeInfo,
   type PodiumSettings,
   type PodiumWorkspacesResponse,
+  type PushSubscriptionPublicView,
   type SendMessageMode,
   type SessionConfig,
   type SessionConfigOptions,
@@ -79,6 +85,27 @@ import {
   type UpdateSessionConfigInput,
   getSessionEndpointId,
 } from "./types";
+import {
+  type PodiumAlertKind,
+  buildRedactedNotificationContent,
+  computeRedactedNotificationTag,
+  deriveNotificationBellStatus,
+  detectNotificationCapabilities,
+  extractAgentIdFromSessionId,
+  extractPushSubscriptionKeys,
+  getExistingPodiumSwRegistration,
+  getSubscriptionApplicationServerKeyB64,
+  isPushSubscriptionHealthyAndActive,
+  isSafePodiumSessionId,
+  readBrowserFallbackEnabled,
+  readBrowserFallbackPrefs,
+  readSharedLastSyncedEndpoint,
+  readStoredPushSubscriptionId,
+  writeBrowserFallbackEnabled,
+  writeBrowserFallbackPrefs,
+  writeLastSyncedEndpoint,
+  writeStoredPushSubscriptionId,
+} from "./utils/notifications";
 
 const DoctorModal = lazy(() =>
   import("./components/DoctorModal").then((m) => ({ default: m.DoctorModal })),
@@ -86,6 +113,11 @@ const DoctorModal = lazy(() =>
 const EndpointsModal = lazy(() =>
   import("./components/EndpointsModal").then((m) => ({
     default: m.EndpointsModal,
+  })),
+);
+const NotificationsModal = lazy(() =>
+  import("./components/NotificationsModal").then((m) => ({
+    default: m.NotificationsModal,
   })),
 );
 const RemoteApprovalModal = lazy(() =>
@@ -244,6 +276,20 @@ export function App() {
   const [remoteModalReturnFocusSelector, setRemoteModalReturnFocusSelector] =
     useState<string | undefined>(undefined);
   const [doctorModalOpen, setDoctorModalOpen] = useState(false);
+  const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
+  const [currentPushSub, setCurrentPushSub] =
+    useState<PushSubscriptionPublicView | null>(null);
+  const [pushVapidMismatch, setPushVapidMismatch] = useState(false);
+  const [pushNeedsReSync, setPushNeedsReSync] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<
+    NotificationPermission | "unsupported"
+  >(() => detectNotificationCapabilities().permission);
+  const [fallbackEnabled, setFallbackEnabled] = useState<boolean>(() =>
+    readBrowserFallbackEnabled(),
+  );
+  const [fallbackPrefs, setFallbackPrefs] = useState<NotificationPreferences>(
+    () => readBrowserFallbackPrefs(),
+  );
   const [bannerDismissed, setBannerDismissed] = useState(() => {
     try {
       return window.localStorage.getItem(BANNER_DISMISSED_KEY) === "1";
@@ -287,6 +333,21 @@ export function App() {
   const optimisticUserMessageRef = useRef<OptimisticUserMessage | null>(null);
   optimisticUserMessageRef.current = optimisticUserMessage;
   const restoredDraftSeqRef = useRef(1);
+  const currentPushSubRef = useRef<PushSubscriptionPublicView | null>(
+    currentPushSub,
+  );
+  currentPushSubRef.current = currentPushSub;
+  const pushVapidMismatchRef = useRef(pushVapidMismatch);
+  pushVapidMismatchRef.current = pushVapidMismatch;
+  const fallbackEnabledRef = useRef(fallbackEnabled);
+  fallbackEnabledRef.current = fallbackEnabled;
+  const fallbackPrefsRef = useRef(fallbackPrefs);
+  fallbackPrefsRef.current = fallbackPrefs;
+  const fallbackNotificationsRef = useRef<Map<string, Notification[]>>(
+    new Map(),
+  );
+  const fallbackNotifiedRequestsRef = useRef<Set<string>>(new Set());
+  const fallbackCooldownsRef = useRef<Map<string, number>>(new Map());
   const lastSettingsRef = useRef<{
     serverInstanceId: string;
     version: number;
@@ -800,6 +861,7 @@ export function App() {
               );
             }
             setSessions((prev) => mergeSessionList(prev, delta));
+            maybeShowForegroundFallbackAlertRef.current(prevSession, incoming);
           } else if (delta.type === "session_removed") {
             sessionTitleVersionRef.current.set(
               delta.sessionId,
@@ -809,6 +871,15 @@ export function App() {
               delta.sessionId,
               (sessionConfigVersionRef.current.get(delta.sessionId) ?? 0) + 1,
             );
+            if (delta.reason) {
+              const prevRemoved = sessionsRef.current.find(
+                (s) => s.id === delta.sessionId,
+              );
+              maybeShowForegroundFallbackRemovedErrorRef.current(
+                delta.sessionId,
+                prevRemoved,
+              );
+            }
             handleDeadSelectedSession(delta.sessionId, delta.reason);
           }
         } catch {
@@ -1525,6 +1596,7 @@ export function App() {
         doctorModalOpen ||
         remoteModalOpen ||
         endpointsModalOpen ||
+        notificationsModalOpen ||
         document.querySelector('[role="dialog"][aria-modal="true"]') !== null
       ) {
         return;
@@ -1549,26 +1621,69 @@ export function App() {
     doctorModalOpen,
     remoteModalOpen,
     endpointsModalOpen,
+    notificationsModalOpen,
     handleStartNewChat,
   ]);
 
-  const handleSelectSession = (sessionId: string) => {
-    draftNavEpochRef.current += 1;
-    pendingForkRef.current = null;
-    setIsCreatingChat(false);
-    setRestoredDraft(null);
-    if (sessionId !== selectedSessionId) {
-      setSessionConfigOptions(null);
-      setOptimisticUserMessage((prev) =>
-        prev && prev.sessionId === sessionId ? prev : null,
-      );
-    }
-    selectedSessionIdRef.current = sessionId;
-    setSelectedSessionId(sessionId);
-    writeSelectedSessionToUrl(sessionId);
-  };
+  const dismissSessionOsNotifications = useCallback(
+    (sessionId: string | null) => {
+      const mapKey = sessionId ?? "__generic__";
+      const active = fallbackNotificationsRef.current.get(mapKey);
+      if (active) {
+        for (const n of active) {
+          try {
+            n.close();
+          } catch {
+            // Ignore close errors.
+          }
+        }
+        fallbackNotificationsRef.current.delete(mapKey);
+      }
+      void getExistingPodiumSwRegistration().then(async (reg) => {
+        if (!reg || typeof reg.getNotifications !== "function") {
+          return;
+        }
+        try {
+          const list = await reg.getNotifications();
+          for (const n of list) {
+            const data = n.data as { sessionId?: string | null } | undefined;
+            if (sessionId === null) {
+              if (data?.sessionId === null || data?.sessionId === undefined) {
+                n.close();
+              }
+            } else if (data?.sessionId === sessionId) {
+              n.close();
+            }
+          }
+        } catch {
+          // Ignore browser notification query failures.
+        }
+      });
+    },
+    [],
+  );
 
-  const handleBackMobile = () => {
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      draftNavEpochRef.current += 1;
+      pendingForkRef.current = null;
+      setIsCreatingChat(false);
+      setRestoredDraft(null);
+      if (sessionId !== selectedSessionIdRef.current) {
+        setSessionConfigOptions(null);
+        setOptimisticUserMessage((prev) =>
+          prev && prev.sessionId === sessionId ? prev : null,
+        );
+      }
+      selectedSessionIdRef.current = sessionId;
+      setSelectedSessionId(sessionId);
+      writeSelectedSessionToUrl(sessionId);
+      dismissSessionOsNotifications(sessionId);
+    },
+    [dismissSessionOsNotifications],
+  );
+
+  const handleBackMobile = useCallback(() => {
     const wasCreating = isCreatingChat;
     draftNavEpochRef.current += 1;
     pendingForkRef.current = null;
@@ -1584,7 +1699,522 @@ export function App() {
         document.querySelector<HTMLElement>("[data-new-chat-trigger]")?.focus();
       });
     }
-  };
+  }, [isCreatingChat]);
+
+  const handleBackMobileRef = useRef(handleBackMobile);
+  handleBackMobileRef.current = handleBackMobile;
+
+  const emitForegroundFallbackNotification = useCallback(
+    (params: {
+      agentId: UnifiedSession["agentId"];
+      kind: PodiumAlertKind;
+      isRemote: boolean;
+      sessionId?: string;
+    }) => {
+      if (!fallbackEnabledRef.current) {
+        return;
+      }
+      if (
+        isPushSubscriptionHealthyAndActive(
+          currentPushSubRef.current,
+          pushVapidMismatchRef.current,
+        )
+      ) {
+        return;
+      }
+      const effectivePrefs =
+        currentPushSubRef.current?.preferences ?? fallbackPrefsRef.current;
+      if (effectivePrefs.muted) {
+        return;
+      }
+      const isApproval =
+        params.kind === "approval" || params.kind === "question";
+      if (isApproval && !effectivePrefs.approval) {
+        return;
+      }
+      if (params.kind === "error" && !effectivePrefs.error) {
+        return;
+      }
+      if (params.kind === "turn_complete" && !effectivePrefs.turnComplete) {
+        return;
+      }
+      if (
+        typeof window === "undefined" ||
+        !("Notification" in window) ||
+        window.Notification.permission !== "granted"
+      ) {
+        return;
+      }
+      // Suppress when this tab is both visible AND focused on the exact same session.
+      const isHidden =
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden";
+      const isFocused =
+        typeof document !== "undefined" &&
+        typeof document.hasFocus === "function"
+          ? document.hasFocus()
+          : !isHidden;
+      if (
+        !isHidden &&
+        isFocused &&
+        params.sessionId &&
+        selectedSessionIdRef.current === params.sessionId
+      ) {
+        return;
+      }
+
+      const { title, body } = buildRedactedNotificationContent(
+        params.agentId,
+        params.kind,
+        params.isRemote,
+      );
+      const tag = computeRedactedNotificationTag(params.kind, params.sessionId);
+      const targetSessionId =
+        params.sessionId && isSafePodiumSessionId(params.sessionId)
+          ? params.sessionId
+          : undefined;
+
+      try {
+        const instance = new window.Notification(title, {
+          body,
+          tag,
+          icon: "/podium/icons/icon-192.png",
+        });
+        const mapKey = targetSessionId ?? "__generic__";
+        const bucket = fallbackNotificationsRef.current.get(mapKey) ?? [];
+        bucket.push(instance);
+        fallbackNotificationsRef.current.set(mapKey, bucket);
+        instance.onclick = () => {
+          try {
+            window.focus();
+          } catch {
+            // Ignore focus restrictions.
+          }
+          setDoctorModalOpen(false);
+          setEndpointsModalOpen(false);
+          setRemoteModalOpen(false);
+          setNotificationsModalOpen(false);
+          if (targetSessionId) {
+            handleSelectSession(targetSessionId);
+          } else {
+            handleBackMobileRef.current();
+          }
+          instance.close();
+        };
+        instance.onclose = () => {
+          const list = fallbackNotificationsRef.current.get(mapKey);
+          if (!list) {
+            return;
+          }
+          const remaining = list.filter((item) => item !== instance);
+          if (remaining.length === 0) {
+            fallbackNotificationsRef.current.delete(mapKey);
+          } else {
+            fallbackNotificationsRef.current.set(mapKey, remaining);
+          }
+        };
+      } catch {
+        // Mobile Chrome throws on `new Notification()`; fall back to SW showNotification.
+        void getExistingPodiumSwRegistration().then((reg) => {
+          if (!reg || typeof reg.showNotification !== "function") {
+            return;
+          }
+          const url = targetSessionId
+            ? `/podium?session=${encodeURIComponent(targetSessionId)}`
+            : "/podium";
+          void reg.showNotification(title, {
+            body,
+            tag,
+            icon: "/podium/icons/icon-192.png",
+            data: {
+              url,
+              sessionId: targetSessionId ?? null,
+              kind: params.kind,
+            },
+          });
+        });
+      }
+    },
+    [handleSelectSession],
+  );
+
+  const maybeShowForegroundFallbackAlert = useCallback(
+    (prev: UnifiedSession | undefined, incoming: UnifiedSession) => {
+      // Skip all tracking allocations when foreground fallback is disabled or
+      // suppressed by a healthy Web Push subscription.
+      if (
+        !fallbackEnabledRef.current ||
+        isPushSubscriptionHealthyAndActive(
+          currentPushSubRef.current,
+          pushVapidMismatchRef.current,
+        )
+      ) {
+        return;
+      }
+
+      const recordFallbackKey = (key: string) => {
+        const set = fallbackNotifiedRequestsRef.current;
+        if (set.has(key)) {
+          set.delete(key);
+        }
+        set.add(key);
+        while (set.size > 500) {
+          const oldest = set.values().next().value;
+          if (oldest === undefined) {
+            break;
+          }
+          set.delete(oldest);
+        }
+      };
+
+      const recordCooldown = (key: string, now: number): boolean => {
+        const map = fallbackCooldownsRef.current;
+        const last = map.get(key) ?? 0;
+        if (now - last < 5_000) {
+          return false;
+        }
+        map.set(key, now);
+        if (map.size > 500) {
+          for (const [k, ts] of map) {
+            if (now - ts >= 5_000) {
+              map.delete(k);
+            }
+          }
+        }
+        return true;
+      };
+
+      const isRemote =
+        getSessionEndpointId(incoming) !== "local" ||
+        incoming.id.startsWith("ep:");
+      const pending = incoming.pendingInteractions ?? [];
+      if (pending.length > 0) {
+        const prevPendingIds = new Set(
+          (prev?.pendingInteractions ?? []).map((p) => p.requestId),
+        );
+        for (const item of pending) {
+          const reqKey = `${incoming.id}:${item.requestId}`;
+          if (
+            !prevPendingIds.has(item.requestId) &&
+            !fallbackNotifiedRequestsRef.current.has(reqKey)
+          ) {
+            recordFallbackKey(reqKey);
+            emitForegroundFallbackNotification({
+              agentId: incoming.agentId,
+              kind: item.kind === "user_input" ? "question" : "approval",
+              isRemote,
+              sessionId: incoming.id,
+            });
+          }
+        }
+      } else if (
+        (incoming.status === "waiting_approval" ||
+          incoming.status === "waiting_question") &&
+        prev !== undefined &&
+        (prev.status !== incoming.status ||
+          prev.updatedAt !== incoming.updatedAt)
+      ) {
+        const key = `${incoming.id}:status:${incoming.status}:${incoming.updatedAt}`;
+        if (!fallbackNotifiedRequestsRef.current.has(key)) {
+          recordFallbackKey(key);
+          emitForegroundFallbackNotification({
+            agentId: incoming.agentId,
+            kind:
+              incoming.status === "waiting_question" ? "question" : "approval",
+            isRemote,
+            sessionId: incoming.id,
+          });
+        }
+      }
+
+      const enteredError =
+        incoming.status === "error" && prev?.status !== "error";
+      const newLastError =
+        Boolean(incoming.lastError) && incoming.lastError !== prev?.lastError;
+      const isFreshWhenUntracked =
+        prev !== undefined ||
+        (() => {
+          const updatedMs = Date.parse(incoming.updatedAt);
+          return (
+            !Number.isFinite(updatedMs) || Date.now() - updatedMs <= 60_000
+          );
+        })();
+      if (isFreshWhenUntracked && (enteredError || newLastError)) {
+        const now = Date.now();
+        if (recordCooldown(`${incoming.id}:error`, now)) {
+          emitForegroundFallbackNotification({
+            agentId: incoming.agentId,
+            kind: "error",
+            isRemote,
+            sessionId: incoming.id,
+          });
+        }
+      }
+
+      if (
+        prev !== undefined &&
+        prev.status === "running" &&
+        incoming.status === "idle" &&
+        pending.length === 0
+      ) {
+        const now = Date.now();
+        if (recordCooldown(`${incoming.id}:turn_complete`, now)) {
+          emitForegroundFallbackNotification({
+            agentId: incoming.agentId,
+            kind: "turn_complete",
+            isRemote,
+            sessionId: incoming.id,
+          });
+        }
+      }
+    },
+    [emitForegroundFallbackNotification],
+  );
+
+  const maybeShowForegroundFallbackRemovedError = useCallback(
+    (sessionId: string, removedSession?: UnifiedSession) => {
+      const agentId =
+        removedSession?.agentId ?? extractAgentIdFromSessionId(sessionId);
+      if (!agentId) {
+        return;
+      }
+      const isRemote = removedSession
+        ? getSessionEndpointId(removedSession) !== "local" ||
+          removedSession.id.startsWith("ep:")
+        : sessionId.startsWith("ep:");
+      emitForegroundFallbackNotification({
+        agentId,
+        kind: "error",
+        isRemote,
+      });
+    },
+    [emitForegroundFallbackNotification],
+  );
+
+  const maybeShowForegroundFallbackAlertRef = useRef(
+    maybeShowForegroundFallbackAlert,
+  );
+  maybeShowForegroundFallbackAlertRef.current =
+    maybeShowForegroundFallbackAlert;
+  const maybeShowForegroundFallbackRemovedErrorRef = useRef(
+    maybeShowForegroundFallbackRemovedError,
+  );
+  maybeShowForegroundFallbackRemovedErrorRef.current =
+    maybeShowForegroundFallbackRemovedError;
+
+  // Unconditional Service Worker message listener for notificationclick deep-linking
+  // (works on both authorized view and LoginScreen by preserving ?session= in URL).
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+      return;
+    }
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | {
+            type?: string;
+            sessionId?: string | null;
+            url?: string;
+            endpoint?: string;
+          }
+        | undefined;
+      if (!msg) {
+        return;
+      }
+      if (
+        msg.type === "podium:push-endpoint-synced" &&
+        typeof msg.endpoint === "string" &&
+        msg.endpoint.length > 0
+      ) {
+        writeLastSyncedEndpoint(msg.endpoint);
+        return;
+      }
+      if (msg.type !== "podium:open-session") {
+        return;
+      }
+      setDoctorModalOpen(false);
+      setEndpointsModalOpen(false);
+      setRemoteModalOpen(false);
+      setNotificationsModalOpen(false);
+      if (typeof msg.sessionId === "string" && msg.sessionId.length > 0) {
+        if (!isSafePodiumSessionId(msg.sessionId)) {
+          return;
+        }
+        handleSelectSession(msg.sessionId);
+      } else {
+        // Generic /podium tap (test or removed-session error): clear selection so
+        // mobile viewports reveal the session sidebar without stealing focus to New Chat.
+        draftNavEpochRef.current += 1;
+        pendingForkRef.current = null;
+        setIsCreatingChat(false);
+        setRestoredDraft(null);
+        setSessionConfigOptions(null);
+        setOptimisticUserMessage(null);
+        selectedSessionIdRef.current = null;
+        setSelectedSessionId(null);
+        writeSelectedSessionToUrl(null);
+        dismissSessionOsNotifications(null);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    };
+  }, [handleSelectSession, dismissSessionOsNotifications]);
+
+  // Dismiss OS notifications for the currently open session whenever it becomes visible/focused.
+  useEffect(() => {
+    const clearIfVisible = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        selectedSessionIdRef.current
+      ) {
+        dismissSessionOsNotifications(selectedSessionIdRef.current);
+      }
+    };
+    clearIfVisible();
+    window.addEventListener("focus", clearIfVisible);
+    document.addEventListener("visibilitychange", clearIfVisible);
+    return () => {
+      window.removeEventListener("focus", clearIfVisible);
+      document.removeEventListener("visibilitychange", clearIfVisible);
+    };
+  }, [selectedSessionId, dismissSessionOsNotifications]);
+
+  // Lightweight post-auth push reconciliation + visibility re-check: makes ZERO
+  // network calls when no local PushSubscription exists in this browser.
+  useEffect(() => {
+    if (!isAuthorized) {
+      return;
+    }
+    let cancelled = false;
+    let lastCheckedAt = 0;
+
+    const reconcileLocalPush = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastCheckedAt < 30_000) {
+        return;
+      }
+      lastCheckedAt = now;
+      const reg = await getExistingPodiumSwRegistration();
+      if (cancelled) {
+        return;
+      }
+      if (!reg?.pushManager) {
+        if (currentPushSubRef.current !== null) {
+          setCurrentPushSub(null);
+          setPushVapidMismatch(false);
+          setPushNeedsReSync(false);
+        }
+        return;
+      }
+      let localSub: PushSubscription | null = null;
+      try {
+        localSub = await reg.pushManager.getSubscription();
+      } catch {
+        return;
+      }
+      if (cancelled) {
+        return;
+      }
+      if (!localSub) {
+        if (currentPushSubRef.current !== null) {
+          setCurrentPushSub(null);
+          setPushVapidMismatch(false);
+          setPushNeedsReSync(false);
+        }
+        return;
+      }
+      try {
+        const cfg = await fetchNotificationsConfig();
+        if (cancelled || !cfg.notificationsAllowed) {
+          return;
+        }
+        const subAppKey = getSubscriptionApplicationServerKeyB64(localSub);
+        const mismatch = Boolean(
+          !cfg.vapidReady ||
+          cfg.secretCorrupt ||
+          (cfg.vapidPublicKey && subAppKey && subAppKey !== cfg.vapidPublicKey),
+        );
+        const lookup = await lookupPushSubscription(localSub.endpoint);
+        if (cancelled) {
+          return;
+        }
+        if (lookup.subscription) {
+          writeStoredPushSubscriptionId(lookup.subscription.id);
+          writeLastSyncedEndpoint(localSub.endpoint);
+          setCurrentPushSub(lookup.subscription);
+          setPushVapidMismatch(mismatch);
+          setPushNeedsReSync(false);
+          setNotifPermission(detectNotificationCapabilities().permission);
+          return;
+        }
+        // Retry conditional replacement if the SW rotated the endpoint while signed out.
+        const lastSynced = await readSharedLastSyncedEndpoint();
+        if (cancelled) {
+          return;
+        }
+        if (lastSynced && lastSynced !== localSub.endpoint) {
+          const keys = extractPushSubscriptionKeys(localSub);
+          if (keys) {
+            try {
+              const replaced = await upsertPushSubscription({
+                endpoint: localSub.endpoint,
+                previousEndpoint: lastSynced,
+                replaceOnly: true,
+                keys,
+              });
+              if (!cancelled) {
+                writeStoredPushSubscriptionId(replaced.id);
+                writeLastSyncedEndpoint(localSub.endpoint);
+                setCurrentPushSub(replaced);
+                setPushVapidMismatch(mismatch);
+                setPushNeedsReSync(false);
+              }
+              return;
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 404) {
+                // Device was deleted on the server — do not resurrect.
+                writeStoredPushSubscriptionId(null);
+                writeLastSyncedEndpoint(null);
+                if (!cancelled) {
+                  setCurrentPushSub(null);
+                  setPushNeedsReSync(false);
+                }
+                return;
+              }
+              if (err instanceof ApiError && err.status === 409) {
+                if (!cancelled) {
+                  setCurrentPushSub(null);
+                  setPushNeedsReSync(true);
+                }
+                return;
+              }
+            }
+          }
+        }
+        if (!cancelled) {
+          setCurrentPushSub(null);
+          setPushVapidMismatch(mismatch);
+          setPushNeedsReSync(Boolean(readStoredPushSubscriptionId()));
+        }
+      } catch {
+        // Non-fatal background sync failure.
+      }
+    };
+
+    void reconcileLocalPush(true);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        void reconcileLocalPush(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [isAuthorized]);
 
   const handleCreateSession = useCallback(
     async (input: CreateSessionInput) => {
@@ -1705,12 +2335,55 @@ export function App() {
     remoteAgentsEpochRef.current = {};
     forkingSessionIdRef.current = null;
     pendingForkRef.current = null;
+    // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
+    try {
+      let currentDeviceSubId =
+        currentPushSubRef.current?.id ?? readStoredPushSubscriptionId();
+      const swReg = await getExistingPodiumSwRegistration();
+      const localSub = await swReg?.pushManager
+        ?.getSubscription()
+        .catch(() => null);
+      if (!currentDeviceSubId && localSub) {
+        const lookedUp = await lookupPushSubscription(localSub.endpoint).catch(
+          () => null,
+        );
+        currentDeviceSubId = lookedUp?.subscription?.id ?? null;
+      }
+      if (currentDeviceSubId) {
+        await deletePushSubscription(currentDeviceSubId).catch(() => undefined);
+        if (localSub) {
+          await localSub.unsubscribe().catch(() => undefined);
+        }
+      }
+    } catch {
+      // Best-effort cleanup on sign-out.
+    }
+    fallbackNotifiedRequestsRef.current.clear();
+    fallbackCooldownsRef.current.clear();
+    for (const list of fallbackNotificationsRef.current.values()) {
+      for (const n of list) {
+        try {
+          n.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+    fallbackNotificationsRef.current.clear();
+    writeStoredPushSubscriptionId(null);
+    writeLastSyncedEndpoint(null);
+    writeBrowserFallbackEnabled(false);
+    setCurrentPushSub(null);
+    setPushVapidMismatch(false);
+    setPushNeedsReSync(false);
+    setFallbackEnabled(false);
     await logoutSession().catch(() => undefined);
     setForkingSessionId(null);
     setPendingComposerDraft(null);
     setDoctorModalOpen(false);
     setRemoteModalOpen(false);
     setEndpointsModalOpen(false);
+    setNotificationsModalOpen(false);
     setRemoteModalReturnFocusSelector(undefined);
     setLocalNode(null);
     setEndpoints([]);
@@ -2313,6 +2986,15 @@ export function App() {
             }}
             onOpenDoctorModal={() => setDoctorModalOpen(true)}
             onOpenEndpointsModal={() => setEndpointsModalOpen(true)}
+            onOpenNotificationsModal={() => setNotificationsModalOpen(true)}
+            notificationBellStatus={deriveNotificationBellStatus({
+              currentSub: currentPushSub,
+              vapidMismatch: pushVapidMismatch,
+              needsReSync: pushNeedsReSync,
+              fallbackEnabled,
+              fallbackPrefs,
+              permission: notifPermission,
+            })}
             onCycleTheme={cycleTheme}
           />
         </div>
@@ -2448,6 +3130,39 @@ export function App() {
             onCreateEndpoint={handleCreateEndpoint}
             onUpdateEndpoint={handleUpdateEndpoint}
             onDeleteEndpoint={handleDeleteEndpoint}
+          />
+        </Suspense>
+      )}
+
+      {notificationsModalOpen && (
+        <Suspense fallback={null}>
+          <NotificationsModal
+            open={notificationsModalOpen}
+            onClose={() => setNotificationsModalOpen(false)}
+            fallbackEnabled={fallbackEnabled}
+            fallbackPrefs={fallbackPrefs}
+            onUpdateFallback={(enabled, prefs) => {
+              setFallbackEnabled(enabled);
+              setFallbackPrefs(prefs);
+              writeBrowserFallbackEnabled(enabled);
+              writeBrowserFallbackPrefs(prefs);
+            }}
+            onSyncComplete={({
+              currentSub,
+              vapidMismatch,
+              needsReSync,
+              permission,
+            }) => {
+              setCurrentPushSub(currentSub);
+              setPushVapidMismatch(vapidMismatch);
+              setPushNeedsReSync(needsReSync);
+              setNotifPermission(permission);
+            }}
+            onAuthError={(err) => {
+              if (isAuthOrOriginError(err)) {
+                void checkAuth();
+              }
+            }}
           />
         </Suspense>
       )}

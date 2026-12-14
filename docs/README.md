@@ -47,6 +47,7 @@ These explain why a feature was built or deferred. Their status blocks identify 
 | [Podium Session Fork (Busy or Idle), 2026-12-11](2026-12-11-podium-session-fork-design.md)             | Implemented on `v3`; busy/idle multi-agent fork across Codex, Claude, Copilot, Antigravity with safe defaults                          |
 | [Podium Diff & Mermaid Rendering, 2026-12-11](2026-12-11-podium-diff-mermaid-design.md)                | Implemented on `v3`; unified tool/Markdown diffs, lazy `beautiful-mermaid` sandboxed `<img src="blob:">`, strict CSP                   |
 | [Podium Multi-AM Endpoints Support, 2026-12-11](2026-12-11-podium-multi-endpoint-design.md)            | Implemented on `v3`; server-side Peer Hub, DNS-pinned SSRF guard, SecretStorage credentials, 1-hop anti-loop, unified multi-machine UI |
+| [Podium Remote Notifications & Mobile PWA, 2026-12-12](2026-12-12-podium-notifications-pwa-design.md)  | Implemented on `v3`; zero-dependency RFC 8291/8292 Web Push, strict SSRF transport, PWA shell, Portal aggregation, per-device controls |
 
 ## Maintaining Documentation
 

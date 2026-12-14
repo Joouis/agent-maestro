@@ -150,6 +150,7 @@ export interface PodiumSettings {
   awayMode: boolean;
   awayModeEffective: boolean;
   activeClients: number;
+  pushResponderActive?: boolean;
   claudeHook: ClaudeHookStatus;
 }
 
@@ -525,6 +526,30 @@ export interface EndpointSessionsSyncEvent {
   endpointId: string;
   generation: number;
   sessions: UnifiedSession[];
+  /**
+   * Internal-only flag distinguishing a cached bootstrap replay emitted synchronously
+   * by `subscribeFederatedEvents` from a fresh live peer snapshot sync.
+   * Stripped before serializing browser SSE frames.
+   */
+  isCachedReplay?: boolean;
+  /**
+   * Internal-only flag indicating the upstream SSE connection is already live and synced
+   * (so no fresh snapshot will arrive immediately after a cached bootstrap replay).
+   * Stripped before serializing browser SSE frames.
+   */
+  upstreamActive?: boolean;
+  /**
+   * Internal-only keys (`${sessionId}:${requestId}`) of pending interactions
+   * received live in `syncBuffer` while the initial peer snapshot was in flight.
+   * Stripped before serializing browser SSE frames.
+   */
+  liveRequestKeys?: string[];
+  /**
+   * Internal-only terminal failure `session_removed` events (with `reason`) folded
+   * from `syncBuffer` during snapshot sync so NotificationManager never loses them.
+   * Stripped before serializing browser SSE frames.
+   */
+  bufferedRemovedErrors?: Array<{ sessionId: string; reason: string }>;
 }
 
 export interface EndpointRemovedEvent {
@@ -550,4 +575,52 @@ export type EndpointTestResult =
       code: string;
       message: string;
       latencyMs?: number;
+    };
+
+export interface NotificationPreferences {
+  approval: boolean;
+  error: boolean;
+  turnComplete: boolean;
+  muted: boolean;
+}
+
+export interface PushSubscriptionPublicView {
+  id: string;
+  label: string;
+  endpointHost: string;
+  registeredOrigin?: string;
+  preferences: NotificationPreferences;
+  reauthRequired: boolean;
+  /** True when the server still considers this device eligible for active background push delivery (within 30-day freshness, unmuted, auth-matched, <5 failures). */
+  watcherEligible?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastAcceptedAt?: string;
+  lastErrorAt?: string;
+  lastErrorCode?: string;
+  consecutiveFailures: number;
+}
+
+export interface NotificationsConfigResponse {
+  notificationsAllowed: boolean;
+  notificationsReason?: "admin_key_required";
+  vapidPublicKey: string | null;
+  vapidReady: boolean;
+  secretLocked?: boolean;
+  secretCorrupt?: boolean;
+  authRequired: boolean;
+  subscriptions: PushSubscriptionPublicView[];
+}
+
+export type PushTestResult =
+  | {
+      ok: true;
+      status: number;
+      latencyMs: number;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      removed?: boolean;
     };

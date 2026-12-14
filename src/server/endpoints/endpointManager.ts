@@ -538,7 +538,10 @@ export class EndpointManager {
    * `endpoint_sessions_sync` snapshots BEFORE any subsequent live deltas, and
    * starts upstream peer SSE connections lazily.
    */
-  subscribeFederatedEvents(listener: EndpointEventListener): () => void {
+  subscribeFederatedEvents(
+    listener: EndpointEventListener,
+    options?: { immediateStopWhenIdle?: boolean },
+  ): () => void {
     if (this.stopped) {
       this.stopped = false;
     }
@@ -561,6 +564,8 @@ export class EndpointManager {
             endpointId: state.record.id,
             generation: state.generation,
             sessions: state.sessionsCache,
+            isCachedReplay: true,
+            upstreamActive: state.sseConnected && !state.syncingSnapshot,
           },
         });
       }
@@ -569,10 +574,21 @@ export class EndpointManager {
     this.federatedListeners.add(listener);
     this.ensureAllUpstreamSseStarted();
 
+    const immediateStopWhenIdle = Boolean(options?.immediateStopWhenIdle);
     return () => {
       this.federatedListeners.delete(listener);
       if (this.federatedListeners.size === 0) {
-        this.scheduleUpstreamIdleStop();
+        if (immediateStopWhenIdle) {
+          if (this.idleGraceTimer) {
+            clearTimeout(this.idleGraceTimer);
+            this.idleGraceTimer = undefined;
+          }
+          for (const state of this.endpoints.values()) {
+            this.stopEndpointUpstream(state, { keepSessionStreams: true });
+          }
+        } else {
+          this.scheduleUpstreamIdleStop();
+        }
       }
     };
   }
@@ -3291,14 +3307,34 @@ export class EndpointManager {
         merged.set(session.id, session);
       }
       // Apply buffered deltas in order so concurrent deletes/updates during the
-      // snapshot GET are never resurrected or lost.
+      // snapshot GET are never resurrected or lost, and record any live pending
+      // interaction keys and terminal failure removals for NotificationManager.
+      const liveRequestKeySet = new Set<string>();
+      const bufferedRemovedErrors: Array<{
+        sessionId: string;
+        reason: string;
+      }> = [];
       for (const item of state.syncBuffer) {
         if (item.delta.type === "session_removed") {
           merged.delete(item.delta.sessionId);
+          if (item.delta.reason && item.delta.reason.trim().length > 0) {
+            bufferedRemovedErrors.push({
+              sessionId: item.delta.sessionId,
+              reason: item.delta.reason,
+            });
+          }
         } else if (item.delta.session) {
           merged.set(item.delta.session.id, item.delta.session);
+          for (const interaction of item.delta.session.pendingInteractions ??
+            []) {
+            liveRequestKeySet.add(
+              `${item.delta.session.id}:${interaction.requestId}`,
+            );
+          }
         }
       }
+      const liveRequestKeys =
+        liveRequestKeySet.size > 0 ? Array.from(liveRequestKeySet) : undefined;
 
       const sorted = Array.from(merged.values()).sort((a, b) =>
         b.updatedAt.localeCompare(a.updatedAt),
@@ -3317,6 +3353,10 @@ export class EndpointManager {
           endpointId: state.record.id,
           generation: gen,
           sessions: sorted,
+          ...(liveRequestKeys ? { liveRequestKeys } : {}),
+          ...(bufferedRemovedErrors.length > 0
+            ? { bufferedRemovedErrors }
+            : {}),
         },
       });
     } catch (err) {

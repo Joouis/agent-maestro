@@ -188,6 +188,11 @@
         "command": "agent-maestro.regeneratePodiumNodeId",
         "title": "Regenerate Podium Node ID",
         "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.clearPodiumPushSubscriptions",
+        "title": "Clear Podium Push Subscriptions",
+        "category": "Agent Maestro"
       }
     ]
   },

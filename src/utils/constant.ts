@@ -18,3 +18,10 @@ export const PODIUM_NODE_ID_STATE_KEY = "agent-maestro.podiumNodeId";
 export const PODIUM_ENDPOINTS_STATE_KEY = "agent-maestro.podiumEndpoints";
 
 export const ENDPOINT_API_KEY_SECRET_PREFIX = "agent-maestro.endpointApiKey.";
+
+export const PODIUM_VAPID_SECRET_PREFIX = "agent-maestro.podiumVapidKeypair.";
+
+export const PODIUM_PUSH_AUTH_STATE_SECRET_PREFIX =
+  "agent-maestro.podiumPushAuthState.";
+
+export const PODIUM_PUSH_SUB_SECRET_PREFIX = "agent-maestro.pushSubSecret.";

@@ -502,6 +502,7 @@ export const PodiumSettingsSchema = z
     awayMode: z.boolean(),
     awayModeEffective: z.boolean(),
     activeClients: z.number().int().nonnegative(),
+    pushResponderActive: z.boolean().optional(),
     claudeHook: ClaudeHookStatusSchema,
   })
   .openapi("PodiumSettings");
@@ -664,3 +665,129 @@ export const SessionDeltaSchema = z.object({
   sessionId: z.string(),
   reason: z.string().optional(),
 });
+
+// ============================================================================
+// REMOTE PUSH NOTIFICATIONS SCHEMAS
+// ============================================================================
+
+export const NotificationPreferencesSchema = z
+  .object({
+    approval: z.boolean(),
+    error: z.boolean(),
+    turnComplete: z.boolean(),
+    muted: z.boolean(),
+  })
+  .openapi("NotificationPreferences");
+
+export const NotificationPreferencesPatchSchema = z
+  .object({
+    approval: z.boolean().optional(),
+    error: z.boolean().optional(),
+    turnComplete: z.boolean().optional(),
+    muted: z.boolean().optional(),
+  })
+  .openapi("NotificationPreferencesPatch");
+
+export const PushSubscriptionPublicViewSchema = z
+  .object({
+    id: z.string(),
+    label: z.string(),
+    endpointHost: z.string(),
+    registeredOrigin: z.string().optional(),
+    preferences: NotificationPreferencesSchema,
+    reauthRequired: z.boolean(),
+    watcherEligible: z.boolean().optional(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+    lastAcceptedAt: z.string().optional(),
+    lastErrorAt: z.string().optional(),
+    lastErrorCode: z.string().optional(),
+    consecutiveFailures: z.number().int().nonnegative(),
+  })
+  .openapi("PushSubscriptionPublicView");
+
+export const NotificationsConfigResponseSchema = z
+  .object({
+    notificationsAllowed: z.boolean(),
+    notificationsReason: z.literal("admin_key_required").optional(),
+    vapidPublicKey: z.string().nullable(),
+    vapidReady: z.boolean(),
+    secretLocked: z.boolean().optional(),
+    secretCorrupt: z.boolean().optional(),
+    authRequired: z.boolean(),
+    subscriptions: z.array(PushSubscriptionPublicViewSchema),
+  })
+  .openapi("NotificationsConfigResponse");
+
+export const VapidKeyResponseSchema = z
+  .object({
+    vapidPublicKey: z.string(),
+  })
+  .openapi("VapidKeyResponse");
+
+export const UpsertPushSubscriptionRequestSchema = z
+  .object({
+    endpoint: z.string().trim().min(1).max(2048),
+    previousEndpoint: z.string().trim().min(1).max(2048).optional(),
+    replaceOnly: z.boolean().optional(),
+    keys: z.object({
+      p256dh: z.string().trim().min(1).max(128),
+      auth: z.string().trim().min(1).max(64),
+    }),
+    label: z.string().trim().min(1).max(60).optional(),
+    preferences: NotificationPreferencesPatchSchema.optional(),
+  })
+  .openapi("UpsertPushSubscriptionRequest");
+
+export const LookupPushSubscriptionRequestSchema = z
+  .object({
+    endpoint: z.string().trim().min(1).max(2048),
+  })
+  .openapi("LookupPushSubscriptionRequest");
+
+export const LookupPushSubscriptionResponseSchema = z
+  .object({
+    subscription: PushSubscriptionPublicViewSchema.nullable(),
+  })
+  .openapi("LookupPushSubscriptionResponse");
+
+export const UpdatePushSubscriptionRequestSchema = z
+  .object({
+    label: z.string().trim().min(1).max(60).optional(),
+    preferences: NotificationPreferencesPatchSchema.optional(),
+  })
+  .refine(
+    (data) => data.label !== undefined || data.preferences !== undefined,
+    { message: "At least one field (label or preferences) must be provided" },
+  )
+  .openapi("UpdatePushSubscriptionRequest");
+
+export const DeletePushSubscriptionResponseSchema = z
+  .object({
+    deleted: z.literal(true),
+    warning: z.string().optional(),
+  })
+  .openapi("DeletePushSubscriptionResponse");
+
+export const ClearPushSubscriptionsResponseSchema = z
+  .object({
+    deletedCount: z.number().int().nonnegative(),
+    warning: z.string().optional(),
+  })
+  .openapi("ClearPushSubscriptionsResponse");
+
+export const PushTestResponseSchema = z
+  .union([
+    z.object({
+      ok: z.literal(true),
+      status: z.number().int(),
+      latencyMs: z.number().nonnegative(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.string(),
+      message: z.string(),
+      removed: z.boolean().optional(),
+    }),
+  ])
+  .openapi("PushTestResponse");
