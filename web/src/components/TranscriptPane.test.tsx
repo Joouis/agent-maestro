@@ -327,8 +327,8 @@ describe("TranscriptPane", () => {
     });
   });
 
-  it("renders a read-only Model · Effort summary pill in the header using friendly labels and configOptions fallback", () => {
-    const { rerender } = renderPane([], {
+  it("does not duplicate model and effort in the header (rendered only in bottom composer toolbar)", () => {
+    renderPane([], {
       session: makeSession({
         config: {
           model: "gpt-6.2-astra",
@@ -344,38 +344,12 @@ describe("TranscriptPane", () => {
       },
     });
 
-    const summary = screen.getByTestId("header-config-summary");
-    expect(summary.textContent).toBe("GPT-6.2 Astra · XHigh");
-    expect(summary.className).not.toContain("hidden");
-
-    // Falls back to configOptions.current when session.config is absent.
-    rerender(
-      <TranscriptPane
-        session={makeSession({ config: undefined })}
-        configOptions={{
-          models: [{ value: "claude-sonnet-4.6", label: "Claude Sonnet 4.6" }],
-          efforts: [{ value: "high", label: "High" }],
-          permissionModes: [],
-          current: { model: "claude-sonnet-4.6", effort: "high" },
-          editable: { model: true, effort: true, permissionMode: false },
-        }}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
+    expect(screen.queryByTestId("header-config-summary")).toBeNull();
+    expect(screen.getByTestId("session-config-toolbar").textContent).toContain(
+      "GPT-6.2 Astra",
     );
-    expect(screen.getByTestId("header-config-summary").textContent).toBe(
-      "Claude Sonnet 4.6 · High",
+    expect(screen.getByTestId("session-config-toolbar").textContent).toContain(
+      "XHigh",
     );
   });
 
@@ -857,5 +831,57 @@ describe("TranscriptPane", () => {
         "Initial draft + in-flight edit",
       );
     });
+  });
+
+  it("clips approval card dock horizontally and wraps long titles/commands without page overflow", () => {
+    const longCmd =
+      "python3 -c 'print(\"x\" * 500)' && curl https://example.com/" +
+      "very-long-unbroken-segment-".repeat(12);
+    const { container } = render(
+      <TranscriptPane
+        session={makeSession()}
+        events={[]}
+        loading={false}
+        pendingInteractions={[
+          {
+            requestId: "req-overflow-1",
+            sessionId: "codex:s1",
+            ts: "2026-12-14T16:49:00.000Z",
+            kind: "command_approval",
+            title: `Approve run_command: ${"longtoken".repeat(20)}`,
+            command: longCmd,
+            detail: JSON.stringify({ arg: "y".repeat(400) }),
+            cwd: "/home/john/very/long/workspace/path",
+            actions: ["accept", "decline", "cancel"],
+          },
+        ]}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRefreshSession={vi.fn().mockResolvedValue(makeSession())}
+        onSendMessage={vi.fn().mockResolvedValue(undefined)}
+        onInterruptTurn={vi.fn().mockResolvedValue(undefined)}
+        onRespondInteraction={vi.fn().mockResolvedValue(undefined)}
+        onToggleAwayMode={vi.fn().mockResolvedValue(undefined)}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    const region = container.querySelector('[role="region"]');
+    expect(region).toBeTruthy();
+    expect(region?.className).toContain("overflow-hidden");
+    expect(region?.className).toContain("max-w-full");
+
+    const dockScroll = region?.parentElement?.parentElement;
+    expect(dockScroll?.className).toContain("overflow-x-hidden");
+    expect(dockScroll?.className).toContain("overflow-y-auto");
+
+    const preBlocks = Array.from(region?.querySelectorAll("pre") ?? []);
+    expect(preBlocks.length).toBe(2);
+    for (const pre of preBlocks) {
+      expect(pre.className).toContain("max-w-full");
+      expect(pre.className).toContain("overflow-auto");
+    }
   });
 });

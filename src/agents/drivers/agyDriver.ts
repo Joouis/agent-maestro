@@ -109,6 +109,16 @@ const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
   createSession: true,
 };
 
+const AGY_BYPASS_PERMISSION_MODE = "bypassPermissions";
+
+const AGY_BYPASS_MODE_OPTION: SessionConfigOption = {
+  value: AGY_BYPASS_PERMISSION_MODE,
+  label: "Bypass Permissions",
+  description:
+    "Auto-approve all tool permission requests (--dangerously-skip-permissions).",
+  dangerous: true,
+};
+
 const AGY_FALLBACK_MODES: readonly SessionConfigOption[] = [
   {
     value: "default",
@@ -125,9 +135,16 @@ const AGY_FALLBACK_MODES: readonly SessionConfigOption[] = [
     label: "Plan",
     description: "Plan carefully before executing a task.",
   },
+  AGY_BYPASS_MODE_OPTION,
 ];
 
-const AGY_VALID_MODES = new Set(["default", "accept-edits", "plan"]);
+const AGY_VALID_MODES = new Set([
+  "default",
+  "accept-edits",
+  "plan",
+  AGY_BYPASS_PERMISSION_MODE,
+]);
+const AGY_ACP_WIRE_MODES = new Set(["default", "accept-edits", "plan"]);
 const AGY_VALID_EFFORTS = new Set([
   "none",
   "minimal",
@@ -240,7 +257,7 @@ function parseAgyForkMarker(raw: string): AgyForkMarker | undefined {
     return undefined;
   }
   const safePermissionMode = asString(rec.safePermissionMode);
-  if (!safePermissionMode || !AGY_VALID_MODES.has(safePermissionMode)) {
+  if (!safePermissionMode || !AGY_ACP_WIRE_MODES.has(safePermissionMode)) {
     return undefined;
   }
   const explicitRaw = asString(rec.explicitPermissionMode);
@@ -305,7 +322,11 @@ export interface AgyDriverOptions {
   /** Injectable ACP `session/list` metadata loader for tests. */
   fetchAcpSessionList?: () => Promise<AcpSessionSummary[]>;
   /** Injectable ACP transport factory for unit tests. */
-  createTransport?: (nativeId: string, cwd: string) => AcpTransport;
+  createTransport?: (
+    nativeId: string,
+    cwd: string,
+    options?: { bypassPermissions?: boolean },
+  ) => AcpTransport;
 }
 
 interface AgySharedCatalog {
@@ -807,6 +828,7 @@ export class AgyDriver implements AgentDriver {
   private readonly createTransportFn?: (
     nativeId: string,
     cwd: string,
+    options?: { bypassPermissions?: boolean },
   ) => AcpTransport;
   private readonly managed: AcpManagedSessionController;
 
@@ -830,6 +852,13 @@ export class AgyDriver implements AgentDriver {
     string,
     ParsedAcpSessionConfigState
   >();
+  /**
+   * Sessions whose live/desired ACP child runs with `--dangerously-skip-permissions`.
+   * Kept in memory per session (never persisted globally across new chats or forks).
+   */
+  private readonly sessionBypassEnabled = new Set<string>();
+  /** Whether the currently open ACP child process for `nativeId` was spawned with `--dangerously-skip-permissions`. */
+  private readonly runtimeBypassFlag = new Map<string, boolean>();
   private readonly pendingTails = new Map<
     string,
     Promise<AgySessionTail | undefined>
@@ -913,10 +942,18 @@ export class AgyDriver implements AgentDriver {
       busyLockReason: BUSY_LOCK_REASON,
       idleTimeoutMs: options.idleTimeoutMs,
       platform: this.platform,
-      createClient: (nativeId, cwd, callbacks) =>
-        this.createAcpClient(nativeId, cwd, callbacks),
-      createClientForNew: (cwd, callbacks) =>
-        this.createAcpClient("__new__", cwd, callbacks),
+      createClient: (nativeId, cwd, callbacks, preSpawnContext) => {
+        const preCtx = asRecord(preSpawnContext);
+        const bypassPermissions = preCtx?.bypassPermissions === true;
+        return this.createAcpClient(nativeId, cwd, callbacks, {
+          bypassPermissions,
+        });
+      },
+      createClientForNew: (cwd, callbacks, requestedConfig) =>
+        this.createAcpClient("__new__", cwd, callbacks, {
+          bypassPermissions:
+            requestedConfig?.permissionMode === AGY_BYPASS_PERMISSION_MODE,
+        }),
       assertNotExternallyLocked: async (nativeId) => {
         const locked = await this.checkPresenceLocked(nativeId, true);
         if (locked) {
@@ -946,11 +983,24 @@ export class AgyDriver implements AgentDriver {
           );
           verifiedCwd = verified.canonicalPath;
         }
+        const pendingPerm =
+          this.pendingConfigOverrides.get(nativeId)?.permissionMode;
+        const desiredPermission =
+          !hasDisk && forkMarker
+            ? (pendingPerm ??
+              forkMarker.explicitPermissionMode ??
+              forkMarker.safePermissionMode)
+            : pendingPerm;
+        const bypassPermissions =
+          desiredPermission === AGY_BYPASS_PERMISSION_MODE ||
+          (desiredPermission === undefined &&
+            this.sessionBypassEnabled.has(nativeId));
         return {
           hasDisk,
           forkMarker,
           requiresVerifiedCwd: !hasDisk && Boolean(forkMarker),
           verifiedCwd,
+          bypassPermissions,
         };
       },
       afterLoad: async (nativeId, info) => {
@@ -970,6 +1020,13 @@ export class AgyDriver implements AgentDriver {
         const preCtx = asRecord(info.preSpawnContext);
         const hasDisk = preCtx?.hasDisk === true;
         const forkMarker = preCtx?.forkMarker as AgyForkMarker | undefined;
+        const bypassSpawned = preCtx?.bypassPermissions === true;
+        this.runtimeBypassFlag.set(nativeId, bypassSpawned);
+        if (bypassSpawned) {
+          this.sessionBypassEnabled.add(nativeId);
+        } else {
+          this.sessionBypassEnabled.delete(nativeId);
+        }
 
         const pending = this.pendingConfigOverrides.get(nativeId);
         const requiredPermissionMode =
@@ -979,11 +1036,20 @@ export class AgyDriver implements AgentDriver {
               forkMarker.safePermissionMode)
             : pending?.permissionMode;
 
+        // `bypassPermissions` is enforced via the CLI `--dangerously-skip-permissions`
+        // flag (not an ACP `mode` wire value); keep ACP's underlying mode at `default`
+        // (or whatever ACP reported) and clear the pending permissionMode once spawned.
+        const wirePermissionMode =
+          requiredPermissionMode !== undefined &&
+          AGY_ACP_WIRE_MODES.has(requiredPermissionMode)
+            ? requiredPermissionMode
+            : undefined;
+
         const patchToApply: UpdateSessionConfigInput = {
           ...(pending?.model !== undefined ? { model: pending.model } : {}),
           ...(pending?.effort !== undefined ? { effort: pending.effort } : {}),
-          ...(requiredPermissionMode !== undefined
-            ? { permissionMode: requiredPermissionMode }
+          ...(wirePermissionMode !== undefined
+            ? { permissionMode: wirePermissionMode }
             : {}),
         };
 
@@ -1005,6 +1071,7 @@ export class AgyDriver implements AgentDriver {
               error,
             );
             this.acpConfigBySession.delete(nativeId);
+            this.runtimeBypassFlag.delete(nativeId);
             this.pendingConfigOverrides.delete(nativeId);
             this.lastEmittedState.delete(nativeId);
             void this.emitSessionUpdate(nativeId);
@@ -1020,30 +1087,40 @@ export class AgyDriver implements AgentDriver {
           }
         }
 
-        // Fail-closed wire-order verification immediately before prompt dispatch
-        // whenever a fork safe/explicit mode or explicit pending permissionMode is required.
-        if (requiredPermissionMode !== undefined) {
+        if (requiredPermissionMode === AGY_BYPASS_PERMISSION_MODE) {
+          if (!bypassSpawned) {
+            throw new AgentControlError(
+              "unsupported",
+              "Antigravity runtime was not started with --dangerously-skip-permissions",
+            );
+          }
+          this.consumePendingOverrides(nativeId, {
+            permissionMode: AGY_BYPASS_PERMISSION_MODE,
+          });
+        } else if (wirePermissionMode !== undefined) {
+          // Fail-closed wire-order verification immediately before prompt dispatch
+          // whenever a fork safe/explicit mode or explicit pending permissionMode is required.
           let effectivePerm =
             this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
-          if (effectivePerm !== requiredPermissionMode) {
+          if (effectivePerm !== wirePermissionMode) {
             try {
               await this.applyAgyAcpConfigPatch(nativeId, info.client, {
-                permissionMode: requiredPermissionMode,
+                permissionMode: wirePermissionMode,
               });
             } catch (error) {
               throw new AgentControlError(
                 "unsupported",
                 error instanceof Error
-                  ? `Antigravity rejected permission mode "${requiredPermissionMode}": ${error.message}`
-                  : `Antigravity rejected permission mode "${requiredPermissionMode}"`,
+                  ? `Antigravity rejected permission mode "${wirePermissionMode}": ${error.message}`
+                  : `Antigravity rejected permission mode "${wirePermissionMode}"`,
               );
             }
             effectivePerm =
               this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
-            if (effectivePerm !== requiredPermissionMode) {
+            if (effectivePerm !== wirePermissionMode) {
               throw new AgentControlError(
                 "unsupported",
-                `Antigravity failed to confirm permission mode "${requiredPermissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
+                `Antigravity failed to confirm permission mode "${wirePermissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
               );
             }
           }
@@ -1068,6 +1145,13 @@ export class AgyDriver implements AgentDriver {
 
         const targetPermission =
           info.requestedConfig?.permissionMode ?? "default";
+        const wantsBypass = targetPermission === AGY_BYPASS_PERMISSION_MODE;
+        this.runtimeBypassFlag.set(nativeId, wantsBypass);
+        if (wantsBypass) {
+          this.sessionBypassEnabled.add(nativeId);
+        } else {
+          this.sessionBypassEnabled.delete(nativeId);
+        }
         // Apply model first so `this.acpConfigBySession` reflects the selected
         // model's supported `thought_level` options before deciding effort.
         const currentAfterInit = this.acpConfigBySession.get(nativeId)?.current;
@@ -1102,7 +1186,10 @@ export class AgyDriver implements AgentDriver {
         ) {
           remainingPatch.effort = info.requestedConfig.effort;
         }
-        if (currentAfterModel?.permissionMode !== targetPermission) {
+        if (
+          !wantsBypass &&
+          currentAfterModel?.permissionMode !== targetPermission
+        ) {
           remainingPatch.permissionMode = targetPermission;
         }
 
@@ -1128,29 +1215,31 @@ export class AgyDriver implements AgentDriver {
 
         // Verify effective permission mode immediately before `startPrompt`
         // dispatch (fail closed if missing/undefined OR reverted by a trailing
-        // notification during config setup).
-        let effectivePerm =
-          this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
-        if (effectivePerm !== targetPermission) {
-          try {
-            await this.applyAgyAcpConfigPatch(nativeId, info.client, {
-              permissionMode: targetPermission,
-            });
-          } catch (error) {
-            throw new AgentControlError(
-              "unsupported",
-              error instanceof Error
-                ? `Antigravity rejected permission mode "${targetPermission}": ${error.message}`
-                : `Antigravity rejected permission mode "${targetPermission}"`,
-            );
-          }
-          effectivePerm =
+        // notification during config setup). Bypass mode is enforced via CLI flag.
+        if (!wantsBypass) {
+          let effectivePerm =
             this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
           if (effectivePerm !== targetPermission) {
-            throw new AgentControlError(
-              "unsupported",
-              `Antigravity failed to confirm permission mode "${targetPermission}" (effective: ${effectivePerm ?? "unknown"})`,
-            );
+            try {
+              await this.applyAgyAcpConfigPatch(nativeId, info.client, {
+                permissionMode: targetPermission,
+              });
+            } catch (error) {
+              throw new AgentControlError(
+                "unsupported",
+                error instanceof Error
+                  ? `Antigravity rejected permission mode "${targetPermission}": ${error.message}`
+                  : `Antigravity rejected permission mode "${targetPermission}"`,
+              );
+            }
+            effectivePerm =
+              this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            if (effectivePerm !== targetPermission) {
+              throw new AgentControlError(
+                "unsupported",
+                `Antigravity failed to confirm permission mode "${targetPermission}" (effective: ${effectivePerm ?? "unknown"})`,
+              );
+            }
           }
         }
 
@@ -1162,7 +1251,12 @@ export class AgyDriver implements AgentDriver {
             ...(remainingPatch.effort ? { effort: remainingPatch.effort } : {}),
             permissionMode: targetPermission,
           },
-          this.acpConfigBySession.get(nativeId)?.current,
+          mergeConfigValues(
+            this.acpConfigBySession.get(nativeId)?.current,
+            wantsBypass
+              ? { permissionMode: AGY_BYPASS_PERMISSION_MODE }
+              : undefined,
+          ),
         );
         this.lastErrorBySession.delete(nativeId);
         this.stagedCreatedSessions.set(nativeId, {
@@ -1200,6 +1294,7 @@ export class AgyDriver implements AgentDriver {
       },
       onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
         this.acpConfigBySession.delete(nativeId);
+        this.runtimeBypassFlag.delete(nativeId);
         await this.handlePostRuntimeClose(
           nativeId,
           terminalError,
@@ -2027,6 +2122,8 @@ export class AgyDriver implements AgentDriver {
     this.managed.dispose();
     this.pendingConfigOverrides.clear();
     this.acpConfigBySession.clear();
+    this.sessionBypassEnabled.clear();
+    this.runtimeBypassFlag.clear();
     this.stagedCreatedSessions.clear();
     this.createdSessions.clear();
     this.createdCwdBySession.clear();
@@ -2158,6 +2255,7 @@ export class AgyDriver implements AgentDriver {
     if (!hasDisk) {
       const wasCreated = this.createdSessions.delete(nativeId);
       this.createdCwdBySession.delete(nativeId);
+      this.sessionBypassEnabled.delete(nativeId);
       this.activeTails.delete(nativeId);
       this.lastErrorBySession.delete(nativeId);
       this.lastEmittedState.delete(nativeId);
@@ -2481,13 +2579,18 @@ export class AgyDriver implements AgentDriver {
       });
     }
 
-    const permissionModes = (
+    const basePermissionModes = (
       sessionCatalog && sessionCatalog.permissionModes.length > 0
         ? sessionCatalog.permissionModes
         : sharedCatalog && sharedCatalog.permissionModes.length > 0
           ? sharedCatalog.permissionModes
           : AGY_FALLBACK_MODES
     ).slice();
+    const permissionModes = basePermissionModes.some(
+      (opt) => opt.value === AGY_BYPASS_PERMISSION_MODE,
+    )
+      ? basePermissionModes
+      : [...basePermissionModes, AGY_BYPASS_MODE_OPTION];
 
     const canConfigure = session
       ? session.capabilities.configureSession
@@ -2641,54 +2744,116 @@ export class AgyDriver implements AgentDriver {
     };
 
     const appliedLive: SessionConfig = {};
-    let activeApply: { applied: true; result: void } | { applied: false };
-    try {
-      activeApply = await this.managed.withActiveClient(
-        nativeId,
-        async (client) => {
-          await this.applyAgyAcpConfigPatch(
-            nativeId,
-            client,
-            normalizedPatch,
-            appliedLive,
-          );
-        },
-      );
-    } catch (error) {
-      if (Object.keys(appliedLive).length > 0) {
-        this.consumePendingOverrides(nativeId, appliedLive);
-        this.lastEmittedState.delete(nativeId);
-        void this.emitSessionUpdate(nativeId);
-      }
-      if (error instanceof AgentControlError) {
-        throw error;
-      }
-      throw new AgentControlError(
-        "unsupported",
-        error instanceof Error
-          ? error.message
-          : "Failed to apply Antigravity configuration change",
-      );
-    }
+    const runtimeOpen = this.managed.hasRuntime(nativeId);
+    const currentRuntimeBypass = this.runtimeBypassFlag.get(nativeId) === true;
+    const permChange = normalizedPatch.permissionMode;
+    const needsRuntimeRestartForBypass =
+      runtimeOpen &&
+      permChange !== undefined &&
+      (permChange === AGY_BYPASS_PERMISSION_MODE) !== currentRuntimeBypass;
 
-    if (activeApply.applied) {
-      // Persist pre-turn explicit mode only AFTER live RPC confirmation so a
-      // rejected mode is never saved on disk.
-      if (appliedLive.permissionMode !== undefined) {
-        await persistPreTurnForkMode(appliedLive.permissionMode);
+    if (needsRuntimeRestartForBypass) {
+      // `--dangerously-skip-permissions` is a process-level CLI flag on `agy acp`,
+      // so toggling into or out of `bypassPermissions` requires closing the idle
+      // ACP child and applying the full desired config when the next turn spawns.
+      const prevAcpCurrent = this.acpConfigBySession.get(nativeId)?.current;
+      await persistPreTurnForkMode(permChange);
+      await this.managed.releaseIdleRuntime(nativeId);
+      if (permChange === AGY_BYPASS_PERMISSION_MODE) {
+        this.sessionBypassEnabled.add(nativeId);
+      } else {
+        this.sessionBypassEnabled.delete(nativeId);
       }
-      this.consumePendingOverrides(nativeId, appliedLive);
-    } else {
-      // Offline branch: persist BEFORE recording in-memory pending overrides.
-      if (normalizedPatch.permissionMode !== undefined) {
-        await persistPreTurnForkMode(normalizedPatch.permissionMode);
-      }
+      const carryBase: SessionConfig = {
+        ...(prevAcpCurrent?.model ? { model: prevAcpCurrent.model } : {}),
+        ...(prevAcpCurrent?.effort ? { effort: prevAcpCurrent.effort } : {}),
+      };
       const nextPending = mergeConfigValues(
-        this.pendingConfigOverrides.get(nativeId),
+        mergeConfigValues(carryBase, this.pendingConfigOverrides.get(nativeId)),
         normalizedPatch,
       );
       if (nextPending) {
         this.pendingConfigOverrides.set(nativeId, nextPending);
+      }
+    } else {
+      const livePatch: UpdateSessionConfigInput = {
+        ...(normalizedPatch.model !== undefined
+          ? { model: normalizedPatch.model }
+          : {}),
+        ...(normalizedPatch.effort !== undefined
+          ? { effort: normalizedPatch.effort }
+          : {}),
+        ...(normalizedPatch.permissionMode !== undefined &&
+        normalizedPatch.permissionMode !== AGY_BYPASS_PERMISSION_MODE
+          ? { permissionMode: normalizedPatch.permissionMode }
+          : {}),
+      };
+      let activeApply: { applied: true; result: void } | { applied: false };
+      try {
+        activeApply = await this.managed.withActiveClient(
+          nativeId,
+          async (client) => {
+            if (
+              livePatch.model !== undefined ||
+              livePatch.effort !== undefined ||
+              livePatch.permissionMode !== undefined
+            ) {
+              await this.applyAgyAcpConfigPatch(
+                nativeId,
+                client,
+                livePatch,
+                appliedLive,
+              );
+            }
+          },
+        );
+      } catch (error) {
+        if (Object.keys(appliedLive).length > 0) {
+          this.consumePendingOverrides(nativeId, appliedLive);
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+        }
+        if (error instanceof AgentControlError) {
+          throw error;
+        }
+        throw new AgentControlError(
+          "unsupported",
+          error instanceof Error
+            ? error.message
+            : "Failed to apply Antigravity configuration change",
+        );
+      }
+
+      if (activeApply.applied) {
+        if (permChange === AGY_BYPASS_PERMISSION_MODE) {
+          this.sessionBypassEnabled.add(nativeId);
+          appliedLive.permissionMode = AGY_BYPASS_PERMISSION_MODE;
+        } else if (appliedLive.permissionMode !== undefined) {
+          this.sessionBypassEnabled.delete(nativeId);
+        }
+        // Persist pre-turn explicit mode only AFTER live RPC confirmation so a
+        // rejected mode is never saved on disk.
+        if (appliedLive.permissionMode !== undefined) {
+          await persistPreTurnForkMode(appliedLive.permissionMode);
+        }
+        this.consumePendingOverrides(nativeId, appliedLive);
+      } else {
+        // Offline branch: persist BEFORE recording in-memory pending overrides.
+        if (permChange !== undefined) {
+          await persistPreTurnForkMode(permChange);
+          if (permChange === AGY_BYPASS_PERMISSION_MODE) {
+            this.sessionBypassEnabled.add(nativeId);
+          } else {
+            this.sessionBypassEnabled.delete(nativeId);
+          }
+        }
+        const nextPending = mergeConfigValues(
+          this.pendingConfigOverrides.get(nativeId),
+          normalizedPatch,
+        );
+        if (nextPending) {
+          this.pendingConfigOverrides.set(nativeId, nextPending);
+        }
       }
     }
 
@@ -2715,16 +2880,23 @@ export class AgyDriver implements AgentDriver {
       | "onVendorNotification"
       | "onClose"
     >,
+    options?: { bypassPermissions?: boolean },
   ): AcpClient {
+    const bypassPermissions = Boolean(options?.bypassPermissions);
     if (this.createTransportFn) {
       return new AcpClient({
         label: "antigravity",
-        transport: this.createTransportFn(nativeId, cwd),
+        transport: this.createTransportFn(nativeId, cwd, { bypassPermissions }),
         ...callbacks,
       });
     }
     const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
-    const args = ["acp", "--stdio", ...homeFlags.extraArgs];
+    const args = [
+      "acp",
+      "--stdio",
+      ...(bypassPermissions ? ["--dangerously-skip-permissions"] : []),
+      ...homeFlags.extraArgs,
+    ];
     const spawnSpec = buildCliSpawnSpec(this.agyCommand, args, {
       cwd,
       platform: this.platform,
@@ -3446,8 +3618,15 @@ export class AgyDriver implements AgentDriver {
       ...(tail?.normalizer.effort ? { effort: tail.normalizer.effort } : {}),
     });
     const acpConfig = runtime
-      ? this.acpConfigBySession.get(nativeId)?.current
-      : undefined;
+      ? mergeConfigValues(
+          this.acpConfigBySession.get(nativeId)?.current,
+          this.runtimeBypassFlag.get(nativeId) === true
+            ? { permissionMode: AGY_BYPASS_PERMISSION_MODE }
+            : undefined,
+        )
+      : this.sessionBypassEnabled.has(nativeId)
+        ? { permissionMode: AGY_BYPASS_PERMISSION_MODE }
+        : undefined;
     const sessionConfig = mergeConfigValues(
       mergeConfigValues(
         mergeConfigValues(

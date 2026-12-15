@@ -55,6 +55,7 @@ export interface AcpManagedControllerOptions {
       | "onVendorNotification"
       | "onClose"
     >,
+    preSpawnContext?: unknown,
   ) => AcpClient;
   /** Optional pre-spawn/pre-send external lock check. Throw `AgentControlError("session_busy", ...)` if busy. */
   assertNotExternallyLocked: (nativeId: string) => Promise<void>;
@@ -68,6 +69,7 @@ export interface AcpManagedControllerOptions {
       | "onVendorNotification"
       | "onClose"
     >,
+    requestedConfig?: SessionConfig,
   ) => AcpClient;
   /** Optional hook called right before `createClient` + `session/load` (e.g. snapshot pre-spawn lock files, verify launch cwd). */
   beforeSpawn?: (nativeId: string, cwd: string) => Promise<unknown>;
@@ -377,6 +379,40 @@ export class AcpManagedSessionController {
     }
   }
 
+  /**
+   * Gracefully closes an idle managed ACP runtime for `nativeId` (e.g. when a
+   * CLI-flag-backed setting such as `--dangerously-skip-permissions` changes
+   * and requires a fresh child process on the next turn).
+   * Returns `false` if no live runtime is open.
+   */
+  async releaseIdleRuntime(nativeId: string): Promise<boolean> {
+    if (this.creatingSessionIds.has(nativeId)) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Session is still initializing; wait a moment before changing configuration",
+      );
+    }
+    const rt = this.runtimes.get(nativeId);
+    if (!rt || rt.client.isClosed) {
+      return false;
+    }
+    if (
+      rt.turnInFlight ||
+      this.getPendingEntriesForSession(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is running; wait for completion first",
+      );
+    }
+    this.teardownRuntime(rt, false, false);
+    const closing = this.closingRuntimes.get(nativeId);
+    if (closing) {
+      await closing;
+    }
+    return true;
+  }
+
   hasRuntime(nativeId: string): boolean {
     return this.runtimes.has(nativeId);
   }
@@ -485,70 +521,74 @@ export class AcpManagedSessionController {
       update: Record<string, unknown>;
     }> = [];
 
-    const client = this.opts.createClientForNew(canonicalCwd, {
-      onPermissionRequest: (req) => {
-        if (runtimeRef) {
-          this.handlePermissionRequest(runtimeRef, req);
-        } else {
-          client.respondPermission(req.rpcId, { outcome: "cancelled" });
-        }
-      },
-      onSessionUpdate: (sid, update) => {
-        if (runtimeRef) {
-          if (sid === runtimeRef.nativeId) {
-            this.handleSessionUpdate(runtimeRef, update);
-          }
-          return;
-        }
-        if (resolvedNativeId === undefined) {
-          // Preserve exact wire order relative to the `session/new` reply:
-          // notifications arriving BEFORE the reply go into `preReplyUpdates`,
-          // while same-chunk notifications arriving AFTER the reply go into
-          // `postReplyUpdates`.
-          if (!newReplyReceived) {
-            preReplyUpdates.push({ sid, update });
+    const client = this.opts.createClientForNew(
+      canonicalCwd,
+      {
+        onPermissionRequest: (req) => {
+          if (runtimeRef) {
+            this.handlePermissionRequest(runtimeRef, req);
           } else {
-            postReplyUpdates.push({ sid, update });
+            client.respondPermission(req.rpcId, { outcome: "cancelled" });
           }
-          return;
-        }
-        if (configuring && sid === resolvedNativeId) {
-          const kind = asString(update.sessionUpdate);
+        },
+        onSessionUpdate: (sid, update) => {
+          if (runtimeRef) {
+            if (sid === runtimeRef.nativeId) {
+              this.handleSessionUpdate(runtimeRef, update);
+            }
+            return;
+          }
+          if (resolvedNativeId === undefined) {
+            // Preserve exact wire order relative to the `session/new` reply:
+            // notifications arriving BEFORE the reply go into `preReplyUpdates`,
+            // while same-chunk notifications arriving AFTER the reply go into
+            // `postReplyUpdates`.
+            if (!newReplyReceived) {
+              preReplyUpdates.push({ sid, update });
+            } else {
+              postReplyUpdates.push({ sid, update });
+            }
+            return;
+          }
+          if (configuring && sid === resolvedNativeId) {
+            const kind = asString(update.sessionUpdate);
+            if (
+              kind === "config_option_update" ||
+              kind === "current_mode_update"
+            ) {
+              this.opts.onConfigUpdate?.(resolvedNativeId, update);
+            }
+          }
+        },
+        onVendorNotification: (method, params) => {
           if (
-            kind === "config_option_update" ||
-            kind === "current_mode_update"
+            runtimeRef &&
+            this.opts.shouldPollOnVendorNotification?.(
+              runtimeRef.nativeId,
+              method,
+              params,
+            )
           ) {
-            this.opts.onConfigUpdate?.(resolvedNativeId, update);
+            this.scheduleDiskPoll(runtimeRef);
           }
-        }
+        },
+        onClose: (reason) => {
+          if (!runtimeRef) {
+            return;
+          }
+          if (!promptDispatched) {
+            // Defer close handling until `startPrompt` settles so a transport
+            // exit mid-write never double-fires `onRuntimeClosed` or emits
+            // `session_removed` for a session that never returned `201`.
+            closedDuringDispatch = true;
+            deferredCloseReason = reason;
+            return;
+          }
+          this.handleUnexpectedClose(runtimeRef, reason);
+        },
       },
-      onVendorNotification: (method, params) => {
-        if (
-          runtimeRef &&
-          this.opts.shouldPollOnVendorNotification?.(
-            runtimeRef.nativeId,
-            method,
-            params,
-          )
-        ) {
-          this.scheduleDiskPoll(runtimeRef);
-        }
-      },
-      onClose: (reason) => {
-        if (!runtimeRef) {
-          return;
-        }
-        if (!promptDispatched) {
-          // Defer close handling until `startPrompt` settles so a transport
-          // exit mid-write never double-fires `onRuntimeClosed` or emits
-          // `session_removed` for a session that never returned `201`.
-          closedDuringDispatch = true;
-          deferredCloseReason = reason;
-          return;
-        }
-        this.handleUnexpectedClose(runtimeRef, reason);
-      },
-    });
+      requestedConfig,
+    );
 
     this.connectingClients.add(client);
 
@@ -1124,47 +1164,52 @@ export class AcpManagedSessionController {
     const postReplyUpdates: Array<Record<string, unknown>> = [];
     const MAX_BUFFERED_CONFIG_UPDATES = 512;
 
-    const client = this.opts.createClient(nativeId, launchCwd, {
-      onPermissionRequest: (req) => {
-        if (runtimeRef) {
-          this.handlePermissionRequest(runtimeRef, req);
-        } else {
-          client.respondPermission(req.rpcId, { outcome: "cancelled" });
-        }
+    const client = this.opts.createClient(
+      nativeId,
+      launchCwd,
+      {
+        onPermissionRequest: (req) => {
+          if (runtimeRef) {
+            this.handlePermissionRequest(runtimeRef, req);
+          } else {
+            client.respondPermission(req.rpcId, { outcome: "cancelled" });
+          }
+        },
+        onSessionUpdate: (sid, update) => {
+          if (sid !== nativeId) {
+            return;
+          }
+          if (runtimeRef) {
+            this.handleSessionUpdate(runtimeRef, update);
+            return;
+          }
+          if (configuring) {
+            this.opts.onConfigUpdate?.(nativeId, update);
+            return;
+          }
+          const bucket = loadReplySeen ? postReplyUpdates : preReplyUpdates;
+          if (bucket.length < MAX_BUFFERED_CONFIG_UPDATES) {
+            bucket.push(update);
+          } else {
+            configBufferOverflowed = true;
+          }
+        },
+        onVendorNotification: (method, params) => {
+          if (
+            runtimeRef &&
+            this.opts.shouldPollOnVendorNotification?.(nativeId, method, params)
+          ) {
+            this.scheduleDiskPoll(runtimeRef);
+          }
+        },
+        onClose: (reason) => {
+          if (runtimeRef) {
+            this.handleUnexpectedClose(runtimeRef, reason);
+          }
+        },
       },
-      onSessionUpdate: (sid, update) => {
-        if (sid !== nativeId) {
-          return;
-        }
-        if (runtimeRef) {
-          this.handleSessionUpdate(runtimeRef, update);
-          return;
-        }
-        if (configuring) {
-          this.opts.onConfigUpdate?.(nativeId, update);
-          return;
-        }
-        const bucket = loadReplySeen ? postReplyUpdates : preReplyUpdates;
-        if (bucket.length < MAX_BUFFERED_CONFIG_UPDATES) {
-          bucket.push(update);
-        } else {
-          configBufferOverflowed = true;
-        }
-      },
-      onVendorNotification: (method, params) => {
-        if (
-          runtimeRef &&
-          this.opts.shouldPollOnVendorNotification?.(nativeId, method, params)
-        ) {
-          this.scheduleDiskPoll(runtimeRef);
-        }
-      },
-      onClose: (reason) => {
-        if (runtimeRef) {
-          this.handleUnexpectedClose(runtimeRef, reason);
-        }
-      },
-    });
+      preSpawnContext,
+    );
     this.connectingClients.add(client);
 
     try {

@@ -435,7 +435,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       // Invalid permission mode rejects with 400 unsupported.
       await assert.rejects(
         driver.updateSessionConfig(sessId, {
-          permissionMode: "bypassPermissions",
+          permissionMode: "bogusMode",
         }),
         (err: unknown) =>
           err instanceof AgentControlError && err.code === "unsupported",
@@ -495,7 +495,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       const opts = await driver.getConfigOptions(sessId);
       assert.deepStrictEqual(
         opts.permissionModes.map((m) => m.value),
-        ["default", "accept-edits", "plan"],
+        ["default", "accept-edits", "plan", "bypassPermissions"],
+      );
+      assert.strictEqual(
+        opts.permissionModes.find((m) => m.value === "bypassPermissions")
+          ?.dangerous,
+        true,
       );
 
       const live = await driver.updateSessionConfig(sessId, {
@@ -727,6 +732,208 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         (await driver.getSession(sessA))?.config?.model,
         "gemini-4-neon",
       );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("AgyDriver supports bypassPermissions (--dangerously-skip-permissions) on createSession and idle session switching", async () => {
+    const sessId = "77777777-7777-4777-8777-777777777777";
+    await seedAgyManagedSession(tmpDir, sessId);
+
+    const agyConfigOptions = [
+      {
+        id: "model",
+        name: "Model",
+        type: "select",
+        currentValue: "gemini-4-neon",
+        options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "gemini-4-flash", name: "Gemini 4 Flash" },
+        ],
+      },
+      {
+        id: "mode",
+        name: "Mode",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "accept-edits", name: "Accept edits" },
+          { value: "plan", name: "Plan" },
+        ],
+      },
+    ];
+
+    let nextNewIdx = 1;
+    class BypassAgyTransport extends ScriptedAgyTransport {
+      readonly bypassPermissions: boolean;
+      constructor(bypassPermissions: boolean) {
+        super();
+        this.bypassPermissions = bypassPermissions;
+      }
+      override send(line: string): void {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        const id = msg.id as number | undefined;
+        const method = msg.method as string | undefined;
+        if (method === "session/new" && id !== undefined) {
+          this.sent.push(msg);
+          const createdId = `88888888-8888-4888-8888-88888888888${nextNewIdx++}`;
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  sessionId: createdId,
+                  configOptions: agyConfigOptions,
+                },
+              });
+            }
+          });
+          return;
+        }
+        if (method === "session/load" && id !== undefined) {
+          this.sent.push(msg);
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id,
+                result: { configOptions: agyConfigOptions },
+              });
+            }
+          });
+          return;
+        }
+        if (method === "session/set_config_option" && id !== undefined) {
+          this.sent.push(msg);
+          const p = msg.params as { configId?: string; value?: string };
+          queueMicrotask(() => {
+            if (!this.closed) {
+              const updated = agyConfigOptions.map((c) =>
+                c.id === p.configId ? { ...c, currentValue: p.value } : c,
+              );
+              this.emit({
+                jsonrpc: "2.0",
+                id,
+                result: { configOptions: updated },
+              });
+            }
+          });
+          return;
+        }
+        super.send(line);
+      }
+    }
+
+    const spawned: Array<{
+      nativeId: string;
+      bypassPermissions: boolean;
+      transport: BypassAgyTransport;
+    }> = [];
+
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [
+        { sessionId: sessId, cwd: workspaceDir, title: "Existing Agy" },
+      ],
+      createTransport: (nativeId, _cwd, opts) => {
+        const bypassPermissions = Boolean(opts?.bypassPermissions);
+        const t = new BypassAgyTransport(bypassPermissions);
+        spawned.push({ nativeId, bypassPermissions, transport: t });
+        return t;
+      },
+    });
+
+    try {
+      // 1) Agent-level catalog exposes dangerous bypassPermissions option.
+      const agentOpts = await driver.getConfigOptions();
+      assert.ok(
+        agentOpts.permissionModes.some(
+          (m) => m.value === "bypassPermissions" && m.dangerous === true,
+        ),
+      );
+
+      // 2) New Chat with bypassPermissions spawns ACP with bypass flag and does
+      //    NOT send invalid `configId: "mode", value: "bypassPermissions"` over ACP.
+      const created = await driver.createSession({
+        cwd: workspaceDir,
+        text: "Run in yolo mode",
+        config: {
+          model: "gemini-4-flash",
+          permissionMode: "bypassPermissions",
+        },
+      });
+      assert.strictEqual(
+        created.session.config?.permissionMode,
+        "bypassPermissions",
+      );
+      assert.strictEqual(created.session.config?.model, "gemini-4-flash");
+      assert.strictEqual(spawned.length, 1);
+      assert.strictEqual(spawned[0].bypassPermissions, true);
+      assert.strictEqual(
+        spawned[0].transport.sent.some(
+          (m) =>
+            m.method === "session/set_config_option" &&
+            (m.params as Record<string, unknown>)?.value ===
+              "bypassPermissions",
+        ),
+        false,
+      );
+      spawned[0].transport.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 3) Switching an active idle session from safe -> bypassPermissions closes
+      //    the safe ACP child and spawns a bypass ACP child on the next turn.
+      await driver.sendMessage(sessId, { text: "Safe turn" });
+      assert.strictEqual(spawned.length, 2);
+      assert.strictEqual(spawned[1].bypassPermissions, false);
+      spawned[1].transport.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+
+      const switchedToBypass = await driver.updateSessionConfig(sessId, {
+        permissionMode: "bypassPermissions",
+      });
+      assert.strictEqual(
+        switchedToBypass.config?.permissionMode,
+        "bypassPermissions",
+      );
+      assert.strictEqual(
+        spawned[1].transport.closed,
+        true,
+        "Idle safe ACP child must be closed when switching to bypassPermissions",
+      );
+
+      await driver.sendMessage(sessId, { text: "Bypass turn" });
+      assert.strictEqual(spawned.length, 3);
+      assert.strictEqual(spawned[2].bypassPermissions, true);
+      spawned[2].transport.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 4) Switching back from bypassPermissions -> accept-edits closes the bypass
+      //    child and respawns a normal child with mode=accept-edits.
+      const switchedBack = await driver.updateSessionConfig(sessId, {
+        permissionMode: "accept-edits",
+      });
+      assert.strictEqual(switchedBack.config?.permissionMode, "accept-edits");
+      assert.strictEqual(spawned[2].transport.closed, true);
+
+      await driver.sendMessage(sessId, { text: "Accept-edits turn" });
+      assert.strictEqual(spawned.length, 4);
+      assert.strictEqual(spawned[3].bypassPermissions, false);
+      assert.ok(
+        spawned[3].transport.sent.some(
+          (m) =>
+            m.method === "session/set_config_option" &&
+            (m.params as Record<string, unknown>)?.configId === "mode" &&
+            (m.params as Record<string, unknown>)?.value === "accept-edits",
+        ),
+      );
+      spawned[3].transport.resolvePrompt("end_turn");
     } finally {
       driver.dispose();
     }
