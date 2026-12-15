@@ -109,7 +109,7 @@ function shortWorkspace(cwd: string): string {
 }
 
 export function SessionSidebar({
-  sessions,
+  sessions: allSessions,
   agents,
   endpoints = [],
   selectedEndpointFilter: controlledEndpointFilter,
@@ -137,6 +137,19 @@ export function SessionSidebar({
   notificationBellStatus = "off",
   onCycleTheme,
 }: SessionSidebarProps) {
+  const sessions = useMemo(() => {
+    // Older peers can repeat IDs. Keep the first (newest) row per full ID
+    // before changing filters so React never reconciles duplicate keys.
+    const seen = new Set<string>();
+    return allSessions.filter((session) => {
+      // A direct link can load a transcript outside the discovery list.
+      if (session.agentId === "codex" && session.source === "subagent")
+        return false;
+      if (seen.has(session.id)) return false;
+      seen.add(session.id);
+      return true;
+    });
+  }, [allSessions]);
   const [query, setQuery] = useState("");
   const [uncontrolledSelectedAgent, setUncontrolledSelectedAgent] = useState<
     AgentId | "all"

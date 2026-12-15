@@ -606,6 +606,10 @@ function extractTextFromContent(content: unknown): string {
 
 function normalizeSource(source: unknown, originator: unknown): string {
   const src = asString(source)?.toLowerCase();
+  // A spawned thread can share the Desktop or VS Code originator of its parent.
+  if (src === "subagent" || asRecord(source)?.subagent) {
+    return "subagent";
+  }
   const orig = asString(originator)?.toLowerCase();
   if (src === "vscode" || orig?.includes("vscode")) {
     return "vscode";
@@ -922,6 +926,7 @@ function extractTurnId(payload: Record<string, unknown>): string | undefined {
 export class CodexRolloutNormalizer {
   private nextSeq = 1;
   private nativeId: string;
+  private sawSessionMeta = false;
   private cwd = "";
   private source = "cli";
   private createdAt: string;
@@ -1006,7 +1011,12 @@ export class CodexRolloutNormalizer {
 
     switch (recordType) {
       case "session_meta":
-        this.handleSessionMeta(payload, ts);
+        // A child rollout can include the parent's header in its copied history.
+        // Match scanRolloutMetadata so replay cannot reassign the parent's file.
+        if (!this.sawSessionMeta) {
+          this.sawSessionMeta = true;
+          this.handleSessionMeta(payload, ts);
+        }
         return [];
       case "turn_context": {
         this.hasTurnContextFlag = true;
@@ -2599,12 +2609,12 @@ export class CodexDriver implements AgentDriver {
         );
         await fsPromises.readdir(sessionsRoot);
         storageReadable = true;
-        const counted = await this.countRecentSessions(
+        const recent = await this.collectMainSessions(
           sessionsRoot,
-          DEFAULT_LIST_LIMIT,
+          DEFAULT_LIST_LIMIT + 1,
         );
-        sessionCount = counted.count;
-        sessionCountCapped = counted.capped;
+        sessionCount = Math.min(recent.size, DEFAULT_LIST_LIMIT);
+        sessionCountCapped = recent.size > DEFAULT_LIST_LIMIT;
       }
     } catch {
       storageReadable = false;
@@ -2650,33 +2660,19 @@ export class CodexDriver implements AgentDriver {
       this.isCrossOsHomeCanonical(),
     ]);
     const boundedLimit = Math.max(1, Math.min(limit, 500));
-    const sessionsRoot = this.getSessionsRoot();
-    const discoveredFiles = await this.collectRecentRolloutFiles(
-      sessionsRoot,
+    const discovered = await this.collectMainSessions(
+      this.getSessionsRoot(),
       boundedLimit,
     );
 
     const results: UnifiedSession[] = [];
-    const seenIds = new Set<string>();
-    for (const filePath of discoveredFiles) {
-      const indexed = await this.indexFileMetadata(filePath);
-      if (indexed) {
-        // Prefer live state from an active tailer if already open.
-        const active = this.activeTails.get(indexed.nativeId);
-        const session = this.decorateSession(
-          active ? active.session : indexed.session,
-        );
-        results.push(session);
-        seenIds.add(indexed.nativeId);
-        this.maybePruneCreatedSession(
-          indexed.nativeId,
-          active ? active.session : indexed.session,
-        );
-      }
+    for (const [nativeId, session] of discovered) {
+      results.push(this.decorateSession(session));
+      this.maybePruneCreatedSession(nativeId, session);
     }
 
     for (const [nativeId, created] of this.createdSessions.entries()) {
-      if (seenIds.has(nativeId)) {
+      if (discovered.has(nativeId)) {
         continue;
       }
       const active = this.activeTails.get(nativeId);
@@ -5688,7 +5684,11 @@ export class CodexDriver implements AgentDriver {
     onSession: (delta: SessionDelta) => void,
     onEvent: (nativeId: string, event: SessionStreamEvent) => void,
   ): void {
-    this.onSessionCb = onSession;
+    this.onSessionCb = (delta) => {
+      if (delta.session?.source !== "subagent") {
+        onSession(delta);
+      }
+    };
     this.onEventCb = onEvent;
     if (this.watching) {
       return;
@@ -5704,15 +5704,10 @@ export class CodexDriver implements AgentDriver {
     this.fallbackPollTimer.unref();
   }
 
-  /**
-   * Traverses `YYYY/MM/DD` in reverse lexicographical order and stops as soon
-   * as `limit` rollout files are collected — never opening older date folders.
-   */
-  private async collectRecentRolloutFiles(
+  // Yield newest paths first so each caller can stop at its own limit.
+  private async *recentRolloutPaths(
     sessionsRoot: string,
-    limit: number,
-  ): Promise<string[]> {
-    const files: string[] = [];
+  ): AsyncGenerator<string> {
     const years = await listSortedSubdirsDesc(sessionsRoot);
 
     for (const year of years) {
@@ -5725,59 +5720,34 @@ export class CodexDriver implements AgentDriver {
           const dayDir = path.join(monthDir, day);
           const names = await listRolloutFilesDesc(dayDir);
           for (const name of names) {
-            const filePath = path.join(dayDir, name);
-            if (!(await this.isNonEmptyRegularFile(filePath))) {
-              continue;
-            }
-            files.push(filePath);
-            if (files.length >= limit) {
-              return files;
-            }
+            yield path.join(dayDir, name);
           }
         }
       }
     }
-
-    return files;
   }
 
-  /**
-   * Counts valid indexable sessions up to `limit`, detecting overflow (`capped: true`)
-   * even when earlier candidate files fail metadata indexing.
-   */
-  private async countRecentSessions(
+  private async collectMainSessions(
     sessionsRoot: string,
     limit: number,
-  ): Promise<{ count: number; capped: boolean }> {
-    let count = 0;
-    const years = await listSortedSubdirsDesc(sessionsRoot);
-
-    for (const year of years) {
-      const yearDir = path.join(sessionsRoot, year);
-      const months = await listSortedSubdirsDesc(yearDir);
-      for (const month of months) {
-        const monthDir = path.join(yearDir, month);
-        const days = await listSortedSubdirsDesc(monthDir);
-        for (const day of days) {
-          const dayDir = path.join(monthDir, day);
-          const names = await listRolloutFilesDesc(dayDir);
-          for (const name of names) {
-            const indexed = await this.indexFileMetadata(
-              path.join(dayDir, name),
-            );
-            if (!indexed || indexed.size === 0) {
-              continue;
-            }
-            count += 1;
-            if (count > limit) {
-              return { count: limit, capped: true };
-            }
-          }
-        }
+  ): Promise<Map<string, UnifiedSession>> {
+    const sessions = new Map<string, UnifiedSession>();
+    for await (const filePath of this.recentRolloutPaths(sessionsRoot)) {
+      const indexed = await this.indexFileMetadata(filePath);
+      if (!indexed) {
+        continue;
+      }
+      const active = this.activeTails.get(indexed.nativeId);
+      const session = active?.initialized ? active.session : indexed.session;
+      if (session.source === "subagent") {
+        continue;
+      }
+      sessions.set(indexed.nativeId, session);
+      if (sessions.size >= limit) {
+        break;
       }
     }
-
-    return { count, capped: false };
+    return sessions;
   }
 
   private async isNonEmptyRegularFile(filePath: string): Promise<boolean> {
@@ -5898,19 +5868,21 @@ export class CodexDriver implements AgentDriver {
       return expectedPath;
     }
 
-    // Bounded scan to discover sessions not yet indexed.
-    const files = await this.collectRecentRolloutFiles(
+    // Direct lookup includes subagents and prefers a filename match.
+    const files: string[] = [];
+    for await (const filePath of this.recentRolloutPaths(
       this.getSessionsRoot(),
-      200,
-    );
-    // Prefer filename match before reading metadata.
-    for (const filePath of files) {
-      if (
-        filePath.endsWith(`${nativeId}.jsonl`) &&
-        (await this.isNonEmptyRegularFile(filePath))
-      ) {
+    )) {
+      if (!(await this.isNonEmptyRegularFile(filePath))) {
+        continue;
+      }
+      if (filePath.endsWith(`${nativeId}.jsonl`)) {
         this.idToPath.set(nativeId, filePath);
         return filePath;
+      }
+      files.push(filePath);
+      if (files.length >= 200) {
+        break;
       }
     }
     for (const filePath of files) {

@@ -208,7 +208,8 @@ A busy developer accumulates hundreds or thousands of rollout files across many 
      - the top-level `sessions/` dir (detects new year),
      - current year & month dirs,
      - **today's and yesterday's `DD/` dirs** (handles midnight rollover and sessions started before midnight).
-   - On startup / `listSessions`, traverse `YYYY` → `MM` → `DD` in **reverse lexicographical order** and stop once the top `N` most recent sessions (default `N = 50`, configurable via `?limit=`) are indexed. Old years/months are never opened unless paged.
+   - On startup / `listSessions`, traverse `YYYY` → `MM` → `DD` in **reverse lexicographical order** and stop after finding `N` visible sessions (default `N = 50`, configurable via `?limit=`).
+   - Codex rollouts marked as subagents in the first header are excluded from the default list, live list updates and discovery count. They remain readable by ID. Ordinary forks and same-title sessions keep their own entries.
 2. **Metadata-only indexing for list view:**
    - For each discovered rollout file not yet opened in chat view, stream prefix chunks (32 KB chunks, capped at 256 KB to accommodate `base_instructions` + `AGENTS.md` before the first `UserMessage`) plus `fs.stat().mtimeMs` and a 16 KB tail slice when recently modified. Never parse full multi-megabyte JSONL files just to render the sidebar.
 3. **Byte-offset incremental tailing without held fds (`JsonlTailer`):**
@@ -219,6 +220,8 @@ A busy developer accumulates hundreds or thousands of rollout files across many 
    - If `size < byteOffset` (truncation/rewrite), reset offset to `0` and emit a `reset` event so clients re-fetch cleanly.
 
 ## Codex Rollout Normalization (`CodexDriver`)
+
+The first `session_meta` record identifies the rollout in both discovery and live replay. A Codex child thread can inherit its parent's history, including another `session_meta`. Replaying that history must preserve the child's identity and the parent's original file mapping.
 
 Verified against real `codex-cli 0.172.0` rollout files under `~/.codex/sessions/`:
 

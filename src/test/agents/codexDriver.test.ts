@@ -511,6 +511,108 @@ suite("CodexDriver Test Suite", () => {
   });
 
   suite("Bounded discovery and live tailing", () => {
+    test("inherited Codex metadata cannot replace the owner of a child rollout", async () => {
+      const dir = path.join(tmpDir, "sessions", "2026", "12", "14");
+      const parent = {
+        type: "session_meta",
+        payload: { id: "parent", cwd: "/parent", source: "vscode" },
+      };
+      const prompt = (text: string) => ({
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          item: {
+            type: "UserMessage",
+            id: text,
+            content: [{ type: "text", text }],
+          },
+        },
+      });
+      const file = (id: string) =>
+        path.join(dir, "rollout-2026-12-14T12-00-00-" + id + ".jsonl");
+      await writeJsonl(file("parent"), [parent, prompt("original")]);
+      const children = ["review-a", "review-b"];
+      for (const id of children) {
+        await writeJsonl(file(id), [
+          {
+            type: "session_meta",
+            payload: {
+              id,
+              cwd: "/child",
+              originator: "Codex Desktop",
+              source: {
+                subagent: { thread_spawn: { parent_thread_id: "parent" } },
+              },
+            },
+          },
+          parent,
+          prompt(id),
+        ]);
+      }
+      const driver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => false,
+      });
+      assert.deepStrictEqual(
+        (await driver.listSessions()).map((s) => s.nativeId),
+        ["parent"],
+      );
+      const listed: string[] = [];
+      driver.startWatching(
+        (delta) => listed.push(delta.sessionId),
+        () => {},
+      );
+      try {
+        for (const id of children) {
+          driver.watchSession(id);
+          await driver.getEvents(id);
+          const child = await driver.getSession(id);
+          assert.strictEqual(child?.nativeId, id);
+          assert.strictEqual(child.source, "subagent");
+          assert.strictEqual(child.cwd, "/child");
+        }
+        driver.watchSession("parent");
+        const [event] = await driver.getEvents("parent");
+        assert.ok(event.type === "user_message");
+        assert.strictEqual(event.text, "original");
+        assert.deepStrictEqual(listed, ["codex:parent"]);
+        assert.deepStrictEqual(
+          (await driver.listSessions()).map((s) => s.id),
+          ["codex:parent"],
+        );
+      } finally {
+        driver.stopWatching();
+      }
+    });
+
+    test("subagent rollouts do not displace ordinary forks or inflate session counts", async () => {
+      const dir = path.join(tmpDir, "sessions", "2026", "12", "14");
+      for (const [hour, payload] of [
+        [
+          "12",
+          { id: "review", source: "subagent", originator: "codex_vscode" },
+        ],
+        ["11", { id: "fork", source: "vscode", forked_from_id: "original" }],
+        ["10", { id: "original", source: "vscode" }],
+      ] as const) {
+        await writeJsonl(
+          path.join(
+            dir,
+            `rollout-2026-12-14T${hour}-00-00-${payload.id}.jsonl`,
+          ),
+          [{ type: "session_meta", payload }],
+        );
+      }
+      const driver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => false,
+      });
+      const [first] = await driver.listSessions(1);
+      assert.strictEqual(first.nativeId, "fork");
+      assert.strictEqual(first.forkedFrom, "codex:original");
+      assert.strictEqual((await driver.probe()).sessionCount, 2);
+    });
+
     test("traverses YYYY/MM/DD in reverse order and stops at limit without reading old folders", async () => {
       const sessionsRoot = path.join(tmpDir, "sessions");
       const newFile = path.join(

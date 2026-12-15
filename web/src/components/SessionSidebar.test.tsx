@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -134,6 +135,70 @@ function renderSidebar(overrides: Partial<SidebarProps> = {}) {
 }
 
 describe("SessionSidebar", () => {
+  it("does not accumulate duplicate rows when switching machines", () => {
+    const local = makeSession({});
+    const peer = makeSession({
+      id: "ep:ep123456:codex:1",
+      endpointId: "ep123456",
+      endpointName: "Laptop",
+    });
+    const { container } = renderSidebar({
+      sessions: [local, local, local, peer, peer],
+      selectedSessionId: local.id,
+      endpoints: [
+        {
+          id: "ep123456",
+          name: "Laptop",
+          baseUrl: "https://laptop.devtunnels.ms",
+          enabled: true,
+          hasApiKey: true,
+          status: "connected",
+          createdAt: peer.createdAt,
+          updatedAt: peer.updatedAt,
+        },
+      ],
+    });
+    const strip = screen.getByTestId("endpoint-filter-strip");
+    const switchTo = (machine: string) => {
+      fireEvent.click(within(strip).getByRole("button", { name: machine }));
+      return Array.from(
+        container.querySelectorAll("[data-session-row]"),
+        (el) => el.getAttribute("data-session-row"),
+      );
+    };
+    for (let i = 0; i < 3; i++) {
+      expect(switchTo("Laptop")).toEqual([peer.id]);
+      expect(switchTo("Local")).toEqual([local.id]);
+      expect(switchTo("All")).toEqual([local.id, peer.id]);
+      expect(
+        container.querySelectorAll('[data-session-row][aria-current="true"]'),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("keeps a deep-linked Codex subagent out of the list without hiding a same-title fork", () => {
+    const parent = makeSession({});
+    const child = makeSession({
+      id: "codex:child",
+      nativeId: "child",
+      source: "subagent",
+    });
+    const fork = makeSession({
+      id: "codex:fork",
+      nativeId: "fork",
+      forkedFrom: parent.id,
+    });
+    const { container } = renderSidebar({
+      sessions: [child, parent, fork],
+      selectedSessionId: child.id,
+    });
+    expect(
+      Array.from(container.querySelectorAll("[data-session-row]"), (el) =>
+        el.getAttribute("data-session-row"),
+      ),
+    ).toEqual([parent.id, fork.id]);
+  });
+
   it("hides agent filter strip for 1 agent, filters by pill and alias for 2+, and resets stale agent filter when sessions disappear", () => {
     const codexSession = makeSession({
       id: "codex:1",
