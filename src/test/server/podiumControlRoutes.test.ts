@@ -246,6 +246,42 @@ suite(
       await fs.rm(webDir, { recursive: true, force: true });
     });
 
+    test("project lookup uses owner-side IDs only, bounded by machine", async () => {
+      const { hub } = createControllableHub();
+      const { proxy, app } = createServer(webDir, hub);
+      const post = (body: object, headers: Record<string, string> = {}) =>
+        localRequest(app, "/api/v1/podium/projects", {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify(body),
+        });
+      try {
+        const valid = { ids: ["codex:demo"] };
+        for (const body of [
+          { ids: ["ep:other1234:codex:demo"] },
+          { ids: ["codex:../bad"] },
+          { ...valid, path: "/" },
+          { ids: Array(51).fill("codex:demo") },
+        ]) {
+          assert.equal((await post(body)).status, 400);
+        }
+        assert.equal((await post(valid)).status, 200);
+        proxy.setAdminApiKey(ADMIN);
+        assert.equal((await post(valid)).status, 401);
+        assert.equal(
+          (
+            await post(
+              { ...valid, endpointId: "other1234" },
+              { "x-api-key": ADMIN, "X-AM-Peer-Hop": "1" },
+            )
+          ).status,
+          400,
+        );
+      } finally {
+        await proxy.stop();
+      }
+    });
+
     test("advertises external replies only on eligible details and authenticates before dispatch", async () => {
       const { hub, calls } = createControllableHub();
       const driver = hub.getDriver("codex")!;

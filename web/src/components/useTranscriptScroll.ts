@@ -1,12 +1,14 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { type TranscriptBlock, workStepReadingKey } from "./TranscriptItem";
+import type { Prompt } from "./promptIndex";
 
 const LOAD_EARLIER_DISTANCE_PX = 300;
 
 // A missing entry means follow the live end. A group shares its first step's key.
 export interface ReadingPosition {
   readonly key: string;
+  repeatedPrompt?: boolean;
   readonly groupHeader: boolean;
   readonly offset: number;
   seq: number;
@@ -66,7 +68,12 @@ function resolveReadingTarget(
   const { key, groupHeader, row } = position;
   const rows = content.children;
   const cached = rows[row.index];
-  const sameRow = cached?.getAttribute("data-reading-key") === row.key;
+  const matchesPrompt = (el: Element) =>
+    !key.startsWith("user:") ||
+    Number(el.getAttribute("data-reading-seq")) === position.seq;
+  const sameRow =
+    cached?.getAttribute("data-reading-key") === row.key &&
+    matchesPrompt(cached);
   function findStep(container: Element) {
     if (groupHeader || !container.hasAttribute("data-reading-group")) return;
     return Array.from(container.querySelectorAll("[data-reading-step]")).find(
@@ -80,8 +87,17 @@ function resolveReadingTarget(
     if (!replayComplete) return;
     const elements = Array.from(rows);
     const indexOf = (id: string) =>
-      elements.findIndex((el) => el.getAttribute("data-reading-key") === id);
+      elements.findIndex(
+        (el) => el.getAttribute("data-reading-key") === id && matchesPrompt(el),
+      );
     let index = indexOf(key);
+    if (index < 0 && !position.repeatedPrompt && key.startsWith("user:")) {
+      // A replay can renumber a unique message. Repeated IDs need exact sequences.
+      const matches = elements.filter(
+        (el) => el.getAttribute("data-reading-key") === key,
+      );
+      if (matches.length === 1) index = elements.indexOf(matches[0]);
+    }
     if (index < 0 && rendered) {
       // Collapsed groups have no step elements in the DOM.
       const group = rendered.find(
@@ -139,14 +155,95 @@ export function useTranscriptScroll({
     setShowJumpButton(false);
   }, [memory, sessionId]);
 
+  const repeated = useMemo(() => {
+    const seen = new Set<string>(),
+      duplicates = new Set<string>();
+    for (const block of blocks)
+      if (block.kind === "user_message") {
+        const key = "user:" + block.id;
+        if (seen.has(key)) duplicates.add(key);
+        seen.add(key);
+      }
+    return duplicates;
+  }, [blocks]);
   const rememberPosition = useCallback(() => {
     const view = scrollRef.current;
     const content = contentRef.current;
     if (!view || !content || !sessionId) return;
     const position = firstVisible(content, view.getBoundingClientRect().top);
-    if (position) memory.set(sessionId, position);
-  }, [memory, sessionId]);
+    if (position) {
+      position.repeatedPrompt = repeated.has(position.key);
+      memory.set(sessionId, position);
+    }
+  }, [memory, sessionId, repeated]);
 
+  // Commit the target before the browser dispatches the programmatic scroll.
+  // Even a jump clamped to the bottom is an explicit reading position.
+  const jumpToElement = useCallback(
+    (target: HTMLElement) => {
+      const view = scrollRef.current,
+        content = contentRef.current;
+      const row = target.closest<HTMLElement>("[data-reading-key]");
+      if (
+        !view ||
+        !content ||
+        !sessionId ||
+        !row ||
+        row.parentElement !== content
+      )
+        return;
+      const step = target.closest<HTMLElement>("[data-reading-step]");
+      const element = step ?? row;
+      const rect = readingRect(element);
+      const top =
+        target === row ? rect.top : target.getBoundingClientRect().top;
+      memory.set(sessionId, {
+        key: step?.dataset.readingStep ?? row.dataset.readingKey!,
+        row: {
+          key: row.dataset.readingKey!,
+          index: Array.from(content.children).indexOf(row),
+        },
+        seq: Number(element.dataset.readingSeq),
+        repeatedPrompt: repeated.has(row.dataset.readingKey!),
+        groupHeader: !step && row.hasAttribute("data-reading-group"),
+        offset: rect.top - top,
+      });
+      view.scrollTop += top - view.getBoundingClientRect().top;
+      lastTop.current = view.scrollTop;
+      setShowJumpButton(true);
+    },
+    [memory, sessionId, repeated],
+  );
+  const jumpToPrompt = (prompt: Prompt) => {
+    const element = contentRef.current?.querySelector<HTMLElement>(
+      `[data-reading-key][data-reading-seq="${prompt.seq}"]`,
+    );
+    if (element?.dataset.readingKey === "user:" + prompt.id)
+      jumpToElement(element);
+  };
+  const currentPrompt = () => {
+    const view = scrollRef.current,
+      content = contentRef.current;
+    if (!sessionId || !view || !content) return;
+    const position = memory.get(sessionId);
+    if (!position) return;
+    if (position.key.startsWith("user:") && position.offset === 0)
+      return position.seq;
+    const top = view.getBoundingClientRect().top;
+    const prompts = content.querySelectorAll<HTMLElement>(
+      '[data-reading-key^="user:"]',
+    );
+    let lo = 0,
+      hi = prompts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (readingRect(prompts[mid]).top <= top + 1) lo = mid + 1;
+      else hi = mid;
+    }
+    return (
+      Number(prompts[Math.max(0, lo - 1)]?.dataset.readingSeq) || undefined
+    );
+  };
   const onScroll = useCallback(() => {
     const view = scrollRef.current;
     const content = contentRef.current;
@@ -180,6 +277,8 @@ export function useTranscriptScroll({
       // Respect wheel/touch movement even if its scroll event is still pending.
       if (view.scrollTop !== lastTop.current) onScroll();
       const position = memory.get(sessionId);
+      if (position && repeated.has(position.key))
+        position.repeatedPrompt = true;
       if (!position) {
         jumpToLatest();
         return;
@@ -201,9 +300,12 @@ export function useTranscriptScroll({
       const delta = rect.top - view.getBoundingClientRect().top - offset;
       if (Math.abs(delta) >= 1) view.scrollTop += delta;
       lastTop.current = view.scrollTop;
-      setShowJumpButton(end - view.scrollTop > 2);
+      setShowJumpButton(
+        end - view.scrollTop > 2 ||
+          (position.offset === 0 && position.key.startsWith("user:")),
+      );
     },
-    [sessionId, memory, onScroll, jumpToLatest, replayComplete],
+    [sessionId, memory, onScroll, jumpToLatest, replayComplete, repeated],
   );
 
   useLayoutEffect(() => {
@@ -233,5 +335,8 @@ export function useTranscriptScroll({
     showJumpButton,
     jumpToLatest,
     rememberPosition,
+    jumpToElement,
+    jumpToPrompt,
+    currentPrompt,
   };
 }

@@ -253,6 +253,8 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
         `id: ${validId}`,
         "cwd: /workspace/demo",
         "name: Copilot real session",
+        "client_name: github/cli",
+        "last_client_name: github/sdk-cli",
         "created_at: 2026-12-10T01:00:00.000Z",
         "updated_at: 2026-12-10T01:00:05.000Z",
       ].join("\n"),
@@ -315,6 +317,7 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       assert.strictEqual(sessions.length, 1);
       assert.strictEqual(sessions[0].id, `copilot:${validId}`);
       assert.strictEqual(sessions[0].title, "Copilot real session");
+      assert.strictEqual(sessions[0].source, "sdk");
       assert.strictEqual(sessions[0].updatedAt, "2026-12-10T02:00:00.000Z");
       assert.strictEqual(sessions[0].lockState, "busy");
       assert.strictEqual(sessions[0].capabilities.sendMessage, false);

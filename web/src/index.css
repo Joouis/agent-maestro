@@ -3,6 +3,21 @@
 @source not "./**/*.test.tsx";
 @custom-variant dark (&:where(.dark, .dark *));
 
+@theme {
+  --animate-podium-breathe: podium-breathe 3s cubic-bezier(0.4, 0, 0.6, 1)
+    infinite;
+
+  @keyframes podium-breathe {
+    0%,
+    100% {
+      opacity: 0.2;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+}
+
 @layer base {
   html {
     color-scheme: light;

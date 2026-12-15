@@ -206,6 +206,7 @@ describe("EndpointsModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test MacBook Pro" }));
     await waitFor(() => {
       expect(onTestSaved).toHaveBeenCalledWith(REMOTE_ENDPOINT.id);
+      expect(screen.getByText(/MacBook Pro: reachable/)).toBeTruthy();
     });
 
     fireEvent.click(

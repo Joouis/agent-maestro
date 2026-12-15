@@ -448,7 +448,7 @@ export function EndpointsModal({
       const result = await onTestSaved(ep.id);
       if (result.ok) {
         setListNotice(
-          `${ep.name}: connected (${result.latencyMs}ms · v${result.node.version})`,
+          `${ep.name}: reachable (${result.latencyMs}ms · v${result.node.version})`,
         );
       } else {
         setListError(`${ep.name}: ${result.message}`);

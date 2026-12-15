@@ -21,6 +21,9 @@ export interface ProbeOptions {
   refresh?: boolean;
 }
 
+/** Only an idle identity string can yield a new offer. A queued reply keeps the session locked. */
+export type ExternalReplyState = string | { queued: true } | undefined;
+
 export interface AgentDriver {
   readonly id: AgentId;
   probe(options?: ProbeOptions): Promise<AgentInfo>;
@@ -32,8 +35,7 @@ export interface AgentDriver {
   hasPendingInteractions?(): boolean;
   /** Optional hook invoked when pending interactions settle so SessionHub can wind down idle watchers. */
   setOnPendingInteractionsChanged?(cb: (() => void) | undefined): void;
-  /** A fresh identity for a verified idle external owner and its last completed turn. */
-  externalReplyState?(nativeId: string): Promise<string | undefined>;
+  externalReplyState?(nativeId: string): Promise<ExternalReplyState>;
   /** A typed refusal guarantees no acceptance. Mark ambiguous writes as delivery_unconfirmed or uncertainDispatch. */
   sendExternalReply?(
     nativeId: string,

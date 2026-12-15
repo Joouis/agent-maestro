@@ -1,13 +1,15 @@
 import {
   ChevronDown,
   ChevronRight,
+  Ellipsis,
   FilePenLine,
   HelpCircle,
   Loader2,
   ShieldAlert,
   Terminal,
+  X,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import type {
   ApprovalAction,
@@ -15,6 +17,7 @@ import type {
   InteractionReply,
   PendingInteraction,
 } from "../types";
+import { extractAgentIdFromSessionId } from "../utils/notifications";
 
 interface InteractionCardProps {
   interaction: PendingInteraction;
@@ -33,7 +36,7 @@ const APPROVAL_META: Record<
   },
   accept_session: {
     label: "Accept for session",
-    title: "Allow and apply the session-scoped permission update shown above",
+    title: "Allow matching requests for the rest of this session.",
     className:
       "border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60",
   },
@@ -52,6 +55,7 @@ const APPROVAL_META: Record<
 };
 
 function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
+  const sheet = useRef<HTMLDialogElement>(null);
   const [submitting, setSubmitting] = useState<ApprovalAction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [scopeExpanded, setScopeExpanded] = useState(false);
@@ -62,6 +66,7 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
       : ["accept", "accept_session", "decline", "cancel"];
 
   const handleDecision = async (decision: ApprovalAction) => {
+    sheet.current?.close();
     setSubmitting(decision);
     setError(null);
     try {
@@ -74,6 +79,17 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
     }
   };
 
+  const agent = extractAgentIdFromSessionId(interaction.sessionId);
+  const agentDefinesScope = agent === "copilot" || agent === "antigravity";
+  const scopeDescription = agentDefinesScope
+    ? "The agent decides how long this permission lasts."
+    : APPROVAL_META.accept_session.title;
+  const secondary: ApprovalAction[] =
+    actions.length > 3
+      ? actions.filter(
+          (action) => action === "accept_session" || action === "cancel",
+        )
+      : [];
   const isCommand = interaction.kind === "command_approval";
   const Icon = isCommand ? Terminal : FilePenLine;
   const scopeRules = interaction.sessionScopeRules ?? [];
@@ -83,126 +99,193 @@ function ApprovalCard({ interaction, onRespond }: InteractionCardProps) {
       interaction.sessionScopeSummary !== undefined &&
       scopeRules[0] !== interaction.sessionScopeSummary);
 
+  const actionButton = (action: ApprovalAction, inSheet = false) => {
+    const meta = APPROVAL_META[action];
+    const label =
+      action === "accept_session" && agentDefinesScope
+        ? "Allow and remember"
+        : meta.label;
+    const title = action === "accept_session" ? scopeDescription : meta.title;
+    return (
+      <button
+        key={action}
+        type="button"
+        title={title}
+        disabled={submitting !== null}
+        onClick={() => void handleDecision(action)}
+        className={`inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-60 lg:min-h-8 lg:px-3 ${meta.className} ${inSheet ? "w-full" : secondary.includes(action) ? "max-lg:hidden" : "max-lg:flex-1"}`}
+      >
+        {submitting === action && <Loader2 className="size-3 animate-spin" />}
+        {label}
+      </button>
+    );
+  };
+
   return (
     <div
       role="region"
       aria-label={interaction.title}
-      className="min-w-0 max-w-full overflow-hidden rounded-xl border border-amber-300 bg-amber-50/95 p-3 shadow-xs dark:border-amber-700/70 dark:bg-amber-950/45"
+      className="flex min-h-0 min-w-0 max-w-full flex-col overflow-hidden rounded-xl border border-amber-300 bg-amber-50 p-3 max-lg:landscape:p-2 shadow-xs dark:border-amber-700/70 dark:bg-amber-950"
     >
-      <div className="flex min-w-0 items-start gap-2.5">
-        <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-200/80 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
-          <Icon className="h-3.5 w-3.5" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-start gap-1.5 text-xs font-semibold text-amber-950 dark:text-amber-100">
-            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-            <span className="min-w-0 break-words [overflow-wrap:anywhere]">
-              {interaction.title}
-            </span>
-          </div>
+      <div className="flex min-w-0 shrink-0 items-center gap-2 text-xs font-semibold text-amber-950 dark:text-amber-100">
+        <span className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-amber-200/80 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
+          <Icon className="size-3.5" />
+        </span>
+        <ShieldAlert className="hidden size-3.5 shrink-0 text-amber-600 lg:block dark:text-amber-400" />
+        <span className="min-w-0 wrap-anywhere max-lg:max-h-12 max-lg:overflow-y-auto max-lg:overscroll-y-contain">
+          {interaction.title}
+        </span>
+      </div>
+      <div
+        data-approval-body=""
+        className="min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-y-contain lg:ml-8 lg:overflow-visible"
+      >
+        {interaction.reason && (
+          <p className="mt-1 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-amber-900/90 dark:text-amber-200/90">
+            {interaction.reason}
+          </p>
+        )}
 
-          {interaction.reason && (
-            <p className="mt-1 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-amber-900/90 dark:text-amber-200/90">
-              {interaction.reason}
-            </p>
-          )}
+        {interaction.command && (
+          <pre className="mt-2 max-w-full wrap-anywhere whitespace-pre-wrap lg:max-h-32 lg:overflow-auto lg:whitespace-pre lg:[overflow-wrap:normal] rounded-lg bg-slate-900 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
+            {interaction.command}
+          </pre>
+        )}
 
-          {interaction.command && (
-            <pre className="mt-2 max-h-32 max-w-full overflow-auto rounded-lg bg-slate-900 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
-              {interaction.command}
-            </pre>
-          )}
+        {interaction.cwd && (
+          <p className="mt-1 wrap-anywhere lg:truncate font-mono text-[11px] text-amber-800/80 dark:text-amber-300/80">
+            cwd: {interaction.cwd}
+          </p>
+        )}
 
-          {interaction.cwd && (
-            <p className="mt-1 truncate font-mono text-[11px] text-amber-800/80 dark:text-amber-300/80">
-              cwd: {interaction.cwd}
-            </p>
-          )}
+        {interaction.detail && (
+          <pre className="mt-2 max-w-full wrap-anywhere whitespace-pre-wrap lg:max-h-32 lg:overflow-auto lg:whitespace-pre lg:[overflow-wrap:normal] rounded-lg bg-slate-900 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
+            {interaction.detail}
+          </pre>
+        )}
 
-          {interaction.detail && (
-            <pre className="mt-2 max-h-32 max-w-full overflow-auto rounded-lg bg-slate-900 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
-              {interaction.detail}
-            </pre>
-          )}
-
-          {(interaction.sessionScopeSummary || scopeRules.length > 0) &&
-            actions.includes("accept_session") && (
-              <div className="mt-2 text-[11px] text-amber-900/90 dark:text-amber-200/90">
-                <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-                  <span className="font-medium">Session scope:</span>
-                  {!(hasExpandableScope && scopeExpanded) && (
-                    <code className="break-all font-mono">
-                      {interaction.sessionScopeSummary ??
-                        scopeRules.join(" · ")}
-                    </code>
-                  )}
-                  {hasExpandableScope && (
-                    <button
-                      type="button"
-                      aria-expanded={scopeExpanded}
-                      onClick={() => setScopeExpanded((v) => !v)}
-                      className="inline-flex items-center gap-0.5 rounded-sm font-medium text-amber-950 underline decoration-amber-500/60 underline-offset-2 hover:text-amber-800 dark:text-amber-100 dark:hover:text-amber-300"
-                    >
-                      {scopeExpanded ? (
-                        <>
-                          <ChevronDown className="h-3 w-3" />
-                          Hide full rules
-                        </>
-                      ) : (
-                        <>
-                          <ChevronRight className="h-3 w-3" />
-                          Show all {scopeRules.length}{" "}
-                          {scopeRules.length === 1 ? "rule" : "rules"}
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-                {hasExpandableScope &&
-                  scopeExpanded &&
-                  scopeRules.length > 0 && (
-                    <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto rounded-lg border border-amber-200/80 bg-white/80 px-2.5 py-2 font-mono text-[11px] text-slate-800 dark:border-amber-900/60 dark:bg-slate-950/70 dark:text-slate-200">
-                      {scopeRules.map((rule, idx) => (
-                        <li key={`${idx}-${rule}`} className="break-all">
-                          {rule}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+        {(interaction.sessionScopeSummary || scopeRules.length > 0) &&
+          actions.includes("accept_session") && (
+            <div className="mt-2 text-[11px] text-amber-900/90 dark:text-amber-200/90">
+              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                <span className="font-medium">
+                  {agentDefinesScope ? "Agent rule" : "Session scope"}:
+                </span>
+                {!(hasExpandableScope && scopeExpanded) && (
+                  <code className="break-all font-mono">
+                    {interaction.sessionScopeSummary ?? scopeRules.join(" · ")}
+                  </code>
+                )}
+                {hasExpandableScope && (
+                  <button
+                    type="button"
+                    aria-expanded={scopeExpanded}
+                    onClick={() => setScopeExpanded((v) => !v)}
+                    className="inline-flex items-center gap-0.5 rounded-sm font-medium text-amber-950 underline decoration-amber-500/60 underline-offset-2 hover:text-amber-800 dark:text-amber-100 dark:hover:text-amber-300"
+                  >
+                    {scopeExpanded ? (
+                      <>
+                        <ChevronDown className="h-3 w-3" />
+                        Hide full rules
+                      </>
+                    ) : (
+                      <>
+                        <ChevronRight className="h-3 w-3" />
+                        Show all {scopeRules.length}{" "}
+                        {scopeRules.length === 1 ? "rule" : "rules"}
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
-            )}
-
-          {error && (
-            <p
-              role="alert"
-              className="mt-2 text-xs text-red-700 dark:text-red-300"
-            >
-              {error}
-            </p>
+              {hasExpandableScope && scopeExpanded && scopeRules.length > 0 && (
+                <ul className="mt-1.5 lg:max-h-40 space-y-1 lg:overflow-y-auto rounded-lg border border-amber-200/80 bg-white/80 px-2.5 py-2 font-mono text-[11px] text-slate-800 dark:border-amber-900/60 dark:bg-slate-950/70 dark:text-slate-200">
+                  {scopeRules.map((rule, idx) => (
+                    <li key={`${idx}-${rule}`} className="break-all">
+                      {rule}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
+      </div>
+      <div className="shrink-0 lg:ml-8">
+        {error && (
+          <p
+            role="alert"
+            className="mt-2 max-h-12 overflow-y-auto wrap-anywhere text-xs text-red-700 dark:text-red-300"
+          >
+            {error}
+          </p>
+        )}
 
-          <div className="mt-2.5 flex flex-wrap gap-2">
-            {actions.map((action) => {
-              const meta = APPROVAL_META[action];
-              const isBusy = submitting !== null;
-              return (
-                <button
-                  key={action}
-                  type="button"
-                  title={meta.title}
-                  disabled={isBusy}
-                  onClick={() => void handleDecision(action)}
-                  className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${meta.className}`}
-                >
-                  {submitting === action && (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  )}
-                  {meta.label}
-                </button>
-              );
-            })}
-          </div>
+        <div
+          data-approval-actions=""
+          className="mt-2.5 flex items-stretch gap-2 lg:flex-wrap"
+        >
+          {actions.map((action) => actionButton(action))}
+          {secondary.length > 0 && (
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              aria-label="More approval options"
+              title="More approval options"
+              disabled={submitting !== null}
+              onClick={() => sheet.current?.showModal()}
+              className="grid size-11 shrink-0 place-items-center rounded-lg border border-amber-300/70 text-amber-900 hover:bg-amber-100 disabled:opacity-50 lg:hidden dark:border-amber-700 dark:text-amber-100 dark:hover:bg-amber-900"
+            >
+              {submitting && secondary.includes(submitting) ? (
+                <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Ellipsis className="size-5" aria-hidden="true" />
+              )}
+            </button>
+          )}
         </div>
+        {secondary.length > 0 && (
+          <dialog
+            ref={sheet}
+            aria-label="More approval options"
+            onClick={(event) => {
+              if (event.target === event.currentTarget)
+                event.currentTarget.close();
+            }}
+            className="fixed inset-x-0 top-auto bottom-0 mx-auto mb-0 max-h-[85dvh] w-full max-w-md overflow-y-auto overscroll-y-contain rounded-t-2xl bg-white p-0 text-slate-900 shadow-xl backdrop:bg-slate-950/35 dark:bg-slate-900 dark:text-slate-100"
+          >
+            <div className="px-4 pt-1 pb-[max(1rem,env(safe-area-inset-bottom))]">
+              <div className="flex items-center justify-between gap-2 text-sm font-semibold">
+                <span className="wrap-anywhere">{interaction.title}</span>
+                <button
+                  type="button"
+                  aria-label="Close"
+                  className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                  onClick={() => sheet.current?.close()}
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+              <div className="space-y-2">
+                {secondary.includes("accept_session") && (
+                  <div className="space-y-1 wrap-anywhere text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                    <p>{scopeDescription}</p>
+                    {(scopeRules.length > 0
+                      ? scopeRules
+                      : interaction.sessionScopeSummary
+                        ? [interaction.sessionScopeSummary]
+                        : []
+                    ).map((rule, i) => (
+                      <code className="block font-mono" key={i}>
+                        {rule}
+                      </code>
+                    ))}
+                  </div>
+                )}
+                {secondary.map((action) => actionButton(action, true))}
+              </div>
+            </div>
+          </dialog>
+        )}
       </div>
     </div>
   );

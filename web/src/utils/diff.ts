@@ -99,7 +99,10 @@ function isTruthyFlag(value: unknown): boolean {
   return false;
 }
 
-function normalizeToolName(name: string): string {
+export function isEditTool(name: string) {
+  return EDIT_TOOL_ALLOWLIST.has(normalizeToolName(name));
+}
+export function normalizeToolName(name: string): string {
   const lower = name.trim().toLowerCase();
   const colonIdx = lower.lastIndexOf(":");
   const base = colonIdx >= 0 ? lower.slice(colonIdx + 1) : lower;
@@ -1383,6 +1386,19 @@ function boundedJsonPrettyPrint(
   return { text: out, truncated };
 }
 
+export function isShellPatch(step: ToolStepDiffInput) {
+  const SHELL_APPLY_PATCH_HEREDOC_RE =
+    /^\s*(?:(?:\/[\w./-]+\/)?(?:env\s+)?(?:ba|z|da)?sh\s+-[a-z]*c\s+['"]?)?(?:\/[\w./-]+\/)?apply_patch\b[^\n]*<</;
+
+  const rec = asRecord(step.input);
+  const cmd = rec ? extractCommandString(rec) : asString(step.input);
+  return (
+    !!cmd &&
+    SHELL_APPLY_PATCH_HEREDOC_RE.test(cmd.slice(0, 4096)) &&
+    cmd.includes("*** Begin Patch")
+  );
+}
+
 /**
  * Extracts a structured `ParsedDiff` from an expanded agent tool step across
  * Codex, Claude Code, GitHub Copilot CLI, and Antigravity (`agy`). Returns
@@ -1394,19 +1410,12 @@ export function extractToolStepDiff(
   const normName = normalizeToolName(step.name);
   const isKnownEditTool = EDIT_TOOL_ALLOWLIST.has(normName);
 
-  const SHELL_APPLY_PATCH_HEREDOC_RE =
-    /^\s*(?:(?:\/[\w./-]+\/)?(?:env\s+)?(?:ba|z|da)?sh\s+-[a-z]*c\s+['"]?)?(?:\/[\w./-]+\/)?apply_patch\b[^\n]*<</;
-
   // Allow Codex CommandExecution shell calls explicitly invoking `apply_patch <<'EOF'`
   // (optionally wrapped in `bash -lc "apply_patch ..."`), not arbitrary commands mentioning it.
   if (step.toolKind === "command" && !isKnownEditTool) {
     const rec = asRecord(step.input);
     const cmdStr = rec ? extractCommandString(rec) : asString(step.input);
-    if (
-      cmdStr &&
-      SHELL_APPLY_PATCH_HEREDOC_RE.test(cmdStr) &&
-      cmdStr.includes("*** Begin Patch")
-    ) {
+    if (cmdStr && isShellPatch(step)) {
       return parseCodexApplyPatch(cmdStr);
     }
     return null;
@@ -1515,7 +1524,7 @@ export function extractToolStepDiff(
       if (chunks.length > 0) {
         return buildMultiChunkEditDiff(filePath, chunks, {
           replaceAll: anyReplaceAll,
-          batchTruncated,
+          batchTruncated: batchTruncated || chunks.length !== limit,
         });
       }
     }

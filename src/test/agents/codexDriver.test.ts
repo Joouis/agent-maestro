@@ -496,6 +496,24 @@ suite("CodexDriver Test Suite", () => {
       );
     });
 
+    test("keeps the latest Codex turn active after a delayed completion", () => {
+      const now = Date.now();
+      const normalizer = new CodexRolloutNormalizer(
+        "thread",
+        new Date(now).toISOString(),
+      );
+      const signal = (type: string, turn_id: string) =>
+        normalizer.feedLine(
+          JSON.stringify({ type: "event_msg", payload: { type, turn_id } }),
+        );
+      signal("task_started", "a");
+      signal("task_started", "b");
+      signal("task_complete", "a");
+      assert.strictEqual(normalizer.buildSession(now, now).activeTurnId, "b");
+      signal("task_complete", "b");
+      assert.strictEqual(normalizer.buildSession(now, now).status, "idle");
+    });
+
     test("infers running only when task_started is active and mtime is recent", () => {
       const now = 1_000_000;
       assert.strictEqual(
@@ -511,6 +529,42 @@ suite("CodexDriver Test Suite", () => {
   });
 
   suite("Bounded discovery and live tailing", () => {
+    test("discovery matches late completions to the latest identifiable start", async () => {
+      const dir = path.join(tmpDir, "sessions", "2026", "12", "14");
+      const driver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => false,
+      });
+      try {
+        for (const [id, ends] of [
+          ["live", ["a"]],
+          ["done", ["b", "a"]],
+          ["legacy", [undefined]],
+        ] as const) {
+          const signal = (type: string, turn_id?: string) => ({
+            type: "event_msg",
+            payload: { type, turn_id },
+          });
+          await writeJsonl(
+            path.join(dir, `rollout-2026-12-14T12-00-00-${id}.jsonl`),
+            [
+              { type: "session_meta", payload: { id, cwd: "/project" } },
+              signal("task_started", "a"),
+              signal("task_started", "b"),
+              ...ends.map((turn) => signal("task_complete", turn)),
+            ],
+          );
+        }
+        const rows = await driver.listSessions();
+        const get = (id: string) => rows.find((s) => s.nativeId === id);
+        assert.strictEqual(get("live")?.status, "running");
+        assert.strictEqual(get("live")?.activeTurnId, "b");
+        assert.strictEqual(get("done")?.status, "idle");
+        assert.strictEqual(get("legacy")?.status, "idle");
+      } finally {
+        driver.dispose();
+      }
+    });
     test("inherited Codex metadata cannot replace the owner of a child rollout", async () => {
       const dir = path.join(tmpDir, "sessions", "2026", "12", "14");
       const parent = {
@@ -582,6 +636,37 @@ suite("CodexDriver Test Suite", () => {
         );
       } finally {
         driver.stopWatching();
+      }
+    });
+
+    test("distinguishes Codex Desktop from VS Code in discovery and replay with the same vscode source", async () => {
+      const dir = path.join(tmpDir, "sessions", "2026", "12", "14");
+      const clients = [
+        ["desktop", "Codex Desktop", "vscode"],
+        ["vscode", "codex_vscode", "vscode"],
+        ["exec", "codex_vscode", "exec"],
+        ["sdk", "codex-cli", "sdk"],
+      ] as const;
+      for (const [id, originator, source] of clients) {
+        await writeJsonl(
+          path.join(dir, "rollout-2026-12-14T12-00-00-" + id + ".jsonl"),
+          [
+            {
+              type: "session_meta",
+              payload: { id, source, originator, cwd: "/project" },
+            },
+          ],
+        );
+      }
+      const driver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => false,
+      });
+      const list = await driver.listSessions();
+      for (const [id] of clients) {
+        assert.strictEqual(list.find((s) => s.nativeId === id)?.source, id);
+        await driver.getEvents(id);
+        assert.strictEqual((await driver.getSession(id))?.source, id);
       }
     });
 

@@ -201,6 +201,9 @@ export interface UnifiedSession {
   status: SessionStatus;
   capabilities: AgentCapabilities;
   config?: SessionConfig;
+  activeTurnId?: string;
+  /** Opaque marker for comparing the owner and turn across offer renewals. */
+  externalReplyContext?: string;
   externalReplyToken?: string;
   lockState?: SessionLockState;
   lockReason?: string;

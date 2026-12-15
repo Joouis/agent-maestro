@@ -370,26 +370,21 @@ export function ConfigMenu({
     }
     return (
       <span
-        className={
-          dangerous
-            ? "inline-flex h-6 max-w-[200px] cursor-default items-center gap-1 rounded-full px-1.5 text-[11.5px] font-medium text-red-600 dark:text-red-400"
-            : "inline-flex h-6 max-w-[180px] cursor-default items-center gap-1 rounded-full px-1.5 text-[11.5px] font-medium text-slate-400 dark:text-slate-500"
-        }
+        className="inline-flex h-6 max-w-[180px] cursor-default items-center gap-1 rounded-full px-1.5 text-[11.5px] font-medium text-slate-400 dark:text-slate-500"
         title={title ?? `${fieldLabel}: ${displayLabel}`}
       >
         <span className="shrink-0 opacity-75" aria-hidden="true">
           {icon}
         </span>
-        <span className="truncate">
-          {dangerous ? `${displayLabel} (High risk)` : displayLabel}
-        </span>
+        <span className="truncate">{displayLabel} </span>
       </span>
     );
   }
 
-  const triggerClass = dangerous
-    ? "inline-flex h-7 max-w-[175px] items-center gap-1 rounded-full bg-red-500/[0.07] px-2 text-[11.5px] font-medium text-red-600 transition-colors outline-none hover:bg-red-500/14 hover:text-red-700 aria-expanded:bg-red-500/14 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-red-500/12 dark:text-red-400 dark:hover:bg-red-500/20 dark:hover:text-red-300 dark:aria-expanded:bg-red-500/20"
-    : "inline-flex h-7 max-w-[175px] items-center gap-1 rounded-full px-2 text-[11.5px] font-medium text-slate-500 transition-colors outline-none hover:bg-slate-200/70 hover:text-slate-800 aria-expanded:bg-slate-200/70 aria-expanded:text-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 dark:aria-expanded:bg-slate-800/80 dark:aria-expanded:text-slate-100";
+  const triggerClass =
+    dangerous && !busyAny
+      ? "inline-flex h-7 max-w-[175px] items-center gap-1 rounded-full bg-amber-500/[0.07] px-2 text-[11.5px] font-medium text-amber-700 transition-colors outline-none hover:bg-amber-500/14 hover:text-amber-800 aria-expanded:bg-amber-500/14 dark:bg-amber-500/12 dark:text-amber-300 dark:hover:bg-amber-500/20 dark:hover:text-amber-200 dark:aria-expanded:bg-amber-500/20"
+      : "inline-flex h-7 max-w-[175px] items-center gap-1 rounded-full px-2 text-[11.5px] font-medium text-slate-500 transition-colors outline-none hover:bg-slate-200/70 hover:text-slate-800 aria-expanded:bg-slate-200/70 aria-expanded:text-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 dark:aria-expanded:bg-slate-800/80 dark:aria-expanded:text-slate-100";
 
   const alignClass = align === "right" ? "right-0" : "left-0";
 
@@ -410,7 +405,11 @@ export function ConfigMenu({
         className={triggerClass}
       >
         <span
-          className="hidden shrink-0 opacity-70 sm:inline-flex"
+          className={
+            dangerous
+              ? "inline-flex shrink-0"
+              : "hidden shrink-0 opacity-70 sm:inline-flex"
+          }
           aria-hidden="true"
         >
           {icon}

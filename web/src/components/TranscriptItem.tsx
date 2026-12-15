@@ -18,7 +18,14 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import type { ResolvedTheme } from "../theme";
 import type { ToolKind, UnifiedEvent } from "../types";
@@ -26,6 +33,7 @@ import { copyTextToClipboard } from "../utils/clipboard";
 import { extractToolStepDiff } from "../utils/diff";
 import { DiffView } from "./DiffView";
 import { MarkdownContent } from "./MarkdownContent";
+import type { EditLink } from "./turnChanges";
 
 export interface PairedToolStep {
   kind: "tool";
@@ -582,8 +590,17 @@ function extractFirstNonBlankLine(text: string | undefined): string {
   return "";
 }
 
-function ToolStepDetails({ step }: { step: PairedToolStep }) {
+function ToolStepDetails({
+  step,
+  reveal,
+}: {
+  step: PairedToolStep;
+  reveal?: EditLink;
+}) {
   const [viewMode, setViewMode] = useState<"diff" | "raw">("diff");
+  useLayoutEffect(() => {
+    if (reveal) setViewMode(reveal.index === undefined ? "raw" : "diff");
+  }, [reveal]);
   const parsedDiff = useMemo(
     () =>
       extractToolStepDiff({
@@ -645,7 +662,7 @@ function ToolStepDetails({ step }: { step: PairedToolStep }) {
 
       {showDiffView ? (
         <>
-          <DiffView diff={parsedDiff} hasRawToggle={true} />
+          <DiffView diff={parsedDiff} hasRawToggle={true} reveal={reveal} />
           {step.output !== undefined &&
             step.output !== "" &&
             (step.isError || step.status === "error" ? (
@@ -695,7 +712,16 @@ function ToolStepDetails({ step }: { step: PairedToolStep }) {
   );
 }
 
-function ToolStepRow({ step }: { step: PairedToolStep }) {
+function ToolStepRow({
+  step,
+  reveal,
+}: {
+  step: PairedToolStep;
+  reveal?: EditLink;
+}) {
+  useLayoutEffect(() => {
+    if (reveal) setOpen(true);
+  }, [reveal]);
   const [open, setOpen] = useState(false);
   const meta = TOOL_KIND_META[step.toolKind] ?? TOOL_KIND_META.other;
   const Icon = meta.icon;
@@ -759,7 +785,7 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
         </span>
       </button>
 
-      {open && hasDetails && <ToolStepDetails step={step} />}
+      {open && hasDetails && <ToolStepDetails step={step} reveal={reveal} />}
     </div>
   );
 }
@@ -821,7 +847,20 @@ export function workStepReadingKey(step: WorkStep): string {
   return (step.kind === "thinking" ? "thinking:" : "assistant:") + step.id;
 }
 
-function WorkLogCard({ block }: { block: WorkLogBlock }) {
+function WorkLogCard({
+  block,
+  running,
+  reveal,
+  footer,
+}: {
+  block: WorkLogBlock;
+  running: boolean;
+  reveal?: EditLink;
+  footer?: ReactNode;
+}) {
+  useLayoutEffect(() => {
+    if (reveal) setUserToggled(true);
+  }, [reveal]);
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
   const isOpen = userToggled ?? block.isActive;
 
@@ -858,16 +897,22 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
           <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
         )}
 
-        {block.isActive ? (
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-500" />
-        ) : hasErrors ? (
+        {running ? (
+          <span
+            role="img"
+            aria-label="Working"
+            title="Working"
+            className="mx-[3px] size-2 shrink-0 motion-safe:animate-podium-breathe rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
+          />
+        ) : block.isActive ? null : hasErrors ? (
           <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
         ) : (
           <Sparkles className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
         )}
 
         <span className="min-w-0 truncate font-medium text-slate-700 sm:max-w-[65%] sm:shrink-0 dark:text-slate-200">
-          {block.isActive ? "Working" : "Worked"} · {summary}
+          {!block.isActive && "Worked · "}
+          {summary}
         </span>
 
         {!isOpen && latestPreview && (
@@ -885,6 +930,7 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
                 <ToolStepRow
                   key={`tool-${step.callId}-${step.seq}`}
                   step={step}
+                  reveal={step.seq === reveal?.seq ? reveal : undefined}
                 />
               );
             }
@@ -905,6 +951,7 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
           })}
         </div>
       )}
+      {footer}
     </div>
   );
 }
@@ -1009,11 +1056,15 @@ function MessageActionBar({
 
 export function TranscriptBlockView({
   block,
+  footer,
+  reveal,
   now = new Date(),
   resolvedTheme = "light",
-  isStreaming = false,
+  isStreaming,
 }: {
   block: TranscriptBlock;
+  footer?: ReactNode;
+  reveal?: EditLink;
   now?: Date;
   resolvedTheme?: ResolvedTheme;
   isStreaming?: boolean;
@@ -1047,12 +1098,20 @@ export function TranscriptBlockView({
               <MessageActionBar text={block.text} ts={block.ts} align="right" />
             </div>
           </div>
+          {footer}
         </div>
       );
     }
 
     case "work_log":
-      return <WorkLogCard block={block} />;
+      return (
+        <WorkLogCard
+          block={block}
+          running={isStreaming ?? block.isActive}
+          footer={footer}
+          reveal={reveal}
+        />
+      );
 
     case "assistant_final":
       return (
@@ -1069,6 +1128,7 @@ export function TranscriptBlockView({
             />
           </div>
           <MessageActionBar text={block.text} ts={block.ts} align="left" />
+          {footer}
         </div>
       );
   }

@@ -173,8 +173,47 @@ export function fetchSessions(
   return requestJson<UnifiedSession[]>(`/api/v1/sessions?${params.toString()}`);
 }
 
-export function fetchEndpoints(): Promise<EndpointsListResponse> {
-  return requestJson<EndpointsListResponse>("/api/v1/endpoints");
+export interface SessionPin {
+  sessionId: string;
+  nodeId?: string;
+}
+export function fetchPins(signal: AbortSignal) {
+  return requestJson<SessionPin[]>("/api/v1/podium/pins", {
+    signal,
+    cache: "no-store",
+  });
+}
+export function setPin(pin: SessionPin, pinned: boolean, endpointId?: string) {
+  return requestJson<SessionPin[]>("/api/v1/podium/pins", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pin, pinned, endpointId }),
+  });
+}
+
+export function fetchSessionProjects(
+  endpointId: string,
+  ids: string[],
+  signal: AbortSignal,
+) {
+  return requestJson<{ id: string; cwd: string; root: string }[]>(
+    "/api/v1/podium/projects",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids, endpointId }),
+      signal,
+    },
+  );
+}
+
+export function fetchEndpoints(
+  signal?: AbortSignal,
+): Promise<EndpointsListResponse> {
+  return requestJson<EndpointsListResponse>("/api/v1/endpoints", {
+    cache: "no-store",
+    signal,
+  });
 }
 
 export function testCandidateEndpoint(input: {
@@ -233,10 +272,12 @@ export function deleteEndpoint(
 export function fetchSession(
   sessionId: string,
   external = false,
+  signal?: AbortSignal,
 ): Promise<UnifiedSession> {
   const encodedId = encodeURIComponent(sessionId);
   return requestJson<UnifiedSession>(
     `/api/v1/sessions/${encodedId}${external ? "?externalReply=1" : ""}`,
+    { signal },
   );
 }
 
@@ -298,6 +339,7 @@ export function sendSessionMessage(
   text: string,
   mode: SendMessageMode = "auto",
   externalReplyToken?: string,
+  expectedTurnId?: string,
 ): Promise<SendMessageResult> {
   const encodedId = encodeURIComponent(sessionId);
   return requestJson<SendMessageResult>(
@@ -308,6 +350,7 @@ export function sendSessionMessage(
       body: JSON.stringify({
         text,
         mode,
+        ...(mode === "steer" ? { expectedTurnId } : {}),
         ...(mode === "externalReply"
           ? { externalReplyToken, clientRequestId: generateClientRequestId() }
           : {}),

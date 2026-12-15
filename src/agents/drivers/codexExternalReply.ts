@@ -4,6 +4,7 @@ import { lstat, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
+import type { ExternalReplyState } from "../driver";
 import { AgentControlError } from "../types";
 import {
   type CodexAppServerClient,
@@ -74,8 +75,17 @@ export async function latestCompletedTurn(
     if (size > count) {
       lines.shift();
     }
+    const completed = new Set<string>();
     for (const line of lines.reverse()) {
       if (!line.trim()) {
+        continue;
+      }
+      // Once we have a final completion, match it against the newest start
+      // still visible in the bounded tail. Older turns may finish out of order.
+      if (
+        completed.size &&
+        !/"(?:task_started|task_complete|turn_aborted)"/.test(line)
+      ) {
         continue;
       }
       const record = JSON.parse(line);
@@ -87,11 +97,17 @@ export async function latestCompletedTurn(
       }
       const event = record.payload;
       if (event?.type === "task_complete") {
-        return typeof event.turn_id === "string" ? event.turn_id : undefined;
+        if (typeof event.turn_id !== "string" || !event.turn_id) {
+          return;
+        }
+        completed.add(event.turn_id);
+        continue;
+      }
+      if (event?.type === "task_started") {
+        return completed.has(event.turn_id) ? event.turn_id : undefined;
       }
       if (
         [
-          "task_started",
           "turn_aborted",
           "user_message",
           "item_started",
@@ -100,6 +116,11 @@ export async function latestCompletedTurn(
       ) {
         return;
       }
+    }
+    // The start of a long turn can be outside the tail. Require one
+    // unambiguous completion and still check it against the native client.
+    if (completed.size === 1) {
+      return completed.values().next().value;
     }
   } catch {
     return;
@@ -185,7 +206,7 @@ export async function completedThreadState(
   threadId: string,
   writer: string,
   completedId: string,
-): Promise<string | undefined> {
+): Promise<ExternalReplyState> {
   const turns = await client.request<{
     data: { id: string; status: string }[];
   }>("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
@@ -197,8 +218,11 @@ export async function completedThreadState(
     data: unknown[];
     nextCursor?: string | null;
   }>("thread/queue/list", { threadId, limit: 1 });
-  if (!Array.isArray(queue?.data) || queue.data.length || queue.nextCursor) {
+  if (!Array.isArray(queue?.data)) {
     return;
+  }
+  if (queue.data.length || queue.nextCursor) {
+    return { queued: true };
   }
   return JSON.stringify([writer, turn.id]);
 }

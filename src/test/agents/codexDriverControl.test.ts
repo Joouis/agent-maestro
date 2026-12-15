@@ -474,6 +474,20 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       const transportA = transportsByThread[0];
       const transportB = transportsByThread[1];
 
+      assert.strictEqual(
+        (await driver.getSession(threadA))?.activeTurnId,
+        "turn_a1",
+      );
+      await assert.rejects(
+        driver.sendMessage(threadA, {
+          mode: "steer",
+          text: "Drafted in a previous turn",
+          expectedTurnId: "turn_a0",
+        }),
+        { code: "turn_not_running" },
+      );
+      assert.strictEqual(failSteerOnce, true);
+
       // Auto mode falls back to turn/start if steer reports turn ended.
       const fallbackRes = await driver.sendMessage(threadA, {
         text: "Follow up",

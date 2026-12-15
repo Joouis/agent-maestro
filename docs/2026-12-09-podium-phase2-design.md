@@ -145,6 +145,7 @@ export interface SendMessageInput {
   text: string;
   /** Default "auto": steer if a turn is currently running, otherwise start a new turn. */
   mode?: "auto" | "start" | "steer";
+  expectedTurnId?: string;
 }
 
 export interface SendMessageResult {
@@ -187,11 +188,11 @@ Typed domain errors (`AgentControlError`) map cleanly to HTTP status codes in ro
 
 All new routes sit under `/api/v1/sessions/*` and inherit existing Admin API Key / `HttpOnly` cookie auth and same-origin guard:
 
-| Method | Path                                           | Request Body                                                               | Responses                                                                     |
-| ------ | ---------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `POST` | `/api/v1/sessions/:id/messages`                | `{ text: string (trimmed 1..65536), mode?: "auto" \| "start" \| "steer" }` | `200 { action, turnId? }`, `400`, `404`, `409` (`session_busy`), `500`, `503` |
-| `POST` | `/api/v1/sessions/:id/interrupt`               | `{}` (optional)                                                            | `200 { interrupted: true }`, `404`, `409`, `500`, `503`                       |
-| `POST` | `/api/v1/sessions/:id/interactions/:requestId` | `{ kind: "approval", decision }` or `{ kind: "user_input", answers }`      | `200 { resolved: true }`, `400`, `404`, `409`, `500`, `503`                   |
+| Method | Path                                           | Request Body                                                                                        | Responses                                                                     |
+| ------ | ---------------------------------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `POST` | `/api/v1/sessions/:id/messages`                | `{ text: string (trimmed 1..65536), mode?: "auto" \| "start" \| "steer", expectedTurnId?: string }` | `200 { action, turnId? }`, `400`, `404`, `409` (`session_busy`), `500`, `503` |
+| `POST` | `/api/v1/sessions/:id/interrupt`               | `{}` (optional)                                                                                     | `200 { interrupted: true }`, `404`, `409`, `500`, `503`                       |
+| `POST` | `/api/v1/sessions/:id/interactions/:requestId` | `{ kind: "approval", decision }` or `{ kind: "user_input", answers }`                               | `200 { resolved: true }`, `400`, `404`, `409`, `500`, `503`                   |
 
 Note: `POST /messages` does not short-circuit on cached `lockState === "busy"` — it always delegates to the driver to re-probe `thread/resume`, so clicking Retry in the UI recovers as soon as the competing Codex window closes.
 
@@ -241,13 +242,13 @@ Keep `/podium` minimal, mobile-first, and driven entirely by `session.capabiliti
 1. **Bottom Composer (`web/src/components/Composer.tsx`):**
    - Multi-line auto-growing textarea with Send button (`Cmd/Ctrl+Enter` on desktop, tap Send on mobile).
    - **Dynamic states:**
-     - Session `idle` → Send button, posts `mode: "auto"`.
-     - Session `running` → Send button switches to **Steer** + adjacent **Stop** interrupt button.
-     - Session `lockState === "busy"` → Textarea and Send button are **disabled**, with placeholder `"Open in another Codex window — live watch only"` and a small `Retry` button (which locally re-enables input without pre-locking; the next send re-probes Codex).
+     - An idle session sends with `mode: "start"` or, for a verified open client, [`externalReply`](2026-12-14-podium-external-session-reply-design.md).
+     - A running steerable Codex session offers **Steer** and **Stop**. An explicit steer includes the observed `activeTurnId` as `expectedTurnId`. A mismatch returns `turn_not_running` and preserves the draft. The API accepts `expectedTurnId` only in `steer` mode.
+     - A busy session without a verified external reply or pending receipt → Textarea and Send button are **disabled**, with placeholder `"Open in another Codex window — live watch only"` and a small `Retry` button (which locally re-enables input without pre-locking; the next send re-probes Codex).
      - Session has `sendMessage === false` (non-busy, e.g., `codex` CLI unavailable) → Disabled with short explanatory placeholder.
 2. **Interactive Approval & Question Cards (`web/src/components/InteractionCard.tsx`):**
    - Rendered in a dedicated interaction tray above the Composer (highlighted in the sidebar with an amber dot when `status` is `waiting_approval` or `waiting_question`).
-   - **Command / File Approval card:** Shows reason, command / path preview, and touch-friendly buttons: **Accept**, **Accept for session**, **Decline**, **Cancel**. Disables while submitting and dismisses cleanly on `interaction_resolved`.
+   - **Command / File Approval card:** Shows reason, command / path preview, and touch-friendly buttons: **Accept**, **Accept for session**, **Decline**, **Cancel**. Disables while submitting and dismisses cleanly on `interaction_resolved`. Below 1024px the title and one row of actions frame the scrollable command, details and permission scope. For four choices, keep Accept and Decline in the row and put the other two in **More approval options**. Opening or closing the sheet leaves the request pending. Page between requests with the arrow buttons. Other requests stay mounted to keep answers and in-flight submissions. Wider screens keep the stacked tray.
    - **User Input Question card:** Renders each question with option buttons (plus custom text input when `allowCustomAnswer` is true, masked when `isSecret` is true) and a Submit button.
 3. **Reload / Reconnect Safety:**
    - Initial session metadata (`session.pendingInteractions`) and cursorless SSE replay guarantee pending cards survive page refresh, mobile sleep/wake, and JSONL truncation `reset` without ever corrupting `highestSeqRef`.

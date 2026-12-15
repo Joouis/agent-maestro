@@ -23,6 +23,7 @@ import {
   resolveLocalRealpath,
   resolveUnsafeRecentAnchors,
 } from "../../agents/drivers/cwdValidation";
+import { isSafeNativeId } from "../../agents/drivers/pathSafety";
 import type { SessionHub } from "../../agents/sessionHub";
 import {
   AgentControlError,
@@ -32,6 +33,7 @@ import {
   type SessionStreamEvent,
   isValidEndpointId,
   parseFederatedSessionId,
+  parseSessionId,
 } from "../../agents/types";
 import { logger } from "../../utils/logger";
 import {
@@ -78,6 +80,7 @@ import {
   SendMessageRequestSchema,
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
+  SessionProjectsSchema,
   TestEndpointRequestSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
@@ -88,9 +91,15 @@ import {
   UpsertPushSubscriptionRequestSchema,
   VapidKeyResponseSchema,
 } from "../schemas/podium";
+import { PinError, SessionPins, pinSchema } from "../utils/sessionPins";
+import { sessionProjects } from "../utils/sessionProjects";
 import { transcriptWindow } from "../utils/transcriptWindow";
 
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
+// Some relays buffer small writes. Keep idle peer feeds moving without
+// adding payload to browser streams or generating synthetic session events.
+const PEER_SSE_OPEN = ": connected".padEnd(4096) + "\n\n";
+const PEER_SSE_HEARTBEAT = ": keep-alive".padEnd(4096) + "\n\n";
 const MAX_RECENT_WORKSPACES = 20;
 const MAX_SSE_QUEUED_BYTES = 4 * 1024 * 1024;
 const SSE_BACKPRESSURE_HIGH_WATER_BYTES = Math.floor(MAX_SSE_QUEUED_BYTES / 2);
@@ -571,6 +580,84 @@ const createSessionRoute = createRoute({
         },
       },
       description: "New session created and turn 1 submitted",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const pinsResponses = {
+  200: {
+    description: "Pinned sessions in display order",
+    content: { "application/json": { schema: z.array(pinSchema) } },
+  },
+  ...FEDERATION_ERROR_RESPONSES,
+};
+const getPinsRoute = createRoute({
+  method: "get",
+  path: "/podium/pins",
+  tags: ["Podium"],
+  summary: "Read pins on the primary host",
+  responses: pinsResponses,
+});
+const setPinRoute = createRoute({
+  method: "post",
+  path: "/podium/pins",
+  tags: ["Podium"],
+  summary: "Pin or unpin one primary or paired session",
+  request: {
+    body: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: z
+            .object({
+              pin: pinSchema,
+              pinned: z.boolean(),
+              endpointId: z.string().min(1).max(32).optional(),
+            })
+            .strict(),
+        },
+      },
+    },
+  },
+  responses: pinsResponses,
+});
+
+const projectHintsRoute = createRoute({
+  method: "post",
+  path: "/podium/projects",
+  tags: ["Podium"],
+  summary: "Resolve project roots for sessions on the owning machine",
+  request: {
+    body: {
+      required: true,
+      content: {
+        "application/json": {
+          schema: z
+            .object({
+              endpointId: z.string().min(1).max(32).optional(),
+              ids: z
+                .array(
+                  z
+                    .string()
+                    .max(260)
+                    .refine((id) => {
+                      const parsed = parseSessionId(id);
+                      return !!parsed && isSafeNativeId(parsed.nativeId);
+                    }),
+                )
+                .min(1)
+                .max(50),
+            })
+            .strict(),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Display hints for matching sessions",
+      content: { "application/json": { schema: SessionProjectsSchema } },
     },
     ...FEDERATION_ERROR_RESPONSES,
   },
@@ -1435,6 +1522,7 @@ export function registerPodiumRoutes(
   };
   const platform = options.platform ?? process.platform;
   const getHomedir = options.getHomedir ?? os.homedir;
+  const pins = new SessionPins(getHomedir());
   const getWorkspaceFolders = options.getWorkspaceFolders ?? (() => []);
   const getAllowOutsideWorkspaceAccess =
     options.getAllowOutsideWorkspaceAccess ?? (() => false);
@@ -2187,6 +2275,111 @@ export function registerPodiumRoutes(
     }
   });
 
+  const pinError = (error: unknown) => ({
+    message:
+      error instanceof PinError
+        ? error.message
+        : "Could not access pinned sessions. Check the host and try again.",
+  });
+  app.openapi(getPinsRoute, async (c) => {
+    if (isPeerScopedRequest(c)) {
+      return c.json({ message: "Pins belong to the primary host." }, 400);
+    }
+    c.header("Cache-Control", "no-store");
+    try {
+      return c.json(await pins.list(), 200);
+    } catch (err) {
+      return c.json(pinError(err), 500);
+    }
+  });
+  app.openapi(setPinRoute, async (c) => {
+    if (isPeerScopedRequest(c)) {
+      return c.json({ message: "Pins belong to the primary host." }, 400);
+    }
+    const { pin, pinned, endpointId } = c.req.valid("json");
+    try {
+      if (pinned) {
+        const owner = resolveRemoteEndpointParam(c, endpointId);
+        if ((owner.scope === "remote") !== !!pin.nodeId) {
+          return c.json(
+            { message: "Select the original machine before pinning." },
+            400,
+          );
+        }
+        if (owner.scope === "remote") {
+          if (!owner.manager.matchesPinOwner(owner.endpointId, pin.nodeId)) {
+            return c.json(
+              { message: "Reconnect the original machine before pinning." },
+              409,
+            );
+          }
+          const session = await owner.manager.proxyGetSession(
+            owner.endpointId,
+            pin.sessionId,
+          );
+          if (
+            !session ||
+            session.id !== `ep:${owner.endpointId}:${pin.sessionId}` ||
+            !owner.manager.matchesPinOwner(owner.endpointId, pin.nodeId)
+          ) {
+            return c.json(
+              { message: "The remote session is no longer available." },
+              409,
+            );
+          }
+        } else {
+          const session = await resolveHub().getSession(pin.sessionId);
+          if (
+            !session ||
+            session.id !== pin.sessionId ||
+            (session.agentId === "codex" && session.source === "subagent")
+          ) {
+            return c.json(
+              { message: "This session is no longer available." },
+              404,
+            );
+          }
+        }
+      }
+      return c.json(await pins.set(pin, pinned), 200);
+    } catch (err) {
+      if (err instanceof PinError) {
+        return c.json(pinError(err), 400);
+      }
+      const result = toControlErrorResponse(
+        err,
+        "Could not save session pin",
+        "Failed to save pinned session",
+      );
+      return c.json(result.body, result.status);
+    }
+  });
+
+  app.openapi(projectHintsRoute, async (c) => {
+    const { endpointId, ids } = c.req.valid("json");
+    try {
+      const owner = resolveRemoteEndpointParam(c, endpointId);
+      const hints =
+        owner.scope === "remote"
+          ? await owner.manager.proxySessionProjects(owner.endpointId, ids)
+          : await sessionProjects(
+              resolveHub(),
+              ids,
+              await resolveCanonicalVscodeWorkspaces(),
+              getAgentHomes(),
+              validationOptions,
+            );
+      return c.json(hints, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to resolve session projects",
+        "Failed to resolve projects",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
   app.openapi(getPodiumWorkspacesRoute, async (c) => {
     const { endpointId } = c.req.valid("query");
     try {
@@ -2618,6 +2811,7 @@ export function registerPodiumRoutes(
       let writeChain: Promise<void> = Promise.resolve();
       let unsubscribePodiumState: (() => void) | undefined;
       let unsubscribeGlobal: (() => void) | undefined;
+      let unsubscribePins: (() => void) | undefined;
       let unsubscribeEndpoints: (() => void) | undefined;
       let unregisterClientCloser: (() => void) | undefined;
       let keepAliveTimer: NodeJS.Timeout | undefined;
@@ -2657,6 +2851,8 @@ export function registerPodiumRoutes(
         unsubscribePodiumState = undefined;
         unsubscribeGlobal?.();
         unsubscribeGlobal = undefined;
+        unsubscribePins?.();
+        unsubscribePins = undefined;
         unsubscribeEndpoints?.();
         unsubscribeEndpoints = undefined;
         resolveFinish?.();
@@ -2724,10 +2920,15 @@ export function registerPodiumRoutes(
         c.req.raw.signal.addEventListener("abort", done, { once: true });
 
         keepAliveTimer = setInterval(() => {
-          enqueue(": keep-alive\n\n");
+          enqueue(isPeer ? PEER_SSE_HEARTBEAT : ": keep-alive\n\n");
         }, keepAliveMs);
         keepAliveTimer.unref();
 
+        if (!peerScoped) {
+          unsubscribePins = pins.subscribe(() =>
+            enqueue(formatSseFrame("pins_changed", {})),
+          );
+        }
         // Peer hub subscribers do NOT subscribe to `podium_state` (saving hook
         // disk checks on peer hosts and preventing local settings leakage).
         if (!isPeer) {
@@ -2746,7 +2947,7 @@ export function registerPodiumRoutes(
         );
 
         // Send initial comment so proxies flush response headers immediately.
-        enqueue(": connected\n\n");
+        enqueue(isPeer ? PEER_SSE_OPEN : ": connected\n\n");
 
         // Subscribe authorized federated browser tabs to remote peer fan-out
         // (emits mandatory initial `endpoint_status` + cached `endpoint_sessions_sync`

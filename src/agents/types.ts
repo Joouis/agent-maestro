@@ -176,6 +176,7 @@ export interface SendMessageInput {
   text: string;
   /** Default "auto": steer if a turn is currently running, otherwise start a new turn. */
   mode?: SendMessageMode;
+  expectedTurnId?: string;
   externalReplyToken?: string;
   clientRequestId?: string;
 }
@@ -292,6 +293,9 @@ export interface UnifiedSession {
   status: SessionStatus;
   capabilities: AgentCapabilities;
   config?: SessionConfig;
+  activeTurnId?: string;
+  /** Opaque marker for comparing the owner and turn across offer renewals. */
+  externalReplyContext?: string;
   externalReplyToken?: string;
   lockState?: SessionLockState;
   lockReason?: string;

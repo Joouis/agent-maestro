@@ -572,7 +572,15 @@ function normalizeCopilotSource(clientName?: string): string {
   if (!clientName) {
     return "cli";
   }
-  const lower = clientName.toLowerCase();
+  const lower = clientName.trim().toLowerCase();
+  const client = lower.slice(lower.lastIndexOf("/") + 1);
+  // Explicit SDK client labels must win over the generic CLI substring.
+  if (client === "sdk" || client === "sdk-cli" || client === "copilot-sdk") {
+    return "sdk";
+  }
+  if (client === "exec") {
+    return "exec";
+  }
   if (lower.includes("cli")) {
     return "cli";
   }

@@ -19,7 +19,10 @@ import {
   parseFederatedSessionId,
 } from "../../agents/types";
 import { ProxyServer } from "../../server/ProxyServer";
-import { federateSession } from "../../server/endpoints/endpointManager";
+import {
+  EndpointManager,
+  federateSession,
+} from "../../server/endpoints/endpointManager";
 import {
   PeerSseStatusError,
   PeerTransportError,
@@ -311,6 +314,261 @@ async function waitForCondition(
 }
 
 suite("Podium Multi-AM Endpoints Test Suite", () => {
+  suite("Peer SSE recovery", () => {
+    let manager: EndpointManager;
+    let server: http.Server;
+    let id: string;
+    let streams: number;
+    let open: () => void;
+    let closeStream: () => void;
+    let rejectStream: number;
+    let listFailure: number;
+    let resetSessionStream: boolean;
+    let synced: number;
+
+    setup(async () => {
+      streams = 0;
+      synced = 0;
+      rejectStream = 0;
+      listFailure = 0;
+      resetSessionStream = false;
+      const host = createFakeContext("11111111-1111-4111-8111-111111111111");
+      manager = new EndpointManager({
+        context: host.context,
+        getAuthRequired: () => true,
+        sseConnectTimeoutMs: 350,
+        upstreamIdleGraceMs: 0,
+        reconnectBackoffBaseMs: 200,
+      });
+      server = http.createServer((req, res) => {
+        if (req.url?.startsWith("/api/v1/events")) {
+          streams++;
+          if (rejectStream) {
+            res.writeHead(rejectStream).end();
+            return;
+          }
+          closeStream = () => res.end();
+          // Ordinary reads are healthy, but the relay has not sent SSE headers.
+          open = () => {
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            res.write(": connected\n\n");
+          };
+          return;
+        }
+        if (req.url?.includes("/events?")) {
+          if (resetSessionStream) {
+            req.socket.destroy();
+          }
+          return;
+        }
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/health") {
+          res.end(JSON.stringify({ name: "Agent Maestro" }));
+        } else if (req.url === "/api/v1/podium/node") {
+          res.end(
+            JSON.stringify({
+              nodeId: "22222222-2222-4222-8222-222222222222",
+              hostname: "peer",
+              platform: "linux",
+              pathSeparator: "/",
+              version: "3.0.0",
+              protocolVersion: 1,
+              authRequired: true,
+            }),
+          );
+        } else if (req.url?.startsWith("/api/v1/sessions")) {
+          if (listFailure) {
+            res.writeHead(listFailure).end();
+            return;
+          }
+          res.end("[]");
+        } else {
+          res.writeHead(404);
+          res.end();
+        }
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const { port } = server.address() as net.AddressInfo;
+      const endpoint = await manager.createEndpoint({
+        name: "Delayed peer",
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: PEER_B_KEY,
+      });
+      id = endpoint.id;
+    });
+    teardown(async () => {
+      manager.stop();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    test("a session header timeout uses the browser retry path without marking the whole peer offline", async () => {
+      const remoteSessionId = "codex:remote-1";
+      const prepared = await manager.prepareRemoteSessionStream(
+        id,
+        remoteSessionId,
+      );
+      const frames: unknown[] = [];
+      await manager.runRemoteSessionStream({
+        prepared,
+        remoteSessionId,
+        afterSeq: 12,
+        signal: new AbortController().signal,
+        emitFrame: (event, data) => frames.push({ event, data }),
+      });
+      assert.deepStrictEqual(frames, [
+        {
+          event: "peer_error",
+          data: {
+            sessionId: `ep:${id}:${remoteSessionId}`,
+            endpointId: id,
+            code: "stream_dropped",
+            message: "Peer SSE connect timed out after 350ms",
+          },
+        },
+      ]);
+      assert.strictEqual(manager.listPublicEndpoints()[0].status, "connected");
+    });
+
+    test("a session socket reset before headers uses stream retry even without a global transition", async () => {
+      resetSessionStream = true;
+      const remoteSessionId = "codex:remote-1";
+      const prepared = await manager.prepareRemoteSessionStream(
+        id,
+        remoteSessionId,
+      );
+      const frames: unknown[] = [];
+      await manager.runRemoteSessionStream({
+        prepared,
+        remoteSessionId,
+        afterSeq: 1,
+        signal: new AbortController().signal,
+        emitFrame: (_, data) => frames.push(data),
+      });
+      assert.strictEqual(
+        (frames[0] as { code: string }).code,
+        "stream_dropped",
+      );
+      assert.strictEqual(manager.listPublicEndpoints()[0].status, "connected");
+    });
+
+    test("a dropped stream and one delayed reconnect recover without announcing an outage", async function () {
+      this.timeout(6000);
+      const statuses: string[] = [];
+      const unsubscribe = manager.subscribeFederatedEvents((frame) => {
+        if (frame.event === "endpoint_status") {
+          statuses.push(frame.data.status);
+        }
+        if (frame.event === "endpoint_sessions_sync") {
+          synced++;
+        }
+      });
+      await waitForCondition(() => streams === 1);
+      open();
+      await waitForCondition(() => synced === 1);
+      closeStream();
+      await waitForCondition(() => streams === 3);
+      assert.strictEqual(manager.listPublicEndpoints()[0].status, "connecting");
+      open();
+      await waitForCondition(() => synced === 2);
+      assert.ok(!statuses.includes("unreachable"));
+      assert.strictEqual(statuses.at(-1), "connected");
+      unsubscribe();
+    });
+
+    test("a rejected live stream immediately reports an authentication error", async () => {
+      rejectStream = 401;
+      const unsubscribe = manager.subscribeFederatedEvents(() => {});
+      await waitForCondition(
+        () => manager.listPublicEndpoints()[0].status === "auth_error",
+        1500,
+      );
+      assert.strictEqual(streams, 1);
+      unsubscribe();
+    });
+
+    test("a stream timeout updates an earlier HTTP outage without hiding it", async function () {
+      this.timeout(4000);
+      const status = () => manager.listPublicEndpoints()[0];
+      rejectStream = 503;
+      const unsubscribe = manager.subscribeFederatedEvents(() => {});
+      await waitForCondition(() => status().status === "unreachable");
+      assert.match(status().lastError ?? "", /503/);
+      rejectStream = 0;
+      await waitForCondition(() => streams >= 3);
+      assert.strictEqual(status().status, "unreachable");
+      assert.strictEqual(status().lastErrorCode, "stream_dropped");
+      assert.match(status().lastError ?? "", /Peer SSE connect timed out/);
+      unsubscribe();
+    });
+
+    test("a fresh list recovers a transient read error when the global stream stayed live", async () => {
+      const status = () => manager.listPublicEndpoints()[0];
+      const unsubscribe = manager.subscribeFederatedEvents((event) => {
+        if (event.event === "endpoint_sessions_sync") {
+          synced++;
+        }
+      });
+      await waitForCondition(() => streams === 1);
+      open();
+      await waitForCondition(() => synced === 1);
+      listFailure = 502;
+      await assert.rejects(manager.listRemoteEndpointSessions(id));
+      assert.strictEqual(status().status, "unreachable");
+      listFailure = 0;
+      await manager.listAllRemoteSessionsNonBlocking();
+      assert.strictEqual(status().status, "connected");
+      assert.strictEqual(status().lastError, undefined);
+      assert.strictEqual(streams, 1);
+      unsubscribe();
+    });
+
+    test("repeated stream timeouts stay visible during automatic retries until headers arrive", async function () {
+      this.timeout(6000);
+      const status = () => manager.listPublicEndpoints()[0];
+      const unsubscribe = manager.subscribeFederatedEvents(() => {});
+      await waitForCondition(() => status().status === "unreachable");
+      assert.strictEqual(streams, 2);
+      assert.strictEqual(status().lastErrorCode, "stream_dropped");
+      await waitForCondition(() => streams === 3);
+      assert.strictEqual(status().status, "unreachable");
+      open();
+      await waitForCondition(() => status().status === "connected");
+      assert.strictEqual(status().lastError, undefined);
+      unsubscribe();
+    });
+
+    test("Test retries a backed-off global stream and waits for real headers without duplicating it", async function () {
+      this.timeout(6000);
+      const status = () => manager.listPublicEndpoints()[0];
+      const unsubscribe = manager.subscribeFederatedEvents((frame) => {
+        if (frame.event === "endpoint_sessions_sync") {
+          synced++;
+        }
+      });
+      await waitForCondition(() => !!status().lastError);
+      assert.strictEqual(status().status, "connecting");
+      assert.match(status().lastError ?? "", /Peer SSE connect timed out/);
+      assert.strictEqual(streams, 1);
+      assert.ok((await manager.testSavedEndpoint(id)).ok);
+      assert.strictEqual(status().status, "connecting");
+      await waitForCondition(() => streams === 2, 1500);
+      await manager.listRemoteEndpointSessions(id);
+      assert.strictEqual(status().status, "connecting");
+      open();
+      await waitForCondition(() => synced === 1, 1500);
+      assert.strictEqual(status().status, "connected");
+      assert.strictEqual(status().lastError, undefined);
+      assert.ok((await manager.testSavedEndpoint(id)).ok);
+      unsubscribe();
+      assert.ok((await manager.testSavedEndpoint(id)).ok);
+      assert.strictEqual(streams, 2);
+      assert.strictEqual(manager.activeUpstreamSseCount, 0);
+    });
+  });
+
   suite("URL Safety, IPv6/IPv4 SSRF, & Composite ID Codec", () => {
     test("rejects blocked IPv4 and IPv6 literals eagerly before dialing", () => {
       const blockedUrls = [
@@ -470,9 +728,16 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         ],
       });
       raw.externalReplyToken = "private-token";
+      raw.externalReplyContext = "a".repeat(64);
       raw.capabilities.replyToExternalSession = true;
       const fed = federateSession({ id: "ep123456", name: "MacBook" }, raw);
       assert.equal(fed?.externalReplyToken, undefined);
+      assert.equal(fed?.externalReplyContext, undefined);
+      assert.equal(
+        federateSession({ id: "ep123456", name: "MacBook" }, raw, true)
+          ?.externalReplyContext,
+        raw.externalReplyContext,
+      );
       assert.equal(fed?.capabilities.replyToExternalSession, undefined);
       assert.equal(
         federateSession({ id: "ep123456", name: "MacBook" }, raw, true)
@@ -771,6 +1036,49 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       const authHeadersA = () => ({
         Authorization: `Bearer ${PRIMARY_KEY}`,
         "Content-Type": "application/json",
+      });
+
+      test("peer global SSE flushes its opening and heartbeat through a 4 KiB relay buffer", async () => {
+        for (const peer of [true, false]) {
+          const res = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/events?scope=local`,
+            {
+              headers: {
+                ...authHeadersA(),
+                ...(peer ? { "X-AM-Peer-Hop": "1" } : {}),
+              },
+              signal: AbortSignal.timeout(2500),
+            },
+          );
+          assert.strictEqual(res.status, 200);
+          const reader = res.body!.getReader();
+          try {
+            let pending = "";
+            for (const name of ["connected", "keep-alive"]) {
+              const frameStart = ": " + name;
+              while (
+                !pending.includes(frameStart) ||
+                !pending.slice(pending.indexOf(frameStart)).includes("\n\n")
+              ) {
+                const { value, done } = await reader.read();
+                assert.ok(!done);
+                pending += Buffer.from(value!).toString();
+              }
+              const start = pending.indexOf(frameStart);
+              const end = pending.indexOf("\n\n", start);
+              const frame = pending.slice(start, end);
+              assert.strictEqual(frame.trimEnd(), frameStart);
+              if (peer) {
+                assert.ok(Buffer.byteLength(frame) >= 4096);
+              } else {
+                assert.strictEqual(frame, frameStart);
+              }
+              pending = pending.slice(end + 2);
+            }
+          } finally {
+            await reader.cancel();
+          }
+        }
       });
 
       test("full pairing, self-peer/duplicate guards, saved test, rename, fork rewrite, workspaces, 1-hop anti-loop, & URL-change secret protection", async () => {

@@ -239,6 +239,64 @@ suite("Idle external replies", () => {
     externalReplyToken,
     clientRequestId,
   });
+  test("keeps the same draft context through token expiry without accepting a stale token", async () => {
+    let clock = 1_000,
+      state = "writer-A:turn-1",
+      sends = 0;
+    const { driver } = createFakeDriver();
+    driver.externalReplyState = async () => state;
+    driver.sendExternalReply = async () => {
+      sends++;
+      return "received";
+    };
+    const hub = new SessionHub([driver], { now: () => clock });
+    const id = "codex:s1";
+    try {
+      const original = (await hub.getSessionDetail(id))!;
+      assert.match(original.externalReplyContext!, /^[0-9a-f]{64}$/);
+      assert.strictEqual(
+        (await hub.getSession(id))?.externalReplyContext,
+        undefined,
+      );
+      clock += 121_000;
+      const renewed = (await hub.getSessionDetail(id))!;
+      assert.notStrictEqual(
+        renewed.externalReplyToken,
+        original.externalReplyToken,
+      );
+      assert.strictEqual(
+        renewed.externalReplyContext,
+        original.externalReplyContext,
+      );
+      await assert.rejects(
+        hub.sendMessage(id, request(original.externalReplyToken!)),
+        { code: "session_busy" },
+      );
+      await assert.rejects(
+        hub.sendMessage(id, request(renewed.externalReplyContext!)),
+        { code: "session_busy" },
+      );
+      assert.strictEqual(sends, 0);
+      await hub.sendMessage(id, request(renewed.externalReplyToken!));
+      assert.strictEqual(sends, 1);
+      state = "writer-A:turn-2";
+      const next = await hub.getSessionDetail(id);
+      assert.ok(next?.externalReplyContext);
+      assert.notStrictEqual(
+        next.externalReplyContext,
+        renewed.externalReplyContext,
+      );
+      state = "writer-B:turn-2";
+      const changed = await hub.getSessionDetail(id);
+      assert.ok(changed?.externalReplyContext);
+      assert.notStrictEqual(
+        changed.externalReplyContext,
+        next.externalReplyContext,
+      );
+    } finally {
+      hub.dispose();
+    }
+  });
   test("one admission for concurrent tabs and idempotent retries, including after the next turn", async () => {
     const { driver } = createFakeDriver();
     let state = "idle-1",
@@ -296,6 +354,72 @@ suite("Idle external replies", () => {
       hub.dispose();
     }
   });
+  test("retains the submitted context through the hold and releases it when the writer disappears", async () => {
+    const { driver } = createFakeDriver();
+    let clock = 0;
+    const hub = new SessionHub([driver], { now: () => clock });
+    driver.externalReplyState = async () => "writer-a";
+    driver.sendExternalReply = async () => "receipt";
+    try {
+      const id = "codex:s1";
+      const initial = (await hub.getSessionDetail(id))!;
+      await hub.sendMessage(id, request(initial.externalReplyToken!));
+      driver.externalReplyState = async () => undefined;
+      const held = await hub.getSessionDetail(id);
+      assert.strictEqual(
+        held?.externalReplyContext,
+        initial.externalReplyContext,
+      );
+      assert.strictEqual(held?.externalReplyToken, undefined);
+      clock = 31000;
+      driver.externalReplyState = async () => "writer-a";
+      assert.strictEqual(
+        (await hub.getSessionDetail(id))?.externalReplyContext,
+        initial.externalReplyContext,
+      );
+      driver.externalReplyState = async () => undefined;
+      assert.strictEqual(
+        (await hub.getSessionDetail(id))?.externalReplyContext,
+        undefined,
+      );
+    } finally {
+      hub.dispose();
+    }
+  });
+
+  test("a detail racing another tab's send keeps the hold marker without a second offer", async () => {
+    const { driver } = createFakeDriver();
+    const hub = new SessionHub([driver]);
+    let release!: (state: string) => void;
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    driver.externalReplyState = async () =>
+      new Promise<string>((resolve) => {
+        release = resolve;
+        start();
+      });
+    driver.sendExternalReply = async () => "accepted";
+    try {
+      const id = "codex:s1";
+      const pending = hub.getSessionDetail(id);
+      await started;
+      driver.externalReplyState = async () => "same";
+      const first = (await hub.getSessionDetail(id))!;
+      await hub.sendMessage(id, request(first.externalReplyToken!));
+      release("same");
+      const late = await pending;
+      assert.strictEqual(
+        late?.externalReplyContext,
+        first.externalReplyContext,
+      );
+      assert.strictEqual(late?.externalReplyToken, undefined);
+    } finally {
+      hub.dispose();
+    }
+  });
+
   test("a lost receipt never replays. Expiry requires fresh evidence and invalidates the old token", async () => {
     const { driver } = createFakeDriver();
     let clock = 0,

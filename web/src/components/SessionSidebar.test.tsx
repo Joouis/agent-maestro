@@ -8,11 +8,20 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "../api";
 import type { AgentInfo, PodiumSettings, UnifiedSession } from "../types";
 import { SessionSidebar } from "./SessionSidebar";
+import {
+  applyProgress,
+  nextPending,
+  observeResults,
+  pendingTargets,
+  projectGroups,
+} from "./sessionViews";
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
@@ -135,6 +144,275 @@ function renderSidebar(overrides: Partial<SidebarProps> = {}) {
 }
 
 describe("SessionSidebar", () => {
+  it("distinguishes interrupted live updates from a failed machine connection", () => {
+    const peer = {
+      id: "peer",
+      name: "HP ZBook",
+      baseUrl: "https://peer.example",
+      enabled: true,
+      hasApiKey: true,
+      createdAt: "",
+      updatedAt: "",
+      lastError: "Peer SSE connect timed out after 30000ms",
+      lastErrorCode: "stream_dropped",
+    };
+    const { rerenderWith } = renderSidebar({
+      endpoints: [{ ...peer, status: "connecting" }],
+    });
+    expect(screen.queryByTestId("endpoint-degraded-banner")).toBeNull();
+    rerenderWith({ endpoints: [{ ...peer, status: "unreachable" }] });
+    const banner = screen.getByTestId("endpoint-degraded-banner");
+    expect(banner.textContent).toContain("Live updates paused for HP ZBook");
+    expect(banner.textContent).not.toContain("30000ms");
+    rerenderWith({
+      endpoints: [
+        {
+          ...peer,
+          status: "auth_error",
+          lastErrorCode: "endpoint_auth_failed",
+          lastError: "Sign in again",
+        },
+      ],
+    });
+    expect(banner.textContent).toContain("HP ZBook unavailable");
+    expect(banner.textContent).toContain("Sign in again");
+  });
+  it.each(["codex", "claude", "copilot", "antigravity"] as const)(
+    "applies the same source filter to %s, without guessing from titles",
+    (agentId) => {
+      const sessions = ["cli", "exec", "sdk", "sdk-cli"].map((source) =>
+        makeSession({
+          agentId,
+          source,
+          id: agentId + ":" + source,
+          title: "Review council",
+        }),
+      );
+      const { container } = renderSidebar({ sessions });
+      const ids = () =>
+        Array.from(container.querySelectorAll("[data-session-row]"), (row) =>
+          row.getAttribute("data-session-row"),
+        );
+      expect(ids()).toEqual([agentId + ":cli"]);
+      fireEvent.click(
+        screen.getByRole("checkbox", { name: "Show SDK & Exec" }),
+      );
+      expect(ids()).toEqual(sessions.map((s) => s.id));
+    },
+  );
+  it("hides SDK and Exec by source across views, pins, recents, counts and pending navigation", () => {
+    vi.spyOn(api, "fetchSessionProjects").mockResolvedValue([]);
+    const normal = makeSession({ title: "Review council", source: "desktop" });
+    const sdk = makeSession({
+      title: "Review council",
+      agentId: "claude",
+      id: "claude:job",
+      source: "SDK",
+      status: "running",
+    });
+    const exec = makeSession({
+      id: "ep:peer1234:codex:review",
+      endpointId: "peer1234",
+      title: "Check code",
+      source: "exec",
+      status: "waiting_approval",
+    });
+    const sessions = [normal, sdk, exec];
+    const targets = vi.fn();
+    const pins = {
+      sessions,
+      byId: new Map([[sdk.id, { sessionId: sdk.id }]]),
+      recent: [exec],
+      unavailable: [],
+      enabled: true,
+      error: "",
+      saving: false,
+      canPin: () => true,
+      toggle: vi.fn(),
+      unpin: vi.fn(),
+    };
+    const { container } = renderSidebar({
+      sessions,
+      pins,
+      onPendingChange: targets,
+    });
+    const rows = () =>
+      Array.from(container.querySelectorAll("[data-session-row]"), (r) =>
+        r.getAttribute("data-session-row"),
+      );
+    const toggle = screen.getByRole("checkbox", {
+      name: "Show SDK & Exec",
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(rows()).toEqual([normal.id]);
+    expect(screen.getByText("Codex Desktop")).toBeTruthy();
+    expect(container.querySelector("[data-recent]")).toBeNull();
+    expect(targets).toHaveBeenLastCalledWith([]);
+    expect(screen.getByText("1 of 3 loaded")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(rows()).toEqual([sdk.id, normal.id, exec.id]);
+    expect(screen.getByText("Claude SDK")).toBeTruthy();
+    expect(screen.getByText("Codex Exec")).toBeTruthy();
+    expect(
+      container.querySelector("[data-recent]")?.getAttribute("data-recent"),
+    ).toBe(exec.id);
+    expect(targets).toHaveBeenLastCalledWith([{ sessionId: exec.id }]);
+    fireEvent.click(screen.getByRole("button", { name: "Activity view" }));
+    expect(rows()).toEqual([exec.id, sdk.id]);
+    fireEvent.click(screen.getByRole("button", { name: "By project view" }));
+    expect(rows()).toHaveLength(3);
+    fireEvent.click(toggle);
+    expect(rows()).toEqual([normal.id]);
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "Codex Desktop" },
+    });
+    expect(rows()).toEqual([normal.id]);
+  });
+  it("keeps an all-automated list recoverable without looking undiscovered", () => {
+    const { container } = renderSidebar({
+      sessions: [
+        makeSession({ id: "claude:job", agentId: "claude", source: "sdk-cli" }),
+      ],
+    });
+    expect(container.querySelector("[data-session-row]")).toBeNull();
+    expect(screen.queryByText("No sessions discovered yet")).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Show SDK & Exec" }));
+    expect(screen.getByText("Claude SDK")).toBeTruthy();
+  });
+  it("shows background results in priority order, then marks them read on selection", () => {
+    const ask = makeSession({
+      id: "codex:ask",
+      status: "waiting_question",
+      title: "Approve color",
+    });
+    const done = makeSession({
+      id: "codex:done",
+      status: "running",
+      title: "Finished",
+    });
+    const run = makeSession({
+      id: "codex:run",
+      status: "running",
+      title: "In flight",
+    });
+    const { container, rerenderWith } = renderSidebar({
+      sessions: [run, done, ask],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Activity view" }));
+    const rows = () =>
+      Array.from(container.querySelectorAll("[data-session-row]"), (e) =>
+        e.getAttribute("data-session-row"),
+      );
+    const sessions = [run, { ...done, status: "idle" as const }, ask];
+    rerenderWith({ sessions });
+    expect(rows()).toEqual([ask.id, done.id, run.id]);
+    rerenderWith({ sessions, selectedSessionId: done.id });
+    expect(rows()).toEqual([ask.id, run.id]);
+    fireEvent.click(screen.getByRole("button", { name: "All view" }));
+    expect(rows()).toEqual([run.id, done.id, ask.id]);
+  });
+  it("replaces stale cards without masking an idle owner during a scan", () => {
+    const row = makeSession({
+      controlMode: "managed",
+      status: "idle",
+      pendingInteractions: [
+        {
+          requestId: "expired",
+          sessionId: "codex:1",
+          ts: "",
+          kind: "command_approval",
+          title: "Expired",
+        },
+      ],
+    });
+    expect(
+      applyProgress(row, { pendingInteractions: [], status: "running" }),
+    ).toMatchObject({ status: "idle", pendingInteractions: [] });
+    expect(
+      applyProgress(
+        { ...row, controlMode: "discovered" },
+        { status: "running" },
+      ).status,
+    ).toBe("running");
+  });
+  it("keeps pins unique and recent visits reachable outside the discovery window", () => {
+    const a = makeSession({}),
+      b = makeSession({ id: "codex:b", title: "Old conversation" });
+    const pins = {
+      sessions: [a],
+      byId: new Map([[a.id, { sessionId: a.id }]]),
+      recent: [b],
+      unavailable: [],
+      enabled: true,
+      error: "",
+      saving: false,
+      canPin: () => true,
+      toggle: vi.fn(),
+      unpin: vi.fn(),
+    };
+    const { container } = renderSidebar({ sessions: [a, a], pins });
+    expect(container.querySelectorAll("[data-session-row]")).toHaveLength(1);
+    expect(
+      container.querySelector('[data-session-group="pinned"]'),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /Return to Old conversation/ }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Activity view" }));
+    expect(container.querySelector("[data-session-row]")).toBeNull();
+  });
+  it("keeps request navigation and project grouping machine-specific", () => {
+    const a = makeSession({
+      pendingInteractions: ["a", "b"].map((requestId) => ({
+        requestId,
+        sessionId: "codex:1",
+        ts: "",
+        kind: "command_approval",
+        title: "Review",
+      })),
+    });
+    const b = makeSession({
+      id: "ep:peer1234:codex:1",
+      endpointId: "peer1234",
+      endpointName: "Mac",
+      status: "waiting_question",
+    });
+    const targets = pendingTargets([a, b]);
+    expect(targets).toHaveLength(3);
+    expect(nextPending(targets, a.id).requestId).toBe("a");
+    expect(nextPending(targets, a.id, targets[0]).requestId).toBe("b");
+    expect(nextPending(targets, a.id, targets[1]).sessionId).toBe(b.id);
+    expect(projectGroups([a, b], new Map())).toHaveLength(2);
+    const initial = observeResults(
+      { active: new Set(), unread: new Set() },
+      [a, b],
+      null,
+    );
+    const omitted = observeResults(initial, [], null);
+    expect(
+      observeResults(omitted, [makeSession({})], null).unread.has(a.id),
+    ).toBe(true);
+    expect(
+      observeResults(omitted, [], null, (id) => id === a.id).active.has(a.id),
+    ).toBe(false);
+    const clones = projectGroups(
+      [
+        makeSession({ cwd: "/one/repo/src" }),
+        makeSession({ id: "codex:two", cwd: "/two/repo" }),
+      ],
+      new Map([
+        ["codex:1", { root: "/one/repo", cwd: "/one/repo/src" }],
+        ["codex:two", { root: "wrong", cwd: "unrelated" }],
+      ]),
+    );
+    expect(clones.map((g) => g.label)).toEqual(["one/repo", "two/repo"]);
+    const next = observeResults(
+      initial,
+      [makeSession({}), { ...b, status: "idle" }],
+      a.id,
+    );
+    expect([...next.unread]).toEqual([b.id]);
+  });
   it("does not accumulate duplicate rows when switching machines", () => {
     const local = makeSession({});
     const peer = makeSession({

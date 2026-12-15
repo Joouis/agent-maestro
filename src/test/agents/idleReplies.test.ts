@@ -48,10 +48,9 @@ suite("External reply transports", () => {
       undefined,
     );
     status = "completed";
-    assert.equal(
-      await completedThreadState(client, "abc", "cli", "last"),
-      undefined,
-    );
+    assert.deepEqual(await completedThreadState(client, "abc", "cli", "last"), {
+      queued: true,
+    });
     queued = false;
     assert.ok(await completedThreadState(client, "abc", "cli", "last"));
     assert.equal(await submitCodexReply(client, "abc", "hello"), "receipt");
@@ -169,6 +168,93 @@ suite("External reply transports", () => {
     assert.ok(!isInteractiveCodexCommand("codex --add-dir /tmp exec"));
     assert.ok(isInteractiveCodexCommand("codex --image review"));
   });
+  test("a delayed completion cannot replace the latest started Codex turn for idle replies", async () => {
+    const file = path.join(home, "late.jsonl");
+    const record = (type: string, turn_id: string) =>
+      JSON.stringify({ type: "event_msg", payload: { type, turn_id } }) + "\n";
+    const starts = record("task_started", "a") + record("task_started", "b");
+    await fs.writeFile(
+      file,
+      starts + record("task_complete", "b") + record("task_complete", "a"),
+    );
+    assert.strictEqual(await latestCompletedTurn(file), "b");
+    await fs.writeFile(file, starts + record("task_complete", "a"));
+    assert.strictEqual(await latestCompletedTurn(file), undefined);
+    await fs.writeFile(
+      file,
+      starts + record("turn_aborted", "b") + record("task_complete", "a"),
+    );
+    assert.strictEqual(await latestCompletedTurn(file), undefined);
+  });
+
+  test("a Codex queue waiting beyond the submission hold retains its receipt without another offer", async () => {
+    const id = randomUUID(),
+      dir = path.join(home, "sessions", "2026", "12", "09");
+    await fs.mkdir(dir, { recursive: true });
+    const records = [
+      { type: "session_meta", payload: { id, cwd: home, source: "cli" } },
+      { type: "turn_context", payload: { turn_id: "done", cwd: home } },
+      {
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "done" },
+      },
+    ];
+    await fs.writeFile(
+      path.join(dir, "rollout-2026-12-09T12-00-00-" + id + ".jsonl"),
+      records
+        .map((r) => JSON.stringify({ ...r, timestamp: "2026-12-09T12:00:00Z" }))
+        .join("\n") + "\n",
+    );
+    let clock = 0,
+      submissions = 0;
+    const driver = new CodexDriver({
+      platform: "darwin",
+      getCodexHome: () => home,
+      checkCliAvailable: async () => true,
+      checkExternalWriter: async () => "desktop:123",
+      createAppServerClient: () =>
+        ({
+          connect: async () => {},
+          close: () => {},
+          request: async (method: string) => {
+            if (method === "thread/turns/list") {
+              return { data: [{ id: "done", status: "completed" }] };
+            }
+            if (method === "thread/queue/list") {
+              return { data: submissions ? [{ id: "pending" }] : [] };
+            }
+            assert.equal(method, "thread/queue/add");
+            submissions++;
+            return { queuedSubmission: { id: "pending" } };
+          },
+        }) as unknown as CodexAppServerClient,
+    });
+    const hub = new SessionHub([driver], { now: () => clock });
+    try {
+      await hub.listSessions();
+      const key = "codex:" + id;
+      const initial = (await hub.getSessionDetail(key))!;
+      assert.ok(initial.externalReplyToken);
+      await hub.sendMessage(key, {
+        mode: "externalReply",
+        text: "sample",
+        externalReplyToken: initial.externalReplyToken,
+        clientRequestId: randomUUID(),
+      });
+      clock = 31000;
+      const held = (await hub.getSessionDetail(key))!;
+      assert.strictEqual(
+        held.externalReplyContext,
+        initial.externalReplyContext,
+      );
+      assert.strictEqual(held.externalReplyToken, undefined);
+      assert.strictEqual(held.capabilities.sendMessage, false);
+      assert.equal(submissions, 1);
+    } finally {
+      hub.dispose();
+    }
+  });
+
   test("large trailing records are scanned up to a bounded window", async () => {
     const file = path.join(home, "tail.jsonl");
     const done = JSON.stringify({

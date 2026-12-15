@@ -6,7 +6,7 @@ import {
   Copy,
   FileCode2,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { copyTextToClipboard } from "../utils/clipboard";
 import {
@@ -62,17 +62,24 @@ const STATUS_BADGE: Record<
 function DiffFileSection({
   file,
   defaultOpen,
+  fileIndex,
+  reveal,
   copyText,
   showCopy,
   hasRawToggle,
 }: {
   file: DiffFile;
   defaultOpen: boolean;
+  fileIndex: number;
+  reveal?: object;
   copyText?: string;
   showCopy: boolean;
   hasRawToggle: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  useLayoutEffect(() => {
+    if (reveal) setOpen(true);
+  }, [reveal]);
   const [expandedAll, setExpandedAll] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
@@ -138,6 +145,7 @@ function DiffFileSection({
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
+          data-diff-index={fileIndex}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
         >
           {open ? (
@@ -338,6 +346,7 @@ function DiffFileSection({
 }
 
 export interface DiffViewProps {
+  reveal?: { index?: number };
   diff: ParsedDiff;
   /** Optional raw unified diff text to copy verbatim (e.g. from a Markdown fence). */
   rawText?: string;
@@ -349,6 +358,7 @@ export function DiffView({
   diff,
   rawText,
   hasRawToggle = false,
+  reveal,
 }: DiffViewProps) {
   const isSingleFile = diff.files.length === 1;
 
@@ -358,7 +368,9 @@ export function DiffView({
         <DiffFileSection
           key={`${file.path}-${index}`}
           file={file}
+          fileIndex={index}
           defaultOpen={index < AUTO_EXPAND_MAX_FILES}
+          reveal={reveal?.index === index ? reveal : undefined}
           copyText={isSingleFile ? rawText : undefined}
           showCopy={true}
           hasRawToggle={hasRawToggle}

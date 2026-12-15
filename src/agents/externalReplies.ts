@@ -24,6 +24,7 @@ const RETENTION_MS = 120_000;
 
 /** In-memory, per host. No background replay, including after an ambiguous write. */
 export class ExternalReplies {
+  private readonly instanceId = randomUUID();
   private offers = new Map<string, Offer>();
   private attempts = new Map<string, Attempt>();
   private disposed = false;
@@ -47,6 +48,22 @@ export class ExternalReplies {
       }
     }
   }
+  private context(session: UnifiedSession, offer: Offer): string {
+    // Keep raw writer IDs and paths on the owning host. This marker is only
+    // for draft comparison. Dispatch still requires the fresh one-use token.
+    return createHash("sha256")
+      .update(JSON.stringify([this.instanceId, session.id, offer.state]))
+      .digest("hex");
+  }
+  private withOffer(session: UnifiedSession, offer: Offer): UnifiedSession {
+    return {
+      ...session,
+      externalReplyContext: this.context(session, offer),
+      externalReplyToken: offer.token,
+      capabilities: { ...session.capabilities, replyToExternalSession: true },
+    };
+  }
+
   async detail(
     driver: AgentDriver,
     s: UnifiedSession,
@@ -68,6 +85,10 @@ export class ExternalReplies {
     }
     const locked: UnifiedSession = {
       ...s,
+      // A held or consumed offer can explain a lock but cannot be reused.
+      ...(current?.pending
+        ? { externalReplyContext: this.context(s, current) }
+        : {}),
       lockState: "busy",
       capabilities: {
         ...s.capabilities,
@@ -89,6 +110,15 @@ export class ExternalReplies {
       return s;
     }
     const latest = this.offers.get(s.id);
+    if (latest?.pending && !locked.externalReplyContext) {
+      locked.externalReplyContext = this.context(s, latest);
+    }
+    if (typeof state === "object") {
+      if (latest === current && !current?.pending) {
+        this.offers.delete(s.id);
+      }
+      return locked;
+    }
     // Two concurrent detail reads of the same idle turn must share one offer.
     if (latest !== current) {
       if (!state && !latest?.pending) {
@@ -103,11 +133,7 @@ export class ExternalReplies {
       ) {
         return locked;
       }
-      return {
-        ...locked,
-        externalReplyToken: latest.token,
-        capabilities: { ...locked.capabilities, replyToExternalSession: true },
-      };
+      return this.withOffer(locked, latest);
     }
     if (!state) {
       if (!current?.pending) {
@@ -130,14 +156,7 @@ export class ExternalReplies {
         ? current
         : { state, token: randomUUID(), until: this.now() + RETENTION_MS };
     this.offers.set(s.id, offer);
-    return {
-      ...locked,
-      externalReplyToken: offer.token,
-      capabilities: {
-        ...locked.capabilities,
-        replyToExternalSession: true,
-      },
-    };
+    return this.withOffer(locked, offer);
   }
 
   pending(id: string) {

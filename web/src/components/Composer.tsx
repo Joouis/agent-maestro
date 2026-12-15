@@ -8,7 +8,7 @@ import {
   Shield,
   Square,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { hasObservableExternalLock } from "../agentMeta";
 import { ApiError } from "../api";
@@ -22,22 +22,26 @@ import {
   isRemoteSession,
 } from "../types";
 import { SessionConfigToolbar } from "./SessionConfigToolbar";
+import { ReplyDrafts, useReplyDraft } from "./replyDrafts";
 
 interface ComposerProps {
+  replyDrafts?: ReplyDrafts;
+  deliveryReady?: boolean;
+  ownerReady?: boolean;
   session: UnifiedSession;
   configOptions?: SessionConfigOptions | null;
   configOptionsLoading?: boolean;
   hasPendingInteractions: boolean;
   podiumSettings: PodiumSettings | null;
   globalConnectionState: ConnectionState;
-  initialDraft?: string;
-  onInitialDraftConsumed?: () => void;
-  onDraftChange?: (draft: string) => void;
-  onRefreshSession: () => Promise<UnifiedSession | undefined>;
+  onRefreshSession: (
+    recheckOwner?: boolean,
+  ) => Promise<UnifiedSession | undefined>;
   onSendMessage: (
     text: string,
     mode?: SendMessageMode,
     token?: string,
+    expectedTurnId?: string,
   ) => Promise<void>;
   onUpdateSessionConfig?: (
     sessionId: string,
@@ -48,6 +52,9 @@ interface ComposerProps {
   onOpenRemoteApprovalModal: () => void;
 }
 
+const SUBMITTED_PLACEHOLDER =
+  "Submitted to the original client. Waiting for the conversation to update.";
+const CHECKING_IDLE_ROUTE = "checking-idle";
 const DEFAULT_BUSY_PLACEHOLDER = "Open in another window — live watch only";
 
 export function Composer({
@@ -57,21 +64,21 @@ export function Composer({
   hasPendingInteractions,
   podiumSettings,
   globalConnectionState,
-  initialDraft,
-  onInitialDraftConsumed,
-  onDraftChange,
   onRefreshSession,
   onSendMessage,
   onUpdateSessionConfig,
   onInterruptTurn,
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
+  replyDrafts,
+  deliveryReady = true,
+  ownerReady = true,
 }: ComposerProps) {
-  const [draft, setDraft] = useState(() => initialDraft ?? "");
-  const initialDraftConsumedRef = useRef(false);
-  const onDraftChangeRef = useRef(onDraftChange);
-  onDraftChangeRef.current = onDraftChange;
-  const [sending, setSending] = useState(false);
+  const [fallback] = useState(() => new ReplyDrafts());
+  const drafts = replyDrafts ?? fallback;
+  const revision = useReplyDraft(drafts, session.id);
+  const draft = revision.text;
+  const sending = !!revision.pending;
   const [configUpdating, setConfigUpdating] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [togglingAway, setTogglingAway] = useState(false);
@@ -84,17 +91,6 @@ export function Composer({
   const sessionIdRef = useRef(session.id);
   sessionIdRef.current = session.id;
   const focusTimerRef = useRef<number | undefined>(undefined);
-
-  useEffect(() => {
-    onDraftChangeRef.current?.(draft);
-  }, [draft]);
-
-  useEffect(() => {
-    if (initialDraft && !initialDraftConsumedRef.current) {
-      initialDraftConsumedRef.current = true;
-      onInitialDraftConsumed?.();
-    }
-  }, [initialDraft, onInitialDraftConsumed]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -115,20 +111,52 @@ export function Composer({
     }
   }, [session.lockState, retryUnlocked]);
 
-  const [submitted, setSubmitted] = useState<string>();
-  const [draftToken, setDraftToken] = useState<string>();
+  const submitted = revision.submitted;
+
   const replyToken =
     session.status === "idle" &&
     session.capabilities.replyToExternalSession &&
     globalConnectionState === "connected"
       ? session.externalReplyToken
       : undefined;
-  const external = !!replyToken && submitted !== replyToken;
-  // A detail probe can finish after the user starts typing or restores a draft.
-  useEffect(() => {
-    if (external && draft.trim() && !draftToken) setDraftToken(replyToken);
-  }, [draft, draftToken, external, replyToken]);
-  const staleDraft = !!draftToken && draftToken !== replyToken;
+  // Older peers only provide the single-use token. Keep their stricter review behavior.
+  const observation = replyToken
+    ? (session.externalReplyContext ?? replyToken)
+    : undefined;
+  const external = !!replyToken && submitted !== observation;
+  const mode = external
+    ? "externalReply"
+    : session.status === "running"
+      ? "steer"
+      : "start";
+  const route = JSON.stringify([
+    session.controlMode,
+    mode,
+    mode === "steer" ? session.activeTurnId : observation,
+  ]);
+  const ready =
+    ownerReady &&
+    deliveryReady &&
+    globalConnectionState === "connected" &&
+    (mode !== "steer" ||
+      !session.capabilities.steerTurn ||
+      !!session.activeTurnId);
+  const idleLookup =
+    session.status === "idle" &&
+    session.controlMode === "discovered" &&
+    (session.agentId === "codex" || session.agentId === "copilot");
+  const editRoute =
+    idleLookup && !ready && !replyToken ? CHECKING_IDLE_ROUTE : route;
+  // Before the first lookup, the list row cannot tell us who will receive
+  // the reply. Never overwrite a route already confirmed for this draft.
+  const firstLookup =
+    (revision.route === CHECKING_IDLE_ROUTE && idleLookup) ||
+    (mode === "steer" &&
+      !!session.activeTurnId &&
+      revision.route === JSON.stringify([session.controlMode, "steer", null]));
+  const staleDraft =
+    !!revision.uncertain ||
+    (ready && !!revision.route && !firstLookup && revision.route !== route);
   const isBusyLocked =
     session.lockState === "busy" &&
     !external &&
@@ -142,15 +170,18 @@ export function Composer({
     hasPendingInteractions ||
     session.status === "waiting_approval" ||
     session.status === "waiting_question";
-  useEffect(() => {
-    if (!submitted) return;
-    if (isRunning || external) {
-      setSubmitted(undefined);
-      return;
-    }
-    const timeout = window.setTimeout(() => setSubmitted(undefined), 30_000);
-    return () => window.clearTimeout(timeout);
-  }, [isRunning, external, replyToken, submitted]);
+  // The selected idle session is probed periodically by App. A timeout alone
+  // does not tell us that the original client has picked up a submission.
+  const receiptResolved =
+    session.status !== "idle" ||
+    isWaitingInteraction ||
+    (ready &&
+      (external ||
+        (!isBusyLocked &&
+          (session.capabilities.sendMessage || retryUnlocked))));
+  useLayoutEffect(() => {
+    if (submitted && receiptResolved) drafts.clearReceipt(session.id);
+  }, [submitted, receiptResolved, drafts, session.id]);
   const canSteer = isRunning && session.capabilities.steerTurn;
   const canSubmitNow =
     canSend &&
@@ -159,9 +190,35 @@ export function Composer({
   const canInterrupt =
     session.capabilities.interruptTurn && (isRunning || isWaitingInteraction);
   const hasDraftText = draft.trim().length > 0;
-  const isCompactReadOnlyBar = (isBusyLocked || !canSend) && !hasDraftText;
+  // A lock alone says nothing about the eventual delivery path.
+  const bindDraft =
+    ready &&
+    canSubmitNow &&
+    hasDraftText &&
+    (!revision.route || firstLookup) &&
+    !revision.uncertain &&
+    !sending;
+  useLayoutEffect(() => {
+    if (bindDraft) drafts.review(session.id, route);
+  }, [bindDraft, drafts, session.id, route]);
+  const waitingForUpdate =
+    !!submitted &&
+    !external &&
+    !error &&
+    !isWaitingInteraction &&
+    session.status === "idle";
+  const showRetry =
+    isBusyLocked &&
+    !isWaitingInteraction &&
+    (!waitingForUpdate ||
+      (ready &&
+        session.agentId === "codex" &&
+        !replyToken &&
+        !session.externalReplyContext));
+  const isCompactReadOnlyBar =
+    !waitingForUpdate && (isBusyLocked || !canSend) && !hasDraftText;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) {
       return;
@@ -174,7 +231,7 @@ export function Composer({
     }
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [draft, isCompactReadOnlyBar]);
+  }, [draft, isCompactReadOnlyBar, waitingForUpdate, showRetry]);
 
   const scheduleFocusTextarea = () => {
     if (focusTimerRef.current !== undefined) {
@@ -187,23 +244,25 @@ export function Composer({
     }, 0);
   };
 
-  const placeholder = isBusyLocked
-    ? session.lockReason || DEFAULT_BUSY_PLACEHOLDER
-    : !canSend
-      ? "Interactive control unavailable for this session"
-      : isWaitingInteraction
-        ? canInterrupt
-          ? "Respond to the pending prompt above or click Stop"
-          : "Respond to the pending prompt above"
-        : isRunning
-          ? canSteer
-            ? "Steer this running turn... (Ctrl/Cmd+Enter to send)"
-            : "Running..."
-          : external
-            ? "Reply in the open " +
-              (session.agentId === "codex" ? "Codex" : "Copilot") +
-              " session…"
-            : "Send a follow-up message... (Ctrl/Cmd+Enter to send)";
+  const placeholder = waitingForUpdate
+    ? SUBMITTED_PLACEHOLDER
+    : isBusyLocked
+      ? session.lockReason || DEFAULT_BUSY_PLACEHOLDER
+      : !canSend
+        ? "Interactive control unavailable for this session"
+        : isWaitingInteraction
+          ? canInterrupt
+            ? "Respond to the pending prompt above or click Stop"
+            : "Respond to the pending prompt above"
+          : isRunning
+            ? canSteer
+              ? "Steer this running turn..."
+              : "Running..."
+            : external
+              ? "Reply in the open " +
+                (session.agentId === "codex" ? "Codex" : "Copilot") +
+                " session…"
+              : "Send a follow-up message...";
 
   // Claude PermissionRequest HTTP Hook & Away Mode remain local-only in v1.
   const showClaudeHookHint =
@@ -217,23 +276,32 @@ export function Composer({
 
   const submitMessage = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || staleDraft || !canSubmitNow || sending || configUpdating) {
+    if (
+      !ready ||
+      !trimmed ||
+      staleDraft ||
+      !canSubmitNow ||
+      sending ||
+      configUpdating
+    ) {
       return;
     }
 
-    setSending(true);
     setError(null);
     try {
-      if (external) {
-        setDraftToken(replyToken);
-        await onSendMessage(trimmed, "externalReply", replyToken);
-        if (mountedRef.current) setSubmitted(replyToken);
-      } else await onSendMessage(trimmed, "auto");
-      if (!mountedRef.current) {
-        return;
-      }
-      setDraft("");
-      setDraftToken(undefined);
+      const sent = await drafts.submit(
+        session.id,
+        revision,
+        route,
+        () =>
+          external
+            ? onSendMessage(trimmed, "externalReply", replyToken)
+            : mode === "steer"
+              ? onSendMessage(trimmed, mode, undefined, session.activeTurnId)
+              : onSendMessage(trimmed, mode),
+        external ? observation : undefined,
+      );
+      if (!sent || !mountedRef.current) return;
       setRetryUnlocked(false);
     } catch (err) {
       if (!mountedRef.current) {
@@ -242,11 +310,6 @@ export function Composer({
       if (err instanceof ApiError && err.status === 409) {
         // Re-lock composer if the session is still busy on retry; keep draft text.
         setRetryUnlocked(false);
-      }
-      setError(err instanceof Error ? err.message : "Failed to send message");
-    } finally {
-      if (mountedRef.current) {
-        setSending(false);
       }
     }
   };
@@ -278,11 +341,13 @@ export function Composer({
     setError(null);
     setLockNotice(null);
     try {
-      const fresh = await onRefreshSession();
+      const fresh = await onRefreshSession(!!submitted);
       if (!mountedRef.current || !fresh || fresh.id !== session.id) {
         return;
       }
-      if (fresh.lockState !== "busy") {
+      if (fresh.externalReplyToken || fresh.externalReplyContext) {
+        setRetryUnlocked(false);
+      } else if (fresh.lockState !== "busy") {
         setRetryUnlocked(false);
         scheduleFocusTextarea();
       } else if (hasObservableExternalLock(fresh.agentId)) {
@@ -321,41 +386,58 @@ export function Composer({
   return (
     <div className="pointer-events-none px-3 pb-3 md:px-6 md:pb-4">
       <div className="pointer-events-auto mx-auto max-w-3xl">
-        {submitted && !error && session.status === "idle" && !external && (
-          <p
-            role="status"
-            className="mb-2 text-xs text-slate-600 dark:text-slate-300"
-          >
-            Submitted to the original client. Waiting for the conversation to
-            update.
-          </p>
+        {waitingForUpdate && (
+          <span role="status" className="sr-only">
+            {SUBMITTED_PLACEHOLDER}
+          </span>
         )}
-        {staleDraft && (
+        {isBusyLocked && hasDraftText && !sending && (
+          <button
+            type="button"
+            className="mb-2 text-xs text-amber-700 underline dark:text-amber-300"
+            onClick={() => drafts.edit(session.id, "")}
+          >
+            Discard unsent draft
+          </button>
+        )}
+        {!waitingForUpdate &&
+          !ready &&
+          (hasDraftText || !ownerReady) &&
+          !sending && (
+            <p className="mb-2 text-xs text-slate-500" role="status">
+              {mode === "steer" && !session.activeTurnId
+                ? "Waiting for the active turn ID before steering…"
+                : "Checking the session before sending…"}
+            </p>
+          )}
+        {staleDraft && !sending && (
           <p
             role="status"
             className="mb-2 text-xs text-amber-700 dark:text-amber-300"
           >
-            Session changed. Review your draft before sending.{" "}
-            {canSubmitNow &&
-              !isRunning &&
-              globalConnectionState === "connected" && (
-                <button
-                  type="button"
-                  className="underline"
-                  onClick={() => setDraftToken(replyToken)}
-                >
-                  Use current session
-                </button>
-              )}
+            {revision.uncertain
+              ? "Delivery uncertain. Check the conversation before retrying."
+              : "Session changed. Review your draft before sending."}{" "}
+            {canSubmitNow && ready && !sending && (
+              <button
+                type="button"
+                className="underline"
+                onClick={() => drafts.review(session.id, route)}
+              >
+                {revision.uncertain
+                  ? "I checked the conversation"
+                  : "Use current session"}
+              </button>
+            )}
           </p>
         )}
-        {error && (
+        {(error || revision.failure) && (
           <div
             role="alert"
             className="mb-2 flex items-center gap-1.5 rounded-xl border border-red-200/90 bg-red-50/95 px-3 py-1.5 text-xs text-red-700 shadow-xs backdrop-blur-md dark:border-red-900/60 dark:bg-red-950/85 dark:text-red-300"
           >
             <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 flex-1">{error}</span>
+            <span className="min-w-0 flex-1">{error ?? revision.failure}</span>
           </div>
         )}
 
@@ -473,7 +555,7 @@ export function Composer({
               : "border-slate-200/95 bg-white/85 shadow-lg shadow-slate-900/8 focus-within:border-indigo-400 focus-within:bg-white/95 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-900/80 dark:shadow-xl dark:shadow-black/40 dark:ring-1 dark:ring-white/5 dark:focus-within:border-indigo-400/70 dark:focus-within:bg-slate-900/95 dark:focus-within:ring-indigo-400/20"
           }`}
         >
-          {isBusyLocked && (
+          {isBusyLocked && !waitingForUpdate && (
             <span className="flex h-8 shrink-0 items-center">
               <Lock className="h-3.5 w-3.5 text-slate-400" />
             </span>
@@ -483,25 +565,29 @@ export function Composer({
             ref={textareaRef}
             rows={1}
             value={draft}
-            disabled={!canSubmitNow || sending}
+            disabled={
+              !ownerReady ||
+              sending ||
+              (!canSubmitNow && (!draft || isBusyLocked))
+            }
             onChange={(e) => {
-              if (!e.target.value.trim()) setDraftToken(undefined);
-              else if (!draft.trim()) setDraftToken(replyToken);
-              setDraft(e.target.value);
+              drafts.edit(session.id, e.target.value, editRoute);
             }}
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
             title={isCompactReadOnlyBar ? placeholder : undefined}
             aria-label="Message input"
             className={
-              isCompactReadOnlyBar
-                ? "h-8 min-w-0 flex-1 resize-none overflow-hidden bg-transparent py-1.5 text-xs leading-5 whitespace-nowrap text-slate-400 outline-none placeholder:truncate placeholder:text-slate-400 disabled:cursor-not-allowed sm:text-sm dark:text-slate-400 dark:placeholder:text-slate-500"
-                : "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
+              waitingForUpdate
+                ? "min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm leading-5 placeholder:text-slate-600 disabled:opacity-100 dark:placeholder:text-slate-300"
+                : isCompactReadOnlyBar
+                  ? "h-8 min-w-0 flex-1 resize-none overflow-hidden bg-transparent py-1.5 text-xs leading-5 whitespace-nowrap text-slate-400 outline-none placeholder:truncate placeholder:text-slate-400 disabled:cursor-not-allowed sm:text-sm dark:text-slate-400 dark:placeholder:text-slate-500"
+                  : "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
             }
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {isBusyLocked && !isWaitingInteraction && (
+            {showRetry && (
               <button
                 type="button"
                 disabled={recheckingLock}
@@ -537,7 +623,11 @@ export function Composer({
               <button
                 type="button"
                 disabled={
-                  staleDraft || sending || configUpdating || !draft.trim()
+                  !ready ||
+                  staleDraft ||
+                  sending ||
+                  configUpdating ||
+                  !draft.trim()
                 }
                 onClick={() => void submitMessage()}
                 title={

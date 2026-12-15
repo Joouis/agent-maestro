@@ -206,6 +206,11 @@ export const UnifiedSessionSchema = z
     status: SessionStatusSchema,
     capabilities: AgentCapabilitiesSchema,
     config: SessionConfigSchema.optional(),
+    activeTurnId: z.string().optional(),
+    externalReplyContext: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
     externalReplyToken: z.string().uuid().optional(),
     lockState: SessionLockStateSchema.optional(),
     lockReason: z.string().optional(),
@@ -223,6 +228,7 @@ export const SendMessageRequestSchema = z
   .object({
     text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
     mode: z.enum(["auto", "start", "steer", "externalReply"]).optional(),
+    expectedTurnId: z.string().min(1).max(512).optional(),
     clientRequestId: z.string().regex(CLIENT_REQUEST_ID_PATTERN).optional(),
     externalReplyToken: z.string().uuid().optional(),
   })
@@ -233,6 +239,9 @@ export const SendMessageRequestSchema = z
         : !v.externalReplyToken,
     { message: "External replies require an idle token and request ID" },
   )
+  .refine((v) => !v.expectedTurnId || v.mode === "steer", {
+    message: "Only Steer can target a specific turn",
+  })
   .openapi("SendMessageRequest");
 
 export const CreateSessionRequestSchema = z
@@ -305,6 +314,16 @@ export const WorkspaceSuggestionSchema = z
     lastUsedAt: z.string().optional(),
   })
   .openapi("WorkspaceSuggestion");
+
+export const SessionProjectsSchema = z
+  .array(
+    z.object({
+      id: z.string().min(1).max(260),
+      cwd: z.string().min(1).max(32768),
+      root: z.string().min(1).max(32768),
+    }),
+  )
+  .max(50);
 
 export const PodiumWorkspacesResponseSchema = z
   .object({

@@ -6,7 +6,7 @@ import * as path from "path";
 
 import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
-import type { AgentDriver, ProbeOptions } from "../driver";
+import type { AgentDriver, ExternalReplyState, ProbeOptions } from "../driver";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -485,6 +485,7 @@ interface RolloutMeta {
   createdAt: string;
   title: string;
   lastTurnSignal?: "running" | "idle";
+  activeTurnId?: string;
   config?: SessionConfig;
   hasTurnContext: boolean;
   forkedFromId?: string;
@@ -610,14 +611,21 @@ function normalizeSource(source: unknown, originator: unknown): string {
   if (src === "subagent" || asRecord(source)?.subagent) {
     return "subagent";
   }
-  const orig = asString(originator)?.toLowerCase();
+  const orig = asString(originator)?.trim().toLowerCase();
+  if (src === "exec" || src === "sdk" || src === "sdk-cli") {
+    return src;
+  }
+  // Codex Desktop also writes source: "vscode" in its rollout header.
+  if (src === "desktop" || orig === "codex desktop") {
+    return "desktop";
+  }
   if (src === "vscode" || orig?.includes("vscode")) {
     return "vscode";
   }
-  if (src === "desktop" || orig?.includes("desktop") || orig?.includes("app")) {
+  if (orig?.includes("desktop") || orig?.includes("app")) {
     return "desktop";
   }
-  if (src === "exec" || orig === "codex_exec") {
+  if (orig === "codex_exec") {
     return "exec";
   }
   if (src === "cli" || orig?.includes("cli") || orig?.includes("tui")) {
@@ -1092,6 +1100,9 @@ export class CodexRolloutNormalizer {
       source: this.source,
       controlMode: "discovered",
       status,
+      ...(status === "running" && this.currentTurnId
+        ? { activeTurnId: this.currentTurnId }
+        : {}),
       capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
       ...(sessionConfig ? { config: sessionConfig } : {}),
       ...(this.forkedFromId
@@ -1129,12 +1140,17 @@ export class CodexRolloutNormalizer {
     payload: Record<string, unknown>,
     ts: string,
   ): UnifiedEvent[] {
-    const turnId = extractTurnId(payload) ?? this.currentTurnId;
-    if (turnId) {
+    const eventType = asString(payload.type);
+    const turnId =
+      extractTurnId(payload) ??
+      (eventType === "task_started" ? undefined : this.currentTurnId);
+    const terminal =
+      eventType === "task_complete" || eventType === "turn_aborted";
+    const delayed =
+      terminal && turnId && this.currentTurnId && turnId !== this.currentTurnId;
+    if (eventType === "task_started" || !this.currentTurnId) {
       this.currentTurnId = turnId;
     }
-
-    const eventType = asString(payload.type);
     if (eventType === "task_started") {
       this.lastTurnSignal = "running";
       return [
@@ -1148,8 +1164,10 @@ export class CodexRolloutNormalizer {
       ];
     }
 
-    if (eventType === "task_complete" || eventType === "turn_aborted") {
-      this.lastTurnSignal = "idle";
+    if (terminal) {
+      if (!delayed) {
+        this.lastTurnSignal = "idle";
+      }
       return [
         {
           seq: this.nextSeq++,
@@ -1615,6 +1633,7 @@ async function scanRolloutMetadata(
           .split("\n");
         let foundTailContext = false;
         let foundSignal = !needTurnSignal;
+        const completions = new Set<string>();
         for (
           let i = tailLines.length - 1;
           i >= 0 && !(foundTailContext && foundSignal);
@@ -1642,17 +1661,44 @@ async function scanRolloutMetadata(
               // Ignore malformed tail line.
             }
           }
-          if (!foundSignal) {
+          if (
+            foundSignal ||
+            !/"(?:task_started|task_complete|turn_aborted)"/.test(line)
+          ) {
+            continue;
+          }
+          try {
+            const record = asRecord(JSON.parse(line));
+            if (record?.type !== "event_msg") {
+              continue;
+            }
+            const payload = asRecord(record.payload);
+            if (!payload) {
+              continue;
+            }
+            const id = extractTurnId(payload);
             if (
-              line.includes('"task_complete"') ||
-              line.includes('"turn_aborted"')
+              payload.type === "task_complete" ||
+              payload.type === "turn_aborted"
             ) {
+              // Scanning backwards, a tagged completion may belong to an
+              // older turn. Match it against the latest start in this window.
               meta.lastTurnSignal = "idle";
-              foundSignal = true;
-            } else if (line.includes('"task_started"')) {
-              meta.lastTurnSignal = "running";
+              if (id) {
+                completions.add(id);
+              } else {
+                foundSignal = true;
+              }
+            } else if (payload.type === "task_started") {
+              const finished = id ? completions.has(id) : completions.size > 0;
+              meta.lastTurnSignal = finished ? "idle" : "running";
+              if (!finished && id) {
+                meta.activeTurnId = id;
+              }
               foundSignal = true;
             }
+          } catch {
+            // The bounded tail may start inside a record.
           }
         }
         // Active rollout being written without a trailing task_complete yet.
@@ -2530,6 +2576,12 @@ export class CodexDriver implements AgentDriver {
       cwd: effectiveCwd,
       controlMode,
       status,
+      activeTurnId:
+        status === "running"
+          ? runtime
+            ? runtime.activeTurnId
+            : base.activeTurnId
+          : undefined,
       capabilities,
       ...(mergedConfig ? { config: mergedConfig } : {}),
       ...(forkedFrom ? { forkedFrom } : {}),
@@ -3656,7 +3708,7 @@ export class CodexDriver implements AgentDriver {
   private async withExternalWriter(
     id: string,
     send?: { expected: string; text: string },
-  ): Promise<string | undefined> {
+  ): Promise<ExternalReplyState> {
     if (
       !isSafeNativeId(id) ||
       this.platform !== "darwin" ||
@@ -3697,14 +3749,17 @@ export class CodexDriver implements AgentDriver {
         return;
       }
       const observation = await completedThreadState(client, id, writer, last);
-      const state = observation && JSON.stringify([home, observation]);
       if (
-        !state ||
+        !observation ||
         !this.canReplyExternally(id) ||
         this.getCodexHome() !== home
       ) {
         return;
       }
+      if (typeof observation !== "string") {
+        return send ? undefined : observation;
+      }
+      const state = JSON.stringify([home, observation]);
       if (!send) {
         return state;
       }
@@ -3744,9 +3799,9 @@ export class CodexDriver implements AgentDriver {
 
   private readonly externalProbes = new Map<
     string,
-    Promise<string | undefined>
+    Promise<ExternalReplyState>
   >();
-  externalReplyState(id: string): Promise<string | undefined> {
+  externalReplyState(id: string): Promise<ExternalReplyState> {
     const active = this.externalProbes.get(id);
     if (active) {
       return active;
@@ -3760,7 +3815,7 @@ export class CodexDriver implements AgentDriver {
 
   async sendExternalReply(id: string, expected: string, text: string) {
     const receipt = await this.withExternalWriter(id, { expected, text });
-    if (!receipt) {
+    if (typeof receipt !== "string" || !receipt) {
       throw new AgentControlError(
         "session_busy",
         "Codex is no longer idle in the original client",
@@ -3851,6 +3906,15 @@ export class CodexDriver implements AgentDriver {
       const wireInput = [{ type: "text", text }];
 
       if (runtime.activeTurnId && mode !== "start") {
+        if (
+          input.expectedTurnId &&
+          runtime.activeTurnId !== input.expectedTurnId
+        ) {
+          throw new AgentControlError(
+            "turn_not_running",
+            "The turn changed. Review your draft before steering again.",
+          );
+        }
         try {
           const res = asRecord(
             await runtime.client.request("turn/steer", {
@@ -5801,7 +5865,11 @@ export class CodexDriver implements AgentDriver {
           ? "idle"
           : cached.session.status;
       if (decayedStatus !== cached.session.status) {
-        cached.session = { ...cached.session, status: decayedStatus };
+        cached.session = {
+          ...cached.session,
+          status: decayedStatus,
+          activeTurnId: undefined,
+        };
       }
       return cached;
     }
@@ -5815,6 +5883,11 @@ export class CodexDriver implements AgentDriver {
       } else {
         await this.loadForkSidecar(meta.nativeId);
       }
+      const status = inferSessionStatus(
+        meta.lastTurnSignal,
+        stat.mtimeMs,
+        nowMs,
+      );
       const session: UnifiedSession = {
         id: makeSessionId("codex", meta.nativeId),
         agentId: "codex",
@@ -5823,7 +5896,10 @@ export class CodexDriver implements AgentDriver {
         cwd: meta.cwd,
         source: meta.source,
         controlMode: "discovered",
-        status: inferSessionStatus(meta.lastTurnSignal, stat.mtimeMs, nowMs),
+        status,
+        ...(status === "running" && meta.activeTurnId
+          ? { activeTurnId: meta.activeTurnId }
+          : {}),
         capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
         ...(meta.config ? { config: meta.config } : {}),
         ...(meta.forkedFromId

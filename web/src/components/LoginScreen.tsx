@@ -96,8 +96,7 @@ export function LoginScreen({
                   <code className="rounded bg-amber-200/60 px-1 py-0.5 dark:bg-amber-900/60">
                     Agent Maestro: Set Admin API Key
                   </code>{" "}
-                  in VS Code on the host computer, then try again. Private
-                  tunnels also require AM sign-in.
+                  in VS Code on the host computer, then try again.
                 </>
               )}
             </p>

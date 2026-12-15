@@ -5,9 +5,15 @@ import {
   Bell,
   BellOff,
   Check,
+  ChevronRight,
+  FolderClosed,
+  History,
+  ListChecks,
   Loader2,
   LogOut,
   Pencil,
+  Pin,
+  PinOff,
   RefreshCw,
   Search,
   Server,
@@ -23,6 +29,7 @@ import {
   AGENT_ORDER,
   formatAgentSourceBadge,
   hasDoctorWarnings,
+  isProgrammaticSource,
 } from "../agentMeta";
 import { THEME_META, type ThemePreference } from "../theme";
 import {
@@ -39,8 +46,28 @@ import {
 } from "../types";
 import type { NotificationBellStatus } from "../utils/notifications";
 import { BrandIcon } from "./BrandIcon";
+import {
+  type PendingTarget,
+  type SessionGroup,
+  type SessionView,
+  activityGroups,
+  pendingTargets,
+  projectGroups,
+  useProjectRoots,
+  useUnreadResults,
+} from "./sessionViews";
+import { type SessionPins, sidebarEligible } from "./useSessionPins";
 
 interface SessionSidebarProps {
+  draftIds?: ReadonlySet<string>;
+  pins?: SessionPins;
+  streamObserver?: React.MutableRefObject<
+    ((row: UnifiedSession) => void) | null
+  >;
+  retired?: (id: string) => boolean;
+  onPendingChange?: (targets: PendingTarget[]) => void;
+  onNextPending?: () => void;
+
   sessions: UnifiedSession[];
   agents: AgentInfo[];
   endpoints?: EndpointPublicView[];
@@ -110,6 +137,12 @@ function shortWorkspace(cwd: string): string {
 
 export function SessionSidebar({
   sessions: allSessions,
+  draftIds,
+  pins,
+  retired,
+  streamObserver,
+  onNextPending,
+  onPendingChange,
   agents,
   endpoints = [],
   selectedEndpointFilter: controlledEndpointFilter,
@@ -143,14 +176,20 @@ export function SessionSidebar({
     const seen = new Set<string>();
     return allSessions.filter((session) => {
       // A direct link can load a transcript outside the discovery list.
-      if (session.agentId === "codex" && session.source === "subagent")
-        return false;
+      if (!sidebarEligible(session)) return false;
       if (seen.has(session.id)) return false;
       seen.add(session.id);
       return true;
     });
   }, [allSessions]);
+  const [view, setView] = useState<SessionView>("all");
+  const [collapsed, setCollapsed] = useState(new Set<string>());
+  const [refresh, setRefresh] = useState(0);
   const [query, setQuery] = useState("");
+  const [showProgrammatic, setShowProgrammatic] = useState(false);
+  const hasProgrammatic =
+    sessions.some((s) => isProgrammaticSource(s.source)) ||
+    pins?.recent.some((s) => isProgrammaticSource(s.source));
   const [uncontrolledSelectedAgent, setUncontrolledSelectedAgent] = useState<
     AgentId | "all"
   >("all");
@@ -266,6 +305,9 @@ export function SessionSidebar({
       ),
     [enabledEndpoints],
   );
+  const liveUpdatesPaused =
+    degradedEndpoints.length === 1 &&
+    degradedEndpoints[0].lastErrorCode === "stream_dropped";
   const hasRemoteEndpoints = endpoints.length > 0;
 
   useEffect(() => {
@@ -282,9 +324,10 @@ export function SessionSidebar({
     }
   }, [enabledEndpoints, selectedEndpointFilter, onSelectEndpointFilter]);
 
-  const filtered = useMemo(() => {
+  const matches = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
-    return sessions.filter((s) => {
+    return (s: UnifiedSession) => {
+      if (!showProgrammatic && isProgrammaticSource(s.source)) return false;
       if (selectedAgent !== "all" && s.agentId !== selectedAgent) {
         return false;
       }
@@ -302,13 +345,75 @@ export function SessionSidebar({
         s.title.toLowerCase().includes(trimmed) ||
         s.cwd.toLowerCase().includes(trimmed) ||
         s.source.toLowerCase().includes(trimmed) ||
+        formatAgentSourceBadge(s.agentId, s.source)
+          .toLowerCase()
+          .includes(trimmed) ||
         s.agentId.toLowerCase().includes(trimmed) ||
         (s.endpointName?.toLowerCase().includes(trimmed) ?? false) ||
         meta.label.toLowerCase().includes(trimmed) ||
         meta.searchAliases.some((alias) => alias.includes(trimmed))
       );
+    };
+  }, [query, selectedAgent, selectedEndpointFilter, showProgrammatic]);
+  const matched = useMemo(() => sessions.filter(matches), [sessions, matches]);
+
+  const unread = useUnreadResults(
+    sessions,
+    isCreatingChat ? null : selectedSessionId,
+    retired,
+    streamObserver,
+  );
+  const projects = useProjectRoots(
+    view === "projects",
+    sessions,
+    endpoints,
+    refresh,
+  );
+  const targets = useMemo(() => pendingTargets(matched), [matched]);
+  useEffect(() => onPendingChange?.(targets), [targets, onPendingChange]);
+  const activity = useMemo(
+    () => activityGroups(matched, unread),
+    [matched, unread],
+  );
+  const activityCount = activity.reduce((n, g) => n + g.rows.length, 0);
+  const pinned = pins?.byId;
+  const matching = useMemo(
+    () => new Map(matched.map((s) => [s.id, s])),
+    [matched],
+  );
+  const recent = pins?.recent.filter(matches) ?? [];
+  const groups = useMemo<SessionGroup[]>(() => {
+    if (view === "activity") return activity;
+    const top = Array.from(pinned?.keys() ?? []).flatMap(
+      (id) => matching.get(id) ?? [],
+    );
+    const rest = top.length
+      ? matched.filter((s) => !pinned?.has(s.id))
+      : matched;
+    const result =
+      view === "projects"
+        ? projectGroups(rest, projects)
+        : rest.length
+          ? [
+              {
+                key: "all",
+                label: top.length ? "Recently updated" : "",
+                rows: rest,
+              },
+            ]
+          : [];
+    return top.length
+      ? [{ key: "pinned", label: "Pinned", rows: top }, ...result]
+      : result;
+  }, [view, matched, projects, activity, pinned, matching]);
+  const filtered = useMemo(() => groups.flatMap((g) => g.rows), [groups]);
+  const toggleGroup = (key: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
     });
-  }, [sessions, query, selectedAgent, selectedEndpointFilter]);
 
   useEffect(() => {
     if (!editingSessionId) {
@@ -420,6 +525,258 @@ export function SessionSidebar({
         setRenameSaving(false);
       }
     }
+  };
+
+  const renderSession = (session: UnifiedSession) => {
+    const isSelected = session.id === selectedSessionId;
+    const isPinned = pinned?.has(session.id);
+    const showPin = pins?.enabled && (isPinned || pins.canPin(session));
+    const isEditing = editingSessionId === session.id;
+    const canRename = Boolean(
+      onRenameSession && session.capabilities.renameSession,
+    );
+    const isWaiting =
+      session.status === "waiting_approval" ||
+      session.status === "waiting_question" ||
+      (session.pendingInteractions?.length ?? 0) > 0;
+    const isRunning = session.status === "running";
+    return (
+      <li key={session.id}>
+        {isEditing ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitRename(session);
+            }}
+            className={`relative rounded-xl px-3 py-2.5 ${
+              isSelected
+                ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
+                : "bg-slate-100/80 text-slate-800 dark:bg-slate-800/70 dark:text-slate-100"
+            }`}
+          >
+            {isSelected && (
+              <span
+                aria-hidden="true"
+                className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
+              />
+            )}
+            <div className="flex items-center gap-1">
+              <input
+                ref={renameInputRef}
+                type="text"
+                value={renameDraft}
+                onChange={(e) => {
+                  setRenameDraft(e.target.value);
+                  if (renameError) {
+                    setRenameError(null);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelRename(true);
+                  }
+                }}
+                maxLength={MAX_SESSION_TITLE_LENGTH}
+                disabled={renameSaving || !session.capabilities.renameSession}
+                aria-label="Session title"
+                placeholder="Session title"
+                className="min-w-0 flex-1 rounded-md border border-indigo-300 bg-white px-2 py-1 text-[13px] font-medium text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-indigo-500/60 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                disabled={renameSaving || !session.capabilities.renameSession}
+                aria-label="Save title"
+                title="Save title"
+                className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+              >
+                {renameSaving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => cancelRename(true)}
+                disabled={renameSaving}
+                aria-label="Cancel rename"
+                title="Cancel rename"
+                className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {renameError && (
+              <p
+                role="alert"
+                className="mt-1 text-[11px] text-red-600 dark:text-red-400"
+              >
+                {renameError}
+              </p>
+            )}
+          </form>
+        ) : (
+          <div className="group relative">
+            <button
+              type="button"
+              data-session-row={session.id}
+              aria-current={isSelected ? "true" : undefined}
+              onClick={() => onSelectSession(session.id)}
+              className={`relative w-full rounded-xl py-2.5 pl-3 text-left transition-colors duration-150 ${
+                showPin || canRename ? "pr-10" : "pr-3"
+              } ${
+                isSelected
+                  ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
+                  : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
+              }`}
+            >
+              {isSelected && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
+                />
+              )}
+              <div className="flex items-start justify-between gap-2">
+                <span
+                  className={`line-clamp-2 text-[13px] leading-snug ${
+                    isSelected
+                      ? "font-semibold text-indigo-950 dark:text-white"
+                      : "font-medium text-slate-800 dark:text-slate-200"
+                  }`}
+                >
+                  {session.title}
+                </span>
+                {isWaiting ? (
+                  <span
+                    title={
+                      session.status === "waiting_question"
+                        ? "Waiting for input"
+                        : "Waiting for approval"
+                    }
+                    className="mt-1 h-2 w-2 shrink-0 motion-safe:animate-pulse rounded-full bg-amber-500 ring-2 ring-amber-500/25"
+                  >
+                    <span className="sr-only">
+                      {session.status === "waiting_question"
+                        ? "Waiting for input"
+                        : "Waiting for approval"}
+                    </span>
+                  </span>
+                ) : isRunning ? (
+                  <span
+                    title="Running"
+                    className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
+                  >
+                    <span className="sr-only">Running</span>
+                  </span>
+                ) : unread.has(session.id) ? (
+                  <span
+                    title="New result"
+                    aria-label="New result"
+                    className="mt-1.5 size-2 shrink-0 rounded-full bg-indigo-500"
+                  />
+                ) : null}
+                {draftIds?.has(session.id) && (
+                  <span
+                    data-reply-draft=""
+                    className="shrink-0 rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-800 dark:bg-amber-900 dark:text-amber-100"
+                  >
+                    Draft
+                  </span>
+                )}
+              </div>
+
+              <div
+                className={`mt-1.5 flex items-center justify-between gap-2 text-[11px] ${
+                  isSelected
+                    ? "text-indigo-700/80 dark:text-indigo-200/75"
+                    : "text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-1.5 truncate">
+                  <span
+                    className={`max-w-32 shrink-0 truncate rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                      isSelected
+                        ? "bg-indigo-100/90 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                        : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                    }`}
+                  >
+                    {formatAgentSourceBadge(session.agentId, session.source)}
+                  </span>
+                  {hasRemoteEndpoints &&
+                    isRemoteSession(session) &&
+                    session.endpointName && (
+                      <span
+                        data-testid="session-endpoint-badge"
+                        title={`Machine: ${session.endpointName}`}
+                        className="max-w-[96px] truncate rounded-md border border-sky-200/80 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
+                      >
+                        {session.endpointName}
+                      </span>
+                    )}
+                  {view === "activity" && isWaiting ? (
+                    <span className="shrink-0 rounded bg-amber-100 px-1 text-amber-900 dark:bg-amber-900 dark:text-amber-100">
+                      {session.status === "waiting_question" ||
+                      session.pendingInteractions?.some(
+                        (p) => p.kind === "user_input",
+                      )
+                        ? "Question"
+                        : "Approval"}
+                    </span>
+                  ) : null}
+                  {session.cwd && (
+                    <span
+                      title={session.cwd}
+                      className={`min-w-0 flex-1 truncate font-mono text-[10.5px] ${
+                        isSelected
+                          ? "text-indigo-700/75 dark:text-indigo-200/75"
+                          : "text-slate-400 dark:text-slate-500"
+                      }`}
+                    >
+                      {shortWorkspace(session.cwd)}
+                    </span>
+                  )}
+                </span>
+                <span className="shrink-0 tabular-nums">
+                  {formatRelativeTime(session.updatedAt)}
+                </span>
+              </div>
+            </button>
+
+            {showPin && pins && (
+              <button
+                type="button"
+                title={isPinned ? "Unpin session" : "Pin session"}
+                aria-label={`${isPinned ? "Unpin" : "Pin"} ${session.title}`}
+                data-pin-session={session.id}
+                aria-pressed={!!isPinned}
+                disabled={pins.saving}
+                onClick={() => pins.toggle(session)}
+                className={`absolute right-0.5 top-0.5 grid size-8 place-items-center rounded-lg hover:bg-indigo-100 focus-visible:opacity-100 disabled:opacity-50 dark:hover:bg-indigo-950 ${isPinned ? "text-indigo-600 dark:text-indigo-300" : "text-slate-400 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}
+              >
+                <Pin className={`size-3.5 ${isPinned ? "fill-current" : ""}`} />
+              </button>
+            )}
+            {canRename && (
+              <button
+                type="button"
+                data-rename-trigger={session.id}
+                onClick={() => startRename(session)}
+                aria-label={`Rename ${session.title}`}
+                title="Rename session"
+                className={`absolute bottom-0.5 right-0.5 grid size-8 place-items-center rounded-md p-1.5 text-slate-400 transition hover:bg-slate-200/80 hover:text-slate-800 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:text-slate-500 dark:hover:bg-slate-700/80 dark:hover:text-slate-100 ${
+                  isSelected
+                    ? "opacity-75 hover:opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
+                    : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-70"
+                }`}
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+      </li>
+    );
   };
 
   return (
@@ -566,13 +923,46 @@ export function SessionSidebar({
             <span>New chat</span>
           </button>
         )}
+        <div
+          role="group"
+          aria-label="Session view"
+          className="mb-2 flex gap-0.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-800/80"
+        >
+          {(
+            [
+              ["activity", "Activity", activityCount],
+              ["all", "All", matched.length],
+              ["projects", "By project", null],
+            ] as const
+          ).map(([name, label, count]) => (
+            <button
+              type="button"
+              key={name}
+              data-view={name}
+              aria-pressed={view === name}
+              aria-label={label + " view"}
+              onClick={() => setView(name)}
+              className={`flex min-h-9 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs font-medium transition ${view === name ? "bg-white text-indigo-700 shadow-sm dark:bg-slate-700 dark:text-indigo-200" : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"}`}
+            >
+              {label}
+              {count !== null && (
+                <span className="text-[10px] tabular-nums opacity-80">
+                  {count}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
         <div className="flex items-center gap-1.5">
           <div className="relative min-w-0 flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               type="search"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setCollapsed(new Set());
+              }}
               placeholder="Filter sessions..."
               aria-label="Filter sessions"
               className="w-full rounded-lg border border-slate-200 bg-slate-50/80 py-1.5 pr-3 pl-8 text-xs text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400/70 dark:focus:bg-slate-950 dark:focus:ring-indigo-400/20"
@@ -581,7 +971,10 @@ export function SessionSidebar({
           <button
             type="button"
             data-modal-focus-fallback=""
-            onClick={onRefresh}
+            onClick={() => {
+              setRefresh((v) => v + 1);
+              onRefresh();
+            }}
             title="Refresh sessions"
             aria-label="Refresh sessions"
             className="shrink-0 rounded-lg border border-slate-200 bg-slate-50/80 p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
@@ -713,14 +1106,22 @@ export function SessionSidebar({
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
               <div className="min-w-0">
                 <p className="font-medium leading-snug">
-                  {degradedEndpoints.length === 1
-                    ? `${degradedEndpoints[0].name} unavailable`
-                    : `${degradedEndpoints.length} endpoints unavailable`}
+                  {liveUpdatesPaused
+                    ? `Live updates paused for ${degradedEndpoints[0].name}`
+                    : degradedEndpoints.length === 1
+                      ? `${degradedEndpoints[0].name} unavailable`
+                      : `${degradedEndpoints.length} endpoints need attention`}
                 </p>
-                {degradedEndpoints[0]?.lastError && (
-                  <p className="mt-0.5 line-clamp-2 text-[10.5px] opacity-90">
-                    {degradedEndpoints[0].lastError}
+                {liveUpdatesPaused ? (
+                  <p className="mt-0.5 text-[10.5px] opacity-90">
+                    Reconnecting automatically…
                   </p>
+                ) : (
+                  degradedEndpoints[0]?.lastError && (
+                    <p className="mt-0.5 line-clamp-2 text-[10.5px] opacity-90">
+                      {degradedEndpoints[0].lastError}
+                    </p>
+                  )
                 )}
               </div>
             </div>
@@ -744,6 +1145,76 @@ export function SessionSidebar({
           </div>
         )}
 
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 pb-1 text-[11px] text-slate-500 dark:text-slate-400">
+          <span>
+            {filtered.length} of {sessions.length} loaded
+          </span>
+          {(hasProgrammatic || showProgrammatic) && (
+            <label className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md text-slate-600 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300">
+              <input
+                className="size-3.5 accent-indigo-600"
+                type="checkbox"
+                checked={showProgrammatic}
+                onChange={(event) => setShowProgrammatic(event.target.checked)}
+              />
+              Show SDK &amp; Exec
+            </label>
+          )}
+          {targets.length > 0 && onNextPending && (
+            <button
+              data-next-pending=""
+              type="button"
+              onClick={onNextPending}
+              className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-amber-50 px-2 font-semibold text-amber-800 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-200"
+            >
+              <ListChecks className="size-3.5" /> Next pending ·{" "}
+              {targets.length}
+            </button>
+          )}
+        </div>
+        {pins?.error && (
+          <p
+            role="alert"
+            className="mx-1 mb-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200"
+          >
+            {pins.error}
+          </p>
+        )}
+        {view !== "activity" &&
+          pins &&
+          pins.unavailable.length > 0 &&
+          !query.trim() &&
+          selectedEndpointFilter === "all" &&
+          selectedAgent === "all" && (
+            <details
+              data-unavailable-pins=""
+              className="mb-2 rounded-lg border border-slate-200 p-2 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300"
+            >
+              <summary className="cursor-pointer">
+                Unavailable pins · {pins.unavailable.length}
+              </summary>
+              {pins.unavailable.map((pin) => (
+                <div
+                  key={JSON.stringify(pin)}
+                  className="mt-1 flex items-center gap-2"
+                >
+                  <span className="min-w-0 flex-1 break-all font-mono text-[10px]">
+                    {pin.nodeId ?? "Local"} / {pin.sessionId}
+                  </span>
+                  <button
+                    type="button"
+                    title="Unpin"
+                    aria-label={`Unpin ${pin.sessionId} on ${pin.nodeId ?? "Local"}`}
+                    onClick={() => pins.unpin(pin)}
+                    disabled={pins.saving}
+                    className="rounded-lg p-2 hover:text-indigo-500"
+                  >
+                    <PinOff className="size-4" />
+                  </button>
+                </div>
+              ))}
+            </details>
+          )}
         {filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-4 py-12 text-center text-xs text-slate-500 dark:text-slate-400">
             <Terminal className="mb-2 h-6 w-6 opacity-40" />
@@ -752,13 +1223,22 @@ export function SessionSidebar({
                 ? hasRemoteEndpoints
                   ? "Scanning sessions..."
                   : "Scanning local sessions..."
-                : query.trim() ||
-                    selectedAgent !== "all" ||
-                    selectedEndpointFilter !== "all"
-                  ? "No matching sessions"
-                  : "No sessions discovered yet"}
+                : view === "activity" && matched.length > 0
+                  ? "No matching activity"
+                  : !showProgrammatic &&
+                      hasProgrammatic &&
+                      !query.trim() &&
+                      selectedAgent === "all" &&
+                      selectedEndpointFilter === "all"
+                    ? "SDK and Exec sessions are hidden"
+                    : query.trim() ||
+                        selectedAgent !== "all" ||
+                        selectedEndpointFilter !== "all"
+                      ? "No matching sessions"
+                      : "No sessions discovered yet"}
             </p>
             {!loading &&
+              sessions.length === 0 &&
               !query.trim() &&
               selectedAgent === "all" &&
               selectedEndpointFilter === "all" && (
@@ -769,229 +1249,82 @@ export function SessionSidebar({
               )}
           </div>
         ) : (
-          <ul className="space-y-1">
-            {filtered.map((session) => {
-              const isSelected = session.id === selectedSessionId;
-              const isEditing = editingSessionId === session.id;
-              const canRename = Boolean(
-                onRenameSession && session.capabilities.renameSession,
-              );
-              const isWaiting =
-                session.status === "waiting_approval" ||
-                session.status === "waiting_question" ||
-                (session.pendingInteractions?.length ?? 0) > 0;
-              const isRunning = session.status === "running";
-              return (
-                <li key={session.id}>
-                  {isEditing ? (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void submitRename(session);
-                      }}
-                      className={`relative rounded-xl px-3 py-2.5 ${
-                        isSelected
-                          ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
-                          : "bg-slate-100/80 text-slate-800 dark:bg-slate-800/70 dark:text-slate-100"
-                      }`}
-                    >
-                      {isSelected && (
-                        <span
-                          aria-hidden="true"
-                          className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
-                        />
-                      )}
-                      <div className="flex items-center gap-1">
-                        <input
-                          ref={renameInputRef}
-                          type="text"
-                          value={renameDraft}
-                          onChange={(e) => {
-                            setRenameDraft(e.target.value);
-                            if (renameError) {
-                              setRenameError(null);
-                            }
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape") {
-                              e.preventDefault();
-                              cancelRename(true);
-                            }
-                          }}
-                          maxLength={MAX_SESSION_TITLE_LENGTH}
-                          disabled={
-                            renameSaving || !session.capabilities.renameSession
-                          }
-                          aria-label="Session title"
-                          placeholder="Session title"
-                          className="min-w-0 flex-1 rounded-md border border-indigo-300 bg-white px-2 py-1 text-[13px] font-medium text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-indigo-500/60 dark:bg-slate-950 dark:text-slate-100"
-                        />
-                        <button
-                          type="submit"
-                          disabled={
-                            renameSaving || !session.capabilities.renameSession
-                          }
-                          aria-label="Save title"
-                          title="Save title"
-                          className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
-                        >
-                          {renameSaving ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Check className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => cancelRename(true)}
-                          disabled={renameSaving}
-                          aria-label="Cancel rename"
-                          title="Cancel rename"
-                          className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                      {renameError && (
-                        <p
-                          role="alert"
-                          className="mt-1 text-[11px] text-red-600 dark:text-red-400"
-                        >
-                          {renameError}
-                        </p>
-                      )}
-                    </form>
-                  ) : (
-                    <div className="group relative">
-                      <button
-                        type="button"
-                        data-session-row={session.id}
-                        aria-current={isSelected ? "true" : undefined}
-                        onClick={() => onSelectSession(session.id)}
-                        className={`relative w-full rounded-xl py-2.5 pl-3 text-left transition-colors duration-150 ${
-                          canRename ? "pr-8" : "pr-3"
-                        } ${
-                          isSelected
-                            ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
-                            : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
-                        }`}
-                      >
-                        {isSelected && (
-                          <span
-                            aria-hidden="true"
-                            className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
-                          />
-                        )}
-                        <div className="flex items-start justify-between gap-2">
-                          <span
-                            className={`line-clamp-2 text-[13px] leading-snug ${
-                              isSelected
-                                ? "font-semibold text-indigo-950 dark:text-white"
-                                : "font-medium text-slate-800 dark:text-slate-200"
-                            }`}
-                          >
-                            {session.title}
-                          </span>
-                          {isWaiting ? (
-                            <span
-                              title={
-                                session.status === "waiting_question"
-                                  ? "Waiting for input"
-                                  : "Waiting for approval"
-                              }
-                              className="mt-1 h-2 w-2 shrink-0 motion-safe:animate-pulse rounded-full bg-amber-500 ring-2 ring-amber-500/25"
-                            >
-                              <span className="sr-only">
-                                {session.status === "waiting_question"
-                                  ? "Waiting for input"
-                                  : "Waiting for approval"}
-                              </span>
-                            </span>
-                          ) : isRunning ? (
-                            <span
-                              title="Running"
-                              className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
-                            >
-                              <span className="sr-only">Running</span>
-                            </span>
-                          ) : null}
-                        </div>
-
-                        <div
-                          className={`mt-1.5 flex items-center justify-between gap-2 text-[11px] ${
-                            isSelected
-                              ? "text-indigo-700/80 dark:text-indigo-200/75"
-                              : "text-slate-500 dark:text-slate-400"
-                          }`}
-                        >
-                          <span className="flex min-w-0 items-center gap-1.5 truncate">
-                            <span
-                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
-                                isSelected
-                                  ? "bg-indigo-100/90 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
-                                  : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                              }`}
-                            >
-                              {formatAgentSourceBadge(
-                                session.agentId,
-                                session.source,
-                              )}
-                            </span>
-                            {hasRemoteEndpoints &&
-                              isRemoteSession(session) &&
-                              session.endpointName && (
-                                <span
-                                  data-testid="session-endpoint-badge"
-                                  title={`Machine: ${session.endpointName}`}
-                                  className="max-w-[96px] shrink-0 truncate rounded-md border border-sky-200/80 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
-                                >
-                                  {session.endpointName}
-                                </span>
-                              )}
-                            {session.cwd && (
-                              <span
-                                title={session.cwd}
-                                className={`min-w-0 truncate font-mono text-[10.5px] ${
-                                  isSelected
-                                    ? "text-indigo-700/75 dark:text-indigo-200/75"
-                                    : "text-slate-400 dark:text-slate-500"
-                                }`}
-                              >
-                                {shortWorkspace(session.cwd)}
-                              </span>
-                            )}
-                          </span>
-                          <span className="shrink-0 tabular-nums">
-                            {formatRelativeTime(session.updatedAt)}
-                          </span>
-                        </div>
-                      </button>
-
-                      {canRename && (
-                        <button
-                          type="button"
-                          data-rename-trigger={session.id}
-                          onClick={() => startRename(session)}
-                          aria-label={`Rename ${session.title}`}
-                          title="Rename session"
-                          className={`absolute top-1.5 right-1.5 rounded-md p-1.5 text-slate-400 transition hover:bg-slate-200/80 hover:text-slate-800 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:text-slate-500 dark:hover:bg-slate-700/80 dark:hover:text-slate-100 ${
-                            isSelected
-                              ? "opacity-75 hover:opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
-                              : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-70"
-                          }`}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+          groups.map((group) => {
+            const hidden = !!group.machine && collapsed.has(group.key);
+            return (
+              <section
+                key={group.key}
+                data-session-group={group.key}
+                className="mb-2 last:mb-0"
+              >
+                {group.machine ? (
+                  <button
+                    type="button"
+                    className="flex min-h-10 w-full items-center gap-1.5 rounded-lg px-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                    title={group.path}
+                    aria-expanded={!hidden}
+                    onClick={() => toggleGroup(group.key)}
+                  >
+                    <ChevronRight
+                      className={`size-3.5 shrink-0 transition-transform ${hidden ? "" : "rotate-90"}`}
+                    />
+                    <FolderClosed className="size-4 shrink-0 text-indigo-500" />
+                    <span dir="auto" className="min-w-0 flex-1 truncate">
+                      {group.label}
+                    </span>
+                    <span className="max-w-[32%] truncate text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      {group.machine}
+                    </span>
+                    <span className="tabular-nums text-slate-500">
+                      {group.rows.length}
+                    </span>
+                  </button>
+                ) : group.label ? (
+                  <h2 className="flex items-center gap-2 px-3 pt-2 pb-1 text-[11px] font-semibold tracking-wide text-slate-500 dark:text-slate-400">
+                    {group.key === "pinned" ? (
+                      <Pin className="size-3 text-indigo-500" />
+                    ) : (
+                      <span
+                        className={`size-2 rounded-full ${group.key === "waiting" ? "bg-amber-500" : group.key === "running" ? "bg-emerald-500" : "bg-indigo-500"}`}
+                      />
+                    )}
+                    {group.label}
+                    <span className="tabular-nums">{group.rows.length}</span>
+                  </h2>
+                ) : null}
+                {!hidden && (
+                  <ul className="space-y-1">{group.rows.map(renderSession)}</ul>
+                )}
+              </section>
+            );
+          })
         )}
       </div>
 
+      {recent.length > 0 && (
+        <nav
+          aria-label="Recently visited"
+          className="flex shrink-0 items-center gap-1 border-t border-slate-200 px-2 py-1.5 text-xs dark:border-slate-800"
+        >
+          <History
+            aria-label="Recent"
+            className="mr-0.5 size-4 shrink-0 text-slate-400"
+          />
+          {recent.map((s) => (
+            <button
+              type="button"
+              key={s.id}
+              data-recent={s.id}
+              aria-label={`Return to ${s.title} on ${s.endpointName ?? "Local"}`}
+              title={s.title}
+              onClick={() => onSelectSession(s.id)}
+              className={`min-h-9 min-w-0 max-w-[55%] flex-1 truncate rounded-lg px-2 font-medium ${selectedSessionId === s.id ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-200" : "bg-slate-100 text-slate-600 hover:text-indigo-700 dark:bg-slate-800 dark:text-slate-300"}`}
+            >
+              {s.title}
+            </button>
+          ))}
+        </nav>
+      )}
       <footer className="flex shrink-0 items-center justify-between gap-1 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800/80">
         <button
           type="button"

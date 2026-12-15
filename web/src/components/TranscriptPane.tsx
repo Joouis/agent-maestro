@@ -4,13 +4,14 @@ import {
   ArrowLeft,
   Check,
   GitFork,
+  ListChecks,
   Loader2,
   RotateCcw,
   ShieldAlert,
   SquarePen,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { formatAgentSourceBadge } from "../agentMeta";
 import { ApiError } from "../api";
@@ -31,8 +32,14 @@ import {
 } from "../types";
 import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
-import { InteractionCard } from "./InteractionCard";
+import { InteractionTray } from "./InteractionTray";
 import { TranscriptBlockView, buildTranscriptBlocks } from "./TranscriptItem";
+import { TurnFiles } from "./TurnFiles";
+import { TurnNavigator } from "./TurnNavigator";
+import { promptIndex } from "./promptIndex";
+import type { ReplyDrafts } from "./replyDrafts";
+import type { PendingTarget } from "./sessionViews";
+import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
 import type { EarlierTurns } from "./useEarlierTurns";
 import {
   type ReadingPosition,
@@ -40,6 +47,9 @@ import {
 } from "./useTranscriptScroll";
 
 interface TranscriptPaneProps {
+  pendingTarget?: PendingTarget;
+  onPendingSelect?: (target: PendingTarget) => void;
+  onNextPending?: () => void;
   readingPositions?: Map<string, ReadingPosition>;
   earlierTurns?: EarlierTurns;
   replayComplete?: boolean;
@@ -62,11 +72,11 @@ interface TranscriptPaneProps {
   onBackMobile: () => void;
   forking?: boolean;
   forkDisabled?: boolean;
-  onForkSession?: (sessionId: string, carryDraft?: string) => Promise<void>;
-  onComposerDraftChange?: (sessionId: string, draft: string) => void;
+  onForkSession?: (sessionId: string) => Promise<void>;
   onSelectSession?: (sessionId: string) => void;
-  initialComposerDraft?: string;
-  onInitialComposerDraftConsumed?: () => void;
+  replyDrafts?: ReplyDrafts;
+  deliveryReady?: boolean;
+  ownerReady?: boolean;
   onRenameSession?: (
     sessionId: string,
     title: string,
@@ -75,11 +85,14 @@ interface TranscriptPaneProps {
     sessionId: string,
     patch: UpdateSessionConfigInput,
   ) => Promise<UnifiedSession>;
-  onRefreshSession: () => Promise<UnifiedSession | undefined>;
+  onRefreshSession: (
+    recheckOwner?: boolean,
+  ) => Promise<UnifiedSession | undefined>;
   onSendMessage: (
     text: string,
     mode?: SendMessageMode,
     token?: string,
+    expectedTurnId?: string,
   ) => Promise<void>;
   onInterruptTurn: () => Promise<void>;
   onRespondInteraction: (
@@ -92,21 +105,14 @@ interface TranscriptPaneProps {
 
 const DEFAULT_BOTTOM_DOCK_HEIGHT_PX = 104;
 
-function controlModeLabel(session: UnifiedSession): string {
+function sessionHint(session: UnifiedSession): string | undefined {
   if (session.capabilities.replyToExternalSession && session.externalReplyToken)
-    return "External · reply available";
-  if (session.controlMode === "attached") {
-    return "Attached";
-  }
-  if (session.lockState === "busy") {
-    return "Busy · live watch";
-  }
-  if (session.controlMode === "managed") {
-    return "Managed";
-  }
-  return session.capabilities.sendMessage
-    ? "Live watch · interactive"
-    : "Read-only live watch";
+    return "Replies go to the original session";
+  if (session.controlMode === "attached")
+    return "Attached to an existing session";
+  if (session.lockState === "busy") return "Open in another window";
+  if (session.controlMode === "managed") return "Managed by Podium";
+  return session.capabilities.sendMessage ? undefined : "View only";
 }
 
 function shortWorkspacePath(cwd: string): string {
@@ -138,13 +144,16 @@ export function TranscriptPane({
   onStartNewChat,
   onRestoreOptimisticToDraft,
   onBackMobile,
+  pendingTarget,
+  onPendingSelect,
+  onNextPending,
   forking = false,
   forkDisabled = false,
   onForkSession,
-  onComposerDraftChange,
   onSelectSession,
-  initialComposerDraft,
-  onInitialComposerDraftConsumed,
+  replyDrafts,
+  deliveryReady,
+  ownerReady,
   onRenameSession,
   onUpdateSessionConfig,
   onRefreshSession,
@@ -176,9 +185,6 @@ export function TranscriptPane({
   const restoreFocusOnCloseRef = useRef(false);
   const renameEpochRef = useRef(0);
   const forkEpochRef = useRef(0);
-  const composerDraftRef = useRef<{ sessionId: string; text: string } | null>(
-    null,
-  );
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -207,11 +213,6 @@ export function TranscriptPane({
     restoreFocusOnCloseRef.current = false;
     renameEpochRef.current += 1;
     forkEpochRef.current += 1;
-    if (!session?.id || composerDraftRef.current?.sessionId !== session.id) {
-      composerDraftRef.current = session?.id
-        ? { sessionId: session.id, text: "" }
-        : null;
-    }
     setEditingTitle(false);
     setTitleSaving(false);
     setTitleError(null);
@@ -298,6 +299,7 @@ export function TranscriptPane({
     session?.status === "waiting_approval" ||
     session?.status === "waiting_question";
 
+  const prompts = useMemo(() => promptIndex(events), [events]);
   const blocks = useMemo(() => {
     void localTimeZone;
     return buildTranscriptBlocks(events, isSessionActive);
@@ -344,6 +346,9 @@ export function TranscriptPane({
     showJumpButton,
     jumpToLatest,
     rememberPosition,
+    jumpToElement,
+    jumpToPrompt,
+    currentPrompt,
   } = useTranscriptScroll({
     sessionId: session?.id,
     positions: readingPositions,
@@ -354,6 +359,50 @@ export function TranscriptPane({
     bottomDockHeight,
   });
 
+  const cache = useMemo<ChangeCache>(
+    () => new Map(),
+    [session?.id, events.length === 0],
+  );
+  const summaries = useMemo(
+    () =>
+      collectChanges(
+        events,
+        blocks,
+        prompts,
+        replayComplete &&
+          (session?.status === "idle" || session?.status === "error"),
+        cache,
+      ),
+    [events, blocks, prompts, replayComplete, session?.status, cache],
+  );
+  const [destination, setDestination] = useState<{
+    sessionId: string;
+    link: EditLink;
+  }>();
+  const reveal =
+    destination?.sessionId === session?.id ? destination?.link : undefined;
+  useLayoutEffect(() => {
+    if (!reveal) return;
+    const frame = requestAnimationFrame(() => {
+      const step = contentRef.current?.querySelector<HTMLElement>(
+        `[data-reading-step][data-reading-seq="${reveal.seq}"]`,
+      );
+      if (step) {
+        const header =
+          reveal.index === undefined
+            ? undefined
+            : step.querySelector<HTMLElement>(
+                `[data-diff-index="${reveal.index}"]`,
+              );
+        const target =
+          header ?? step.querySelector<HTMLElement>("button") ?? step;
+        target.focus({ preventScroll: true });
+        jumpToElement(target);
+      }
+      setDestination(undefined);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reveal, contentRef, jumpToElement]);
   if (!session) {
     return (
       <main className="hidden flex-1 flex-col items-center justify-center bg-slate-50/70 px-6 text-center md:flex dark:bg-slate-950">
@@ -381,6 +430,13 @@ export function TranscriptPane({
       </main>
     );
   }
+
+  const connectionNotice =
+    !loading && connectionState !== "connected"
+      ? connectionState === "reconnecting"
+        ? "Reconnecting…"
+        : "Live updates paused. This session is offline."
+      : undefined;
 
   const waitingForApproval =
     session.status === "waiting_approval" ||
@@ -561,22 +617,20 @@ export function TranscriptPane({
                   <ShieldAlert className="h-3 w-3" />
                   Input needed
                 </span>
-              ) : session.status === "running" ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium leading-none text-emerald-700 ring-1 ring-emerald-200/70 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-800/60">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  Running
-                </span>
               ) : null}
             </div>
           )}
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11px] leading-tight text-slate-500 dark:text-slate-400">
-            <span className="shrink-0 font-medium uppercase tracking-wide text-slate-600 dark:text-slate-300">
+            <span
+              title={sessionHint(session)}
+              className="max-w-32 shrink-0 truncate font-medium text-slate-600 dark:text-slate-300"
+            >
               {formatAgentSourceBadge(session.agentId, session.source)}
             </span>
             {hasRemoteEndpoints && (
               <span
                 data-testid="transcript-endpoint-badge"
-                className={`max-w-[120px] shrink-0 truncate rounded-md border px-1.5 py-0.2 text-[10px] font-medium ${
+                className={`max-w-[120px] truncate rounded-md border px-1.5 py-0.2 text-[10px] font-medium ${
                   isRemoteSession(session)
                     ? "border-sky-200/80 bg-sky-50 text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
                     : "border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
@@ -594,25 +648,38 @@ export function TranscriptPane({
                 </span>
                 <span
                   title={session.cwd}
-                  className="min-w-0 truncate font-mono"
+                  className="min-w-0 flex-1 truncate font-mono"
                 >
                   {shortWorkspacePath(session.cwd)}
                 </span>
               </>
             )}
-            <span
-              aria-hidden="true"
-              className="hidden shrink-0 opacity-40 sm:inline"
-            >
-              ·
-            </span>
-            <span className="hidden shrink-0 text-[11px] text-slate-500 sm:inline dark:text-slate-400">
-              {controlModeLabel(session)}
-            </span>
           </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <TurnNavigator
+            key={session.id}
+            prompts={prompts}
+            current={currentPrompt}
+            jump={jumpToPrompt}
+            earlier={earlierTurns}
+            remember={() => {
+              if (!readingPositions?.has(session.id)) rememberPosition();
+            }}
+          />
+          {onNextPending && (
+            <button
+              type="button"
+              onClick={onNextPending}
+              aria-label="Next pending request"
+              title="Next pending request"
+              className="rounded-lg p-2 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950"
+            >
+              <ListChecks className="size-4" />
+            </button>
+          )}
+
           {session.capabilities.forkSession && onForkSession && (
             <button
               type="button"
@@ -620,12 +687,7 @@ export function TranscriptPane({
               onClick={() => {
                 const startForkEpoch = forkEpochRef.current;
                 setForkError(null);
-                const activeDraft =
-                  composerDraftRef.current?.sessionId === session.id
-                    ? composerDraftRef.current.text
-                    : "";
-                const carryDraft = activeDraft.trim() ? activeDraft : undefined;
-                void onForkSession(session.id, carryDraft).catch((err) => {
+                void onForkSession(session.id).catch((err) => {
                   if (
                     mountedRef.current &&
                     forkEpochRef.current === startForkEpoch
@@ -654,40 +716,22 @@ export function TranscriptPane({
               <span className="hidden sm:inline">Fork</span>
             </button>
           )}
-
-          <div
-            className="hidden shrink-0 items-center gap-1.5 rounded-full border border-slate-200/90 bg-slate-50/70 px-2.5 py-1 text-[11px] font-medium text-slate-600 sm:flex dark:border-slate-700/80 dark:bg-slate-800/60 dark:text-slate-300"
-            title="SSE connection status"
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                connectionState === "connected"
-                  ? "bg-emerald-500"
-                  : connectionState === "reconnecting"
-                    ? "motion-safe:animate-pulse bg-amber-500"
-                    : "bg-slate-400"
-              }`}
-            />
-            {connectionState === "connected"
-              ? "Connected"
-              : connectionState === "reconnecting"
-                ? "Reconnecting..."
-                : "Offline"}
-          </div>
         </div>
       </header>
 
-      {streamError && (
+      {(streamError || connectionNotice) && (
         <div
-          role="alert"
-          data-testid="peer-stream-error-banner"
+          role={streamError ? "alert" : "status"}
+          data-testid={streamError ? "peer-stream-error-banner" : undefined}
           className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 md:px-6 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-200"
         >
           <div className="flex min-w-0 items-center gap-1.5">
             <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 break-words">{streamError.message}</span>
+            <span className="min-w-0 break-words">
+              {streamError?.message ?? connectionNotice}
+            </span>
           </div>
-          {onRetryStream && (
+          {streamError && onRetryStream && (
             <button
               type="button"
               onClick={onRetryStream}
@@ -802,10 +846,34 @@ export function TranscriptPane({
                       : `${block.kind}-${block.seq}`
                   }
                   block={block}
+                  reveal={
+                    reveal &&
+                    block.kind === "work_log" &&
+                    block.steps.some((s) => s.seq === reveal.seq)
+                      ? reveal
+                      : undefined
+                  }
+                  footer={
+                    summaries.has(block) ? (
+                      <TurnFiles
+                        changes={summaries.get(block)!}
+                        remember={() => {
+                          if (!readingPositions?.has(session.id))
+                            rememberPosition();
+                        }}
+                        reveal={(link) =>
+                          setDestination({ sessionId: session.id, link })
+                        }
+                      />
+                    ) : undefined
+                  }
                   now={todayDate}
                   resolvedTheme={resolvedTheme}
                   isStreaming={
-                    session.status === "running" && index === blocks.length - 1
+                    session.status === "running" &&
+                    !waitingForApproval &&
+                    !waitingForQuestion &&
+                    index === blocks.length - 1
                   }
                 />
               ))
@@ -857,39 +925,37 @@ export function TranscriptPane({
 
         <div
           ref={bottomDockRef}
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col bg-gradient-to-t from-slate-50/95 via-slate-50/65 via-55% to-transparent pt-4 dark:from-slate-950/95 dark:via-slate-950/65 dark:via-55% dark:to-transparent"
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-slate-50/95 via-slate-50/65 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950/95 dark:via-slate-950/65 dark:via-55% dark:to-transparent"
         >
           {pendingInteractions.length > 0 && (
-            <div className="pointer-events-auto max-h-[45vh] overflow-x-hidden overflow-y-auto px-3 pb-2 md:px-6">
-              <div className="mx-auto min-w-0 max-w-3xl space-y-2">
-                {pendingInteractions.map((interaction) => (
-                  <InteractionCard
-                    key={interaction.requestId}
-                    interaction={interaction}
-                    onRespond={onRespondInteraction}
-                  />
-                ))}
-              </div>
-            </div>
+            <InteractionTray
+              key={`requests:${session.id}`}
+              onSelect={onPendingSelect}
+              interactions={pendingInteractions}
+              target={
+                pendingTarget?.sessionId === session.id
+                  ? pendingTarget
+                  : undefined
+              }
+              onRespond={onRespondInteraction}
+            />
           )}
 
           <Composer
             key={session.id}
             session={session}
             configOptions={configOptions}
-            configOptionsLoading={configOptionsLoading}
+            configOptionsLoading={
+              configOptionsLoading && !pendingInteractions.length
+            }
             hasPendingInteractions={pendingInteractions.length > 0}
             podiumSettings={podiumSettings}
             globalConnectionState={globalConnectionState}
-            initialDraft={initialComposerDraft}
-            onInitialDraftConsumed={onInitialComposerDraftConsumed}
-            onDraftChange={(nextDraft) => {
-              composerDraftRef.current = {
-                sessionId: session.id,
-                text: nextDraft,
-              };
-              onComposerDraftChange?.(session.id, nextDraft);
-            }}
+            replyDrafts={replyDrafts}
+            ownerReady={ownerReady}
+            deliveryReady={
+              deliveryReady !== false && connectionState === "connected"
+            }
             onRefreshSession={onRefreshSession}
             onSendMessage={onSendMessage}
             onUpdateSessionConfig={onUpdateSessionConfig}

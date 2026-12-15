@@ -49,6 +49,11 @@ The [v3 requirements and agent matrix](v3-requirements.md) summarize current beh
 | [Podium Multi-AM Endpoints Support, 2026-12-11](2026-12-11-podium-multi-endpoint-design.md)            | Implemented on `v3`; server-side Peer Hub, DNS-pinned SSRF guard, SecretStorage credentials, 1-hop anti-loop, unified multi-machine UI       |
 | [Podium Remote Notifications & Mobile PWA, 2026-12-12](2026-12-12-podium-notifications-pwa-design.md)  | Implemented on `v3`; zero-dependency RFC 8291/8292 Web Push, strict SSRF transport, PWA shell, Portal aggregation, per-device controls       |
 | [Podium External Session Replies, 2026-12-14](2026-12-14-podium-external-session-reply-design.md)      | Implemented on `v3`. Idle replies for supported macOS Codex owners and connected Copilot sessions. Includes Claude and Antigravity research. |
+| [Podium P1.1 · Find sessions](2026-12-15-podium-session-views.md)                                      | Implemented on `v3`                                                                                                                          |
+| [Podium P1.2 · Pin sessions](2026-12-15-podium-pins-and-recents.md)                                    | Implemented on `v3`                                                                                                                          |
+| [Podium P1.3 · Keep a reply draft](2026-12-15-podium-reply-drafts.md)                                  | Implemented on `v3`                                                                                                                          |
+| [Podium P2.1 · Navigate turns](2026-12-15-podium-turn-navigation.md)                                   | Implemented on `v3`                                                                                                                          |
+| [Podium P2.2 · Review files changed](2026-12-15-podium-turn-file-changes.md)                           | Implemented on `v3`                                                                                                                          |
 
 ## Maintaining Documentation
 

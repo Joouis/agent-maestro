@@ -49,6 +49,7 @@ import {
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
   SessionDeltaSchema,
+  SessionProjectsSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
 } from "../schemas/podium";
@@ -91,7 +92,9 @@ const MUTATION_TIMEOUT_MS = 75_000;
 const DEFAULT_JSON_MAX_BYTES = 256 * 1024;
 const SESSIONS_LIST_MAX_BYTES = 2 * 1024 * 1024;
 const SESSION_SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024;
-const DEFAULT_SSE_CONNECT_TIMEOUT_MS = 15_000;
+// A relay may hold the opening comment until the first 15s heartbeat.
+// Leave time for that heartbeat and network latency before giving up.
+const DEFAULT_SSE_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_SSE_IDLE_TIMEOUT_MS = 45_000;
 const DEFAULT_FAST_PROBE_WAIT_MS = 1_500;
 const DEFAULT_CACHE_FRESH_MS = 10_000;
@@ -180,7 +183,7 @@ export interface EndpointManagerOptions {
   jsonTimeoutMs?: number;
   /** Mutation call timeout (default 75_000ms). */
   mutationTimeoutMs?: number;
-  /** SSE connect/header deadline (default 15_000ms). */
+  /** SSE connect/header deadline (default 30_000ms). */
   sseConnectTimeoutMs?: number;
   /** SSE heartbeat/data idle timeout (default 45_000ms). */
   sseIdleTimeoutMs?: number;
@@ -268,10 +271,15 @@ export function federateSession(
 ): UnifiedSession | undefined {
   if (
     !allowExternal &&
-    (raw.externalReplyToken !== undefined ||
+    (raw.externalReplyContext !== undefined ||
+      raw.externalReplyToken !== undefined ||
       raw.capabilities.replyToExternalSession !== undefined)
   ) {
-    const { externalReplyToken: _token, ...session } = raw;
+    const {
+      externalReplyContext: _context,
+      externalReplyToken: _token,
+      ...session
+    } = raw;
     const { replyToExternalSession: _reply, ...capabilities } =
       raw.capabilities;
     raw = { ...session, capabilities };
@@ -636,6 +644,16 @@ export class EndpointManager {
   /** Re-enables manager after `ProxyServer.restart()`. */
   resume(): void {
     this.stopped = false;
+  }
+
+  matchesPinOwner(id: string, nodeId?: string): boolean {
+    const peer = this.endpoints.get(id);
+    return (
+      !!nodeId &&
+      !!peer?.record.enabled &&
+      peer.record.nodeId === nodeId &&
+      peer.verifiedNodeId === nodeId
+    );
   }
 
   listPublicEndpoints(): EndpointPublicView[] {
@@ -1481,7 +1499,16 @@ export class EndpointManager {
         state.verifiedBaseUrl = state.record.baseUrl;
         state.version = node.version;
         if (state.record.enabled) {
-          this.setEndpointStatus(state, "connected", { latencyMs });
+          // Test verifies HTTP reachability. If a live subscription is due,
+          // skip its backoff but let SSE headers confirm the recovery.
+          if (this.federatedListeners.size && !state.sseConnected) {
+            state.latencyMs = latencyMs;
+            if (!state.sseAbort) {
+              this.startEndpointUpstream(state);
+            }
+          } else {
+            this.setEndpointStatus(state, "connected", { latencyMs });
+          }
         }
       });
       return {
@@ -2374,6 +2401,7 @@ export class EndpointManager {
     const gen = state.generation;
     const startSyncVersion = state.syncVersion;
     const isDedicatedSync = Boolean(options?.signal);
+    const checkingOutage = state.status === "unreachable";
     const promise = (async () => {
       const rawSessions = await this.requestPeerJson(state, {
         path: "/api/v1/sessions?scope=local&limit=100",
@@ -2404,9 +2432,22 @@ export class EndpointManager {
       if (canOverwriteCache) {
         state.sessionsCache = federated;
         state.syncedAt = this.now();
-        if (state.status !== "connected") {
+        if (state.status !== "connected" && !this.federatedListeners.size) {
           this.setEndpointStatus(state, "connected");
         }
+      } else if (
+        checkingOutage &&
+        !isDedicatedSync &&
+        state.status === "unreachable" &&
+        state.sseConnected &&
+        !state.syncingSnapshot &&
+        state.verifiedNodeId &&
+        state.generation === gen &&
+        this.endpoints.get(state.record.id) === state
+      ) {
+        // A separate read can fail while SSE survives. The verified refresh
+        // restores reachability without replacing newer streamed sessions.
+        this.setEndpointStatus(state, "connected");
       }
       return canOverwriteCache || isDedicatedSync
         ? federated
@@ -2470,6 +2511,7 @@ export class EndpointManager {
       enabledStates.map(async (state): Promise<UnifiedSession[]> => {
         const isFresh =
           state.syncedAt !== undefined &&
+          !(state.sseConnected && state.status === "unreachable") &&
           (state.sseConnected || now - state.syncedAt < DEFAULT_CACHE_FRESH_MS);
         if (isFresh) {
           return this.filterCachedSessions(state.sessionsCache, filter);
@@ -2553,6 +2595,15 @@ export class EndpointManager {
       path: `/api/v1/agents/${encodeURIComponent(agentId)}/config-options`,
       method: "GET",
       schema: SessionConfigOptionsSchema,
+    });
+  }
+
+  async proxySessionProjects(endpointId: string, ids: string[]) {
+    return this.requestPeerJson(this.requireEnabledEndpoint(endpointId), {
+      path: "/api/v1/podium/projects",
+      method: "POST",
+      body: { ids },
+      schema: SessionProjectsSchema,
     });
   }
 
@@ -3026,7 +3077,14 @@ export class EndpointManager {
           });
         }
       } else if (err instanceof PeerTransportError) {
-        code = err.afterDispatch ? "stream_dropped" : "endpoint_unreachable";
+        // A header timeout or early socket reset may affect only this
+        // session. No global status change would wake it.
+        code =
+          err.afterDispatch ||
+          err.code === "timeout" ||
+          err.code === "network_error"
+            ? "stream_dropped"
+            : "endpoint_unreachable";
         message = err.message;
       }
       emitFrame("peer_error", {
@@ -3200,7 +3258,10 @@ export class EndpointManager {
     }
   }
 
-  private startEndpointUpstream(state: EndpointRuntimeState): void {
+  private startEndpointUpstream(
+    state: EndpointRuntimeState,
+    automaticRetry = false,
+  ): void {
     if (
       this.stopped ||
       !state.record.enabled ||
@@ -3224,7 +3285,8 @@ export class EndpointManager {
     state.syncBuffer = [];
     state.syncBufferBytes = 0;
 
-    if (state.status !== "connected") {
+    // A retry timer firing does not mean that the peer has recovered.
+    if (!automaticRetry && state.status !== "connected") {
       this.setEndpointStatus(state, "connecting");
     }
 
@@ -3333,6 +3395,7 @@ export class EndpointManager {
           return;
         }
       } else {
+        const wasLive = state.sseConnected && !state.syncingSnapshot;
         state.sseConnected = false;
         state.syncingSnapshot = false;
         state.syncBuffer = [];
@@ -3354,10 +3417,42 @@ export class EndpointManager {
           });
         } else {
           const mapped = this.mapTransportError(err, false, normalized);
-          this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
-            lastError: mapped.message,
-            lastErrorCode: mapped.code,
-          });
+          const interrupted =
+            err instanceof PeerTransportError &&
+            (err.code === "timeout" || err.code === "network_error") &&
+            mapped.code === "endpoint_unreachable";
+          if (interrupted) {
+            logger.debug(
+              `Peer ${state.record.id} global SSE ${wasLive ? "interrupted" : "failed to start"} (attempt ${state.reconnectAttempt + 1}): ${mapped.message}`,
+            );
+            // Losing a live stream is distinct from failing to open its replacement.
+            // Allow one missed opening after a successful HTTP handshake. Keep a
+            // confirmed outage visible until real headers arrive.
+            if (wasLive && state.status === "connected") {
+              this.setEndpointStatus(state, "connecting");
+            } else if (
+              state.status === "connected" ||
+              state.status === "connecting" ||
+              state.status === "unreachable"
+            ) {
+              this.setEndpointStatus(
+                state,
+                state.status === "unreachable" ||
+                  state.lastErrorCode === "stream_dropped"
+                  ? "unreachable"
+                  : "connecting",
+                {
+                  lastError: mapped.message,
+                  lastErrorCode: "stream_dropped",
+                },
+              );
+            }
+          } else {
+            this.setEndpointStatus(state, this.errorCodeToStatus(mapped.code), {
+              lastError: mapped.message,
+              lastErrorCode: mapped.code,
+            });
+          }
         }
       }
     } finally {
@@ -3366,14 +3461,15 @@ export class EndpointManager {
       }
       if (state.sseAbort === ctrl) {
         state.sseAbort = undefined;
+        state.sseConnected = false;
+        state.syncingSnapshot = false;
+        state.syncBuffer = [];
+        state.syncBufferBytes = 0;
       }
-      state.sseConnected = false;
-      state.syncingSnapshot = false;
-      state.syncBuffer = [];
-      state.syncBufferBytes = 0;
     }
 
     const canReconnect =
+      !state.sseAbort &&
       !this.stopped &&
       state.generation === gen &&
       state.record.enabled &&
@@ -3584,7 +3680,7 @@ export class EndpointManager {
         state.record.enabled &&
         this.federatedListeners.size > 0
       ) {
-        this.startEndpointUpstream(state);
+        this.startEndpointUpstream(state, true);
       }
     }, delay);
     state.reconnectTimer.unref?.();

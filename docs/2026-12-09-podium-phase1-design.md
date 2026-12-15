@@ -221,7 +221,7 @@ A busy developer accumulates hundreds or thousands of rollout files across many 
 
 ## Codex Rollout Normalization (`CodexDriver`)
 
-The first `session_meta` record identifies the rollout in both discovery and live replay. A Codex child thread can inherit its parent's history, including another `session_meta`. Replaying that history must preserve the child's identity and the parent's original file mapping.
+The first `session_meta` record identifies the rollout in both discovery and live replay. A Codex child thread can inherit its parent's history, including another `session_meta`. Replaying that history must preserve the child's identity and the parent's original file mapping. Codex Desktop 0.177.4 can record `source: "vscode"` with `originator: "Codex Desktop"`. Prefer that explicit Desktop origin for both the list and transcript. Subagent markers still take precedence.
 
 Verified against real `codex-cli 0.172.0` rollout files under `~/.codex/sessions/`:
 
@@ -288,12 +288,13 @@ The current [events route](../src/server/routes/podiumRoutes.ts) supports option
   - Build: root `pnpm build` / `build:prod` builds `web/` into `dist/web/` alongside `dist/extension.cjs`; `.vscodeignore` includes `dist/web/**`.
 - **Responsive Layout:**
   - **Desktop (`>= 768px`):** Two-pane split — left session list sidebar (280–320 px), right live transcript pane.
-  - **Mobile (`< 768px`):** Single-column navigation — session list view ↔ full-screen transcript view with back button (or slide-over drawer), touch-friendly targets.
+  - **Mobile (`< 768px`):** Opening a conversation or New Chat adds one browser history entry above the session list. The header arrow and browser Back both return to the list. A cold session link seeds the list entry first. Session switches, reloads, and creating a session from New Chat reuse the detail entry. Touch devices below 1024px keep this behavior in landscape. Desktop session switches replace the selected URL in place.
 - **UX Details:**
   - Auto-scroll to bottom when live events arrive, **pausing** auto-scroll if the user scrolls up (with a floating "Jump to latest" pill).
   - Collapsible **Turn Work Log** groups: intermediate reasoning (`assistant_thinking`), preamble updates (`phase: "commentary"`), and semantically classified tool cards (`command`, `file_read`, `file_edit`, `search`, `web`, `mcp`, `subagent`, `other`) stay expanded while a turn is running and auto-collapse into a single summary bar (e.g., `Worked · 4 steps · 2 commands, 2 reads`) once the final reply arrives, keeping mobile transcripts scannable.
+  - The sidebar retains its running indicator. Beside the active work log’s step count, a green dot eases from 20% to 100% opacity over 1.5 seconds and back over the next 1.5 seconds. It stays solid with reduced motion. The title only shows action requests such as `Approval needed` or `Input needed`.
   - Individual tool cards inside a work log show their semantic badge, one-line `summary`, and `exitCode` badge when collapsed, expanding to full `Input` / `Output` on tap.
-  - Live connection badge (`Connected` / `Reconnecting...`) + automatic `EventSource` reconnect with `afterSeq` cursor so nothing duplicates or drops.
+  - The transcript header shows the agent, machine when paired, and working directory. Hover over the agent for session ownership details. The composer indicates whether you can reply. A connection notice appears only while updates are interrupted. Automatic `EventSource` reconnect uses the `afterSeq` cursor.
   - Auth flow: on load, call `GET /api/v1/auth/status`; if `authRequired && !authenticated`, render a clean Admin API Key login screen.
 
 ## Codebase Layout

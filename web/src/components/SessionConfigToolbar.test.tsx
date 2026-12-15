@@ -180,7 +180,7 @@ describe("SessionConfigToolbar", () => {
     expect(onUpdateConfig).not.toHaveBeenCalled();
   });
 
-  it("filters effort choices by selected model's supportedEfforts and highlights dangerous active mode in red", () => {
+  it("filters effort choices by selected model's supportedEfforts and highlights editable elevated access in amber", () => {
     const session = makeSession({
       config: {
         model: "gpt-6-mini",
@@ -205,7 +205,8 @@ describe("SessionConfigToolbar", () => {
     expect(effortOptions.map((o) => o.textContent)).toEqual(["Low", "Medium"]);
 
     const modeBtn = screen.getByRole("button", { name: "Permission mode" });
-    expect(modeBtn.className).toContain("text-red-");
+    expect(modeBtn.className).toContain("text-amber-");
+    expect(modeBtn.textContent).toBe("Full Access");
     expect(modeBtn.title).toContain("elevated risk");
   });
 
@@ -242,10 +243,40 @@ describe("SessionConfigToolbar", () => {
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.getByText("claude-opus-5-5")).toBeTruthy();
     expect(screen.getByText("XHigh")).toBeTruthy();
-    const dangerLabel = screen.getByText(
-      "Bypass Permissions (High risk)",
-    ).parentElement;
-    expect(dangerLabel?.className).toContain("text-red-");
+    const dangerLabel = screen.getByText("Bypass Permissions").parentElement;
+    expect(dangerLabel?.className).toBe(
+      screen.getByText("XHigh").parentElement?.className,
+    );
+    expect(dangerLabel?.querySelector("svg")).toBeTruthy();
+    expect(dangerLabel?.title).toContain("elevated risk");
+  });
+
+  it("uses the same muted styling for disabled Full Access, model and effort", () => {
+    const session = makeSession({
+      config: {
+        model: "gpt-6-mini",
+        effort: "low",
+        permissionMode: "full-access",
+      },
+    });
+    render(
+      <SessionConfigToolbar
+        session={session}
+        options={makeOptions()}
+        disabled
+        onUpdateConfig={vi.fn()}
+      />,
+    );
+    const permission = screen.getByText("Full Access").parentElement!;
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(permission.className).toBe(
+      screen.getByText("GPT-6 Mini").parentElement?.className,
+    );
+    expect(permission.className).toBe(
+      screen.getByText("Low").parentElement?.className,
+    );
+    expect(permission.title).toContain("elevated risk");
+    expect(permission.querySelector("svg")).toBeTruthy();
   });
 
   it("hides effort trigger when selected model explicitly declares supportedEfforts: []", () => {

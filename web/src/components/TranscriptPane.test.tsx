@@ -10,11 +10,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../api";
 import type {
+  ConnectionState,
   SessionConfigOptions,
   UnifiedEvent,
   UnifiedSession,
 } from "../types";
 import { TranscriptPane } from "./TranscriptPane";
+import { ReplyDrafts } from "./replyDrafts";
 import type { EarlierTurns } from "./useEarlierTurns";
 import type { ReadingPosition } from "./useTranscriptScroll";
 
@@ -76,6 +78,9 @@ function pane(
     readingPositions?: Map<string, ReadingPosition>;
     earlierTurns?: EarlierTurns;
     replayComplete?: boolean;
+    connectionState?: ConnectionState;
+    streamError?: { code: string; message: string };
+    loading?: boolean;
     session?: UnifiedSession;
     configOptions?: SessionConfigOptions | null;
     onRenameSession?: (
@@ -93,9 +98,10 @@ function pane(
       session={session}
       configOptions={options.configOptions}
       events={events}
-      pendingInteractions={[]}
-      loading={false}
-      connectionState="connected"
+      pendingInteractions={session.pendingInteractions ?? []}
+      loading={options.loading ?? false}
+      connectionState={options.connectionState ?? "connected"}
+      streamError={options.streamError}
       globalConnectionState="connected"
       podiumSettings={null}
       onBackMobile={vi.fn()}
@@ -113,6 +119,114 @@ function pane(
 function renderPane(...args: Parameters<typeof pane>) {
   return render(pane(...args));
 }
+
+it("keeps healthy session headers focused on the agent and folder", () => {
+  const { container, rerender } = renderPane([]);
+  const header = container.querySelector("header")!;
+  expect(header.textContent).toContain("workspace/demo");
+  expect(header.textContent).toContain("Codex CLI");
+  expect(header.textContent).not.toMatch(/Live watch|interactive|Connected/i);
+  expect(header.textContent?.trim()).not.toMatch(/·$/);
+  rerender(pane([], { session: makeSession({ controlMode: "managed" }) }));
+  expect(header.textContent).not.toContain("Managed");
+  expect(screen.getByTitle("Managed by Podium")).toBeTruthy();
+});
+
+it("shows a single interruption notice and clears it on recovery", () => {
+  const { rerender } = renderPane([], {
+    connectionState: "reconnecting",
+    loading: true,
+  });
+  expect(screen.queryByText(/Reconnecting/)).toBeNull();
+  rerender(pane([], { connectionState: "reconnecting" }));
+  expect(screen.getByText(/Reconnecting/)).toBeTruthy();
+  rerender(pane([], { connectionState: "offline" }));
+  expect(screen.getByText(/Live updates paused/)).toBeTruthy();
+  rerender(
+    pane([], {
+      connectionState: "offline",
+      streamError: {
+        code: "endpoint_unreachable",
+        message: "The remote host is unavailable.",
+      },
+    }),
+  );
+  expect(screen.queryByText(/Live updates paused/)).toBeNull();
+  expect(screen.getByText("The remote host is unavailable.")).toBeTruthy();
+  rerender(pane([]));
+  expect(
+    screen.queryByText(
+      /Live updates paused|Reconnecting|remote host is unavailable/,
+    ),
+  ).toBeNull();
+});
+
+it("removes resolved requests without disturbing a draft or a later request", () => {
+  const show = (id?: string) =>
+    pane([], {
+      session: makeSession({
+        pendingInteractions: id
+          ? [
+              {
+                sessionId: "codex:s1",
+                requestId: id,
+                kind: "command_approval",
+                title: id,
+                actions: ["accept", "decline"],
+                ts: "2026-12-15T12:00:00Z",
+              },
+            ]
+          : [],
+      }),
+    });
+  const { rerender } = render(show());
+  fireEvent.change(screen.getByLabelText("Message input"), {
+    target: { value: "unfinished" },
+  });
+  rerender(show("First request"));
+  expect(screen.getByText("First request")).toBeTruthy();
+  rerender(show());
+  expect(screen.queryByText("First request")).toBeNull();
+  rerender(show("Next request"));
+  expect(screen.queryByText("First request")).toBeNull();
+  expect(screen.getByText("Next request")).toBeTruthy();
+  expect(screen.getByDisplayValue("unfinished")).toBeTruthy();
+});
+
+it("shows progress beside the step count and reserves title badges for requests", () => {
+  const events: UnifiedEvent[] = [
+    {
+      type: "assistant_thinking",
+      seq: 1,
+      ts: "2026-12-15T16:30:00Z",
+      id: "t1",
+      text: "Checking the changes",
+    },
+  ];
+  const show = (status: UnifiedSession["status"]) =>
+    pane(events, { session: makeSession({ status }) });
+  const { container, rerender } = render(show("running"));
+  const header = container.querySelector("header")!;
+  expect(header.textContent).not.toContain("Running");
+  expect(header.querySelector(".animate-spin")).toBeNull();
+  const summary = screen.getByRole("button", { name: /Working.*1 step/ });
+  expect(summary.textContent).toMatch(/^1 step · 1 thought/);
+  fireEvent.click(summary);
+  expect(summary.getAttribute("aria-expanded")).toBe("false");
+  expect(
+    screen
+      .getByRole("img", { name: "Working" })
+      .classList.contains("motion-safe:animate-podium-breathe"),
+  ).toBe(true);
+  rerender(show("waiting_approval"));
+  expect(header.textContent).toContain("Approval needed");
+  expect(screen.queryByRole("img", { name: "Working" })).toBeNull();
+  rerender(show("waiting_question"));
+  expect(header.textContent).toContain("Input needed");
+  rerender(show("idle"));
+  expect(screen.getByRole("button", { name: /Worked · 1 step/ })).toBeTruthy();
+  expect(screen.queryByRole("img", { name: "Working" })).toBeNull();
+});
 
 describe("Transcript reading position", () => {
   afterEach(() => {
@@ -226,6 +340,27 @@ describe("Transcript reading position", () => {
     return { open, peer, positions };
   }
 
+  it.each([true, false])(
+    "restores a renumbered prompt only if previously unique (%s repeated)",
+    (repeated) => {
+      const { open, positions } = fixture();
+      const page = open();
+      const row = (seq: number, id: string): UnifiedEvent => ({
+        type: "user_message",
+        id,
+        seq,
+        ts: "2026-12-15T00:00:00Z",
+        text: id,
+      });
+      const tail = [row(7, "tail"), row(8, "end"), row(9, "last")];
+      page.show([row(1, repeated ? "same" : "first"), row(2, "same"), ...tail]);
+      page.scroll(100);
+      expect([...positions.values()][0].seq).toBe(2);
+      page.load(0, false);
+      page.show([row(1, "same"), ...tail]);
+      expect(page.view.scrollTop).toBe(repeated ? 200 : 0);
+    },
+  );
   it("follows new batches, ignores delayed scroll events and follows late content resizing", () => {
     const { open } = fixture();
     const a = open();
@@ -931,7 +1066,7 @@ describe("TranscriptPane", () => {
         "Workspace not trusted",
       );
     });
-    expect(onFork).toHaveBeenCalledWith("antigravity:fork-1", undefined);
+    expect(onFork).toHaveBeenCalledWith("antigravity:fork-1");
 
     // Disabled when capabilities.forkSession is false
     rerender(
@@ -1106,62 +1241,9 @@ describe("TranscriptPane", () => {
     expect(screen.queryByTestId("busy-fork-button")).toBeNull();
   });
 
-  it("carries the current Composer draft into onForkSession when clicking the header Fork button", async () => {
-    const onFork = vi.fn().mockResolvedValue(undefined);
-
-    render(
-      <TranscriptPane
-        session={makeSession({
-          id: "codex:draft-fork",
-          lockState: "available",
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: true,
-            renameSession: false,
-            configureSession: true,
-            createSession: true,
-          },
-        })}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onForkSession={onFork}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
-
-    const textarea = screen.getByLabelText(
-      "Message input",
-    ) as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "Carry this draft" } });
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-
-    await waitFor(() => {
-      expect(onFork).toHaveBeenCalledWith(
-        "codex:draft-fork",
-        "Carry this draft",
-      );
-    });
-  });
-
-  it("preserves an inherited initialComposerDraft across session switch and reports live edits via onComposerDraftChange", async () => {
+  it("retains the latest edit when copying an unsent draft to a fork", async () => {
+    const replyDrafts = new ReplyDrafts();
     const onFork1 = vi.fn().mockResolvedValue(undefined);
-    const onDraftChange = vi.fn();
-
     const makeForkable = (id: string) =>
       makeSession({
         id,
@@ -1189,7 +1271,7 @@ describe("TranscriptPane", () => {
       podiumSettings: null,
       onBackMobile: vi.fn(),
       onForkSession: onFork1,
-      onComposerDraftChange: onDraftChange,
+      replyDrafts,
       onRefreshSession: vi.fn(),
       onSendMessage: vi.fn(),
       onInterruptTurn: vi.fn(),
@@ -1208,26 +1290,18 @@ describe("TranscriptPane", () => {
     fireEvent.change(textarea1, { target: { value: "Initial draft" } });
     fireEvent.click(screen.getByTestId("fork-session-button"));
     await waitFor(() => {
-      expect(onFork1).toHaveBeenCalledWith("codex:s1", "Initial draft");
+      expect(onFork1).toHaveBeenCalledWith("codex:s1");
     });
-    // Edits made while fork is in flight continue streaming to parent via onComposerDraftChange.
+    // The fork receives the most recent unsent text at completion.
     fireEvent.change(textarea1, {
       target: { value: "Initial draft + in-flight edit" },
     });
-    expect(onDraftChange).toHaveBeenLastCalledWith(
-      "codex:s1",
-      "Initial draft + in-flight edit",
-    );
-
-    // Switch to the forked session carrying the draft into initialComposerDraft,
-    // then immediately click Fork again WITHOUT typing in the textarea.
+    replyDrafts.copy("codex:s1", "codex:s2");
     const onFork2 = vi.fn().mockResolvedValue(undefined);
     rerender(
       <TranscriptPane
         {...baseProps}
         session={makeForkable("codex:s2")}
-        initialComposerDraft="Initial draft + in-flight edit"
-        onInitialComposerDraftConsumed={vi.fn()}
         onForkSession={onFork2}
       />,
     );
@@ -1239,8 +1313,8 @@ describe("TranscriptPane", () => {
 
     fireEvent.click(screen.getByTestId("fork-session-button"));
     await waitFor(() => {
-      expect(onFork2).toHaveBeenCalledWith(
-        "codex:s2",
+      expect(onFork2).toHaveBeenCalledWith("codex:s2");
+      expect(replyDrafts.read("codex:s1").text).toEqual(
         "Initial draft + in-flight edit",
       );
     });
@@ -1286,15 +1360,20 @@ describe("TranscriptPane", () => {
     expect(region?.className).toContain("overflow-hidden");
     expect(region?.className).toContain("max-w-full");
 
-    const dockScroll = region?.parentElement?.parentElement;
-    expect(dockScroll?.className).toContain("overflow-x-hidden");
-    expect(dockScroll?.className).toContain("overflow-y-auto");
+    const body = region?.querySelector("[data-approval-body]");
+    const actions = region?.querySelector("[data-approval-actions]");
+    expect(body?.className).toContain("overflow-y-auto");
+    expect(body?.className).toContain("overscroll-y-contain");
+    expect(body?.contains(actions!)).toBe(false);
+    expect(actions?.querySelectorAll("button")).toHaveLength(3);
+    expect(body?.textContent).toContain(longCmd);
 
     const preBlocks = Array.from(region?.querySelectorAll("pre") ?? []);
     expect(preBlocks.length).toBe(2);
     for (const pre of preBlocks) {
       expect(pre.className).toContain("max-w-full");
-      expect(pre.className).toContain("overflow-auto");
+      expect(pre.className).toContain("whitespace-pre-wrap");
+      expect(pre.className).toContain("lg:overflow-auto");
     }
   });
 });

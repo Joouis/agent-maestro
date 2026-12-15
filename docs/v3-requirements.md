@@ -94,20 +94,20 @@ Checked items are implemented on `v3`. Reading positions use the existing event 
 
 ### P1 — Finding and switching sessions
 
-- [ ] Add Activity, All and By project views. Keep machine and agent filters available across views. Surface pending approvals and questions first, then unread results and running work. Offer a shortcut to the next pending request. Make the scope of counts clear when only part of the history is loaded.
-- [ ] Group by machine and project root, retaining the actual working directory for each checkout or worktree. Keep independent clones distinct even if they share a Git remote. Fall back to the workspace or working directory outside Git.
-- [ ] Share pins across All and By project without duplicate rows. In Activity, pinned sessions still have to qualify for the view.
-- [ ] Store ordered pins in `~/.agent-maestro/podium.json` on the primary AM host. Browsers connected to that host share the same pins. Verify that copying this file to a new host restores pin order as the corresponding sessions become available. Keep unresolved pins until their targets can be matched. For remote sessions, match the verified peer node ID and session ID after pairing.
-- [ ] Show up to three recently visited sessions, ordered by the user's visits. Background output should not reorder these shortcuts.
-- [ ] Restore unsent replies when switching sessions. Keep drafts separate by destination and recheck the current delivery path before sending. Preserve recoverable text on uncertain delivery.
+- [x] Add Activity, All and By project views. Keep machine and agent filters available across views. Surface pending approvals and questions first, then unread results and running work. Offer a shortcut to the next pending request. Make the scope of counts clear when only part of the history is loaded.
+- [x] Group by machine and project root, retaining the actual working directory for each checkout or worktree. Keep independent clones distinct even if they share a Git remote. Fall back to the workspace or working directory outside Git.
+- [x] Share pins across All and By project without duplicate rows. In Activity, pinned sessions still have to qualify for the view.
+- [x] Store ordered pins in `~/.agent-maestro/podium.json` on the primary AM host. Browsers connected to that host share the same pins. Verify that copying this file to a new host restores pin order as the corresponding sessions become available. Keep unresolved pins until their targets can be matched. For remote sessions, match the verified peer node ID and session ID after pairing.
+- [x] Show up to three recently visited sessions, ordered by the user's visits. Background output should not reorder these shortcuts.
+- [x] Restore unsent replies when switching sessions. Keep drafts separate by destination and recheck the current delivery path before sending. Preserve recoverable text on uncertain delivery.
 
 The file holds portable Podium preferences only. Agent history, machine identity, endpoint credentials and pairing state stay separate. Keep reply drafts and reading positions in tab memory. Clear transient state on sign-out and discard entries for removed or replaced destinations.
 
 ### P2 — Working within a conversation
 
 - [ ] Quote a selection from an assistant reply into an editable draft, preserving existing text. Send only on explicit submission.
-- [ ] Navigate by user prompt with previews and direct jumps, including a touch-friendly turn list.
-- [ ] Summarize changed files at the end of a turn and link to the relevant diffs. Show net line counts only when supported by reliable before and after data.
+- [x] Navigate by user prompt with previews and direct jumps, including a touch-friendly turn list.
+- [x] Summarize changed files at the end of a turn and link to the relevant diffs. Show net line counts only when supported by reliable before and after data.
 
 ### P3 — History and handoff
 
@@ -119,3 +119,8 @@ The file holds portable Podium preferences only. Agent history, machine identity
 
 - [ ] Link a fork back to its source when the relationship is known. Revisit branching from a specific completed turn before considering a full tree.
 - [ ] Evaluate Queue and Steer separately for AM-managed Claude Code and Antigravity sessions. Distinguish native same-turn input from starting a later turn. Keep independently owned sessions subject to their own capabilities.
+- [ ] Preview local resources linked in a conversation. This proposal is deferred. The stages below describe the scope within this feature.
+  - **First release.** Handle explicit Markdown links and images across agents and endpoints. Resolve relative paths against the session's working directory on the owning AM. Keep line and range references such as `src/app.ts:42` and `#L42-L50`. Show read-only code and text with line numbers, rendered Markdown with a Raw toggle, and inline images with zoom. Offer explicit downloads for artifacts such as VSIX and ZIP files. Leave ordinary HTTPS links alone.
+  - **Navigation.** Use a side panel on desktop and a full-screen preview on mobile. Back restores the conversation and reading position. Reuse the viewer from Files changed while preserving links to historical diffs. Label current file contents separately from the recorded edit.
+  - **Access.** Route through the primary AM to the session owner with existing Podium authorization. Have the owner enforce allowed workspace boundaries and file limits. Never fall back to a same-named local file. Decide how to authorize individual generated files outside workspaces (including temporary screenshots) before supporting those locations.
+  - **Later.** Consider inline code path recognition, hover previews and Open in VS Code, then PDF and media support. Keep localhost web previews and port forwarding separate. See [CodexHost](https://github.com/BytePioneer-AI/codex-host), [T3 Code](https://github.com/pingdotgg/t3code) and [Orca](https://github.com/stablyai/orca) for examples.

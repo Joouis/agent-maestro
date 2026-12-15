@@ -246,7 +246,7 @@ Eliminates duplicated managed-runtime state machines across `CopilotDriver` and 
 - **ACP Permission Option ↔ Podium `ApprovalAction` Mapping:**
   - Inspects `req.options` (`kind`: `allow_once`, `allow_always`, `reject_once`, `reject_always`):
     - `accept` → `allow_once` option
-    - `accept_session` → `allow_always` option (only included in `pending.actions` when offered, with `sessionScopeSummary` displaying that option's `name` and `sessionScopeRules: [option.name]`)
+    - `accept_session` → `allow_always` option (only included in `pending.actions` when offered, with `sessionScopeSummary` displaying that option's `name` and `sessionScopeRules: [option.name]`). Podium labels this **Allow and remember** and shows the agent-supplied scope. The agent decides how long this permission lasts.
     - `decline` → `reject_once` (or `reject_always` fallback)
     - `cancel` → always offered; replies `{ outcome: { outcome: "cancelled" } }` AND sets `runtime.interruptRequested = true` AND sends `session/cancel` to abort the turn cleanly.
   - `respondInteraction`:
