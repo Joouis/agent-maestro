@@ -54,11 +54,20 @@ import {
   type ApiKeyState,
   type ApiKeys,
   SessionTokenStore,
+  checkAdminRequest,
   createAdminAuthMiddleware,
   createAnthropicAuthMiddleware,
   createGeminiAuthMiddleware,
   createOpenAIAuthMiddleware,
+  readSessionCookie,
 } from "./middleware/authMiddleware";
+import {
+  getIncomingRemoteAddress,
+  hasProxyForwardingHeader,
+  isDirectLocalRequest,
+  isLoopbackRemoteAddress,
+  isStrictLoopbackHostHeader,
+} from "./middleware/localRequest";
 import {
   createCorsMiddleware,
   createOriginGuardMiddleware,
@@ -91,13 +100,6 @@ const AUTH_EXEMPT_V1_PATHS = [
 
 const HOOK_MAX_BODY_BYTES = 512 * 1024;
 const DEFAULT_AWAY_DISCONNECT_GRACE_MS = 15_000;
-const LOOPBACK_REMOTE_ADDRESSES = new Set([
-  "127.0.0.1",
-  "::1",
-  "::ffff:127.0.0.1",
-]);
-const STRICT_LOOPBACK_HOST_PATTERN =
-  /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 
 export interface ProxyServerOptions {
   /** Override the SessionHub instance (useful in tests). */
@@ -137,51 +139,6 @@ export interface ProxyServerOptions {
   podiumSseKeepAliveMs?: number;
   /** Override write-drain stall timeout for Podium SSE streams (useful in tests). */
   podiumSseStallTimeoutMs?: number;
-}
-
-function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
-  if (!remoteAddress) {
-    return false;
-  }
-  return LOOPBACK_REMOTE_ADDRESSES.has(remoteAddress.trim().toLowerCase());
-}
-
-function hasProxyForwardingHeader(headers: Headers): boolean {
-  for (const [name] of headers.entries()) {
-    const lower = name.toLowerCase();
-    if (
-      lower.startsWith("x-forwarded-") ||
-      lower === "forwarded" ||
-      lower === "via"
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isStrictLoopbackHostHeader(host: string | undefined): boolean {
-  if (!host) {
-    return false;
-  }
-  const trimmed = host.trim();
-  if (!STRICT_LOOPBACK_HOST_PATTERN.test(trimmed)) {
-    return false;
-  }
-  const colonIdx = trimmed.lastIndexOf(":");
-  if (colonIdx !== -1 && !(trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-    const portNum = Number(trimmed.slice(colonIdx + 1));
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function getIncomingRemoteAddress(c: Context): string | undefined {
-  const env = c.env as
-    { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
-  return env?.incoming?.socket?.remoteAddress;
 }
 
 function shouldBypassCompression(c: Context): boolean {
@@ -263,7 +220,7 @@ export class ProxyServer {
   private readonly serverInstanceId = randomUUID();
   private readonly endpointManager: EndpointManager;
   private readonly notificationManager: NotificationManager;
-  private readonly clientSseClosers = new Set<() => void>();
+  private readonly clientSseClosers = new Map<() => void, string | undefined>();
   private sessionHub: SessionHub;
   private readonly connector: CopilotConnector;
   private offClientCountChange?: () => void;
@@ -385,7 +342,7 @@ export class ProxyServer {
       async (c, next) => {
         if (
           this.stopping ||
-          !this.directLocal(c) ||
+          !isDirectLocalRequest(c) ||
           c.req.header("origin") !== undefined
         ) {
           return c.json({ message: "Local connector only" }, 403);
@@ -464,7 +421,7 @@ export class ProxyServer {
       const action = c.req.param("action");
       const origin = c.req.header("origin");
       if (
-        !this.directLocal(c) ||
+        !isDirectLocalRequest(c) ||
         this.stopping ||
         !origin ||
         origin !== new URL(c.req.url).origin
@@ -567,14 +524,6 @@ export class ProxyServer {
     );
   }
 
-  private directLocal(c: Context) {
-    return (
-      isLoopbackRemoteAddress(getIncomingRemoteAddress(c)) &&
-      isStrictLoopbackHostHeader(c.req.header("host")) &&
-      !hasProxyForwardingHeader(c.req.raw.headers) &&
-      c.req.header("x-am-peer-hop") === undefined
-    );
-  }
   private createClaudeHookGuardMiddleware(): (
     c: Context,
     next: Next,
@@ -692,35 +641,45 @@ export class ProxyServer {
     }
     if (
       this.apiKeys.admin.status !== "unset" ||
-      this.apiKeys.llm.status !== "unset"
+      this.apiKeys.llm.status === "locked"
     ) {
       return false;
     }
-    // Keyless mode allows federation ONLY on strictly local loopback connections
-    // with no proxy forwarding headers (same boundary as Claude hook guard).
-    return (
-      isLoopbackRemoteAddress(getIncomingRemoteAddress(c)) &&
-      !hasProxyForwardingHeader(c.req.raw.headers) &&
-      isStrictLoopbackHostHeader(c.req.header("host"))
-    );
+    return isDirectLocalRequest(c);
   }
 
-  private registerClientSseCloser(close: () => void): () => void {
-    this.clientSseClosers.add(close);
+  private registerClientSseCloser(
+    c: Context,
+    close: () => void,
+  ): (() => void) | undefined {
+    // Session lookup and peer setup may have awaited a key rotation or logout.
+    if (!checkAdminRequest(c, this.apiKeys, this.sessionStore).ok) {
+      return;
+    }
+    // Logout closes streams carrying this browser cookie. Header-only clients
+    // have no browser session and are disconnected when Admin keys change.
+    const token =
+      this.apiKeys.admin.status === "set"
+        ? readSessionCookie((name) => c.req.header(name))
+        : undefined;
+    this.clientSseClosers.set(close, token);
     return () => {
       this.clientSseClosers.delete(close);
     };
   }
 
-  private closeAllClientSseStreams(): void {
-    for (const close of Array.from(this.clientSseClosers)) {
+  private closeClientSseStreams(token?: string): void {
+    for (const [close, owner] of this.clientSseClosers) {
+      if (token !== undefined && owner !== token) {
+        continue;
+      }
+      this.clientSseClosers.delete(close);
       try {
         close();
       } catch {
         // Ignore SSE teardown errors.
       }
     }
-    this.clientSseClosers.clear();
   }
 
   getEndpointManager(): EndpointManager {
@@ -1248,6 +1207,7 @@ export class ProxyServer {
     registerAuthRoutes(routes, {
       getApiKeys: () => this.apiKeys,
       sessionStore: this.sessionStore,
+      onLogout: (token) => this.closeClientSseStreams(token),
     });
     registerPodiumRoutes(routes, {
       getHub: () => this.sessionHub,
@@ -1257,7 +1217,8 @@ export class ProxyServer {
       canUseExternalReplies: (c) =>
         this.checkFederationAccess(c) &&
         (!c.req.header("x-am-peer-hop") || this.apiKeys.admin.status === "set"),
-      registerClientSseCloser: (close) => this.registerClientSseCloser(close),
+      registerClientSseCloser: (c, close) =>
+        this.registerClientSseCloser(c, close),
       keepAliveMs: this.podiumSseKeepAliveMs,
       sseStallTimeoutMs: this.podiumSseStallTimeoutMs,
       getWorkspaceFolders: () => this.getOpenLocalWorkspaceFolders(),
@@ -1486,7 +1447,7 @@ export class ProxyServer {
     // Stop port monitoring if active
     this.stopPortMonitoring();
     this.notificationManager.stop();
-    this.closeAllClientSseStreams();
+    this.closeClientSseStreams();
     this.endpointManager.stop();
     this.connector.reset();
     this.sessionHub.dispose();
@@ -1661,7 +1622,7 @@ export class ProxyServer {
       }
     }
     if (shouldCloseSse) {
-      this.closeAllClientSseStreams();
+      this.closeClientSseStreams();
     }
     const hadPushResponderBefore =
       this.notificationManager.hasActiveApprovalPushSubscriber();
@@ -1771,12 +1732,12 @@ export class ProxyServer {
 
   warnIfWildcardWithoutKeys(): void {
     const { llm, admin } = this.apiKeys;
-    if (llm.status !== "unset" || admin.status !== "unset") {
+    if (llm.status !== "unset" && admin.status !== "unset") {
       return;
     }
     if (readConfiguration().proxyServerCorsOrigins.includes("*")) {
       logger.warn(
-        `agent-maestro.proxyServerCorsOrigins allows any origin ("*") but no API key is set: any web page can call this server. Set an Admin API Key or list specific origins.`,
+        `agent-maestro.proxyServerCorsOrigins allows any origin ("*"). List specific trusted origins. Cross-origin requests still require credentials.`,
       );
     }
   }

@@ -274,7 +274,7 @@ The current [events route](../src/server/routes/podiumRoutes.ts) supports option
    - Browser `EventSource` cannot attach `Authorization` headers.
    - Maintain an in-memory `SessionTokenStore` (`Map<token, { expiresAt }>` using 32-byte `crypto.randomBytes`, 24h sliding TTL, cleared immediately whenever the Admin API Key changes or is cleared).
    - `readAdminCredentials` checks `Authorization: Bearer`, `x-api-key`, and the `am_session` cookie (the cookie is accepted only when `apiKeys.admin.status === "set"`).
-   - Existing keyless policy stays intact: when **no keys are configured**, local and Private Dev Tunnel (AAD-gated) users access `/podium` directly without a second login; the UI displays a dismissible banner reminding users to set an Admin API Key before using a Public Dev Tunnel. When only LLM Key is set, `/api/v1/*` continues returning `403`.
+   - Only direct local clients can use the keyless policy. Remote clients must authenticate to AM even if the tunnel has its own login. See [current access rules](../README.md#access-and-authentication).
 3. **Bypass `compress()` on SSE responses:**
    - `ProxyServer.ts` applies `compress()` globally, which buffers small SSE frames.
    - Apply `compress()` conditionally so requests with `Accept: text/event-stream` or `?stream=1` (and `/api/v1/events`) skip compression.

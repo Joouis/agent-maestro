@@ -3,6 +3,7 @@ import type { Context, Next } from "hono";
 
 import { constantTimeEqual } from "../../utils/crypto";
 import { logger } from "../../utils/logger";
+import { isDirectLocalRequest } from "./localRequest";
 
 export const SESSION_COOKIE_NAME = "am_session";
 export const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -146,12 +147,18 @@ function rejectCredentials(provided: (string | undefined)[]): AccessResult {
 export function checkLlmAccess(
   keys: ApiKeys,
   provided: (string | undefined)[],
+  directLocal = false,
 ): AccessResult {
   if (keys.llm.status === "locked" || keys.admin.status === "locked") {
     return { ok: false, status: 503, reason: "locked" };
   }
-  if (keys.llm.status === "unset" && keys.admin.status === "unset") {
-    return ALLOW;
+  if (keys.llm.status === "unset") {
+    if (directLocal) {
+      return ALLOW;
+    }
+    if (keys.admin.status === "unset") {
+      return { ok: false, status: 403, reason: "forbidden" };
+    }
   }
   if (matches(provided, keys.llm) || matches(provided, keys.admin)) {
     return ALLOW;
@@ -161,13 +168,13 @@ export function checkLlmAccess(
 
 /**
  * Control routes (`/api/v1/*`, `/openapi.json`) accept only the Admin key.
- * A configured LLM key without an Admin key signals remote exposure, so
- * control routes are refused rather than left open.
+ * Without an Admin key, only direct local callers have control access.
  */
 export function checkAdminAccess(
   keys: ApiKeys,
   provided: (string | undefined)[],
   hasValidSessionCookie = false,
+  directLocal = false,
 ): AccessResult {
   if (keys.admin.status === "locked") {
     return { ok: false, status: 503, reason: "locked" };
@@ -181,7 +188,7 @@ export function checkAdminAccess(
   if (keys.llm.status === "locked") {
     return { ok: false, status: 503, reason: "locked" };
   }
-  if (keys.llm.status === "set") {
+  if (!directLocal) {
     return { ok: false, status: 403, reason: "forbidden" };
   }
   return ALLOW;
@@ -208,6 +215,8 @@ export function readSessionCookie(header: HeaderReader): string | undefined {
 
 const LOCKED_MESSAGE =
   "API key could not be loaded from secret storage. Set the key again in VS Code to restore access.";
+const REMOTE_LLM_MESSAGE =
+  "Remote model access requires an API key. Set an LLM API Key in VS Code on the host.";
 const FORBIDDEN_MESSAGE =
   "This route requires an Admin API Key. Run 'Agent Maestro: Set Admin API Key' in VS Code.";
 
@@ -227,6 +236,7 @@ function createLlmAuthMiddleware(
     const result = checkLlmAccess(
       getKeys(),
       readCredentials((name) => c.req.header(name)),
+      isDirectLocalRequest(c),
     );
     if (result.ok) {
       return next();
@@ -246,7 +256,9 @@ export function createAnthropicAuthMiddleware(getKeys: () => ApiKeys) {
       error:
         result.status === 503
           ? { type: "api_error", message: LOCKED_MESSAGE }
-          : { type: "authentication_error", message: "Invalid API key" },
+          : result.status === 403
+            ? { type: "permission_error", message: REMOTE_LLM_MESSAGE }
+            : { type: "authentication_error", message: "Invalid API key" },
     }),
     getKeys,
   );
@@ -265,11 +277,17 @@ export function createOpenAIAuthMiddleware(getKeys: () => ApiKeys) {
               type: "server_error",
               code: "api_key_unavailable",
             }
-          : {
-              message: "Incorrect API key provided",
-              type: "invalid_request_error",
-              code: "invalid_api_key",
-            },
+          : result.status === 403
+            ? {
+                message: REMOTE_LLM_MESSAGE,
+                type: "invalid_request_error",
+                code: "permission_denied",
+              }
+            : {
+                message: "Incorrect API key provided",
+                type: "invalid_request_error",
+                code: "invalid_api_key",
+              },
     }),
     getKeys,
   );
@@ -284,17 +302,23 @@ export function createGeminiAuthMiddleware(getKeys: () => ApiKeys) {
       error:
         result.status === 503
           ? { code: 503, message: LOCKED_MESSAGE, status: "UNAVAILABLE" }
-          : {
-              code: 401,
-              message: "API key not valid. Please pass a valid API key.",
-              status: "UNAUTHENTICATED",
-            },
+          : result.status === 403
+            ? {
+                code: 403,
+                message: REMOTE_LLM_MESSAGE,
+                status: "PERMISSION_DENIED",
+              }
+            : {
+                code: 401,
+                message: "API key not valid. Please pass a valid API key.",
+                status: "UNAUTHENTICATED",
+              },
     }),
     getKeys,
   );
 }
 
-function adminAccessMessage(
+export function adminAccessMessage(
   result: Extract<AccessResult, { ok: false }>,
 ): string {
   switch (result.reason) {
@@ -307,6 +331,23 @@ function adminAccessMessage(
   }
 }
 
+export function checkAdminRequest(
+  c: Context,
+  keys: ApiKeys,
+  sessionStore?: SessionTokenStore,
+): AccessResult {
+  const header: HeaderReader = (name) => c.req.header(name);
+  const signedIn =
+    keys.admin.status === "set" &&
+    sessionStore?.validate(readSessionCookie(header));
+  return checkAdminAccess(
+    keys,
+    readAdminCredentials(header),
+    signedIn,
+    isDirectLocalRequest(c),
+  );
+}
+
 /** Validates the Admin key or browser session cookie on `/api/v1/*` and `/openapi.json`. */
 export function createAdminAuthMiddleware(
   getKeys: () => ApiKeys,
@@ -317,19 +358,7 @@ export function createAdminAuthMiddleware(
     if (exemptPaths.includes(c.req.path)) {
       return next();
     }
-    const headerReader: HeaderReader = (name) => c.req.header(name);
-    const keys = getKeys();
-    const sessionToken = readSessionCookie(headerReader);
-    const hasValidSession =
-      keys.admin.status === "set" &&
-      sessionStore !== undefined &&
-      sessionStore.validate(sessionToken);
-
-    const result = checkAdminAccess(
-      keys,
-      readAdminCredentials(headerReader),
-      hasValidSession,
-    );
+    const result = checkAdminRequest(c, getKeys(), sessionStore);
     if (result.ok) {
       return next();
     }

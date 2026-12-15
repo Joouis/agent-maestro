@@ -18,6 +18,7 @@ import {
   NotificationManager,
   NotificationOperationError,
   type PodiumPushPayload,
+  isBackgroundDeliveryEligible,
   isSafePodiumSessionId,
 } from "../../server/notifications/notificationManager";
 import {
@@ -971,6 +972,20 @@ suite("NotificationManager & Podium Notifications API", () => {
     );
   });
 
+  test("local notification eligibility is independent of an LLM-only credential", () => {
+    const admin = { status: "unset" } as const;
+    assert.ok(
+      isBackgroundDeliveryEligible({
+        admin,
+        llm: { status: "set", value: "model-only" },
+      }),
+    );
+    assert.strictEqual(
+      isBackgroundDeliveryEligible({ admin, llm: { status: "locked" } }),
+      false,
+    );
+  });
+
   test("persists Admin key transitions even while LLM key is set so K1->unset->K1 never reauthorizes old devices", async () => {
     const secrets = createMockSecretStorage();
     const ctx = createMockContext(tmpDir, secrets);
@@ -1262,22 +1277,14 @@ suite("NotificationManager & Podium Notifications API", () => {
     const app = (proxy as unknown as { app: OpenAPIHono }).app;
 
     try {
-      // 1. Keyless non-loopback (trusted Dev Tunnel Host header) -> GET /config degraded, POST /vapid-key 403
+      // 1. Remote Podium must sign in before accessing notification endpoints.
       const remoteCfgRes = await app.request("/api/v1/notifications/config", {
         headers: {
           Host: "demo-34099.usw2.devtunnels.ms",
           "X-Forwarded-Proto": "https",
         },
       });
-      assert.strictEqual(remoteCfgRes.status, 200);
-      const remoteCfg = (await remoteCfgRes.json()) as {
-        notificationsAllowed: boolean;
-        notificationsReason?: string;
-        subscriptions: unknown[];
-      };
-      assert.strictEqual(remoteCfg.notificationsAllowed, false);
-      assert.strictEqual(remoteCfg.notificationsReason, "admin_key_required");
-      assert.deepStrictEqual(remoteCfg.subscriptions, []);
+      assert.strictEqual(remoteCfgRes.status, 403);
 
       const remoteVapidRes = await app.request(
         "/api/v1/notifications/vapid-key",
@@ -1291,30 +1298,23 @@ suite("NotificationManager & Podium Notifications API", () => {
         },
       );
       assert.strictEqual(remoteVapidRes.status, 403);
-      const remoteVapidBody = (await remoteVapidRes.json()) as {
-        code: string;
-      };
-      assert.strictEqual(
-        remoteVapidBody.code,
-        "notifications_admin_key_required",
-      );
-
-      // 2. X-AM-Peer-Hop: 1 -> 400 on notification endpoints
-      const peerHopRes = await app.request("/api/v1/notifications/config", {
-        headers: {
-          Host: "127.0.0.1:34099",
-          "X-AM-Peer-Hop": "1",
-        },
-      });
-      assert.strictEqual(peerHopRes.status, 400);
-
-      // 3. Configure Admin API Key & perform full authenticated CRUD + encrypted POST /test
+      // Configure Admin before checking the peer-hop restriction and notification operations.
       (
         proxy as unknown as { updateApiKeys: (keys: ApiKeys) => void }
       ).updateApiKeys({
         admin: { status: "set", value: "admin-key-0123456789" },
         llm: { status: "unset" },
       });
+      // 2. X-AM-Peer-Hop: 1 -> 400 on notification endpoints
+      const peerHopRes = await app.request("/api/v1/notifications/config", {
+        headers: {
+          Host: "127.0.0.1:34099",
+          Authorization: "Bearer admin-key-0123456789",
+          "X-AM-Peer-Hop": "1",
+        },
+      });
+      assert.strictEqual(peerHopRes.status, 400);
+
       const authHeaders = {
         Host: "127.0.0.1:34099",
         Origin: "http://127.0.0.1:34099",

@@ -330,20 +330,12 @@ export function computePushTopic(
   return `${prefix}_${digest}`;
 }
 
-/**
- * Matches `checkAdminAccess` (`authMiddleware.ts:167-188`):
- * - `admin === "set"` -> eligible (even if `llm` is locked)
- * - `admin === "unset" && llm === "unset"` -> eligible (keyless local)
- * - otherwise (`admin === "locked"` or `llm` set/locked without `admin`) -> ineligible
- */
+// Local push enrollment follows the control policy independently of model credentials.
 export function isBackgroundDeliveryEligible(keys: ApiKeys): boolean {
-  if (keys.admin.status === "set") {
-    return true;
-  }
-  if (keys.admin.status === "unset" && keys.llm.status === "unset") {
-    return true;
-  }
-  return false;
+  return (
+    keys.admin.status === "set" ||
+    (keys.admin.status === "unset" && keys.llm.status !== "locked")
+  );
 }
 
 function parseJsonSafe(raw: string): unknown {

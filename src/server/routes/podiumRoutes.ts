@@ -166,7 +166,10 @@ export interface PodiumRoutesOptions {
   checkFederationAccess?: (c: Context) => boolean;
   canUseExternalReplies?: (c: Context) => boolean;
   /** Registers an active SSE stream closer so ProxyServer can close streams on API key changes. */
-  registerClientSseCloser?: (close: () => void) => () => void;
+  registerClientSseCloser?: (
+    c: Context,
+    close: () => void,
+  ) => (() => void) | undefined;
   keepAliveMs?: number;
   /** Optional no-progress write stall timeout override (ms) for deterministic tests. */
   sseStallTimeoutMs?: number;
@@ -2709,7 +2712,10 @@ export function registerPodiumRoutes(
 
       try {
         activeSseTrackers.add(tracker);
-        unregisterClientCloser = registerClientSseCloser?.(done);
+        unregisterClientCloser = registerClientSseCloser?.(c, done);
+        if (registerClientSseCloser && !unregisterClientCloser) {
+          return;
+        }
         offDispose = hub.onDispose(done);
         sseStream.onAbort(done);
         // Bind Node ServerResponse `close` (never `incoming.close`, which fires
@@ -3088,7 +3094,10 @@ export function registerPodiumRoutes(
 
         try {
           activeSseTrackers.add(tracker);
-          unregisterClientCloser = registerClientSseCloser?.(done);
+          unregisterClientCloser = registerClientSseCloser?.(c, done);
+          if (registerClientSseCloser && !unregisterClientCloser) {
+            return;
+          }
           offDispose = hub.onDispose(done);
           sseStream.onAbort(done);
           outgoing?.once?.("close", done);
@@ -3422,7 +3431,10 @@ export function registerPodiumRoutes(
 
       try {
         activeSseTrackers.add(tracker);
-        unregisterClientCloser = registerClientSseCloser?.(done);
+        unregisterClientCloser = registerClientSseCloser?.(c, done);
+        if (registerClientSseCloser && !unregisterClientCloser) {
+          return;
+        }
         // Drop buffered `kind: "event"` items up to `seqCutoff` that sit BEFORE
         // the first buffered `reset` (post-reset events use a new sequence space
         // starting at 1 and must not be pruned against pre-reset cursors).

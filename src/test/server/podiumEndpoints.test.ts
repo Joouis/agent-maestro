@@ -608,62 +608,78 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       await proxy.stop();
     });
 
-    test("keyless primary accessed via Private Dev Tunnel degrades GET /sessions & /endpoints cleanly while rejecting POST /endpoints with 403 federation_admin_key_required", async () => {
+    test("a forwarded Podium requires Admin login before discovery, events or New Chat", async () => {
       const fake = createFakeContext("node-keyless-tunnel");
       const proxy = new ProxyServer(23333, fake.context, {
         webDistDir: webDir,
         sessionHub: new SessionHub([], { idleGraceMs: 0 }),
       });
       const app = (proxy as unknown as { app: OpenAPIHono }).app;
-
-      const tunnelHeaders = {
-        Host: "abc-23333.usw2.devtunnels.ms",
-        "X-Forwarded-Proto": "https",
-        "X-Forwarded-Host": "abc-23333.usw2.devtunnels.ms",
-      };
-
-      const sessionsRes = await app.request(
-        "https://abc-23333.usw2.devtunnels.ms/api/v1/sessions",
-        {
-          headers: tunnelHeaders,
-        },
-      );
-      assert.strictEqual(sessionsRes.status, 200);
-
-      const endpointsRes = await app.request(
-        "https://abc-23333.usw2.devtunnels.ms/api/v1/endpoints",
-        {
-          headers: tunnelHeaders,
-        },
-      );
-      assert.strictEqual(endpointsRes.status, 200);
-      const endpointsBody = (await endpointsRes.json()) as {
-        federationAllowed: boolean;
-        federationReason?: string;
-        endpoints: unknown[];
-      };
-      assert.strictEqual(endpointsBody.federationAllowed, false);
-      assert.strictEqual(endpointsBody.federationReason, "admin_key_required");
-      assert.deepStrictEqual(endpointsBody.endpoints, []);
-
-      const postRes = await app.request(
-        "https://abc-23333.usw2.devtunnels.ms/api/v1/endpoints",
-        {
-          method: "POST",
-          headers: { ...tunnelHeaders, "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: "Peer",
-            baseUrl: "http://127.0.0.1:33334",
-          }),
-        },
-      );
-      assert.strictEqual(postRes.status, 403);
-      assert.strictEqual(
-        ((await postRes.json()) as { code?: string }).code,
-        "federation_admin_key_required",
-      );
-
-      await proxy.stop();
+      const base = "http://localhost:23333";
+      const host = "abc-23333.usw2.devtunnels.ms";
+      const local = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+      const request = (route: string, body?: object, cookie?: string) =>
+        app.request(
+          base + route,
+          {
+            headers: {
+              Host: "localhost:23333",
+              "X-Forwarded-Proto": "https",
+              "X-Forwarded-Host": host,
+              ...(body ? { "Content-Type": "application/json" } : {}),
+              ...(cookie ? { Cookie: cookie } : {}),
+            },
+            ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+          },
+          local,
+        );
+      try {
+        assert.deepStrictEqual(
+          await (await request("/api/v1/auth/status")).json(),
+          {
+            authRequired: true,
+            authenticated: false,
+            adminKeyConfigured: false,
+          },
+        );
+        for (const route of [
+          "/api/v1/sessions",
+          "/api/v1/endpoints",
+          "/api/v1/events",
+          "/api/v1/info",
+          "/openapi.json",
+        ]) {
+          assert.strictEqual((await request(route)).status, 403, route);
+        }
+        for (const route of [
+          "/api/v1/sessions",
+          "/api/v1/endpoints",
+          "/api/v1/sessions/codex:demo/messages",
+        ]) {
+          assert.strictEqual((await request(route, {})).status, 403, route);
+        }
+        const apiKey = "fixture-only-admin-key";
+        assert.strictEqual(
+          (await request("/api/v1/auth/session", { apiKey })).status,
+          403,
+        );
+        proxy.setAdminApiKey(apiKey);
+        assert.strictEqual((await request("/api/v1/sessions")).status, 401);
+        const login = await request("/api/v1/auth/session", { apiKey });
+        const cookie = login.headers.get("set-cookie")?.split(";")[0];
+        assert.ok(cookie);
+        assert.strictEqual(
+          (await request("/api/v1/sessions", undefined, cookie)).status,
+          200,
+        );
+        proxy.setAdminApiKey(null);
+        assert.strictEqual(
+          (await request("/api/v1/sessions", undefined, cookie)).status,
+          403,
+        );
+      } finally {
+        await proxy.stop();
+      }
     });
   });
 

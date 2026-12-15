@@ -74,7 +74,11 @@ describe("EndpointsModal", () => {
     expect((rootDiv as HTMLElement & { inert?: boolean }).inert).toBe(true);
     expect(screen.getByText("MacBook Pro")).toBeTruthy();
     // Keyless tip appears when localNode.authRequired is false
-    expect(screen.getByText(/set a local Admin API Key/i)).toBeTruthy();
+    expect(
+      screen.getByText(
+        /Set an Admin API Key in VS Code to access Podium remotely/i,
+      ),
+    ).toBeTruthy();
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);

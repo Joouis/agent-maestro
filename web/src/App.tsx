@@ -191,7 +191,10 @@ function mergeSessionList(
 
 export function App() {
   const { theme, resolvedTheme, cycleTheme } = useTheme();
-  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authStatus, setAuthStatus] = useState<
+    AuthStatus | "unavailable" | null
+  >(null);
+  const authEpoch = useRef(0);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [agentsByEndpoint, setAgentsByEndpoint] = useState<
     Record<string, AgentInfo[]>
@@ -363,26 +366,41 @@ export function App() {
     setPodiumSettings(incoming);
   }, []);
 
-  const checkAuth = useCallback(async () => {
+  const authRetry = useRef<number | undefined>(undefined);
+  const checkAuth = useCallback(async function refreshAuth(
+    reconnecting = false,
+  ) {
+    window.clearTimeout(authRetry.current);
+    const epoch = ++authEpoch.current;
     try {
       const status = await fetchAuthStatus();
-      setAuthStatus(status);
-    } catch {
-      setAuthStatus({
-        authRequired: false,
-        authenticated: false,
-        adminKeyConfigured: false,
-      });
+      if (authEpoch.current === epoch) setAuthStatus(status);
+    } catch (error) {
+      if (authEpoch.current !== epoch) return;
+      // Only a previously verified view reconnects. Preserve its unsent work
+      // through a transport or gateway outage. Auth and key-store errors lock it.
+      if (
+        reconnecting &&
+        (error instanceof TypeError ||
+          (error instanceof ApiError &&
+            (error.status === 502 || error.status === 504)))
+      )
+        return;
+      setAuthStatus("unavailable");
+      authRetry.current = window.setTimeout(refreshAuth, 5000);
     }
   }, []);
 
   useEffect(() => {
     void checkAuth();
+    return () => {
+      authEpoch.current++;
+      window.clearTimeout(authRetry.current);
+    };
   }, [checkAuth]);
 
-  const isAuthorized = Boolean(
-    authStatus && (!authStatus.authRequired || authStatus.authenticated),
-  );
+  const isAuthorized =
+    authStatus !== "unavailable" && authStatus?.authenticated === true;
 
   const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
   selectedSessionIdRef.current = selectedSessionId;
@@ -1105,7 +1123,7 @@ export function App() {
         source?.close();
         source = null;
         reconnectTimer = window.setTimeout(() => {
-          void checkAuth();
+          void checkAuth(true);
           connect();
         }, 2500);
       };
@@ -3006,10 +3024,14 @@ export function App() {
   if (!isAuthorized) {
     return (
       <LoginScreen
-        adminKeyConfigured={authStatus.adminKeyConfigured}
+        adminKeyConfigured={
+          authStatus === "unavailable"
+            ? undefined
+            : authStatus.adminKeyConfigured
+        }
         theme={theme}
         onCycleTheme={cycleTheme}
-        onAuthenticated={() => {
+        onCheckAccess={() => {
           void checkAuth();
         }}
       />
@@ -3033,9 +3055,8 @@ export function App() {
           <div className="flex items-center gap-2">
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
             <span>
-              No Admin API Key is set. Fine for localhost or a Private Dev
-              Tunnel — set an Admin API Key in VS Code before exposing a Public
-              Dev Tunnel.
+              Local access only. Set an Admin API Key in VS Code to use Podium
+              from another device.
             </span>
           </div>
           <button

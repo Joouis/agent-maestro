@@ -583,8 +583,9 @@ export function EndpointsModal({
             >
               <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                Tip: set a local Admin API Key in VS Code before exposing or
-                port-forwarding this Podium over a tunnel or SSH.
+                Set an Admin API Key in VS Code to access Podium remotely. For
+                transparent TCP forwarding, protect both control and model
+                requests by setting both keys.
               </span>
             </div>
           )}

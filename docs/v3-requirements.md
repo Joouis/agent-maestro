@@ -1,6 +1,6 @@
 # Agent Maestro v3 Requirements
 
-> **Scope as of 2026-12-14.** The [Podium guide](../README.md#podium-remote-companion-ui) describes the current checkout. The [design records](README.md#design-records) distinguish implemented features from proposals.
+> **Scope as of 2026-12-15.** The [Podium guide](../README.md#podium-remote-companion-ui) describes the current checkout. The [design records](README.md#design-records) distinguish implemented features from proposals.
 > Branch `v3` follows PR #292, which removed legacy extension orchestration and the MCP task server.
 
 ## Problem
@@ -35,8 +35,8 @@ Agent Maestro (AM) serves one self-hosted web UI at `/podium` on its local serve
 3. **Environment Doctor**
    - Report installed agents, CLI versions, storage locations, capabilities and warnings.
 4. **Authentication and safety**
-   - **Incoming requests.** Follow [AM’s access policy](../README.md#access-and-authentication). A keyless primary accepts federation requests only from strict loopback callers. A browser can complete a private tunnel sign-in.
-   - **Outgoing peer connections.** The primary uses the destination’s Admin API Key when required. Current [pairing rules](2026-12-11-podium-multi-endpoint-design.md#34-mandatory-handshake-collapsed-pre-auth-error-oracle--unauthenticated-peer-consent) allow a keyless loopback destination or explicit consent for an exact non-loopback URL. The primary cannot complete an interactive tunnel login. The [external reply path](2026-12-14-podium-external-session-reply-design.md#local-trust-and-remote-access) requires an authenticated destination even for an existing keyless pairing.
+   - **Incoming requests.** Follow [AM’s access policy](../README.md#access-and-authentication). Remote control requires Admin authentication, including through private tunnels. The browser signs in to AM after any tunnel login.
+   - **Outgoing peer connections.** Updated hosts require their own Admin API Key for peer requests. For older hosts, the [pairing rules](2026-12-11-podium-multi-endpoint-design.md#34-mandatory-handshake-collapsed-pre-auth-error-oracle--unauthenticated-peer-consent) allow a keyless loopback destination or explicit consent for an exact non-loopback URL. The primary cannot complete an interactive tunnel login. The [external reply path](2026-12-14-podium-external-session-reply-design.md#local-trust-and-remote-access) requires an authenticated destination even for an existing keyless pairing.
    - Allow same-origin access on trusted hosts and explicitly configured origins. See [browser origins](../README.md#browser-origins).
    - No native C++ addons (`node-pty`, `sqlite3`, etc.) in the VS Code extension bundle.
 
@@ -78,6 +78,12 @@ The table summarizes what each phase delivered on `v3`. The [documentation index
 ## Podium session experience backlog
 
 Checked items are implemented on `v3`. Reading positions use the existing event stream and last for the lifetime of the browser tab. History paging was brought forward from P3 and preserves those positions.
+
+### Remote access and sign-in
+
+- [x] Require Admin authentication before remote access to history, live streams, New Chat, external replies and endpoint management. Apply the same policy on private tunnels and LAN connections. Retain driver eligibility checks after sign-in.
+- [x] Show **Agent Maestro: Set Admin API Key** on the login screen when setup is needed. Show the sign-in form when the host has an Admin key. Offer a retry if the status check fails.
+- [x] Keep local model clients working when an Admin key is added. Direct local requests require a model credential only when the LLM key is set, and local control requires sign-in only when the Admin key is set. Remote inference always requires a credential. See the [upgrade table](../README.md#access-and-authentication).
 
 ### P0 — Reading position
 

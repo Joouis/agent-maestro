@@ -57,7 +57,7 @@ export function registerLlmApiKeyCommands(
         // Re-read instead of forcing unset: if another window stored a new key
         // after this delete, that newer key must stay in effect.
         await proxy.refreshApiKey("llm");
-        const { llm, admin } = proxy.getApiKeys();
+        const { llm } = proxy.getApiKeys();
         if (llm.status === "locked") {
           vscode.window.showErrorMessage(
             "The LLM API key was deleted, but secure storage could not be read to confirm it. LLM routes return 503 until you set the key again.",
@@ -68,9 +68,7 @@ export function registerLlmApiKeyCommands(
           );
         } else {
           vscode.window.showInformationMessage(
-            admin.status === "unset"
-              ? "LLM API key has been cleared. LLM routes no longer require a key."
-              : "LLM API key has been cleared. LLM routes now accept only the Admin API Key.",
+            "LLM API key cleared. Direct local model requests no longer need a key. Remote requests still require authentication.",
           );
         }
         return;

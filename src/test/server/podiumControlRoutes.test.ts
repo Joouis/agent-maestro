@@ -22,6 +22,7 @@ import {
 import { ProxyServer } from "../../server/ProxyServer";
 import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
 import { createCorsMiddleware } from "../../server/middleware/originMiddleware";
+import { localRequest } from "./localRequest";
 
 const ADMIN = "admin-key-control-0123456789";
 
@@ -282,14 +283,17 @@ suite(
           local,
         );
       try {
-        assert.equal(
-          (await get({ "X-AM-Peer-Hop": "1" })).externalReplyToken,
-          undefined,
-        );
-        assert.equal(
-          (await get({ "X-Forwarded-For": "127.0.0.1" })).externalReplyToken,
-          undefined,
-        );
+        for (const [name, value] of [
+          ["X-AM-Peer-Hop", "1"],
+          ["X-Forwarded-For", "127.0.0.1"],
+        ]) {
+          const response = await app.request(
+            url + "?externalReply=1",
+            { headers: { host: "127.0.0.1:23333", [name]: value } },
+            local,
+          );
+          assert.strictEqual(response.status, 403);
+        }
         const token = (await get({})).externalReplyToken;
         assert.ok(token);
         const payload = {
@@ -817,7 +821,8 @@ suite(
 
       const ac = new AbortController();
       try {
-        const res = await app.request(
+        const res = await localRequest(
+          app,
           "http://localhost:23333/api/v1/sessions/codex%3Ademo/events?stream=1&afterSeq=0",
           { signal: ac.signal },
         );
@@ -911,7 +916,8 @@ suite(
       );
       const app = (proxy as unknown as { app: OpenAPIHono }).app;
       try {
-        const agentsRes = await app.request(
+        const agentsRes = await localRequest(
+          app,
           "http://localhost:23333/api/v1/agents",
         );
         assert.strictEqual(agentsRes.status, 200);
@@ -921,11 +927,13 @@ suite(
           ["codex", "claude", "copilot", "antigravity"],
         );
 
-        const agySessions = await app.request(
+        const agySessions = await localRequest(
+          app,
           "http://localhost:23333/api/v1/sessions?agentId=antigravity",
         );
         assert.strictEqual(agySessions.status, 200);
-        const cpSessions = await app.request(
+        const cpSessions = await localRequest(
+          app,
           "http://localhost:23333/api/v1/sessions?agentId=copilot",
         );
         assert.strictEqual(cpSessions.status, 200);
@@ -1253,7 +1261,7 @@ suite(
 
       try {
         // 1. Auth enforcement: missing auth -> 401; LLM key when admin key is set -> 401;
-        //    LLM-only server (no admin key) -> 403.
+        //    An LLM key alone cannot authorize remote New Chat.
         const unauthWs = await app.request(
           "http://localhost:23333/api/v1/podium/workspaces",
         );

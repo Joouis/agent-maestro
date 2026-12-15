@@ -33,6 +33,7 @@
 ### 3. Security & Remote Exposure Audit (Dev Tunnels / Public Access)
 
 - [ ] **Auth & Origin enforcement:**
+  - Verify direct local and forwarded access with neither, either and both keys. Confirm a private Dev Tunnel without AM Admin setup shows instructions before loading sessions. Check login, refresh, key rotation and logout. With only Admin set, test existing local model clients without changing their configurations. Confirm nonlocal model requests still require a credential.
   - Verify `/podium` sign-in cookie (`HttpOnly`, `SameSite`, `Secure` behind HTTPS Dev Tunnel), Admin API Key protection on all `/api/v1/*` endpoints, and rejection of cross-origin requests when not allowlisted.
   - Verify Claude `PermissionRequest` HTTP hook endpoint stays strictly loopback-only (`127.0.0.1`/`::1`, rejects `X-Forwarded-*` / `Forwarded` / `Via`, enforces secret header & body cap).
   - Verify path traversal / `nativeId` validation and workspace boundary checks (especially once **New Chat** adds `cwd` selection).

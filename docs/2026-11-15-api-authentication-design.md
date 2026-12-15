@@ -1,6 +1,6 @@
 # API Authentication and Origin Policy, 2026-11-15
 
-> **Status:** Implemented; see [README access and authentication](../README.md#access-and-authentication). **v3 removed the MCP server**, so every MCP section below (MCP Server, `mcpServerCorsOrigins`, restart-on-key-change, and the fastmcp upgrade TODO) no longer applies. The proxy authentication, Admin API Key, and origin policy remain current. Baseline: `fe46d2a` (v2.16.0). Dependency behavior verified against the locked versions `hono@4.8.9`, `@hono/zod-openapi@1.0.2`, `fastmcp@3.5.0`, `mcp-proxy@5.1.1`.
+> **Historical v2 design.** The [current v3 access rules](../README.md#access-and-authentication) supersede this document’s key matrix, remote access and source assumptions. v3 removed the MCP server. Baseline: `fe46d2a` (v2.16.0). Dependency behavior verified against the locked versions `hono@4.8.9`, `@hono/zod-openapi@1.0.2`, `fastmcp@3.5.0`, `mcp-proxy@5.1.1`.
 
 ## Problem
 

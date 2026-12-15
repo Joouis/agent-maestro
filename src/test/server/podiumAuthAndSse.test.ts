@@ -15,6 +15,7 @@ import type {
 import { ProxyServer, type ProxyServerOptions } from "../../server/ProxyServer";
 import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
 import { getEffectiveBrowserOrigin } from "../../server/middleware/originMiddleware";
+import { localRequest } from "./localRequest";
 
 const ADMIN = "admin-key-0123456789";
 const LLM = "llm-key-0123456789";
@@ -541,13 +542,80 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     assert.strictEqual(lanHealth.status, 200);
   });
 
+  test("logout closes only streams for the signed-out browser session", async () => {
+    const { hub } = createTestHub();
+    const { app, proxy } = createServer(webDir, hub);
+    proxy.setAdminApiKey(ADMIN);
+    const login = async (cookie?: string) =>
+      extractCookiePair(
+        (
+          await app.request("/api/v1/auth/session", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(cookie ? { cookie } : {}),
+            },
+            body: JSON.stringify({ apiKey: ADMIN }),
+          })
+        ).headers.get("set-cookie"),
+      );
+    const first = await login(),
+      second = await login();
+    const controller = new AbortController();
+    try {
+      for (const cookie of [first, first, second]) {
+        const stream = await app.request("/api/v1/events", {
+          headers: { cookie },
+          signal: controller.signal,
+        });
+        assert.strictEqual(stream.status, 200);
+      }
+      assert.strictEqual(hub.globalClientCount, 3);
+      // Another tab can still have a sign-in form open from before the first login.
+      const repeated = await login(first);
+      await app.request("/api/v1/auth/session", {
+        method: "DELETE",
+        headers: { cookie: repeated },
+      });
+      assert.strictEqual(hub.globalClientCount, 1);
+      proxy.setAdminApiKey(null);
+      assert.strictEqual(hub.globalClientCount, 0);
+    } finally {
+      controller.abort();
+      await proxy.stop();
+    }
+  });
+
+  test("a session lookup spanning Admin rotation cannot start an old stream", async () => {
+    const { hub } = createTestHub();
+    const { app, proxy } = createServer(webDir, hub);
+    proxy.setAdminApiKey(ADMIN);
+    const original = hub.getSession.bind(hub);
+    hub.getSession = async (id) => {
+      const session = await original(id);
+      proxy.setAdminApiKey("replacement-admin-test-key");
+      return session;
+    };
+    const ctrl = new AbortController();
+    try {
+      const res = await app.request(
+        "/api/v1/sessions/codex:demo/events?stream=1",
+        { headers: { "x-api-key": ADMIN }, signal: ctrl.signal },
+      );
+      assert.strictEqual((await res.body!.getReader().read()).done, true);
+    } finally {
+      ctrl.abort();
+      await proxy.stop();
+    }
+  });
+
   test("cookie session login, access, logout, and automatic invalidation on Admin Key change", async () => {
     const { hub } = createTestHub();
     const { proxy, app } = createServer(webDir, hub);
 
     // Keyless mode: authRequired=false, authenticated=true.
     const keylessStatus = await (
-      await app.request("/api/v1/auth/status")
+      await localRequest(app, "/api/v1/auth/status")
     ).json();
     assert.deepStrictEqual(keylessStatus, {
       authRequired: false,
@@ -555,8 +623,16 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       adminKeyConfigured: false,
     });
 
-    // LLM-only mode: /api/v1/sessions stays 403 and auth/session returns 403.
+    // An LLM key alone leaves direct local control open. An unknown caller still needs Admin.
     proxy.setLlmApiKey(LLM);
+    assert.strictEqual(
+      (await localRequest(app, "/api/v1/sessions")).status,
+      200,
+    );
+    assert.deepStrictEqual(
+      await (await localRequest(app, "/api/v1/auth/status")).json(),
+      { authRequired: false, authenticated: true, adminKeyConfigured: false },
+    );
     assert.strictEqual((await app.request("/api/v1/sessions")).status, 403);
     const llmOnlyLogin = await app.request("/api/v1/auth/session", {
       method: "POST",
@@ -809,7 +885,7 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     const { app } = createServer(webDir, hub);
     const url = "/api/v1/sessions/codex:demo/events?";
     const get = async (query: string) => {
-      const result = await app.request(url + query);
+      const result = await localRequest(app, url + query);
       assert.equal(result.status, 200);
       return (await result.json()) as UnifiedEvent[];
     };
@@ -848,7 +924,11 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
         "turnLimit=1&includeSeq=7&beforeSeq=9",
         "turnLimit=1&beforeSeq=5&afterSeq=1",
       ]) {
-        assert.equal((await app.request(url + invalid)).status, 400, invalid);
+        assert.equal(
+          (await localRequest(app, url + invalid)).status,
+          400,
+          invalid,
+        );
       }
     } finally {
       hub.dispose();
@@ -864,7 +944,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     ]);
     try {
       const { app } = createServer(webDir, hub);
-      const res = await app.request(
+      const res = await localRequest(
+        app,
         "/api/v1/sessions/codex:demo/events?turnLimit=1&includeSeq=42&anchorKey=tool%3Alost",
       );
       assert.equal(res.status, 200);
@@ -915,7 +996,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       }
       const { app } = createServer(webDir, hub);
       const ctrl = new AbortController();
-      const res = await app.request(
+      const res = await localRequest(
+        app,
         "/api/v1/sessions/codex:demo/events?stream=1&turnLimit=5",
         {
           signal: ctrl.signal,
@@ -982,7 +1064,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     const { app } = createServer(webDir, hub);
 
     const abortController = new AbortController();
-    const res = await app.request(
+    const res = await localRequest(
+      app,
       "/api/v1/sessions/codex:demo/events?stream=1",
       {
         headers: {
@@ -1105,7 +1188,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     const { app } = createServer(webDir, hub);
 
     const abortController = new AbortController();
-    const res = await app.request(
+    const res = await localRequest(
+      app,
       "/api/v1/sessions/codex:large/events?stream=1",
       {
         headers: { accept: "text/event-stream" },
@@ -1230,7 +1314,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       podiumSseStallTimeoutMs: 5_000,
     });
     const abortController = new AbortController();
-    const resPromise = app.request(
+    const resPromise = localRequest(
+      app,
       "/api/v1/sessions/codex:ordered/events?stream=1",
       {
         headers: { accept: "text/event-stream" },
@@ -1358,7 +1443,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     const { app: stallApp } = createServer(webDir, stallHub, {
       podiumSseStallTimeoutMs: 120,
     });
-    const stallRes = await stallApp.request(
+    const stallRes = await localRequest(
+      stallApp,
       "/api/v1/sessions/codex:stall/events?stream=1",
       { headers: { accept: "text/event-stream" } },
     );
@@ -1500,7 +1586,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       podiumSseStallTimeoutMs: 5_000,
     });
     const abortController = new AbortController();
-    const res = await app.request(
+    const res = await localRequest(
+      app,
       "/api/v1/sessions/codex:cold-big/events?stream=1",
       {
         headers: { accept: "text/event-stream" },
@@ -1659,7 +1746,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       podiumSseStallTimeoutMs: 5_000,
     });
     const resetAbort = new AbortController();
-    const resetRes = await resetApp.request(
+    const resetRes = await localRequest(
+      resetApp,
       "/api/v1/sessions/codex:cold-reset/events?stream=1&afterSeq=100",
       {
         headers: { accept: "text/event-stream" },

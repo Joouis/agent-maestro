@@ -6,17 +6,17 @@ import { THEME_META, type ThemePreference } from "../theme";
 import { BrandIcon } from "./BrandIcon";
 
 interface LoginScreenProps {
-  adminKeyConfigured: boolean;
+  adminKeyConfigured: boolean | undefined;
   theme: ThemePreference;
   onCycleTheme: () => void;
-  onAuthenticated: () => void;
+  onCheckAccess: () => void;
 }
 
 export function LoginScreen({
   adminKeyConfigured,
   theme,
   onCycleTheme,
-  onAuthenticated,
+  onCheckAccess,
 }: LoginScreenProps) {
   const [apiKey, setApiKey] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -37,7 +37,7 @@ export function LoginScreen({
     try {
       await loginWithAdminKey(trimmed);
       setApiKey("");
-      onAuthenticated();
+      onCheckAccess();
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
@@ -72,7 +72,9 @@ export function LoginScreen({
               Agent Maestro Podium
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Sign in with your Admin API Key
+              {adminKeyConfigured
+                ? "Sign in with your Admin API Key"
+                : "Connect to this host"}
             </p>
           </div>
         </div>
@@ -81,16 +83,31 @@ export function LoginScreen({
           <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
             <div className="mb-1 flex items-center gap-2 font-medium">
               <ShieldAlert className="h-4 w-4 shrink-0" />
-              Admin API Key required
+              {adminKeyConfigured === undefined
+                ? "Could not check access"
+                : "Admin API Key required"}
             </div>
             <p className="text-xs leading-relaxed opacity-90">
-              An LLM API Key is configured, so control routes are locked until
-              an Admin API Key is set. Run{" "}
-              <code className="rounded bg-amber-200/60 px-1 py-0.5 dark:bg-amber-900/60">
-                Agent Maestro: Set Admin API Key
-              </code>{" "}
-              in VS Code, then refresh this page.
+              {adminKeyConfigured === undefined ? (
+                "Check the connection and the host’s key storage. Podium will retry automatically."
+              ) : (
+                <>
+                  Run{" "}
+                  <code className="rounded bg-amber-200/60 px-1 py-0.5 dark:bg-amber-900/60">
+                    Agent Maestro: Set Admin API Key
+                  </code>{" "}
+                  in VS Code on the host computer, then try again. Private
+                  tunnels also require AM sign-in.
+                </>
+              )}
             </p>
+            <button
+              className="mt-3 min-h-10 rounded-lg bg-amber-900 px-4 text-sm font-medium text-white hover:bg-amber-800 dark:bg-amber-200 dark:text-amber-950"
+              type="button"
+              onClick={onCheckAccess}
+            >
+              Try again
+            </button>
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">

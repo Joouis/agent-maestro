@@ -62,7 +62,7 @@ Antigravity CLI reads its API key and base URL only from environment variables, 
 - **macOS:** a `com.agent-maestro.env` LaunchAgent, which macOS reports as a new login item, plus the shell files below.
 - **macOS and Linux shells:** an Agent Maestro section (between `# >>> agent-maestro >>>` markers) in shell files that already exist (`~/.bashrc`, the bash login file, `~/.profile`, zsh, nushell `env.nu`, PowerShell profiles), and `agent-maestro.fish` in an existing fish `conf.d`. Agent Maestro never creates shell profiles; if none exist, it shows lines to add yourself.
 
-Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. If only an Admin API Key is set, or the two keys are the same, it asks you to set a separate LLM API Key first. An existing `GEMINI_API_KEY` is replaced; the confirmation says so.
+Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. With only an Admin API Key, local agy keeps using a placeholder. If both keys are identical, choose a separate LLM API Key first. An existing `GEMINI_API_KEY` is replaced; the confirmation says so.
 
 Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation warns when a `.env` setting would be overridden. If you change the API server port, run the command again. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo. It removes the user-level variables only if Agent Maestro set them, and leaves `settings.json` unchanged. Restart VS Code and open terminals afterward, since running processes keep the old values.
 
@@ -148,7 +148,7 @@ The configurator warns about a workspace-root `.env` that can override user sett
 
 ## Podium (Remote Companion UI)
 
-Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port Forwarding / Dev Tunnels) to live-watch, start, and manage local **Codex**, **Claude Code**, **GitHub Copilot CLI** (`copilot --acp`), and **Antigravity CLI** (`agy acp --stdio`) sessions from a desktop or mobile browser. Set an **Admin API Key** before exposing a public Dev Tunnel; `/podium` uses an `HttpOnly` session cookie after sign-in.
+Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port Forwarding / Dev Tunnels) to live-watch, start, and manage local **Codex**, **Claude Code**, **GitHub Copilot CLI** (`copilot --acp`), and **Antigravity CLI** (`agy acp --stdio`) sessions from a desktop or mobile browser. Remote Podium requires an **Admin API Key**, even through a private Dev Tunnel. Run **Agent Maestro: Set Admin API Key** on the host and sign in on the phone. Podium uses an `HttpOnly` session cookie after sign-in.
 
 - **New Chat:** Click **New chat** in the sidebar to start a brand-new native session for any available agent with workspace picking, model, reasoning effort, and permission mode controls (defaulting to safe permission modes unless explicitly changed). When `agent-maestro.allowOutsideWorkspaceAccess` is `false` (default), New Chat folder browsing is confined to open local VS Code workspace folders, session creation allows open workspaces or exact eligible recent project directories, and remote `POST /api/v1/workspace/updateWorkspaceFolders` is gated. Starting a new headless Claude Code session also requires the target directory to be trusted in Claude Code's active profile (`.claude.json`) or open in a trusted VS Code workspace.
 - **Session list.** Podium hides Codex subagents by default. Ordinary forks and independent sessions with the same title remain separate.
@@ -189,19 +189,21 @@ To approve blocked permission prompts or `AskUserQuestion` dialogs from already-
 
 ## Access and Authentication
 
-Authentication is disabled by default. Two optional keys are stored in VS Code SecretStorage:
+Only direct loopback requests can use AM without credentials. Remote Podium requires the host’s Admin API Key before it loads history, subscribes to events, starts a new chat or sends a reply. A tunnel sign-in alone does not grant access to AM. VS Code SecretStorage holds two optional keys.
 
 - **Agent Maestro: Set LLM API Key** grants only the LLM routes. Choose **Generate a random key** (copied to the clipboard and not shown again), enter one manually, or clear it.
 - **Agent Maestro: Set Admin API Key** grants every route, including `/api/v1` (files, workspace, model discovery). Choose **Generate a random key** (copied to the clipboard and not shown again), enter one manually (at least 16 printable ASCII characters, no spaces), or clear it.
 
-Generated placeholder client keys do not configure the server keys. Use separate values; AM warns if both keys are identical.
+Generated placeholder client keys do not configure the server keys. Use separate values; AM warns if both keys are identical. The Antigravity and Grok Build configurators refuse to write a model credential that matches the Admin key.
 
-| Configured keys | LLM routes           | `/api/v1/*`, `/openapi.json` |
-| --------------- | -------------------- | ---------------------------- |
-| None            | Allowed              | Allowed                      |
-| LLM only        | LLM key or Admin key | Rejected (403)               |
-| Admin only      | Admin key            | Admin key                    |
-| Both            | LLM key or Admin key | Admin key                    |
+| Configured keys | Local model API  | Remote model API | Local Podium and control API | Remote Podium and control API |
+| --------------- | ---------------- | ---------------- | ---------------------------- | ----------------------------- |
+| None            | No key           | Blocked          | No key                       | Set Admin key on host         |
+| LLM only        | LLM key          | LLM key          | No key                       | Set Admin key on host         |
+| Admin only      | No key           | Admin key        | Admin login                  | Admin login                   |
+| Both            | LLM or Admin key | LLM or Admin key | Admin login                  | Admin login                   |
+
+**Upgrading to v3.** Setting an Admin key alone now leaves direct local model clients working with their existing configuration. Set an LLM key to require credentials for local inference. An LLM key alone now leaves local Podium and control APIs open to local processes. Set an Admin key to protect workspace access. Remote Podium requires Admin authentication even on a private tunnel. Remote model access needs a key. Use an LLM key for remote model clients and keep the Admin key out of their configuration.
 
 `GET /health` is always public. Send the key with:
 
@@ -222,9 +224,11 @@ Set `ANTHROPIC_API_KEY` in the chosen settings file's `env` section and remove `
 
 ### Remote Access
 
-The server listens on all interfaces. **Without keys, AM trusts anything that can reach its port**, including LAN peers. Set an Admin API Key before exposing the port beyond your machine.
+AM listens on all interfaces. Set an Admin API Key on each remote host. Remote model requests must present a valid API key. Use a separate LLM API Key for model clients. The login screen, its assets, authentication endpoints and `/health` remain reachable before login.
 
-To reach AM from another machine with VS Code port forwarding, forward port `23333` and keep the Ports-panel protocol at **HTTP**: AM serves plain HTTP and the tunnel supplies HTTPS. A **public** tunnel lets anyone reach AM, so the keys are the only protection. A **private** tunnel requires a dev tunnels sign-in that CLI clients cannot complete without extra tokens.
+AM checks the connection address, Host and forwarding information to identify direct loopback traffic. Requests carrying an Origin must also be same-origin to qualify. A browser app on another port requires credentials even if its origin is on the CORS allowlist. Transparent TCP forwarding (including SSH local port forwarding) can make remote clients indistinguishable from local processes. Set **both** keys before using it. An Admin key alone leaves local inference open.
+
+To reach AM from another machine with VS Code port forwarding, forward port `23333` and keep the Ports-panel protocol at **HTTP**: AM serves plain HTTP and the tunnel supplies HTTPS. A private tunnel adds its own login before AM sign-in. A public tunnel lets anyone reach the login page. For LAN browser access, also configure the exact origin described below.
 
 ### Browser Origins
 
@@ -258,8 +262,9 @@ Use these Command Palette actions to manage the extension:
 | Connection refused                            | Keep the VS Code window open; check **Get API Server Status** and the client's configured port.                          |
 | No models in the setup picker                 | Check Copilot sign-in, model access, and model-discovery messages in AM Output.                                          |
 | HTTP 401                                      | Match the server key and provider-specific header; see the Claude Code authentication note above.                        |
-| HTTP 403 from a browser app                   | Add the app's exact origin to `agent-maestro.proxyServerCorsOrigins`.                                                    |
-| HTTP 403 on `/api/v1`                         | Only the LLM key is set; run **Set Admin API Key** and send that key.                                                    |
+| HTTP 403 from a remote model client           | Set an LLM API Key on the host and use the correct provider header on the client.                                        |
+| HTTP 403 from a browser app                   | Check the allowed origin and AM credentials. CORS permission alone cannot grant API access.                              |
+| HTTP 403 on `/api/v1`                         | For remote access, set an Admin key on the host, then sign in or send the key.                                           |
 | Client answers but AM has no matching request | Start a new client session and inspect its active provider/base URL and project/environment overrides.                   |
 | GPT requests always show `cache_read: 0`      | Run **Configure Copilot Prompt Cache** and choose **Implicit** (`false`, recommended for AM); see the explanation below. |
 

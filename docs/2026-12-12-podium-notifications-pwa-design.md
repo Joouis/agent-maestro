@@ -120,20 +120,14 @@ All `/api/v1/notifications/*` routes sit under `/api/v1/*` (`createAdminAuthMidd
 
 1. **1-hop peer isolation (unconditional):** Reject any request where `isPeerScopedRequest(c)` (`X-AM-Peer-Hop` or `?scope=local`) with `400 { code: "peer_hop_forbidden" }`.
 2. **Notification management access (`checkFederationAccess(c)`):**
-   - Returns `true` ONLY when:
-     - `apiKeys.admin.status === "set"` (caller already authenticated by `createAdminAuthMiddleware`), **OR**
-     - `apiKeys.admin.status === "unset" && apiKeys.llm.status === "unset"` **AND** the request is strictly local loopback (`127.0.0.1`/`::1`, strict loopback `Host`, zero `X-Forwarded-*` / `Forwarded` / `Via` headers).
-   - **When `checkFederationAccess(c)` is `false` (keyless non-loopback tunnel/LAN):**
-     - `GET /api/v1/notifications/config` returns `200 { notificationsAllowed: false, notificationsReason: "admin_key_required", vapidPublicKey: null, vapidReady: false, authRequired: false, subscriptions: [] }` without reading `SecretStorage` or exposing saved subscriptions.
-     - All other routes fail closed with `403 { code: "notifications_admin_key_required", message: "Set a local Admin API Key in VS Code before enabling push notifications over a tunnel or LAN" }`.
-     - Frontend `web/src/api.ts` excludes `"notifications_admin_key_required"` from `isAuthOrOriginError()`.
+   - The [common control policy](../README.md#access-and-authentication) rejects remote traffic without Admin authentication before these handlers, including reads of notification settings. Direct local users without an Admin key can enroll even with a configured LLM key.
    - When `checkFederationAccess(c)` is `true`, `authRequired` in `GET /config` equals `apiKeys.admin.status === "set"` (matching `EndpointManager.getLocalNodeInfo().authRequired`).
 3. **Background Delivery Eligibility, Non-Repeating Keyed Auth Revision, & Middleware-Stamped Admission Generation:**
    - **Background delivery eligibility predicate** (`isBackgroundDeliveryEligible(apiKeys)`):
      - Matches `checkAdminAccess` (`authMiddleware.ts:167-188`):
        - `apiKeys.admin.status === "set"` → **eligible**.
-       - `apiKeys.admin.status === "unset" && apiKeys.llm.status === "unset"` → **eligible**.
-       - Otherwise (`admin === "locked"`, OR `admin === "unset" && (llm === "set" || llm === "locked")`) → **ineligible**.
+       - `apiKeys.admin.status === "unset" && apiKeys.llm.status !== "locked"` → **eligible**.
+       - Otherwise (`admin === "locked"`, OR `admin === "unset" && llm === "locked"`) → **ineligible**.
    - **Non-repeating keyed auth revision in `SecretStorage` (`agent-maestro.podiumPushAuthState.<port>`):**
      - Solves ordinary reload preservation, offline brute-force protection, AND `unset -> set -> unset` non-resurrection simultaneously:
      - Stored in `SecretStorage` as `{ v: 1, revisionId: <UUIDv4>, hmacKey: <32-byte random hex>, adminKeyMac: <HMAC-SHA256(hmacKey, adminKey) | "unset"> }`.
@@ -547,7 +541,7 @@ All `/api/v1/notifications/*` routes enforce `createAdminAuthMiddleware`, synchr
      - Failure handling & timers: `404`/`410` auto-prune, `401`/`403` immediate `vapid_mismatch` deactivation, `>= 5` failures retirement, scheduled 7d/30d expiry timer releases hooks & watchers on a quiet host.
      - Multi-endpoint Portal aggregation, reciprocal `A <-> B` zero-idle teardown, all-muted teardown, `replaceOnly: true` conditional renewal (preserves `muted`/prefs/`authRevisionId`, resets `lastAcceptedAt`, returns `404` for deleted and `409` for `reauthRequired` devices).
      - Away Mode coordination across `isAwayModeEffective()`, `scheduleDisconnectGraceRelease()`, and `getPodiumSettings()` (`pushResponderActive`).
-  4. Route & static tests (`podiumRoutes` + `staticRoutes`): `X-AM-Peer-Hop: 1` → `400 peer_hop_forbidden`; keyless non-loopback `GET /config` degrades cleanly (`vapidReady: false`, `notificationsAllowed: false`) and mutating routes return `403 notifications_admin_key_required`; full CRUD + bulk `DELETE` + `POST /test` (real RFC 8291 decrypt); `/podium/manifest.webmanifest`, `/podium/sw.js` (`404` when absent, `Service-Worker-Allowed: /podium`, `Cache-Control: no-cache`, worker CSP when present), icons, HTML CSP, and built `dist/web/index.html` manifest/apple-touch-icon link check.
+  4. Route and static tests verify that remote notification endpoints require Admin authentication, authenticated peer hops are rejected, and the standalone PWA assets can load before sign-in.
 - **Frontend Vitest (`web/src/`):**
   - `NotificationsModal.test.tsx`: capability detection, keyless non-loopback notice, iOS standalone guide, gesture-safe subscribe order (`requestPermission` first; unsubscribe mismatched key before `subscribe`), preference & mute toggles, `Send test`, origin-mismatch warning, `reauthRequired` banner, Remove & Revoke all, accessibility (`#root` `inert`, `Tab` trap, `Escape` focus restore).
   - `SessionSidebar.test.tsx`: footer Notifications trigger button & status dots.

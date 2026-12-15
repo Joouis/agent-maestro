@@ -19,6 +19,7 @@ import {
   validateLlmApiKey,
 } from "../utils/apiKeys";
 import { CONFIG_KEYS } from "../utils/config";
+import { localRequest } from "./server/localRequest";
 
 const LLM = "llm-key-0123456789";
 const ADMIN = "admin-key-0123456789";
@@ -68,7 +69,7 @@ suite("API Authentication Test Suite", () => {
       ["llmOnly", [ADMIN], 401],
       ["llmOnly", [], 401],
       ["adminOnly", [ADMIN], "ok"],
-      ["adminOnly", [LLM], 401],
+      ["adminOnly", [LLM], "ok"],
       ["both", [LLM], "ok"],
       ["both", [ADMIN], "ok"],
       ["both", ["wrong"], 401],
@@ -77,7 +78,7 @@ suite("API Authentication Test Suite", () => {
     for (const [combo, provided, expected] of cases) {
       test(`${combo} with ${JSON.stringify(provided)} -> ${expected}`, () => {
         assert.strictEqual(
-          outcome(checkLlmAccess(combos[combo], provided)),
+          outcome(checkLlmAccess(combos[combo], provided, true)),
           expected,
         );
       });
@@ -104,8 +105,8 @@ suite("API Authentication Test Suite", () => {
   suite("checkAdminAccess", () => {
     const cases: [string, (string | undefined)[], Outcome][] = [
       ["none", [], "ok"],
-      ["llmOnly", [LLM], 403],
-      ["llmOnly", [], 403],
+      ["llmOnly", [LLM], "ok"],
+      ["llmOnly", [], "ok"],
       ["adminOnly", [ADMIN], "ok"],
       ["adminOnly", [LLM], 401],
       ["adminOnly", [], 401],
@@ -117,7 +118,7 @@ suite("API Authentication Test Suite", () => {
     for (const [combo, provided, expected] of cases) {
       test(`${combo} with ${JSON.stringify(provided)} -> ${expected}`, () => {
         assert.strictEqual(
-          outcome(checkAdminAccess(combos[combo], provided)),
+          outcome(checkAdminAccess(combos[combo], provided, false, true)),
           expected,
         );
       });
@@ -174,6 +175,67 @@ suite("API Authentication Test Suite", () => {
       ],
     ];
 
+    test("model credentials are independent for direct local clients across all three protocols", async () => {
+      for (const [name, factory, header] of llmMiddlewares) {
+        let keys = combos.none;
+        const app = new OpenAPIHono();
+        app.use(
+          "*",
+          factory(() => keys),
+        );
+        app.post("/model", (c) => c.text("ok"));
+        const request = async (headers: Record<string, string> = {}) =>
+          (await localRequest(app, "/model", { method: "POST", headers }))
+            .status;
+        const forwarded = { "X-Forwarded-Proto": "https" };
+        assert.strictEqual(await request(), 200, name);
+        assert.strictEqual(
+          await request({ "x-real-ip": "192.0.2.3" }),
+          403,
+          name,
+        );
+        assert.strictEqual(await request(forwarded), 403, name);
+        assert.strictEqual(
+          await request({ origin: "http://localhost:5173" }),
+          403,
+          name,
+        );
+        assert.strictEqual(
+          await request({ origin: "http://localhost" }),
+          200,
+          name,
+        );
+        assert.strictEqual(
+          (await app.request("/model", { method: "POST" })).status,
+          403,
+          name,
+        );
+        keys = combos.adminOnly;
+        assert.strictEqual(
+          await request(header("local-placeholder")),
+          200,
+          name,
+        );
+        assert.strictEqual(await request(), 200, name);
+        assert.strictEqual(await request(forwarded), 401, name);
+        assert.strictEqual(
+          await request({ ...forwarded, ...header(ADMIN) }),
+          200,
+          name,
+        );
+        keys = combos.both;
+        assert.strictEqual(await request(), 401, name);
+        assert.strictEqual(await request(header("wrong")), 401, name);
+        assert.strictEqual(
+          await request({ ...forwarded, ...header(LLM) }),
+          200,
+          name,
+        );
+        keys = { admin: locked, llm: unset };
+        assert.strictEqual(await request(), 503, name);
+      }
+    });
+
     test("LLM routes accept either key in their native header", async () => {
       for (const [name, factory, header] of llmMiddlewares) {
         const app = new OpenAPIHono();
@@ -206,12 +268,15 @@ suite("API Authentication Test Suite", () => {
     test("control routes follow the rules table", async () => {
       const { proxy, app } = createProxy();
       const info = (headers: Record<string, string> = {}) =>
-        app.request("/openapi.json", { headers });
+        localRequest(app, "/openapi.json", { headers });
 
       assert.strictEqual((await info()).status, 200);
 
       proxy.setLlmApiKey(LLM);
-      const forbidden = await info({ authorization: `Bearer ${LLM}` });
+      assert.strictEqual((await info()).status, 200);
+      const forbidden = await app.request("/openapi.json", {
+        headers: { authorization: `Bearer ${LLM}` },
+      });
       assert.strictEqual(forbidden.status, 403);
       assert.match((await forbidden.json()).message, /Admin API Key/);
 
@@ -403,16 +468,17 @@ suite("API Authentication Test Suite", () => {
         null,
       );
 
-      const noOrigin = await app.request("/openapi.json");
+      const noOrigin = await localRequest(app, "/openapi.json");
       assert.strictEqual(noOrigin.status, 200);
     });
 
     test("allowlisted origins get CORS headers and preflight", async () => {
-      const { app } = createProxy();
+      const { app, proxy } = createProxy();
+      proxy.setAdminApiKey(ADMIN);
       await setCorsOrigins(["http://localhost:5173"]);
 
       const response = await app.request("/openapi.json", {
-        headers: { origin: "http://localhost:5173" },
+        headers: { origin: "http://localhost:5173", "x-api-key": ADMIN },
       });
       assert.strictEqual(response.status, 200);
       assert.strictEqual(
@@ -449,10 +515,11 @@ suite("API Authentication Test Suite", () => {
     });
 
     test("wildcard allows any origin and changes apply without restart", async () => {
-      const { app } = createProxy();
+      const { app, proxy } = createProxy();
+      proxy.setAdminApiKey(ADMIN);
       const request = () =>
         app.request("/openapi.json", {
-          headers: { origin: "https://anything.example" },
+          headers: { origin: "https://anything.example", "x-api-key": ADMIN },
         });
       assert.strictEqual((await request()).status, 403);
       await setCorsOrigins(["*"]);

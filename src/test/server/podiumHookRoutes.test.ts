@@ -20,6 +20,7 @@ import {
   CLAUDE_HOOK_SECRET_KEY,
   PODIUM_AWAY_MODE_STATE_KEY,
 } from "../../utils/constant";
+import { localRequest } from "./localRequest";
 
 const ADMIN = "admin-key-hook-tests-0123456789";
 const LLM = "llm-key-hook-tests-0123456789";
@@ -424,9 +425,13 @@ suite("Podium Phase 3b Hook & Settings Routes", () => {
     );
 
     // 10. Hook endpoint is omitted from /openapi.json
-    const docRes = await app.request("http://127.0.0.1:23333/openapi.json", {
-      headers: { host: "127.0.0.1:23333" },
-    });
+    const docRes = await localRequest(
+      app,
+      "http://127.0.0.1:23333/openapi.json",
+      {
+        headers: { host: "127.0.0.1:23333" },
+      },
+    );
     assert.strictEqual(docRes.status, 200);
     const doc = (await docRes.json()) as { paths: Record<string, unknown> };
     assert.strictEqual(doc.paths[CLAUDE_PERMISSION_HOOK_PATH], undefined);
@@ -436,7 +441,7 @@ suite("Podium Phase 3b Hook & Settings Routes", () => {
     mock.dispose();
   });
 
-  test("management routes honor keyless, Admin/cookie, LLM-only (403), and locked-key (503) policies, and SecretStorage failure never writes settings.json", async () => {
+  test("management routes honor local access, Admin/cookie, remote LLM-only (403), and locked-key (503) policies, and SecretStorage failure never writes settings.json", async () => {
     const mock = createMockContext();
     const proxy = new ProxyServer(23333, mock.context, {
       getClaudeHome: () => claudeHome,
@@ -444,7 +449,8 @@ suite("Podium Phase 3b Hook & Settings Routes", () => {
     const app = getApp(proxy);
 
     // Keyless: GET /podium/settings works
-    const resKeyless = await app.request(
+    const resKeyless = await localRequest(
+      app,
       "http://127.0.0.1:23333/api/v1/podium/settings",
       { headers: { host: "127.0.0.1:23333" } },
     );
@@ -453,7 +459,7 @@ suite("Podium Phase 3b Hook & Settings Routes", () => {
     assert.strictEqual(s0.awayMode, false);
     assert.strictEqual(s0.claudeHook.state, "not_installed");
 
-    // LLM-only key -> 403 forbidden
+    // A model credential cannot grant remote control access.
     proxy.setLlmApiKey(LLM);
     assert.strictEqual(
       (
@@ -571,7 +577,8 @@ suite("Podium Phase 3b Hook & Settings Routes", () => {
     const failProxy = new ProxyServer(23333, failMock.context, {
       getClaudeHome: () => failHome,
     });
-    const failRes = await getApp(failProxy).request(
+    const failRes = await localRequest(
+      getApp(failProxy),
       "http://127.0.0.1:23333/api/v1/podium/hooks/claude/install",
       {
         method: "POST",

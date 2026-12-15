@@ -128,7 +128,7 @@ async function requestJson<T>(input: string, init?: RequestInit): Promise<T> {
 }
 
 export function fetchAuthStatus(): Promise<AuthStatus> {
-  return requestJson<AuthStatus>("/api/v1/auth/status");
+  return requestJson<AuthStatus>("/api/v1/auth/status", { cache: "no-store" });
 }
 
 export function loginWithAdminKey(

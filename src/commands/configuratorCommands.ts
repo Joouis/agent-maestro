@@ -546,14 +546,29 @@ export function registerConfiguratorCommands(
         }
 
         const proxyPort = proxy.getStatus().port;
+        const { llm, admin } = proxy.getApiKeys();
+        if (admin.status === "locked" || llm.status === "locked") {
+          vscode.window.showErrorMessage(
+            "Could not verify the stored API keys. Check VS Code secret storage before configuring Grok Build.",
+          );
+          return;
+        }
         const updatedConfig = buildGrokBuildConfig({
           existingConfig,
           modelId: selectedModel.modelId,
           baseUrl: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1`,
           contextWindow: selectedModel.maxInputTokens ?? undefined,
-          configuredApiKey: proxy.getLlmApiKey(),
+          configuredApiKey: llm.status === "set" ? llm.value : null,
         });
 
+        const writtenApiKey =
+          updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key;
+        if (admin.status === "set" && writtenApiKey === admin.value) {
+          vscode.window.showErrorMessage(
+            "Grok Build cannot store the Admin API Key. Set a separate LLM API Key and try again.",
+          );
+          return;
+        }
         const grokDir = path.dirname(grokConfigPath);
 
         try {
@@ -562,8 +577,6 @@ export function registerConfiguratorCommands(
           // Directory might already exist, ignore error
         }
 
-        const writtenApiKey =
-          updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key;
         const restrictsConfigFile =
           typeof writtenApiKey === "string" &&
           writtenApiKey !== GROK_BUILD_PLACEHOLDER_API_KEY;
