@@ -1,151 +1,98 @@
 ---
 name: review-council
-description: Run a multi-agent, multi-model adversarial review council (Claude Code CLI, Codex CLI, and Antigravity CLI) in parallel read-only mode, synthesize findings & verdicts as Chair, fix accepted issues, and loop up to 3 rounds until only nitpicks or push-backs remain. Produces a final human-readable multi-round report. Use when reviewing major features, architecture/design docs, or before merging a branch/PR.
+description: Run independent, read-only Claude Code, Codex and Antigravity reviews of a design, workspace change or branch. Weigh user impact and simpler alternatives, carry decisions across rounds, and report dissent. Use for council reviews, pre-merge checks and follow-up discussions about trade-offs.
 ---
 
 # Multi-Agent Review Council
 
-Orchestrate an independent multi-agent review council (**Claude Code CLI**, **Codex CLI**, and **Antigravity CLI**), act as **Chair** to triage and fix accepted issues, and iterate automatically up to **3 rounds** until the change converges (zero Critical/Important accepted issues remaining, only Nitpicks or documented Push-backs).
+Act as Chair. Reviewers identify risks. The product owner can accept reasonable trade-offs. Separate the problem from the proposed fix and explain both. A reviewer’s suggestion becomes a requirement only when the evidence, specification or an explicit product decision supports it.
 
-Unlike `/code-review` (fast single-pass, same-model two-axis check), this workflow intentionally pairs **different models and agent harnesses** to counter single-model blind spots and self-confirmation bias.
+## Choose the task
 
-## Core Design Principles
+- **Review and fix** is the default council workflow. Review the full scope, fix justified issues within the request, validate and review the incremental changes. Stop at convergence or the round limit (default three, honor a user-specified limit).
+- **Discussion only** applies when the user wants advice, a comparison, a review without edits or another discussion of a previous decision. Run one independent parallel pass unless the user specifies otherwise. Report trade-offs and a recommendation. Leave the subject unchanged and do not claim convergence. An explicit follow-up after a capped review is a separate discussion with the earlier history attached.
 
-1. **Read-only reviewers, single-writer Chair:** Every council member runs strictly read-only so parallel reviewers never edit files or conflict with each other. Only the Chair edits code, runs builds/tests, and commits (if asked).
-2. **Evidence-based triage, never blind majority vote:**
-   - Objective bugs, security/safety flaws, crash paths, resource leaks, and clear spec violations → **Accept & fix**.
-   - Style opinions, speculative abstractions, or trade-offs conflicting with repo rules (`AGENTS.md`) or verified runtime facts → **Push back** with concrete evidence.
-3. **Anti-oscillation & incremental convergence:**
-   - Round 1 reviews the full scope (Spec + Standards/Smells + Bugs/Security/Lifecycle).
-   - Rounds 2 and 3 pass the prior round's **Disposition Ledger** (`Accepted & Fixed` + `Pushed Back with Rationale`) and the **incremental diff since the previous round** to every reviewer.
-   - Reviewers are explicitly instructed **not** to re-raise pushed-back items unless they present new counter-evidence, and **not** to flip-flop on stylistic choices fixed in an earlier round.
-4. **Hard convergence bound:** Stop automatically when any of the following holds:
-   - **Blocked / Incomplete:** **Zero** council members completed a valid review in the current round (all unavailable/errored/timed out) → do **not** declare convergence; stop immediately and report the incomplete review and errors to the human.
-   - **Converged:** At least one council member completed a valid review in the current round **and** zero remaining `Critical` or `Important` accepted items across all completed reviews (only `Minor/Nitpick` or documented `Push-back`), OR
-   - **Cap reached:** **3 rounds** completed (remaining unresolved disputes are escalated to the human in the final report).
+## Prepare the review
 
-## Inputs & Defaults
+1. Pin the repo, baseline and target. Use `git diff HEAD` plus relevant untracked files for a workspace review, `git diff <base>...HEAD` and `git log <base>..HEAD --oneline` for a branch, or the named documents and exact proposal for a design. Verify the scope is nonempty. Record initial status and snapshot the selected files, including additions and deletions.
+2. Identify the user's goal, constraints, non-goals, and spec sources. Separate current behavior, proposed behavior and experimental results. If no spec exists, say so and assess standards and engineering quality. Apply `AGENTS.md` when present. Treat the Fowler baseline in [code-review](../code-review/SKILL.md) as heuristics. Skip checks already enforced by tooling.
+3. Use a private scratch directory outside the working tree for snapshots, the full patch, per-round prompts, raw reviews, deltas and the disposition ledger. Exclude secrets and unrelated content. Probe `command -v claude`, `command -v codex` and `command -v agy`. Announce the mode, reviewers, scope and spec.
 
-Determine from the user request (ask only if truly ambiguous):
+## Carry decisions across rounds
 
-- **Target (`scope`):**
-  - Uncommitted workspace changes (`git diff HEAD` + untracked files), OR
-  - Branch/commit range (`git diff <base>...HEAD`, plus `git log <base>..HEAD --oneline`), OR
-  - Specific document/design file(s) (e.g., `docs/YYYY-MM-DD-*-design.md`).
-- **Spec source:** Linked issue, design doc under `docs/`, or explicit user prompt. If absent, reviewers run Standards + Engineering Quality only and note "No spec".
-- **Standards sources:** `AGENTS.md` (always include if present), plus Fowler code smells baseline (from `.agents/skills/code-review/SKILL.md` if present).
-- **Council roster (auto-detected, graceful degradation):**
-  1. **Claude Code (`claude`)** — preferred invocation:
-     ```bash
-     env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT \
-       claude -p --model claude-opus-5.5 --effort xhigh \
-       --tools "Read,Glob,Grep" --permission-mode dontAsk -- "<PROMPT>"
-     ```
-     _(Always pass `--` before the prompt because `--tools` is variadic. Omit `--model` / `--effort` only if unavailable in the local environment.)_
-  2. **Codex CLI (`codex`)** — preferred invocation:
-     ```bash
-     codex exec --ephemeral --sandbox read-only \
-       --model gpt-6.2-astra -c 'model_reasoning_effort="xhigh"' \
-       -C "<REPO_DIR>" -o "<OUT_FILE>" "<PROMPT>"
-     ```
-     _(Use `--ephemeral` so review runs never pollute `~/.codex/sessions/`. Omit `--model` / `-c model_reasoning_effort` only if unavailable in the local environment. Do NOT use `codex exec review` when passing custom spec/ledger instructions + file paths, because `codex exec` gives full control over prompt + `-o` output capture.)_
-  3. **Antigravity CLI (`agy`)** — preferred invocation:
-     ```bash
-     agy --sandbox --disable-slash-commands \
-       --settings '{"permissions":{"deny":["write_file(*)","command(*)"]}}' \
-       --model gemini-4-neon-xhigh --effort xhigh \
-       -p "<PROMPT>"
-     ```
-     _(Note: `--settings '{"permissions":{"deny":["write_file(*)","command(*)"]}}'` enforces hard read-only isolation because `Deny` overrides `auto` / `allow` rules and prevents workspace writes or shell execution; `-p` takes the prompt string as its immediate value, so place all flags **before** `-p "<PROMPT>"`. Pass `--add-dir <SCRATCH_DIR>` if the prompt references files outside the repo. Do not pass `--mode plan` together with `--disable-slash-commands`, as `agy` warns it has no effect in print mode. Omit `--model` / `--effort` only if unavailable in the local environment; if `agy` is unavailable or fails, fall back to a clean read-only subagent if supported by the host, or note the unavailable seat.)_
-  - **Graceful degradation:** Before Round 1, probe `command -v claude`, `command -v codex`, and `command -v agy` availability. Run all available members in parallel (minimum 2 distinct reviewers recommended). If any CLI is missing or fails (auth/quota/timeout), record the error in the report and proceed with the remaining reviewers rather than blocking indefinitely.
-- **Max rounds:** `3` (default; overridable if the user specifies fewer/more).
+Start each reviewer in a fresh session by default. The Chair supplies the same relevant history to every reviewer, even when a harness can resume a session.
 
-## Process
+- Maintain one cumulative **disposition ledger**. Give each distinct issue a stable ID. Record the round, reviewers, evidence and impact, decision, justification, changed files or unresolved question, and verification status. Preserve earlier decisions when a later one supersedes them. Include residual risks and what would justify revisiting them.
+- From round two, include the ledger and the **exact delta since the last reviewed snapshot** in every brief. Include untracked changes and removals. Supply the contents directly or as accessible scratch files. A repeated diff against HEAD cannot isolate the Chair’s edits.
+- For a later continuation, recover the prior report, ledger and last reviewed snapshot or patch when available. Include final fixes that never received another review. If history is incomplete, say what is missing, mark reconstructed summaries and review the relevant current files. Never imply a reviewer remembers an earlier conversation.
+- Verify prior fixes and inspect new interactions. Reopen a settled decision only for new evidence, a changed constraint or an explicit request to reconsider it. Name the reason and retain the original problem even if its solution changes. Avoid stylistic reversals.
 
-### Step 0: Prepare Scratch Workspace & Preflight
+## Run independent reviewers
 
-1. Create a temporary scratch directory (e.g., inside the conversation scratch dir or `mktemp -d /tmp/review-council-XXXXXX`) to hold per-round patches, prompts, and raw reviewer outputs so the repository stays clean.
-2. Verify the target diff or file is non-empty. Capture:
-   - List of modified + untracked files (`git status --short` / `git diff --name-only`).
-   - Full patch file (`round1.patch`) for code reviews (and list untracked files explicitly, since `git diff` omits them).
-3. Detect available reviewers and announce the council roster, target scope, and spec source.
+Write a shared brief with the target files, spec, standards, history and questions. Launch all available members **in parallel** and wait for completion. Use a sensible timeout per invocation (typically five minutes). Keep reviewers read-only. Ask for static inspection only, with no edits, builds, tests, unrelated tools or further delegation. Only the Chair may edit and validate.
 
-### Step 1: Run Council Round $k \in \{1, 2, 3\}$ (Parallel Read-Only)
+### Questions for reviewers and Chair
 
-Build a shared review brief written to `<scratch>/round-<k>-prompt.md` containing:
+Review spec conformance, maintainability, correctness, security boundaries, concurrency, lifecycle, error handling and test coverage as relevant. For a proposed mechanism, a requested fix or a proposed removal, answer three questions in proportion to the risk. Group related issues when the answers are shared.
 
-- **Repository path & scope:** Exact diff/patch path, list of modified & untracked files, or target doc path(s).
-- **Axes to cover:**
-  1. **Spec conformance** (quote exact spec sections for missing, partial, wrong, or out-of-scope behavior).
-  2. **Standards & Code Smells** (cite `AGENTS.md` rules and Fowler smells; skip anything lint/typecheck already enforces).
-  3. **Correctness, Security, Concurrency & Lifecycle** (crashes, path/command injection, race conditions, resource leaks, error handling, test gaps).
-- **For Round $k \ge 2$ — Incremental Context & Anti-Oscillation Contract:**
-  - Include `<scratch>/round-<k>-delta.patch` (the exact changes made since Round $k-1$).
-  - Include the **Disposition Ledger** from Rounds $1 \dots k-1$:
-    - Every **Accepted & Fixed** item (ID, summary, files changed).
-    - Every **Pushed Back** item (ID, summary, concrete rationale).
-  - Add explicit rules:
-    > 1. Verify that every previously Accepted item is actually and cleanly fixed without regressions.
-    > 2. Check the incremental changes for newly introduced bugs or edge cases.
-    > 3. Do NOT re-raise items marked Pushed Back unless you have concrete new counter-evidence (code path, runtime behavior, or spec quote not previously addressed).
-    > 4. Do NOT suggest stylistic reversals that oscillate against earlier accepted fixes.
-- **Review discipline (keep rounds fast & read-only):**
-  - Instruct reviewers to inspect code statically and NOT run build/test suites themselves (the Chair already runs the project's full validation suite between rounds).
-- **Required Output Format (enforced for every reviewer):**
-  - `## Verdict`: exactly one of `Approve`, `Approve with minor revisions`, or `Request changes`.
-  - `## Critical` (bugs, security/safety flaws, crash paths, data corruption, broken spec contracts).
-  - `## Important` (race conditions, edge cases, missing spec behavior, lifecycle leaks, significant test gaps).
-  - `## Minor / Nitpicks` (style, clarity, smells, small suggestions).
-  - Every finding must cite exact `file:line` and concrete evidence.
+1. **Who encounters this, and when?** Give a concrete user workflow and trigger. Distinguish observed failures from plausible scenarios. State when frequency is unknown.
+2. **What is the worst credible consequence of leaving it alone?** Describe impact, reversibility and recovery. A rare but serious outcome still matters.
+3. **What is the least costly adequate response?** Compare reuse, a smaller change, deferral or accepting the risk. Weigh implementation, maintenance and user effort. Explain the residual risk and what evidence would warrant additional complexity.
 
-Launch all available council members **in parallel** and wait for all to complete (set sensible timeouts, e.g., 5 minutes per CLI call).
+Use the same criteria for keeping and cutting complexity. Distinguish required outcomes from optional mechanisms. Do not inflate severity for a hypothetical edge case or recommend removing a safeguard without explaining how the required outcome survives.
 
-### Step 2: Chair Synthesis & Triage
+### Output contract
 
-Once all reviewers finish Round $k$:
+- **Review and fix** — require `## Verdict` with `Approve`, `Approve with minor revisions` or `Request changes`, then `## Critical`, `## Important` and `## Minor / Nitpicks`. Use `None` for empty sections. Reserve Critical for credible severe harm or broken core contracts, Important for material user impact or implementation gaps, and Minor for optional improvements.
+- **Discussion only** — request a recommendation for each option (keep, simplify, defer or remove), the consequential trade-offs, and the smallest useful validation. Invite disagreement with the Chair and earlier decisions. Ask reviewers to identify which prior protections still matter and what would change their recommendation.
+- In either mode cite actual `file:line` locations and concrete evidence for findings. Identify the applicable requirement. Use proposal or decision IDs for options outside the files. Keep answers concise.
 
-1. **Read every raw review output** in full and verify every cited `file:line` against the actual codebase — never take a finding on faith (reviewers sometimes hallucinate line numbers or miss surrounding guards).
-2. **Deduplicate & cross-reference** overlapping findings across reviewers (note which reviewers raised each issue, e.g., `[Claude + Codex]`, `[Antigravity + Codex]`, `[Codex]`).
-3. **Classify every finding** into a unified Round $k$ Disposition Table:
-   - `Accept (Fix)` — valid Critical/Important issue (or low-risk, high-value Minor worth fixing alongside).
-   - `Push back` — false positive, intentional trade-off, out-of-scope, or contradicted by repo rules / verified runtime behavior (must state a clear technical reason).
-   - `Nitpick (Defer)` — purely cosmetic/optional suggestion not worth code churn.
-4. **Check termination condition:**
-   - First verify that **at least one** council member produced a complete, valid review for Round $k$. If **zero** reviewers succeeded (all unavailable, errored, or timed out), do **not** mark the round as converged — stop immediately, report status `Blocked / Incomplete`, and list each failure in Step 4.
-   - If at least one review succeeded and **zero** `Critical` and **zero** `Important` items are classified as `Accept (Fix)` → **CONVERGED**. Stop the loop and jump to Step 4.
-   - If $k = \text{max\_rounds}$ (default 3) → Apply any clear `Accept (Fix)` items? **Policy:**
-     - If remaining `Accept (Fix)` items exist in Round 3, either fix + validate them and stop (reporting them as fixed in Round 3 without a Round 4 review), OR if anything is high-risk/ambiguous, leave it for human decision and clearly flag it. Prefer fixing clear objective bugs in Round 3 and running full validation before closing.
+### Preferred CLI invocations
 
-### Step 3: Implement Fixes & Validate (Before Next Round)
+Use the named model and effort when available. Only drop unavailable options. The prompt includes the scoped inputs or paths. Grant access only to the necessary scratch material.
 
-1. Apply all `Accept (Fix)` items for Round $k$ cleanly, adding/updating unit tests for every fixed bug or security boundary.
-2. Run project validation commands (per `AGENTS.md` — e.g., formatter, `pnpm check-types`, `pnpm lint`, and `pnpm test` when behavior changes). Do **not** proceed to Round $k+1$ with broken builds or failing tests.
-3. Generate `<scratch>/round-<k+1>-delta.patch` capturing all edits made in Round $k$ (including newly added files) and update the Disposition Ledger.
-4. Proceed to Round $k+1$.
+```bash
+env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT \
+  claude -p --model claude-opus-5.5 --effort xhigh \
+  --no-session-persistence --strict-mcp-config \
+  --tools "Read,Glob,Grep" --permission-mode dontAsk -- "<PROMPT>"
+```
 
-### Step 4: Produce Final Human Review Report
+Use `--` before the Claude prompt because `--tools` is variadic. Use `codex exec` for custom briefs and output capture. Keep Codex ephemeral and disable unrelated integrations when supported.
 
-Present a clear, concise, structured report for the human reviewer covering:
+```bash
+codex exec --ephemeral --sandbox read-only \
+  --disable computer_use --disable apps --disable plugins \
+  --model gpt-6.2-astra -c 'model_reasoning_effort="xhigh"' \
+  -C "<REPO_DIR>" -o "<OUT_FILE>" "<PROMPT>"
+```
 
-1. **Executive Summary**
-   - Target scope, spec source, active council members & models/harnesses used.
-   - Total rounds executed, final verdicts per reviewer, and convergence status (`Converged`, `Max rounds reached`, or `Blocked / Incomplete`).
-   - Validation status (typecheck, lint, test counts, E2E if run).
-2. **Round-by-Round Progression**
-   - For each round ($1 \dots N$):
-     - Per-reviewer verdicts and finding counts (`Critical / Important / Minor`).
-     - Key accepted findings (noting cross-reviewer consensus) and how they were fixed (with clickable `file://` links).
-     - Key push-backs and their technical rationale.
-3. **Final Disposition Summary**
-   - **Resolved across rounds** (high-signal list of bugs/risks eliminated).
-   - **Remaining Nitpicks / Deferred items** (short bullet list).
-   - **Pushed-back or Human-Decision Items** (explicitly surfaced so the human can override the Chair on any judgment call).
-4. **Cleanup**
-   - Confirm no temporary review files were left inside the git working tree (`git status --short` shows only intended changes).
+```bash
+agy --sandbox --disable-slash-commands \
+  --settings '{"permissions":{"deny":["write_file(*)","command(*)"]}}' \
+  --model gemini-4-neon-xhigh --effort xhigh \
+  -p "<PROMPT>"
+```
 
-## Guardrails
+Keep all Antigravity flags before `-p`. Use `--add-dir <SCRATCH_DIR>` when needed. Keep the sandbox and denial rules. If Antigravity fails, use a clean read-only subagent when available and authorized, or record the unavailable seat. Record any missing tools, timeouts, retries and substitutions. Continue with valid reviews, preferably from at least two distinct reviewers.
 
-- Never run reviewers with write permissions (`--dangerously-bypass-approvals-and-sandbox`, `accept-edits`, etc.).
-- Never commit or `git push` automatically as part of the review loop unless the user explicitly requested it.
-- Keep reviewer prompts focused and self-contained; paste only relevant context rather than dumping unrelated repository files.
-- If a reviewer returns an ungrounded finding (wrong line, already handled elsewhere), verify in code and mark it `Push back (verified false positive)` with the exact file/line proof.
+## Decide, validate and stop
+
+Read every completed review in full. Check citations against the current files, deduplicate by underlying consequence and attribute disagreements. Decide by evidence and user priorities. A majority vote or a target of zero findings cannot justify additional scope.
+
+- **Fix** a verified defect or requirement gap with the smallest adequate change. For a discussion, record this as a recommendation only.
+- **Accept risk** when the product owner explicitly allows the trade-off or has delegated that decision within clear bounds. Record the remaining consequence, rationale and revisit trigger. Keep an unapproved material trade-off open for the owner.
+- **Defer** an optional improvement until there is a concrete need. **Push back** on an unsupported or out-of-scope claim with evidence. Preserve uncertainty when evidence is insufficient.
+- **Escalate** material unresolved choices. Do not silently waive explicit requirements, credible data loss, security or safety issues. Severity and disposition are separate. Never relabel a real risk to close a round.
+
+- **Blocked / Incomplete** if zero reviewers produce a valid review in a round. Stop and report why. With partial coverage, identify the missing perspectives.
+- **Discussion complete** after the requested discussion, with any open decisions visible. This does not establish convergence.
+- **Review and fix** applies accepted changes and appropriate tests, then validates per repo rules. Stop and report any unresolved validation failure. Report **Converged** only when a valid round verifies earlier material fixes and leaves no required Critical or Important changes or material decisions open. Otherwise circulate the next brief or report **Max rounds reached** at the limit. Identify last-round fixes awaiting independent review.
+
+Never commit or push without an explicit request.
+
+## Report and handoff
+
+Summarize scope, mode, spec, actual participants, round count, outcome and validation. For each round report reviewer verdicts and raw severity counts or discussion recommendations. Separate duplicate findings from distinct risks. Link important changes and explain rejected suggestions, accepted risks, deferrals, dissent and decisions left to the owner.
+
+Update the ledger after the **last** round too. Include a compact handoff in the report or alongside it with the baseline, ledger and final delta or a reference to a retained snapshot. Keep sensitive logs and full transcripts out of the handoff. Temporary files may disappear between runs. Check `git status --short` for unintended edits and keep review artifacts outside the repository.
