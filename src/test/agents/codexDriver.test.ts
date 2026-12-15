@@ -402,6 +402,100 @@ suite("CodexDriver Test Suite", () => {
       assert.strictEqual(normalizer.meta.title, "Legacy question");
     });
 
+    test("preserves the order of legacy prompts, tool calls and replies across reads", () => {
+      const n = new CodexRolloutNormalizer("legacy", new Date().toISOString());
+      const batch = (timestamp: string) => {
+        const payloads = [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "check" }],
+          },
+          {
+            type: "function_call",
+            name: "check",
+            call_id: "read",
+            arguments: "{}",
+          },
+          { type: "function_call_output", call_id: "read", output: "OK" },
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "done" }],
+          },
+        ];
+        return n.flushFallbackMessages(
+          payloads.flatMap((payload) =>
+            n.feedLine(
+              JSON.stringify({ type: "response_item", timestamp, payload }),
+            ),
+          ),
+        );
+      };
+      const first = batch("2026-12-14T12:00:00Z"),
+        second = batch("2026-12-14T12:01:00Z");
+      const cold = new CodexRolloutNormalizer(
+        "legacy",
+        new Date().toISOString(),
+      );
+      cold.feedLine(
+        JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-12-14T12:01:00Z",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "check" }],
+          },
+        }),
+      );
+      const retained = cold.flushFallbackMessages()[0];
+      assert.ok(
+        retained.type === "user_message" &&
+          second[0].type === "user_message" &&
+          retained.id === second[0].id &&
+          retained.seq !== second[0].seq,
+      );
+      assert.deepEqual(
+        first.map((e) => e.type),
+        ["user_message", "tool_call", "tool_result", "assistant_text"],
+      );
+      assert.deepEqual(
+        [...first, ...second].map((e) => e.seq),
+        [1, 2, 3, 4, 5, 6, 7, 8],
+      );
+      assert.ok(
+        first[0].type === "user_message" &&
+          second[0].type === "user_message" &&
+          first[0].id !== second[0].id,
+      );
+    });
+
+    test("legacy message identity does not inherit the time a file was opened", () => {
+      const read = (now: string, turnId?: string) => {
+        const n = new CodexRolloutNormalizer("legacy", now);
+        n.feedLine(
+          JSON.stringify({
+            type: "response_item",
+            payload: {
+              type: "message",
+              turn_id: turnId,
+              role: "user",
+              content: [{ type: "input_text", text: "retained" }],
+            },
+          }),
+        );
+        const msg = n.flushFallbackMessages()[0];
+        assert.ok(msg.type === "user_message");
+        return msg.id;
+      };
+      assert.equal(read("2026-12-14T01:00:00Z"), read("2026-12-14T02:00:00Z"));
+      assert.notEqual(
+        read("2026-12-14T01:00:00Z", "t1"),
+        read("2026-12-14T01:00:00Z", "t2"),
+      );
+    });
+
     test("infers running only when task_started is active and mtime is recent", () => {
       const now = 1_000_000;
       assert.strictEqual(
@@ -625,6 +719,20 @@ suite("CodexDriver Test Suite", () => {
           `expected assistant_text, got ${JSON.stringify(receivedEvents)}`,
         );
         assert.ok(receivedSessionDeltas.includes(`codex:${nativeId}`));
+        // A concurrent history read may discover the append before the watcher.
+        await fs.appendFile(
+          rolloutPath,
+          JSON.stringify({
+            type: "event_msg",
+            payload: { type: "task_complete" },
+          }) + "\n",
+        );
+        await driver.getEvents(nativeId);
+        await driver.getEvents(nativeId);
+        assert.equal(
+          receivedEvents.filter((type) => type === "turn_status").length,
+          1,
+        );
       } finally {
         driver.stopWatching();
       }

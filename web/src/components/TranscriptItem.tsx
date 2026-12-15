@@ -705,7 +705,11 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
     (step.output !== undefined && step.output !== "");
 
   return (
-    <div className="min-w-0 overflow-hidden rounded-lg border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900/90">
+    <div
+      data-reading-step={workStepReadingKey(step)}
+      data-reading-seq={step.seq}
+      className="min-w-0 overflow-hidden rounded-lg border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900/90"
+    >
       <button
         type="button"
         disabled={!hasDetails}
@@ -760,11 +764,16 @@ function ToolStepRow({ step }: { step: PairedToolStep }) {
   );
 }
 
-function ThinkingStepRow({ text }: { text: string }) {
+function ThinkingStepRow({ step }: { step: ThinkingStep }) {
+  const { text } = step;
   const [open, setOpen] = useState(false);
 
   return (
-    <div className="min-w-0 overflow-hidden rounded-lg border border-slate-200/75 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
+    <div
+      data-reading-step={workStepReadingKey(step)}
+      data-reading-seq={step.seq}
+      className="min-w-0 overflow-hidden rounded-lg border border-slate-200/75 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50"
+    >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -792,13 +801,24 @@ function ThinkingStepRow({ text }: { text: string }) {
   );
 }
 
-function CommentaryStepRow({ text }: { text: string }) {
+function CommentaryStepRow({ step }: { step: CommentaryStep }) {
   return (
     <div className="flex items-start gap-2 px-1 py-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
       <MessageSquareText className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-60" />
-      <p className="min-w-0 flex-1 wrap-anywhere whitespace-pre-wrap">{text}</p>
+      <p
+        data-reading-step={workStepReadingKey(step)}
+        data-reading-seq={step.seq}
+        className="min-w-0 flex-1 wrap-anywhere whitespace-pre-wrap"
+      >
+        {step.text}
+      </p>
     </div>
   );
+}
+
+export function workStepReadingKey(step: WorkStep): string {
+  if (step.kind === "tool") return "tool:" + step.callId;
+  return (step.kind === "thinking" ? "thinking:" : "assistant:") + step.id;
 }
 
 function WorkLogCard({ block }: { block: WorkLogBlock }) {
@@ -818,7 +838,14 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
         : undefined;
 
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/45">
+    <div
+      data-reading-key={
+        block.steps.length ? workStepReadingKey(block.steps[0]) : block.key
+      }
+      data-reading-seq={block.steps[0]?.seq}
+      data-reading-group=""
+      className="overflow-hidden rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/45"
+    >
       <button
         type="button"
         onClick={() => setUserToggled(!isOpen)}
@@ -865,14 +892,14 @@ function WorkLogCard({ block }: { block: WorkLogBlock }) {
               return (
                 <ThinkingStepRow
                   key={`think-${step.id}-${step.seq}`}
-                  text={step.text}
+                  step={step}
                 />
               );
             }
             return (
               <CommentaryStepRow
                 key={`note-${step.id}-${step.seq}`}
-                text={step.text}
+                step={step}
               />
             );
           })}
@@ -1000,7 +1027,7 @@ export function TranscriptBlockView({
         ? formatDividerTimestamp(parsedDate, now)
         : "";
       return (
-        <div>
+        <div data-reading-key={"user:" + block.id} data-reading-seq={block.seq}>
           {dividerLabel && (
             <div className="mb-3 flex justify-center">
               <time
@@ -1012,7 +1039,7 @@ export function TranscriptBlockView({
               </time>
             </div>
           )}
-          <div className="flex justify-end">
+          <div data-reading-content className="flex justify-end">
             <div className="group flex max-w-[88%] min-w-0 flex-col items-end md:max-w-[78%]">
               <div className="max-w-full rounded-2xl rounded-br-sm border border-indigo-200/80 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 shadow-2xs dark:border-indigo-400/25 dark:bg-indigo-500/20 dark:text-slate-100">
                 {block.text}
@@ -1029,7 +1056,11 @@ export function TranscriptBlockView({
 
     case "assistant_final":
       return (
-        <div className="group px-1 py-0.5">
+        <div
+          data-reading-key={"assistant:" + block.id}
+          data-reading-seq={block.seq}
+          className="group px-1 py-0.5"
+        >
           <div className="podium-markdown text-slate-800 dark:text-slate-100">
             <MarkdownContent
               text={block.text}

@@ -253,6 +253,15 @@ Verified against real `codex-cli 0.172.0` rollout files under `~/.codex/sessions
 | `GET`    | `/api/v1/sessions/:id`        | Admin policy                       | Single `UnifiedSession` metadata                                                                                                                         |
 | `GET`    | `/api/v1/sessions/:id/events` | Admin policy                       | JSON array (`?afterSeq=0`) or SSE stream (`Accept: text/event-stream` or `?stream=1`, supports `Last-Event-ID`)                                          |
 
+#### History paging
+
+The current [events route](../src/server/routes/podiumRoutes.ts) supports optional turn windows for JSON snapshots and the initial SSE replay. Both keep the original ascending event sequence numbers. Drivers still read and normalize full histories. Limiting the window reduces transfer and initial rendering work.
+
+- The Podium browser requests `stream=1&turnLimit=5` on first open. Count user prompts, including a turn still running. Multiple prompts sharing the same native turn ID count once. Keep tool events and the leading running status with the turn. For saved positions, `includeSeq` extends the window back to the selected turn. An optional `anchorKey` identifies the message or work step if the sequence changed. If that identifier has disappeared, use the latest window. Recovery depends on the stability of native identifiers. Legacy Codex messages without an ID use a digest of the role, text and record time. When the timestamp is missing, the digest uses an explicit turn ID if present.
+- Scrolling up within 300 CSS pixels of the top or selecting **Load earlier messages** requests a JSON array with `turnLimit=10&beforeSeq=<oldest loaded seq>`. The upper bound is exclusive. The browser preserves the first visible message, leaves live updates subscribed and stops paging at sequence 1. It discards responses for a retired session or a reset stream.
+- Without `turnLimit` the full history remains available. Valid limits range from 1 to 50. A positive `afterSeq` or `Last-Event-ID` always resumes all later events. A resume cursor beyond the current history head or a reset observed during the initial read triggers a reset before the replacement history and pending controls. The fresh window keeps the requested turn limit. Pending interactions are independent of the history limit.
+- The primary forwards paging parameters to the owning AM. Older peers may still send their full history. The primary checks ordering and reapplies JSON page boundaries. An older page over the peer response limit is retried with fewer turns down to one. A single oversized turn remains unavailable through that page without taking the live connection offline.
+
 ### 2. Three Required Fixes in Existing `ProxyServer` Middleware
 
 1. **Same-origin pass-through in `originMiddleware.ts`:**

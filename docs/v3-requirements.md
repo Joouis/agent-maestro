@@ -74,3 +74,42 @@ The table summarizes what each phase delivered on `v3`. The [documentation index
 ### External session replies
 
 [External session replies](2026-12-14-podium-external-session-reply-design.md) let the user send a follow-up while a supported Codex or Copilot client holds the conversation open and idle. Existing controls for running turns, Claude Code and Antigravity are unchanged.
+
+## Podium session experience backlog
+
+Checked items are implemented on `v3`. Reading positions use the existing event stream and last for the lifetime of the browser tab. History paging was brought forward from P3 and preserves those positions.
+
+### P0 — Reading position
+
+- [x] Open a conversation at the latest message even when history arrives in rapid batches. Keep following the end as content changes height, including late diagrams and composer resizing.
+- [x] Stop following when the reader scrolls up. Show a way to return to new messages without moving the reader. Resume following when the reader returns to the bottom.
+- [x] On a return visit, restore the visible message and its offset for a reader looking back through history. Readers who left at the bottom should see the latest message. Keep positions separate by machine and session.
+- [x] Exercise long replays, deliberate scrolling during replay, switching between two conversations, delayed rendering and reconnection in a real browser at desktop and phone widths. Reproduce the [transcript](../web/src/components/TranscriptPane.tsx) timing issue with 240 events arriving in 12 batches of 20. Check both rapid and slow arrivals. See the [scroll behavior](../web/src/components/useTranscriptScroll.ts) and [regression tests](../web/src/components/TranscriptPane.test.tsx).
+
+### P1 — Finding and switching sessions
+
+- [ ] Add Activity, All and By project views. Keep machine and agent filters available across views. Surface pending approvals and questions first, then unread results and running work. Offer a shortcut to the next pending request. Make the scope of counts clear when only part of the history is loaded.
+- [ ] Group by machine and project root, retaining the actual working directory for each checkout or worktree. Keep independent clones distinct even if they share a Git remote. Fall back to the workspace or working directory outside Git.
+- [ ] Share pins across All and By project without duplicate rows. In Activity, pinned sessions still have to qualify for the view.
+- [ ] Store ordered pins in `~/.agent-maestro/podium.json` on the primary AM host. Browsers connected to that host share the same pins. Verify that copying this file to a new host restores pin order as the corresponding sessions become available. Keep unresolved pins until their targets can be matched. For remote sessions, match the verified peer node ID and session ID after pairing.
+- [ ] Show up to three recently visited sessions, ordered by the user's visits. Background output should not reorder these shortcuts.
+- [ ] Restore unsent replies when switching sessions. Keep drafts separate by destination and recheck the current delivery path before sending. Preserve recoverable text on uncertain delivery.
+
+The file holds portable Podium preferences only. Agent history, machine identity, endpoint credentials and pairing state stay separate. Keep reply drafts and reading positions in tab memory. Clear transient state on sign-out and discard entries for removed or replaced destinations.
+
+### P2 — Working within a conversation
+
+- [ ] Quote a selection from an assistant reply into an editable draft, preserving existing text. Send only on explicit submission.
+- [ ] Navigate by user prompt with previews and direct jumps, including a touch-friendly turn list.
+- [ ] Summarize changed files at the end of a turn and link to the relevant diffs. Show net line counts only when supported by reliable before and after data.
+
+### P3 — History and handoff
+
+- [x] Open with the latest five turns. Load ten older turns on upward scroll within 300 CSS pixels of the top or by button. Keep the visible message in place while adding history. On return, include the saved reading position and intervening turns. See the [event API](2026-12-09-podium-phase1-design.md#history-paging).
+- [ ] Search message bodies across sessions, identify the coverage of the search and jump to the matching message.
+- [ ] Let another agent continue from a completed turn through an editable New Chat draft. Show the destination, context and omissions before sending. Preserve the source conversation.
+
+### Follow-ups without a scheduled priority
+
+- [ ] Link a fork back to its source when the relationship is known. Revisit branching from a specific completed turn before considering a full tree.
+- [ ] Evaluate Queue and Steer separately for AM-managed Claude Code and Antigravity sessions. Distinguish native same-turn input from starting a later turn. Keep independently owned sessions subject to their own capabilities.

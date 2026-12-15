@@ -26,7 +26,7 @@ The running `/openapi.json` supplies route schemas. It complements these guides;
 
 ## Design Records
 
-The [v3 requirements and agent matrix](v3-requirements.md) summarize current behavior and the proposed next step. The records below explain why a feature was built or deferred. Check the status and baseline before using a record as implementation guidance.
+The [v3 requirements and agent matrix](v3-requirements.md) summarize current behavior. The [Podium session experience backlog](v3-requirements.md#podium-session-experience-backlog) tracks delivered and planned work from P0 through P3. The records below explain why a feature was built or deferred. Check the status and baseline before using a record as implementation guidance.
 
 | Record                                                                                                 | Status                                                                                                                                       |
 | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |

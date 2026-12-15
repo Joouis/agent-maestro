@@ -15,6 +15,8 @@ import type {
   UnifiedSession,
 } from "../types";
 import { TranscriptPane } from "./TranscriptPane";
+import type { EarlierTurns } from "./useEarlierTurns";
+import type { ReadingPosition } from "./useTranscriptScroll";
 
 const originalVisibilityStateDesc = Object.getOwnPropertyDescriptor(
   document,
@@ -68,9 +70,12 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
   };
 }
 
-function renderPane(
+function pane(
   events: UnifiedEvent[],
   options: {
+    readingPositions?: Map<string, ReadingPosition>;
+    earlierTurns?: EarlierTurns;
+    replayComplete?: boolean;
     session?: UnifiedSession;
     configOptions?: SessionConfigOptions | null;
     onRenameSession?: (
@@ -80,8 +85,11 @@ function renderPane(
   } = {},
 ) {
   const session = options.session ?? makeSession();
-  return render(
+  return (
     <TranscriptPane
+      readingPositions={options.readingPositions}
+      earlierTurns={options.earlierTurns}
+      replayComplete={options.replayComplete}
       session={session}
       configOptions={options.configOptions}
       events={events}
@@ -98,9 +106,414 @@ function renderPane(
       onRespondInteraction={vi.fn()}
       onToggleAwayMode={vi.fn()}
       onOpenRemoteApprovalModal={vi.fn()}
-    />,
+    />
   );
 }
+
+function renderPane(...args: Parameters<typeof pane>) {
+  return render(pane(...args));
+}
+
+describe("Transcript reading position", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // happy-dom has no layout. Give each message a 100px row in a 200px viewport.
+  function fixture(earlierTurns?: EarlierTurns) {
+    const positions = new Map<string, ReadingPosition>();
+    const local = makeSession();
+    const peer = makeSession({
+      id: "ep:other123:codex:s1",
+      endpointId: "other123",
+    });
+    let resize = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly callback: () => void) {}
+        observe(el: Element) {
+          if (el.parentElement?.classList.contains("overflow-y-auto"))
+            resize = this.callback;
+        }
+        disconnect() {}
+      },
+    );
+    const messages = Array.from({ length: 16 }, (_, i): UnifiedEvent => ({
+      type: "user_message",
+      id: "m" + i,
+      text: "question " + i,
+      seq: i + 1,
+      ts: local.createdAt,
+    }));
+    const element = (
+      session: UnifiedSession,
+      events: UnifiedEvent[],
+      replayComplete: boolean,
+    ) =>
+      pane(events, {
+        session,
+        readingPositions: positions,
+        replayComplete,
+        earlierTurns,
+      });
+    const { rerender, container } = render(element(local, [], false));
+    const open = (session = local) => {
+      rerender(element(session, [], false));
+      const view = container.querySelector<HTMLElement>(
+        "main .overflow-y-auto",
+      )!;
+      const rows = view.lastElementChild!.children;
+      let top = 0,
+        extra = 0;
+      Object.defineProperties(view, {
+        clientHeight: { value: 200 },
+        scrollHeight: { get: () => rows.length * 100 + extra },
+        scrollTop: {
+          get: () => {
+            // Shrinking the document clamps the browser's actual offset.
+            top = Math.min(top, Math.max(0, view.scrollHeight - 200));
+            return top;
+          },
+          set: (y: number) => {
+            top = Math.max(0, Math.min(y, view.scrollHeight - 200));
+          },
+        },
+      });
+      vi.spyOn(
+        HTMLElement.prototype,
+        "getBoundingClientRect",
+      ).mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute("data-reading-step")) {
+          const parent = this.closest("[data-reading-key]")!;
+          return new DOMRect(
+            0,
+            parent.getBoundingClientRect().top + 70,
+            300,
+            100,
+          );
+        }
+        const index = Array.prototype.indexOf.call(rows, this);
+        return index < 0
+          ? new DOMRect()
+          : new DOMRect(
+              0,
+              index * 100 + (index > 0 ? extra : 0) - view.scrollTop,
+              300,
+              index === 0 ? 100 + extra : 100,
+            );
+      });
+      return {
+        view,
+        show: (events: UnifiedEvent[]) =>
+          rerender(element(session, events, true)),
+        load: (count: number, complete = false, skip = 0) =>
+          rerender(
+            element(session, messages.slice(skip, skip + count), complete),
+          ),
+        scroll: (y: number) => {
+          view.scrollTop = y;
+          fireEvent.scroll(view);
+        },
+        grow: (px: number) => {
+          extra = px;
+          // Deliver the preceding scroll after layout changed, before the resize callback.
+          fireEvent.scroll(view);
+          act(() => resize());
+        },
+      };
+    };
+    return { open, peer, positions };
+  }
+
+  it("follows new batches, ignores delayed scroll events and follows late content resizing", () => {
+    const { open } = fixture();
+    const a = open();
+    a.load(5);
+    expect(a.view.scrollTop).toBe(300);
+    a.load(10);
+    fireEvent.scroll(a.view);
+    a.load(16, true);
+    expect(a.view.scrollTop).toBe(1400);
+    a.grow(320);
+    expect(a.view.scrollTop).toBe(1720);
+    expect(
+      screen.queryByRole("button", { name: "Scroll to latest" }),
+    ).toBeNull();
+  });
+
+  it("requests an older page only on upward movement near the top and anchors the prepend", () => {
+    const load = vi.fn(async () => {});
+    const { open, positions } = fixture({ state: "ready", load });
+    const a = open();
+    a.load(7, true, 9);
+    expect(a.view.scrollTop).toBe(500);
+    a.scroll(301);
+    expect(load).not.toHaveBeenCalled();
+    a.scroll(275);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(positions.get("codex:s1")?.seq).toBe(12);
+    a.load(16, true);
+    expect(a.view.scrollTop).toBe(1175);
+    fireEvent.scroll(a.view);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("provides an explicit earlier-page action even when the latest messages fit", () => {
+    const load = vi.fn(async () => {});
+    const { open } = fixture({ state: "ready", load });
+    const a = open();
+    a.load(2, true, 14);
+    expect(load).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Load earlier messages" }),
+    );
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("respects a reader during replay and continues following after jumping or scrolling back", () => {
+    const { open } = fixture();
+    const a = open();
+    a.load(8);
+    a.scroll(235);
+    a.load(12, true);
+    expect(a.view.scrollTop).toBe(235);
+    a.grow(87);
+    expect(a.view.scrollTop).toBe(322);
+    fireEvent.click(screen.getByRole("button", { name: "Scroll to latest" }));
+    expect(a.view.scrollTop).toBe(1087);
+    a.scroll(450);
+    a.scroll(1087);
+    a.load(16, true);
+    expect(a.view.scrollTop).toBe(1487);
+  });
+
+  it("keeps local and peer anchors separate and waits through partial history and reset", () => {
+    const { open, peer } = fixture();
+    let a = open();
+    a.load(12, true);
+    a.scroll(642);
+    const b = open(peer);
+    b.load(10, true);
+    expect(b.view.scrollTop).toBe(800);
+    b.scroll(159);
+    a = open();
+    a.load(4);
+    a.load(7);
+    fireEvent.scroll(a.view);
+    a.load(14, true);
+    expect(a.view.scrollTop).toBe(642);
+    a.load(0);
+    fireEvent.scroll(a.view);
+    a.load(12, true, 2);
+    expect(a.view.scrollTop).toBe(442);
+    const back = open(peer);
+    back.load(12, true);
+    expect(back.view.scrollTop).toBe(159);
+  });
+
+  it("keeps the reader on a reply when a later tool event folds it into a work log", () => {
+    const { open, positions } = fixture();
+    const a = open();
+    const ts = new Date().toISOString();
+    const prompt = (seq: number): UnifiedEvent => ({
+      type: "user_message",
+      seq,
+      ts,
+      id: "u" + seq,
+      text: "request",
+    });
+    const tool = (seq: number): UnifiedEvent => ({
+      type: "tool_call",
+      seq,
+      ts,
+      kind: "file_read",
+      status: "done",
+      callId: "read" + seq,
+      name: "Read",
+    });
+    const start: UnifiedEvent[] = [
+      prompt(1),
+      tool(2),
+      { type: "assistant_text", seq: 3, ts, id: "intro", text: "starting" },
+    ];
+    const rest = [prompt(5), prompt(6), prompt(7), prompt(8)];
+    a.show([...start, ...rest]);
+    a.scroll(222);
+    expect(positions.get("codex:s1")?.key).toBe("assistant:intro");
+    a.show([...start, tool(4), ...rest]);
+    expect(positions.get("codex:s1")?.key).toBe("assistant:intro");
+    expect(a.view.scrollTop).toBe(100);
+    a.show([
+      prompt(1),
+      { ...tool(2), seq: 7 },
+      ...rest.map((event) => ({ ...event, seq: event.seq + 5 })),
+    ]);
+    expect(positions.get("codex:s1")?.seq).toBe(7);
+    expect(a.view.scrollTop).toBe(100);
+  });
+
+  it("aligns the visible commentary inside an expanded group with an earlier step", () => {
+    const { open, positions } = fixture();
+    const a = open();
+    const ts = new Date().toISOString();
+    const tool = (seq: number): UnifiedEvent => ({
+      type: "tool_call",
+      seq,
+      ts,
+      kind: "file_read",
+      status: "done",
+      callId: "t" + seq,
+      name: "Read",
+    });
+    const start: UnifiedEvent[] = [
+      tool(1),
+      {
+        type: "assistant_text",
+        seq: 2,
+        ts,
+        id: "fragment",
+        text: "partial reply",
+      },
+    ];
+    const rest = Array.from({ length: 5 }, (_, i): UnifiedEvent => ({
+      type: "user_message",
+      id: "after" + i,
+      seq: 4 + i,
+      text: "question",
+      ts,
+    }));
+    a.show([...start, ...rest]);
+    fireEvent.click(screen.getByRole("button", { name: /Worked/ }));
+    a.scroll(123);
+    a.show([...start, tool(3), ...rest]);
+    expect(screen.getByText("partial reply").getBoundingClientRect().top).toBe(
+      -23,
+    );
+    expect(positions.get("codex:s1")?.key).toBe("assistant:fragment");
+    // The first tool still occupies the same row after a rewrite removes the trailing tool.
+    a.show([...start, ...rest]);
+    expect(a.view.scrollTop).toBe(123);
+    expect(positions.get("codex:s1")?.key).toBe("assistant:fragment");
+    a.show([start[1], ...rest]);
+    expect(positions.get("codex:s1")?.key).toBe("assistant:fragment");
+    expect(a.view.scrollTop).toBe(23);
+  });
+
+  it("distinguishes a work log from its first step even when they share a key", () => {
+    const { open, positions } = fixture();
+    const a = open();
+    const ts = new Date().toISOString();
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts,
+        type: "assistant_text",
+        phase: "commentary",
+        text: "Note",
+        id: "short",
+      },
+      {
+        seq: 2,
+        ts,
+        type: "tool_call",
+        callId: "tools",
+        name: "Read",
+        status: "running",
+        kind: "file_read",
+      },
+      ...Array.from({ length: 4 }, (_, i): UnifiedEvent => ({
+        seq: 3 + i,
+        ts,
+        type: "user_message",
+        id: "u" + i,
+        text: "request",
+      })),
+    ];
+    a.show(events);
+    const toggle = screen.getByRole("button", { name: /Worked/ });
+    fireEvent.click(toggle);
+    a.grow(400);
+    a.scroll(90);
+    expect(positions.get("codex:s1")?.key).toBe("assistant:short");
+    fireEvent.click(toggle);
+    a.grow(0);
+    expect(a.view.scrollTop).toBe(0);
+    fireEvent.click(toggle);
+    a.grow(400);
+    expect(a.view.scrollTop).toBe(90);
+
+    // Outside the short comment, the offset belongs to the whole group.
+    a.scroll(280);
+    expect(positions.get("codex:s1")?.key).toBe("assistant:short");
+    a.show([
+      ...events,
+      { seq: 7, ts, type: "user_message", id: "more", text: "more" },
+    ]);
+    expect(a.view.scrollTop).toBe(280);
+  });
+
+  it("anchors a later tool when output grows above it in the same log", () => {
+    const { open, positions } = fixture();
+    const a = open();
+    const ts = new Date().toISOString();
+    const tools = [1, 2].map((seq): UnifiedEvent => ({
+      seq,
+      ts,
+      type: "tool_call",
+      callId: "t" + seq,
+      name: "Read",
+      status: "running",
+      kind: "file_read",
+    }));
+    a.show(tools);
+    a.grow(500);
+    const second = a.view.querySelector('[data-reading-step="tool:t2"]')!;
+    let y = 200;
+    Object.defineProperty(second, "getBoundingClientRect", {
+      value: () => new DOMRect(0, y - a.view.scrollTop, 300, 80),
+    });
+    a.scroll(225);
+    expect(positions.get("codex:s1")?.key).toBe("tool:t2");
+    y += 130;
+    a.grow(630);
+    expect(second.getBoundingClientRect().top).toBe(-25);
+  });
+
+  it("keeps a shortened anchor visible and does not mistake a layout clamp for scrolling to latest", () => {
+    const a = fixture().open();
+    a.load(10, true);
+    a.grow(600);
+    a.scroll(490);
+    a.grow(0);
+    expect(a.view.scrollTop).toBe(0);
+    a.scroll(690);
+    a.load(5);
+    fireEvent.scroll(a.view);
+    a.load(12, true);
+    expect(a.view.scrollTop).toBe(690);
+  });
+
+  it("respects a pending upward scroll before the next batch commits", () => {
+    const a = fixture().open();
+    a.load(8);
+    a.view.scrollTop = 363;
+    a.load(14, true);
+    fireEvent.scroll(a.view);
+    expect(a.view.scrollTop).toBe(363);
+  });
+
+  it("follows the latest after a complete replacement loses the anchor", () => {
+    const { open, positions } = fixture();
+    const a = open();
+    a.load(10, true);
+    a.scroll(140);
+    a.load(0);
+    a.load(7, true, 5);
+    expect(a.view.scrollTop).toBe(500);
+    expect(positions.size).toBe(0);
+  });
+});
 
 describe("TranscriptPane", () => {
   it("rolls over today's HH:mm divider to MM/dd/yy HH:mm across local midnight", () => {

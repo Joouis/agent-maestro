@@ -7,7 +7,11 @@ import * as vscode from "vscode";
 
 import type { AgentDriver } from "../../agents/driver";
 import { SessionHub } from "../../agents/sessionHub";
-import type { SessionStreamEvent, UnifiedSession } from "../../agents/types";
+import type {
+  SessionStreamEvent,
+  UnifiedEvent,
+  UnifiedSession,
+} from "../../agents/types";
 import { ProxyServer, type ProxyServerOptions } from "../../server/ProxyServer";
 import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
 import { getEffectiveBrowserOrigin } from "../../server/middleware/originMiddleware";
@@ -15,7 +19,7 @@ import { getEffectiveBrowserOrigin } from "../../server/middleware/originMiddlew
 const ADMIN = "admin-key-0123456789";
 const LLM = "llm-key-0123456789";
 
-function createTestHub() {
+function createTestHub(history?: UnifiedEvent[]) {
   let emitEventCb:
     ((nativeId: string, ev: SessionStreamEvent) => void) | undefined;
 
@@ -67,7 +71,7 @@ function createTestHub() {
       if (nativeId !== "demo") {
         return [];
       }
-      const all = [
+      const all = history ?? [
         {
           seq: 1,
           ts: "2026-12-09T00:00:01.000Z",
@@ -760,6 +764,218 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       "nosniff",
     );
   });
+
+  test("history windows keep whole turns, include the active turn and honor exclusive cursors", async () => {
+    const events: UnifiedEvent[] = [];
+    const ts = "2026-12-10T10:00:00.000Z";
+    for (let index = 1; index <= 17; index++) {
+      const turnId = "t" + index;
+      const base = () => ({ seq: events.length + 1, ts, turnId });
+      events.push({ ...base(), type: "turn_status", status: "running" });
+      events.push({
+        ...base(),
+        type: "user_message",
+        id: turnId,
+        text: "message",
+      });
+      events.push({
+        ...base(),
+        type: "tool_call",
+        name: "read",
+        callId: turnId,
+        kind: "file_read",
+        status: "running",
+      });
+      if (index === 13) {
+        events.push({
+          ...base(),
+          type: "user_message",
+          id: "steer",
+          text: "one more thing",
+        });
+      }
+      if (index < 17) {
+        events.push({
+          ...base(),
+          type: "tool_result",
+          callId: turnId,
+          output: "ok",
+          isError: false,
+        });
+        events.push({ ...base(), type: "turn_status", status: "idle" });
+      }
+    }
+    const { hub } = createTestHub(events);
+    const { app } = createServer(webDir, hub);
+    const url = "/api/v1/sessions/codex:demo/events?";
+    const get = async (query: string) => {
+      const result = await app.request(url + query);
+      assert.equal(result.status, 200);
+      return (await result.json()) as UnifiedEvent[];
+    };
+    try {
+      const latest = await get("turnLimit=5");
+      assert.equal(latest[0].turnId, "t13");
+      assert.equal(latest[0].type, "turn_status");
+      assert.equal(latest.at(-1)?.turnId, "t17");
+      const older = await get("turnLimit=10&beforeSeq=" + latest[0].seq);
+      assert.equal(older[0].turnId, "t3");
+      const first = await get("turnLimit=10&beforeSeq=" + older[0].seq);
+      assert.deepStrictEqual([...first, ...older, ...latest], events);
+      assert.deepStrictEqual(
+        await get("turnLimit=5&includeSeq=" + older[2].seq),
+        [...older, ...latest],
+      );
+      assert.deepStrictEqual(await get("turnLimit=5&beforeSeq=1"), []);
+      assert.deepEqual(
+        await get("turnLimit=5&includeSeq=80&anchorKey=user%3At3"),
+        [...older, ...latest],
+      );
+      assert.deepEqual(
+        await get("turnLimit=5&includeSeq=2&anchorKey=tool%3Aremoved"),
+        latest,
+      );
+      assert.deepStrictEqual(await get("afterSeq=0"), events);
+      assert.deepStrictEqual(
+        await get("turnLimit=5&afterSeq=2"),
+        events.slice(2),
+      );
+      for (const invalid of [
+        "turnLimit=0",
+        "turnLimit=51",
+        "beforeSeq=7",
+        "beforeSeq=1&turnLimit=2&stream=1",
+        "turnLimit=1&includeSeq=7&beforeSeq=9",
+        "turnLimit=1&beforeSeq=5&afterSeq=1",
+      ]) {
+        assert.equal((await app.request(url + invalid)).status, 400, invalid);
+      }
+    } finally {
+      hub.dispose();
+    }
+  });
+
+  test("a result without its original tool call can anchor an older turn", async () => {
+    const ts = new Date().toISOString();
+    const { hub } = createTestHub([
+      { seq: 1, ts, type: "user_message", text: "first", id: "one" },
+      { seq: 2, ts, type: "tool_result", callId: "lost", output: "ok" },
+      { seq: 3, ts, type: "user_message", text: "second", id: "two" },
+    ]);
+    try {
+      const { app } = createServer(webDir, hub);
+      const res = await app.request(
+        "/api/v1/sessions/codex:demo/events?turnLimit=1&includeSeq=42&anchorKey=tool%3Alost",
+      );
+      assert.equal(res.status, 200);
+      assert.equal(((await res.json()) as UnifiedEvent[]).length, 3);
+    } finally {
+      hub.dispose();
+    }
+  });
+
+  for (const mode of [
+    "cold reset",
+    "buffered reset",
+    "overlapping reset",
+    "normal resume",
+  ]) {
+    test(`SSE history window on ${mode} keeps live updates`, async () => {
+      const events: UnifiedEvent[] = Array.from({ length: 8 }, (_, i) => ({
+        seq: i + 1,
+        type: "user_message",
+        ts: new Date().toISOString(),
+        id: "u" + i,
+        text: "hello",
+      }));
+      const { hub, emitEvent } = createTestHub(events);
+      const buffered =
+        mode === "buffered reset" || mode === "overlapping reset";
+      if (buffered) {
+        // Eight small records stay below the overflow threshold. The cursor
+        // can overlap the replacement, so frame order matters as well as IDs.
+        hub.getPendingInteractions = () => [
+          {
+            requestId: "waiting",
+            sessionId: "codex:demo",
+            kind: "command_approval",
+            title: "Review",
+            ts: events[0].ts,
+          },
+        ];
+        const original = hub.getEvents.bind(hub);
+        hub.getEvents = async (...args) => {
+          hub.getEvents = original;
+          emitEvent({ kind: "reset" });
+          for (const event of events) {
+            emitEvent({ kind: "event", event });
+          }
+          return original(...args);
+        };
+      }
+      const { app } = createServer(webDir, hub);
+      const ctrl = new AbortController();
+      const res = await app.request(
+        "/api/v1/sessions/codex:demo/events?stream=1&turnLimit=5",
+        {
+          signal: ctrl.signal,
+          headers: {
+            "Last-Event-ID":
+              mode === "normal resume" || mode === "overlapping reset"
+                ? "1"
+                : "100",
+          },
+        },
+      );
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let frames = "";
+      const read = async (needle: string) => {
+        while (!frames.includes(needle)) {
+          const part = await reader.read();
+          assert.ok(!part.done);
+          frames += decoder.decode(part.value, { stream: true });
+        }
+      };
+      try {
+        await read("replay_complete");
+        if (buffered) {
+          const order = Array.from(
+            frames.matchAll(/^event: (.+)$/gm),
+            (match) => match[1],
+          );
+          assert.deepEqual(order, [
+            "reset",
+            ...Array(5).fill("event"),
+            "interaction_request",
+            "replay_complete",
+          ]);
+        }
+        assert.match(frames, /"headSeq":8[}]/);
+        assert.equal(frames.includes("event: reset"), mode !== "normal resume");
+        assert.deepEqual(
+          Array.from(frames.matchAll(/^id: ([0-9]+)$/gm), (m) => Number(m[1])),
+          mode === "normal resume" ? [2, 3, 4, 5, 6, 7, 8] : [4, 5, 6, 7, 8],
+        );
+        emitEvent({
+          kind: "event",
+          event: {
+            type: "user_message",
+            seq: 9,
+            ts: new Date().toISOString(),
+            id: "next",
+            text: "after restart",
+          },
+        });
+        await read("after restart");
+        assert.equal(frames.match(/id: 9\n/g)?.length, 1);
+      } finally {
+        ctrl.abort();
+        await reader.cancel().catch(() => {});
+        hub.dispose();
+      }
+    });
+  }
 
   test("SSE session stream skips compression and streams initial + live events", async () => {
     const { hub, emitEvent } = createTestHub();

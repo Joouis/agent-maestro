@@ -10,7 +10,7 @@ import {
   SquarePen,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { formatAgentSourceBadge } from "../agentMeta";
 import { ApiError } from "../api";
@@ -33,8 +33,16 @@ import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
 import { InteractionCard } from "./InteractionCard";
 import { TranscriptBlockView, buildTranscriptBlocks } from "./TranscriptItem";
+import type { EarlierTurns } from "./useEarlierTurns";
+import {
+  type ReadingPosition,
+  useTranscriptScroll,
+} from "./useTranscriptScroll";
 
 interface TranscriptPaneProps {
+  readingPositions?: Map<string, ReadingPosition>;
+  earlierTurns?: EarlierTurns;
+  replayComplete?: boolean;
   session: UnifiedSession | null;
   configOptions?: SessionConfigOptions | null;
   configOptionsLoading?: boolean;
@@ -82,10 +90,7 @@ interface TranscriptPaneProps {
   onOpenRemoteApprovalModal: () => void;
 }
 
-const NEAR_BOTTOM_THRESHOLD_PX = 96;
 const DEFAULT_BOTTOM_DOCK_HEIGHT_PX = 104;
-const SCROLL_STOP_DELAY_MS = 180;
-const JUMP_BUTTON_AUTO_HIDE_MS = 3000;
 
 function controlModeLabel(session: UnifiedSession): string {
   if (session.capabilities.replyToExternalSession && session.externalReplyToken)
@@ -120,6 +125,9 @@ export function TranscriptPane({
   optimisticUserText = null,
   pendingInteractions,
   loading,
+  readingPositions,
+  earlierTurns,
+  replayComplete = !loading,
   connectionState,
   globalConnectionState,
   podiumSettings,
@@ -146,14 +154,7 @@ export function TranscriptPane({
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
 }: TranscriptPaneProps) {
-  const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomDockRef = useRef<HTMLDivElement | null>(null);
-  const pinnedRef = useRef(true);
-  const scrollStopTimerRef = useRef<number | undefined>(undefined);
-  const hideJumpTimerRef = useRef<number | undefined>(undefined);
-  const jumpButtonHoveredRef = useRef(false);
-  const jumpButtonFocusedRef = useRef(false);
-  const [showJumpButton, setShowJumpButton] = useState(false);
   const [todayDate, setTodayDate] = useState(() => new Date());
   const [localTimeZone, setLocalTimeZone] = useState(
     () =>
@@ -302,55 +303,6 @@ export function TranscriptPane({
     return buildTranscriptBlocks(events, isSessionActive);
   }, [events, isSessionActive, localTimeZone]);
 
-  const clearJumpTimers = useCallback(() => {
-    if (scrollStopTimerRef.current !== undefined) {
-      window.clearTimeout(scrollStopTimerRef.current);
-      scrollStopTimerRef.current = undefined;
-    }
-    if (hideJumpTimerRef.current !== undefined) {
-      window.clearTimeout(hideJumpTimerRef.current);
-      hideJumpTimerRef.current = undefined;
-    }
-  }, []);
-
-  const scheduleAutoHideJumpButton = useCallback(() => {
-    if (hideJumpTimerRef.current !== undefined) {
-      window.clearTimeout(hideJumpTimerRef.current);
-    }
-    hideJumpTimerRef.current = window.setTimeout(() => {
-      hideJumpTimerRef.current = undefined;
-      if (!jumpButtonHoveredRef.current && !jumpButtonFocusedRef.current) {
-        setShowJumpButton(false);
-      }
-    }, JUMP_BUTTON_AUTO_HIDE_MS);
-  }, []);
-
-  const scrollToBottom = useCallback(
-    (behavior: ScrollBehavior = "auto") => {
-      const el = scrollRef.current;
-      if (!el) {
-        return;
-      }
-      clearJumpTimers();
-      jumpButtonHoveredRef.current = false;
-      jumpButtonFocusedRef.current = false;
-      el.scrollTo({ top: el.scrollHeight, behavior });
-      pinnedRef.current = true;
-      setShowJumpButton(false);
-    },
-    [clearJumpTimers],
-  );
-
-  // Reset auto-scroll and timers when switching sessions or unmounting.
-  useEffect(() => {
-    clearJumpTimers();
-    jumpButtonHoveredRef.current = false;
-    jumpButtonFocusedRef.current = false;
-    pinnedRef.current = true;
-    setShowJumpButton(false);
-    return clearJumpTimers;
-  }, [session?.id, clearJumpTimers]);
-
   // Track floating composer/interaction dock height so scroll clearance and
   // the centered scroll-to-latest button sit cleanly right above the composer.
   useEffect(() => {
@@ -385,43 +337,22 @@ export function TranscriptPane({
     !(session?.status === "error" && session.lastError),
   );
 
-  // Auto-scroll when new events, pending interactions, or dock height change while pinned.
-  useEffect(() => {
-    if (pinnedRef.current) {
-      scrollToBottom("auto");
-    }
-  }, [
-    events.length,
-    showOptimisticUserBubble,
-    pendingInteractions.length,
+  const {
+    scrollRef,
+    contentRef,
+    onScroll,
+    showJumpButton,
+    jumpToLatest,
+    rememberPosition,
+  } = useTranscriptScroll({
+    sessionId: session?.id,
+    positions: readingPositions,
+    replayComplete,
+    onNearTop: earlierTurns?.state === "ready" ? earlierTurns.load : undefined,
+    hasHistoryButton: !!earlierTurns,
+    blocks,
     bottomDockHeight,
-    scrollToBottom,
-  ]);
-
-  const handleScroll = () => {
-    const el = scrollRef.current;
-    if (!el) {
-      return;
-    }
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
-    pinnedRef.current = nearBottom;
-
-    clearJumpTimers();
-    if (nearBottom) {
-      setShowJumpButton(false);
-      return;
-    }
-
-    scrollStopTimerRef.current = window.setTimeout(() => {
-      scrollStopTimerRef.current = undefined;
-      if (pinnedRef.current) {
-        return;
-      }
-      setShowJumpButton(true);
-      scheduleAutoHideJumpButton();
-    }, SCROLL_STOP_DELAY_MS);
-  };
+  });
 
   if (!session) {
     return (
@@ -805,11 +736,33 @@ export function TranscriptPane({
 
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
+          key={session.id}
           ref={scrollRef}
-          onScroll={handleScroll}
+          onScroll={onScroll}
+          style={{ overflowAnchor: "none" }}
           className="flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
         >
+          {earlierTurns && (
+            <div className="mb-3 flex justify-center">
+              <button
+                type="button"
+                disabled={earlierTurns.state === "loading"}
+                onClick={() => {
+                  rememberPosition();
+                  earlierTurns.load();
+                }}
+                className="min-h-11 rounded-full px-4 text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:text-slate-500 dark:text-indigo-300 dark:hover:bg-slate-800"
+              >
+                {earlierTurns.state === "loading"
+                  ? "Loading earlier messages…"
+                  : earlierTurns.state === "error"
+                    ? "Could not load earlier messages. Retry"
+                    : "Load earlier messages"}
+              </button>
+            </div>
+          )}
           <div
+            ref={contentRef}
             className="mx-auto max-w-3xl space-y-5"
             style={{ paddingBottom: `${bottomDockHeight + 24}px` }}
           >
@@ -887,33 +840,7 @@ export function TranscriptPane({
 
         <button
           type="button"
-          onClick={() => scrollToBottom("smooth")}
-          onMouseEnter={() => {
-            jumpButtonHoveredRef.current = true;
-            if (hideJumpTimerRef.current !== undefined) {
-              window.clearTimeout(hideJumpTimerRef.current);
-              hideJumpTimerRef.current = undefined;
-            }
-          }}
-          onMouseLeave={() => {
-            jumpButtonHoveredRef.current = false;
-            if (showJumpButton && !jumpButtonFocusedRef.current) {
-              scheduleAutoHideJumpButton();
-            }
-          }}
-          onFocus={() => {
-            jumpButtonFocusedRef.current = true;
-            if (hideJumpTimerRef.current !== undefined) {
-              window.clearTimeout(hideJumpTimerRef.current);
-              hideJumpTimerRef.current = undefined;
-            }
-          }}
-          onBlur={() => {
-            jumpButtonFocusedRef.current = false;
-            if (showJumpButton && !jumpButtonHoveredRef.current) {
-              scheduleAutoHideJumpButton();
-            }
-          }}
+          onClick={jumpToLatest}
           aria-label="Scroll to latest"
           title="Scroll to latest"
           aria-hidden={!showJumpButton}

@@ -252,13 +252,18 @@ export function renameSession(
   });
 }
 
-export function fetchSessionEvents(
+const INITIAL_TURNS = 5;
+const EARLIER_TURNS = 10;
+
+export function fetchEarlierTurns(
   sessionId: string,
-  afterSeq = 0,
+  beforeSeq: number,
+  signal: AbortSignal,
 ): Promise<UnifiedEvent[]> {
   const encodedId = encodeURIComponent(sessionId);
   return requestJson<UnifiedEvent[]>(
-    `/api/v1/sessions/${encodedId}/events?afterSeq=${afterSeq}`,
+    `/api/v1/sessions/${encodedId}/events?turnLimit=${EARLIER_TURNS}&beforeSeq=${beforeSeq}`,
+    { signal },
   );
 }
 
@@ -269,9 +274,23 @@ export function getGlobalEventsUrl(): string {
 export function getSessionEventsStreamUrl(
   sessionId: string,
   afterSeq: number,
+  includeSeq?: number,
+  anchorKey?: string,
 ): string {
   const encodedId = encodeURIComponent(sessionId);
-  return `/api/v1/sessions/${encodedId}/events?stream=1&afterSeq=${afterSeq}`;
+  const params = new URLSearchParams({
+    stream: "1",
+    afterSeq: String(afterSeq),
+  });
+  if (!afterSeq) {
+    params.set("turnLimit", String(INITIAL_TURNS));
+    if (includeSeq) {
+      params.set("includeSeq", String(includeSeq));
+      if (anchorKey && anchorKey.length <= 512)
+        params.set("anchorKey", anchorKey);
+    }
+  }
+  return `/api/v1/sessions/${encodedId}/events?${params}`;
 }
 
 export function sendSessionMessage(

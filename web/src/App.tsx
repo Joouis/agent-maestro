@@ -23,7 +23,6 @@ import {
   fetchPodiumWorkspaces,
   fetchSession,
   fetchSessionConfigOptions,
-  fetchSessionEvents,
   fetchSessions,
   forkSession,
   generateClientRequestId,
@@ -53,6 +52,8 @@ import {
 } from "./components/NewChatPane";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
+import { useEarlierTurns } from "./components/useEarlierTurns";
+import type { ReadingPosition } from "./components/useTranscriptScroll";
 import { useTheme } from "./theme";
 import {
   type AgentId,
@@ -188,22 +189,6 @@ function mergeSessionList(
   return next;
 }
 
-function mergeEventsBySeq(
-  fresh: UnifiedEvent[],
-  existing: UnifiedEvent[],
-): UnifiedEvent[] {
-  const bySeq = new Map<number, UnifiedEvent>();
-  for (const ev of fresh) {
-    bySeq.set(ev.seq, ev);
-  }
-  for (const ev of existing) {
-    if (!bySeq.has(ev.seq)) {
-      bySeq.set(ev.seq, ev);
-    }
-  }
-  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-}
-
 export function App() {
   const { theme, resolvedTheme, cycleTheme } = useTheme();
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -257,6 +242,11 @@ export function App() {
     text: string;
   } | null>(null);
   const [events, setEvents] = useState<UnifiedEvent[]>([]);
+  const [transcriptReplay, setTranscriptReplay] = useState<{
+    id: string;
+    complete: boolean;
+  } | null>(null);
+  const readingPositions = useRef(new Map<string, ReadingPosition>());
   const [pendingInteractions, setPendingInteractions] = useState<
     PendingInteraction[]
   >([]);
@@ -499,6 +489,10 @@ export function App() {
       }
       deletedEndpointsRef.current.add(endpointId);
       purgeEndpointDraftStorage(endpointId);
+      for (const id of readingPositions.current.keys()) {
+        if (getEndpointIdFromSessionId(id) === endpointId)
+          readingPositions.current.delete(id);
+      }
       for (const key of Object.keys(agentConfigCacheRef.current)) {
         if (key.startsWith(`${endpointId}:`)) {
           delete agentConfigCacheRef.current[key];
@@ -519,6 +513,7 @@ export function App() {
 
   const handleDeadSelectedSession = useCallback(
     (sessionId: string, reason?: string) => {
+      readingPositions.current.delete(sessionId);
       removedSessionReasonsRef.current.set(sessionId, {
         reason,
         removedAt: Date.now(),
@@ -1195,6 +1190,8 @@ export function App() {
   useEffect(() => {
     if (!isAuthorized || !selectedSessionId) {
       prevStreamSessionIdRef.current = null;
+      if (!isAuthorized) readingPositions.current.clear();
+      setTranscriptReplay(null);
       setEvents([]);
       setPendingInteractions([]);
       setPeerStreamError(null);
@@ -1204,6 +1201,8 @@ export function App() {
     }
 
     const sessionChanged = prevStreamSessionIdRef.current !== selectedSessionId;
+    if (sessionChanged)
+      setTranscriptReplay({ id: selectedSessionId, complete: false });
     if (selectedEndpointDegraded) {
       if (sessionChanged) {
         prevStreamSessionIdRef.current = selectedSessionId;
@@ -1247,8 +1246,14 @@ export function App() {
         // Clear stale cards before the fresh stream replays currently pending interactions.
         setPendingInteractions([]);
       }
+      const position = readingPositions.current.get(selectedSessionId);
       source = new EventSource(
-        getSessionEventsStreamUrl(selectedSessionId, afterSeq),
+        getSessionEventsStreamUrl(
+          selectedSessionId,
+          afterSeq,
+          position?.seq,
+          position?.key,
+        ),
         { withCredentials: true },
       );
 
@@ -1260,7 +1265,6 @@ export function App() {
           }
           setPeerStreamError(null);
           setSessionConn("connected");
-          setEventsLoading(false);
         }
       };
 
@@ -1328,6 +1332,8 @@ export function App() {
       source.addEventListener("replay_complete", () => {
         if (!closed) {
           replayComplete = true;
+          setEventsLoading(false);
+          setTranscriptReplay({ id: selectedSessionId, complete: true });
           dropRetryAttempt = 0;
           errorRetryAttempt = 0;
         }
@@ -1401,34 +1407,16 @@ export function App() {
         if (closed) {
           return;
         }
+        // A reset starts a new sequence space. Subscribe again from the latest
+        // window instead of merging a full JSON snapshot with the retired stream.
+        closed = true;
+        source?.close();
         highestSeqRef.current = 0;
+        setTranscriptReplay({ id: selectedSessionId, complete: false });
         setEvents([]);
-        void fetchSessionEvents(selectedSessionId, 0)
-          .then((fresh) => {
-            if (closed) {
-              return;
-            }
-            setEvents((prev) => {
-              const merged = mergeEventsBySeq(fresh, prev);
-              if (merged.length > 0) {
-                highestSeqRef.current = Math.max(
-                  highestSeqRef.current,
-                  merged[merged.length - 1].seq,
-                );
-              }
-              return merged;
-            });
-          })
-          .catch((err) => {
-            if (closed) {
-              return;
-            }
-            if (isAuthOrOriginError(err)) {
-              void checkAuth();
-            } else if (err instanceof ApiError && err.status === 404) {
-              handleDeadSelectedSession(selectedSessionId);
-            }
-          });
+        setPendingInteractions([]);
+        setEventsLoading(true);
+        setStreamRetryNonce((n) => n + 1);
       });
 
       source.onerror = () => {
@@ -2339,6 +2327,7 @@ export function App() {
     remoteAgentsEpochRef.current = {};
     forkingSessionIdRef.current = null;
     activeComposerDraftRef.current = null;
+    readingPositions.current.clear();
     pendingForkRef.current = null;
     // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
     try {
@@ -2986,6 +2975,26 @@ export function App() {
     }
   };
 
+  // Selection changes before the new stream replaces the previous transcript.
+  const currentHistory = transcriptReplay?.id === selectedSessionId;
+  const onHistoryError = useCallback(
+    (sessionId: string, error: unknown) => {
+      if (sessionId !== selectedSessionIdRef.current) return;
+      if (error instanceof ApiError && error.status === 404)
+        handleDeadSelectedSession(sessionId, error.message);
+      else handleControlError(error);
+    },
+    [handleControlError, handleDeadSelectedSession],
+  );
+  const earlierTurns = useEarlierTurns(
+    isAuthorized && currentHistory && transcriptReplay?.complete
+      ? selectedSessionId
+      : null,
+    events[0]?.seq,
+    setEvents,
+    onHistoryError,
+  );
+
   if (!authStatus) {
     return (
       <div className="flex h-full items-center justify-center bg-slate-50 text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
@@ -3134,14 +3143,17 @@ export function App() {
                   : null
               }
               configOptionsLoading={configOptionsLoading}
-              events={events}
+              events={currentHistory ? events : []}
+              readingPositions={readingPositions.current}
+              earlierTurns={earlierTurns}
+              replayComplete={currentHistory && !!transcriptReplay?.complete}
               optimisticUserText={
                 optimisticUserMessage?.sessionId === selectedSessionId
                   ? optimisticUserMessage.text
                   : null
               }
-              pendingInteractions={pendingInteractions}
-              loading={eventsLoading}
+              pendingInteractions={currentHistory ? pendingInteractions : []}
+              loading={!currentHistory || eventsLoading}
               connectionState={selectedSessionId ? sessionConn : globalConn}
               globalConnectionState={globalConn}
               podiumSettings={podiumSettings}

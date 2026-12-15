@@ -88,6 +88,7 @@ import {
   UpsertPushSubscriptionRequestSchema,
   VapidKeyResponseSchema,
 } from "../schemas/podium";
+import { transcriptWindow } from "../utils/transcriptWindow";
 
 const PODIUM_SSE_KEEPALIVE_MS = 15_000;
 const MAX_RECENT_WORKSPACES = 20;
@@ -770,6 +771,22 @@ const getSessionEventsRoute = createRoute({
     query: z.object({
       afterSeq: z.coerce.number().int().min(0).optional(),
       stream: z.string().optional(),
+      turnLimit: z.coerce.number().int().min(1).max(50).optional().openapi({
+        description:
+          "Limit initial history to recent turns. Resuming after a sequence always returns every newer event.",
+      }),
+      beforeSeq: z.coerce.number().int().positive().optional().openapi({
+        description:
+          "Exclusive upper bound for an older JSON page. Requires turnLimit.",
+      }),
+      anchorKey: z.string().min(1).max(512).optional().openapi({
+        description:
+          "Saved message or work step identifier. Requires includeSeq and takes precedence when history is renumbered.",
+      }),
+      includeSeq: z.coerce.number().int().positive().optional().openapi({
+        description:
+          "Extend the initial window back to the saved reading position. Requires turnLimit.",
+      }),
     }),
   },
   responses: {
@@ -2799,8 +2816,14 @@ export function registerPodiumRoutes(
   app.openapi(getSessionEventsRoute, async (c) => {
     const hub = resolveHub();
     const { id } = c.req.valid("param");
-    const { afterSeq: queryAfterSeq, stream: streamParam } =
-      c.req.valid("query");
+    const {
+      afterSeq: queryAfterSeq,
+      stream: streamParam,
+      turnLimit,
+      beforeSeq,
+      includeSeq,
+      anchorKey,
+    } = c.req.valid("query");
     const accept = c.req.header("accept") ?? "";
     const wantsSse =
       streamParam === "1" ||
@@ -2809,6 +2832,23 @@ export function registerPodiumRoutes(
 
     const lastEventIdSeq = parseNonNegativeInt(c.req.header("last-event-id"));
     const afterSeq = Math.max(queryAfterSeq ?? 0, lastEventIdSeq);
+    if (
+      (anchorKey !== undefined && includeSeq === undefined) ||
+      (beforeSeq !== undefined &&
+        (wantsSse || afterSeq > 0 || includeSeq !== undefined)) ||
+      (turnLimit === undefined &&
+        (beforeSeq !== undefined || includeSeq !== undefined))
+    ) {
+      return c.json(
+        { message: "Invalid transcript window", code: "invalid_request" },
+        400,
+      );
+    }
+    const page =
+      turnLimit !== undefined && afterSeq === 0
+        ? { turnLimit, beforeSeq, includeSeq, anchorKey }
+        : undefined;
+    const resetPage = turnLimit ? { turnLimit } : undefined;
 
     let target: ReturnType<typeof resolveSessionTarget>;
     try {
@@ -2830,6 +2870,7 @@ export function registerPodiumRoutes(
               target.endpointId,
               target.remoteSessionId,
               afterSeq,
+              page,
             );
           return c.json(remoteEvents, 200);
         } catch (error) {
@@ -3066,6 +3107,7 @@ export function registerPodiumRoutes(
             prepared,
             remoteSessionId: target.remoteSessionId,
             afterSeq,
+            page: page ?? resetPage,
             signal: streamAbort.signal,
             onOpen: (controls) => {
               upstreamControls = controls;
@@ -3096,7 +3138,7 @@ export function registerPodiumRoutes(
       if (events === undefined) {
         return c.json({ message: "Session not found" }, 404);
       }
-      return c.json(events, 200);
+      return c.json(transcriptWindow(events, page), 200);
     }
 
     const session = await hub.getSession(localId);
@@ -3419,6 +3461,14 @@ export function registerPodiumRoutes(
           if (buffering) {
             if (item.kind === "reset") {
               sawReset = true;
+              if (snapshotPhase) {
+                // Nothing has been replayed yet. Retire the old buffer and let
+                // the snapshot reader emit reset before history or controls.
+                liveBuffer.length = 0;
+                liveBufferBytes = 0;
+                snapshotOverflowed = false;
+                return;
+              }
             } else if (
               !snapshotPhase &&
               !sawReset &&
@@ -3492,7 +3542,28 @@ export function registerPodiumRoutes(
 
         enqueue(": connected\n\n");
 
-        const initialEvents = (await hub.getEvents(localId, afterSeq)) ?? [];
+        // Include the cursor event in the read (replayEvents skips it). A cold
+        // driver cannot announce a truncation that happened while disconnected.
+        let initialEvents =
+          (await hub.getEvents(localId, Math.max(0, afterSeq - 1))) ?? [];
+        const replaceSnapshot =
+          sawReset || (afterSeq > 0 && !initialEvents.length);
+        if (replaceSnapshot) {
+          highestSentSeq = 0;
+          snapshotHeadSeq = 0;
+          if (
+            !(await writeChunkWithBackpressure(
+              formatSseFrame("reset", { sessionId: localId }),
+            ))
+          ) {
+            return;
+          }
+          // A reset during the read makes even overlapping sequence IDs ambiguous.
+          do {
+            sawReset = false;
+            initialEvents = (await hub.getEvents(localId, 0)) ?? [];
+          } while (sawReset && !closed);
+        }
         for (const ev of initialEvents) {
           if (ev.seq > snapshotHeadSeq) {
             snapshotHeadSeq = ev.seq;
@@ -3523,7 +3594,10 @@ export function registerPodiumRoutes(
             }
           }
         };
-        await replayEvents(initialEvents);
+        // Only a reset starts a new window on resume. Normal catch-up is unbounded.
+        await replayEvents(
+          transcriptWindow(initialEvents, replaceSnapshot ? resetPage : page),
+        );
 
         // Replay any currently pending interactions without advancing `highestSentSeq`.
         const initialPending = hub.getPendingInteractions(localId);
@@ -3589,9 +3663,9 @@ export function registerPodiumRoutes(
             ) {
               break;
             }
-            if (snapshotOverflowed && !closed) {
+            if ((snapshotOverflowed || resetPage) && !closed) {
               const postResetEvents = (await hub.getEvents(localId, 0)) ?? [];
-              await replayEvents(postResetEvents);
+              await replayEvents(transcriptWindow(postResetEvents, resetPage));
               pruneBufferedEventsUpTo(highestSentSeq);
             }
           } else if (buffered.kind === "interaction_request") {

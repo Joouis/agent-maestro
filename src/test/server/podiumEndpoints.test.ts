@@ -1260,6 +1260,57 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         }
       });
 
+      test("a large history page uses smaller whole turns without disconnecting the peer", async function () {
+        this.timeout(12000);
+        const baseUrl = `http://127.0.0.1:${portA}/api/v1`;
+        const res = await fetch(baseUrl + "/endpoints", {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Host B",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.equal(res.status, 201);
+        const { id } = (await res.json()) as { id: string };
+        const path =
+          baseUrl +
+          "/sessions/" +
+          encodeURIComponent(`ep:${id}:codex:remote-1`) +
+          "/events";
+        const text = "x".repeat(1100 * 1024);
+        for (let seq = 2; seq <= 11; seq++) {
+          driverB.emitSessionEvent("remote-1", {
+            kind: "event",
+            event: {
+              seq,
+              ts: new Date().toISOString(),
+              type: "user_message",
+              id: "prompt-" + seq,
+              text,
+            },
+          });
+        }
+        const get = async (before: number) => {
+          const r = await fetch(path + "?turnLimit=10&beforeSeq=" + before, {
+            headers: authHeadersA(),
+          });
+          assert.equal(r.status, 200);
+          return ((await r.json()) as UnifiedEvent[]).map((e) => e.seq);
+        };
+        const last = await get(12);
+        assert.deepEqual(last, [7, 8, 9, 10, 11]);
+        assert.deepEqual(await get(last[0]), [1, 2, 3, 4, 5, 6]);
+        const list = await fetch(baseUrl + "/endpoints", {
+          headers: authHeadersA(),
+        });
+        const endpoints = (
+          (await list.json()) as { endpoints: { id: string; status: string }[] }
+        ).endpoints;
+        assert.equal(endpoints.find((e) => e.id === id)?.status, "connected");
+      });
+
       test("remote session SSE rewrites top-level interaction_request/interaction_resolved/replay_complete/reset sessionId and survives heartbeats", async () => {
         const addB = await fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
           method: "POST",
@@ -1274,11 +1325,38 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         const epB = (await addB.json()) as { id: string };
         const fedId = `ep:${epB.id}:codex:remote-1`;
 
+        const append = (seq: number) =>
+          driverB.emitSessionEvent("remote-1", {
+            kind: "event",
+            event: {
+              seq,
+              ts: "2026-12-11T00:00:01.000Z",
+              type: "user_message",
+              id: "prompt-" + seq,
+              text: "Step " + seq,
+            },
+          });
+        for (let i = 2; i <= 19; i++) {
+          append(i);
+        }
+        const url = `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(fedId)}/events`;
+        const earlier = await fetch(url + "?turnLimit=10&beforeSeq=15", {
+          headers: authHeadersA(),
+        });
+        assert.equal(earlier.status, 200);
+        assert.deepStrictEqual(
+          ((await earlier.json()) as UnifiedEvent[]).map((e) => e.seq),
+          [5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        );
+        const restore = await fetch(url + "?turnLimit=5&includeSeq=12", {
+          headers: authHeadersA(),
+        });
+        assert.equal(((await restore.json()) as UnifiedEvent[])[0].seq, 12);
         const frames: Array<{ event: string; id?: string; data: unknown }> = [];
         const ctrl = new AbortController();
         const streamPromise = safePeerSseRequest({
           baseUrl: `http://127.0.0.1:${portA}`,
-          path: `/api/v1/sessions/${encodeURIComponent(fedId)}/events?stream=1&afterSeq=0`,
+          path: `/api/v1/sessions/${encodeURIComponent(fedId)}/events?stream=1&afterSeq=0&turnLimit=5`,
           headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
           connectTimeoutMs: 3_000,
           idleTimeoutMs: 4_000,
@@ -1296,6 +1374,14 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         await waitForCondition(() =>
           frames.some((f) => f.event === "replay_complete"),
         );
+        const sequences = () =>
+          frames
+            .filter((f) => f.event === "event")
+            .map((f) => (f.data as UnifiedEvent).seq);
+        assert.deepStrictEqual(sequences(), [15, 16, 17, 18, 19]);
+        append(20);
+        await waitForCondition(() => sequences().includes(20));
+        assert.deepStrictEqual(sequences(), [15, 16, 17, 18, 19, 20]);
         const replay = frames.find((f) => f.event === "replay_complete");
         assert.strictEqual(
           (replay?.data as { sessionId: string }).sessionId,

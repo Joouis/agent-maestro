@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
+import { createHash } from "node:crypto";
 import * as os from "os";
 import * as path from "path";
 
@@ -938,6 +939,7 @@ export class CodexRolloutNormalizer {
   private readonly completedByCommandExec = new Set<string>();
   /** Buffered fallback messages from `response_item:message` in case an older rollout has no `item_completed` events. */
   private readonly fallbackMessages: {
+    beforeSeq: number;
     ts: string;
     turnId?: string;
     role: "user" | "assistant";
@@ -1023,7 +1025,7 @@ export class CodexRolloutNormalizer {
       case "event_msg":
         return this.handleEventMsg(payload, ts);
       case "response_item":
-        return this.handleResponseItem(payload, ts);
+        return this.handleResponseItem(payload, ts, asString(record.timestamp));
       default:
         return [];
     }
@@ -1033,37 +1035,37 @@ export class CodexRolloutNormalizer {
    * If a rollout contained no `event_msg:item_completed` messages (older Codex
    * schema), flush any buffered `response_item:message` user/assistant turns.
    */
-  flushFallbackMessages(): UnifiedEvent[] {
-    if (this.sawItemCompletedMessages || this.fallbackMessages.length === 0) {
-      return [];
+  flushFallbackMessages(batch: UnifiedEvent[] = []): UnifiedEvent[] {
+    if (this.sawItemCompletedMessages || !this.fallbackMessages.length) {
+      return batch;
     }
-    const emitted: UnifiedEvent[] = [];
+    // Tool and status events were normalized immediately. Interleave buffered
+    // prompts in file order before publishing any sequence from this read.
+    const merged: UnifiedEvent[] = [];
+    let i = 0;
+    let seq = this.nextSeq - batch.length;
     for (const msg of this.fallbackMessages) {
-      if (msg.role === "user") {
-        if (!this.title) {
-          this.title = truncateTitle(msg.text);
-        }
-        emitted.push({
-          seq: this.nextSeq++,
-          ts: msg.ts,
-          ...(msg.turnId ? { turnId: msg.turnId } : {}),
-          type: "user_message",
-          id: msg.id,
-          text: msg.text,
-        });
-      } else {
-        emitted.push({
-          seq: this.nextSeq++,
-          ts: msg.ts,
-          ...(msg.turnId ? { turnId: msg.turnId } : {}),
-          type: "assistant_text",
-          id: msg.id,
-          text: msg.text,
-        });
+      while (i < batch.length && batch[i].seq < msg.beforeSeq) {
+        merged.push({ ...batch[i++], seq: seq++ });
       }
+      if (msg.role === "user" && !this.title) {
+        this.title = truncateTitle(msg.text);
+      }
+      merged.push({
+        seq: seq++,
+        ts: msg.ts,
+        ...(msg.turnId ? { turnId: msg.turnId } : {}),
+        type: msg.role === "user" ? "user_message" : "assistant_text",
+        id: msg.id,
+        text: msg.text,
+      });
     }
+    while (i < batch.length) {
+      merged.push({ ...batch[i++], seq: seq++ });
+    }
+    this.nextSeq = seq;
     this.fallbackMessages.length = 0;
-    return emitted;
+    return merged;
   }
 
   buildSession(mtimeMs: number, nowMs: number): UnifiedSession {
@@ -1288,8 +1290,10 @@ export class CodexRolloutNormalizer {
   private handleResponseItem(
     payload: Record<string, unknown>,
     ts: string,
+    recordTime?: string,
   ): UnifiedEvent[] {
-    const turnId = extractTurnId(payload) ?? this.currentTurnId;
+    const explicitTurnId = extractTurnId(payload);
+    const turnId = explicitTurnId ?? this.currentTurnId;
     const itemType = asString(payload.type);
 
     if (itemType === "function_call" || itemType === "custom_tool_call") {
@@ -1376,8 +1380,23 @@ export class CodexRolloutNormalizer {
       if (role === "user" && isBoilerplateUserMessage(text)) {
         return [];
       }
-      const id = asString(payload.id) ?? `msg_${this.fallbackMessages.length}`;
-      this.fallbackMessages.push({ ts, turnId, role, id, text });
+      // Only record-local metadata survives a different read boundary or a trimmed prefix.
+      const identity =
+        recordTime ?? (explicitTurnId ? { turnId: explicitTurnId } : null);
+      const id =
+        asString(payload.id) ??
+        "legacy_" +
+          createHash("sha256")
+            .update(JSON.stringify([identity, role, text]))
+            .digest("hex");
+      this.fallbackMessages.push({
+        beforeSeq: this.nextSeq,
+        ts,
+        turnId,
+        role,
+        id,
+        text,
+      });
     }
 
     return [];
@@ -2711,7 +2730,7 @@ export class CodexDriver implements AgentDriver {
     if (!active) {
       return [];
     }
-    await this.pollActiveTail(active, false);
+    await this.pollActiveTail(active, this.viewedNativeIds.has(nativeId));
     if (afterSeq <= 0) {
       return active.events.slice();
     }
@@ -6014,18 +6033,15 @@ export class CodexDriver implements AgentDriver {
           }
         }
 
-        const newEvents: UnifiedEvent[] = [];
+        const batch: UnifiedEvent[] = [];
         for (const line of result.lines) {
-          const produced = state.normalizer.feedLine(line);
-          for (const ev of produced) {
-            state.events.push(ev);
-            newEvents.push(ev);
+          for (const event of state.normalizer.feedLine(line)) {
+            batch.push(event);
           }
         }
-        const fallbackEvents = state.normalizer.flushFallbackMessages();
-        for (const ev of fallbackEvents) {
-          state.events.push(ev);
-          newEvents.push(ev);
+        const newEvents = state.normalizer.flushFallbackMessages(batch);
+        for (const event of newEvents) {
+          state.events.push(event);
         }
 
         const wasInitialized = state.initialized;

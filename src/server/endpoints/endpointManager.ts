@@ -53,6 +53,11 @@ import {
   UnifiedSessionSchema,
 } from "../schemas/podium";
 import {
+  type TranscriptWindow,
+  appendTranscriptWindow,
+  transcriptWindow,
+} from "../utils/transcriptWindow";
+import {
   type ParsedSseFrame,
   PeerSseStatusError,
   type PeerSseStreamControls,
@@ -2264,6 +2269,7 @@ export class EndpointManager {
       schema: z.ZodType<T>;
       timeoutMs?: number;
       maxBodyBytes?: number;
+      historyPage?: boolean;
       isMutation?: boolean;
       signal?: AbortSignal;
       forceVerify?: boolean;
@@ -2303,6 +2309,17 @@ export class EndpointManager {
         this.transportOptions,
       );
     } catch (err) {
+      if (
+        input.historyPage &&
+        err instanceof PeerTransportError &&
+        err.code === "response_too_large"
+      ) {
+        throw new EndpointOperationError(
+          502,
+          "history_page_too_large",
+          "History page exceeds the remote transfer limit",
+        );
+      }
       const mapped = this.mapTransportError(
         err,
         Boolean(input.isMutation),
@@ -2646,15 +2663,47 @@ export class EndpointManager {
     endpointId: string,
     remoteSessionId: string,
     afterSeq: number,
+    page?: TranscriptWindow,
   ): Promise<UnifiedEvent[]> {
     const state = this.requireEnabledEndpoint(endpointId);
-    const query = afterSeq > 0 ? `?afterSeq=${afterSeq}` : "";
-    return this.requestPeerJson(state, {
-      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events${query}`,
-      method: "GET",
-      schema: z.array(UnifiedEventSchema),
-      maxBodyBytes: SESSION_SNAPSHOT_MAX_BYTES,
-    });
+    const params = new URLSearchParams();
+    if (afterSeq > 0) {
+      params.set("afterSeq", String(afterSeq));
+    } else {
+      appendTranscriptWindow(params, page);
+    }
+    let limit = page?.turnLimit ?? 0;
+    const schema = z
+      .array(UnifiedEventSchema)
+      .refine((events) =>
+        events.every((event, i) => !i || event.seq > events[i - 1].seq),
+      );
+    for (;;) {
+      const query = params.size ? "?" + params.toString() : "";
+      try {
+        const events = await this.requestPeerJson(state, {
+          path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events${query}`,
+          method: "GET",
+          schema,
+          historyPage: !!page,
+          maxBodyBytes: SESSION_SNAPSHOT_MAX_BYTES,
+        });
+        // Older peers may ignore the window and return the entire transcript.
+        return transcriptWindow(events, page);
+      } catch (err) {
+        if (
+          !page?.beforeSeq ||
+          limit <= 1 ||
+          !(err instanceof EndpointOperationError) ||
+          err.code !== "history_page_too_large"
+        ) {
+          throw err;
+        }
+        // Retry the read at the same exclusive cursor with fewer whole turns.
+        limit = Math.floor(limit / 2);
+        params.set("turnLimit", String(limit));
+      }
+    }
   }
 
   async proxyRenameSession(
@@ -2893,6 +2942,7 @@ export class EndpointManager {
     >;
     remoteSessionId: string;
     afterSeq: number;
+    page?: TranscriptWindow;
     signal: AbortSignal;
     onOpen?: (controls: PeerSseStreamControls) => void;
     emitFrame: (event: string, data: unknown, id?: string | number) => void;
@@ -2921,6 +2971,7 @@ export class EndpointManager {
     if (afterSeq > 0) {
       params.set("afterSeq", String(afterSeq));
     }
+    appendTranscriptWindow(params, input.page);
     const headers = this.buildPeerHeaders(
       apiKey,
       afterSeq > 0 ? { "Last-Event-ID": String(afterSeq) } : undefined,

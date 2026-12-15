@@ -334,7 +334,8 @@ export async function safePeerJsonRequest(
             typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
           totalBytes += buf.byteLength;
           if (totalBytes > input.maxBodyBytes) {
-            res.destroy();
+            // fail settles before destroying the request. Destroying the response
+            // first can synchronously misreport this as a network abort.
             fail(
               new PeerTransportError(
                 "response_too_large",
