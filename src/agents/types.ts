@@ -11,6 +11,7 @@ export interface AgentCapabilities {
   discoverSessions: boolean;
   liveTail: boolean;
   sendMessage: boolean;
+  replyToExternalSession?: boolean;
   steerTurn: boolean;
   approveInteraction: boolean;
   interruptTurn: boolean;
@@ -68,6 +69,7 @@ export interface AgentInfo {
   displayName: string;
   installed: boolean;
   cliAvailable?: boolean;
+  connector?: { status: "absent" | "installed" | "repair"; connected: number };
   cliVersion?: string;
   storagePath?: string;
   storageReadable: boolean;
@@ -168,16 +170,19 @@ export interface InteractionResolution {
   outcome: InteractionOutcome;
 }
 
-export type SendMessageMode = "auto" | "start" | "steer";
+export type SendMessageMode = "auto" | "start" | "steer" | "externalReply";
 
 export interface SendMessageInput {
   text: string;
   /** Default "auto": steer if a turn is currently running, otherwise start a new turn. */
   mode?: SendMessageMode;
+  externalReplyToken?: string;
+  clientRequestId?: string;
 }
 
 export interface SendMessageResult {
-  action: "started" | "steered";
+  action: "started" | "steered" | "submitted";
+  receiptId?: string;
   turnId?: string;
 }
 
@@ -240,6 +245,7 @@ export type AgentControlErrorCode =
   | "workspace_forbidden"
   | "idempotency_conflict"
   | "session_busy"
+  | "delivery_unconfirmed"
   | "turn_in_progress"
   | "interaction_not_found"
   | "turn_not_running"
@@ -286,6 +292,7 @@ export interface UnifiedSession {
   status: SessionStatus;
   capabilities: AgentCapabilities;
   config?: SessionConfig;
+  externalReplyToken?: string;
   lockState?: SessionLockState;
   lockReason?: string;
   /** Most recent terminal runtime error (e.g. turn-1 prompt rejection or session_id mismatch), cleared on next turn start. */

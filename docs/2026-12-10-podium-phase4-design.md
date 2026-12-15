@@ -29,11 +29,11 @@ Phases 1–3b brought **Codex** and **Claude Code** into Podium's unified `Sessi
 
 ### Non-Goals (Phase 4)
 
-- **No New Chat / session creation** (`session/new` from `/podium` is deferred to a later phase).
-- **No external Copilot CLI Extension Bridge (`--experimental` `joinSession`) or external `agy` hook interception:** external sessions opened in another terminal are watched live read-only with conflict guards, and managed control (including inline tool approvals, follow-up prompts, and cancel) takes over cleanly once the external terminal closes.
-- **No Fork & Takeover** (`forkSession: false`).
+- [New Chat](2026-12-11-podium-new-chat-design.md) shipped on the branch after Phase 4.
+- **External Copilot and Antigravity sessions.** Phase 4 waits for the original client to release a session before starting managed ACP control. The later [Copilot extension](2026-12-14-podium-external-session-reply-design.md#copilot-delivery-and-setup) enables replies through a connected idle session. Antigravity remains watch-only while externally locked.
+- [Session Fork](2026-12-11-podium-session-fork-design.md) later added independent branches for eligible conversations.
 - **No native C++ addons** (`sqlite3`, `node-pty`, native `flock` bindings).
-- **No push/webhook notifications** (Telegram / Feishu / Web Push).
+- [Web Push](2026-12-12-podium-notifications-pwa-design.md) was added after Phase 4. Telegram and Feishu delivery remain out of scope.
 
 ---
 

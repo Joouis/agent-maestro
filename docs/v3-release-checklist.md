@@ -61,6 +61,8 @@
 
 ---
 
+- [ ] **External idle replies.** Follow the [browser smoke checklist](../.agents/skills/podium-e2e/SKILL.md#idle-replies-to-an-external-session) for each supported client. Check original owner retention, reconnect without replay, connector removal and remote authorization before marking support verified.
+
 ## P1 — Strongly Recommended Before Release
 
 - [ ] **Long-session & scale stress test:** Session list with 200+ sessions across 4 agents, single transcript with 1,000+ events / large diffs / huge tool outputs — verify initial load latency, scroll FPS, and memory.

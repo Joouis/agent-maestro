@@ -228,3 +228,169 @@ suite("SessionHub Test Suite", () => {
     agy.notifyPendingChanged();
   });
 });
+
+suite("Idle external replies", () => {
+  const request = (
+    externalReplyToken: string,
+    clientRequestId = "req-000001",
+  ) => ({
+    mode: "externalReply" as const,
+    text: "follow up",
+    externalReplyToken,
+    clientRequestId,
+  });
+  test("one admission for concurrent tabs and idempotent retries, including after the next turn", async () => {
+    const { driver } = createFakeDriver();
+    let state = "idle-1",
+      calls = 0;
+    driver.externalReplyState = async () => state;
+    driver.sendExternalReply = async (id, expected, text) => {
+      assert.equal(id, "s1");
+      assert.equal(expected, state);
+      assert.equal(text, "follow up");
+      calls++;
+      return "native";
+    };
+    const hub = new SessionHub([driver]);
+    const id = "codex:s1";
+    try {
+      const a = await hub.getSessionDetail(id);
+      const b = await hub.getSessionDetail(id);
+      assert.ok(a?.externalReplyToken);
+      assert.equal(a.capabilities.replyToExternalSession, true);
+      assert.equal(b?.externalReplyToken, a.externalReplyToken);
+      assert.equal((await hub.getSession(id))?.externalReplyToken, undefined);
+      const payload = request(a.externalReplyToken);
+      const first = hub.sendMessage(id, payload);
+      const duplicate = hub.sendMessage(id, payload);
+      await assert.rejects(
+        hub.sendMessage(id, request(a.externalReplyToken, "req-000002")),
+        { code: "session_busy" },
+      );
+      assert.deepEqual(await first, {
+        action: "submitted",
+        receiptId: "native",
+      });
+      assert.deepEqual(await duplicate, await first);
+      assert.equal(
+        (await hub.getSessionDetail(id))?.externalReplyToken,
+        undefined,
+      );
+      await assert.rejects(
+        hub.sendMessage(id, { ...payload, text: "conflict" }),
+        { code: "idempotency_conflict" },
+      );
+      state = "idle-2";
+      const next = await hub.getSessionDetail(id);
+      assert.ok(next?.externalReplyToken);
+      assert.notEqual(next.externalReplyToken, a.externalReplyToken);
+      assert.deepEqual(await hub.sendMessage(id, payload), await first);
+      assert.equal(calls, 1);
+      await assert.rejects(
+        hub.sendMessage(id, request(a.externalReplyToken, "req-000003")),
+        { code: "session_busy" },
+      );
+      await hub.sendMessage(id, request(next.externalReplyToken, "req-000003"));
+      assert.equal(calls, 2);
+    } finally {
+      hub.dispose();
+    }
+  });
+  test("a lost receipt never replays. Expiry requires fresh evidence and invalidates the old token", async () => {
+    const { driver } = createFakeDriver();
+    let clock = 0,
+      calls = 0;
+    const id = "codex:s1";
+    const hub = new SessionHub([driver], { now: () => clock });
+    driver.externalReplyState = async () => "first";
+    driver.sendExternalReply = async () => {
+      calls++;
+      throw new Error("transport closed");
+    };
+    try {
+      const token = (await hub.getSessionDetail(id))!.externalReplyToken!;
+      for (let i = 0; i < 2; i++) {
+        await assert.rejects(hub.sendMessage(id, request(token)), {
+          code: "delivery_unconfirmed",
+        });
+      }
+      assert.equal(calls, 1);
+      clock += 31000;
+      assert.equal(
+        (await hub.getSessionDetail(id))?.externalReplyToken,
+        undefined,
+      );
+      driver.externalReplyState = async () => "new-turn";
+      assert.ok((await hub.getSessionDetail(id))?.externalReplyToken);
+      clock += 130000;
+      driver.externalReplyState = async () => undefined;
+      assert.equal(
+        (await hub.getSessionDetail(id))?.externalReplyToken,
+        undefined,
+      );
+      await assert.rejects(hub.sendMessage(id, request(token)), {
+        code: "session_busy",
+      });
+      assert.equal(calls, 1);
+    } finally {
+      hub.dispose();
+    }
+  });
+  test("capacity pressure cannot reopen a consumed idle turn", async () => {
+    const { driver } = createFakeDriver();
+    const base = (await driver.getSession("s1"))!;
+    driver.getSession = async (nativeId) => ({
+      ...base,
+      id: "codex:" + nativeId,
+      nativeId,
+    });
+    driver.externalReplyState = async () => "idle";
+    driver.sendExternalReply = async () => "receipt";
+    let clock = 0;
+    const hub = new SessionHub([driver], { now: () => clock });
+    try {
+      const first = (await hub.getSessionDetail(base.id))!;
+      await hub.sendMessage(base.id, request(first.externalReplyToken!));
+      clock += 31_000;
+      for (let i = 0; i < 512; i++) {
+        await hub.getSessionDetail("codex:other-" + i);
+      }
+      clock += 130_000;
+      assert.ok((await hub.getSessionDetail("codex:next"))?.externalReplyToken);
+      assert.equal(
+        (await hub.getSessionDetail(base.id))?.externalReplyToken,
+        undefined,
+      );
+    } finally {
+      hub.dispose();
+    }
+  });
+  test("never offers replies for managed, waiting or running sessions", async () => {
+    const { driver } = createFakeDriver();
+    const sample = (await driver.getSession("s1"))!;
+    driver.externalReplyState = async () => "state";
+    driver.sendExternalReply = async () => "receipt";
+    const hub = new SessionHub([driver]);
+    try {
+      for (const status of [
+        "running",
+        "waiting_approval",
+        "waiting_question",
+        "error",
+        "idle",
+      ] as const) {
+        driver.getSession = async () => ({
+          ...sample,
+          status,
+          controlMode: status === "idle" ? "managed" : "discovered",
+        });
+        assert.equal(
+          (await hub.getSessionDetail(sample.id))?.externalReplyToken,
+          undefined,
+        );
+      }
+    } finally {
+      hub.dispose();
+    }
+  });
+});

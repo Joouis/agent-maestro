@@ -1,5 +1,6 @@
 import { logger } from "../utils/logger";
 import type { AgentDriver, ProbeOptions } from "./driver";
+import { ExternalReplies } from "./externalReplies";
 import {
   AgentControlError,
   type AgentId,
@@ -104,6 +105,7 @@ type SessionEventListener = (event: SessionStreamEvent) => void;
  * pending interactions), keeping background I/O at zero when Podium is closed.
  */
 export class SessionHub {
+  private readonly externalReplies: ExternalReplies;
   private readonly drivers = new Map<AgentId, AgentDriver>();
   private readonly globalListeners = new Map<
     GlobalListener,
@@ -135,6 +137,7 @@ export class SessionHub {
     this.createIdempotencyTtlMs =
       options.createIdempotencyTtlMs ?? DEFAULT_CREATE_IDEMPOTENCY_TTL_MS;
     this.now = options.now ?? (() => Date.now());
+    this.externalReplies = new ExternalReplies(this.now);
     for (const driver of drivers) {
       this.registerDriver(driver);
     }
@@ -262,6 +265,12 @@ export class SessionHub {
     return driver.getSession(parsed.nativeId);
   }
 
+  async getSessionDetail(id: string): Promise<UnifiedSession | undefined> {
+    const s = await this.getSession(id);
+    const driver = s && this.drivers.get(s.agentId);
+    return s && driver ? this.externalReplies.detail(driver, s) : s;
+  }
+
   async getEvents(
     sessionId: string,
     afterSeq = 0,
@@ -297,6 +306,25 @@ export class SessionHub {
     sessionId: string,
     input: SendMessageInput,
   ): Promise<SendMessageResult> {
+    if (input.mode === "externalReply") {
+      const parsed = parseSessionId(sessionId);
+      const driver = parsed && this.drivers.get(parsed.agentId);
+      if (!parsed || !driver) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      return this.externalReplies.send(
+        driver,
+        sessionId,
+        parsed.nativeId,
+        input,
+      );
+    }
+    if (this.externalReplies.pending(sessionId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Waiting for the external client to pick up the previous message",
+      );
+    }
     const { driver, nativeId } = await this.requireSessionDriver(sessionId);
     if (!driver.sendMessage) {
       throw new AgentControlError(
@@ -985,6 +1013,7 @@ export class SessionHub {
     this.globalClientCountListeners.clear();
     this.interactiveGlobalClientCountListeners.clear();
     this.sessionListeners.clear();
+    this.externalReplies.dispose();
     this.mutationIdempotency.clear();
     for (const cb of Array.from(this.disposeListeners)) {
       this.disposeListeners.delete(cb);

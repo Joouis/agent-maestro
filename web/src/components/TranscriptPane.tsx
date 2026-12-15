@@ -69,7 +69,11 @@ interface TranscriptPaneProps {
     patch: UpdateSessionConfigInput,
   ) => Promise<UnifiedSession>;
   onRefreshSession: () => Promise<UnifiedSession | undefined>;
-  onSendMessage: (text: string, mode?: SendMessageMode) => Promise<void>;
+  onSendMessage: (
+    text: string,
+    mode?: SendMessageMode,
+    token?: string,
+  ) => Promise<void>;
   onInterruptTurn: () => Promise<void>;
   onRespondInteraction: (
     requestId: string,
@@ -85,6 +89,8 @@ const SCROLL_STOP_DELAY_MS = 180;
 const JUMP_BUTTON_AUTO_HIDE_MS = 3000;
 
 function controlModeLabel(session: UnifiedSession): string {
+  if (session.capabilities.replyToExternalSession && session.externalReplyToken)
+    return "External · reply available";
   if (session.controlMode === "attached") {
     return "Attached";
   }

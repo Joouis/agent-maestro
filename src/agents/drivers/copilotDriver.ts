@@ -12,6 +12,7 @@ import {
   probeCliVersion,
 } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
+import type { CopilotConnector } from "../copilotConnector";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { JsonlTailer } from "../jsonlTailer";
 import {
@@ -190,6 +191,7 @@ const COPILOT_ACP_META = {
 };
 
 export interface CopilotDriverOptions {
+  connector?: CopilotConnector;
   /** Resolves the Copilot home directory (defaults to `COPILOT_HOME` or `~/.copilot`). */
   getCopilotHome?: () => string;
   /** Override `copilot` binary path/name (default `"copilot"`). */
@@ -1020,7 +1022,16 @@ export class CopilotDriver implements AgentDriver {
   private pollTimer?: NodeJS.Timeout;
   private rescanInFlight?: Promise<void>;
 
+  private readonly connector?: CopilotConnector;
   constructor(options: CopilotDriverOptions = {}) {
+    this.connector = options.connector;
+    if (this.connector) {
+      this.connector.onChange = (id) => {
+        if (!this.managed.hasRuntime(id)) {
+          void this.emitSessionUpdate(id).catch(() => {});
+        }
+      };
+    }
     this.getCopilotHome =
       options.getCopilotHome ??
       (() => process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot"));
@@ -1500,6 +1511,7 @@ export class CopilotDriver implements AgentDriver {
     return {
       id: this.id,
       displayName: "GitHub Copilot",
+      ...(this.connector ? { connector: await this.connector.status() } : {}),
       installed,
       cliAvailable,
       ...(cliVersion ? { cliVersion } : {}),
@@ -2562,6 +2574,91 @@ export class CopilotDriver implements AgentDriver {
     return { session };
   }
 
+  private externalEligible(id: string) {
+    return (
+      !this.disposed &&
+      !this.managed.hasRuntime(id) &&
+      !this.managed.hasActiveTurn(id) &&
+      !this.createdSessions.has(id) &&
+      !this.stagedCreatedSessions.has(id) &&
+      !this.sendAdmissions.has(id) &&
+      !this.pendingConfigOverrides.has(id) &&
+      !this.activeConfigUpdates.has(id) &&
+      !this.configChains.has(id) &&
+      !this.renameChains.has(id) &&
+      !this.getPendingInteractions(id).length
+    );
+  }
+  async externalReplyState(id: string) {
+    const state = this.connector?.state(id);
+    if (
+      !state ||
+      !this.externalEligible(id) ||
+      (await this.isCrossOsHomeCanonical())
+    ) {
+      return;
+    }
+    const s = await this.getSession(id);
+    const meta = await this.readWorkspaceMeta(id);
+    const tail = this.activeTails.get(id);
+    if (
+      !tail ||
+      !s ||
+      s.status !== "idle" ||
+      !meta.cwd ||
+      this.isPreTurnForkWorkspace(meta, tail) ||
+      !this.externalEligible(id)
+    ) {
+      return;
+    }
+    if (
+      meta.forkedFrom ||
+      meta.forkSafeMode ||
+      meta.forkBaseUserTurns !== undefined
+    ) {
+      if (
+        !meta.forkCwdDev ||
+        !meta.forkCwdIno ||
+        meta.forkBaseUserTurns === undefined
+      ) {
+        return;
+      }
+      const expected = parseSerializedCwdIdentity(
+        { canonicalPath: meta.cwd, dev: meta.forkCwdDev, ino: meta.forkCwdIno },
+        meta.cwd,
+      );
+      if (!expected) {
+        return;
+      }
+      await verifyAuthorizedDirectoryIdentity(s.cwd, expected, {
+        platform: this.platform,
+      });
+    }
+    if (this.connector?.state(id) === state && this.externalEligible(id)) {
+      return state;
+    }
+  }
+  async sendExternalReply(id: string, expected: string, text: string) {
+    if (
+      !this.connector ||
+      (await this.externalReplyState(id)) !== expected ||
+      !this.externalEligible(id)
+    ) {
+      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+    this.sendAdmissions.set(id, (this.sendAdmissions.get(id) ?? 0) + 1);
+    try {
+      return await this.connector.send(id, expected, text);
+    } finally {
+      const count = (this.sendAdmissions.get(id) ?? 1) - 1;
+      if (count > 0) {
+        this.sendAdmissions.set(id, count);
+      } else {
+        this.sendAdmissions.delete(id);
+      }
+    }
+  }
+
   async sendMessage(
     nativeId: string,
     input: SendMessageInput,
@@ -3041,6 +3138,10 @@ export class CopilotDriver implements AgentDriver {
     }
     this.probeClients.clear();
     this.configProbeInFlight = undefined;
+    if (this.connector) {
+      this.connector.onChange = undefined;
+      this.connector.reset();
+    }
     this.managed.dispose();
     this.extraOwnedPidsBySession.clear();
     this.stagedCreatedSessions.clear();
@@ -3805,7 +3906,12 @@ export class CopilotDriver implements AgentDriver {
       }
     }
 
-    return { busy: externalAlive.length > 0, externalPids: externalAlive };
+    return {
+      busy:
+        externalAlive.length > 0 ||
+        this.connector?.owns(nativeId, ownedPids, extraOwned) === true,
+      externalPids: externalAlive,
+    };
   }
 
   private async ensureTail(
@@ -4116,6 +4222,7 @@ export class CopilotDriver implements AgentDriver {
       session.status,
       session.controlMode,
       session.lockState,
+      this.connector?.state(session.nativeId),
       session.lastError,
       session.updatedAt,
       session.config?.model,

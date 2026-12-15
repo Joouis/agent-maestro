@@ -469,7 +469,16 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           },
         ],
       });
+      raw.externalReplyToken = "private-token";
+      raw.capabilities.replyToExternalSession = true;
       const fed = federateSession({ id: "ep123456", name: "MacBook" }, raw);
+      assert.equal(fed?.externalReplyToken, undefined);
+      assert.equal(fed?.capabilities.replyToExternalSession, undefined);
+      assert.equal(
+        federateSession({ id: "ep123456", name: "MacBook" }, raw, true)
+          ?.externalReplyToken,
+        "private-token",
+      );
       assert.ok(fed);
       assert.strictEqual(fed.id, "ep:ep123456:codex:s1");
       assert.strictEqual(fed.forkedFrom, "ep:ep123456:codex:parent");

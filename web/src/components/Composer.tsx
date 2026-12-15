@@ -34,7 +34,11 @@ interface ComposerProps {
   onInitialDraftConsumed?: () => void;
   onDraftChange?: (draft: string) => void;
   onRefreshSession: () => Promise<UnifiedSession | undefined>;
-  onSendMessage: (text: string, mode?: SendMessageMode) => Promise<void>;
+  onSendMessage: (
+    text: string,
+    mode?: SendMessageMode,
+    token?: string,
+  ) => Promise<void>;
   onUpdateSessionConfig?: (
     sessionId: string,
     patch: UpdateSessionConfigInput,
@@ -111,15 +115,42 @@ export function Composer({
     }
   }, [session.lockState, retryUnlocked]);
 
-  const isBusyLocked = session.lockState === "busy" && !retryUnlocked;
-  const canSend = isBusyLocked
-    ? false
-    : session.capabilities.sendMessage || retryUnlocked;
+  const [submitted, setSubmitted] = useState<string>();
+  const [draftToken, setDraftToken] = useState<string>();
+  const replyToken =
+    session.status === "idle" &&
+    session.capabilities.replyToExternalSession &&
+    globalConnectionState === "connected"
+      ? session.externalReplyToken
+      : undefined;
+  const external = !!replyToken && submitted !== replyToken;
+  // A detail probe can finish after the user starts typing or restores a draft.
+  useEffect(() => {
+    if (external && draft.trim() && !draftToken) setDraftToken(replyToken);
+  }, [draft, draftToken, external, replyToken]);
+  const staleDraft = !!draftToken && draftToken !== replyToken;
+  const isBusyLocked =
+    session.lockState === "busy" &&
+    !external &&
+    (!retryUnlocked || !!replyToken);
+  const canSend =
+    isBusyLocked || (submitted && !external)
+      ? false
+      : external || session.capabilities.sendMessage || retryUnlocked;
   const isRunning = session.status === "running";
   const isWaitingInteraction =
     hasPendingInteractions ||
     session.status === "waiting_approval" ||
     session.status === "waiting_question";
+  useEffect(() => {
+    if (!submitted) return;
+    if (isRunning || external) {
+      setSubmitted(undefined);
+      return;
+    }
+    const timeout = window.setTimeout(() => setSubmitted(undefined), 30_000);
+    return () => window.clearTimeout(timeout);
+  }, [isRunning, external, replyToken, submitted]);
   const canSteer = isRunning && session.capabilities.steerTurn;
   const canSubmitNow =
     canSend &&
@@ -168,7 +199,11 @@ export function Composer({
           ? canSteer
             ? "Steer this running turn... (Ctrl/Cmd+Enter to send)"
             : "Running..."
-          : "Send a follow-up message... (Ctrl/Cmd+Enter to send)";
+          : external
+            ? "Reply in the open " +
+              (session.agentId === "codex" ? "Codex" : "Copilot") +
+              " session…"
+            : "Send a follow-up message... (Ctrl/Cmd+Enter to send)";
 
   // Claude PermissionRequest HTTP Hook & Away Mode remain local-only in v1.
   const showClaudeHookHint =
@@ -182,18 +217,23 @@ export function Composer({
 
   const submitMessage = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || !canSubmitNow || sending || configUpdating) {
+    if (!trimmed || staleDraft || !canSubmitNow || sending || configUpdating) {
       return;
     }
 
     setSending(true);
     setError(null);
     try {
-      await onSendMessage(trimmed, "auto");
+      if (external) {
+        setDraftToken(replyToken);
+        await onSendMessage(trimmed, "externalReply", replyToken);
+        if (mountedRef.current) setSubmitted(replyToken);
+      } else await onSendMessage(trimmed, "auto");
       if (!mountedRef.current) {
         return;
       }
       setDraft("");
+      setDraftToken(undefined);
       setRetryUnlocked(false);
     } catch (err) {
       if (!mountedRef.current) {
@@ -281,6 +321,34 @@ export function Composer({
   return (
     <div className="pointer-events-none px-3 pb-3 md:px-6 md:pb-4">
       <div className="pointer-events-auto mx-auto max-w-3xl">
+        {submitted && !error && session.status === "idle" && !external && (
+          <p
+            role="status"
+            className="mb-2 text-xs text-slate-600 dark:text-slate-300"
+          >
+            Submitted to the original client. Waiting for the conversation to
+            update.
+          </p>
+        )}
+        {staleDraft && (
+          <p
+            role="status"
+            className="mb-2 text-xs text-amber-700 dark:text-amber-300"
+          >
+            Session changed. Review your draft before sending.{" "}
+            {canSubmitNow &&
+              !isRunning &&
+              globalConnectionState === "connected" && (
+                <button
+                  type="button"
+                  className="underline"
+                  onClick={() => setDraftToken(replyToken)}
+                >
+                  Use current session
+                </button>
+              )}
+          </p>
+        )}
         {error && (
           <div
             role="alert"
@@ -416,7 +484,11 @@ export function Composer({
             rows={1}
             value={draft}
             disabled={!canSubmitNow || sending}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              if (!e.target.value.trim()) setDraftToken(undefined);
+              else if (!draft.trim()) setDraftToken(replyToken);
+              setDraft(e.target.value);
+            }}
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
             title={isCompactReadOnlyBar ? placeholder : undefined}
@@ -464,7 +536,9 @@ export function Composer({
             {(!canInterrupt || canSteer) && canSubmitNow && (
               <button
                 type="button"
-                disabled={sending || configUpdating || !draft.trim()}
+                disabled={
+                  staleDraft || sending || configUpdating || !draft.trim()
+                }
                 onClick={() => void submitMessage()}
                 title={
                   canSteer

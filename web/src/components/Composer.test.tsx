@@ -595,3 +595,89 @@ describe("Composer", () => {
     expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
   });
 });
+describe("External client idle replies", () => {
+  const session = makeSession({
+    agentId: "copilot",
+    controlMode: "discovered",
+    lockState: "busy",
+    externalReplyToken: "idle-token",
+    capabilities: {
+      ...makeSession().capabilities,
+      replyToExternalSession: true,
+      sendMessage: false,
+    },
+  });
+  it("uses the explicit transport under a writer lock and never reuses an accepted offer", async () => {
+    const { props } = renderComposer(session);
+    const text = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(text, { target: { value: "run checks" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
+      expect(props.onSendMessage).toHaveBeenCalledWith(
+        "run checks",
+        "externalReply",
+        "idle-token",
+      ),
+    );
+    await waitFor(() => expect(text.value).toBe(""));
+    expect(text.disabled).toBe(true);
+    expect(screen.getByText(/Submitted to the original/)).toBeTruthy();
+  });
+  it("never silently converts an external draft into ordinary Send on disconnect", async () => {
+    const { props, rerenderWith } = renderComposer(session);
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "not a managed send" } });
+    rerenderWith(
+      makeSession({ agentId: "copilot", controlMode: "discovered" }),
+      { globalConnectionState: "reconnecting" },
+    );
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(props.onSendMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe("not a managed send");
+    expect(screen.getByText(/Session changed/)).toBeTruthy();
+    rerenderWith({ ...session, externalReplyToken: "next-token" });
+    fireEvent.click(screen.getByText("Use current session"));
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(props.onSendMessage).toHaveBeenCalledWith(
+        "not a managed send",
+        "externalReply",
+        "next-token",
+      ),
+    );
+  });
+  it("keeps a draft typed before the probe bound to the attempted external reply", async () => {
+    const ordinary = makeSession({
+      agentId: "copilot",
+      controlMode: "discovered",
+    });
+    const send = vi.fn().mockRejectedValue(new Error("Rejected"));
+    const { rerenderWith } = renderComposer(ordinary, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "started early" } });
+    rerenderWith(session);
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    await screen.findByText("Rejected");
+    expect(send).toHaveBeenCalledWith(
+      "started early",
+      "externalReply",
+      "idle-token",
+    );
+    rerenderWith(ordinary);
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(screen.getByText(/Session changed/)).toBeTruthy();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it("retains uncertain text without replay and blocks while approval is pending", async () => {
+    const send = vi.fn().mockRejectedValue(new Error("Delivery unconfirmed"));
+    const { rerenderWith } = renderComposer(session, { onSendMessage: send });
+    const text = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(text, { target: { value: "keep this draft" } });
+    fireEvent.keyDown(text, { key: "Enter", ctrlKey: true });
+    await screen.findByText("Delivery unconfirmed");
+    rerenderWith(session, { hasPendingInteractions: true });
+    expect(text.disabled).toBe(true);
+    expect(text.value).toBe("keep this draft");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+});

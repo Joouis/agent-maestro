@@ -230,9 +230,14 @@ export function deleteEndpoint(
   );
 }
 
-export function fetchSession(sessionId: string): Promise<UnifiedSession> {
+export function fetchSession(
+  sessionId: string,
+  external = false,
+): Promise<UnifiedSession> {
   const encodedId = encodeURIComponent(sessionId);
-  return requestJson<UnifiedSession>(`/api/v1/sessions/${encodedId}`);
+  return requestJson<UnifiedSession>(
+    `/api/v1/sessions/${encodedId}${external ? "?externalReply=1" : ""}`,
+  );
 }
 
 export function renameSession(
@@ -273,6 +278,7 @@ export function sendSessionMessage(
   sessionId: string,
   text: string,
   mode: SendMessageMode = "auto",
+  externalReplyToken?: string,
 ): Promise<SendMessageResult> {
   const encodedId = encodeURIComponent(sessionId);
   return requestJson<SendMessageResult>(
@@ -280,7 +286,13 @@ export function sendSessionMessage(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, mode }),
+      body: JSON.stringify({
+        text,
+        mode,
+        ...(mode === "externalReply"
+          ? { externalReplyToken, clientRequestId: generateClientRequestId() }
+          : {}),
+      }),
     },
   );
 }
@@ -309,6 +321,13 @@ export function respondToInteraction(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(reply),
     },
+  );
+}
+
+export function configureCopilot(action: "install" | "repair" | "uninstall") {
+  return requestJson<AgentInfo["connector"]>(
+    "/api/v1/podium/copilot-extension/" + action,
+    { method: "POST" },
   );
 }
 

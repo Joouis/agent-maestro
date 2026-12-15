@@ -17,6 +17,7 @@ import {
   isAgentInstalled,
   isHookDegraded,
 } from "../agentMeta";
+import { configureCopilot } from "../api";
 import type {
   AgentInfo,
   ClaudeHookState,
@@ -606,6 +607,73 @@ export function DoctorModal({
                         </div>
                       )}
 
+                      {agent.id === "copilot" && agent.connector && (
+                        <div
+                          className="flex flex-wrap items-center gap-2 text-xs"
+                          data-testid="copilot-connector"
+                        >
+                          <span>
+                            External replies ·{" "}
+                            {agent.connector.status === "absent"
+                              ? "Not installed"
+                              : agent.connector.status === "repair"
+                                ? "Repair needed"
+                                : "Installed"}{" "}
+                            · {agent.connector.connected} connected
+                          </span>
+                          {!isRemoteTab &&
+                            ["localhost", "127.0.0.1", "[::1]"].includes(
+                              window.location.hostname,
+                            ) &&
+                            (["install", "repair", "uninstall"] as const)
+                              .filter((a) =>
+                                agent.connector?.status === "absent"
+                                  ? a === "install"
+                                  : a !== "install",
+                              )
+                              .map((a) => (
+                                <button
+                                  type="button"
+                                  key={a}
+                                  disabled={refreshing}
+                                  className="font-semibold text-indigo-600 dark:text-indigo-400"
+                                  onClick={async () => {
+                                    if (
+                                      !window.confirm(
+                                        a === "uninstall"
+                                          ? "Remove the Agent Maestro extension and revoke its local connection?"
+                                          : "Write the Agent Maestro extension in your Copilot home for Desktop and CLI? Approve it in Copilot and reopen the session if needed.",
+                                      )
+                                    )
+                                      return;
+                                    setRefreshing(true);
+                                    setRefreshError(null);
+                                    try {
+                                      await configureCopilot(a);
+                                      await onRefresh();
+                                    } catch (err) {
+                                      setRefreshError(
+                                        err instanceof Error
+                                          ? err.message
+                                          : "Update failed",
+                                      );
+                                    } finally {
+                                      setRefreshing(false);
+                                    }
+                                  }}
+                                >
+                                  {a.charAt(0).toUpperCase() + a.slice(1)}
+                                </button>
+                              ))}
+                          {!isRemoteTab &&
+                            agent.connector.status !== "absent" && (
+                              <span>
+                                Approve the extension in Copilot. CLI may
+                                require /settings experimental on and a restart.
+                              </span>
+                            )}
+                        </div>
+                      )}
                       {agent.warnings.map((warning, idx) => (
                         <div
                           key={`${agent.id}-warn-${idx}`}

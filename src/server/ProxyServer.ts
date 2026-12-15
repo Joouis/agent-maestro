@@ -9,6 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 
+import { CopilotConnector, connectorInput } from "../agents/copilotConnector";
 import { AgyDriver } from "../agents/drivers/agyDriver";
 import { ClaudeDriver } from "../agents/drivers/claudeDriver";
 import {
@@ -264,6 +265,7 @@ export class ProxyServer {
   private readonly notificationManager: NotificationManager;
   private readonly clientSseClosers = new Set<() => void>();
   private sessionHub: SessionHub;
+  private readonly connector: CopilotConnector;
   private offClientCountChange?: () => void;
   private offApprovalResponderChange?: () => void;
   private hubDisposed = false;
@@ -325,6 +327,17 @@ export class ProxyServer {
       this.notificationManager.onApprovalResponderChange(() => {
         this.handleRemoteResponderAvailabilityChanged();
       });
+    this.connector = new CopilotConnector(
+      () => this.resolveCopilotHome(),
+      this.port,
+      this.context.secrets,
+      path.join(
+        this.context.extensionPath ?? "",
+        "assets",
+        "copilot",
+        "extension.mjs",
+      ),
+    );
     this.sessionHub = options.sessionHub ?? this.createDefaultSessionHub();
     this.bindSessionHubListeners(this.sessionHub);
     const exaMcpClient = new ExaMcpClient({
@@ -366,6 +379,56 @@ export class ProxyServer {
       }),
     );
 
+    // An extension initiates its own long poll. Browser and peer requests never enter this channel.
+    this.app.use(
+      "/api/v1/hooks/copilot",
+      async (c, next) => {
+        if (
+          this.stopping ||
+          !this.directLocal(c) ||
+          c.req.header("origin") !== undefined
+        ) {
+          return c.json({ message: "Local connector only" }, 403);
+        }
+        if (c.req.method !== "POST") {
+          return c.json({ message: "Method not allowed" }, 405);
+        }
+        const epoch = this.connector.epoch;
+        if (
+          !(await this.connector
+            .authenticate(c.req.header("X-Agent-Maestro-Copilot"))
+            .catch(() => false))
+        ) {
+          return c.json({ message: "Unauthorized connector" }, 401);
+        }
+        c.set("connectorEpoch" as never, epoch as never);
+        return next();
+      },
+      bodyLimit({
+        maxSize: 4096,
+        onError: (c) => c.json({ message: "Message too large" }, 413),
+      }),
+      async (c) => {
+        const input = connectorInput.safeParse(
+          await c.req.json().catch(() => null),
+        );
+        if (!input.success) {
+          return c.json({ message: "Invalid connector event" }, 400);
+        }
+        try {
+          return c.json(
+            await this.connector.exchange(
+              input.data,
+              c.req.raw.signal,
+              c.get("connectorEpoch" as never) as CopilotConnector["epoch"],
+            ),
+          );
+        } catch {
+          return c.json({ message: "Copilot connection unavailable" }, 409);
+        }
+      },
+    );
+
     // Origin checks run before compression, auth, and handlers so a rejected
     // browser request never reaches route code.
     const getCorsOrigins = () => readConfiguration().proxyServerCorsOrigins;
@@ -397,6 +460,42 @@ export class ProxyServer {
       createAdminAuthMiddleware(getApiKeys, this.sessionStore),
     );
 
+    this.app.post("/api/v1/podium/copilot-extension/:action", async (c) => {
+      const action = c.req.param("action");
+      const origin = c.req.header("origin");
+      if (
+        !this.directLocal(c) ||
+        this.stopping ||
+        !origin ||
+        origin !== new URL(c.req.url).origin
+      ) {
+        return c.json(
+          {
+            code: "workspace_forbidden",
+            message: "Manage the extension from a local Podium window.",
+          },
+          403,
+        );
+      }
+      if (
+        action !== "install" &&
+        action !== "repair" &&
+        action !== "uninstall"
+      ) {
+        return c.json({ message: "Unknown connector action" }, 400);
+      }
+      try {
+        return c.json(await this.connector.configure(action));
+      } catch {
+        return c.json(
+          {
+            message:
+              "Cannot update the Copilot extension. Check the Copilot home, permissions and any existing files.",
+          },
+          409,
+        );
+      }
+    });
     // Register routes under the /api/v1 namespace
     this.app.route("/api/v1", this.getApiV1Routes());
 
@@ -468,6 +567,14 @@ export class ProxyServer {
     );
   }
 
+  private directLocal(c: Context) {
+    return (
+      isLoopbackRemoteAddress(getIncomingRemoteAddress(c)) &&
+      isStrictLoopbackHostHeader(c.req.header("host")) &&
+      !hasProxyForwardingHeader(c.req.raw.headers) &&
+      c.req.header("x-am-peer-hop") === undefined
+    );
+  }
   private createClaudeHookGuardMiddleware(): (
     c: Context,
     next: Next,
@@ -1123,6 +1230,7 @@ export class ProxyServer {
           this.isTrustedLocalWorkspacePath(canonicalCwd),
       }),
       new CopilotDriver({
+        connector: this.connector,
         getCopilotHome: () => this.resolveCopilotHome(),
         platform: this.platformOverride,
       }),
@@ -1146,6 +1254,9 @@ export class ProxyServer {
       endpointManager: this.endpointManager,
       notificationManager: this.notificationManager,
       checkFederationAccess: (c) => this.checkFederationAccess(c),
+      canUseExternalReplies: (c) =>
+        this.checkFederationAccess(c) &&
+        (!c.req.header("x-am-peer-hop") || this.apiKeys.admin.status === "set"),
       registerClientSseCloser: (close) => this.registerClientSseCloser(close),
       keepAliveMs: this.podiumSseKeepAliveMs,
       sseStallTimeoutMs: this.podiumSseStallTimeoutMs,
@@ -1377,6 +1488,7 @@ export class ProxyServer {
     this.notificationManager.stop();
     this.closeAllClientSseStreams();
     this.endpointManager.stop();
+    this.connector.reset();
     this.sessionHub.dispose();
     this.hubDisposed = true;
 

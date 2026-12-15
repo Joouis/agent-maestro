@@ -259,7 +259,18 @@ function rewriteLocalSessionId(
 export function federateSession(
   endpoint: { id: string; name: string },
   raw: UnifiedSession,
+  allowExternal = false,
 ): UnifiedSession | undefined {
+  if (
+    !allowExternal &&
+    (raw.externalReplyToken !== undefined ||
+      raw.capabilities.replyToExternalSession !== undefined)
+  ) {
+    const { externalReplyToken: _token, ...session } = raw;
+    const { replyToExternalSession: _reply, ...capabilities } =
+      raw.capabilities;
+    raw = { ...session, capabilities };
+  }
   const federatedId = rewriteLocalSessionId(endpoint.id, raw.id);
   if (!federatedId) {
     return undefined;
@@ -2089,6 +2100,7 @@ export class EndpointManager {
   ): Promise<{
     normalized: NormalizedEndpointUrl;
     apiKey: string | undefined;
+    authRequired?: boolean;
   }> {
     const snapshotRecord: StoredEndpointRecord = { ...state.record };
     const startGen = state.generation;
@@ -2231,7 +2243,7 @@ export class EndpointManager {
       state.verifiedBaseUrl = snapshotRecord.baseUrl;
       state.version = node.version;
       state.latencyMs = latencyMs;
-      return { normalized, apiKey };
+      return { normalized, apiKey, authRequired: node.authRequired };
     } catch (err) {
       if (err instanceof EndpointOperationError && isStillCurrent()) {
         this.setEndpointStatus(state, this.errorCodeToStatus(err.code), {
@@ -2255,12 +2267,23 @@ export class EndpointManager {
       isMutation?: boolean;
       signal?: AbortSignal;
       forceVerify?: boolean;
+      requireAdmin?: boolean;
     },
   ): Promise<T> {
-    const { normalized, apiKey } = await this.ensureVerifiedPeer(state, {
-      forceReverify: input.forceVerify,
-      signal: input.signal,
-    });
+    const { normalized, apiKey, authRequired } = await this.ensureVerifiedPeer(
+      state,
+      {
+        forceReverify: input.forceVerify || input.requireAdmin,
+        signal: input.signal,
+      },
+    );
+    if (input.requireAdmin && (!apiKey || !authRequired)) {
+      throw new EndpointOperationError(
+        403,
+        "federation_admin_key_required",
+        "External replies require an authenticated destination",
+      );
+    }
 
     let res;
     try {
@@ -2580,14 +2603,35 @@ export class EndpointManager {
   async proxyGetSession(
     endpointId: string,
     remoteSessionId: string,
+    requestExternal = false,
   ): Promise<UnifiedSession> {
     const state = this.requireEnabledEndpoint(endpointId);
-    const raw = await this.requestPeerJson(state, {
-      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}`,
-      method: "GET",
-      schema: UnifiedSessionSchema,
-    });
-    const session = federateSession(state.record, raw);
+    const external = requestExternal && state.record.hasApiKey;
+    let raw: UnifiedSession;
+    try {
+      raw = await this.requestPeerJson(state, {
+        requireAdmin: external,
+        path:
+          "/api/v1/sessions/" +
+          encodeURIComponent(remoteSessionId) +
+          (external ? "?externalReply=1" : ""),
+        method: "GET",
+        schema: UnifiedSessionSchema,
+      });
+    } catch (e) {
+      if (
+        external &&
+        e instanceof EndpointOperationError &&
+        e.code === "federation_admin_key_required"
+      ) {
+        return this.proxyGetSession(endpointId, remoteSessionId, false);
+      }
+      throw e;
+    }
+    const session =
+      raw.id === remoteSessionId
+        ? federateSession(state.record, raw, external)
+        : undefined;
     if (!session) {
       throw new EndpointOperationError(
         502,
@@ -2682,6 +2726,7 @@ export class EndpointManager {
       method: "POST",
       body: input,
       schema: SendMessageResponseSchema,
+      requireAdmin: input.mode === "externalReply",
       isMutation: true,
     });
   }

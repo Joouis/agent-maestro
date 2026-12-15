@@ -173,6 +173,59 @@ suite("Podium Phase 3b Hook & Settings Routes", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  test("Copilot connector is local-only and cannot use browser or Admin authentication", async () => {
+    const mock = createMockContext();
+    const proxy = new ProxyServer(33333, mock.context, {
+      getCopilotHome: () => tmpDir,
+    });
+    const app = getApp(proxy);
+    const post = (
+      route: string,
+      headers: Record<string, string>,
+      ip = "127.0.0.1",
+    ) =>
+      app.request(
+        "http://127.0.0.1:33333/api/v1/" + route,
+        { method: "POST", headers: { host: "127.0.0.1:33333", ...headers } },
+        { incoming: { socket: { remoteAddress: ip } } } as never,
+      );
+    const origin = { Origin: "http://127.0.0.1:33333" };
+    const manage = "podium/copilot-extension/install";
+    const connector = "hooks/copilot";
+    try {
+      assert.equal(
+        (await post(connector, { Authorization: "Bearer " + ADMIN })).status,
+        401,
+      );
+      for (const method of ["GET", "OPTIONS"]) {
+        const result = await app.request(
+          "http://127.0.0.1:33333/api/v1/" + connector,
+          { method, headers: { host: "127.0.0.1:33333" } },
+          { incoming: { socket: { remoteAddress: "127.0.0.1" } } } as never,
+        );
+        assert.equal(result.status, 405);
+      }
+      assert.equal((await post(connector, origin)).status, 403);
+      assert.equal((await post(connector, {}, "192.0.2.10")).status, 403);
+      for (const headers of [
+        { "X-Forwarded-Host": "test.devtunnels.ms" },
+        { "X-AM-Peer-Hop": "1" },
+        { Via: "proxy" },
+      ] as Record<string, string>[]) {
+        assert.equal((await post(connector, headers)).status, 403);
+        assert.equal(
+          (await post(manage, { ...origin, ...headers })).status,
+          403,
+        );
+      }
+      assert.equal((await post(manage, {})).status, 403);
+      assert.equal(mock.storeCalls.length, 0);
+    } finally {
+      await proxy.stop();
+      mock.dispose();
+    }
+  });
+
   test("pre-parse hook guard rejects non-loopback, missing socket, proxy headers (incl. X-Forwarded-Port), bad Host, Origin, bad/locked secret, and oversized bodies", async () => {
     const mock = createMockContext();
     const proxy = new ProxyServer(23333, mock.context, {

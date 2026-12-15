@@ -18,13 +18,13 @@ In scope:
 
 - **Shared Daemon attach (`attached`, only for already-loaded daemon threads):** On Unix/macOS, if a local `codex app-server daemon` socket (`<codexHome>/app-server-control/app-server-control.sock`) is active and the target `threadId` is **already present in the daemon's `thread/loaded/list`**, connect directly to the daemon Unix socket over WebSocket JSON-RPC for true multi-client co-control.
 - **On-demand Managed `app-server` (`managed`, zero-config default):** For all other unlocked threads, lazily spawn `codex app-server --stdio` when the user sends a message, supporting `thread/resume`, `turn/start`, `turn/steer`, `turn/interrupt`, and interactive approvals/questions; automatically release the child process after an idle grace period so local Codex Desktop is never locked out.
-- **Graceful writer-lock handling (`session_busy`):** Never preempt or hijack another active Codex writer; detect `already has an active writer`, keep read-only live watch active, disable the composer with a concise placeholder explanation, and allow retry when the user clicks Retry or sends again.
+- **Graceful writer-lock handling (`session_busy`).** Phase 2 keeps live watch active and offers Retry after a writer conflict. The later [external reply path](2026-12-14-podium-external-session-reply-design.md#codex-delivery) uses the original writer's native queue for eligible idle sessions.
 - **Agent-agnostic interactive API & UI:** Extend `AgentDriver`, `SessionHub`, `UnifiedSession`, REST endpoints, SSE transport, and `/podium` UI with approval/question cards and a bottom composer so Phase 3 (Claude Code) and Phase 4 (Copilot / ACP) plug into the exact same API and UI.
 
 Deferred (explicitly out of Phase 2):
 
-- **New Chat / session creation** (cwd picker, model/effort/sandbox/worktree selectors) — deferred to a later feature/phase.
-- **Fork & Takeover** (`thread/fork`) — intentionally omitted from conflict recovery because forking cannot carry over live background shells, subagents, or in-flight runtime state.
+- [New Chat](2026-12-11-podium-new-chat-design.md) was added after Phase 2.
+- [Session Fork](2026-12-11-podium-session-fork-design.md) later added a way to continue from saved history. The original process keeps its running tools and background work.
 - **Hijacking Codex Desktop's private stdio child** (`CODEX_CLI_PATH` wrapper / Electron IPC patching).
 - Claude Code and GitHub Copilot drivers (Phases 3 & 4).
 

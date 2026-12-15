@@ -32,7 +32,12 @@ export async function activate(context: vscode.ExtensionContext) {
 
   const config = readConfiguration();
   const proxyPort = envProxyPort ? envProxyPort : config.proxyServerPort;
-  proxy = new ProxyServer(proxyPort, context);
+  proxy = new ProxyServer(proxyPort, context, {
+    ...(context.extensionMode !== vscode.ExtensionMode.Production &&
+    process.env.AGENT_MAESTRO_E2E_LOOPBACK === "1"
+      ? { hostname: "127.0.0.1" }
+      : {}),
+  });
 
   // Watch before the first read so a change made by another window during
   // the read is not missed. Keys must be loaded before the server starts.

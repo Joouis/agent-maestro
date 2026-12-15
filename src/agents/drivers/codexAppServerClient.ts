@@ -58,6 +58,7 @@ export interface CodexAppServerClientOptions {
   /** Inject custom transport (primarily for unit tests). */
   transport?: CodexRpcTransport;
   requestTimeoutMs?: number;
+  experimentalApi?: boolean;
   clientName?: string;
   clientVersion?: string;
   onNotification?: (method: string, params: unknown) => void;
@@ -710,6 +711,9 @@ export class CodexAppServerClient {
       }
 
       const initResult = await this.request("initialize", {
+        ...(this.options.experimentalApi
+          ? { capabilities: { experimentalApi: true } }
+          : {}),
         clientInfo: {
           name: this.options.clientName ?? "agent-maestro-podium",
           version: this.options.clientVersion ?? "3.0.0",

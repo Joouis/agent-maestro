@@ -245,6 +245,88 @@ suite(
       await fs.rm(webDir, { recursive: true, force: true });
     });
 
+    test("advertises external replies only on eligible details and authenticates before dispatch", async () => {
+      const { hub, calls } = createControllableHub();
+      const driver = hub.getDriver("codex")!;
+      let submitted = 0;
+      driver.externalReplyState = async () => "owner:1";
+      driver.sendExternalReply = async () => {
+        submitted++;
+        return "receipt";
+      };
+      const { proxy, app } = createServer(webDir, hub);
+      const url = "http://127.0.0.1:23333/api/v1/sessions/codex%3Ademo";
+      const local = {
+        incoming: { socket: { remoteAddress: "127.0.0.1" } },
+      } as never;
+      const get = async (headers: Record<string, string>) =>
+        (await (
+          await app.request(
+            url + "?externalReply=1",
+            { headers: { host: "127.0.0.1:23333", ...headers } },
+            local,
+          )
+        ).json()) as UnifiedSession;
+      const post = (body: unknown, headers: Record<string, string>) =>
+        app.request(
+          url + "/messages",
+          {
+            method: "POST",
+            headers: {
+              host: "127.0.0.1:23333",
+              "Content-Type": "application/json",
+              ...headers,
+            },
+            body: JSON.stringify(body),
+          },
+          local,
+        );
+      try {
+        assert.equal(
+          (await get({ "X-AM-Peer-Hop": "1" })).externalReplyToken,
+          undefined,
+        );
+        assert.equal(
+          (await get({ "X-Forwarded-For": "127.0.0.1" })).externalReplyToken,
+          undefined,
+        );
+        const token = (await get({})).externalReplyToken;
+        assert.ok(token);
+        const payload = {
+          mode: "externalReply",
+          clientRequestId: "request-1",
+          externalReplyToken: token,
+          text: "hello",
+        };
+        assert.equal(
+          (await post(payload, { "X-AM-Peer-Hop": "1" })).status,
+          403,
+        );
+        assert.equal(submitted, 0);
+        proxy.setAdminApiKey(ADMIN);
+        const admin = {
+          Authorization: "Bearer " + ADMIN,
+          "X-AM-Peer-Hop": "1",
+        };
+        assert.equal((await post(payload, {})).status, 401);
+        const snapshot = await get(admin);
+        assert.equal(snapshot.capabilities.replyToExternalSession, true);
+        const res = await post(
+          { ...payload, externalReplyToken: snapshot.externalReplyToken },
+          admin,
+        );
+        assert.equal(res.status, 200);
+        assert.deepEqual(await res.json(), {
+          action: "submitted",
+          receiptId: "receipt",
+        });
+        assert.equal(calls.sentMessages.length, 0);
+        assert.equal(submitted, 1);
+      } finally {
+        await proxy.stop();
+      }
+    });
+
     test("POST /messages, /interrupt, /interactions validate payloads, require admin auth, and map AgentControlError codes", async () => {
       const { hub, calls, setSendError, setInterruptError, setReplyError } =
         createControllableHub();

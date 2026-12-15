@@ -163,6 +163,7 @@ export interface PodiumRoutesOptions {
   notificationManager?: NotificationManager;
   /** Returns whether the incoming request is allowed to access remote peer federation. */
   checkFederationAccess?: (c: Context) => boolean;
+  canUseExternalReplies?: (c: Context) => boolean;
   /** Registers an active SSE stream closer so ProxyServer can close streams on API key changes. */
   registerClientSseCloser?: (close: () => void) => () => void;
   keepAliveMs?: number;
@@ -621,6 +622,7 @@ const getSessionRoute = createRoute({
   tags: ["Podium"],
   summary: "Get metadata for a single session",
   request: {
+    query: z.object({ externalReply: z.enum(["0", "1"]).optional() }),
     params: z.object({
       id: z.string().min(1),
     }),
@@ -1070,6 +1072,7 @@ function controlErrorStatus(
     case "turn_not_running":
     case "turn_in_progress":
       return 409;
+    case "delivery_unconfirmed":
     case "runtime_unavailable":
       return 503;
   }
@@ -1259,6 +1262,7 @@ export function registerPodiumRoutes(
     endpointManager,
     notificationManager,
     checkFederationAccess = () => true,
+    canUseExternalReplies = () => false,
     registerClientSseCloser,
   } = options;
   const activeSseTrackers = new Set<ActiveSseTracker>();
@@ -2270,10 +2274,14 @@ export function registerPodiumRoutes(
         const remoteSession = await target.manager.proxyGetSession(
           target.endpointId,
           target.remoteSessionId,
+          c.req.query("externalReply") === "1" && canUseExternalReplies(c),
         );
         return c.json(remoteSession, 200);
       }
-      const session = await resolveHub().getSession(target.localSessionId);
+      const session =
+        c.req.query("externalReply") === "1" && canUseExternalReplies(c)
+          ? await resolveHub().getSessionDetail(target.localSessionId)
+          : await resolveHub().getSession(target.localSessionId);
       if (!session) {
         return c.json({ message: "Session not found" }, 404);
       }
@@ -3631,6 +3639,15 @@ export function registerPodiumRoutes(
   app.openapi(sendMessageRoute, async (c) => {
     const { id } = c.req.valid("param");
     const body = c.req.valid("json");
+    if (body.mode === "externalReply" && !canUseExternalReplies(c)) {
+      return c.json(
+        {
+          message: "Remote replies require Admin authentication",
+          code: "federation_admin_key_required",
+        },
+        403,
+      );
+    }
     try {
       const target = resolveSessionTarget(c, id);
       if (target.scope === "remote") {

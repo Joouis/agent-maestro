@@ -4,17 +4,17 @@
 
 ## Problem & Goals
 
-Phase 3a lets Podium live-watch any external Claude Code CLI / Desktop session and take over idle sessions via a managed `claude -p --resume` child process. However, when a developer already has an active Claude Code terminal or Desktop session running (`lockState === "busy"`), Phase 3a intentionally refuses to spawn a second writer — so if that external session pauses on a tool permission prompt or `AskUserQuestion` after the developer steps away from the desk, the session stalls until the developer returns.
+Phase 3a lets Podium watch external Claude Code CLI and Desktop sessions and resume eligible idle sessions once their owner releases them. While the external process holds the session (`lockState === "busy"`), the driver refuses to spawn another writer. Phase 3b addresses pending permissions and questions. The [external reply research](2026-12-14-podium-external-session-reply-design.md#evidence-and-limits) explains why ordinary replies to a locked Claude session remain out of scope.
 
 Phase 3b adds **opt-in remote approvals for external Claude Code sessions** while preserving two hard product invariants:
 
 1. **Zero impact on Proxy-only users and normal desktop workflow:**
    - Upgrading to v3, activating the extension, or running `Configure Claude Code Settings` (LLM Proxy setup) **never** modifies `hooks` in `~/.claude/settings.json`, adds no VS Code status bar chrome, and adds no new VS Code Command Palette entries.
    - All setup, uninstall, and Away Mode controls live cohesively inside the **Podium Web UI** (`/podium`).
-2. **Away Mode gated by both user preference and live Podium connectivity:**
+2. **Away Mode requires an enabled preference and an available responder.**
    - User preference (`awayModePreference`) defaults to `false` (`OFF`) and persists in VS Code `globalState`.
-   - Effective interception is active **only when `awayModePreference === true` AND at least one Podium web tab has an active global SSE connection** (`effectiveActive = awayModePreference && activeClientCount > 0`).
-   - Whenever no Podium browser tab is connected — or `awayModePreference === false` — incoming `PermissionRequest` HTTP hooks receive an immediate `200 {}` no-decision pass-through so local terminal / Desktop prompts behave identically to having no hook installed.
+   - Phase 3b originally required an active Podium tab. [Web Push](2026-12-12-podium-notifications-pwa-design.md) added a second way to respond. The [ProxyServer](../src/server/ProxyServer.ts) method `hasActiveRemoteResponder()` accepts an interactive Podium connection or a recently verified device subscribed to approval notifications.
+   - When Away Mode is off or no responder is available, the hook returns `200 {}` so the original client handles the prompt.
 
 ### Non-Goals (Phase 3b)
 

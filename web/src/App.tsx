@@ -2462,15 +2462,40 @@ export function App() {
   }, [selectedSessionId, handleControlError, handleDeadSelectedSession]);
 
   const handleSendMessage = useCallback(
-    async (text: string, mode: SendMessageMode = "auto") => {
+    async (text: string, mode: SendMessageMode = "auto", token?: string) => {
       if (!selectedSessionId) {
         return;
       }
       try {
-        await sendSessionMessage(selectedSessionId, text, mode);
+        const result = await sendSessionMessage(
+          selectedSessionId,
+          text,
+          mode,
+          token,
+        );
+        if (
+          mode === "externalReply" &&
+          (result.action !== "submitted" || !result.receiptId)
+        )
+          throw new Error("Delivery unconfirmed");
       } catch (err) {
         handleControlError(err);
+        if (
+          mode === "externalReply" &&
+          (!(err instanceof ApiError) ||
+            err.code === "delivery_unconfirmed" ||
+            err.status >= 500)
+        )
+          throw new Error(
+            "Delivery unconfirmed. Check the original conversation before sending again.",
+          );
         throw err;
+      } finally {
+        if (
+          mode === "externalReply" &&
+          selectedSessionIdRef.current === selectedSessionId
+        )
+          setReplyRefresh((n) => n + 1);
       }
     },
     [selectedSessionId, handleControlError],
@@ -2646,6 +2671,60 @@ export function App() {
 
   const selectedSessionForConfig =
     sessions.find((s) => s.id === selectedSessionId) ?? null;
+  // Only probe the visible idle conversation. Native ownership checks do not belong on list scans.
+  const [replyDetail, setReplyDetail] = useState<{
+    base: string;
+    detail: UnifiedSession;
+  } | null>(null);
+  const [replyRefresh, setReplyRefresh] = useState(0);
+  const replyKey =
+    selectedSessionForConfig &&
+    JSON.stringify([
+      selectedSessionId,
+      selectedSessionForConfig.updatedAt,
+      selectedSessionForConfig.status,
+      selectedSessionForConfig.controlMode,
+      selectedSessionForConfig.lockState,
+      selectedSessionForConfig.pendingInteractions?.length,
+      selectedSessionForConfig.config,
+      replyRefresh,
+    ]);
+  useEffect(() => {
+    const base =
+      selectedSessionId &&
+      sessionsRef.current.find((s) => s.id === selectedSessionId);
+    setReplyDetail(null);
+    if (
+      !isAuthorized ||
+      !base ||
+      !replyKey ||
+      base.status !== "idle" ||
+      base.controlMode !== "discovered" ||
+      !["copilot", "codex"].includes(base.agentId) ||
+      globalConn !== "connected"
+    )
+      return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const probe = async () => {
+      if (cancelled) return;
+      try {
+        if (document.visibilityState !== "hidden") {
+          const detail = await fetchSession(base.id, true);
+          if (!cancelled && detail.id === base.id)
+            setReplyDetail({ base: replyKey, detail });
+        }
+      } catch {
+        if (!cancelled) setReplyDetail(null);
+      }
+      if (!cancelled) timer = window.setTimeout(probe, 15000);
+    };
+    void probe();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [selectedSessionId, replyKey, isAuthorized, globalConn]);
   const selectedSessionConfigurable = Boolean(
     selectedSessionForConfig?.capabilities.configureSession,
   );
@@ -2929,7 +3008,9 @@ export function App() {
   }
 
   const selectedSession =
-    sessions.find((s) => s.id === selectedSessionId) ?? null;
+    replyDetail && replyDetail.base === replyKey && globalConn === "connected"
+      ? replyDetail.detail
+      : selectedSessionForConfig;
 
   const showKeylessBanner =
     !authStatus.authRequired &&

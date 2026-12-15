@@ -39,7 +39,7 @@ Follow existing `suite` / `test` conventions with Node `assert`. Cover the obser
 Unit tests do not prove UI behavior or live provider compatibility. Record the AM revision, VS Code/client versions, model, isolated ports, expected output, and relevant AM logs for manual runs. Avoid sharing raw request/session logs without applying the [logging guidance](llm-compatibility.md#diagnostic-logs).
 
 - Use the [Codex collaboration runbook](codex-multi-agent-e2e.md) for Responses namespace/plaintext collaboration changes.
-- Use the [Podium browser E2E skill](../.agents/skills/podium-e2e/SKILL.md) to verify `/podium` live session & transcript streaming in a real browser against VS Code Insiders + Codex CLI.
+- Run the [Podium browser E2E smoke checks](../.agents/skills/podium-e2e/SKILL.md#idle-replies-to-an-external-session) for affected Podium flows before the final review council. Record receipt and actual same-thread pickup separately. Identify real providers, local model fixtures and untested platforms.
 - Recheck [image MIME behavior](vscode-image-mime-defect.md) when changing the VS Code engine.
 - For documentation-only edits, check links, anchors, examples, and diagrams. Build the website if its source changes; model requests and a full extension-host run are unnecessary unless behavior also changes.
 

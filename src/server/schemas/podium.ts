@@ -18,6 +18,7 @@ export const AgentCapabilitiesSchema = z.object({
   discoverSessions: z.boolean(),
   liveTail: z.boolean(),
   sendMessage: z.boolean(),
+  replyToExternalSession: z.boolean().optional(),
   steerTurn: z.boolean(),
   approveInteraction: z.boolean(),
   interruptTurn: z.boolean(),
@@ -113,6 +114,12 @@ export const AgentInfoSchema = z
     displayName: z.string(),
     installed: z.boolean(),
     cliAvailable: z.boolean().optional(),
+    connector: z
+      .object({
+        status: z.enum(["absent", "installed", "repair"]),
+        connected: z.number().int().nonnegative(),
+      })
+      .optional(),
     cliVersion: z.string().optional(),
     storagePath: z.string().optional(),
     storageReadable: z.boolean(),
@@ -199,6 +206,7 @@ export const UnifiedSessionSchema = z
     status: SessionStatusSchema,
     capabilities: AgentCapabilitiesSchema,
     config: SessionConfigSchema.optional(),
+    externalReplyToken: z.string().uuid().optional(),
     lockState: SessionLockStateSchema.optional(),
     lockReason: z.string().optional(),
     lastError: z.string().optional(),
@@ -214,8 +222,17 @@ export const UnifiedSessionSchema = z
 export const SendMessageRequestSchema = z
   .object({
     text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
-    mode: z.enum(["auto", "start", "steer"]).optional(),
+    mode: z.enum(["auto", "start", "steer", "externalReply"]).optional(),
+    clientRequestId: z.string().regex(CLIENT_REQUEST_ID_PATTERN).optional(),
+    externalReplyToken: z.string().uuid().optional(),
   })
+  .refine(
+    (v) =>
+      v.mode === "externalReply"
+        ? !!v.clientRequestId && !!v.externalReplyToken
+        : !v.externalReplyToken,
+    { message: "External replies require an idle token and request ID" },
+  )
   .openapi("SendMessageRequest");
 
 export const CreateSessionRequestSchema = z
@@ -345,7 +362,8 @@ export const RenameSessionRequestSchema = z
 
 export const SendMessageResponseSchema = z
   .object({
-    action: z.enum(["started", "steered"]),
+    action: z.enum(["started", "steered", "submitted"]),
+    receiptId: z.string().min(1).optional(),
     turnId: z.string().optional(),
   })
   .openapi("SendMessageResponse");

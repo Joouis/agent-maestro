@@ -11,8 +11,8 @@ Because Claude Code's runtime differs fundamentally from Codex (no shared multi-
 - **Phase 3a (this design — non-invasive, zero edits to user's `~/.claude/settings.json`):**
   1. **Live Watch (`discovered`)**: Bounded discovery, incremental JSONL tailing (`~/.claude/projects/<project>/<sessionId>.jsonl`), semantic tool classification & Turn Work Log rendering, and active external-session detection (`~/.claude/sessions/<pid>.json`).
   2. **Managed Interactive Control (`managed`)**: Lazy per-session `claude -p --resume <id> --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio` child process supporting follow-up messages, `interrupt` control requests, and inline approval / `AskUserQuestion` cards — with conflict protection against active external Claude CLI/Desktop sessions and automatic idle release.
-- **Phase 3b (deferred — opt-in remote approval for external Claude CLI/Desktop):**
-  - Optional one-click HTTP `PermissionRequest` Hook configuration (writing/uninstalling hook entries in `~/.claude/settings.json` with auth token plumbing and Away Mode toggle) so already-running external Claude TUI/Desktop sessions can surface blocked permission prompts to `/podium`.
+- **[Phase 3b](2026-12-10-podium-phase3b-design.md) implemented opt-in remote approvals for external Claude CLI and Desktop sessions.**
+  - The local `PermissionRequest` hook surfaces permission prompts and questions in Podium when Away Mode is active.
 
 Non-goals for Phase 3a (matching Phase 2 boundaries):
 
@@ -74,7 +74,7 @@ Verified directly against local `claude 2.1.333` and real transcripts under `~/.
      - **If any pending `can_use_tool` requests exist for this session** (approval or `AskUserQuestion`): reply to each with `{ behavior: "deny", message: "Cancelled via Agent Maestro Podium", interrupt: true }`, delete from `pendingInteractions`, and emit cursorless `interaction_resolved` (`outcome: "cancelled"`) + `session_upsert`. Do **not** send a separate `interrupt` control request.
      - **Otherwise**: send `{ type: "control_request", request_id, request: { subtype: "interrupt" } }`.
      - Verified: Claude aborts the running tool/turn, emits `{ type: "result", subtype: "error_during_execution", is_error: true }`, and **keeps the child alive** for subsequent turns while stdin stays open. When `result` arrives while `runtime.interruptRequested === true`, clear the flag and set `runtime.status = "idle"` (not `"error"`).
-   - **No mid-turn steer (`steerTurn: false`):** Writing a `user` message while a turn is running queues rather than steers. `ClaudeDriver` therefore reports `steerTurn: false` and enforces a strict one-turn-at-a-time rule (see §4).
+   - **Managed turns run one at a time (`steerTurn: false`).** In a later `claude 2.1.322` print-mode fixture, Claude consumed [streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode) between tool calls in the same turn. Podium rejects concurrent sends (see §4). The [external session research](2026-12-14-podium-external-session-reply-design.md#evidence-and-limits) covers separate CLI and Desktop processes.
    - **Interactive approvals & `AskUserQuestion` (`control_request` with `subtype: "can_use_tool"`):**
      - Tool approvals (`Bash`, `Write`, `Edit`, MCP tools, etc.) arrive as:
        ```json
@@ -131,7 +131,7 @@ flowchart LR
 
 Phase 1–2 already abstracted `AgentDriver`, `SessionHub`, `UnifiedSession`, `UnifiedEvent`, `PendingInteraction`, REST routes, and `/podium` UI cleanly. `ProxyServer.ts` registers `[new CodexDriver(...), new ClaudeDriver(...)]` (session IDs are namespaced as `claude:<sessionId>`).
 
-**Claude per-session capability matrix** (prevents showing a non-functional Stop button on externally running Claude sessions, since Claude has no shared daemon to attach to):
+**Phase 3a capability matrix.** See [Phase 3b](2026-12-10-podium-phase3b-design.md) for external approvals and [Session Fork](2026-12-11-podium-session-fork-design.md) for later changes to fork availability.
 
 | Session State                                                     | `discoverSessions` | `liveTail` | `sendMessage` | `steerTurn` | `approveInteraction` | `interruptTurn` | `forkSession` |
 | ----------------------------------------------------------------- | :----------------: | :--------: | :-----------: | :---------: | :------------------: | :-------------: | :-----------: |

@@ -10,6 +10,7 @@ export interface AgentCapabilities {
   discoverSessions: boolean;
   liveTail: boolean;
   sendMessage: boolean;
+  replyToExternalSession?: boolean;
   steerTurn: boolean;
   approveInteraction: boolean;
   interruptTurn: boolean;
@@ -57,6 +58,7 @@ export interface AgentInfo {
   displayName: string;
   installed: boolean;
   cliAvailable?: boolean;
+  connector?: { status: "absent" | "installed" | "repair"; connected: number };
   cliVersion?: string;
   storagePath?: string;
   storageReadable: boolean;
@@ -125,10 +127,11 @@ export interface InteractionResolution {
   outcome: InteractionOutcome;
 }
 
-export type SendMessageMode = "auto" | "start" | "steer";
+export type SendMessageMode = "auto" | "start" | "steer" | "externalReply";
 
 export interface SendMessageResult {
-  action: "started" | "steered";
+  action: "started" | "steered" | "submitted";
+  receiptId?: string;
   turnId?: string;
 }
 
@@ -198,6 +201,7 @@ export interface UnifiedSession {
   status: SessionStatus;
   capabilities: AgentCapabilities;
   config?: SessionConfig;
+  externalReplyToken?: string;
   lockState?: SessionLockState;
   lockReason?: string;
   lastError?: string;

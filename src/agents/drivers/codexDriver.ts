@@ -57,6 +57,12 @@ import {
   hasCodexDaemonSocket,
   isCodexCliAvailable,
 } from "./codexAppServerClient";
+import {
+  codexWriter,
+  completedThreadState,
+  latestCompletedTurn,
+  submitCodexReply,
+} from "./codexExternalReply";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
 import {
   FORK_SIDECAR_MAX_BYTES,
@@ -427,6 +433,8 @@ export interface CodexDriverOptions {
   checkCliAvailable?: () => Promise<boolean>;
   /** Override CLI version probe (for deterministic unit tests). */
   getCliVersion?: () => Promise<string | undefined>;
+  /** Override the platform-specific external writer probe in tests. */
+  checkExternalWriter?: typeof codexWriter;
   /** Override daemon socket existence probe (primarily for deterministic unit tests). */
   checkDaemonSocket?: (codexHome: string) => Promise<boolean>;
   /** Factory override for creating CodexAppServerClient instances (for unit tests). */
@@ -1787,6 +1795,7 @@ export class CodexDriver implements AgentDriver {
   private readonly getCliVersionCached: (
     force?: boolean,
   ) => Promise<string | undefined>;
+  private readonly checkExternalWriter: typeof codexWriter;
   private readonly checkDaemonSocketFn: (codexHome: string) => Promise<boolean>;
   private readonly createClientFn: (
     options: CodexAppServerClientOptions,
@@ -1911,6 +1920,7 @@ export class CodexDriver implements AgentDriver {
         : () =>
             probeCliVersion(this.codexCommand, { platform: this.platform }));
     this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
+    this.checkExternalWriter = options.checkExternalWriter ?? codexWriter;
     this.checkDaemonSocketFn =
       options.checkDaemonSocket ?? ((home) => hasCodexDaemonSocket(home));
     this.createClientFn =
@@ -3609,6 +3619,139 @@ export class CodexDriver implements AgentDriver {
       }
       throw translated;
     }
+  }
+
+  private canReplyExternally(id: string): boolean {
+    return (
+      !this.disposed &&
+      !this.runtimes.has(id) &&
+      !this.pendingRuntimes.has(id) &&
+      !this.createdSessions.has(id) &&
+      !this.pendingConfigOverrides.has(id) &&
+      !this.activeConfigUpdates.has(id) &&
+      !this.configChains.has(id) &&
+      !this.renameChains.has(id) &&
+      !this.sendAdmissions.has(id) &&
+      this.hasRolloutTurnContext(id) &&
+      !this.unguardedForkIds.has(id) &&
+      !this.getPendingInteractions(id).length
+    );
+  }
+
+  private async withExternalWriter(
+    id: string,
+    send?: { expected: string; text: string },
+  ): Promise<string | undefined> {
+    if (
+      !isSafeNativeId(id) ||
+      this.platform !== "darwin" ||
+      !this.canReplyExternally(id) ||
+      (await this.isCrossOsHomeCanonical()) ||
+      !(await this.ensureCliAvailable())
+    ) {
+      return;
+    }
+    const home = this.getCodexHome();
+    const writer = await this.checkExternalWriter(home, id);
+    if (
+      writer &&
+      (await this.loadForkSidecar(id, { fresh: true, strict: true }))
+    ) {
+      return;
+    }
+    if (!writer) {
+      return;
+    }
+    const client = this.createClientFn({
+      mode: "managed",
+      codexHome: home,
+      codexCommand: this.codexCommand,
+      experimentalApi: true,
+      requestTimeoutMs: 5000,
+    });
+    this.ephemeralClients.add(client);
+    let dispatching = false;
+    try {
+      await client.connect();
+      const rollout = await this.resolveFilePath(id);
+      if (!rollout) {
+        return;
+      }
+      const last = await latestCompletedTurn(rollout);
+      if (!last) {
+        return;
+      }
+      const observation = await completedThreadState(client, id, writer, last);
+      const state = observation && JSON.stringify([home, observation]);
+      if (
+        !state ||
+        !this.canReplyExternally(id) ||
+        this.getCodexHome() !== home
+      ) {
+        return;
+      }
+      if (!send) {
+        return state;
+      }
+      if (
+        send.expected !== state ||
+        (await this.checkExternalWriter(home, id)) !== writer ||
+        (await latestCompletedTurn(rollout)) !== last ||
+        (await this.loadForkSidecar(id, { fresh: true, strict: true })) ||
+        this.getCodexHome() !== home ||
+        !this.canReplyExternally(id)
+      ) {
+        return;
+      }
+      this.sendAdmissions.set(id, (this.sendAdmissions.get(id) ?? 0) + 1);
+      try {
+        dispatching = true;
+        return await submitCodexReply(client, id, send.text);
+      } finally {
+        const count = (this.sendAdmissions.get(id) ?? 1) - 1;
+        if (count > 0) {
+          this.sendAdmissions.set(id, count);
+        } else {
+          this.sendAdmissions.delete(id);
+        }
+      }
+    } catch (error) {
+      if (dispatching || error instanceof AgentControlError) {
+        throw error;
+      }
+      // Initialization and read-only probes cannot have submitted a message.
+      return;
+    } finally {
+      this.ephemeralClients.delete(client);
+      client.close();
+    }
+  }
+
+  private readonly externalProbes = new Map<
+    string,
+    Promise<string | undefined>
+  >();
+  externalReplyState(id: string): Promise<string | undefined> {
+    const active = this.externalProbes.get(id);
+    if (active) {
+      return active;
+    }
+    const pending = this.withExternalWriter(id).finally(() =>
+      this.externalProbes.delete(id),
+    );
+    this.externalProbes.set(id, pending);
+    return pending;
+  }
+
+  async sendExternalReply(id: string, expected: string, text: string) {
+    const receipt = await this.withExternalWriter(id, { expected, text });
+    if (!receipt) {
+      throw new AgentControlError(
+        "session_busy",
+        "Codex is no longer idle in the original client",
+      );
+    }
+    return receipt;
   }
 
   async sendMessage(

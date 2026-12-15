@@ -18,3 +18,4 @@
 
 # Include icons and images
 !assets/icons/icon.png
+!assets/copilot/extension.mjs

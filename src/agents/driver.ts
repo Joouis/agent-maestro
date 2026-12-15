@@ -32,6 +32,14 @@ export interface AgentDriver {
   hasPendingInteractions?(): boolean;
   /** Optional hook invoked when pending interactions settle so SessionHub can wind down idle watchers. */
   setOnPendingInteractionsChanged?(cb: (() => void) | undefined): void;
+  /** A fresh identity for a verified idle external owner and its last completed turn. */
+  externalReplyState?(nativeId: string): Promise<string | undefined>;
+  /** A typed refusal guarantees no acceptance. Mark ambiguous writes as delivery_unconfirmed or uncertainDispatch. */
+  sendExternalReply?(
+    nativeId: string,
+    state: string,
+    text: string,
+  ): Promise<string>;
   sendMessage?(
     nativeId: string,
     input: SendMessageInput,
