@@ -751,11 +751,22 @@ suite("Normalized history through official SDKs", () => {
       );
 
       // Verify the second upstream dispatch preserved Gemini thoughtSignature on the tool-call assistant message.
+      const secondAssistantMessages = capturedMessages[1].filter(
+        (msg) => msg.role === vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      assert.strictEqual(secondAssistantMessages.length, 1);
       const replayedAssistantWithTool = capturedMessages[1].find((msg) =>
         msg.content.some(
           (part) => part instanceof vscode.LanguageModelToolCallPart,
         ),
       )!;
+      assert.strictEqual(
+        replayedAssistantWithTool.content
+          .filter((part) => part instanceof vscode.LanguageModelTextPart)
+          .map((part) => (part as vscode.LanguageModelTextPart).value)
+          .join(""),
+        "Checking files first.",
+      );
       const replayedThinking = replayedAssistantWithTool.content.find(
         (part) => part instanceof runtime.Thinking,
       ) as unknown as { id?: string; metadata?: Record<string, unknown> };
@@ -768,6 +779,45 @@ suite("Normalized history through official SDKs", () => {
       assert.strictEqual(
         replayedThinking.metadata?.vscode_thinking_origin_api,
         "chatCompletions",
+      );
+
+      const thirdResponse = await client.responses.create({
+        model: model.id,
+        input: [
+          { role: "user", content: "Check status" },
+          ...(firstOutput as OpenAI.Responses.ResponseInputItem[]),
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: "ok",
+          },
+          ...(secondOutput as OpenAI.Responses.ResponseInputItem[]),
+          { role: "user", content: "Any warnings?" },
+        ],
+        stream,
+      });
+      if (!("output" in thirdResponse)) {
+        for await (const _event of thirdResponse) {
+          // Drain SSE stream so streamSSE dispatches the third model call.
+        }
+      }
+      const thirdAssistantMessages = capturedMessages[2].filter(
+        (msg) => msg.role === vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      assert.strictEqual(thirdAssistantMessages.length, 2);
+      assert.strictEqual(
+        thirdAssistantMessages[1].content
+          .filter((part) => part instanceof vscode.LanguageModelTextPart)
+          .map((part) => (part as vscode.LanguageModelTextPart).value)
+          .join(""),
+        "All systems healthy.",
+      );
+      assert.ok(
+        thirdAssistantMessages[1].content.some(
+          (part) =>
+            part instanceof runtime.Thinking &&
+            (part as unknown as { id?: string }).id === "gem-sig-2",
+        ),
       );
     }
   });

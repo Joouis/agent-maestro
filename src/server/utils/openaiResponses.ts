@@ -1363,7 +1363,35 @@ export const convertResponsesInputToVSCode = (
     history.push({ role: "user", parts: [], boundary: true });
   }
   appendInput(input);
-  return toolHistoryToVSCode(history, "Responses");
+  const mergedHistory: ToolHistoryMessage[] = [];
+  for (const message of history) {
+    const isChatCompletionsReasoningOnly =
+      message.role === "assistant" &&
+      message.parts.length > 0 &&
+      message.parts.every(
+        (part) =>
+          part.kind === "reasoning" &&
+          hasEncryptedThinking(part.part) &&
+          part.part.metadata.vscode_thinking_origin_api === "chatCompletions",
+      );
+    const previous = mergedHistory.at(-1);
+    // Copilot's chatCompletions stream emits Gemini's thoughtSignature after
+    // visible assistant text, so outbound Responses output orders it as
+    // [message, reasoning, ...calls]. Reattach that trailing carrier to the
+    // preceding assistant message instead of splitting one model turn into an
+    // unsigned text turn plus a standalone/empty signature turn.
+    if (
+      isChatCompletionsReasoningOnly &&
+      previous?.role === "assistant" &&
+      !previous.boundary &&
+      !previous.parts.some((part) => part.kind === "reasoning")
+    ) {
+      previous.parts.unshift(...message.parts);
+      continue;
+    }
+    mergedHistory.push(message);
+  }
+  return toolHistoryToVSCode(mergedHistory, "Responses");
 };
 
 export const CUSTOM_TOOL_INPUT_SCHEMA = {
