@@ -11,7 +11,14 @@ import {
   SquarePen,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { formatAgentSourceBadge } from "../agentMeta";
 import { ApiError } from "../api";
@@ -33,11 +40,15 @@ import {
 import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
 import { InteractionTray } from "./InteractionTray";
-import { TranscriptBlockView, buildTranscriptBlocks } from "./TranscriptItem";
+import {
+  TranscriptBlockView,
+  UserMessageBubble,
+  buildTranscriptBlocks,
+} from "./TranscriptItem";
 import { TurnFiles } from "./TurnFiles";
 import { TurnNavigator } from "./TurnNavigator";
 import { promptIndex } from "./promptIndex";
-import type { ReplyDrafts } from "./replyDrafts";
+import { ReplyDrafts } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
 import type { EarlierTurns } from "./useEarlierTurns";
@@ -76,6 +87,7 @@ interface TranscriptPaneProps {
   onSelectSession?: (sessionId: string) => void;
   replyDrafts?: ReplyDrafts;
   deliveryReady?: boolean;
+  onRetryReply?: () => void;
   ownerReady?: boolean;
   onRenameSession?: (
     sessionId: string,
@@ -153,6 +165,7 @@ export function TranscriptPane({
   onSelectSession,
   replyDrafts,
   deliveryReady,
+  onRetryReply,
   ownerReady,
   onRenameSession,
   onUpdateSessionConfig,
@@ -163,6 +176,24 @@ export function TranscriptPane({
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
 }: TranscriptPaneProps) {
+  const [localDrafts] = useState(() => new ReplyDrafts());
+  const drafts = replyDrafts ?? localDrafts;
+  // Subscribe only to submissions so typing doesn't render the transcript.
+  const outgoing = useSyncExternalStore(drafts.subscribe, () => {
+    const entry = session && drafts.read(session.id);
+    return entry?.preview ? entry : undefined;
+  });
+  const preview = outgoing?.preview;
+  // The queue receipt and transcript use different IDs. Match only newer
+  // user messages in this session, never an older copy of the same prompt.
+  const awaitingEcho =
+    !!preview &&
+    !events.some(
+      (event) =>
+        event.seq > preview.afterSeq &&
+        event.type === "user_message" &&
+        event.text.trim().replace(/\r\n/g, "\n") === preview.text,
+    );
   const bottomDockRef = useRef<HTMLDivElement | null>(null);
   const [todayDate, setTodayDate] = useState(() => new Date());
   const [localTimeZone, setLocalTimeZone] = useState(
@@ -338,6 +369,8 @@ export function TranscriptPane({
     !hasPersistedUserMessage &&
     !(session?.status === "error" && session.lastError),
   );
+  const emptyTranscript =
+    !blocks.length && !showOptimisticUserBubble && !awaitingEcho;
 
   const {
     scrollRef,
@@ -821,12 +854,12 @@ export function TranscriptPane({
               </div>
             )}
 
-            {loading && blocks.length === 0 && !showOptimisticUserBubble ? (
+            {loading && emptyTranscript ? (
               <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-500 dark:text-slate-400">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Loading transcript...
               </div>
-            ) : blocks.length === 0 && !showOptimisticUserBubble ? (
+            ) : emptyTranscript ? (
               <div
                 data-testid={
                   session.forkedFrom ? "forked-empty-banner" : undefined
@@ -877,6 +910,13 @@ export function TranscriptPane({
                   }
                 />
               ))
+            )}
+
+            {awaitingEcho && (
+              <UserMessageBubble
+                text={preview.text}
+                sending={!!outgoing?.pending}
+              />
             )}
 
             {session.status === "error" && session.lastError && (
@@ -943,6 +983,12 @@ export function TranscriptPane({
 
           <Composer
             key={session.id}
+            previewAfterSeq={
+              session.agentId === "codex"
+                ? (events.at(-1)?.seq ?? 0)
+                : undefined
+            }
+            awaitingEcho={awaitingEcho}
             session={session}
             configOptions={configOptions}
             configOptionsLoading={
@@ -951,13 +997,18 @@ export function TranscriptPane({
             hasPendingInteractions={pendingInteractions.length > 0}
             podiumSettings={podiumSettings}
             globalConnectionState={globalConnectionState}
-            replyDrafts={replyDrafts}
+            replyDrafts={drafts}
             ownerReady={ownerReady}
-            deliveryReady={
-              deliveryReady !== false && connectionState === "connected"
-            }
+            deliveryReady={deliveryReady}
+            streamConnected={connectionState === "connected"}
+            replayComplete={replayComplete}
+            onRetryReply={onRetryReply}
             onRefreshSession={onRefreshSession}
-            onSendMessage={onSendMessage}
+            onSendMessage={(text, mode, ...args) => {
+              if (mode === "externalReply" && session.agentId === "codex")
+                jumpToLatest();
+              return onSendMessage(text, mode, ...args);
+            }}
             onUpdateSessionConfig={onUpdateSessionConfig}
             onInterruptTurn={onInterruptTurn}
             onToggleAwayMode={onToggleAwayMode}

@@ -504,13 +504,13 @@ export function getSessionEndpointId(
   if (session.endpointId && session.endpointId !== "local") {
     return session.endpointId;
   }
-  if (session.id.startsWith("ep:")) {
-    const second = session.id.indexOf(":", 3);
-    if (second > 3) {
-      return session.id.slice(3, second);
-    }
-  }
-  return "local";
+  return getEndpointIdFromSessionId(session.id);
+}
+
+export function getEndpointIdFromSessionId(id: string | null): string {
+  if (!id?.startsWith("ep:")) return "local";
+  const end = id.indexOf(":", 3);
+  return end > 3 ? id.slice(3, end) : "local";
 }
 
 export function isRemoteSession(

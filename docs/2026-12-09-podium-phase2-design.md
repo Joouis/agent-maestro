@@ -120,7 +120,7 @@ export interface InteractionResolution {
 - **Session snapshot hydration:** `UnifiedSession` adds optional non-breaking fields:
   - `pendingInteractions?: PendingInteraction[]` — populated on `GET /api/v1/sessions`, `GET /api/v1/sessions/:id`, and global `session_upsert` deltas so page reload/reconnect and sidebar badges immediately reflect pending approvals.
   - `lockState?: "available" | "busy"` — set to `"busy"` when a write hits another active writer; cleared only when the user clicks Retry (which unlocks the composer locally without pre-resuming) or on the next send attempt.
-  - `lockReason?: string` — short human-readable hint for the disabled composer placeholder (e.g., `"Open in another Codex window — live watch only"`).
+  - `lockReason?: string` — short human-readable tooltip for the locked composer (e.g., `"Open in another Codex window — live watch only"`).
 - **Cursorless SSE delivery (`SessionStreamEvent`):** Extend `SessionStreamEvent` with two non-sequenced variants:
   - `{ kind: "interaction_request"; interaction: PendingInteraction }` → emitted as SSE `event: interaction_request` **without an `id:` line** (never advances `highestSentSeq` or `Last-Event-ID`).
   - `{ kind: "interaction_resolved"; resolution: InteractionResolution }` → emitted as SSE `event: interaction_resolved` **without an `id:` line**.
@@ -240,12 +240,12 @@ Zero external dependencies — uses Node's built-in `child_process.spawn` (for `
 Keep `/podium` minimal, mobile-first, and driven entirely by `session.capabilities`, `session.lockState`, and interaction SSE events:
 
 1. **Bottom Composer (`web/src/components/Composer.tsx`):**
-   - Multi-line auto-growing textarea with Send button (`Cmd/Ctrl+Enter` on desktop, tap Send on mobile).
+   - Multi-line auto-growing textarea with a Send button. `Enter` sends or steers when available. `Shift+Enter` inserts a line break. `Ctrl+Enter` and `Cmd+Enter` still send. Confirming input method composition never submits.
    - **Dynamic states:**
-     - An idle session sends with `mode: "start"` or, for a verified open client, [`externalReply`](2026-12-14-podium-external-session-reply-design.md).
+     - Only an idle session ready for a reply shows the placeholder `Work with Codex`. It sends with `mode: "start"` or, for a verified open client, [`externalReply`](2026-12-14-podium-external-session-reply-design.md).
      - A running steerable Codex session offers **Steer** and **Stop**. An explicit steer includes the observed `activeTurnId` as `expectedTurnId`. A mismatch returns `turn_not_running` and preserves the draft. The API accepts `expectedTurnId` only in `steer` mode.
-     - A busy session without a verified external reply or pending receipt → Textarea and Send button are **disabled**, with placeholder `"Open in another Codex window — live watch only"` and a small `Retry` button (which locally re-enables input without pre-locking; the next send re-probes Codex).
-     - Session has `sendMessage === false` (non-busy, e.g., `codex` CLI unavailable) → Disabled with short explanatory placeholder.
+     - A busy session without a verified external reply or pending receipt → The disabled textarea has a lock tooltip and a `Retry` button. The next send after unlocking re-probes Codex.
+     - An idle session without a send or external reply capability keeps Send disabled.
 2. **Interactive Approval & Question Cards (`web/src/components/InteractionCard.tsx`):**
    - Rendered in a dedicated interaction tray above the Composer (highlighted in the sidebar with an amber dot when `status` is `waiting_approval` or `waiting_question`).
    - **Command / File Approval card:** Shows reason, command / path preview, and touch-friendly buttons: **Accept**, **Accept for session**, **Decline**, **Cancel**. Disables while submitting and dismisses cleanly on `interaction_resolved`. Below 1024px the title and one row of actions frame the scrollable command, details and permission scope. For four choices, keep Accept and Decline in the row and put the other two in **More approval options**. Opening or closing the sheet leaves the request pending. Page between requests with the arrow buttons. Other requests stay mounted to keep answers and in-flight submissions. Wider screens keep the stacked tray.
@@ -287,4 +287,4 @@ web/src/
   - Send a follow-up prompt from the `/podium` Composer → verify live turn starts, streams Work Log + reply, and completes without reload.
   - Trigger a command requiring approval → verify the approval card appears in `/podium`, click **Accept**, verify execution completes and card dismisses.
   - Test **Stop** (`turn/interrupt`) on a long-running sleep command → verify turn stops cleanly.
-  - Hold a thread lock in a separate local `codex app-server --stdio` process → attempt to send from `/podium` → verify `409` disables the Composer with the busy placeholder while live watch keeps working, and clicking Retry after closing the lock holder succeeds.
+  - Hold a thread lock in a separate local `codex app-server --stdio` process → attempt to send from `/podium` → verify `409` disables the Composer with a blank placeholder and lock tooltip while live watch keeps working, and clicking Retry after closing the lock holder succeeds.

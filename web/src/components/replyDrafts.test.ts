@@ -98,3 +98,30 @@ it("clears only retired destinations and sign-out, preserving unknown initial ow
   drafts.clear();
   expect(drafts.markers().size).toBe(0);
 });
+
+it("a reset while sending invalidates only the preview, preserving the receipt or recovery text", async () => {
+  const store = new ReplyDrafts();
+  for (const succeeds of [true, false]) {
+    store.edit(a, "message", "external");
+    const result = store.submit(
+      a,
+      store.read(a),
+      "external",
+      async () => {
+        if (!succeeds) throw new Error("Lost response");
+      },
+      { context: "client", previewAfterSeq: 42 },
+    );
+    store.resetPreview(a);
+    expect(store.read(a).pending).toBeTruthy();
+    if (succeeds) {
+      await result;
+      expect(store.read(a).submitted).toBe("client");
+    } else {
+      await expect(result).rejects.toThrow("Lost response");
+      expect(store.read(a)).toMatchObject({ uncertain: true, text: "message" });
+    }
+    expect(store.read(a).preview).toBeUndefined();
+    store.clear();
+  }
+});

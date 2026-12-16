@@ -6,6 +6,7 @@
 @theme {
   --animate-podium-breathe: podium-breathe 3s cubic-bezier(0.4, 0, 0.6, 1)
     infinite;
+  --animate-podium-reply: podium-reply 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 
   @keyframes podium-breathe {
     0%,
@@ -14,6 +15,16 @@
     }
     50% {
       opacity: 1;
+    }
+  }
+
+  @keyframes podium-reply {
+    50% {
+      border-color: color-mix(
+        in oklab,
+        var(--color-indigo-400) 45%,
+        transparent
+      );
     }
   }
 }

@@ -78,10 +78,13 @@ function pane(
     readingPositions?: Map<string, ReadingPosition>;
     earlierTurns?: EarlierTurns;
     replayComplete?: boolean;
+    deliveryReady?: boolean;
     connectionState?: ConnectionState;
     streamError?: { code: string; message: string };
     loading?: boolean;
     session?: UnifiedSession;
+    replyDrafts?: ReplyDrafts;
+    onSendMessage?: (text: string) => Promise<void>;
     configOptions?: SessionConfigOptions | null;
     onRenameSession?: (
       sessionId: string,
@@ -95,7 +98,9 @@ function pane(
       readingPositions={options.readingPositions}
       earlierTurns={options.earlierTurns}
       replayComplete={options.replayComplete}
+      deliveryReady={options.deliveryReady}
       session={session}
+      replyDrafts={options.replyDrafts}
       configOptions={options.configOptions}
       events={events}
       pendingInteractions={session.pendingInteractions ?? []}
@@ -107,7 +112,7 @@ function pane(
       onBackMobile={vi.fn()}
       onRenameSession={options.onRenameSession}
       onRefreshSession={vi.fn()}
-      onSendMessage={vi.fn()}
+      onSendMessage={options.onSendMessage ?? vi.fn()}
       onInterruptTurn={vi.fn()}
       onRespondInteraction={vi.fn()}
       onToggleAwayMode={vi.fn()}
@@ -159,6 +164,258 @@ it("shows a single interruption notice and clears it on recovery", () => {
       /Live updates paused|Reconnecting|remote host is unavailable/,
     ),
   ).toBeNull();
+});
+
+describe("Codex external reply preview", () => {
+  const session = makeSession({
+    lockState: "busy",
+    externalReplyToken: "offer",
+    externalReplyContext: "client-turn",
+    capabilities: {
+      ...makeSession().capabilities,
+      sendMessage: false,
+      interruptTurn: false,
+      replyToExternalSession: true,
+    },
+  });
+  const user = (seq: number, text: string): UnifiedEvent => ({
+    type: "user_message",
+    seq,
+    text,
+    id: "user-" + seq,
+    ts: session.createdAt,
+  });
+  const preview = () => screen.queryByTestId("pending-codex-reply");
+  const expectBusySend = () => {
+    const button = screen.getByRole("button", { name: "Send message" });
+    expect(button).toHaveProperty("disabled", true);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    expect(button.querySelector(".animate-spin")).toBeTruthy();
+  };
+  const busySend = () =>
+    screen.queryByRole("button", { name: "Send message", busy: true });
+  const expectSilentInput = () => {
+    const input = screen.getByLabelText("Message input") as HTMLTextAreaElement;
+    expect(input.disabled).toBe(true);
+    expect(input.value).toBe("");
+    expect(input.placeholder).toBe("");
+  };
+  const send = (text: string) => {
+    fireEvent.change(screen.getByLabelText("Message input"), {
+      target: { value: text },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  };
+
+  it("shows the submitted text through pickup and replaces it only with a new matching message", async () => {
+    const replyDrafts = new ReplyDrafts();
+    let accept!: () => void;
+    const post = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          accept = resolve;
+        }),
+    );
+    const options = { session, replyDrafts, onSendMessage: post };
+    const history = [user(6, "again")];
+    const { rerender } = renderPane(history, options);
+    send("  again  ");
+    expectSilentInput();
+    expectBusySend();
+    expect(preview()?.textContent).toBe("again");
+    expect(preview()?.classList.contains("border-dashed")).toBe(true);
+    expect(
+      preview()?.classList.contains("motion-safe:animate-podium-reply"),
+    ).toBe(false);
+    expect(screen.getAllByText("again")).toHaveLength(2);
+    expect(screen.queryByDisplayValue("  again  ")).toBeNull();
+    expect(replyDrafts.markers().has(session.id)).toBe(false);
+    rerender(
+      pane([], { session: makeSession({ id: "codex:other" }), replyDrafts }),
+    );
+    expect(preview()).toBeNull();
+    await act(async () => accept());
+    rerender(pane(history, options));
+    expectSilentInput();
+    expectBusySend();
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(
+      screen
+        .getByText(/Submitted to the original client/)
+        .classList.contains("sr-only"),
+    ).toBe(true);
+    expect(
+      preview()?.classList.contains("motion-safe:animate-podium-reply"),
+    ).toBe(true);
+    const running = {
+      ...options,
+      session: { ...session, status: "running" as const },
+    };
+    const updated = [user(1, "ago"), ...history, user(7, "different")];
+    rerender(pane(updated, running));
+    expect(preview()).toBeTruthy();
+    expectSilentInput();
+    expectBusySend();
+    rerender(pane([...updated, user(8, "again")], running));
+    expect(preview()).toBeNull();
+    expectBusySend();
+    expect(screen.getAllByText("again")).toHaveLength(2);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["reconnecting", true],
+    ["reconnecting", false],
+    ["connected", true],
+  ] as const)(
+    "binds the first verified delivery route during replay while %s (external %s)",
+    (connectionState, externalFirst) => {
+      const replyDrafts = new ReplyDrafts();
+      const ordinary = makeSession();
+      const { rerender } = renderPane([], {
+        session: ordinary,
+        replyDrafts,
+        deliveryReady: false,
+        replayComplete: false,
+        connectionState: "reconnecting",
+      });
+      fireEvent.change(screen.getByLabelText("Message input"), {
+        target: { value: "private draft" },
+      });
+      rerender(
+        pane([], {
+          session: externalFirst ? session : ordinary,
+          replyDrafts,
+          deliveryReady: true,
+          replayComplete: false,
+          connectionState,
+        }),
+      );
+      rerender(
+        pane([], { session: makeSession({ id: "codex:other" }), replyDrafts }),
+      );
+      const send = vi.fn();
+      rerender(
+        pane([], {
+          session: externalFirst ? ordinary : session,
+          replyDrafts,
+          onSendMessage: send,
+        }),
+      );
+      fireEvent.keyDown(screen.getByLabelText("Message input"), {
+        key: "Enter",
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(screen.getByText("Use current session")).toBeTruthy();
+    },
+  );
+
+  it("preserves a submitted preview when approval precedes its echo", async () => {
+    const { rerender } = renderPane([], { session });
+    send("pending approval");
+    await screen.findByText(/Submitted to the original client/);
+    const waiting = { ...session, status: "waiting_approval" as const };
+    rerender(pane([], { session: waiting }));
+    expect(preview()).toBeTruthy();
+    rerender(pane([user(1, "pending approval")], { session: waiting }));
+    expect(preview()).toBeNull();
+  });
+
+  it("keeps the same action button when the echo precedes the receipt", async () => {
+    let accept!: () => void;
+    const options = {
+      session,
+      onSendMessage: () =>
+        new Promise<void>((resolve) => {
+          accept = resolve;
+        }),
+    };
+    const { rerender } = renderPane([], options);
+    const action = screen.getByRole("button", { name: "Send message" });
+    send("early");
+    expect(preview()).toBeTruthy();
+    expect(screen.queryByText(/Waiting for messages/)).toBeNull();
+    rerender(pane([user(1, "early")], options));
+    expect(preview()).toBeNull();
+    expect(busySend()).toBe(action);
+    await act(async () => accept());
+    expect(screen.getAllByText("early")).toHaveLength(1);
+    expect(preview()).toBeNull();
+    expect(busySend()).toBe(action);
+    rerender(
+      pane([user(1, "early")], {
+        ...options,
+        session: {
+          ...session,
+          externalReplyToken: "next",
+          externalReplyContext: "next-turn",
+        },
+      }),
+    );
+    expect(busySend()).toBeNull();
+    expect(screen.getByRole("button", { name: "Send message" })).toBe(action);
+    expect(action.querySelector(".animate-spin")).toBeNull();
+  });
+
+  it("replaces the spinner with Retry when the original client goes away", async () => {
+    const { rerender } = renderPane([], { session });
+    send("check");
+    await screen.findByText(/Submitted to the original client/);
+    expectBusySend();
+    rerender(
+      pane([], {
+        session: {
+          ...session,
+          externalReplyToken: undefined,
+          externalReplyContext: undefined,
+        },
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(busySend()).toBeNull();
+  });
+
+  it("leaves ordinary Codex sends and open Copilot replies unchanged", async () => {
+    const ordinary = makeSession();
+    const copilot = {
+      ...session,
+      id: "copilot:s1",
+      agentId: "copilot" as const,
+    };
+    const { rerender } = renderPane([], { session: ordinary });
+    send("ordinary");
+    expect(preview()).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByDisplayValue("ordinary")).toBeNull(),
+    );
+    rerender(pane([], { session: copilot }));
+    send("copilot");
+    expect(preview()).toBeNull();
+    await screen.findByText(/Submitted to the original client/);
+    expect(screen.getByLabelText("Message input")).toHaveProperty(
+      "placeholder",
+      "",
+    );
+    expect(preview()).toBeNull();
+  });
+
+  it.each([new ApiError(409, "busy"), new Error("unconfirmed")])(
+    "restores the exact draft on %s without replay",
+    async (error) => {
+      const post = vi.fn().mockRejectedValue(error);
+      renderPane([], { session, onSendMessage: post });
+      const text = "  check this  ";
+      send(text);
+      expect(preview()).toBeTruthy();
+      await screen.findByRole("alert");
+      expect(preview()).toBeNull();
+      expect(busySend()).toBeNull();
+      expect(
+        (screen.getByLabelText("Message input") as HTMLTextAreaElement).value,
+      ).toBe(text);
+      expect(post).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 it("removes resolved requests without disturbing a draft or a later request", () => {

@@ -109,6 +109,44 @@ afterEach(() => {
 });
 
 describe("NewChatPane", () => {
+  it("sends a multiline prompt on Enter and leaves Shift+Enter and IME confirmation alone", async () => {
+    const onCreateSession = vi.fn().mockResolvedValue(undefined);
+    render(
+      <NewChatPane
+        agents={AGENTS}
+        selectedSidebarAgent="all"
+        workspaces={WORKSPACES}
+        workspacesLoading={false}
+        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
+        configLoadingAgent={null}
+        restoredDraft={null}
+        onRequestAgentConfig={vi.fn()}
+        onCreateSession={onCreateSession}
+        onBackMobile={vi.fn()}
+        onOpenDoctorModal={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText("Initial prompt");
+    const button = screen.getByRole("button", { name: "Start new chat" });
+    fireEvent.change(input, { target: { value: "第一行" } });
+    expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true })).toBe(
+      true,
+    );
+    expect(fireEvent.keyDown(input, { key: "Enter", shiftKey: true })).toBe(
+      true,
+    );
+    expect(onCreateSession).not.toHaveBeenCalled();
+    const text = "第一行\n第二行";
+    fireEvent.change(input, { target: { value: text } });
+    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
+    await waitFor(() => expect(button).toHaveProperty("disabled", false));
+    expect(onCreateSession).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ text }),
+    );
+    expect(button.title).toContain("(Enter) · New line (Shift+Enter)");
+  });
+
   it("sanitizes dangerous catalog default permission modes to safe default", () => {
     expect(resolveSafeDraftPermissionMode("codex", CODEX_OPTIONS)).toBe(
       "workspace-write",
@@ -161,6 +199,8 @@ describe("NewChatPane", () => {
 
     const sendBtn = screen.getByRole("button", { name: "Start new chat" });
     expect(sendBtn).toHaveProperty("disabled", true);
+    fireEvent.keyDown(promptInput, { key: "Enter" });
+    expect(onCreateSession).not.toHaveBeenCalled();
 
     const confirmBox = screen.getByRole("checkbox", {
       name: /I understand this allows actions without approval/i,

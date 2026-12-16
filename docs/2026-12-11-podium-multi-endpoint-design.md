@@ -293,7 +293,7 @@ All inbound remote sessions pass through one **`federateSession(endpoint, rawSes
    - Remote endpoint list with status, latency, hostname/version, **Test** (`POST /endpoints/:id/test`), **Enable/Disable**, **Edit** (requiring new `apiKey` or `clearApiKey` on `baseUrl` change), and **Remove**.
    - Add form (`[data-testid="add-endpoint-form"]`) with **Name**, **Endpoint URL**, **Admin API Key**, explicit **Allow unauthenticated remote** checkbox only when prompted by `remote_auth_recommended`, **Test Connection**, and **Save**.
 4. **Cross-OS Safe New Chat (`NewChatPane.tsx`, `WorkspacePicker.tsx`, `App.tsx`):**
-   - Target Machine selector (`[data-testid="new-chat-endpoint-select"]`) when ≥1 enabled remote endpoint exists.
+   - Target Machine selector (`[data-testid="new-chat-endpoint-select"]`) when ≥1 enabled remote endpoint exists or the current New Chat target became unavailable. Keep the prompt and block submission to a disabled or removed machine until the user selects an available target or the original one is re-enabled.
    - Maintain `agentsByEndpoint` in `App.tsx` (fetching `GET /api/v1/agents?endpointId=<id>` and `GET /api/v1/agents/:agentId/config-options?endpointId=<id>` for the selected target machine).
    - Key `WorkspacePicker` by `targetEndpointId` (`key={targetEndpointId}`) so switching machines resets browse state and advances `browseEpochRef` — preventing delayed Linux responses from landing on a Windows remote tab.
    - Scope `localStorage` draft caches (`lastCwd`, `lastAgent`, `modelByAgent`, `effortByAgent`), `agentConfigCacheRef`, `OptimisticUserMessage`, and `RestoredDraftState` by `endpointId`. Switching Target Machine clears `cwd`, `pendingSubmissionRef`, and `dangerousConfirmed`.

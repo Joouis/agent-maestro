@@ -1054,6 +1054,44 @@ function MessageActionBar({
   );
 }
 
+export function UserMessageBubble({
+  text,
+  ts,
+  sending,
+}: {
+  text: string;
+  ts?: string;
+  sending?: boolean;
+}) {
+  const pending = ts === undefined;
+  return (
+    <div
+      data-reading-content={pending ? undefined : true}
+      className="flex justify-end"
+    >
+      <div className="group flex max-w-[88%] min-w-0 flex-col items-end md:max-w-[78%]">
+        <div
+          data-testid={pending ? "pending-codex-reply" : undefined}
+          role={pending ? "status" : undefined}
+          aria-label={pending ? "Pending Codex reply" : undefined}
+          className={`max-w-full rounded-2xl rounded-br-sm border bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 shadow-2xs dark:bg-indigo-500/20 dark:text-slate-100 ${
+            pending
+              ? "border-dashed border-indigo-400 dark:border-indigo-300/70"
+              : "border-indigo-200/80 dark:border-indigo-400/25"
+          } ${pending && !sending ? "motion-safe:animate-podium-reply" : ""}`}
+        >
+          {text}
+        </div>
+        {pending ? (
+          <div className="mt-1 -mb-3 h-6" aria-hidden="true" />
+        ) : (
+          <MessageActionBar text={text} ts={ts} align="right" />
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function TranscriptBlockView({
   block,
   footer,
@@ -1090,14 +1128,7 @@ export function TranscriptBlockView({
               </time>
             </div>
           )}
-          <div data-reading-content className="flex justify-end">
-            <div className="group flex max-w-[88%] min-w-0 flex-col items-end md:max-w-[78%]">
-              <div className="max-w-full rounded-2xl rounded-br-sm border border-indigo-200/80 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 shadow-2xs dark:border-indigo-400/25 dark:bg-indigo-500/20 dark:text-slate-100">
-                {block.text}
-              </div>
-              <MessageActionBar text={block.text} ts={block.ts} align="right" />
-            </div>
-          </div>
+          <UserMessageBubble text={block.text} ts={block.ts} />
           {footer}
         </div>
       );

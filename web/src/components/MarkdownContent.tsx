@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo } from "react";
+import { createContext, memo, useContext, useMemo } from "react";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -133,7 +133,7 @@ export interface MarkdownContentProps {
   isStreaming?: boolean;
 }
 
-export function MarkdownContent({
+export const MarkdownContent = memo(function MarkdownContent({
   text,
   resolvedTheme = "light",
   isStreaming = false,
@@ -150,4 +150,4 @@ export function MarkdownContent({
       </Markdown>
     </MarkdownRenderContext.Provider>
   );
-}
+});

@@ -6,12 +6,15 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import Markdown from "react-markdown";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { App } from "./App";
 import * as api from "./api";
 import type { EndpointPublicView, UnifiedSession } from "./types";
 import { mergeEndpointSnapshot } from "./utils/endpointSnapshot";
+
+vi.mock("react-markdown", { spy: true });
 
 afterEach(() => {
   cleanup();
@@ -21,36 +24,56 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function renderLiveConversation(
+async function renderLiveConversation({
   steerable = false,
   missingIdentity = false,
-) {
+  mode = "running",
+  peer = false,
+  managed = false,
+}: {
+  steerable?: boolean;
+  missingIdentity?: boolean;
+  mode?: "running" | "idle" | "replaying";
+  peer?: boolean;
+  managed?: boolean;
+} = {}) {
+  const machine = {
+    id: "peer1234",
+    name: "Other",
+    nodeId: "second",
+    status: "connected",
+    enabled: true,
+  };
   const ts = "2026-12-15T00:00:00Z";
   const row: UnifiedSession = {
-    id: "codex:one",
+    id: peer ? "ep:peer1234:codex:one" : "codex:one",
     nativeId: "one",
     title: "Live conversation",
     agentId: "codex",
     source: "desktop",
     cwd: "/project",
-    status: "running",
-    controlMode: "discovered",
+    status: mode === "running" ? "running" : "idle",
+    controlMode: managed ? "managed" : "discovered",
     createdAt: ts,
     updatedAt: ts,
     capabilities: {
       discoverSessions: true,
       liveTail: true,
-      sendMessage: steerable,
+      sendMessage: managed || steerable || mode === "idle",
       steerTurn: steerable,
       approveInteraction: false,
       interruptTurn: false,
       configureSession: false,
       forkSession: false,
-      renameSession: false,
+      renameSession: mode === "idle",
       createSession: false,
     },
   };
-  window.history.replaceState(null, "", "/podium?session=codex%3Aone");
+  window.history.replaceState(
+    null,
+    "",
+    "/podium?session=" + encodeURIComponent(row.id),
+  );
   let nodeId = "first";
   vi.stubGlobal("fetch", async (url: string) => {
     if (url.endsWith("/auth/status"))
@@ -64,10 +87,10 @@ async function renderLiveConversation(
     if (url.includes("/endpoints"))
       return Response.json({
         local: { nodeId },
-        endpoints: [],
+        endpoints: peer ? [machine] : [],
         federationAllowed: true,
       });
-    if (url.endsWith("/agents"))
+    if (url.split("?")[0] === "/api/v1/agents")
       return Response.json([
         {
           id: row.agentId,
@@ -88,12 +111,21 @@ async function renderLiveConversation(
         allowOutsideWorkspaceAccess: false,
       });
     if (url.includes("/sessions?")) return Response.json([row]);
+    if (mode === "replaying" && url.includes("externalReply=1"))
+      return Response.json({
+        ...row,
+        lockState: "busy",
+        capabilities: { ...row.capabilities, replyToExternalSession: true },
+        externalReplyToken: "offer",
+        externalReplyContext: "same-client",
+      });
     if (url.includes("/sessions/")) return Response.json(row);
     return Response.json(url.includes("/pins") ? [] : null);
   });
   let global!: Stream, stream!: Stream;
   class Stream extends EventTarget {
     onopen?: () => void;
+    onerror?: () => void;
     close = vi.fn();
     constructor(url: string) {
       super();
@@ -113,11 +145,14 @@ async function renderLiveConversation(
   await act(async () => {
     global.onopen?.();
     stream.onopen?.();
-    stream.send("replay_complete", {});
+    if (mode !== "replaying") stream.send("replay_complete", {});
   });
   let seq = 0;
   return {
     row,
+    global,
+    currentStream: () => stream,
+    machine,
     stream,
     replace: (next = "replacement") => {
       missingIdentity = false;
@@ -139,7 +174,7 @@ it("retires the old transcript on primary replacement even with the same session
 });
 
 async function startPendingChat(missingIdentity: boolean) {
-  const { row, replace } = await renderLiveConversation(false, missingIdentity);
+  const { row, replace } = await renderLiveConversation({ missingIdentity });
   const created = {
     session: {
       ...row,
@@ -203,7 +238,7 @@ it.each(["success", "failure"] as const)(
 );
 
 it("does not authorize a steer based only on a legacy transcript's ID", async () => {
-  const { emit } = await renderLiveConversation(true);
+  const { emit } = await renderLiveConversation({ steerable: true });
   act(() => emit({ type: "turn_status", turnId: "a", status: "running" }));
   fireEvent.change(screen.getByLabelText("Message input"), {
     target: { value: "hold" },
@@ -341,5 +376,460 @@ it("keeps a replacement seen during a delayed endpoint refresh without reviving 
   ).toEqual([b]);
   expect(mergeEndpointSnapshot(original, [b], [a], new Set([a.id]))).toEqual(
     [],
+  );
+});
+
+it("retains the selected transcript when a bounded refresh omits it and detail lookup fails", async () => {
+  const { emit, row, replace } = await renderLiveConversation();
+  act(() =>
+    emit({ type: "user_message", id: "first", text: "Active transcript" }),
+  );
+  await screen.findByText("Active transcript");
+  vi.spyOn(api, "fetchSessions").mockResolvedValue([]);
+  const lookup = vi
+    .spyOn(api, "fetchSession")
+    .mockRejectedValueOnce(new api.ApiError(503, "Temporarily unavailable"));
+  await act(async () => replace("first"));
+  expect(lookup).toHaveBeenCalledWith(row.id);
+  expect(screen.queryByText("Active transcript")).toBeTruthy();
+  lookup.mockRejectedValueOnce(new api.ApiError(404, "Removed"));
+  await act(async () => replace("first"));
+  expect(screen.queryByText("Active transcript")).toBeNull();
+  expect(location.search).not.toContain("session=");
+});
+
+it("allows drafting but waits for replay before sending the same text as an old Codex message", async () => {
+  const post = vi
+    .spyOn(api, "sendSessionMessage")
+    .mockImplementation(() => new Promise(() => {}));
+  const { stream, emit } = await renderLiveConversation({ mode: "replaying" });
+  const input = screen.getByLabelText("Message input");
+  act(() =>
+    emit({ type: "user_message", id: "earlier", text: "First message" }),
+  );
+  expect(input).toHaveProperty("disabled", false);
+  fireEvent.change(input, { target: { value: "continue" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(post).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Send message" })).toHaveProperty(
+    "disabled",
+    true,
+  );
+  act(() => {
+    emit({ type: "user_message", id: "older", text: "continue" });
+    stream.send("replay_complete", {});
+  });
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Send message" })).toHaveProperty(
+      "disabled",
+      false,
+    ),
+  );
+  expect(post).not.toHaveBeenCalled();
+  expect(input).toHaveProperty("value", "continue");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(screen.getByTestId("pending-codex-reply")).toBeTruthy();
+  act(() => emit({ type: "user_message", id: "fresh", text: "continue" }));
+  expect(screen.queryByTestId("pending-codex-reply")).toBeNull();
+});
+
+it("shows the confirmed rename in the header without waiting for the next idle probe", async () => {
+  const { row } = await renderLiveConversation({ mode: "idle" });
+  await screen.findByPlaceholderText("Work with Codex");
+  vi.spyOn(api, "renameSession").mockResolvedValue({
+    ...row,
+    title: "Revised title",
+  });
+  fireEvent.click(screen.getByRole("heading", { name: row.title }));
+  fireEvent.change(screen.getByLabelText("Session title"), {
+    target: { value: "Revised title" },
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+  });
+  const heading = screen.getByRole("heading", { level: 2 });
+  expect(heading.textContent).toBe("Revised title");
+  const probe = vi.spyOn(api, "fetchSession").mockResolvedValue(row);
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(probe).toHaveBeenCalledOnce();
+  expect(heading.textContent).toBe("Revised title");
+});
+
+it("does not re-render settled Markdown when another session or a new prompt arrives", async () => {
+  const { emit, global, row } = await renderLiveConversation({ mode: "idle" });
+  await act(async () => {
+    emit({ type: "user_message", id: "u1", text: "First message" });
+    emit({
+      type: "assistant_text",
+      id: "a1",
+      phase: "final",
+      text: "**Old answer**",
+    });
+  });
+  expect(screen.queryByText("Old answer")).toBeTruthy();
+  const markdown = vi.mocked(Markdown);
+  markdown.mockClear();
+  const other = {
+    ...row,
+    id: "codex:two",
+    nativeId: "two",
+    title: "Other conversation",
+  };
+  await act(async () =>
+    global.send("session_upsert", {
+      type: "session_upsert",
+      sessionId: other.id,
+      session: other,
+    }),
+  );
+  act(() => emit({ type: "user_message", id: "u2", text: "Next prompt" }));
+  expect(markdown).not.toHaveBeenCalled();
+  act(() =>
+    emit({
+      type: "assistant_text",
+      id: "a2",
+      phase: "final",
+      text: "**Fresh answer**",
+    }),
+  );
+  expect(screen.queryByText("Fresh answer")).toBeTruthy();
+});
+
+it("accepts refreshed managed status after an empty card replay", async () => {
+  const { row, stream, replace } = await renderLiveConversation({
+    managed: true,
+  });
+  vi.spyOn(api, "fetchSessions").mockResolvedValue([]);
+  let finish!: (row: UnifiedSession) => void;
+  vi.spyOn(api, "fetchSession").mockImplementationOnce(
+    () =>
+      new Promise((r) => {
+        finish = r;
+      }),
+  );
+  await act(async () => replace("first"));
+  act(() => stream.send("replay_complete", {}));
+  await act(async () => finish({ ...row, status: "idle" }));
+  expect(screen.getByLabelText("Message input")).toHaveProperty(
+    "placeholder",
+    "Work with Codex",
+  );
+});
+
+it("keeps a peer draft when a newer sync contradicts a late 404", async () => {
+  const { row, global, replace, machine } = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+    managed: true,
+  });
+  const input = screen.getByLabelText("Message input");
+  fireEvent.change(input, { target: { value: "keep this" } });
+  vi.spyOn(api, "fetchSessions").mockResolvedValue([]);
+  let reject!: (error: Error) => void;
+  vi.spyOn(api, "fetchSession").mockImplementationOnce(
+    () =>
+      new Promise((_, r) => {
+        reject = r;
+      }),
+  );
+  await act(async () => replace("first"));
+  act(() =>
+    global.send("endpoint_sessions_sync", {
+      endpointId: machine.id,
+      generation: 1,
+      sessions: [row],
+    }),
+  );
+  await act(async () => reject(new api.ApiError(404, "Stale")));
+  expect(screen.queryByDisplayValue("keep this")).toBeTruthy();
+});
+
+it("leaves a selected peer on discovering it was disabled while offline", async () => {
+  const { machine, replace } = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+    managed: true,
+  });
+  machine.enabled = false;
+  machine.status = "disabled";
+  vi.spyOn(api, "fetchSessions").mockResolvedValue([]);
+  await act(async () => replace("first"));
+  expect(location.search).not.toContain("session=");
+  expect(screen.queryByLabelText("Message input")).toBeNull();
+});
+
+it.each([401, 404, 503])(
+  "handles an idle probe failure (%i) without dispatching a draft",
+  async (status) => {
+    const { row } = await renderLiveConversation({ mode: "idle" });
+    await screen.findByPlaceholderText("Work with Codex");
+    const input = screen.getByLabelText("Message input");
+    fireEvent.change(input, { target: { value: "draft" } });
+    const send = vi.spyOn(api, "sendSessionMessage");
+    const auth = vi.spyOn(api, "fetchAuthStatus");
+    const probe = vi
+      .spyOn(api, "fetchSession")
+      .mockRejectedValueOnce(new api.ApiError(status, "Failed probe"))
+      .mockResolvedValue(row);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(probe).toHaveBeenCalledOnce();
+    if (status === 401) expect(auth).toHaveBeenCalledOnce();
+    if (status === 404) expect(location.search).not.toContain("session=");
+    if (status === 503) {
+      expect(input.getAttribute("aria-busy")).not.toBe("true");
+      expect(
+        screen.queryByText(/Checking the session before sending/),
+      ).toBeNull();
+      fireEvent.keyDown(input, { key: "Enter" });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      });
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toHaveProperty("disabled", false);
+      expect(input).toHaveProperty("value", "draft");
+    }
+    expect(send).not.toHaveBeenCalled();
+  },
+);
+
+it("retires an accepted preview on reset without dispatching it again", async () => {
+  const { stream, emit } = await renderLiveConversation({ mode: "replaying" });
+  const post = vi
+    .spyOn(api, "sendSessionMessage")
+    .mockResolvedValue({ action: "submitted", receiptId: "submitted" });
+  act(() => {
+    emit({ type: "user_message", id: "earlier", text: "earlier" });
+    stream.send("replay_complete", {});
+  });
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  fireEvent.change(input, { target: { value: "after reset" } });
+  await act(async () => {
+    fireEvent.keyDown(input, { key: "Enter" });
+  });
+  expect(screen.getByTestId("pending-codex-reply")).toBeTruthy();
+  act(() => stream.send("reset", {}));
+  expect(screen.queryByTestId("pending-codex-reply")).toBeNull();
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+it("does not retire a discovered draft on a stale offer 404 after a positive peer sync", async () => {
+  const { machine, row, global } = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+  });
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  fireEvent.change(input, { target: { value: "keep this draft" } });
+  let reject!: (err: Error) => void;
+  vi.spyOn(api, "fetchSession").mockImplementationOnce(
+    () =>
+      new Promise((_, r) => {
+        reject = r;
+      }),
+  );
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  act(() =>
+    global.send("endpoint_sessions_sync", {
+      endpointId: machine.id,
+      generation: 1,
+      sessions: [row],
+    }),
+  );
+  await act(async () => reject(new api.ApiError(404, "Stale offer")));
+  expect(screen.queryByDisplayValue("keep this draft")).toBeTruthy();
+});
+
+it("keeps the New Chat destination selectable after its only peer is disabled offline", async () => {
+  const { machine, replace } = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+  });
+  const create = vi.spyOn(api, "createSession");
+  fireEvent.click(screen.getByText("New chat"));
+  const machinePicker = () => screen.getByTestId("new-chat-endpoint-select");
+  await act(async () => {
+    fireEvent.change(machinePicker(), { target: { value: machine.id } });
+  });
+  const prompt = screen.getByLabelText("Initial prompt");
+  fireEvent.change(prompt, { target: { value: "remote draft" } });
+  const start = screen.getByRole("button", { name: "Start new chat" });
+  await waitFor(() => expect(start).toHaveProperty("disabled", false));
+  machine.enabled = false;
+  machine.status = "disabled";
+  await act(async () => replace("first"));
+  expect(start).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "Workspace" })).toHaveProperty(
+    "disabled",
+    true,
+  );
+  fireEvent.keyDown(prompt, { key: "Enter" });
+  expect(create).not.toHaveBeenCalled();
+  await act(async () => {
+    fireEvent.change(machinePicker(), { target: { value: "local" } });
+  });
+  expect(prompt).toHaveProperty("value", "remote draft");
+  expect(start).toHaveProperty("disabled", false);
+});
+
+it("keeps the pending preview busy on a transient offer error until an explicit lock check is possible", async () => {
+  const { row, stream } = await renderLiveConversation({ mode: "replaying" });
+  act(() => stream.send("replay_complete", {}));
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  const send = vi
+    .spyOn(api, "sendSessionMessage")
+    .mockResolvedValue({ action: "submitted", receiptId: "id" });
+  const probe = vi
+    .spyOn(api, "fetchSession")
+    .mockRejectedValueOnce(new api.ApiError(503, "offline"))
+    .mockResolvedValue({ ...row, lockState: "busy" });
+  fireEvent.change(input, { target: { value: "only once" } });
+  await act(async () => {
+    fireEvent.keyDown(input, { key: "Enter" });
+  });
+  expect(probe).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "Send message", busy: true }),
+  ).toBeTruthy();
+  expect(screen.getByTestId("pending-codex-reply")).toBeTruthy();
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(screen.getByRole("button", { name: "Retry" }).title).toMatch(
+    /external session has closed/,
+  );
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it("reuses the original request when a disabled peer returns a late creation result", async () => {
+  const { machine, replace, row } = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+  });
+  const created = {
+    session: {
+      ...row,
+      id: "ep:peer1234:codex:late",
+      nativeId: "late",
+      title: "New conversation",
+    },
+  };
+  let finish!: (value: typeof created) => void;
+  const create = vi
+    .spyOn(api, "createSession")
+    .mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          finish = r;
+        }),
+    )
+    .mockResolvedValue(created);
+  fireEvent.click(screen.getByText("New chat"));
+  await act(async () => {
+    fireEvent.change(screen.getByTestId("new-chat-endpoint-select"), {
+      target: { value: machine.id },
+    });
+  });
+  const prompt = screen.getByLabelText("Initial prompt");
+  fireEvent.change(prompt, { target: { value: "once" } });
+  const start = screen.getByRole("button", { name: "Start new chat" });
+  await waitFor(() => expect(start).toHaveProperty("disabled", false));
+  fireEvent.click(start);
+  expect(create).toHaveBeenCalledOnce();
+  machine.enabled = false;
+  machine.status = "disabled";
+  await act(async () => replace("first"));
+  await act(async () => finish(created));
+  expect(location.search).not.toContain("late");
+  expect(prompt).toHaveProperty("value", "once");
+  machine.enabled = true;
+  machine.status = "connected";
+  await act(async () => replace("first"));
+  await waitFor(() => expect(start).toHaveProperty("disabled", false));
+  expect(create).toHaveBeenCalledOnce();
+  const notice = screen.queryByText(/check the session list before retrying/i);
+  await act(async () => {
+    fireEvent.keyDown(prompt, { key: "Enter" });
+  });
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(create.mock.calls[1][0]).toEqual(create.mock.calls[0][0]);
+  expect(notice).toBeTruthy();
+});
+
+it.each(["lock", "stream"])(
+  "ignores an outdated %s 404 when a newer peer row exists",
+  async (kind) => {
+    const { machine, global, row, stream, currentStream } =
+      await renderLiveConversation({ peer: true, mode: "idle" });
+    const input = await screen.findByPlaceholderText("Work with Codex");
+    fireEvent.change(input, { target: { value: "keep this draft" } });
+    const probe = vi.spyOn(api, "fetchSession");
+    if (kind === "lock") {
+      probe.mockResolvedValueOnce({ ...row, lockState: "busy" });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    }
+    let reject!: (e: Error) => void;
+    probe.mockImplementationOnce(
+      () =>
+        new Promise((_, r) => {
+          reject = r;
+        }),
+    );
+    vi.useFakeTimers();
+    if (kind === "lock")
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    else act(() => stream.onerror?.());
+    act(() =>
+      global.send("endpoint_sessions_sync", {
+        endpointId: machine.id,
+        generation: 2,
+        sessions: [row],
+      }),
+    );
+    await act(async () => reject(new api.ApiError(404, "Stale")));
+    expect(screen.queryByDisplayValue("keep this draft")).toBeTruthy();
+    if (kind === "stream") {
+      await act(async () => vi.advanceTimersByTimeAsync(2100));
+      expect(currentStream()).not.toBe(stream);
+    }
+  },
+);
+
+it("reloads missing machine data on re-enable without losing the New Chat prompt", async () => {
+  const { machine, replace } = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+  });
+  fireEvent.click(screen.getByText("New chat"));
+  const selector = await screen.findByTestId("new-chat-endpoint-select");
+  const lookup = vi
+    .spyOn(api, "fetchPodiumWorkspaces")
+    .mockRejectedValueOnce(new Error("offline"));
+  await act(async () => {
+    fireEvent.change(selector, { target: { value: machine.id } });
+  });
+  const input = screen.getByLabelText("Initial prompt");
+  fireEvent.change(input, { target: { value: "still here" } });
+  machine.enabled = false;
+  machine.status = "disabled";
+  await act(async () => replace("first"));
+  machine.enabled = true;
+  machine.status = "connected";
+  await act(async () => replace("first"));
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(input).toHaveProperty("value", "still here");
+  expect(screen.getByRole("button", { name: "Start new chat" })).toHaveProperty(
+    "disabled",
+    false,
   );
 });

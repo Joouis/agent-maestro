@@ -34,6 +34,7 @@ import {
   installClaudeHook,
   interruptSessionTurn,
   isAuthOrOriginError,
+  isDeliveryUncertain,
   logoutSession,
   lookupPushSubscription,
   renameSession,
@@ -57,12 +58,20 @@ import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { ReplyDrafts } from "./components/replyDrafts";
 import {
+  excludedEndpoints,
+  mergeSessionFields,
+  mergeSessionSnapshot,
+  startSessionScan,
+  upsertSession,
+} from "./components/sessionList";
+import {
   type PendingTarget,
   type SessionProgress,
   applyProgress,
   nextPending,
 } from "./components/sessionViews";
 import { useEarlierTurns } from "./components/useEarlierTurns";
+import { useExternalReply } from "./components/useExternalReply";
 import {
   readSelectedSessionFromUrl,
   useSessionHistory,
@@ -100,6 +109,7 @@ import {
   type UnifiedSession,
   type UpdateEndpointInput,
   type UpdateSessionConfigInput,
+  getEndpointIdFromSessionId,
   getSessionEndpointId,
 } from "./types";
 import { mergeEndpointSnapshot } from "./utils/endpointSnapshot";
@@ -156,14 +166,6 @@ interface OptimisticUserMessage {
   config?: SessionConfig;
 }
 
-function getEndpointIdFromSessionId(sessionId: string | null): string {
-  if (!sessionId || !sessionId.startsWith("ep:")) {
-    return "local";
-  }
-  const second = sessionId.indexOf(":", 3);
-  return second > 3 ? sessionId.slice(3, second) : "local";
-}
-
 function isEndpointStatusDegraded(status: EndpointStatus | undefined): boolean {
   return (
     status === "disabled" ||
@@ -173,22 +175,6 @@ function isEndpointStatusDegraded(status: EndpointStatus | undefined): boolean {
     status === "node_mismatch" ||
     status === "auth_required_unconfirmed"
   );
-}
-
-function mergeSessionList(
-  prev: UnifiedSession[],
-  delta: SessionDelta,
-): UnifiedSession[] {
-  if (delta.type === "session_removed") {
-    return prev.filter((s) => s.id !== delta.sessionId);
-  }
-  if (!delta.session) {
-    return prev;
-  }
-  const next = prev.filter((s) => s.id !== delta.session!.id);
-  next.push(delta.session);
-  next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  return next;
 }
 
 export function App() {
@@ -222,10 +208,7 @@ export function App() {
   const [pendingTargets, setPendingTargets] = useState<PendingTarget[]>([]);
   const [pendingTarget, setPendingTarget] = useState<PendingTarget>();
   const streamObserver = useRef<((row: UnifiedSession) => void) | null>(null);
-  const progressDuringScan = useRef(
-    new Map<string, Partial<SessionProgress>>(),
-  );
-  const updatedDuringScan = useRef(new Set<string>());
+  const scan = useRef<ReturnType<typeof startSessionScan> | null>(null);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     () => readSelectedSessionFromUrl(),
@@ -357,7 +340,6 @@ export function App() {
   newChatEndpointIdRef.current = newChatEndpointId;
   const deletedEndpointsRef = useRef<Set<string>>(new Set());
   const endpointListMutationVersionRef = useRef(0);
-  const endpointSessionsSyncVersionRef = useRef<Map<string, number>>(new Map());
   const remoteAgentsEpochRef = useRef<Record<string, number>>({});
   const removedSessionReasonsRef = useRef<
     Map<string, { reason?: string; removedAt: number }>
@@ -533,42 +515,30 @@ export function App() {
     [checkAuth],
   );
 
-  const clearDisabledEndpointSelections = useCallback(
-    (endpointId: string) => {
-      if (!endpointId || endpointId === "local") {
-        return;
-      }
-      setSessions((prev) =>
-        prev.filter((s) => getSessionEndpointId(s) !== endpointId),
-      );
-      setSelectedEndpointFilter((prev) => (prev === endpointId ? "all" : prev));
-      setNewChatEndpointId((prev) => {
-        if (prev === endpointId) {
-          setAgentConfigOptions({});
-          setAgentConfigLoading(null);
-          setRemoteAgentsError(null);
-          void loadWorkspaces("local");
-          return "local";
-        }
-        return prev;
-      });
-      setOptimisticUserMessage((prev) =>
-        prev &&
-        (prev.endpointId === endpointId ||
-          getEndpointIdFromSessionId(prev.sessionId) === endpointId)
-          ? null
-          : prev,
-      );
-      if (
-        getEndpointIdFromSessionId(selectedSessionIdRef.current) === endpointId
-      ) {
-        selectedSessionIdRef.current = null;
-        setSelectedSessionId(null);
-        setPeerStreamError(null);
-      }
-    },
-    [loadWorkspaces],
-  );
+  const clearDisabledEndpointSelections = useCallback((endpointId: string) => {
+    if (!endpointId || endpointId === "local") {
+      return;
+    }
+    setSessions((prev) =>
+      prev.filter((s) => getSessionEndpointId(s) !== endpointId),
+    );
+    setSelectedEndpointFilter((prev) => (prev === endpointId ? "all" : prev));
+    // An open New Chat keeps its text and prompts for a replacement target.
+    setOptimisticUserMessage((prev) =>
+      prev &&
+      (prev.endpointId === endpointId ||
+        getEndpointIdFromSessionId(prev.sessionId) === endpointId)
+        ? null
+        : prev,
+    );
+    if (
+      getEndpointIdFromSessionId(selectedSessionIdRef.current) === endpointId
+    ) {
+      selectedSessionIdRef.current = null;
+      setSelectedSessionId(null);
+      setPeerStreamError(null);
+    }
+  }, []);
 
   const purgeEndpointState = useCallback(
     (endpointId: string) => {
@@ -710,18 +680,11 @@ export function App() {
   );
 
   const loadInitialData = useCallback(async () => {
-    const newerIds = new Set<string>();
-    updatedDuringScan.current = newerIds;
-    const progress = new Map<string, Partial<SessionProgress>>();
-    progressDuringScan.current = progress;
+    const changes = startSessionScan();
+    scan.current = changes;
     const epoch = ++envRefreshEpochRef.current;
-    const startTitleVersions = new Map(sessionTitleVersionRef.current);
-    const startConfigVersions = new Map(sessionConfigVersionRef.current);
     const originalEndpoints = new Map(
       endpointsRef.current.map((ep) => [ep.id, ep]),
-    );
-    const startEndpointSyncVersions = new Map(
-      endpointSessionsSyncVersionRef.current,
     );
     setSessionsLoading(true);
     try {
@@ -740,115 +703,39 @@ export function App() {
         applyPodiumSettings(settings);
       }
 
+      let machines = endpointsRef.current;
       if (endpointsResp) {
         setLocalNode(endpointsResp.local);
         setFederationAllowed(endpointsResp.federationAllowed);
-        setEndpoints((prev) =>
+        const reconcile = (live: EndpointPublicView[]) =>
           mergeEndpointSnapshot(
             originalEndpoints,
-            prev,
+            live,
             endpointsResp.endpoints,
             deletedEndpointsRef.current,
-          ),
-        );
+          );
+        machines = reconcile(machines);
+        setEndpoints(reconcile);
       }
-      // Apply the list snapshot before any per-session lookup, preserving any
-      // newer title, config, newly-created session, or newer per-endpoint SSE
-      // `endpoint_sessions_sync`, and excluding removed/disabled endpoints.
-      setSessions((prev) => {
-        const prevById = new Map(prev.map((s) => [s.id, s]));
-        const newerSyncedEndpoints = new Set<string>();
-        for (const [
-          epId,
-          currentVer,
-        ] of endpointSessionsSyncVersionRef.current) {
-          if (currentVer > (startEndpointSyncVersions.get(epId) ?? 0)) {
-            newerSyncedEndpoints.add(epId);
-          }
-        }
-        const disabledEndpointIds = new Set(
-          endpointsRef.current.filter((ep) => !ep.enabled).map((ep) => ep.id),
-        );
-        const nextList: UnifiedSession[] = [];
-        const includedIds = new Set<string>();
-
-        // Keep authoritative sessions for any endpoint that already received a
-        // newer `endpoint_sessions_sync` while `fetchSessions()` was in flight.
-        for (const s of prev) {
-          const epId = getSessionEndpointId(s);
-          if (
-            (newerIds.has(s.id) ||
-              (epId !== "local" && newerSyncedEndpoints.has(epId))) &&
-            !deletedEndpointsRef.current.has(epId) &&
-            !disabledEndpointIds.has(epId) &&
-            !removedSessionReasonsRef.current.has(s.id)
-          ) {
-            nextList.push(s);
-            includedIds.add(s.id);
-          }
-        }
-
-        for (const snapshot of sessionList) {
-          const s = applyProgress(snapshot, progress.get(snapshot.id));
-          if (
-            includedIds.has(s.id) ||
-            removedSessionReasonsRef.current.has(s.id)
-          ) {
-            continue;
-          }
-          const epId = getSessionEndpointId(s);
-          if (
-            epId !== "local" &&
-            (deletedEndpointsRef.current.has(epId) ||
-              disabledEndpointIds.has(epId) ||
-              newerSyncedEndpoints.has(epId))
-          ) {
-            continue;
-          }
-          includedIds.add(s.id);
-          const prevSession = prevById.get(s.id);
-          const startedVer = startTitleVersions.get(s.id) ?? 0;
-          const currentVer = sessionTitleVersionRef.current.get(s.id) ?? 0;
-          const startedCfgVer = startConfigVersions.get(s.id) ?? 0;
-          const currentCfgVer = sessionConfigVersionRef.current.get(s.id) ?? 0;
-          if (!prevSession) {
-            nextList.push(s);
-            continue;
-          }
-          const preserveTitle = currentVer > startedVer;
-          const preserveConfig = currentCfgVer > startedCfgVer;
-          if (preserveTitle || preserveConfig) {
-            nextList.push({
-              ...s,
-              ...(preserveTitle ? { title: prevSession.title } : {}),
-              ...(preserveConfig ? { config: prevSession.config } : {}),
-            });
-          } else {
-            nextList.push(s);
-          }
-        }
-        // Keep newly created sessions that have not yet appeared in the stale snapshot.
-        for (const createdId of createdSessionIdsRef.current) {
-          const epId = getEndpointIdFromSessionId(createdId);
-          if (
-            !includedIds.has(createdId) &&
-            !removedSessionReasonsRef.current.has(createdId) &&
-            (epId === "local" ||
-              (!deletedEndpointsRef.current.has(epId) &&
-                !disabledEndpointIds.has(epId)))
-          ) {
-            const existing = prevById.get(createdId);
-            if (existing) {
-              nextList.push(existing);
-            }
-          }
-        }
-        nextList.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-        return nextList;
-      });
+      const excluded = excludedEndpoints(machines, deletedEndpointsRef.current);
+      const changedHost =
+        !!currentPrimary.current &&
+        !!endpointsResp &&
+        endpointsResp.local.nodeId !== currentPrimary.current;
+      setSessions((prev) =>
+        mergeSessionSnapshot(prev, sessionList, {
+          selected: changedHost ? null : selectedSessionIdRef.current,
+          created: changedHost ? new Set() : createdSessionIdsRef.current,
+          removed: removedSessionReasonsRef.current,
+          excluded,
+          changes,
+        }),
+      );
       const currentSelected = selectedSessionIdRef.current;
       if (
         currentSelected &&
+        !changedHost &&
+        !excluded.has(getEndpointIdFromSessionId(currentSelected)) &&
         !sessionList.some((s) => s.id === currentSelected)
       ) {
         try {
@@ -858,17 +745,24 @@ export function App() {
           }
           if (
             selectedSessionIdRef.current === currentSelected &&
+            !excludedEndpoints(
+              endpointsRef.current,
+              deletedEndpointsRef.current,
+            ).has(getEndpointIdFromSessionId(currentSelected)) &&
             !removedSessionReasonsRef.current.has(fetched.id)
           ) {
-            setSessions((prev) =>
-              prev.some((s) => s.id === fetched.id)
-                ? prev
-                : mergeSessionList(prev, {
-                    type: "session_upsert",
-                    sessionId: fetched.id,
-                    session: fetched,
-                  }),
-            );
+            setSessions((prev) => {
+              const live = prev.find((s) => s.id === currentSelected);
+              if (
+                fetched.id !== currentSelected ||
+                changes.updated.has(currentSelected)
+              )
+                return prev;
+              return upsertSession(
+                prev,
+                mergeSessionFields(fetched, live, changes),
+              );
+            });
           }
         } catch (err) {
           if (envRefreshEpochRef.current !== epoch) {
@@ -880,7 +774,7 @@ export function App() {
             err instanceof ApiError &&
             err.status === 404 &&
             selectedSessionIdRef.current === currentSelected &&
-            !newerIds.has(currentSelected)
+            !changes.updated.has(currentSelected)
           ) {
             handleDeadSelectedSession(currentSelected);
           }
@@ -891,7 +785,10 @@ export function App() {
         void checkAuth();
       }
     } finally {
-      setSessionsLoading(false);
+      if (scan.current === changes) {
+        scan.current = null;
+        setSessionsLoading(false);
+      }
     }
   }, [checkAuth, applyPodiumSettings, handleDeadSelectedSession]);
 
@@ -943,7 +840,7 @@ export function App() {
             if (epId !== "local" && deletedEndpointsRef.current.has(epId)) {
               return;
             }
-            updatedDuringScan.current.add(incoming.id);
+            scan.current?.updated.add(incoming.id);
             streamObserver.current?.(incoming);
             removedSessionReasonsRef.current.delete(incoming.id);
             const prevSession = sessionsRef.current.find(
@@ -967,7 +864,7 @@ export function App() {
                 (sessionConfigVersionRef.current.get(incoming.id) ?? 0) + 1,
               );
             }
-            setSessions((prev) => mergeSessionList(prev, delta));
+            setSessions((prev) => upsertSession(prev, incoming));
             maybeShowForegroundFallbackAlertRef.current(prevSession, incoming);
           } else if (delta.type === "session_removed") {
             sessionTitleVersionRef.current.set(
@@ -1086,87 +983,29 @@ export function App() {
       const handleEndpointSessionsSync = (raw: MessageEvent) => {
         try {
           const ev = JSON.parse(raw.data) as EndpointSessionsSyncEvent;
-          if (deletedEndpointsRef.current.has(ev.endpointId)) {
-            return;
-          }
-          endpointSessionsSyncVersionRef.current.set(
-            ev.endpointId,
-            (endpointSessionsSyncVersionRef.current.get(ev.endpointId) ?? 0) +
-              1,
+          const excluded = excludedEndpoints(
+            endpointsRef.current,
+            deletedEndpointsRef.current,
           );
-          setSessions((prev) => {
-            const otherEndpointSessions = prev.filter(
-              (s) => getSessionEndpointId(s) !== ev.endpointId,
-            );
-            const prevForEndpoint = new Map(
-              prev
-                .filter((s) => getSessionEndpointId(s) === ev.endpointId)
-                .map((s) => [s.id, s]),
-            );
-            const syncedList: UnifiedSession[] = [];
-            const includedIds = new Set<string>();
-            for (const s of ev.sessions) {
-              if (removedSessionReasonsRef.current.has(s.id)) {
-                continue;
-              }
-              includedIds.add(s.id);
-              const existing = prevForEndpoint.get(s.id);
-              const keepInFlightTitle =
-                existing !== undefined &&
-                inFlightTitleRenamesRef.current.has(s.id);
-              const keepInFlightConfig =
-                existing !== undefined &&
-                inFlightConfigUpdatesRef.current.has(s.id);
-
-              if (
-                !keepInFlightTitle &&
-                existing &&
-                existing.title !== s.title
-              ) {
-                sessionTitleVersionRef.current.set(
-                  s.id,
-                  (sessionTitleVersionRef.current.get(s.id) ?? 0) + 1,
-                );
-              }
-              if (
-                !keepInFlightConfig &&
-                existing &&
-                (existing.config?.model !== s.config?.model ||
-                  existing.config?.effort !== s.config?.effort ||
-                  existing.config?.permissionMode !== s.config?.permissionMode)
-              ) {
-                sessionConfigVersionRef.current.set(
-                  s.id,
-                  (sessionConfigVersionRef.current.get(s.id) ?? 0) + 1,
-                );
-              }
-
-              if (keepInFlightTitle || keepInFlightConfig) {
-                syncedList.push({
-                  ...s,
-                  ...(keepInFlightTitle ? { title: existing.title } : {}),
-                  ...(keepInFlightConfig ? { config: existing.config } : {}),
-                });
-              } else {
-                syncedList.push(s);
-              }
-            }
-            // Preserve newly created sessions or a deep-linked selected session
-            // outside the peer's top-100 sync snapshot.
-            const selectedId = selectedSessionIdRef.current;
-            for (const [id, existing] of prevForEndpoint.entries()) {
-              if (
-                !includedIds.has(id) &&
-                !removedSessionReasonsRef.current.has(id) &&
-                (id === selectedId || createdSessionIdsRef.current.has(id))
-              ) {
-                syncedList.push(existing);
-              }
-            }
-            return [...otherEndpointSessions, ...syncedList].sort((a, b) =>
-              b.updatedAt.localeCompare(a.updatedAt),
-            );
-          });
+          if (excluded.has(ev.endpointId)) return;
+          if (scan.current) {
+            scan.current.synced.add(ev.endpointId);
+            // A peer may confirm the selected session while its detail lookup is still in flight.
+            for (const row of ev.sessions) scan.current.updated.add(row.id);
+          }
+          const keepTitles = new Set(inFlightTitleRenamesRef.current);
+          const keepConfigs = new Set(inFlightConfigUpdatesRef.current);
+          setSessions((prev) =>
+            mergeSessionSnapshot(prev, ev.sessions, {
+              endpointId: ev.endpointId,
+              selected: selectedSessionIdRef.current,
+              created: createdSessionIdsRef.current,
+              removed: removedSessionReasonsRef.current,
+              excluded,
+              titles: keepTitles,
+              configs: keepConfigs,
+            }),
+          );
         } catch {
           // Ignore malformed endpoint_sessions_sync payload.
         }
@@ -1277,6 +1116,11 @@ export function App() {
 
   const sessionsRef = useRef<UnifiedSession[]>(sessions);
   sessionsRef.current = sessions;
+  // A positive sync can replace the same ID while a detail request is pending.
+  const readSessionRow = useCallback(
+    (id: string) => sessionsRef.current.find((row) => row.id === id),
+    [],
+  );
 
   // Hydrate deep-linked sessions that fall outside the initial top-50 sidebar list.
   useEffect(() => {
@@ -1296,11 +1140,7 @@ export function App() {
         setSessions((prev) =>
           prev.some((s) => s.id === session.id)
             ? prev
-            : mergeSessionList(prev, {
-                type: "session_upsert",
-                sessionId: session.id,
-                session,
-              }),
+            : upsertSession(prev, session),
         );
       })
       .catch((err) => {
@@ -1314,7 +1154,7 @@ export function App() {
           err.status === 404 &&
           selectedSessionIdRef.current === selectedSessionId &&
           !sessionsRef.current.some((row) => row.id === selectedSessionId) &&
-          !updatedDuringScan.current.has(selectedSessionId)
+          !scan.current?.updated.has(selectedSessionId)
         ) {
           handleDeadSelectedSession(selectedSessionId);
         }
@@ -1342,13 +1182,53 @@ export function App() {
             ep.enabled &&
             ep.nodeId === selectedPeer.nodeId,
         )));
-  const selectedEndpointStatus =
-    selectedSessionEndpointId !== "local"
-      ? endpoints.find((ep) => ep.id === selectedSessionEndpointId)?.status
-      : undefined;
+  // A reconnect can reveal a disable that the disconnected stream missed.
+  useLayoutEffect(() => {
+    if (selectedPeer && !selectedPeer.enabled)
+      clearDisabledEndpointSelections(selectedPeer.id);
+  }, [selectedPeer, clearDisabledEndpointSelections]);
   const selectedEndpointDegraded = isEndpointStatusDegraded(
-    selectedEndpointStatus,
+    selectedPeer?.status,
   );
+  const handleControlError = useCallback(
+    (err: unknown) => {
+      if (isAuthOrOriginError(err)) {
+        void checkAuth();
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        void loadInitialData();
+      }
+    },
+    [checkAuth, loadInitialData],
+  );
+
+  const handleSessionError = useCallback(
+    (sessionId: string, error: unknown) => {
+      if (sessionId !== selectedSessionIdRef.current) return;
+      if (error instanceof ApiError && error.status === 404)
+        handleDeadSelectedSession(sessionId, error.message);
+      else handleControlError(error);
+    },
+    [handleControlError, handleDeadSelectedSession],
+  );
+  const selectedRow = sessions.find((s) => s.id === selectedSessionId) ?? null;
+  const {
+    session: selectedSession,
+    ready: replyReady,
+    refresh: refreshReply,
+    retry: retryReply,
+  } = useExternalReply(selectedRow, {
+    enabled:
+      isAuthorized &&
+      ownerReady &&
+      globalConn === "connected" &&
+      !selectedEndpointDegraded,
+    connection: identityAttempt,
+    primary: verifiedPrimary,
+    peer: selectedPeer?.nodeId,
+    onError: handleSessionError,
+    readSessionRow,
+  });
   const selectedEndpointDegradedRef = useRef(selectedEndpointDegraded);
   selectedEndpointDegradedRef.current = selectedEndpointDegraded;
 
@@ -1371,10 +1251,9 @@ export function App() {
     }
 
     const sessionChanged = prevStreamSessionIdRef.current !== selectedSessionId;
-    if (sessionChanged)
-      setTranscriptReplay({ id: selectedSessionId, complete: false });
     if (selectedEndpointDegraded) {
       if (sessionChanged) {
+        setTranscriptReplay({ id: selectedSessionId, complete: false });
         prevStreamSessionIdRef.current = selectedSessionId;
         setEvents([]);
         setPendingInteractions([]);
@@ -1413,13 +1292,14 @@ export function App() {
         latestTurnId.current = undefined;
         awaitingTurnPrompt.current = false;
       }
+      setTranscriptReplay({ id: selectedSessionId, complete: false });
       let replayComplete = false;
       const replayedCards = new Map<string, PendingInteraction>();
       let terminalPeerError = false;
       let handledPeerError = false;
       const updateProgress = (changes: Partial<SessionProgress>) => {
-        const progress = progressDuringScan.current;
-        progress.set(selectedSessionId, {
+        const progress = scan.current?.progress;
+        progress?.set(selectedSessionId, {
           ...progress.get(selectedSessionId),
           ...changes,
         });
@@ -1623,6 +1503,7 @@ export function App() {
         // window instead of merging a full JSON snapshot with the retired stream.
         closed = true;
         source?.close();
+        drafts.resetPreview(selectedSessionId);
         highestSeqRef.current = 0;
         setTranscriptReplay({ id: selectedSessionId, complete: false });
         setEvents([]);
@@ -1669,6 +1550,7 @@ export function App() {
 
         // Probe once via JSON GET to classify non-200 SSE rejections (404/403/502/503)
         // that EventSource masks behind a generic onerror callback.
+        const startRow = readSessionRow(selectedSessionId);
         void fetchSession(selectedSessionId)
           .then(() => {
             scheduleRetry();
@@ -1682,6 +1564,8 @@ export function App() {
               return;
             }
             if (err instanceof ApiError && err.status === 404) {
+              if (startRow !== readSessionRow(selectedSessionId))
+                return scheduleRetry();
               terminalPeerError = true;
               setSessionConn("offline");
               setEventsLoading(false);
@@ -1721,6 +1605,8 @@ export function App() {
     selectedSessionId,
     selectedEndpointDegraded,
     streamRetryNonce,
+    readSessionRow,
+    drafts,
     checkAuth,
     handleDeadSelectedSession,
   ]);
@@ -2445,7 +2331,14 @@ export function App() {
         if (isAuthOrOriginError(err)) void checkAuth();
         throw err;
       });
-      if (!result || retired()) {
+      const createdEpId = getSessionEndpointId(result?.session);
+      const peerUnavailable =
+        createdEpId !== "local" &&
+        (deletedEndpointsRef.current.has(createdEpId) ||
+          !endpointsRef.current.some(
+            (ep) => ep.id === createdEpId && ep.enabled,
+          ));
+      if (!result || retired() || peerUnavailable) {
         // A resolved submit clears the form's request ID. Keep it for an
         // explicit retry if the original draft is still on screen.
         if (draftNavEpochRef.current === submitEpoch) {
@@ -2467,26 +2360,13 @@ export function App() {
         return;
       }
 
-      const createdEpId = getSessionEndpointId(created);
-      if (
-        createdEpId !== "local" &&
-        (deletedEndpointsRef.current.has(createdEpId) ||
-          !endpointsRef.current.some(
-            (ep) => ep.id === createdEpId && ep.enabled,
-          ))
-      ) {
-        return;
-      }
-
       createdSessionIdsRef.current.add(created.id);
       // Non-destructive insert: keep any newer SSE `session_upsert` if already present.
       setSessions((prev) => {
         if (prev.some((s) => s.id === created.id)) {
           return prev;
         }
-        const next = [...prev, created];
-        next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-        return next;
+        return upsertSession(prev, created);
       });
 
       if (draftNavEpochRef.current === submitEpoch) {
@@ -2559,7 +2439,8 @@ export function App() {
     createdSessionIdsRef.current.clear();
     deletedEndpointsRef.current.clear();
     endpointListMutationVersionRef.current += 1;
-    endpointSessionsSyncVersionRef.current.clear();
+    scan.current = null;
+    setSessionsLoading(false);
     remoteAgentsEpochRef.current = {};
     forkingSessionIdRef.current = null;
     verifyHosts(undefined);
@@ -2642,24 +2523,13 @@ export function App() {
     await checkAuth();
   };
 
-  const handleControlError = useCallback(
-    (err: unknown) => {
-      if (isAuthOrOriginError(err)) {
-        void checkAuth();
-      }
-      if (err instanceof ApiError && err.status === 409) {
-        void loadInitialData();
-      }
-    },
-    [checkAuth, loadInitialData],
-  );
-
   const handleRefreshSelectedSession = useCallback(
     async (recheckOwner = false) => {
       const targetSessionId = selectedSessionId;
       if (!targetSessionId) {
         return undefined;
       }
+      const startRow = readSessionRow(targetSessionId);
       try {
         const fresh = await fetchSession(targetSessionId, recheckOwner);
         if (selectedSessionIdRef.current !== targetSessionId) {
@@ -2670,7 +2540,7 @@ export function App() {
           recheckOwner &&
           (fresh.externalReplyContext || fresh.externalReplyToken)
         ) {
-          setReplyRefresh((n) => n + 1);
+          refreshReply();
           return fresh;
         }
         setSessions((prev) => {
@@ -2678,25 +2548,28 @@ export function App() {
           if (!prev.some((s) => s.id === fresh.id)) {
             return prev;
           }
-          return mergeSessionList(prev, {
-            type: "session_upsert",
-            sessionId: fresh.id,
-            session: fresh,
-          });
+          return upsertSession(prev, fresh);
         });
         // Pending interaction cards remain owned by the per-session SSE stream so a stale GET
         // can never erase or overwrite newer interaction_request / interaction_resolved events.
         return fresh;
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
-          handleDeadSelectedSession(selectedSessionId);
+          if (startRow !== readSessionRow(targetSessionId)) return;
+          handleDeadSelectedSession(targetSessionId);
         } else {
           handleControlError(err);
         }
         throw err;
       }
     },
-    [selectedSessionId, handleControlError, handleDeadSelectedSession],
+    [
+      selectedSessionId,
+      readSessionRow,
+      handleControlError,
+      handleDeadSelectedSession,
+      refreshReply,
+    ],
   );
 
   const handleSendMessage = useCallback(
@@ -2724,13 +2597,7 @@ export function App() {
           throw new Error("Delivery unconfirmed");
       } catch (err) {
         handleControlError(err);
-        if (
-          mode === "externalReply" &&
-          (!(err instanceof ApiError) ||
-            err.code === "delivery_unconfirmed" ||
-            err.status === 408 ||
-            err.status >= 500)
-        )
+        if (mode === "externalReply" && isDeliveryUncertain(err))
           throw new Error(
             "Delivery unconfirmed. Check the original conversation before sending again.",
           );
@@ -2740,10 +2607,10 @@ export function App() {
           mode === "externalReply" &&
           selectedSessionIdRef.current === selectedSessionId
         )
-          setReplyRefresh((n) => n + 1);
+          refreshReply();
       }
     },
-    [selectedSessionId, handleControlError],
+    [selectedSessionId, handleControlError, refreshReply],
   );
 
   const handleForkSession = useCallback(
@@ -2791,13 +2658,7 @@ export function App() {
         }
         drafts.copy(sourceSessionId, forked.id);
         createdSessionIdsRef.current.add(forked.id);
-        setSessions((prev) =>
-          mergeSessionList(prev, {
-            type: "session_upsert",
-            sessionId: forked.id,
-            session: forked,
-          }),
-        );
+        setSessions((prev) => upsertSession(prev, forked));
         if (
           draftNavEpochRef.current === navEpoch &&
           selectedSessionIdRef.current === sourceSessionId
@@ -2858,6 +2719,7 @@ export function App() {
           (sessionTitleVersionRef.current.get(sessionId) ?? 0) ===
           startTitleVersion
         ) {
+          scan.current?.titles.add(sessionId);
           sessionTitleVersionRef.current.set(sessionId, startTitleVersion + 1);
           setSessions((prev) => {
             if (!prev.some((s) => s.id === updated.id)) {
@@ -2948,78 +2810,11 @@ export function App() {
     pinRevision,
     retired,
   );
-  const selectedSessionForConfig =
-    sessions.find((s) => s.id === selectedSessionId) ?? null;
-  // Only probe the visible idle conversation. Native ownership checks do not belong on list scans.
-  const [replyDetail, setReplyDetail] = useState<{
-    base: string;
-    detail: UnifiedSession;
-  } | null>(null);
-  const [replyRefresh, setReplyRefresh] = useState(0);
-  const needsProbe =
-    selectedSessionForConfig?.status === "idle" &&
-    selectedSessionForConfig.controlMode === "discovered" &&
-    ["copilot", "codex"].includes(selectedSessionForConfig.agentId);
-  const replyKey =
-    selectedSessionForConfig &&
-    JSON.stringify([
-      selectedSessionId,
-      localNode?.nodeId,
-      verifiedPrimary,
-      identityAttempt,
-      selectedEndpointStatus,
-      selectedSessionForConfig.updatedAt,
-      selectedSessionForConfig.status,
-      selectedSessionForConfig.controlMode,
-      selectedSessionForConfig.lockState,
-      selectedSessionForConfig.pendingInteractions?.length,
-      selectedSessionForConfig.config,
-      replyRefresh,
-    ]);
-  useEffect(() => {
-    const base =
-      selectedSessionId &&
-      sessionsRef.current.find((s) => s.id === selectedSessionId);
-    setReplyDetail(null);
-    if (
-      !isAuthorized ||
-      !base ||
-      !replyKey ||
-      !needsProbe ||
-      globalConn !== "connected"
-    )
-      return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const probe = async () => {
-      if (cancelled) return;
-      try {
-        if (document.visibilityState !== "hidden") {
-          const detail = await fetchSession(base.id, true);
-          if (!cancelled && detail.id === base.id)
-            setReplyDetail({ base: replyKey, detail });
-        }
-      } catch {
-        if (!cancelled) setReplyDetail(null);
-      }
-      if (!cancelled) timer = window.setTimeout(probe, 15000);
-    };
-    const recheckOnReturn = () => {
-      if (document.visibilityState === "visible") setReplyRefresh((n) => n + 1);
-    };
-    document.addEventListener("visibilitychange", recheckOnReturn);
-    void probe();
-    return () => {
-      document.removeEventListener("visibilitychange", recheckOnReturn);
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [selectedSessionId, replyKey, isAuthorized, globalConn, needsProbe]);
   const selectedSessionConfigurable = Boolean(
-    selectedSessionForConfig?.capabilities.configureSession,
+    selectedRow?.capabilities.configureSession,
   );
-  const selectedSessionModel = selectedSessionForConfig?.config?.model;
-  const selectedSessionControlMode = selectedSessionForConfig?.controlMode;
+  const selectedSessionModel = selectedRow?.config?.model;
+  const selectedSessionControlMode = selectedRow?.controlMode;
 
   useEffect(() => {
     if (!isAuthorized || !selectedSessionId) {
@@ -3049,6 +2844,7 @@ export function App() {
           (sessionConfigVersionRef.current.get(sessionId) ?? 0) ===
           startConfigVersion
         ) {
+          scan.current?.configs.add(sessionId);
           sessionConfigVersionRef.current.set(
             sessionId,
             startConfigVersion + 1,
@@ -3278,22 +3074,13 @@ export function App() {
 
   // Selection changes before the new stream replaces the previous transcript.
   const currentHistory = transcriptReplay?.id === selectedSessionId;
-  const onHistoryError = useCallback(
-    (sessionId: string, error: unknown) => {
-      if (sessionId !== selectedSessionIdRef.current) return;
-      if (error instanceof ApiError && error.status === 404)
-        handleDeadSelectedSession(sessionId, error.message);
-      else handleControlError(error);
-    },
-    [handleControlError, handleDeadSelectedSession],
-  );
   const earlierTurns = useEarlierTurns(
     isAuthorized && currentHistory && transcriptReplay?.complete
       ? selectedSessionId
       : null,
     events[0]?.seq,
     setEvents,
-    onHistoryError,
+    handleSessionError,
   );
 
   if (!authStatus) {
@@ -3320,11 +3107,6 @@ export function App() {
       />
     );
   }
-
-  const selectedSession =
-    replyDetail && replyDetail.base === replyKey && globalConn === "connected"
-      ? replyDetail.detail
-      : selectedSessionForConfig;
 
   const showKeylessBanner =
     !authStatus.authRequired &&
@@ -3496,12 +3278,9 @@ export function App() {
               ownerReady={ownerReady}
               onForkSession={handleForkSession}
               replyDrafts={drafts}
+              onRetryReply={retryReply}
               deliveryReady={
-                ownerReady &&
-                !!selectedSessionForConfig &&
-                !retired(selectedSessionForConfig.id) &&
-                !selectedEndpointDegraded &&
-                (!needsProbe || replyDetail?.base === replyKey)
+                replyReady && !!selectedRow && !retired(selectedRow.id)
               }
               onSelectSession={handleSelectSession}
               onRenameSession={handleRenameSession}

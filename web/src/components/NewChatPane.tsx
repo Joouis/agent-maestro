@@ -9,13 +9,7 @@ import {
   Loader2,
   Shield,
 } from "lucide-react";
-import {
-  type KeyboardEvent,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { AGENT_DISPLAY, AGENT_ORDER } from "../agentMeta";
 import { ApiError, generateClientRequestId } from "../api";
@@ -29,6 +23,7 @@ import type {
   SessionConfigOption,
   SessionConfigOptions,
 } from "../types";
+import { MESSAGE_SHORTCUTS, submitOnEnter } from "../utils/messageInput";
 import { BrandIcon } from "./BrandIcon";
 import {
   ConfigMenu,
@@ -256,6 +251,12 @@ export function NewChatPane({
     () => endpoints.filter((ep) => ep.enabled),
     [endpoints],
   );
+  const targetUnavailable =
+    targetEndpointId !== "local" &&
+    !enabledEndpoints.some((ep) => ep.id === targetEndpointId);
+  const showMachinePicker =
+    !!onSelectTargetEndpoint &&
+    (enabledEndpoints.length > 0 || targetUnavailable);
   const [agentId, setAgentId] = useState<AgentId>(() =>
     restoredDraft
       ? restoredDraft.agentId
@@ -289,6 +290,7 @@ export function NewChatPane({
   );
   const restoredIdRef = useRef<number | null>(restoredDraft?.id ?? null);
   const prevTargetEndpointRef = useRef<string>(targetEndpointId);
+  const unavailableTarget = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -317,6 +319,22 @@ export function NewChatPane({
     setIdempotencyConflict(false);
     setTimeoutHint(false);
   }, [targetEndpointId]);
+
+  // A disable can interrupt the initial lookups. Reuse the picker reload
+  // on recovery without switching the target or resetting the request ID.
+  useEffect(() => {
+    const recovered =
+      unavailableTarget.current === targetEndpointId && !targetUnavailable;
+    unavailableTarget.current = targetUnavailable ? targetEndpointId : null;
+    if (recovered && (!workspaces || !agents.length))
+      onSelectTargetEndpoint?.(targetEndpointId);
+  }, [
+    targetUnavailable,
+    targetEndpointId,
+    workspaces,
+    agents.length,
+    onSelectTargetEndpoint,
+  ]);
 
   // Apply restored draft when triggered after a fileless turn-1 failure.
   useEffect(() => {
@@ -378,10 +396,16 @@ export function NewChatPane({
   // Fetch config options whenever selected agent or target machine changes.
   useEffect(() => {
     const info = agents.find((a) => a.id === agentId);
-    if (info?.capabilities.createSession) {
+    if (!targetUnavailable && info?.capabilities.createSession) {
       onRequestAgentConfig(agentId, targetEndpointId);
     }
-  }, [agentId, agents, onRequestAgentConfig, targetEndpointId]);
+  }, [
+    agentId,
+    agents,
+    onRequestAgentConfig,
+    targetEndpointId,
+    targetUnavailable,
+  ]);
 
   const options = configOptionsByAgent[agentId] ?? null;
 
@@ -650,6 +674,7 @@ export function NewChatPane({
   };
 
   const canSend =
+    !targetUnavailable &&
     !submitting &&
     agentCanCreate &&
     !noEligibleWorkspaces &&
@@ -741,17 +766,6 @@ export function NewChatPane({
     }
   };
 
-  const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (
-      e.key === "Enter" &&
-      (e.metaKey || e.ctrlKey) &&
-      !e.nativeEvent.isComposing
-    ) {
-      e.preventDefault();
-      void handleSubmit();
-    }
-  };
-
   const isConfigLoading = configLoadingAgent === agentId && !options;
 
   return (
@@ -783,7 +797,7 @@ export function NewChatPane({
             Choose an agent and workspace, then send your first prompt.
           </p>
 
-          {enabledEndpoints.length > 0 && onSelectTargetEndpoint && (
+          {showMachinePicker && (
             <div className="mt-5 w-full rounded-2xl border border-slate-200/90 bg-white/95 px-3.5 py-2.5 shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
               <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
                 <label
@@ -800,6 +814,11 @@ export function NewChatPane({
                   onChange={(e) => onSelectTargetEndpoint(e.target.value)}
                   className="min-w-0 flex-1 rounded-lg border border-slate-200/90 bg-slate-50/80 px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none transition hover:border-slate-300 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-60 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100"
                 >
+                  {targetUnavailable && (
+                    <option disabled value={targetEndpointId}>
+                      Machine unavailable. Choose another machine.
+                    </option>
+                  )}
                   <option value="local">Local</option>
                   {enabledEndpoints.map((ep) => (
                     <option key={ep.id} value={ep.id}>
@@ -847,7 +866,7 @@ export function NewChatPane({
             </div>
           ) : (
             <div
-              className={`${enabledEndpoints.length > 0 && onSelectTargetEndpoint ? "mt-3" : "mt-5"} w-full space-y-3 rounded-2xl border border-slate-200/90 bg-white/95 p-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900/90`}
+              className={`${showMachinePicker ? "mt-3" : "mt-5"} w-full space-y-3 rounded-2xl border border-slate-200/90 bg-white/95 p-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900/90`}
             >
               <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
                 <span className="w-20 shrink-0 text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -870,7 +889,7 @@ export function NewChatPane({
                         type="button"
                         role="radio"
                         aria-checked={active}
-                        disabled={!supported || submitting}
+                        disabled={!supported || submitting || targetUnavailable}
                         title={
                           supported
                             ? AGENT_DISPLAY[id].label
@@ -903,12 +922,12 @@ export function NewChatPane({
                   Workspace
                 </span>
                 <WorkspacePicker
-                  key={targetEndpointId}
+                  key={targetUnavailable ? "unavailable" : targetEndpointId}
                   value={cwd}
                   endpointId={targetEndpointId}
                   workspaces={workspaces}
                   loading={workspacesLoading}
-                  disabled={submitting}
+                  disabled={submitting || targetUnavailable}
                   onChange={handleSelectCwd}
                   onAuthError={onAuthError}
                 />
@@ -1011,7 +1030,7 @@ export function NewChatPane({
                     resetIdempotencyIfDraftChanged();
                   }
                 }}
-                onKeyDown={handleTextareaKeyDown}
+                onKeyDown={(event) => submitOnEnter(event, handleSubmit)}
                 placeholder="What would you like to work on?"
                 aria-label="Initial prompt"
                 className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent text-sm leading-relaxed text-slate-900 outline-none placeholder:text-slate-400 disabled:opacity-60 dark:text-slate-100 dark:placeholder:text-slate-500"
@@ -1021,7 +1040,7 @@ export function NewChatPane({
                 disabled={!canSend}
                 onClick={() => void handleSubmit()}
                 aria-label="Start new chat"
-                title="Send (Ctrl/Cmd + Enter)"
+                title={`Send ${MESSAGE_SHORTCUTS}`}
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-slate-800 dark:disabled:text-slate-600"
               >
                 {submitting ? (
@@ -1053,7 +1072,10 @@ export function NewChatPane({
               icon={<Cpu className="h-3 w-3" />}
               options={modelOptions}
               editable={
-                !submitting && agentCanCreate && modelOptions.length > 0
+                !submitting &&
+                !targetUnavailable &&
+                agentCanCreate &&
+                modelOptions.length > 0
               }
               open={openMenu === "model"}
               saving={false}
@@ -1080,7 +1102,10 @@ export function NewChatPane({
               icon={<Gauge className="h-3 w-3" />}
               options={effortOptions}
               editable={
-                !submitting && agentCanCreate && effortOptions.length > 0
+                !submitting &&
+                !targetUnavailable &&
+                agentCanCreate &&
+                effortOptions.length > 0
               }
               open={openMenu === "effort"}
               saving={false}
@@ -1111,7 +1136,12 @@ export function NewChatPane({
                 )
               }
               options={permOptions}
-              editable={!submitting && agentCanCreate && permOptions.length > 0}
+              editable={
+                !submitting &&
+                !targetUnavailable &&
+                agentCanCreate &&
+                permOptions.length > 0
+              }
               open={openMenu === "permissionMode"}
               saving={false}
               busyAny={submitting}

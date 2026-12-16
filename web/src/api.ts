@@ -46,6 +46,15 @@ export class ApiError extends Error {
   }
 }
 
+export function isDeliveryUncertain(error: unknown): boolean {
+  return (
+    !(error instanceof ApiError) ||
+    error.code === "delivery_unconfirmed" ||
+    error.status === 408 ||
+    error.status >= 500
+  );
+}
+
 /**
  * Returns true when an error represents an authentication or Origin rejection
  * that should trigger `checkAuth()`. Explicitly excludes `403 workspace_forbidden`,

@@ -606,7 +606,7 @@ Keep the composer **bottom-anchored** (matching `TranscriptPane`'s dock layout) 
      - When switching models: if the selected model declares `supportedEfforts: []`, clear `draftConfig.effort` and hide Effort; if the current `draftConfig.effort` is not in the new model's `supportedEfforts`, reset to `model.defaultEffort` (if valid) or `undefined`.
      - Sanitize `options.current?.permissionMode`: if the catalog's default mode is marked `dangerous: true`, display and select the agent's safe default instead (`workspace-write` / `default` / `off` / first non-dangerous mode).
      - When an agent's catalog returns `current: undefined` for model/effort (e.g., Claude / Agy agent-level discovery), show the placeholder (`Default` / `Auto`) and omit the field from `POST /api/v1/sessions` unless the user picks one.
-   - **Submit shortcut:** `Ctrl/Cmd + Enter` with `!e.nativeEvent.isComposing`.
+   - **Keyboard shortcuts.** As in an existing session, `Enter` sends and `Shift+Enter` inserts a line break. `Ctrl+Enter` and `Cmd+Enter` still send. Confirming input method composition never submits.
 
 4. **Draft Persistence, Auth-Error Distinction & Error Recovery:**
    - While submitting, disable inputs and show a spinner on the Send button.

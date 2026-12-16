@@ -356,8 +356,8 @@ Global SSE `/api/v1/events` emits `event: podium_state` (containing `serverInsta
      - **Remove Hook** (`DELETE /api/v1/podium/hooks/claude` — removes hook, deletes secret, resets Away Mode to OFF).
 3. **Contextual Hint on External Busy Claude Sessions (`Composer.tsx` & `TranscriptPane.tsx`):**
    - **Header badge fix (`TranscriptPane.tsx:40-53`):** Check `session.controlMode === "attached"` **before** `session.lockState === "busy"` so external Claude sessions actively prompting via hook display `"Attached"` instead of `"Busy · live watch"`.
-   - **Placeholder & Retry polish (`Composer.tsx:78, 164`):**
-     - When `isWaitingInteraction && !canInterrupt`, show `"Respond to the pending prompt above"` (not `"...or click Stop"`).
+   - **Pending interactions (`Composer.tsx`):**
+     - Leave the composer placeholder blank while an approval or question is pending.
      - Hide the **Retry** button while `isWaitingInteraction` is true on a busy external session so the user focuses on the active approval card.
    - **Subtle hint bar (shown ONLY on `agentId === "claude"` with `lockState === "busy"` and no pending interaction):**
      - `claudeHook.state === "not_installed"`: `External Claude session · Enable remote approvals` (opens modal).

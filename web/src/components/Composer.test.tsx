@@ -110,6 +110,39 @@ function renderComposer(
 }
 
 describe("Composer", () => {
+  it.each([
+    ["codex", "Codex"],
+    ["claude", "Claude"],
+    ["copilot", "Copilot"],
+    ["antigravity", "Agy"],
+  ] as const)("names %s when ready for a reply", (agentId, label) => {
+    renderComposer(makeSession({ agentId }));
+    expect(screen.getByRole("textbox")).toHaveProperty(
+      "placeholder",
+      `Work with ${label}`,
+    );
+  });
+
+  it("keeps the placeholder blank until the session can accept a reply", () => {
+    const idle = makeSession();
+    const { rerenderWith } = renderComposer(idle);
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    for (const status of [
+      "waiting_approval",
+      "waiting_question",
+      "error",
+    ] as const) {
+      rerenderWith({ ...idle, status });
+      expect(input.placeholder).toBe("");
+    }
+    rerenderWith(idle, { hasPendingInteractions: true });
+    expect(input.placeholder).toBe("");
+    rerenderWith(idle, { globalConnectionState: "offline" });
+    expect(input.placeholder).toBe("");
+    rerenderWith(idle);
+    expect(input.placeholder).toBe("Work with Claude");
+  });
+
   it.each(["claude", "copilot", "antigravity"] as const)(
     "keeps %s input locked with fresh lockReason on Retry, then unlocks and clears notice once external lock releases",
     async (agentId) => {
@@ -225,7 +258,7 @@ describe("Composer", () => {
     expect(textarea.disabled).toBe(true);
   });
 
-  it("shows Running... placeholder and Stop button (without Send) when non-steerable session is running", () => {
+  it("leaves the placeholder blank and shows only Stop during a non-steerable turn", () => {
     const runningSession = makeSession({
       agentId: "antigravity",
       status: "running",
@@ -247,7 +280,7 @@ describe("Composer", () => {
     const textarea = screen.getByLabelText(
       "Message input",
     ) as HTMLTextAreaElement;
-    expect(textarea.placeholder).toBe("Running...");
+    expect(textarea.placeholder).toBe("");
     expect(textarea.disabled).toBe(true);
     expect(screen.getByRole("button", { name: "Stop turn" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
@@ -277,10 +310,10 @@ describe("Composer", () => {
       "Message input",
     ) as HTMLTextAreaElement;
     expect(textarea.disabled).toBe(false);
-    expect(textarea.placeholder).toBe("Steer this running turn...");
+    expect(textarea.placeholder).toBe("");
     expect(screen.getByRole("button", { name: "Stop turn" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Steer turn" }).title).toContain(
-      "Ctrl/Cmd+Enter",
+      "(Enter) · New line (Shift+Enter)",
     );
   });
 
@@ -294,13 +327,13 @@ describe("Composer", () => {
     );
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "adjust" } });
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByText(/Waiting for the active turn ID/)).toBeTruthy();
     expect(props.onSendMessage).not.toHaveBeenCalled();
     rerenderWith({ ...props.session, activeTurnId: "a" });
     expect(screen.queryByText("Use current session")).toBeNull();
     expect(props.onSendMessage).not.toHaveBeenCalled();
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(props.onSendMessage).toHaveBeenCalledExactlyOnceWith(
         "adjust",
@@ -345,25 +378,53 @@ describe("Composer", () => {
     );
   });
 
-  it("sends trimmed text on Ctrl+Enter and clears the draft", async () => {
-    const session = makeSession();
-    const { props } = renderComposer(session);
-
-    const textarea = screen.getByLabelText(
-      "Message input",
-    ) as HTMLTextAreaElement;
-    expect(textarea.placeholder).toBe("Send a follow-up message...");
-    expect(
-      screen.getByRole("button", { name: "Send message" }).title,
-    ).toContain("Ctrl/Cmd+Enter");
-    fireEvent.change(textarea, { target: { value: "  Run tests  " } });
-    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
-
-    await waitFor(() => {
-      expect(props.onSendMessage).toHaveBeenCalledWith("Run tests", "start");
-      expect(textarea.value).toBe("");
-    });
+  it("leaves Shift+Enter and input method confirmation to the editor", () => {
+    const { props } = renderComposer(makeSession());
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "草稿" } });
+    for (const options of [
+      { shiftKey: true },
+      { isComposing: true },
+      { keyCode: 229 },
+    ]) {
+      expect(fireEvent.keyDown(input, { key: "Enter", ...options })).toBe(true);
+    }
+    expect(fireEvent.keyDown(input, { key: "Enter", repeat: true })).toBe(
+      false,
+    );
+    expect(props.onSendMessage).not.toHaveBeenCalled();
+    expect(input).toHaveProperty("value", "草稿");
   });
+
+  it.each([{}, { ctrlKey: true }, { metaKey: true }])(
+    "sends once on Enter with %j and clears the draft",
+    async (modifiers) => {
+      const session = makeSession();
+      const { props } = renderComposer(session);
+
+      const textarea = screen.getByLabelText(
+        "Message input",
+      ) as HTMLTextAreaElement;
+      expect(textarea.placeholder).toBe("Work with Claude");
+      expect(
+        screen.getByRole("button", { name: "Send message" }).title,
+      ).toContain("(Enter) · New line (Shift+Enter)");
+      fireEvent.change(textarea, {
+        target: { value: "  Run tests\nReport results  " },
+      });
+      expect(fireEvent.keyDown(textarea, { key: "Enter", ...modifiers })).toBe(
+        false,
+      );
+
+      await waitFor(() => {
+        expect(props.onSendMessage).toHaveBeenCalledExactlyOnceWith(
+          "Run tests\nReport results",
+          "start",
+        );
+        expect(textarea.value).toBe("");
+      });
+    },
+  );
 
   it("gates Claude remote approval hint banner on agentId, busy lockState, pendingInteractions, and hook state", () => {
     const busyClaude = makeSession({
@@ -542,7 +603,7 @@ describe("Composer", () => {
       });
     });
 
-    // While a config update is in flight, both Send button and Ctrl+Enter are gated.
+    // While a config update is in flight, both Send button and Enter are gated.
     let resolveConfig!: (value: UnifiedSession) => void;
     const pendingConfigUpdate = vi.fn(
       () =>
@@ -567,7 +628,7 @@ describe("Composer", () => {
       name: "Send message",
     }) as HTMLButtonElement;
     expect(sendBtn.disabled).toBe(true);
-    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onSendMessage).not.toHaveBeenCalled();
 
     resolveConfig({ ...idleSession, status: "idle" });
@@ -633,9 +694,7 @@ describe("Composer", () => {
       "Message input",
     ) as HTMLTextAreaElement;
     expect(textarea.disabled).toBe(true);
-    expect(textarea.placeholder).toBe(
-      "Open in another Antigravity window — live watch only",
-    );
+    expect(textarea.placeholder).toBe("");
     expect(textarea.title).toBe(
       "Open in another Antigravity window — live watch only",
     );
@@ -670,6 +729,99 @@ describe("External client idle replies", () => {
       sendMessage: false,
     },
   });
+  it.each([
+    ["codex", "Work with Codex"],
+    ["copilot", "Work with Copilot"],
+  ] as const)(
+    "names the open %s client only after a successful reply check",
+    (agentId, label) => {
+      const row = makeSession({
+        agentId,
+        controlMode: "discovered",
+        capabilities: {
+          ...session.capabilities,
+          replyToExternalSession: false,
+        },
+      });
+      const { rerenderWith } = renderComposer(row, {
+        deliveryReady: false,
+        ownerReady: false,
+      });
+      const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+      expect(input.disabled).toBe(true);
+      expect(input.placeholder).toBe("");
+      expect(input.getAttribute("aria-busy")).toBe("true");
+      const ready = { deliveryReady: true, ownerReady: true };
+      rerenderWith({ ...session, agentId }, ready);
+      expect(input.placeholder).toBe(label);
+      expect(input.disabled).toBe(false);
+      rerenderWith(
+        { ...row, lockState: "busy" },
+        { deliveryReady: false, ownerReady: true },
+      );
+      expect(input.placeholder).toBe("");
+      expect(input.getAttribute("aria-busy")).toBe("true");
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+      rerenderWith(
+        { ...row, lockState: "busy", lockReason: "Client still busy" },
+        ready,
+      );
+      expect(input.placeholder).toBe("");
+      expect(input.title).toBe("Client still busy");
+      expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+      rerenderWith(row, ready);
+      expect(input.placeholder).toBe("");
+    },
+  );
+
+  it("keeps the same disabled spinner through a non-interruptible turn and the next reply check", () => {
+    const row = makeSession({
+      agentId: "codex",
+      controlMode: "discovered",
+      capabilities: {
+        ...session.capabilities,
+        replyToExternalSession: false,
+        interruptTurn: false,
+      },
+    });
+    const open = { ...session, agentId: "codex" as const };
+    const { rerenderWith, props } = renderComposer(open);
+    const action = screen.getByRole("button", { name: "Send message" });
+    const expectLoading = () => {
+      expect(screen.getByRole("button", { busy: true })).toBe(action);
+      expect(action).toHaveProperty("disabled", true);
+      expect(action.querySelector(".animate-spin")).toBeTruthy();
+      fireEvent.click(action);
+    };
+    rerenderWith({ ...row, status: "running" });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(input.placeholder).toBe("");
+    expectLoading();
+    rerenderWith(row, { deliveryReady: false });
+    expect(input.placeholder).toBe("");
+    expectLoading();
+    rerenderWith(open);
+    expect(screen.getByRole("button", { name: "Send message" })).toBe(action);
+    expect(action.querySelector(".animate-spin")).toBeNull();
+    expect(props.onSendMessage).not.toHaveBeenCalled();
+    expect(props.onInterruptTurn).not.toHaveBeenCalled();
+    expect(input.placeholder).toBe("Work with Codex");
+    expect(input.disabled).toBe(false);
+  });
+
+  it("switches the main button to Stop and back without remounting", async () => {
+    const idle = makeSession();
+    const { rerenderWith, props } = renderComposer(idle);
+    const action = screen.getByRole("button", { name: "Send message" });
+    rerenderWith({ ...idle, status: "running" });
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBe(action);
+    fireEvent.click(action);
+    await waitFor(() => expect(props.onInterruptTurn).toHaveBeenCalledTimes(1));
+    rerenderWith(idle);
+    expect(screen.getByRole("button", { name: "Send message" })).toBe(action);
+    expect(props.onSendMessage).not.toHaveBeenCalled();
+  });
+
   it("uses the explicit transport under a writer lock and never reuses an accepted offer", async () => {
     const { props } = renderComposer(session);
     const text = screen.getByRole("textbox") as HTMLTextAreaElement;
@@ -684,11 +836,13 @@ describe("External client idle replies", () => {
     );
     await waitFor(() => expect(text.value).toBe(""));
     expect(text.disabled).toBe(true);
-    expect(text.placeholder).toBe(
-      "Submitted to the original client. Waiting for the conversation to update.",
-    );
+    expect(text.placeholder).toBe("");
+    expect(
+      screen
+        .getByText(/Submitted to the original client/)
+        .classList.contains("sr-only"),
+    ).toBe(true);
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    expect(text.placeholder).not.toMatch(/watch only/i);
   });
   it("retains a receipt across navigation until the owning client updates", async () => {
     const replyDrafts = new ReplyDrafts();
@@ -713,11 +867,11 @@ describe("External client idle replies", () => {
       { ...session, externalReplyToken: undefined },
       { replyDrafts },
     );
-    expect(screen.getByPlaceholderText(/Submitted to/)).toBeTruthy();
+    expect(screen.getByText(/Submitted to/)).toBeTruthy();
     expect(replyDrafts.markers().has(session.id)).toBe(false);
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     rerenderWith({ ...session, status: "running" });
-    expect(screen.queryByPlaceholderText(/Submitted to/)).toBeNull();
+    expect(screen.queryByText(/Submitted to/)).toBeNull();
   });
 
   it("allows explicit Codex Retry when a receipt outlives the client and its hold", async () => {
@@ -741,11 +895,11 @@ describe("External client idle replies", () => {
     const input = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "one message" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-    await waitFor(() => expect(input.placeholder).toContain("Submitted"));
+    await screen.findByText(/Submitted to the original client/);
     rerenderWith({ ...locked, externalReplyContext: "writer" });
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     rerenderWith(locked);
-    expect(input.placeholder).toContain("Submitted");
+    expect(input.placeholder).toBe("");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() =>
       expect(
@@ -771,24 +925,24 @@ describe("External client idle replies", () => {
       { deliveryReady: false },
     );
     expect(screen.queryByText(/Session changed/)).toBeNull();
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     rerenderWith({ ...active, externalReplyToken: "renewed" });
     expect(screen.queryByText("Use current session")).toBeNull();
     expect(props.onSendMessage).not.toHaveBeenCalled();
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(input.value).toBe(""));
     expect(props.onSendMessage).toHaveBeenCalledExactlyOnceWith(
       "follow up",
       "externalReply",
       "renewed",
     );
-    expect(input.placeholder).toContain("Submitted");
+    expect(input.placeholder).toBe("");
     rerenderWith({
       ...active,
       externalReplyToken: "next",
       externalReplyContext: "next-turn",
     });
-    expect(input.placeholder).toMatch(/Reply in the open/);
+    expect(input.placeholder).toBe("Work with Copilot");
   });
   it("does not treat the initial idle probe as changing an existing route", async () => {
     const base = makeSession({ agentId: "copilot", controlMode: "discovered" });
@@ -797,7 +951,7 @@ describe("External client idle replies", () => {
     });
     const input = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "before lookup" } });
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(props.onSendMessage).not.toHaveBeenCalled();
     rerenderWith(session, { deliveryReady: true });
     expect(screen.queryByText("Use current session")).toBeNull();
@@ -817,7 +971,7 @@ describe("External client idle replies", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "first reply" } });
     rerenderWith({ ...base, lockState: "busy" }, { deliveryReady: true });
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(props.onSendMessage).not.toHaveBeenCalled();
     rerenderWith({ ...session, agentId: "codex" }, { deliveryReady: true });
     expect(screen.queryByText("Use current session")).toBeNull();
@@ -840,7 +994,7 @@ describe("External client idle replies", () => {
       externalReplyContext: "different",
       externalReplyToken: "different-token",
     });
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(props.onSendMessage).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Use current session"));
     expect(props.onSendMessage).not.toHaveBeenCalled();
@@ -854,14 +1008,14 @@ describe("External client idle replies", () => {
       makeSession({ agentId: "copilot", controlMode: "discovered" }),
       { globalConnectionState: "reconnecting" },
     );
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(props.onSendMessage).not.toHaveBeenCalled();
     expect(input.value).toBe("not a managed send");
     expect(screen.getByText(/Checking the session/)).toBeTruthy();
     expect(screen.queryByText("Use current session")).toBeNull();
     rerenderWith({ ...session, externalReplyToken: "next-token" });
     fireEvent.click(screen.getByText("Use current session"));
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(props.onSendMessage).toHaveBeenCalledWith(
         "not a managed send",
@@ -880,10 +1034,10 @@ describe("External client idle replies", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "started early" } });
     rerenderWith(session);
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(send).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Use current session"));
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     await screen.findByText("Rejected");
     expect(send).toHaveBeenCalledWith(
       "started early",
@@ -891,7 +1045,7 @@ describe("External client idle replies", () => {
       "idle-token",
     );
     rerenderWith(ordinary);
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByText(/Delivery uncertain/)).toBeTruthy();
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -903,12 +1057,12 @@ describe("External client idle replies", () => {
     });
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "draft" } });
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(send).not.toHaveBeenCalled();
     rerenderWith(makeSession({ controlMode: "managed" }), {
       deliveryReady: true,
     });
-    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "Enter" });
     expect(send).not.toHaveBeenCalled();
     expect(screen.getByText(/Session changed/)).toBeTruthy();
   });
@@ -924,7 +1078,7 @@ describe("External client idle replies", () => {
     const { rerenderWith } = renderComposer(session, { onSendMessage: send });
     const text = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(text, { target: { value: "keep this draft" } });
-    fireEvent.keyDown(text, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(text, { key: "Enter" });
     await screen.findByText("Delivery unconfirmed");
     rerenderWith(session, { hasPendingInteractions: true });
     expect(text.disabled).toBe(false);

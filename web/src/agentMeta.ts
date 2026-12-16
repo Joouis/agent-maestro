@@ -3,6 +3,7 @@ import type {
   AgentInfo,
   ClaudeHookState,
   PodiumSettings,
+  UnifiedSession,
 } from "./types";
 
 export interface AgentDisplayMeta {
@@ -35,6 +36,14 @@ export const AGENT_DISPLAY: Record<AgentId, AgentDisplayMeta> = {
     searchAliases: ["antigravity", "agy"],
   },
 };
+
+export function needsExternalReplyProbe(session: UnifiedSession): boolean {
+  return (
+    session.status === "idle" &&
+    session.controlMode === "discovered" &&
+    (session.agentId === "codex" || session.agentId === "copilot")
+  );
+}
 
 export function hasObservableExternalLock(agentId: AgentId): boolean {
   return agentId !== "codex";

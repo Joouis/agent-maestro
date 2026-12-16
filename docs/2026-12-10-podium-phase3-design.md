@@ -146,8 +146,8 @@ Three minimal shared/frontend touch-ups:
    - `ClaudeDriver` maps `{ kind: "cancel" }` to `deny + interrupt: true` + `outcome: "cancelled"`.
    - `CodexDriver` maps `{ kind: "cancel" }` on approval cards to `decision: "cancel"`, and on `user_input` returns `400 unsupported` (Codex's `ToolRequestUserInputResponse` has no cancel response; users interrupt the turn instead).
 2. **Capability- and agent-aware `Composer.tsx`:**
-   - Replace hardcoded `"Open in another Codex window — live watch only"` with agent-neutral `"Open in another window — live watch only"` (backend `lockReason` supplies agent-specific wording).
-   - Condition all three `Steer` strings (`placeholder`, button `aria-label`, and button label at `Composer.tsx:70, 189, 197`) on `session.capabilities.steerTurn`: when `status === "running"` and `!capabilities.steerTurn`, keep the button label `"Send"`, disable textarea & Send button, and show placeholder `"Running — wait for completion or click Stop"`. Existing 409 error handling (`Composer.tsx:86-90`) already preserves draft text and displays the inline error banner.
+   - Show the agent-specific `lockReason` as a tooltip on the locked input, falling back to `"Open in another window — live watch only"`.
+   - Show `Work with Claude` only when idle and ready for a reply. Leave the placeholder blank during a turn and offer **Steer** only when `session.capabilities.steerTurn` permits it. A 409 preserves the draft and displays the inline error banner.
    - Enable the **Stop** button whenever `session.capabilities.interruptTurn` is true AND `session.status` is `"running"`, `"waiting_approval"`, or `"waiting_question"`.
 3. **`InteractionCard.tsx` multi-select & `Cancel` button + `agent-maestro.claudeHome` setting:**
    - Add optional `multiSelect?: boolean` on `InteractionQuestion` (backend + frontend types + Zod schema).

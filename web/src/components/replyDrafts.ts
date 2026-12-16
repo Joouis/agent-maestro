@@ -1,13 +1,14 @@
 import { useSyncExternalStore } from "react";
 
-import { ApiError } from "../api";
+import { isDeliveryUncertain } from "../api";
 import { type EndpointPublicView, getSessionEndpointId } from "../types";
 
 export interface ReplyDraft {
   text: string;
   route?: string;
-  pending?: boolean;
+  pending?: symbol;
   submitted?: string;
+  preview?: { text: string; afterSeq: number };
   uncertain?: boolean;
   failure?: string;
 }
@@ -59,7 +60,7 @@ export class ReplyDrafts {
   private put(id: string, next: ReplyDraft) {
     if (next.text || next.submitted) this.entries.set(id, next);
     else this.entries.delete(id);
-    const marked = !!next.text.trim();
+    const marked = !next.preview && !!next.text.trim();
     if (this.marked.has(id) !== marked) {
       this.marked = new Set(this.marked);
       if (marked) this.marked.add(id);
@@ -79,6 +80,12 @@ export class ReplyDrafts {
   review(id: string, route: string) {
     const prev = this.read(id);
     if (!prev.pending) this.put(id, { text: prev.text, route });
+  }
+  // A reset starts a different sequence space. Forget the old match boundary
+  // without cancelling an in-flight submission or releasing its receipt.
+  resetPreview(id: string): void {
+    const entry = this.read(id);
+    if (entry.preview) this.put(id, { ...entry, preview: undefined });
   }
   clearReceipt(id: string) {
     if (this.read(id).submitted) this.put(id, empty);
@@ -101,7 +108,7 @@ export class ReplyDrafts {
     revision: ReplyDraft,
     route: string,
     send: () => Promise<void>,
-    receiptContext?: string,
+    external?: { context: string; previewAfterSeq?: number },
   ) {
     if (
       !revision.text.trim() ||
@@ -111,27 +118,35 @@ export class ReplyDrafts {
       (revision.route && revision.route !== route)
     )
       return false;
-    const request = { text: revision.text, route, pending: true };
-    this.put(id, request);
+    const preview =
+      external?.previewAfterSeq === undefined
+        ? undefined
+        : {
+            text: revision.text.trim().replace(/\r\n/g, "\n"),
+            afterSeq: external.previewAfterSeq,
+          };
+    const pending = Symbol();
+    this.put(id, { text: revision.text, route, pending, preview });
     try {
       await send();
-      if (this.read(id) !== request) return false;
+      if (this.read(id).pending !== pending) return false;
       this.put(
         id,
-        receiptContext ? { text: "", submitted: receiptContext } : empty,
+        external
+          ? {
+              text: "",
+              submitted: external.context,
+              preview: this.read(id).preview,
+            }
+          : empty,
       );
       return true;
     } catch (err) {
-      if (this.read(id) !== request) return false;
-      const uncertain =
-        !(err instanceof ApiError) ||
-        err.code === "delivery_unconfirmed" ||
-        err.status >= 500 ||
-        err.status === 408;
+      if (this.read(id).pending !== pending) return false;
       this.put(id, {
         text: revision.text,
         route,
-        uncertain,
+        uncertain: isDeliveryUncertain(err),
         failure: err instanceof Error ? err.message : "Failed to send message",
       });
       throw err;
