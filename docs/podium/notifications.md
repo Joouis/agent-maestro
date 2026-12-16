@@ -78,9 +78,15 @@ A background subscription and an inbound peer connection do not count as interac
 
 An installed Podium window can stay in memory across an extension update. Returning from the background can bring the same JavaScript back to the foreground. The service worker handles notifications and subscription synchronization. It does not serve a cached application shell.
 
+The SVG favicon keeps a dark wand in both browser color schemes. The in-page logo follows the Podium theme. Home Screen PNG icons have their own background and artwork.
+
 [Static routes](../../src/server/routes/staticRoutes.ts) use revalidation for the entry page, manifest, worker and other stable filenames. Content-hashed assets can be cached immutably. [Vite](../../web/vite.config.ts) supplies a build identifier so two builds with the same extension version can be distinguished.
 
-[Environment Doctor](../../web/src/components/DoctorModal.tsx) is available in the initial bundle. It displays the loaded web build separately from the selected machine's diagnostics. **Re-check** refreshes diagnostics. **Reload Podium** reloads the current URL after warning about unsent drafts and local delivery status. Avoid an automatic reload during a draft or approval. Reinstalling the PWA is unnecessary for an ordinary page update.
+[Environment Doctor](../../web/src/components/DoctorModal.tsx) is available in the initial bundle. It shows the loaded web build. The refresh icon reruns diagnostics for the selected machine. Switching machines never changes which host serves the page.
+
+On return to the foreground, global stream reconnection or opening Doctor, Podium checks the primary host's entry page without using the browser cache. Compare build IDs for equality so a rebuild at the same version or a rollback can trigger an update. A marked page can recognize an older production shell by its Podium entry script and missing build ID. Otherwise fall back to the primary AM version. A failed check preserves the last verified result.
+
+A mismatch adds a blue arrow to the Doctor entry and shows **Update** in the footer. Only an explicit click reloads the current URL. Podium asks for confirmation when there is unsaved work or a pending interaction in the open conversation. Reinstalling the PWA is unnecessary for an ordinary page update.
 
 ## Verification
 

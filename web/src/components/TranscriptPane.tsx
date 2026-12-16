@@ -89,6 +89,7 @@ interface TranscriptPaneProps {
   replyDrafts?: ReplyDrafts;
   deliveryReady?: boolean;
   onRetryReply?: () => void;
+  onRefreshLiveSession?: () => void;
   ownerReady?: boolean;
   onRenameSession?: (
     sessionId: string,
@@ -167,6 +168,7 @@ export function TranscriptPane({
   replyDrafts,
   deliveryReady,
   onRetryReply,
+  onRefreshLiveSession,
   ownerReady,
   onRenameSession,
   onUpdateSessionConfig,
@@ -331,11 +333,15 @@ export function TranscriptPane({
     session?.status === "waiting_approval" ||
     session?.status === "waiting_question";
 
-  const prompts = useMemo(() => promptIndex(events), [events]);
+  const agentId = session?.agentId;
+  const prompts = useMemo(
+    () => promptIndex(events, agentId),
+    [events, agentId],
+  );
   const blocks = useMemo(() => {
     void localTimeZone;
-    return buildTranscriptBlocks(events, isSessionActive);
-  }, [events, isSessionActive, localTimeZone]);
+    return buildTranscriptBlocks(events, isSessionActive, agentId);
+  }, [events, isSessionActive, localTimeZone, agentId]);
 
   // Track floating composer/interaction dock height so scroll clearance and
   // the centered scroll-to-latest button sit cleanly right above the composer.
@@ -986,11 +992,8 @@ export function TranscriptPane({
 
           <Composer
             key={session.id}
-            previewAfterSeq={
-              session.agentId === "codex"
-                ? (events.at(-1)?.seq ?? 0)
-                : undefined
-            }
+            lastEventSeq={events.at(-1)?.seq ?? 0}
+            onRefreshLiveSession={onRefreshLiveSession}
             awaitingEcho={awaitingEcho}
             session={session}
             configOptions={configOptions}

@@ -28,12 +28,13 @@ import {
 } from "react";
 
 import type { ResolvedTheme } from "../theme";
-import type { ToolKind, UnifiedEvent } from "../types";
+import type { AgentId, ToolKind, UnifiedEvent } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { extractToolStepDiff } from "../utils/diff";
 import { DiffView } from "./DiffView";
 import { MarkdownContent } from "./MarkdownContent";
 import type { EditLink } from "./turnChanges";
+import { type QuestionReply, presentUserMessage } from "./userMessage";
 
 export interface PairedToolStep {
   kind: "tool";
@@ -83,6 +84,7 @@ export type TranscriptBlock =
       ts: string;
       id: string;
       text: string;
+      replies?: QuestionReply[];
       showTimeDivider: boolean;
     }
   | {
@@ -145,6 +147,7 @@ function formatDividerTimestamp(d: Date, now: Date): string {
 export function buildTranscriptBlocks(
   events: UnifiedEvent[],
   sessionRunning = false,
+  agentId?: AgentId,
 ): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
   const toolLocationByCallId = new Map<
@@ -298,7 +301,7 @@ export function buildTranscriptBlocks(
           seq: event.seq,
           ts: event.ts,
           id: event.id,
-          text: event.text,
+          ...presentUserMessage(event.text, agentId),
           showTimeDivider,
         });
         break;
@@ -907,7 +910,7 @@ function WorkLogCard({
       data-reading-group=""
       className="overflow-hidden rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/45"
     >
-      <div className="flex max-h-[min(66dvh,max(6rem,100cqh_-_var(--dock-space,0px)))] flex-col">
+      <div className="flex max-h-[min(50dvh,max(6rem,100cqh_-_var(--dock-space,0px)))] flex-col">
         <button
           type="button"
           onClick={() => setUserToggled(!isOpen)}
@@ -1091,10 +1094,12 @@ function MessageActionBar({
 
 export function UserMessageBubble({
   text,
+  replies,
   ts,
   sending,
 }: {
   text: string;
+  replies?: QuestionReply[];
   ts?: string;
   sending?: boolean;
 }) {
@@ -1115,7 +1120,20 @@ export function UserMessageBubble({
               : "border-indigo-200/80 dark:border-indigo-400/25"
           } ${pending && !sending ? "motion-safe:animate-podium-reply" : ""}`}
         >
-          {text}
+          {replies ? (
+            <dl className="space-y-3">
+              {replies.map(({ question, answer }, index) => (
+                <div key={index}>
+                  <dt className="text-slate-600 dark:text-slate-400">
+                    {question}
+                  </dt>
+                  <dd className="mt-1">{answer}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : (
+            text
+          )}
         </div>
         {pending ? (
           <div className="mt-1 -mb-3 h-6" aria-hidden="true" />
@@ -1163,7 +1181,11 @@ export function TranscriptBlockView({
               </time>
             </div>
           )}
-          <UserMessageBubble text={block.text} ts={block.ts} />
+          <UserMessageBubble
+            text={block.text}
+            replies={block.replies}
+            ts={block.ts}
+          />
           {footer}
         </div>
       );

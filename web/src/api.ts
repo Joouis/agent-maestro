@@ -343,6 +343,34 @@ export function getSessionEventsStreamUrl(
   return `/api/v1/sessions/${encodedId}/events?${params}`;
 }
 
+// Leave time for a peer's 75s mutation deadline. Aborting the wait cannot
+// establish whether the host already acted, so never replay the request.
+async function requestTurnAction<T>(path: string, body?: object): Promise<T> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 90_000);
+  try {
+    return await requestJson<T>(path, {
+      method: "POST",
+      signal: controller.signal,
+      ...(body
+        ? {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }
+        : {}),
+    });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      const where =
+        path === "/api/v1/sessions" ? "session list" : "conversation";
+      throw new Error(`Request timed out. Check the ${where} before retrying.`);
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function sendSessionMessage(
   sessionId: string,
   text: string,
@@ -351,19 +379,15 @@ export function sendSessionMessage(
   expectedTurnId?: string,
 ): Promise<SendMessageResult> {
   const encodedId = encodeURIComponent(sessionId);
-  return requestJson<SendMessageResult>(
+  return requestTurnAction<SendMessageResult>(
     `/api/v1/sessions/${encodedId}/messages`,
     {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text,
-        mode,
-        ...(mode === "steer" ? { expectedTurnId } : {}),
-        ...(mode === "externalReply"
-          ? { externalReplyToken, clientRequestId: generateClientRequestId() }
-          : {}),
-      }),
+      text,
+      mode,
+      ...(mode === "steer" ? { expectedTurnId } : {}),
+      ...(mode === "externalReply"
+        ? { externalReplyToken, clientRequestId: generateClientRequestId() }
+        : {}),
     },
   );
 }
@@ -372,9 +396,8 @@ export function interruptSessionTurn(
   sessionId: string,
 ): Promise<{ interrupted: boolean }> {
   const encodedId = encodeURIComponent(sessionId);
-  return requestJson<{ interrupted: boolean }>(
+  return requestTurnAction<{ interrupted: boolean }>(
     `/api/v1/sessions/${encodedId}/interrupt`,
-    { method: "POST" },
   );
 }
 
@@ -467,11 +490,7 @@ export function updateSessionConfig(
 export function createSession(
   input: CreateSessionInput,
 ): Promise<CreateSessionResult> {
-  return requestJson<CreateSessionResult>("/api/v1/sessions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
+  return requestTurnAction<CreateSessionResult>("/api/v1/sessions", input);
 }
 
 export function forkSession(

@@ -1,6 +1,6 @@
 import { AGENT_DISPLAY, needsExternalReplyProbe } from "../agentMeta";
 import type { ConnectionState, UnifiedSession } from "../types";
-import { MESSAGE_SHORTCUTS } from "../utils/messageInput";
+import { messageShortcuts } from "../utils/messageInput";
 import type { ReplyDraft } from "./replyDrafts";
 
 const SUBMITTED_STATUS =
@@ -140,7 +140,7 @@ export function getComposerState({
     !isWaitingInteraction &&
     ((!waitingForUpdate && !awaitingEcho) ||
       (ready &&
-        waitingForUpdate &&
+        !!submitted &&
         session.agentId === "codex" &&
         !replyToken &&
         !session.externalReplyContext));
@@ -162,8 +162,7 @@ export function getComposerState({
     waitingForUpdate ||
     checkingReply ||
     waitingForTurn;
-  const showSteer = isRunning && canSubmitNow;
-  const showSecondaryStop = canInterrupt && showSteer;
+  const showSteer = isRunning && canSubmitNow && hasDraftText;
   const composerReady =
     ready && canSubmitNow && !staleDraft && !sendBusy && !configUpdating;
   const placeholder =
@@ -194,7 +193,7 @@ export function getComposerState({
   } else if (waitingForTurn) {
     sendTitle = "Running…";
   } else if (canSubmitNow) {
-    sendTitle += ` ${MESSAGE_SHORTCUTS}`;
+    sendTitle += ` ${messageShortcuts()}`;
   } else if (lockHint) {
     sendTitle = lockHint;
   }
@@ -240,13 +239,7 @@ export function getComposerState({
       compact: (!canSend || previewBusy) && !hasDraftText,
     },
     action: {
-      kind: showRetry
-        ? "retry"
-        : canInterrupt && !showSecondaryStop
-          ? "stop"
-          : "send",
-      showSecondaryStop,
-      canInterrupt,
+      kind: showRetry ? "retry" : canInterrupt && !showSteer ? "stop" : "send",
       canSubmit: composerReady && hasDraftText,
       busy: sendBusy,
       label: sendLabel,

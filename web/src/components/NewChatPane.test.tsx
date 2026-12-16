@@ -109,43 +109,56 @@ afterEach(() => {
 });
 
 describe("NewChatPane", () => {
-  it("sends a multiline prompt on Enter and leaves Shift+Enter and IME confirmation alone", async () => {
-    const onCreateSession = vi.fn().mockResolvedValue(undefined);
-    render(
-      <NewChatPane
-        agents={AGENTS}
-        selectedSidebarAgent="all"
-        workspaces={WORKSPACES}
-        workspacesLoading={false}
-        configOptionsByAgent={{ codex: CODEX_OPTIONS }}
-        configLoadingAgent={null}
-        restoredDraft={null}
-        onRequestAgentConfig={vi.fn()}
-        onCreateSession={onCreateSession}
-        onBackMobile={vi.fn()}
-        onOpenDoctorModal={vi.fn()}
-      />,
-    );
+  it.each([false, true])(
+    "sends a multiline prompt with the correct Enter behavior (touch %s)",
+    async (touch) => {
+      vi.spyOn(window, "matchMedia").mockImplementation(
+        (query) =>
+          ({
+            matches: touch && query === "(pointer: coarse)",
+          }) as MediaQueryList,
+      );
+      const onCreateSession = vi.fn().mockResolvedValue(undefined);
+      render(
+        <NewChatPane
+          agents={AGENTS}
+          selectedSidebarAgent="all"
+          workspaces={WORKSPACES}
+          workspacesLoading={false}
+          configOptionsByAgent={{ codex: CODEX_OPTIONS }}
+          configLoadingAgent={null}
+          restoredDraft={null}
+          onRequestAgentConfig={vi.fn()}
+          onCreateSession={onCreateSession}
+          onBackMobile={vi.fn()}
+          onOpenDoctorModal={vi.fn()}
+        />,
+      );
 
-    const input = screen.getByLabelText("Initial prompt");
-    const button = screen.getByRole("button", { name: "Start new chat" });
-    fireEvent.change(input, { target: { value: "第一行" } });
-    expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true })).toBe(
-      true,
-    );
-    expect(fireEvent.keyDown(input, { key: "Enter", shiftKey: true })).toBe(
-      true,
-    );
-    expect(onCreateSession).not.toHaveBeenCalled();
-    const text = "第一行\n第二行";
-    fireEvent.change(input, { target: { value: text } });
-    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
-    await waitFor(() => expect(button).toHaveProperty("disabled", false));
-    expect(onCreateSession).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ text }),
-    );
-    expect(button.title).toContain("(Enter) · New line (Shift+Enter)");
-  });
+      const input = screen.getByLabelText("Initial prompt");
+      const button = screen.getByRole("button", { name: "Start new chat" });
+      fireEvent.change(input, { target: { value: "第一行" } });
+      expect(
+        fireEvent.keyDown(input, { key: "Enter", isComposing: true }),
+      ).toBe(true);
+      expect(fireEvent.keyDown(input, { key: "Enter", shiftKey: true })).toBe(
+        true,
+      );
+      if (touch) expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true);
+      expect(onCreateSession).not.toHaveBeenCalled();
+      const text = "第一行\n第二行";
+      fireEvent.change(input, { target: { value: text } });
+      if (touch) fireEvent.click(button);
+      else expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
+      await waitFor(() => expect(button).toHaveProperty("disabled", false));
+      expect(onCreateSession).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ text }),
+      );
+      expect(button.title).toContain(
+        touch ? "New line (Enter)" : "(Enter) · New line (Shift+Enter)",
+      );
+    },
+  );
 
   it("sanitizes dangerous catalog default permission modes to safe default", () => {
     expect(resolveSafeDraftPermissionMode("codex", CODEX_OPTIONS)).toBe(

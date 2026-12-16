@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -286,35 +287,86 @@ describe("Composer", () => {
     expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
   });
 
-  it("shows both Stop and Steer buttons when steerable Codex session is running", () => {
-    const runningCodex = makeSession({
-      id: "codex:run",
-      agentId: "codex",
-      status: "running",
-      capabilities: {
-        discoverSessions: true,
-        liveTail: true,
-        sendMessage: true,
-        steerTurn: true,
-        approveInteraction: true,
-        interruptTurn: true,
-        forkSession: false,
-        renameSession: true,
-        configureSession: true,
-        createSession: true,
-      },
-    });
+  it("keeps the stalled timer across stream reconnects without conversation progress", async () => {
+    vi.useFakeTimers();
+    try {
+      const session = makeSession({
+        status: "running",
+        capabilities: {
+          ...makeSession().capabilities,
+          interruptTurn: false,
+          steerTurn: false,
+        },
+      });
+      const { rerenderWith } = renderComposer(session, {
+        onRefreshLiveSession: vi.fn(),
+        lastEventSeq: 1,
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(20_000));
+      rerenderWith(session, {
+        streamConnected: false,
+        globalConnectionState: "reconnecting",
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+      rerenderWith(session);
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+      expect(
+        screen.getByRole("button", { name: "Refresh session status" }),
+      ).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
-    renderComposer(runningCodex);
-    const textarea = screen.getByLabelText(
-      "Message input",
-    ) as HTMLTextAreaElement;
-    expect(textarea.disabled).toBe(false);
-    expect(textarea.placeholder).toBe("");
-    expect(screen.getByRole("button", { name: "Stop turn" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Steer turn" }).title).toContain(
-      "(Enter) · New line (Shift+Enter)",
+  it("switches one running Codex button between Stop and Steer as the draft changes", async () => {
+    const { props } = renderComposer(
+      makeSession({
+        id: "codex:run",
+        agentId: "codex",
+        status: "running",
+        activeTurnId: "a",
+        capabilities: { ...makeSession().capabilities, steerTurn: true },
+      }),
     );
+    const input = screen.getByLabelText("Message input");
+    const button = screen.getByRole("button", { name: "Stop turn" });
+    const checkAction = (name: string) => {
+      expect(
+        screen.getAllByRole("button", {
+          name: /^(Stop turn|Steer turn|Send message)$/,
+        }),
+      ).toHaveLength(1);
+      expect(screen.getByRole("button", { name })).toBe(button);
+    };
+    const type = (value: string) =>
+      fireEvent.change(input, { target: { value } });
+    expect(input).toHaveProperty("disabled", false);
+    expect(input).toHaveProperty("placeholder", "");
+    checkAction("Stop turn");
+    type("  \n ");
+    checkAction("Stop turn");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(props.onInterruptTurn).not.toHaveBeenCalled();
+    type("adjust");
+    checkAction("Steer turn");
+    expect(button.title).toContain("(Enter) · New line (Shift+Enter)");
+    type("");
+    checkAction("Stop turn");
+    type("adjust");
+    fireEvent.click(button, { detail: 1 });
+    expect(button).toHaveProperty("disabled", true);
+    await waitFor(() => expect(input).toHaveProperty("value", ""));
+    checkAction("Stop turn");
+    expect(props.onSendMessage).toHaveBeenCalledExactlyOnceWith(
+      "adjust",
+      "steer",
+      undefined,
+      "a",
+    );
+    fireEvent.click(button, { detail: 2 });
+    expect(props.onInterruptTurn).not.toHaveBeenCalled();
+    fireEvent.click(button, { detail: 1 });
+    await waitFor(() => expect(props.onInterruptTurn).toHaveBeenCalledOnce());
   });
 
   it("binds to the first identified turn but waits for an explicit steer", async () => {
@@ -327,6 +379,11 @@ describe("Composer", () => {
     );
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "adjust" } });
+    expect(screen.queryByRole("button", { name: "Stop turn" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Steer turn" })).toHaveProperty(
+      "disabled",
+      true,
+    );
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByText(/Waiting for the active turn ID/)).toBeTruthy();
     expect(props.onSendMessage).not.toHaveBeenCalled();
@@ -395,6 +452,43 @@ describe("Composer", () => {
     expect(props.onSendMessage).not.toHaveBeenCalled();
     expect(input).toHaveProperty("value", "草稿");
   });
+
+  it.each([{ ctrlKey: true }, { metaKey: true }])(
+    "keeps plain Enter for touch newlines and submits with %j",
+    async (modifiers) => {
+      vi.spyOn(window, "matchMedia").mockImplementation(
+        (query) =>
+          ({ matches: query === "(pointer: coarse)" }) as MediaQueryList,
+      );
+      const { props } = renderComposer(makeSession());
+      const input = screen.getByLabelText("Message input");
+      fireEvent.change(input, { target: { value: "first" } });
+      for (const options of [
+        {},
+        { shiftKey: true },
+        { repeat: true },
+        { ...modifiers, isComposing: true },
+      ]) {
+        expect(fireEvent.keyDown(input, { key: "Enter", ...options })).toBe(
+          true,
+        );
+      }
+      expect(props.onSendMessage).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("button", { name: "Send message" }).title,
+      ).toContain("New line (Enter)");
+      fireEvent.change(input, { target: { value: "first\nsecond" } });
+      expect(fireEvent.keyDown(input, { key: "Enter", ...modifiers })).toBe(
+        false,
+      );
+      await waitFor(() =>
+        expect(props.onSendMessage).toHaveBeenCalledExactlyOnceWith(
+          "first\nsecond",
+          "start",
+        ),
+      );
+    },
+  );
 
   it.each([{}, { ctrlKey: true }, { metaKey: true }])(
     "sends once on Enter with %j and clears the draft",

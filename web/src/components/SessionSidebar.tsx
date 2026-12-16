@@ -2,6 +2,7 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  ArrowUp,
   Bell,
   BellOff,
   Check,
@@ -94,6 +95,7 @@ interface SessionSidebarProps {
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
   onOpenRemoteApprovalModal: () => void;
   onOpenDoctorModal: () => void;
+  updateAvailable?: boolean;
   onOpenEndpointsModal?: () => void;
   onOpenNotificationsModal?: () => void;
   notificationBellStatus?: NotificationBellStatus;
@@ -165,6 +167,7 @@ export function SessionSidebar({
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
   onOpenDoctorModal,
+  updateAvailable = false,
   onOpenEndpointsModal,
   onOpenNotificationsModal,
   notificationBellStatus = "off",
@@ -444,6 +447,12 @@ export function SessionSidebar({
     () => hasDoctorWarnings(agents, podiumSettings),
     [agents, podiumSettings],
   );
+  const doctorLabel = [
+    doctorHasWarnings ? "warnings detected" : "",
+    updateAvailable ? "update available" : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
   const installedAgentCount = useMemo(
     () => agents.filter((a) => a.installed).length,
     [agents],
@@ -1331,19 +1340,27 @@ export function SessionSidebar({
           data-doctor-trigger=""
           onClick={onOpenDoctorModal}
           title={
-            doctorHasWarnings
-              ? "Environment Doctor — warnings detected"
+            doctorLabel
+              ? `Environment Doctor — ${doctorLabel}`
               : "Environment Doctor"
           }
           aria-label={
-            doctorHasWarnings
-              ? "Environment Doctor (warnings detected)"
+            doctorLabel
+              ? `Environment Doctor (${doctorLabel})`
               : "Environment Doctor"
           }
           className="inline-flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
         >
           <span className="flex min-w-0 items-center gap-1.5">
-            <Activity className="h-3.5 w-3.5 shrink-0" />
+            <span className="relative shrink-0" aria-hidden="true">
+              <Activity className="size-3.5" />
+              {updateAvailable && (
+                <ArrowUp
+                  strokeWidth={3}
+                  className="absolute -top-1.5 -right-1 size-3 rounded-full bg-blue-600 p-px text-white ring-1 ring-white dark:ring-slate-900"
+                />
+              )}
+            </span>
             <span className="truncate">Environment Doctor</span>
           </span>
           <span className="flex shrink-0 items-center gap-1 text-[10.5px]">

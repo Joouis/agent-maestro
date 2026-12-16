@@ -166,6 +166,85 @@ it("shows a single interruption notice and clears it on recovery", () => {
   ).toBeNull();
 });
 
+describe("Recorded Codex question replies", () => {
+  const pair = {
+    questionItemId: JSON.stringify([
+      "request_user_input_async",
+      "call_test",
+      0,
+    ]),
+    question: "可以用哪个端口？",
+    answer: "请用 Insiders\n换个端口。",
+  };
+  const envelope = (items: unknown[]) =>
+    `<send_user_message_question_reply>\n${JSON.stringify(items)}\n</send_user_message_question_reply>`;
+  const event = (text: string): UnifiedEvent => ({
+    type: "user_message",
+    id: "reply",
+    seq: 1,
+    ts: makeSession().createdAt,
+    text,
+  });
+
+  it("keeps a multi-question reply in one bubble and one readable turn", async () => {
+    const second = {
+      questionItemId: JSON.stringify([
+        "request_user_input_async",
+        "call_test",
+        1,
+      ]),
+      question: "输出格式？",
+      answer: "<strong>纯文本</strong>",
+    };
+    const text = envelope([pair, second]);
+    const clipboard = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    const { container } = renderPane([event(text)]);
+    expect(container.textContent).not.toContain("questionItemId");
+    expect(
+      Array.from(
+        container.querySelectorAll("dl dt, dl dd"),
+        (el) => el.textContent,
+      ),
+    ).toEqual([pair.question, pair.answer, second.question, second.answer]);
+    const plain = `${pair.question}\n${pair.answer}\n\n${second.question}\n${second.answer}`;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    });
+    expect(clipboard).toHaveBeenCalledWith(plain);
+    fireEvent.click(screen.getByRole("button", { name: "Turns" }));
+    expect(screen.getByText(plain.replace(/\s+/g, " "))).toBeTruthy();
+  });
+
+  it("keeps quoted examples, invalid or partial data and other agents verbatim", () => {
+    const valid = envelope([pair]);
+    const { container, rerender } = renderPane([]);
+    for (const text of [
+      "Example\n" + valid,
+      valid + "\nExplain this",
+      valid.slice(0, -1),
+      envelope([]),
+      envelope([pair, { ...pair, answer: " " }]),
+      envelope([{ ...pair, questionItemId: "not JSON" }]),
+      valid.replace("request_user_input_async", "another_tool"),
+      valid.replace("[", "{"),
+    ]) {
+      rerender(pane([event(text)]));
+      expect(container.textContent).toContain(text);
+    }
+    const sameEvents = [event(valid)];
+    rerender(pane(sameEvents));
+    expect(screen.getByText(pair.question)).toBeTruthy();
+    rerender(
+      pane(sameEvents, {
+        session: makeSession({ agentId: "claude", id: "claude:s1" }),
+      }),
+    );
+    expect(container.textContent).toContain(valid);
+  });
+});
+
 describe("Codex external reply preview", () => {
   const session = makeSession({
     lockState: "busy",

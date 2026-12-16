@@ -867,6 +867,7 @@ describe("TranscriptBlockView", () => {
     const { rerender } = render(show(8));
     const list = screen.getByRole("region", { name: "Work steps" });
     const toggle = screen.getByRole("button", { name: /8 steps/ });
+    expect(list.parentElement?.className).toContain("min(50dvh,");
     expect(list.contains(toggle)).toBe(false);
     expect(list.classList.contains("overscroll-y-contain")).toBe(false);
     Object.defineProperties(list, {

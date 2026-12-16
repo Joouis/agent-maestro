@@ -183,7 +183,7 @@ With `agent-maestro.allowOutsideWorkspaceAccess` off by default, the folder pick
 
 ### Reply to an open session
 
-Press `Enter` to send or `Shift+Enter` for a new line. `Ctrl+Enter` and `Cmd+Enter` also send. During input method composition, `Enter` confirms the composition. Unsent replies stay in this tab across session switches until reload or sign-out.
+In both New Chat and replies, `Enter` starts a new line on touch-first devices. Tap the send button to submit. On desktops, `Enter` sends and `Shift+Enter` starts a new line. `Ctrl+Enter` or `Cmd+Enter` sends on either, including with a tablet keyboard. During input method composition, `Enter` confirms the composition. Unsent replies stay in this tab across session switches until reload or sign-out.
 
 An idle session can still belong to another client. Look for **Work with** and the agent name when a reply is available. If Send is unavailable, check the [agent matrix](docs/podium/drivers.md#capability-matrix) for the client holding the session. For [Codex on macOS](docs/podium/drivers.md#codex-external-replies), check that **Environment Doctor** can find the Codex CLI, even when using Desktop. See also [Copilot connector setup](#copilot-external-replies) and [Claude Code approvals](#opt-in-claude-code-remote-approvals--away-mode).
 
@@ -191,7 +191,9 @@ An idle session can still belong to another client. Look for **Work with** and t
 
 The receipt survives session switches in this tab. If the original client closes while the receipt is pending, use **Retry** when it appears. It refreshes the session without resending. Check the original conversation before retrying an uncertain delivery. A renewed offer for the same verified client and idle turn keeps your draft ready. If the destination, delivery path or turn changes, review the draft before sending. If the client cannot take a reply, close the session there and choose **Retry**, or use **Fork** to branch from eligible history.
 
-**Steering Codex.** Where supported, Podium ties a running-turn draft to the active turn ID. If that turn changes, review the draft before sending. Update the AM serving the conversation if an older endpoint cannot provide the ID.
+**If the spinner stays on.** After 30 seconds without conversation progress, a refresh icon lets you reconnect and check the session without resending. A send still waiting for its response has a separate timeout. If New Chat times out on a phone, go back to the session list and tap **New chat** to return to the same draft. Selecting another session closes the form. If delivery is uncertain, check the original conversation before trying again.
+
+**Steering Codex.** During a steerable turn, the round button shows **Stop** when the input is empty. Type a message to switch it to the send arrow. Sending adds the instruction to the current turn. Clear the text to bring back **Stop**. If the turn changes, review the draft before sending. Update the AM serving the conversation if an older endpoint cannot provide the active turn ID.
 
 **Approvals on a phone.** Scroll the command, file details and permission scope inside the card. For a four-choice request, **Accept** and **Decline** stay visible. Tap **…** for remembered approvals or **Cancel turn**. Check the scope before allowing future requests. The arrows switch between simultaneous requests.
 
@@ -199,7 +201,7 @@ The receipt survives session switches in this tab. If the original client closes
 
 - **History.** Podium opens the latest five turns, including work in progress. Scroll up near the top or choose **Load earlier messages** for ten earlier turns. Update paired hosts to limit the initial transfer. **Turns** jumps to a prompt or steps through prompts.
 - **Reading position.** Scroll up to pause automatic following. **Scroll to latest** resumes it. Returning to a session in this tab restores the visible message and loads intervening turns, or follows the latest reply if you left at the bottom. Reloading clears saved positions.
-- **Steps.** An expanded log uses up to about two-thirds of the screen. Scroll inside it while the heading stays in place. At either end, keep scrolling to move through the conversation. Return to the bottom to follow new steps. The inner scrollbar is hidden and the conversation scrollbar appears briefly while scrolling.
+- **Steps.** An expanded log uses up to half the screen. Scroll inside it while the heading stays in place. At either end, keep scrolling to move through the conversation. Return to the bottom to follow new steps. The inner scrollbar is hidden and the conversation scrollbar appears briefly while scrolling.
 - **Files changed.** Expand the summary at the end of a turn to jump to recognized edits. Counts appear only for a single edit with reliable line statistics. File edits and fenced `diff` or `patch` blocks support **Diff / Raw**, collapsing large patches and copying.
 - **Diagrams.** Mermaid renders offline on demand in light and dark themes. Use **Source / Diagram** or open the zoomable preview. See [how Podium renders diffs and diagrams](docs/podium/experience.md#diffs-and-diagrams).
 
@@ -218,7 +220,7 @@ A pulsing amber dot means live updates are reconnecting. Repeated timeouts show 
 On iOS or iPadOS 16.4+, choose **Share → Add to Home Screen** in Safari. Open the installed app and sign in there before enabling push. It has a separate cookie store. Remote enrollment requires the host's Admin API Key.
 
 - **Notifications.** Use the sidebar bell to enable Web Push for this device. **Approvals & questions** and **Session errors** are on by default. **Reply finished** is optional. Lock-screen text shows only the agent and event type. The host aggregates alerts from local and paired sessions even with all tabs closed. Without an enrolled device, push adds no background watchers. No separate push service account is needed.
-- **Updates.** Open **Environment Doctor** to inspect agent versions, session storage, capabilities, warnings and the loaded web build. **Re-check** refreshes diagnostics for the selected machine. **Reload Podium** loads the current build and clears unsent drafts and local delivery status in this tab.
+- **Updates.** A blue up-arrow on **Environment Doctor** means the host is serving a different Podium build, including after a rollback. Choose **Update** to reload the current page. This clears unsent drafts and local delivery status in this tab. The refresh icon in the header only reruns diagnostics for the selected machine.
 - **Tunnel changes.** If the public URL changes, open the new address and choose **Enable** again. Push subscriptions belong to the original web origin.
 - **Delivery.** Push uses direct connections to verified gateways, bypassing `HTTPS_PROXY`. Use **Agent Maestro: Clear Podium Push Subscriptions** to revoke every subscription on the current port. See the [Web Push design](docs/podium/notifications.md) for transport details.
 

@@ -23,7 +23,7 @@ import type {
   SessionConfigOption,
   SessionConfigOptions,
 } from "../types";
-import { MESSAGE_SHORTCUTS, submitOnEnter } from "../utils/messageInput";
+import { messageShortcuts, submitOnEnter } from "../utils/messageInput";
 import { BrandIcon } from "./BrandIcon";
 import {
   ConfigMenu,
@@ -277,7 +277,6 @@ export function NewChatPane({
     () => restoredDraft?.error ?? null,
   );
   const [idempotencyConflict, setIdempotencyConflict] = useState(false);
-  const [timeoutHint, setTimeoutHint] = useState(false);
   const [openMenu, setOpenMenu] = useState<DraftMenuField | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -317,7 +316,6 @@ export function NewChatPane({
     setOpenMenu(null);
     setSubmitError(null);
     setIdempotencyConflict(false);
-    setTimeoutHint(false);
   }, [targetEndpointId]);
 
   // A disable can interrupt the initial lookups. Reuse the picker reload
@@ -352,7 +350,6 @@ export function NewChatPane({
     setDangerousConfirmed(false);
     setSubmitError(restoredDraft.error ?? null);
     setIdempotencyConflict(false);
-    setTimeoutHint(false);
     pendingSubmissionRef.current = null;
     window.requestAnimationFrame(() => {
       textareaRef.current?.focus();
@@ -575,7 +572,6 @@ export function NewChatPane({
   const resetIdempotencyIfDraftChanged = () => {
     pendingSubmissionRef.current = null;
     setIdempotencyConflict(false);
-    setTimeoutHint(false);
   };
 
   const handleSelectAgent = (nextAgent: AgentId) => {
@@ -731,10 +727,8 @@ export function NewChatPane({
       pendingSubmissionRef.current = submission;
     }
 
-    const startedAt = Date.now();
     setSubmitting(true);
     setSubmitError(null);
-    setTimeoutHint(false);
 
     try {
       await onCreateSession(submission);
@@ -750,11 +744,6 @@ export function NewChatPane({
         // explicitly clicks "Start as new draft" so an accidental second Send
         // cannot bypass replay protection while turn 1 may already be running.
         setIdempotencyConflict(true);
-      } else if (
-        !(err instanceof ApiError) &&
-        Date.now() - startedAt > 120_000
-      ) {
-        setTimeoutHint(true);
       }
       setSubmitError(
         err instanceof Error ? err.message : "Failed to start new session",
@@ -961,11 +950,6 @@ export function NewChatPane({
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <div className="min-w-0 flex-1">
                 <span>{submitError}</span>
-                {timeoutHint && (
-                  <p className="mt-1 text-[11px] opacity-85">
-                    Request timed out — check the sidebar before retrying.
-                  </p>
-                )}
                 {idempotencyConflict && (
                   <div className="mt-1.5 flex items-center gap-2">
                     <button
@@ -1030,6 +1014,7 @@ export function NewChatPane({
                     resetIdempotencyIfDraftChanged();
                   }
                 }}
+                enterKeyHint="enter"
                 onKeyDown={(event) => submitOnEnter(event, handleSubmit)}
                 placeholder="What would you like to work on?"
                 aria-label="Initial prompt"
@@ -1040,7 +1025,7 @@ export function NewChatPane({
                 disabled={!canSend}
                 onClick={() => void handleSubmit()}
                 aria-label="Start new chat"
-                title={`Send ${MESSAGE_SHORTCUTS}`}
+                title={`Send ${messageShortcuts()}`}
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-slate-800 dark:disabled:text-slate-600"
               >
                 {submitting ? (

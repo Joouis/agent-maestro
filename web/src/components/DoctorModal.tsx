@@ -2,6 +2,7 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  CircleArrowUp,
   Eye,
   FolderOpen,
   RefreshCw,
@@ -25,9 +26,11 @@ import type {
   EndpointPublicView,
   PodiumSettings,
 } from "../types";
+import { podiumBuild } from "./usePodiumUpdate";
 
 interface DoctorModalProps {
   open: boolean;
+  updateAvailable?: boolean;
   confirmReload?: boolean;
   agents: AgentInfo[];
   endpoints?: EndpointPublicView[];
@@ -125,6 +128,7 @@ function formatSessionCount(count: number, capped?: boolean): string {
 
 export function DoctorModal({
   open,
+  updateAvailable = false,
   confirmReload = false,
   agents,
   endpoints = [],
@@ -343,14 +347,12 @@ export function DoctorModal({
     installedAgents,
     isRemoteTab ? null : podiumSettings,
   );
-  const build = document.querySelector<HTMLMetaElement>(
-    'meta[name="podium-build"]',
-  )?.content;
+  const build = podiumBuild();
   const reload = () => {
     if (
       confirmReload &&
       !window.confirm(
-        "Reload Podium? This clears unsent drafts and local delivery status in this tab.",
+        "Update Podium? Reloading clears unsent drafts and local delivery status in this tab.",
       )
     )
       return;
@@ -409,13 +411,12 @@ export function DoctorModal({
             onClick={() => void handleRefresh()}
             title="Re-run environment checks"
             aria-label="Re-run environment checks"
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <RefreshCw
               aria-hidden="true"
-              className={`size-3.5 shrink-0 ${refreshing ? "motion-safe:animate-spin" : ""}`}
+              className={`size-4 ${refreshing ? "motion-safe:animate-spin" : ""}`}
             />
-            <span>Re-check</span>
           </button>
           <button
             ref={closeButtonRef}
@@ -493,7 +494,7 @@ export function DoctorModal({
               </p>
               <p className="mt-1 max-w-xs text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                 Install Codex, Claude Code, GitHub Copilot CLI, or Antigravity
-                CLI on this machine, then click Re-check.
+                CLI on this machine, then use the refresh icon above.
               </p>
             </div>
           ) : (
@@ -717,27 +718,24 @@ export function DoctorModal({
         <footer className="flex shrink-0 items-center gap-1 border-t border-slate-200/80 bg-slate-50/60 px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3 dark:border-slate-800 dark:bg-slate-950/20">
           <div className="min-w-0 flex-1">
             <div className="text-[11px] font-medium text-slate-700 wrap-anywhere dark:text-slate-200">
-              <span className="max-[360px]:sr-only">Podium </span>
+              <span>Podium </span>
               <span>v{podiumVersion}</span>
             </div>
             <div className="mt-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
               {build ? `Build ${build}` : "Development"}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={reload}
-            className="h-9 shrink-0 whitespace-nowrap rounded-lg px-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-50 sm:px-2.5 dark:text-indigo-300 dark:hover:bg-indigo-500/10"
-          >
-            Reload Podium
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="inline-flex h-9 shrink-0 items-center rounded-lg border border-slate-300 bg-white px-2 sm:px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            Done
-          </button>
+          {updateAvailable && (
+            <button
+              type="button"
+              onClick={reload}
+              title="Reload Podium from this host"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-medium text-white transition hover:bg-blue-700"
+            >
+              <CircleArrowUp className="size-4" aria-hidden="true" />
+              Update
+            </button>
+          )}
         </footer>
       </div>
     </div>

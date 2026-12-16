@@ -28,7 +28,8 @@ import { ReplyDrafts, useReplyDraft } from "./replyDrafts";
 
 interface ComposerProps {
   replyDrafts?: ReplyDrafts;
-  previewAfterSeq?: number;
+  lastEventSeq?: number;
+  onRefreshLiveSession?: () => void;
   awaitingEcho?: boolean;
   deliveryReady?: boolean;
   streamConnected?: boolean;
@@ -59,8 +60,8 @@ interface ComposerProps {
   onOpenRemoteApprovalModal: () => void;
 }
 
-const ACTION_CLASS =
-  "inline-flex h-8 w-8 items-center justify-center rounded-full bg-indigo-600 text-white shadow-2xs transition enabled:hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-35 disabled:aria-busy:opacity-70 dark:bg-indigo-600 dark:enabled:hover:bg-indigo-500";
+const STALLED_SESSION_MS = 30_000;
+
 export function Composer({
   session,
   configOptions = null,
@@ -75,7 +76,8 @@ export function Composer({
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
   replyDrafts,
-  previewAfterSeq,
+  lastEventSeq,
+  onRefreshLiveSession,
   awaitingEcho = false,
   deliveryReady = true,
   streamConnected = true,
@@ -134,6 +136,28 @@ export function Composer({
     hasError: !!error,
   });
   const { draft, mode, route, replyToken, observation, input, action } = state;
+  const waiting = action.kind === "send" && action.busy && !revision.pending;
+  const [stalled, setStalled] = useState(false);
+  useEffect(() => {
+    setStalled(false);
+    if (!waiting || !onRefreshLiveSession) return;
+    const since = Date.now();
+    const timer = window.setTimeout(() => setStalled(true), STALLED_SESSION_MS);
+    // Mobile browsers may suspend timers for the entire background interval.
+    const resume = () => {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() - since >= STALLED_SESSION_MS
+      )
+        onRefreshLiveSession();
+    };
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [waiting, session.id, session.status, lastEventSeq, onRefreshLiveSession]);
+  const refreshStatus = waiting && stalled ? onRefreshLiveSession : undefined;
   useLayoutEffect(() => {
     if (state.clearReceipt) drafts.clearReceipt(session.id);
     if (state.bindDraft) drafts.review(session.id, route);
@@ -173,7 +197,7 @@ export function Composer({
   const hookState = podiumSettings?.claudeHook.state;
 
   const submitMessage = async () => {
-    if (!action.canSubmit) return;
+    if (!action.canSubmit || interrupting || recheckingLock) return;
     const trimmed = draft.trim();
 
     setError(null);
@@ -189,7 +213,11 @@ export function Composer({
               ? onSendMessage(trimmed, mode, undefined, session.activeTurnId)
               : onSendMessage(trimmed, mode),
         mode === "externalReply" && observation
-          ? { context: observation, previewAfterSeq }
+          ? {
+              context: observation,
+              previewAfterSeq:
+                session.agentId === "codex" ? lastEventSeq : undefined,
+            }
           : undefined,
       );
       if (!sent || !mountedRef.current) return;
@@ -206,7 +234,7 @@ export function Composer({
   };
 
   const handleInterrupt = async () => {
-    if (!action.canInterrupt || interrupting) {
+    if (action.kind !== "stop" || interrupting) {
       return;
     }
     setInterrupting(true);
@@ -267,22 +295,44 @@ export function Composer({
     }
   };
 
-  const spinner = (
-    <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-  );
-  const stopButton = (
-    <button
-      type="button"
-      disabled={interrupting}
-      aria-busy={interrupting || undefined}
-      onClick={() => void handleInterrupt()}
-      title="Stop current turn"
-      aria-label="Stop turn"
-      className={ACTION_CLASS}
-    >
-      {interrupting ? spinner : <Square className="h-3 w-3 fill-current" />}
-    </button>
-  );
+  function getActionButton() {
+    if (refreshStatus) {
+      return {
+        label: "Refresh session status",
+        title: "Refresh session status without resending",
+        onClick: refreshStatus,
+        icon: <RotateCw className="h-3.5 w-3.5" />,
+      };
+    }
+    if (action.kind === "retry") {
+      return {
+        label: "Retry",
+        title: onRetryReply
+          ? "Re-check reply availability"
+          : "Re-check whether the external session has closed",
+        onClick: onRetryReply ?? handleRetryLockCheck,
+        icon: <RotateCw className="h-3.5 w-3.5" />,
+      };
+    }
+    if (action.kind === "stop") {
+      return {
+        label: "Stop turn",
+        title: "Stop current turn",
+        onClick: handleInterrupt,
+        icon: <Square className="h-3 w-3 fill-current" />,
+      };
+    }
+    return {
+      label: action.label,
+      title: action.title,
+      onClick: submitMessage,
+      icon: <ArrowUp className="h-4 w-4 stroke-[2.25]" />,
+      disabled: !action.canSubmit,
+      busy: action.busy,
+    };
+  }
+  const button = getActionButton();
+  const busy = interrupting || recheckingLock || button.busy;
 
   return (
     <div className="pointer-events-none px-3 pb-3 md:px-6 md:pb-4">
@@ -465,6 +515,7 @@ export function Composer({
             onChange={(e) => {
               drafts.edit(session.id, e.target.value, state.editRoute);
             }}
+            enterKeyHint="enter"
             onKeyDown={(event) => submitOnEnter(event, submitMessage)}
             placeholder={input.placeholder}
             title={input.lockHint}
@@ -477,45 +528,24 @@ export function Composer({
             }
           />
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {action.showSecondaryStop && stopButton}
-            {action.kind === "retry" ? (
-              <button
-                type="button"
-                disabled={recheckingLock}
-                title={
-                  onRetryReply
-                    ? "Re-check reply availability"
-                    : "Re-check whether the external session has closed"
-                }
-                aria-label="Retry"
-                onClick={onRetryReply ?? (() => void handleRetryLockCheck())}
-                className={ACTION_CLASS}
-              >
-                <RotateCw
-                  className={`h-3.5 w-3.5 ${recheckingLock ? "motion-safe:animate-spin" : ""}`}
-                />
-              </button>
-            ) : action.kind === "stop" ? (
-              stopButton
+          <button
+            type="button"
+            disabled={busy || button.disabled}
+            aria-busy={busy || undefined}
+            aria-label={button.label}
+            title={button.title}
+            onClick={(event) => {
+              // A fast response can put a different action under the second click.
+              if (event.detail <= 1) void button.onClick();
+            }}
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-white shadow-2xs transition enabled:hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-35 disabled:aria-busy:opacity-70 dark:bg-indigo-600 dark:enabled:hover:bg-indigo-500"
+          >
+            {busy ? (
+              <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
             ) : (
-              <button
-                type="button"
-                disabled={!action.canSubmit}
-                onClick={() => void submitMessage()}
-                title={action.title}
-                aria-label={action.label}
-                aria-busy={action.busy || undefined}
-                className={ACTION_CLASS}
-              >
-                {action.busy ? (
-                  spinner
-                ) : (
-                  <ArrowUp className="h-4 w-4 stroke-[2.25]" />
-                )}
-              </button>
+              button.icon
             )}
-          </div>
+          </button>
         </div>
 
         <SessionConfigToolbar

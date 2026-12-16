@@ -9,6 +9,7 @@ import {
 import Markdown from "react-markdown";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { version } from "../../package.json";
 import { App } from "./App";
 import * as api from "./api";
 import type { EndpointPublicView, UnifiedSession } from "./types";
@@ -18,6 +19,7 @@ vi.mock("react-markdown", { spy: true });
 
 afterEach(() => {
   cleanup();
+  document.head.querySelector('meta[name="podium-build"]')?.remove();
   vi.restoreAllMocks();
   window.history.replaceState(null, "", "/podium");
   vi.useRealTimers();
@@ -30,17 +32,28 @@ async function renderLiveConversation({
   mode = "running",
   peer = false,
   managed = false,
+  hostPage,
+  hostVersion = version,
 }: {
   steerable?: boolean;
   missingIdentity?: boolean;
   mode?: "running" | "idle" | "replaying";
   peer?: boolean;
   managed?: boolean;
+  hostPage?: () => Response | Promise<Response>;
+  hostVersion?: string;
 } = {}) {
+  if (hostPage) {
+    const meta = document.createElement("meta");
+    meta.name = "podium-build";
+    meta.content = "ab123456";
+    document.head.append(meta);
+  }
   const machine = {
     id: "peer1234",
     name: "Other",
     nodeId: "second",
+    version: "99.0.0",
     status: "connected",
     enabled: true,
   };
@@ -76,6 +89,7 @@ async function renderLiveConversation({
   );
   let nodeId = "first";
   vi.stubGlobal("fetch", async (url: string) => {
+    if (url === "/podium" && hostPage) return hostPage();
     if (url.endsWith("/auth/status"))
       return Response.json({
         authenticated: true,
@@ -86,7 +100,7 @@ async function renderLiveConversation({
       return Response.json({}, { status: 503 });
     if (url.includes("/endpoints"))
       return Response.json({
-        local: { nodeId },
+        local: { nodeId, version: hostVersion },
         endpoints: peer ? [machine] : [],
         federationAllowed: true,
       });
@@ -127,7 +141,7 @@ async function renderLiveConversation({
     onopen?: () => void;
     onerror?: () => void;
     close = vi.fn();
-    constructor(url: string) {
+    constructor(readonly url: string) {
       super();
       if (url.endsWith("/events")) global = this;
       else stream = this;
@@ -151,6 +165,7 @@ async function renderLiveConversation({
   return {
     row,
     global,
+    currentGlobal: () => global,
     currentStream: () => stream,
     machine,
     stream,
@@ -163,8 +178,129 @@ async function renderLiveConversation({
   };
 }
 
-it("keeps an unsent reply when the user cancels Reload Podium", async () => {
-  await renderLiveConversation({ mode: "idle" });
+function hostHtml(build?: string) {
+  const marker = build ? `<meta name="podium-build" content="${build}">` : "";
+  return new Response(
+    `<title>Podium — Agent Maestro</title>${marker}<div id="root"></div>`,
+    {
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    },
+  );
+}
+
+it("checks the serving host on Doctor open, resume and global reconnect without reloading", async () => {
+  const hostPage = vi.fn(() => hostHtml("ab123456"));
+  const { global } = await renderLiveConversation({ peer: true, hostPage });
+  const reload = vi
+    .spyOn(window.location, "reload")
+    .mockImplementation(() => {});
+  const trigger = screen.getByRole("button", { name: "Environment Doctor" });
+  fireEvent.click(trigger);
+  await waitFor(() => expect(hostPage).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Close environment doctor" }),
+  );
+  hostPage.mockImplementation(() => hostHtml("cd123456"));
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(
+    await screen.findByRole("button", {
+      name: /Environment Doctor.*update available/i,
+    }),
+  ).toBe(trigger);
+  fireEvent.click(trigger);
+  await screen.findByRole("button", { name: "Update" });
+  hostPage.mockImplementation(() => hostHtml("ab123456"));
+  await act(async () => global.onopen?.());
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Update" })).toBeNull(),
+  );
+  expect(trigger.getAttribute("aria-label")).toBe("Environment Doctor");
+  expect(reload).not.toHaveBeenCalled();
+});
+
+it("keeps a verified update through a failed recheck until the host matches", async () => {
+  const hostPage = vi
+    .fn<() => Promise<Response>>()
+    .mockResolvedValueOnce(hostHtml("other"))
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
+    .mockResolvedValueOnce(hostHtml("ab123456"));
+  const { global } = await renderLiveConversation({ hostPage });
+  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  const update = await screen.findByRole("button", { name: "Update" });
+  for (let i = 0; i < 2; i++) {
+    await act(async () => global.onopen?.());
+    expect(screen.getByRole("button", { name: "Update" })).toBe(update);
+  }
+  await act(async () => global.onopen?.());
+  expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+});
+
+it("offers Update for a rollback to a host without a build marker", async () => {
+  await renderLiveConversation({
+    hostVersion: "2.0.0",
+    hostPage: () => hostHtml(),
+  });
+  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  expect(await screen.findByRole("button", { name: "Update" })).toBeTruthy();
+});
+
+it("detects a same-version rollback to a different entry before build IDs", async () => {
+  await renderLiveConversation({
+    hostPage: () =>
+      new Response(
+        '<title>Podium — Agent Maestro</title><div id="root"></div><script type="module" src="/podium/assets/index-old.js"></script>',
+        { headers: { "Content-Type": "text/html" } },
+      ),
+  });
+  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  expect(await screen.findByRole("button", { name: "Update" })).toBeTruthy();
+});
+
+it("ignores an offline host, login HTML and superseded checks", async () => {
+  let finish!: (value: Response) => void;
+  const delayed = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  const hostPage = vi
+    .fn<() => Promise<Response>>()
+    .mockReturnValueOnce(delayed)
+    .mockResolvedValueOnce(hostHtml("ab123456"))
+    .mockResolvedValueOnce(
+      new Response("<title>Sign in</title>", {
+        headers: { "Content-Type": "text/html" },
+      }),
+    )
+    .mockRejectedValueOnce(new Error("offline"));
+  const { global } = await renderLiveConversation({
+    hostVersion: "9.9.9",
+    hostPage,
+  });
+  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  await waitFor(() => expect(hostPage).toHaveBeenCalledOnce());
+  await act(async () => global.onopen?.());
+  await act(async () => finish(hostHtml("00000000")));
+  expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+  for (let i = 0; i < 2; i++) {
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /update available/i }),
+    ).toBeNull();
+  }
+  expect(hostPage).toHaveBeenCalledTimes(4);
+});
+
+it("keeps an unsent reply when the user cancels Update", async () => {
+  await renderLiveConversation({
+    mode: "idle",
+    hostPage: () => hostHtml("cd123456"),
+  });
   const reload = vi
     .spyOn(window.location, "reload")
     .mockImplementation(() => {});
@@ -173,7 +309,7 @@ it("keeps an unsent reply when the user cancels Reload Podium", async () => {
   const input = await screen.findByPlaceholderText("Work with Codex");
   fireEvent.change(input, { target: { value: "draft" } });
   fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
-  const action = await screen.findByRole("button", { name: "Reload Podium" });
+  const action = await screen.findByRole("button", { name: "Update" });
   fireEvent.click(action);
   expect(confirm).toHaveBeenCalledOnce();
   expect(reload).not.toHaveBeenCalled();
@@ -223,6 +359,15 @@ async function startPendingChat(missingIdentity: boolean) {
   expect(create).toHaveBeenCalledTimes(1);
   return { create, send, replace, finish };
 }
+
+it("adds a late New Chat success without navigating away from the session list", async () => {
+  const { finish } = await startPendingChat(false);
+  fireEvent.click(screen.getByRole("button", { name: "Back to sessions" }));
+  await act(async () => finish());
+  expect(screen.getByText("Late response")).toBeTruthy();
+  expect(screen.queryByLabelText("Initial prompt")).toBeNull();
+  expect(location.search).not.toContain("session=");
+});
 
 it.each([false, true])(
   "discards a New Chat response arriving from a retired primary (initial identity missing: %s)",
@@ -698,6 +843,226 @@ it("keeps the New Chat destination selectable after its only peer is disabled of
   expect(start).toHaveProperty("disabled", false);
 });
 
+it.each(["manual", "resume"])(
+  "resyncs a stalled running session on %s without replaying messages",
+  async (trigger) => {
+    const hostPage = vi.fn(() => hostHtml("new"));
+    const { row, emit, global, stream, currentGlobal, currentStream } =
+      await renderLiveConversation({ hostPage });
+    const post = vi.spyOn(api, "sendSessionMessage");
+    const stop = vi.spyOn(api, "interruptSessionTurn");
+    const idle = {
+      ...row,
+      status: "idle" as const,
+      capabilities: { ...row.capabilities, sendMessage: true },
+    };
+    vi.spyOn(api, "fetchSessions").mockResolvedValue([idle]);
+    vi.spyOn(api, "fetchSession").mockResolvedValue(idle);
+    vi.useFakeTimers();
+    const refresh = () =>
+      screen.queryByRole("button", { name: "Refresh session status" });
+    act(() =>
+      emit({ type: "assistant_text", id: "a", text: "Last observed reply" }),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(20_000));
+    act(() => emit({ type: "assistant_text", id: "b", text: "Still working" }));
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(refresh()).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(refresh()).toBeTruthy();
+    await act(async () => {
+      if (trigger === "manual") fireEvent.click(refresh()!);
+      else document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(global.close).toHaveBeenCalledOnce();
+    expect(stream.close).toHaveBeenCalledOnce();
+    expect(currentStream().url).toContain("afterSeq=2");
+    hostPage.mockClear();
+    await act(async () => {
+      currentGlobal().onopen?.();
+      currentStream().onopen?.();
+      currentStream().send("replay_complete", {});
+    });
+    expect(hostPage).toHaveBeenCalledOnce();
+    expect(screen.getByPlaceholderText("Work with Codex")).toBeTruthy();
+    expect(refresh()).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  },
+);
+
+it("rescans the list after the replacement global stream opens", async () => {
+  const view = await renderLiveConversation();
+  const scan = vi.spyOn(api, "fetchSessions").mockResolvedValue([view.row]);
+  vi.useFakeTimers();
+  act(() => view.emit({ type: "assistant_text", id: "a", text: "working" }));
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  await act(async () => {
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh session status" }),
+    );
+  });
+  expect(scan).not.toHaveBeenCalled();
+  scan.mockResolvedValue([
+    view.row,
+    {
+      ...view.row,
+      id: "codex:extra",
+      nativeId: "extra",
+      title: "Created during reconnect",
+    },
+  ]);
+  await act(async () => view.currentGlobal().onopen?.());
+  expect(scan).toHaveBeenCalledOnce();
+  expect(screen.getByText("Created during reconnect")).toBeTruthy();
+});
+
+it("a stalled receipt refresh keeps the pending preview and never repeats the POST", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  act(() => view.stream.send("replay_complete", {}));
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  const post = vi
+    .spyOn(api, "sendSessionMessage")
+    .mockResolvedValue({ action: "submitted", receiptId: "once" });
+  vi.useFakeTimers();
+  fireEvent.change(input, { target: { value: "one only" } });
+  await act(async () => {
+    fireEvent.keyDown(input, { key: "Enter" });
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  await act(async () => {
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh session status" }),
+    );
+  });
+  await act(async () => {
+    view.currentGlobal().onopen?.();
+    view.currentStream().onopen?.();
+    view.currentStream().send("replay_complete", {});
+  });
+  expect(screen.getByTestId("pending-codex-reply")).toBeTruthy();
+  expect(screen.getByLabelText("Message input")).toHaveProperty(
+    "disabled",
+    true,
+  );
+  expect(post).toHaveBeenCalledOnce();
+});
+
+it("preserves a draft when a stalled idle check is interrupted by a manual refresh", async () => {
+  const view = await renderLiveConversation({ mode: "idle" });
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  fireEvent.change(input, { target: { value: "still here" } });
+  const post = vi.spyOn(api, "sendSessionMessage");
+  const check = vi.spyOn(api, "fetchSession").mockImplementationOnce(
+    (_id, _external, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("Cancelled")));
+      }),
+  );
+  vi.useFakeTimers();
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const signal = check.mock.calls[0][2];
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  await act(async () => {
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh session status" }),
+    );
+  });
+  expect(signal?.aborted).toBe(true);
+  await act(async () => {
+    view.currentGlobal().onopen?.();
+    view.currentStream().onopen?.();
+    view.currentStream().send("replay_complete", {});
+  });
+  expect(screen.getByPlaceholderText("Work with Codex")).toHaveProperty(
+    "value",
+    "still here",
+  );
+  expect(screen.getByRole("button", { name: "Send message" })).toHaveProperty(
+    "disabled",
+    false,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }), {
+    detail: 2,
+  });
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("points New Chat to the session list after a timeout and preserves the exact retry", async () => {
+  await renderLiveConversation({ mode: "idle" });
+  fireEvent.click(screen.getByText("New chat"));
+  const prompt = await screen.findByLabelText("Initial prompt");
+  const original = window.fetch;
+  const submissions: unknown[] = [];
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+    if (url !== "/api/v1/sessions" || init?.method !== "POST")
+      return original(url, init);
+    submissions.push(JSON.parse(String(init.body)));
+    return new Promise<Response>((_resolve, reject) =>
+      init.signal?.addEventListener("abort", () => reject(new Error("abort"))),
+    );
+  });
+  fireEvent.change(prompt, { target: { value: "remember this" } });
+  const send = screen.getByRole("button", { name: "Start new chat" });
+  await waitFor(() => expect(send).toHaveProperty("disabled", false));
+  vi.useFakeTimers();
+  for (let i = 1; i <= 2; i++) {
+    fireEvent.click(send);
+    await act(async () => vi.advanceTimersByTimeAsync(90_000));
+    expect(
+      screen.getByText(/check the session list before retrying/i),
+    ).toBeTruthy();
+    expect(prompt).toHaveProperty("value", "remember this");
+    expect(submissions).toHaveLength(i);
+    if (i === 1) {
+      fireEvent.click(screen.getByRole("button", { name: "Back to sessions" }));
+      const trigger = document.querySelector<HTMLElement>(
+        "[data-new-chat-trigger]",
+      )!;
+      expect(trigger.getAttribute("aria-pressed")).toBe("false");
+      // A second navigation to the list must leave the retained form alone.
+      fireEvent.popState(window);
+      fireEvent.click(trigger);
+      expect(screen.getByLabelText("Initial prompt")).toBe(prompt);
+      expect(prompt).toHaveProperty("value", "remember this");
+    }
+  }
+  expect(submissions[0]).toMatchObject({ clientRequestId: expect.any(String) });
+  expect(submissions[1]).toEqual(submissions[0]);
+});
+
+it("requires review of a draft after a send times out and never resends it automatically", async () => {
+  await renderLiveConversation({ mode: "idle", managed: true });
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  const original = window.fetch;
+  let posts = 0;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+    if (!url.endsWith("/messages")) return original(url, init);
+    posts++;
+    return new Promise<Response>((_resolve, reject) =>
+      init?.signal?.addEventListener("abort", () =>
+        reject(new Error("Timed out")),
+      ),
+    );
+  });
+  vi.useFakeTimers();
+  fireEvent.change(input, { target: { value: "preserve this" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await act(async () => vi.advanceTimersByTimeAsync(35_000));
+  expect(
+    screen.queryByRole("button", { name: "Refresh session status" }),
+  ).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(55_000));
+  expect(
+    screen.getByRole("button", { name: "I checked the conversation" }),
+  ).toBeTruthy();
+  expect(input).toHaveProperty("value", "preserve this");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(posts).toBe(1);
+});
+
 it("keeps the pending preview busy on a transient offer error until an explicit lock check is possible", async () => {
   const { row, stream } = await renderLiveConversation({ mode: "replaying" });
   act(() => stream.send("replay_complete", {}));
@@ -725,6 +1090,26 @@ it("keeps the pending preview busy on a transient offer error until an explicit 
   expect(screen.getByRole("button", { name: "Retry" }).title).toMatch(
     /external session has closed/,
   );
+  const timeout = new AbortController();
+  const deadline = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockReturnValue(timeout.signal);
+  probe.mockImplementationOnce(
+    (_id, _external, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () =>
+          reject(new Error("Session check timed out")),
+        );
+      }),
+  );
+  const retry = screen.getByRole("button", { name: "Retry" });
+  fireEvent.click(retry);
+  expect(deadline).toHaveBeenCalledWith(30_000);
+  expect(retry).toHaveProperty("disabled", true);
+  await act(async () => timeout.abort());
+  expect(screen.getByRole("button", { name: "Retry" })).toBe(retry);
+  expect(retry).toHaveProperty("disabled", false);
+  expect(screen.getByTestId("pending-codex-reply")).toBeTruthy();
   expect(send).toHaveBeenCalledOnce();
 });
 

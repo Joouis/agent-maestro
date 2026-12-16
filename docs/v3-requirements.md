@@ -74,3 +74,12 @@ Checked items describe delivered product behavior. Priorities here indicate feat
   - **Navigation.** Use a side panel on desktop and a full-screen preview on mobile. Back restores the conversation and reading position. Reuse the viewer from Files changed while preserving links to historical diffs. Label current file contents separately from the recorded edit.
   - **Access.** Route through the primary AM to the session owner with existing Podium authorization. Have the owner enforce allowed workspace boundaries and file limits. Never fall back to a same-named local file. Decide how to authorize individual generated files outside workspaces (including temporary screenshots) before supporting those locations.
   - **Later.** Consider inline code path recognition, hover previews and Open in VS Code, then PDF and media support. Keep localhost web previews and port forwarding separate. See [CodexHost](https://github.com/BytePioneer-AI/codex-host), [T3 Code](https://github.com/pingdotgg/t3code) and [Orca](https://github.com/stablyai/orca) for examples.
+
+## V3 launch materials
+
+**Deferred during hands-on testing.** Wait for the maintainer to explicitly confirm readiness before starting. No date is scheduled.
+
+- [ ] Prepare a reusable introduction to Podium and the Copilot model proxy for the README, VS Code Marketplace, Open VSX, project website and GitHub release notes. Consider “Your coding agents, in concert.” as a working tagline.
+  - Start with a hero image showing the same conversation on desktop and phone. Add screenshots of multiple agents across machines, mobile approvals and a conversation with steps, file changes, diffs and diagrams.
+  - Storyboard a roughly 15-second GIF following a developer away from the desk. Show a phone notification, approval, live progress, file review and a follow-up message.
+  - Use the real Podium UI with synthetic sessions. Consider automating capture in an isolated demo environment so the visuals can be refreshed after UI changes.

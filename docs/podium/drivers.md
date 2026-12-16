@@ -43,7 +43,7 @@ In the 0.172.0 logs, lifecycle events delimited turns. Completed items supplied 
 
 ### Codex external replies
 
-Check **Environment Doctor → Codex** on the owning machine first. Even for Codex Desktop, AM needs a discoverable `codex` CLI to run the queue checks. If Doctor reports **CLI not on PATH**, make the CLI available to VS Code and choose **Re-check**. Readable history alone cannot enable sending.
+Check **Environment Doctor → Codex** on the owning machine first. Even for Codex Desktop, AM needs a discoverable `codex` CLI to run the queue checks. If Doctor reports **CLI not on PATH**, make the CLI available to VS Code and use the refresh icon in Doctor. Readable history alone cannot enable sending.
 
 The [macOS path](../../src/agents/drivers/codexExternalReply.ts) distinguishes an interactive terminal writer or supported Desktop process from a generic app-server or automated run. It checks the selected thread without resuming it. The latest identifiable start in the rollout tail must have matching completion evidence. A delayed completion for an older turn cannot qualify the current one.
 

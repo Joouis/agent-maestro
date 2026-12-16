@@ -639,6 +639,11 @@ describe("SessionSidebar", () => {
         name: "Environment Doctor (warnings detected)",
       }),
     ).toBeTruthy();
+    rerenderWith({ agents: [installedWithWarn], updateAvailable: true });
+    const flagged = screen.getByRole("button", {
+      name: "Environment Doctor (warnings detected, update available)",
+    });
+    expect(flagged.textContent).toContain("Warnings");
   });
 
   it("gates inline rename controls by capabilities.renameSession, submits trimmed title, cancels on Escape, and surfaces errors", async () => {

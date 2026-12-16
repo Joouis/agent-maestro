@@ -66,7 +66,7 @@ function makeSettings(
 }
 
 describe("DoctorModal", () => {
-  it("shows the loaded Podium release and reloads separately from agent checks", () => {
+  it("shows the loaded build and only offers Update for a different build", () => {
     const build = document.createElement("meta");
     build.name = "podium-build";
     build.content = "50c1f6ab";
@@ -75,19 +75,26 @@ describe("DoctorModal", () => {
     const reload = vi
       .spyOn(window.location, "reload")
       .mockImplementation(() => {});
-    render(
-      <DoctorModal
-        open
-        agents={[makeAgent({})]}
-        podiumSettings={null}
-        onClose={vi.fn()}
-        onRefresh={refresh}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
+    const props = {
+      open: true,
+      agents: [makeAgent({})],
+      podiumSettings: null,
+      onClose: vi.fn(),
+      onRefresh: refresh,
+      onOpenRemoteApprovalModal: vi.fn(),
+    };
+    const { rerender } = render(<DoctorModal {...props} />);
     expect(screen.getByText(`v${packageVersion}`)).toBeTruthy();
     expect(screen.getByText("Build 50c1f6ab")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Reload Podium" }));
+    expect(
+      screen.queryByRole("button", { name: /^(Reload Podium|Update|Done)$/ }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Re-run environment checks" })
+        .textContent,
+    ).toBe("");
+    rerender(<DoctorModal {...props} updateAvailable />);
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
     expect(reload).toHaveBeenCalledOnce();
     expect(refresh).not.toHaveBeenCalled();
   });
@@ -330,15 +337,17 @@ describe("DoctorModal", () => {
     const recheckBtn = screen.getByRole("button", {
       name: "Re-run environment checks",
     });
-    const doneBtn = screen.getByRole("button", { name: "Done" });
+    const closeBtn = screen.getByRole("button", {
+      name: "Close environment doctor",
+    });
 
     // Tab wraps from last focusable button back to first; Shift+Tab wraps reverse.
-    doneBtn.focus();
+    closeBtn.focus();
     fireEvent.keyDown(window, { key: "Tab" });
     expect(document.activeElement).toBe(recheckBtn);
 
     fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(doneBtn);
+    expect(document.activeElement).toBe(closeBtn);
 
     fireEvent.click(recheckBtn);
     await waitFor(() => {

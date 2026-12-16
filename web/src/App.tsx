@@ -48,7 +48,7 @@ import {
   updateSessionConfig,
   upsertPushSubscription,
 } from "./api";
-// A resumed PWA must be able to open Reload Podium after an upgrade removes old chunks.
+// A resumed PWA must be able to open Doctor even after an upgrade removes old chunks.
 import { DoctorModal } from "./components/DoctorModal";
 import { LoginScreen } from "./components/LoginScreen";
 import {
@@ -74,6 +74,7 @@ import {
 } from "./components/sessionViews";
 import { useEarlierTurns } from "./components/useEarlierTurns";
 import { useExternalReply } from "./components/useExternalReply";
+import { usePodiumUpdate } from "./components/usePodiumUpdate";
 import {
   readSelectedSessionFromUrl,
   useSessionHistory,
@@ -202,6 +203,7 @@ export function App() {
     message: string;
   } | null>(null);
   const [streamRetryNonce, setStreamRetryNonce] = useState(0);
+  const [liveRetryNonce, setLiveRetryNonce] = useState(0);
   const [sessions, setSessions] = useState<UnifiedSession[]>([]);
   const [pinRevision, reloadPins] = useState(0);
   const [pendingTargets, setPendingTargets] = useState<PendingTarget[]>([]);
@@ -212,7 +214,12 @@ export function App() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     () => readSelectedSessionFromUrl(),
   );
-  const [isCreatingChat, setIsCreatingChat] = useState(false);
+  const [newChatView, setNewChatView] = useState<"closed" | "form" | "list">(
+    "closed",
+  );
+  const isCreatingChat = newChatView === "form";
+  const newChatVisible = useRef(isCreatingChat);
+  newChatVisible.current = isCreatingChat;
   const [selectedSidebarAgent, setSelectedSidebarAgent] = useState<
     AgentId | "all"
   >("all");
@@ -255,7 +262,7 @@ export function App() {
       // Session IDs and sequence numbers can overlap on a replacement host.
       draftNavEpochRef.current++;
       createdSessionIdsRef.current.clear();
-      setIsCreatingChat(false);
+      setNewChatView("closed");
       setRestoredDraft(null);
       selectedSessionIdRef.current = null;
       setSelectedSessionId(null);
@@ -453,6 +460,10 @@ export function App() {
 
   const isAuthorized =
     authStatus !== "unavailable" && authStatus?.authenticated === true;
+  const { updateAvailable, checkForUpdate } = usePodiumUpdate(
+    isAuthorized,
+    doctorModalOpen,
+  );
 
   const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
   selectedSessionIdRef.current = selectedSessionId;
@@ -600,7 +611,7 @@ export function App() {
         }
         draftNavEpochRef.current += 1;
         setNewChatEndpointId(targetEp);
-        setIsCreatingChat(true);
+        setNewChatView("form");
         setRestoredDraft({
           id: restoredDraftSeqRef.current++,
           endpointId: targetEp,
@@ -791,9 +802,21 @@ export function App() {
     }
   }, [checkAuth, applyPodiumSettings, handleDeadSelectedSession]);
 
+  // A suspended tab can miss a terminal event without EventSource reporting an error.
+  // Recreate both subscriptions, keeping the transcript cursor and draft receipts.
+  const refreshLiveSession = useCallback(() => {
+    connectionVersion.current++;
+    verifyHosts(undefined);
+    setGlobalConn("reconnecting");
+    setLiveRetryNonce((n) => n + 1);
+  }, []);
+
   // Initial fetch + global SSE stream for session list updates.
   useEffect(() => {
     if (!isAuthorized) {
+      setLiveRetryNonce(0);
+      setNewChatView("closed");
+      setRestoredDraft(null);
       verifyHosts(undefined);
       setGlobalConn("offline");
       lastSettingsRef.current = null;
@@ -801,7 +824,8 @@ export function App() {
       return;
     }
 
-    void loadInitialData();
+    // On deliberate recovery, subscribe before scanning to avoid missing local deltas.
+    if (liveRetryNonce === 0) void loadInitialData();
 
     let closed = false;
     let source: EventSource | null = null;
@@ -823,8 +847,9 @@ export function App() {
           refreshIdentity((n) => n + 1);
           setGlobalConn("connected");
           reloadPins((n) => n + 1);
-          if (hasConnectedOnce) {
+          if (hasConnectedOnce || liveRetryNonce > 0) {
             void loadInitialData();
+            void checkForUpdate();
           }
           hasConnectedOnce = true;
         }
@@ -1076,7 +1101,9 @@ export function App() {
     };
   }, [
     isAuthorized,
+    liveRetryNonce,
     loadInitialData,
+    checkForUpdate,
     checkAuth,
     applyPodiumSettings,
     handleDeadSelectedSession,
@@ -1603,6 +1630,7 @@ export function App() {
     isAuthorized,
     selectedSessionId,
     selectedEndpointDegraded,
+    liveRetryNonce,
     streamRetryNonce,
     readSessionRow,
     drafts,
@@ -1626,9 +1654,9 @@ export function App() {
 
   const handleStartNewChat = useCallback(() => {
     setPendingTarget(undefined);
-    // When Draft View is already active, focus the draft textarea without
-    // advancing `draftNavEpochRef` so an in-flight submission still lands cleanly.
-    if (isCreatingChat && !selectedSessionIdRef.current) {
+    // Returning from the list keeps the mounted draft and its retry identity.
+    if (newChatView !== "closed" && !selectedSessionIdRef.current) {
+      setNewChatView("form");
       window.requestAnimationFrame(() => {
         document
           .querySelector<HTMLTextAreaElement>("[data-draft-prompt]")
@@ -1654,17 +1682,12 @@ export function App() {
     setNewChatEndpointId(defaultTarget);
     setAgentConfigOptions({});
     setRemoteAgentsError(null);
-    setIsCreatingChat(true);
+    setNewChatView("form");
     void loadWorkspaces(defaultTarget);
     if (defaultTarget !== "local") {
       void loadRemoteAgents(defaultTarget).catch(() => undefined);
     }
-  }, [
-    isCreatingChat,
-    selectedEndpointFilter,
-    loadWorkspaces,
-    loadRemoteAgents,
-  ]);
+  }, [newChatView, selectedEndpointFilter, loadWorkspaces, loadRemoteAgents]);
 
   // Optional `Alt + N` shortcut when no modal is open and focus is outside text inputs.
   useEffect(() => {
@@ -1759,7 +1782,7 @@ export function App() {
       setPendingTarget(undefined);
       draftNavEpochRef.current += 1;
       pendingForkRef.current = null;
-      setIsCreatingChat(false);
+      setNewChatView("closed");
       setRestoredDraft(null);
       if (sessionId !== selectedSessionIdRef.current) {
         setSessionConfigOptions(null);
@@ -1787,21 +1810,23 @@ export function App() {
 
   const showSessionList = useCallback(() => {
     setPendingTarget(undefined);
-    const wasCreating = isCreatingChat;
+    if (newChatView === "list") return;
+    if (newChatView === "form") {
+      setNewChatView("list");
+      window.requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>("[data-new-chat-trigger]")?.focus();
+      });
+      return;
+    }
     draftNavEpochRef.current += 1;
     pendingForkRef.current = null;
-    setIsCreatingChat(false);
+    setNewChatView("closed");
     setRestoredDraft(null);
     setSessionConfigOptions(null);
     setOptimisticUserMessage(null);
     selectedSessionIdRef.current = null;
     setSelectedSessionId(null);
-    if (wasCreating) {
-      window.requestAnimationFrame(() => {
-        document.querySelector<HTMLElement>("[data-new-chat-trigger]")?.focus();
-      });
-    }
-  }, [isCreatingChat]);
+  }, [newChatView]);
 
   const handleBackMobile = useSessionHistory(
     selectedSessionId,
@@ -2369,6 +2394,9 @@ export function App() {
       });
 
       if (draftNavEpochRef.current === submitEpoch) {
+        setNewChatView("closed");
+        setRestoredDraft(null);
+        if (!newChatVisible.current) return;
         setSelectedSidebarAgent((prev) =>
           prev !== "all" && prev !== created.agentId ? "all" : prev,
         );
@@ -2382,8 +2410,6 @@ export function App() {
         };
         optimisticUserMessageRef.current = nextOpt;
         setOptimisticUserMessage(nextOpt);
-        setIsCreatingChat(false);
-        setRestoredDraft(null);
         selectedSessionIdRef.current = created.id;
         setSelectedSessionId(created.id);
       }
@@ -2409,7 +2435,7 @@ export function App() {
     setOptimisticUserMessage(null);
     setNewChatEndpointId(targetEp);
     setRemoteAgentsError(null);
-    setIsCreatingChat(true);
+    setNewChatView("form");
     setRestoredDraft({
       id: restoredDraftSeqRef.current++,
       endpointId: targetEp,
@@ -2505,7 +2531,7 @@ export function App() {
     setNewChatEndpointId("local");
     setRemoteAgentsError(null);
     setPeerStreamError(null);
-    setIsCreatingChat(false);
+    setNewChatView("closed");
     setRestoredDraft(null);
     setOptimisticUserMessage(null);
     setWorkspaces(null);
@@ -2530,7 +2556,11 @@ export function App() {
       }
       const startRow = readSessionRow(targetSessionId);
       try {
-        const fresh = await fetchSession(targetSessionId, recheckOwner);
+        const fresh = await fetchSession(
+          targetSessionId,
+          recheckOwner,
+          AbortSignal.timeout(30_000),
+        );
         if (selectedSessionIdRef.current !== targetSessionId) {
           return undefined;
         }
@@ -2662,7 +2692,7 @@ export function App() {
           draftNavEpochRef.current === navEpoch &&
           selectedSessionIdRef.current === sourceSessionId
         ) {
-          setIsCreatingChat(false);
+          setNewChatView("closed");
           setOptimisticUserMessage(null);
           setRestoredDraft(null);
           selectedSessionIdRef.current = forked.id;
@@ -3178,6 +3208,7 @@ export function App() {
               setRemoteModalOpen(true);
             }}
             onOpenDoctorModal={() => setDoctorModalOpen(true)}
+            updateAvailable={updateAvailable}
             onOpenEndpointsModal={() => setEndpointsModalOpen(true)}
             onOpenNotificationsModal={() => setNotificationsModalOpen(true)}
             notificationBellStatus={deriveNotificationBellStatus({
@@ -3197,7 +3228,7 @@ export function App() {
             selectedSessionId || isCreatingChat ? "flex" : "hidden md:flex"
           }`}
         >
-          {isCreatingChat ? (
+          {newChatView !== "closed" ? (
             <NewChatPane
               agents={
                 newChatEndpointId === "local"
@@ -3278,6 +3309,7 @@ export function App() {
               onForkSession={handleForkSession}
               replyDrafts={drafts}
               onRetryReply={retryReply}
+              onRefreshLiveSession={refreshLiveSession}
               deliveryReady={
                 replyReady && !!selectedRow && !retired(selectedRow.id)
               }
@@ -3301,9 +3333,10 @@ export function App() {
       {doctorModalOpen && (
         <DoctorModal
           open={doctorModalOpen}
+          updateAvailable={updateAvailable}
           confirmReload={
             drafts.hasUnsavedWork() ||
-            isCreatingChat ||
+            newChatView !== "closed" ||
             pendingInteractions.length > 0
           }
           agents={agents}

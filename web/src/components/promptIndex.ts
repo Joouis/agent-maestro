@@ -1,4 +1,5 @@
-import type { UnifiedEvent } from "../types";
+import type { AgentId, UnifiedEvent } from "../types";
+import { presentUserMessage } from "./userMessage";
 
 export interface Prompt {
   id: string;
@@ -9,7 +10,10 @@ export interface Prompt {
   occurrence: number;
 }
 /** Ordinals are relative to the loaded window. Every prompt is a jump target. */
-export function promptIndex(events: UnifiedEvent[]): Prompt[] {
+export function promptIndex(
+  events: UnifiedEvent[],
+  agentId?: AgentId,
+): Prompt[] {
   const prompts: Prompt[] = [];
   let lastTurn: string | undefined;
   let turn = 0,
@@ -21,6 +25,7 @@ export function promptIndex(events: UnifiedEvent[]): Prompt[] {
       occurrence = 0;
     }
     lastTurn = event.turnId;
+    const { text } = presentUserMessage(event.text, agentId);
     prompts.push({
       seq: event.seq,
       id: event.id,
@@ -28,8 +33,7 @@ export function promptIndex(events: UnifiedEvent[]): Prompt[] {
       turn,
       occurrence: ++occurrence,
       preview:
-        event.text.slice(0, 240).replace(/\s+/g, " ").trim() ||
-        "Untitled prompt",
+        text.slice(0, 240).replace(/\s+/g, " ").trim() || "Untitled prompt",
     });
   }
   return prompts;
