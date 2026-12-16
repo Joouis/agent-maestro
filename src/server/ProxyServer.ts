@@ -1356,7 +1356,7 @@ export class ProxyServer {
     }
 
     // Analyze the current port usage
-    const analysis = await analyzePortUsage(this.port);
+    const analysis = await analyzePortUsage(this.port, this.listenHostname);
     logger.debug(`Port analysis for ${this.port}:`, analysis);
 
     switch (analysis.action) {
@@ -1534,7 +1534,7 @@ export class ProxyServer {
 
     this.portMonitorInterval = setInterval(async () => {
       try {
-        const analysis = await analyzePortUsage(this.port);
+        const analysis = await analyzePortUsage(this.port, this.listenHostname);
         logger.debug(
           `Proxy server port monitoring check for ${this.port}:`,
           analysis,
