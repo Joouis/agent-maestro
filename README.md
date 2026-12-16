@@ -6,6 +6,8 @@
 
 Use your preferred coding client with the GitHub Copilot models available in VS Code. Agent Maestro provides a local API bridge for Claude Code, Claude Desktop, Codex, Gemini CLI, Antigravity CLI, Grok Build, and other compatible clients. Model requests use VS Code's Copilot connection and remain subject to your account's model access and usage limits.
 
+[Podium](#podium-remote-companion-ui) lets you watch local coding sessions, review requests and send follow-ups from your phone or another computer. Your agents can keep their existing model providers.
+
 ![Claude Code setup](https://media.githubusercontent.com/media/Joouis/agent-maestro/main/assets/configure-claude-code-demo.gif)
 
 ## Features
@@ -298,7 +300,10 @@ In **the VS Code window running AM**, open the Command Palette (`Ctrl+Shift+P` o
 
 ### Migrating from Roo, Cline, or MCP Task Orchestration
 
-Version 3 removed the Roo/Cline task APIs and the MCP task server; Agent Maestro now focuses on the model API proxy. To drive Cline or Kilo Code from scripts, use their own CLIs, which support non-interactive runs and structured output. If you previously ran **Install MCP Configuration**, remove the "Agent Maestro" entry (`http://localhost:23334/mcp`) from the MCP settings of Roo Code or Kilo Code; nothing listens on that port anymore.
+Version 3 removes the Roo and Cline task APIs and the MCP task server. The model proxy and client setup commands remain available. Review the [access changes](#access-and-authentication) before upgrading a remote client.
+
+- Remove the **Agent Maestro** entry (`http://localhost:23334/mcp`) from Roo Code or Kilo Code if you used **Install MCP Configuration**. For scripted tasks use the client's own CLI.
+- Remove obsolete `agent-maestro.mcpServerPort`, `agent-maestro.mcpServerCorsOrigins`, `agent-maestro.rooVariantIdentifiers` and `agent-maestro.defaultRooIdentifier` entries from user and workspace settings. Remove `AGENT_MAESTRO_MCP_PORT` from your launch environment if set.
 
 Potential future work includes code-server deployment support. Roadmap items are not supported interfaces.
 
