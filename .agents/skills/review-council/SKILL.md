@@ -29,7 +29,7 @@ Start each reviewer in a fresh session by default. The Chair supplies the same r
 
 ## Run independent reviewers
 
-Write a shared brief with the target files, spec, standards, history and questions. Launch all available members **in parallel** and wait for completion. Use a sensible timeout per invocation (typically five minutes). Keep reviewers read-only. Ask for static inspection only, with no edits, builds, tests, unrelated tools or further delegation. Only the Chair may edit and validate.
+Write a shared brief with the target files, spec, standards, history and questions. Launch all available members **in parallel** and wait for completion. Use a sensible timeout per invocation (typically five minutes). For Antigravity (agy), set the outer process timeout to **600 seconds** per attempt and allow the full interval when waiting for the group. Keep reviewers read-only. Ask for static inspection only, with no edits, builds, tests, unrelated tools or further delegation. Only the Chair may edit and validate.
 
 ### Questions for reviewers and Chair
 
@@ -68,7 +68,7 @@ codex exec --ephemeral --sandbox read-only \
 ```
 
 ```bash
-agy --sandbox --disable-slash-commands \
+agy --sandbox --disable-slash-commands --print-timeout 600s \
   --settings '{"permissions":{"deny":["write_file(*)","command(*)"]}}' \
   --model gemini-4-neon-xhigh --effort xhigh \
   -p "<PROMPT>"
