@@ -69,7 +69,7 @@ The initial consent wait ended before inference completed. Timings above start a
 
 ### 6. External idle replies
 
-- [x] **Automated regression.** The extension suite covered idle eligibility, native receipts, delayed completions, replacement polls and connector installation, repair and removal. The [earlier client tests](2026-12-14-podium-external-session-reply-design.md#evidence-and-limits) record separate CLI and Desktop results.
+- [x] **Automated regression.** The extension suite covered idle eligibility, native receipts, delayed completions, replacement polls and connector installation, repair and removal. The [earlier client tests](podium/drivers.md#evidence-and-limits) record separate CLI and Desktop results.
 - [ ] **Release candidate.** Repeat the [external reply workflow](../.agents/skills/podium-e2e/SKILL.md#idle-replies-to-an-external-session) for macOS Codex CLI and Desktop, plus Copilot CLI and Desktop. Confirm one same-thread reply, original ownership, reconnect without replay, authenticated peer delivery and Copilot connector removal. Confirm locked Claude Code and Antigravity sessions retain their documented watch and approval behavior.
 
 ## P1 — Recommended before release

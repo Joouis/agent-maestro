@@ -1,6 +1,6 @@
 # Agent Maestro v3 Pre-Release P0 #1 Evaluation — Startup Latency & VSIX Package Size vs. v2
 
-> **Date:** 2026-12-12
+> **Historical measurement from 2026-12-12.** The [release checklist](v3-release-checklist.md#1-build-startup-and-package-size) records later builds and the macOS measurements.
 > **Baseline (`v2`):** `main` @ `d545a78` (`v2.18.1`)
 > **Candidate (`v3`):** `v3` @ `0b73cbb` (pre-optimization) → post-optimization (this commit)
 > **Environment:** Linux x64 (WSL2), Node `v24.22.3` (VS Code Extension Host), VS Code `1.150.0` (`@vscode/test-electron` headless under `xvfb-run`), `pnpm@11.28.11`, `@vscode/vsce`

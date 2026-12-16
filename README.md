@@ -150,36 +150,77 @@ The configurator warns about a workspace-root `.env` that can override user sett
 
 ## Podium (Remote Companion UI)
 
-Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port Forwarding / Dev Tunnels) to live-watch, start, and manage local **Codex**, **Claude Code**, **GitHub Copilot CLI** (`copilot --acp`), and **Antigravity CLI** (`agy acp --stdio`) sessions from a desktop or mobile browser. Remote Podium requires an **Admin API Key**, even through a private Dev Tunnel. Run **Agent Maestro: Set Admin API Key** on the host and sign in on the phone. Podium uses an `HttpOnly` session cookie after sign-in.
+On the computer running AM, open `http://127.0.0.1:23333/podium` to watch, start and continue local Codex, Claude Code, GitHub Copilot and Antigravity sessions. Each agent can keep its existing model provider.
 
-- **Write a message.** In a new chat or an existing session, press `Enter` to send or `Shift+Enter` to insert a line break. `Ctrl+Enter` and `Cmd+Enter` still send. When using an input method, `Enter` confirms the current composition without sending.
-- **New Chat:** Click **New chat** in the sidebar to start a brand-new native session for any available agent with workspace picking, model, reasoning effort, and permission mode controls (defaulting to safe permission modes unless explicitly changed). When `agent-maestro.allowOutsideWorkspaceAccess` is `false` (default), New Chat folder browsing is confined to open local VS Code workspace folders, session creation allows open workspaces or exact eligible recent project directories, and remote `POST /api/v1/workspace/updateWorkspaceFolders` is gated. Starting a new headless Claude Code session also requires the target directory to be trusted in Claude Code's active profile (`.claude.json`) or open in a trusted VS Code workspace.
-  - If the selected machine is disabled or removed while drafting, Podium keeps the prompt and asks you to choose an available machine before sending.
-  - If the connection changes during creation, check the session list before retrying. An unchanged draft reuses its request ID so the same AM can recognize the retry within its two-minute deduplication window.
-- **Session list.** A refresh keeps the current conversation visible even if it falls outside the returned list. Confirmed removal closes it. Podium hides Codex subagents by default. Ordinary forks and independent sessions with the same title remain separate.
-- **Find sessions.** Switch between Activity, All and By project without resetting search or machine and agent filters. Activity shows pending approvals and questions, unseen results observed in this tab, then running sessions. Use Next pending to move between requests. Counts cover loaded sessions. By project uses each machine’s checkout root, with workspace or working directory fallback. SDK and Exec sessions are hidden by default. When present, use **Show SDK & Exec** beside the loaded count to include them in all three views, pins and recent visits. The filter applies to all four agents in this tab. It depends on recorded source metadata. An automated run identified only as CLI stays visible.
-- **Pin sessions.** Keep the same ordered pins in All and By project. Copy `~/.agent-maestro/podium.json` to move your pins to a new host. Recently visited keeps three shortcuts in this tab.
-- **Go back on a phone.** Use the back gesture or the header arrow to return to the sessions list. Switching directly between conversations keeps the list one step away.
-- **Review approvals.** On a phone, scroll the command, file details and permission scope inside the card. For a four-choice request, **Accept** and **Decline** stay visible. Tap **…** for remembered approvals or **Cancel turn**. Check the permission scope before allowing future requests. Use the arrows to switch between simultaneous requests.
-- **Keep a reply draft.** Switch between conversations without losing unsent text. Drafts stay in this tab until reload or sign-out. Check the conversation before retrying a message whose delivery is uncertain.
-- **Navigate turns.** Open Turns to jump to a prompt, step back or forward, or load ten earlier turns without losing your place.
-- **Review steps.** An expanded work log uses up to about two-thirds of the screen. Scroll inside it to read earlier steps while the heading stays in place. At either end, keep scrolling over the steps to move through the conversation. Return to the bottom to follow new steps. The steps have no visible scrollbar. The conversation scrollbar appears briefly as you scroll.
-- **Review files changed.** Expand Files changed at the end of a turn to jump to recognized edits. Counts appear only for a single edit with reliable line statistics.
-- **Browse history.** Podium opens the latest five turns, including work in progress. Scroll up near the top to load ten earlier turns at a time, or choose **Load earlier messages**. Returning to an older reading position also loads the intervening turns. Paired machines need the updated host to limit the initial transfer.
-- **Keep your place.** Podium follows the latest message until you scroll up. Use **Scroll to latest** to resume following. When you switch conversations in the same tab, Podium returns to the message you were reading or follows the latest reply if you left at the bottom. Refreshing the page clears saved positions.
-- **Steer a running Codex turn.** Podium waits for the active turn ID, then ties the draft to that turn. If the turn changes, check your draft before sending it again. Update the AM serving the conversation if an older endpoint cannot supply the turn ID.
-- **Reply to an idle session.** Podium checks whether the open client can accept a reply. While recent history loads, you can draft a reply to an open Codex session. Send becomes available after that history arrives. If the availability check fails before you send, **Retry** checks again without sending. Only an idle session ready for a reply shows a placeholder such as **Work with Codex**. The name follows the selected agent. On macOS, Podium can send to a supported open Codex TUI or Desktop thread through its native queue. For Copilot, enable the local extension below. A reply to an open Codex session appears immediately with a dashed border and a blank, disabled input. The composer keeps its round action button in place. It spins during submission, while waiting for the recorded message, and while checking the next reply. During a turn it offers Stop if available or keeps spinning while you wait. The dashed border gently pulses after acceptance and turns solid when the message appears. Both animations respect reduced motion. Podium announces acceptance to screen readers for both Codex and Copilot. The receipt survives switching conversations in the same tab. If the client closes and the receipt remains, **Retry** checks the lock without resending your message. Podium clears it when the client advances or the session becomes available for an ordinary follow-up. A refreshed offer for the same verified client and idle turn keeps your draft ready to send. If the destination or delivery path changes, review the draft and press Send explicitly. If delivery is uncertain, check the original conversation before sending again. Podium never automatically replays a message.
-- **When a session is locked.** The original client keeps control. If it cannot receive an idle reply, continue watching, close the session there and choose **Retry**, or choose **Fork** where available. Claude remote approvals handle pending prompts only. Antigravity requires an unlocked session for managed follow-ups.
-- **Session Fork (Busy or Idle).** Choose **Fork** in the transcript header to start an independent conversation from eligible saved history. Podium carries over an unsent draft and leaves the original process running. Forks follow the same workspace and Claude trust checks as New Chat and reset elevated permissions to safe defaults.
-- **Session Controls, Diff/Mermaid Rendering & Diagnostics:** Supported sessions (Codex, Claude Code, and GitHub Copilot CLI) can be renamed inline from the sidebar or header, writing directly back to each agent's native session metadata. Interactive sessions display and allow switching the active **Model**, **Reasoning Effort**, and **Permission Mode** directly from the toolbar below the composer (with an amber warning for editable elevated permissions and a warning icon on muted read-only labels). File edit tool cards and fenced `diff`/`patch` blocks render as clean unified diffs (with a **Diff / Raw** toggle, collapsible large patches, and one-click copy), while fenced `mermaid` blocks render offline via a lazy-loaded, sanitized `<img src="blob:...">` sandbox with Light/Dark theming, **Source / Diagram** toggle, and an accessible zoomable lightbox under a strict Podium Content-Security-Policy. Click **Environment Doctor** at the bottom of the sidebar to inspect locally installed agents, CLI versions, session storage paths, capabilities, and active warnings.
-- **Multi-Machine Endpoints (`/podium` Peer Hub):** Click **Endpoints** in the sidebar footer to pair additional machines running Agent Maestro (via Public VS Code Dev Tunnels, Tailscale/LAN, or SSH port forwarding) using each remote host's Admin API Key (stored strictly in VS Code `SecretStorage`, never browser storage). Paired machines merge seamlessly into one unified sidebar with a compact machine filter strip, per-session machine badges, isolated offline banners, cross-OS Target Machine selection in **New chat**, remote machine tabs in **Environment Doctor**, and zero background idle overhead when no Podium browser tab or unmuted Web Push device is active. Use **Agent Maestro: Regenerate Podium Node ID** from the Command Palette if you clone a VM or profile.
-  - Podium retries interrupted live updates automatically. A brief interruption shows a pulsing amber dot. Repeated stream timeouts show **Live updates paused** until the stream reopens. Open **Endpoints** for the technical error. Authentication or machine verification failures appear immediately. **Test** checks that the saved machine is reachable and retries a pending live connection immediately. Its status changes to **Connected** when the live stream opens. If the stream is still active after a temporary read failure, a successful verified list refresh restores the status.
-- **Remote Notifications & Mobile PWA:** Click the bell icon in the sidebar footer to enable zero-account standard **Web Push** alerts (encrypted with RFC 8291 `aes128gcm` and RFC 8292 ES256 VAPID using built-in Node crypto — no third-party push SaaS account required) or install Podium to your phone's Home Screen as a PWA. Notifications default to **Approvals / input needed** and **Errors** (with **Reply finished** opt-in) and always display strictly redacted lock-screen text (agent name + event type only — never commands, paths, prompts, or session titles). Enabling Web Push on a Portal host aggregates alerts for both local sessions and all paired remote endpoints even when all browser tabs are closed (with zero background overhead when no device is enrolled). Note:
-  - **Admin API Key required over remote tunnels:** Remote push enrollment requires an **Admin API Key** (`Agent Maestro: Set Admin API Key`) when accessed outside loopback.
-  - **Reload Podium.** After updating the extension, open **Environment Doctor** to see the version and build of the loaded page. **Reload Podium** refreshes this tab or installed app and clears unsent drafts. **Re-check** only runs diagnostics for the selected machine.
-  - **iOS Home Screen PWA:** On iOS/iPadOS 16.4+, tap Safari's **Share → Add to Home Screen** and open Podium from the Home Screen icon before enabling push; iOS standalone apps use a separate cookie jar from Safari, so sign in once inside the Home Screen app.
-  - **Dev Tunnel URL changes:** Because Web Push subscriptions are bound to a browser origin, changing your Dev Tunnel URL requires opening the new URL and clicking **Enable** once in the Notifications dialog.
-  - **Corporate HTTP proxies & local Away Mode:** Outbound push delivery dials verified public push gateway IPs directly (bypassing `HTTPS_PROXY` to enforce strict DNS-pinned SSRF protection). When **Away Mode** is enabled for local external Claude Code hooks, a recently verified push-enrolled device keeps Away Mode active even after closing the browser tab; local Claude Away Mode remains scoped to the local host. Use **Agent Maestro: Clear Podium Push Subscriptions** from the Command Palette to revoke all enrolled devices on the current port.
+**On a phone or another computer**, run **Agent Maestro: Set Admin API Key** on the host, [forward the port](#remote-access) and open `/podium` at the forwarded address. Sign in to AM even on a private tunnel. Podium uses an `HttpOnly` session cookie after sign-in.
+
+[Find sessions](#find-a-session) · [Start a chat](#start-or-fork-a-chat) · [Reply and approve](#reply-to-an-open-session) · [Review history](#review-a-conversation) · [Connect machines](#connect-another-machine) · [Install and update](#install-podium-and-enable-notifications)
+
+### Find a session
+
+Switch views without resetting search, machine or agent filters. Counts cover loaded sessions.
+
+| View           | What appears                                                                                                                                   |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Activity**   | Pending requests first, then unseen results observed in this tab and running sessions. **Next pending** moves between requests.                |
+| **All**        | Sessions across selected machines and agents, with pinned sessions first.                                                                      |
+| **By project** | The same pins, followed by sessions grouped by machine and checkout root. Podium falls back to the workspace or working directory outside Git. |
+
+- **Filters.** Podium hides SDK and Exec sessions by default. Use **Show SDK & Exec** to include them across all four agents, views, pins and recent visits in this tab. Automated runs recorded as CLI stay visible. Codex subagents stay out of the list regardless of this switch.
+- **Pins and recent visits.** Copy `~/.agent-maestro/podium.json` to move pins to a new host. **Recently visited** keeps three shortcuts in this tab.
+- **Selection.** A list refresh keeps the open conversation visible until its removal is confirmed. Forks and independent sessions with the same title stay separate. On a phone, the back gesture or header arrow returns to the list in one step.
+- **Rename.** Edit a supported Codex, Claude Code or Copilot CLI session title in the sidebar or header. This updates the agent's native metadata.
+
+### Start or fork a chat
+
+Choose **New chat** in the sidebar, then select a machine, agent and workspace. The toolbar offers model, reasoning effort and permission controls where supported. New sessions start with safe permission defaults. Elevated modes show an amber warning when editable and a warning icon when read-only.
+
+With `agent-maestro.allowOutsideWorkspaceAccess` off by default, the folder picker stays within open VS Code workspaces. A new session can also use an exact eligible recent project directory. The setting restricts remote workspace changes through `POST /api/v1/workspace/updateWorkspaceFolders`. Claude Code needs the directory to be trusted in the active Claude profile (`.claude.json`) or open in a trusted VS Code workspace.
+
+- If the target machine becomes unavailable, select another machine. Podium keeps the draft when a machine is disabled or removed.
+- If the connection drops during creation, check the list before retrying. An unchanged draft reuses its request ID so the same AM can recognize the retry for two minutes.
+- Choose **Fork** in the conversation header to branch from eligible saved history, including a busy session. The original process keeps running. The fork carries over your draft, applies the same workspace and Claude trust checks, and resets elevated permissions.
+
+### Reply to an open session
+
+Press `Enter` to send or `Shift+Enter` for a new line. `Ctrl+Enter` and `Cmd+Enter` also send. During input method composition, `Enter` confirms the composition. Unsent replies stay in this tab across session switches until reload or sign-out.
+
+An idle session can still belong to another client. Look for **Work with** and the agent name when a reply is available. If Send is unavailable, check the [agent matrix](docs/podium/drivers.md#capability-matrix) for the client holding the session. For [Codex on macOS](docs/podium/drivers.md#codex-external-replies), check that **Environment Doctor** can find the Codex CLI, even when using Desktop. See also [Copilot connector setup](#copilot-external-replies) and [Claude Code approvals](#opt-in-claude-code-remote-approvals--away-mode).
+
+**Sending and retrying.** You can draft an external Codex reply while recent history loads. After you send, a dashed message appears immediately. It pulses after acceptance and turns solid when the transcript catches up. The input stays blank and disabled while the button shows progress. During execution the button offers Stop where supported. Animations respect reduced motion. Screen readers announce acceptance for Codex and Copilot.
+
+The receipt survives session switches in this tab. If the original client closes while the receipt is pending, use **Retry** when it appears. It refreshes the session without resending. Check the original conversation before retrying an uncertain delivery. A renewed offer for the same verified client and idle turn keeps your draft ready. If the destination, delivery path or turn changes, review the draft before sending. If the client cannot take a reply, close the session there and choose **Retry**, or use **Fork** to branch from eligible history.
+
+**Steering Codex.** Where supported, Podium ties a running-turn draft to the active turn ID. If that turn changes, review the draft before sending. Update the AM serving the conversation if an older endpoint cannot provide the ID.
+
+**Approvals on a phone.** Scroll the command, file details and permission scope inside the card. For a four-choice request, **Accept** and **Decline** stay visible. Tap **…** for remembered approvals or **Cancel turn**. Check the scope before allowing future requests. The arrows switch between simultaneous requests.
+
+### Review a conversation
+
+- **History.** Podium opens the latest five turns, including work in progress. Scroll up near the top or choose **Load earlier messages** for ten earlier turns. Update paired hosts to limit the initial transfer. **Turns** jumps to a prompt or steps through prompts.
+- **Reading position.** Scroll up to pause automatic following. **Scroll to latest** resumes it. Returning to a session in this tab restores the visible message and loads intervening turns, or follows the latest reply if you left at the bottom. Reloading clears saved positions.
+- **Steps.** An expanded log uses up to about two-thirds of the screen. Scroll inside it while the heading stays in place. At either end, keep scrolling to move through the conversation. Return to the bottom to follow new steps. The inner scrollbar is hidden and the conversation scrollbar appears briefly while scrolling.
+- **Files changed.** Expand the summary at the end of a turn to jump to recognized edits. Counts appear only for a single edit with reliable line statistics. File edits and fenced `diff` or `patch` blocks support **Diff / Raw**, collapsing large patches and copying.
+- **Diagrams.** Mermaid renders offline on demand in light and dark themes. Use **Source / Diagram** or open the zoomable preview. See [how Podium renders diffs and diagrams](docs/podium/experience.md#diffs-and-diagrams).
+
+### Connect another machine
+
+Open **Endpoints** in the sidebar footer and pair each remote Agent Maestro using its Admin API Key. The host serving Podium must be able to reach the remote AM directly, for example over LAN, Tailscale or SSH port forwarding.
+
+**VS Code Dev Tunnels.** A browser can sign in to a private tunnel. AM cannot complete that interactive login when pairing. To keep the tunnel private, pair over a direct network route. Pairing through a Dev Tunnel requires **Public** port visibility. Set the remote Admin API Key first, since anyone can reach the sign-in page on a public tunnel.
+
+AM stores keys in VS Code `SecretStorage`. Paired sessions share the sidebar. Choose a machine in **New chat** or **Environment Doctor**. After cloning a VM or profile, run **Agent Maestro: Regenerate Podium Node ID** on the clone.
+
+A pulsing amber dot means live updates are reconnecting. Repeated timeouts show **Live updates paused**. Authentication and machine verification failures appear immediately. Open **Endpoints** for details or choose **Test** to check reachability and retry a pending connection. A newly paired machine can show **Connected** before live updates start. If the stream drops while you are watching, a successful test alone does not confirm recovery. Podium waits for the stream to reopen. If the stream stayed active during a temporary read failure, a verified list refresh can restore the status.
+
+### Install Podium and enable notifications
+
+On iOS or iPadOS 16.4+, choose **Share → Add to Home Screen** in Safari. Open the installed app and sign in there before enabling push. It has a separate cookie store. Remote enrollment requires the host's Admin API Key.
+
+- **Notifications.** Use the sidebar bell to enable Web Push for this device. **Approvals & questions** and **Session errors** are on by default. **Reply finished** is optional. Lock-screen text shows only the agent and event type. The host aggregates alerts from local and paired sessions even with all tabs closed. Without an enrolled device, push adds no background watchers. No separate push service account is needed.
+- **Updates.** Open **Environment Doctor** to inspect agent versions, session storage, capabilities, warnings and the loaded web build. **Re-check** refreshes diagnostics for the selected machine. **Reload Podium** loads the current build and clears unsent drafts and local delivery status in this tab.
+- **Tunnel changes.** If the public URL changes, open the new address and choose **Enable** again. Push subscriptions belong to the original web origin.
+- **Delivery.** Push uses direct connections to verified gateways, bypassing `HTTPS_PROXY`. Use **Agent Maestro: Clear Podium Push Subscriptions** to revoke every subscription on the current port. See the [Web Push design](docs/podium/notifications.md) for transport details.
 
 ### Copilot external replies
 
@@ -187,18 +228,18 @@ Open `http://127.0.0.1:23333/podium` (or forward port `23333` via VS Code Port F
 2. Allow the extension in the original client. In CLI, enable experimental features if needed with `/settings experimental on`. This setting persists. Reopen the session if needed. Wait for a local turn to finish so the connector observes idle. The packaged connector has been tested end to end on macOS with both Copilot CLI and GitHub Copilot Desktop.
 3. Select the conversation in Podium. An eligible idle session shows an enabled reply field. **Repair** reinstalls the managed files and rotates the local credential. **Uninstall** revokes the credential and removes AM’s connector files. Copilot preferences and prior approvals stay under your control.
 
-Remote external replies require Admin authentication even through a private tunnel. For paired machines, configure the target AM's Admin API Key. A remote Doctor view cannot install or remove files. [Delivery details and tested clients](docs/2026-12-14-podium-external-session-reply-design.md)
+Remote external replies require Admin authentication even through a private tunnel. For paired machines, configure the target AM's Admin API Key. A remote Doctor view cannot install or remove files. [Delivery details and tested clients](docs/podium/drivers.md#evidence-and-limits)
 
 ### Opt-in Claude Code Remote Approvals & Away Mode
 
-Proxy-only users are completely unaffected on upgrade — Agent Maestro never edits Claude `hooks` automatically and adds no extra VS Code status bar or Command Palette items.
+Enable this integration only if you want to approve Claude requests from Podium. Agent Maestro leaves Claude hooks untouched until you opt in.
 
 To approve blocked permission prompts or `AskUserQuestion` dialogs from already-running external Claude CLI or Desktop sessions while away from your desk:
 
 1. In `/podium`, open any busy external Claude session and click **Enable remote approvals** in the banner above the composer, then click **Enable Remote Approvals** in the dialog.
    - Agent Maestro stores a dedicated random hook secret in VS Code `SecretStorage` (isolated from your Admin API Key) and atomically merges a loopback `PermissionRequest` HTTP hook into `<claudeHome>/settings.json` (`0o600` on POSIX, preserving all other settings and hooks; symlinked or cross-OS WSL-mounted settings files are refused safely).
    - Start a new Claude Code session (or restart existing sessions) so Claude loads the hook.
-2. Toggle **Away: On** in `/podium` when stepping away from your desk:
+2. Toggle **Away: On** in `/podium` on the host running Claude. To keep approvals available with all tabs closed, enable **Approvals & questions** on an unmuted device registered with that host. Choose **Send test**, check that the push gateway accepted the test, and confirm the phone displayed it. See [what keeps Away Mode active](docs/podium/notifications.md#presence-and-away-mode).
    - **Away Mode OFF** (the default), or whenever **no Podium browser tab or recently verified Web Push device is active**, external Claude hooks receive an immediate `200 {}` pass-through so desktop terminal/Desktop prompts behave identically to having no hook installed.
    - **Away Mode ON with Podium connected (or a verified push responder active)** surfaces external Claude tool approvals and `AskUserQuestion` cards directly in `/podium` (with `Attached` badge). If you return to your desk and answer locally in Claude, Podium automatically clears the card once the tool result or turn completion lands in the transcript.
 3. Click the settings icon next to **Away** → **Remove Hook** at any time to cleanly remove the hook entry from `<claudeHome>/settings.json`, delete the secret from `SecretStorage`, and reset Away Mode to OFF.
@@ -294,7 +335,7 @@ In **the VS Code window running AM**, open the Command Palette (`Ctrl+Shift+P` o
 
 ## Development and Further Reading
 
-- [Documentation index](docs/README.md): current guides, runbooks, and dated design records.
+- [Documentation index](docs/README.md) for current guides, runbooks and [Podium architecture](docs/podium/architecture.md).
 - [Testing guide](docs/testing.md) and [contributor instructions](AGENTS.md).
 - [Changelog](CHANGELOG.md), including migration details for older versions.
 
