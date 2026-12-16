@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { version as podiumVersion } from "../../../package.json";
 import {
   AGENT_ORDER,
   hasDoctorWarnings,
@@ -27,6 +28,7 @@ import type {
 
 interface DoctorModalProps {
   open: boolean;
+  confirmReload?: boolean;
   agents: AgentInfo[];
   endpoints?: EndpointPublicView[];
   agentsByEndpoint?: Record<string, AgentInfo[]>;
@@ -123,6 +125,7 @@ function formatSessionCount(count: number, capped?: boolean): string {
 
 export function DoctorModal({
   open,
+  confirmReload = false,
   agents,
   endpoints = [],
   agentsByEndpoint,
@@ -336,19 +339,27 @@ export function DoctorModal({
     }
   };
 
-  const warningCount = installedAgents.reduce(
-    (acc, a) => acc + a.warnings.length,
-    0,
+  const warnings = hasDoctorWarnings(
+    installedAgents,
+    isRemoteTab ? null : podiumSettings,
   );
-  const claudeInstalled = installedAgents.some((a) => a.id === "claude");
-  const hookDegraded =
-    !isRemoteTab &&
-    claudeInstalled &&
-    isHookDegraded(podiumSettings?.claudeHook.state);
+  const build = document.querySelector<HTMLMetaElement>(
+    'meta[name="podium-build"]',
+  )?.content;
+  const reload = () => {
+    if (
+      confirmReload &&
+      !window.confirm(
+        "Reload Podium? This clears unsent drafts and local delivery status in this tab.",
+      )
+    )
+      return;
+    window.location.reload();
+  };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-2 backdrop-blur-xs sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           onClose();
@@ -361,11 +372,13 @@ export function DoctorModal({
         aria-modal="true"
         aria-labelledby="doctor-modal-title"
         tabIndex={-1}
-        className="flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl outline-none dark:border-slate-800 dark:bg-slate-900 dark:shadow-2xl dark:shadow-black/50 dark:ring-1 dark:ring-white/10"
+        className="flex max-h-[calc(100dvh-1rem)] w-full min-w-0 max-w-lg sm:max-h-[calc(100dvh-2rem)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl outline-none dark:border-slate-800 dark:bg-slate-900 dark:shadow-2xl dark:shadow-black/50 dark:ring-1 dark:ring-white/10"
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-slate-800">
-          <div className="flex items-center gap-2">
-            <Activity className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+        <header className="flex shrink-0 items-center gap-1 border-b border-slate-200/80 py-2.5 pl-3 pr-1.5 min-[390px]:gap-2 sm:py-3 sm:pl-4 sm:pr-3 dark:border-slate-800">
+          <div className="hidden size-9 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 min-[390px]:flex dark:bg-indigo-500/15 dark:text-indigo-300">
+            <Activity className="size-5" aria-hidden="true" />
+          </div>
+          <div className="min-w-0 flex-1">
             <h2
               id="doctor-modal-title"
               className="text-sm font-semibold text-slate-900 dark:text-slate-100"
@@ -373,37 +386,47 @@ export function DoctorModal({
               Environment Doctor
             </h2>
             {installedAgents.length > 0 && (
-              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                {installedAgents.length}{" "}
-                {installedAgents.length === 1 ? "agent" : "agents"}
-              </span>
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] font-medium leading-4 text-slate-500 dark:text-slate-400">
+                <span className="whitespace-nowrap">
+                  {installedAgents.length}{" "}
+                  {installedAgents.length === 1 ? "agent" : "agents"}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 whitespace-nowrap ${warnings ? "text-amber-700 dark:text-amber-400" : "text-emerald-700 dark:text-emerald-400"}`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-current"
+                  />
+                  {warnings ? "Warnings" : "Healthy"}
+                </span>
+              </div>
             )}
           </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              disabled={refreshing}
-              onClick={() => void handleRefresh()}
-              title="Re-run environment checks"
-              aria-label="Re-run environment checks"
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
-              />
-              <span>Re-check</span>
-            </button>
-            <button
-              ref={closeButtonRef}
-              type="button"
-              onClick={onClose}
-              aria-label="Close environment doctor"
-              className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void handleRefresh()}
+            title="Re-run environment checks"
+            aria-label="Re-run environment checks"
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <RefreshCw
+              aria-hidden="true"
+              className={`size-3.5 shrink-0 ${refreshing ? "motion-safe:animate-spin" : ""}`}
+            />
+            <span>Re-check</span>
+          </button>
+          <button
+            ref={closeButtonRef}
+            type="button"
+            onClick={onClose}
+            aria-label="Close environment doctor"
+            className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          >
+            <X className="size-4" />
+          </button>
+        </header>
 
         {enabledEndpoints.length > 0 && (
           <div
@@ -691,24 +714,31 @@ export function DoctorModal({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-200/80 px-4 py-3 dark:border-slate-800">
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            {warningCount > 0 || hookDegraded
-              ? "Review warnings above if an agent is read-only or missing sessions."
-              : installedAgents.length > 0
-                ? "All detected agents look healthy."
-                : isRemoteTab
-                  ? "Only installed agents on this machine are shown."
-                  : "Only locally installed agents are shown."}
-          </span>
+        <footer className="flex shrink-0 items-center gap-1 border-t border-slate-200/80 bg-slate-50/60 px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3 dark:border-slate-800 dark:bg-slate-950/20">
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] font-medium text-slate-700 wrap-anywhere dark:text-slate-200">
+              <span className="max-[360px]:sr-only">Podium </span>
+              <span>v{podiumVersion}</span>
+            </div>
+            <div className="mt-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+              {build ? `Build ${build}` : "Development"}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={reload}
+            className="h-9 shrink-0 whitespace-nowrap rounded-lg px-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-50 sm:px-2.5 dark:text-indigo-300 dark:hover:bg-indigo-500/10"
+          >
+            Reload Podium
+          </button>
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-8 shrink-0 items-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex h-9 shrink-0 items-center rounded-lg border border-slate-300 bg-white px-2 sm:px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             Done
           </button>
-        </div>
+        </footer>
       </div>
     </div>
   );

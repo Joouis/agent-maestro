@@ -847,6 +847,54 @@ describe("TranscriptBlockView", () => {
     revokeUrlSpy.mockRestore();
   });
 
+  it("follows new steps only while the reader stays at the bottom of the work log", () => {
+    const show = (count: number, active = true) => (
+      <TranscriptBlockView
+        block={{
+          kind: "work_log",
+          key: "log",
+          isActive: active,
+          steps: Array.from({ length: count }, (_, seq) => ({
+            kind: "commentary" as const,
+            id: String(seq),
+            seq,
+            ts: "2026-12-15T00:00:00Z",
+            text: `Step ${seq}`,
+          })),
+        }}
+      />
+    );
+    const { rerender } = render(show(8));
+    const list = screen.getByRole("region", { name: "Work steps" });
+    const toggle = screen.getByRole("button", { name: /8 steps/ });
+    expect(list.contains(toggle)).toBe(false);
+    expect(list.classList.contains("overscroll-y-contain")).toBe(false);
+    Object.defineProperties(list, {
+      clientHeight: { value: 200 },
+      scrollHeight: {
+        get: () => list.querySelectorAll("[data-reading-step]").length * 50,
+      },
+    });
+    rerender(show(9));
+    expect(list.scrollTop).toBe(250);
+    expect(list.tabIndex).toBe(0);
+    expect(list.classList.contains("overscroll-y-contain")).toBe(false);
+    list.scrollTop = 80;
+    fireEvent.scroll(list);
+    rerender(show(10));
+    expect(list.scrollTop).toBe(80);
+    list.scrollTop = 300;
+    fireEvent.scroll(list);
+    rerender(show(11));
+    expect(list.scrollTop).toBe(350);
+    rerender(show(11, false));
+    expect(screen.queryByRole("region", { name: "Work steps" })).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("region", { name: "Work steps" }).scrollTop).toBe(
+      0,
+    );
+  });
+
   it("keeps WorkLog summary and long unbroken user messages constrained against mobile horizontal overflow", () => {
     const workBlock: TranscriptBlock = {
       kind: "work_log",

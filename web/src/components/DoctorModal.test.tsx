@@ -8,12 +8,14 @@ import {
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { version as packageVersion } from "../../../package.json";
 import type { AgentInfo, PodiumSettings } from "../types";
 import { DoctorModal, hasDoctorWarnings } from "./DoctorModal";
 import { RemoteApprovalModal } from "./RemoteApprovalModal";
 
 afterEach(() => {
   cleanup();
+  document.head.querySelector('meta[name="podium-build"]')?.remove();
 });
 
 function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
@@ -64,6 +66,32 @@ function makeSettings(
 }
 
 describe("DoctorModal", () => {
+  it("shows the loaded Podium release and reloads separately from agent checks", () => {
+    const build = document.createElement("meta");
+    build.name = "podium-build";
+    build.content = "50c1f6ab";
+    document.head.append(build);
+    const refresh = vi.fn();
+    const reload = vi
+      .spyOn(window.location, "reload")
+      .mockImplementation(() => {});
+    render(
+      <DoctorModal
+        open
+        agents={[makeAgent({})]}
+        podiumSettings={null}
+        onClose={vi.fn()}
+        onRefresh={refresh}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(`v${packageVersion}`)).toBeTruthy();
+    expect(screen.getByText("Build 50c1f6ab")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reload Podium" }));
+    expect(reload).toHaveBeenCalledOnce();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
   it("renders only locally installed agents in canonical order with version, capped session counts, storage readability, and warnings", () => {
     const agyInstalled = makeAgent({
       id: "antigravity",

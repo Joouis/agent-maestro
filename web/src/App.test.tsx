@@ -163,6 +163,25 @@ async function renderLiveConversation({
   };
 }
 
+it("keeps an unsent reply when the user cancels Reload Podium", async () => {
+  await renderLiveConversation({ mode: "idle" });
+  const reload = vi
+    .spyOn(window.location, "reload")
+    .mockImplementation(() => {});
+  const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  vi.stubGlobal("confirm", confirm);
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  fireEvent.change(input, { target: { value: "draft" } });
+  fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
+  const action = await screen.findByRole("button", { name: "Reload Podium" });
+  fireEvent.click(action);
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(reload).not.toHaveBeenCalled();
+  expect(input).toHaveProperty("value", "draft");
+  fireEvent.click(action);
+  expect(reload).toHaveBeenCalledOnce();
+});
+
 it("retires the old transcript on primary replacement even with the same session id", async () => {
   const { emit, replace, stream } = await renderLiveConversation();
   act(() => emit({ type: "user_message", id: "p", text: "old primary" }));

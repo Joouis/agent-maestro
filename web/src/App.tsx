@@ -48,6 +48,8 @@ import {
   updateSessionConfig,
   upsertPushSubscription,
 } from "./api";
+// A resumed PWA must be able to open Reload Podium after an upgrade removes old chunks.
+import { DoctorModal } from "./components/DoctorModal";
 import { LoginScreen } from "./components/LoginScreen";
 import {
   NewChatPane,
@@ -135,9 +137,6 @@ import {
   writeStoredPushSubscriptionId,
 } from "./utils/notifications";
 
-const DoctorModal = lazy(() =>
-  import("./components/DoctorModal").then((m) => ({ default: m.DoctorModal })),
-);
 const EndpointsModal = lazy(() =>
   import("./components/EndpointsModal").then((m) => ({
     default: m.EndpointsModal,
@@ -3300,21 +3299,24 @@ export function App() {
       </div>
 
       {doctorModalOpen && (
-        <Suspense fallback={null}>
-          <DoctorModal
-            open={doctorModalOpen}
-            agents={agents}
-            endpoints={endpoints}
-            agentsByEndpoint={agentsByEndpoint}
-            podiumSettings={podiumSettings}
-            onClose={() => setDoctorModalOpen(false)}
-            onRefresh={handleRefreshEnvironment}
-            onOpenRemoteApprovalModal={() => {
-              setRemoteModalReturnFocusSelector("[data-doctor-trigger]");
-              setRemoteModalOpen(true);
-            }}
-          />
-        </Suspense>
+        <DoctorModal
+          open={doctorModalOpen}
+          confirmReload={
+            drafts.hasUnsavedWork() ||
+            isCreatingChat ||
+            pendingInteractions.length > 0
+          }
+          agents={agents}
+          endpoints={endpoints}
+          agentsByEndpoint={agentsByEndpoint}
+          podiumSettings={podiumSettings}
+          onClose={() => setDoctorModalOpen(false)}
+          onRefresh={handleRefreshEnvironment}
+          onOpenRemoteApprovalModal={() => {
+            setRemoteModalReturnFocusSelector("[data-doctor-trigger]");
+            setRemoteModalOpen(true);
+          }}
+        />
       )}
 
       {endpointsModalOpen && (

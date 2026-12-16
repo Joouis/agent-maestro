@@ -863,6 +863,28 @@ function WorkLogCard({
   }, [reveal]);
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
   const isOpen = userToggled ?? block.isActive;
+  const listRef = useRef<HTMLDivElement>(null);
+  const followSteps = useRef(true);
+  const [scrollable, setScrollable] = useState(false);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) {
+      followSteps.current = true;
+      return;
+    }
+    const sync = () => {
+      const end = Math.max(0, list.scrollHeight - list.clientHeight);
+      setScrollable(end > 0);
+      if (!end) followSteps.current = true;
+      if (block.isActive && followSteps.current) list.scrollTop = end;
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [isOpen, block.isActive, block.steps.length]);
 
   const summary = summarizeWorkLog(block.steps);
   const hasErrors = block.steps.some(
@@ -885,72 +907,85 @@ function WorkLogCard({
       data-reading-group=""
       className="overflow-hidden rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/45"
     >
-      <button
-        type="button"
-        onClick={() => setUserToggled(!isOpen)}
-        aria-expanded={isOpen}
-        className="flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left text-xs transition hover:bg-slate-100/90 dark:hover:bg-slate-800/50"
-      >
-        {isOpen ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
-        )}
+      <div className="flex max-h-[min(66dvh,max(6rem,100cqh_-_var(--dock-space,0px)))] flex-col">
+        <button
+          type="button"
+          onClick={() => setUserToggled(!isOpen)}
+          aria-expanded={isOpen}
+          className="flex w-full min-w-0 shrink-0 items-center gap-2 rounded-xl px-3 py-2 text-left text-xs transition hover:bg-slate-100/90 dark:hover:bg-slate-800/50"
+        >
+          {isOpen ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
+          )}
 
-        {running ? (
-          <span
-            role="img"
-            aria-label="Working"
-            title="Working"
-            className="mx-[3px] size-2 shrink-0 motion-safe:animate-podium-breathe rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
-          />
-        ) : block.isActive ? null : hasErrors ? (
-          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-        ) : (
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
-        )}
+          {running ? (
+            <span
+              role="img"
+              aria-label="Working"
+              title="Working"
+              className="mx-[3px] size-2 shrink-0 motion-safe:animate-podium-breathe rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
+            />
+          ) : block.isActive ? null : hasErrors ? (
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+          ) : (
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
+          )}
 
-        <span className="min-w-0 truncate font-medium text-slate-700 sm:max-w-[65%] sm:shrink-0 dark:text-slate-200">
-          {!block.isActive && "Worked · "}
-          {summary}
-        </span>
-
-        {!isOpen && latestPreview && (
-          <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-slate-400 sm:inline">
-            — {latestPreview}
+          <span className="min-w-0 truncate font-medium text-slate-700 sm:max-w-[65%] sm:shrink-0 dark:text-slate-200">
+            {!block.isActive && "Worked · "}
+            {summary}
           </span>
-        )}
-      </button>
 
-      {isOpen && (
-        <div className="space-y-1.5 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800">
-          {block.steps.map((step) => {
-            if (step.kind === "tool") {
+          {!isOpen && latestPreview && (
+            <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-slate-400 sm:inline">
+              — {latestPreview}
+            </span>
+          )}
+        </button>
+
+        {isOpen && (
+          <div
+            ref={listRef}
+            data-work-steps=""
+            role="region"
+            aria-label="Work steps"
+            tabIndex={scrollable ? 0 : undefined}
+            onScroll={({ currentTarget: list }) => {
+              followSteps.current =
+                list.scrollHeight - list.clientHeight - list.scrollTop <= 2;
+            }}
+            className="min-h-0 space-y-1.5 overflow-y-auto border-t border-slate-200/80 px-2.5 py-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-500 dark:border-slate-800"
+          >
+            {block.steps.map((step) => {
+              if (step.kind === "tool") {
+                return (
+                  <ToolStepRow
+                    key={`tool-${step.callId}-${step.seq}`}
+                    step={step}
+                    reveal={step.seq === reveal?.seq ? reveal : undefined}
+                  />
+                );
+              }
+              if (step.kind === "thinking") {
+                return (
+                  <ThinkingStepRow
+                    key={`think-${step.id}-${step.seq}`}
+                    step={step}
+                  />
+                );
+              }
               return (
-                <ToolStepRow
-                  key={`tool-${step.callId}-${step.seq}`}
+                <CommentaryStepRow
+                  key={`note-${step.id}-${step.seq}`}
                   step={step}
-                  reveal={step.seq === reveal?.seq ? reveal : undefined}
                 />
               );
-            }
-            if (step.kind === "thinking") {
-              return (
-                <ThinkingStepRow
-                  key={`think-${step.id}-${step.seq}`}
-                  step={step}
-                />
-              );
-            }
-            return (
-              <CommentaryStepRow
-                key={`note-${step.id}-${step.seq}`}
-                step={step}
-              />
-            );
-          })}
-        </div>
-      )}
+            })}
+          </div>
+        )}
+      </div>
       {footer}
     </div>
   );

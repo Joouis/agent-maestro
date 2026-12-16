@@ -48,6 +48,25 @@
     scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
   }
 
+  [data-work-steps] {
+    scrollbar-width: none;
+  }
+
+  [data-work-steps]::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Keep the gutter stable on platforms with classic scrollbars. */
+  .podium-transcript:not([data-scrolling]) {
+    scrollbar-color: transparent transparent;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .podium-transcript:not([data-scrolling]) {
+      transition: scrollbar-color 150ms ease-out;
+    }
+  }
+
   html,
   body,
   #root {

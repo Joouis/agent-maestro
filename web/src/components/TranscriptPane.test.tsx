@@ -634,6 +634,24 @@ describe("Transcript reading position", () => {
     ).toBeNull();
   });
 
+  it("shows the scrollbar during manual movement and hides it after the last scroll", () => {
+    vi.useFakeTimers();
+    const page = fixture().open();
+    page.load(10, true);
+    fireEvent.scroll(page.view);
+    expect(page.view.hasAttribute("data-scrolling")).toBe(false);
+
+    page.scroll(480);
+    expect(page.view.hasAttribute("data-scrolling")).toBe(true);
+    vi.advanceTimersByTime(400);
+    page.scroll(570);
+    vi.advanceTimersByTime(400);
+    expect(page.view.hasAttribute("data-scrolling")).toBe(true);
+    vi.advanceTimersByTime(250);
+    expect(page.view.hasAttribute("data-scrolling")).toBe(false);
+    expect(page.view.scrollTop).toBe(570);
+  });
+
   it("requests an older page only on upward movement near the top and anchors the prepend", () => {
     const load = vi.fn(async () => {});
     const { open, positions } = fixture({ state: "ready", load });
@@ -843,6 +861,34 @@ describe("Transcript reading position", () => {
       { seq: 7, ts, type: "user_message", id: "more", text: "more" },
     ]);
     expect(a.view.scrollTop).toBe(280);
+  });
+
+  it("anchors the transcript to the card when its steps scroll independently", () => {
+    const { open, positions } = fixture();
+    const page = open();
+    const steps = Array.from({ length: 12 }, (_, seq): UnifiedEvent => ({
+      seq: seq + 1,
+      ts: "2026-12-15T00:00:00Z",
+      type: "tool_call",
+      callId: "read" + seq,
+      name: "Read",
+      kind: "file_read",
+      status: "running",
+    }));
+    page.show(steps);
+    const list = screen.getByRole("region", { name: "Work steps" });
+    Object.defineProperties(list, {
+      clientHeight: { value: 180 },
+      scrollHeight: { value: 540 },
+    });
+    page.grow(400);
+    page.scroll(85);
+    expect(positions.get("codex:s1")?.groupHeader).toBe(true);
+    list.scrollTop = 150;
+    fireEvent.scroll(list);
+    page.show([...steps]);
+    expect(page.view.scrollTop).toBe(85);
+    expect(list.scrollTop).toBe(150);
   });
 
   it("anchors a later tool when output grows above it in the same log", () => {

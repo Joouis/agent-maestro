@@ -1,5 +1,6 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { createHash } from "node:crypto";
 import { defineConfig } from "vite";
 
 const proxyTarget =
@@ -7,7 +8,22 @@ const proxyTarget =
 
 export default defineConfig({
   base: "/podium/",
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: "podium-build-id",
+      apply: "build",
+      // The emitted HTML includes the hashed JS and CSS paths, even for builds with the same version.
+      transformIndexHtml(html) {
+        const content = createHash("sha256")
+          .update(html)
+          .digest("hex")
+          .slice(0, 8);
+        return [{ tag: "meta", attrs: { name: "podium-build", content } }];
+      },
+    },
+  ],
   server: {
     port: 5173,
     proxy: {

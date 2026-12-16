@@ -45,6 +45,9 @@ export class ReplyDrafts {
     if (primary) this.primary = primary;
   }
   private entries = new Map<string, ReplyDraft>();
+  hasUnsavedWork(): boolean {
+    return this.entries.size > 0;
+  }
   private listeners = new Set<() => void>();
   private marked = new Set<string>();
   subscribe = (listener: () => void) => {

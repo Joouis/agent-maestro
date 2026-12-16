@@ -387,6 +387,8 @@ All `/api/v1/notifications/*` routes enforce `createAdminAuthMiddleware`, synchr
 
 ## 8. PWA Shell, Canonical Scope, Service Worker, Icons, & CSP
 
+Environment Doctor shows the version and build of the loaded Podium UI across all machine tabs. Keep it in the initial bundle so it still opens if an upgrade removes the old chunks. **Reload Podium** reloads the current URL on request. Warn about unsent work before reloading. Resuming the app and rechecking agents never reload the page automatically.
+
 ### 8.1 Unified Scope (`/podium`) & Credentialed Manifest
 
 - Keep `/podium` returning `200` (preserving `GET /` → `302 /podium` and all existing route tests) with unified manifest and Service Worker scope `/podium`:

@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  type CSSProperties,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -816,8 +817,8 @@ export function TranscriptPane({
           key={session.id}
           ref={scrollRef}
           onScroll={onScroll}
-          style={{ overflowAnchor: "none" }}
-          className="flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
+          style={{ overflowAnchor: "none", containerType: "size" }}
+          className="podium-transcript flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
         >
           {earlierTurns && (
             <div className="mb-3 flex justify-center">
@@ -840,8 +841,10 @@ export function TranscriptPane({
           )}
           <div
             ref={contentRef}
-            className="mx-auto max-w-3xl space-y-5"
-            style={{ paddingBottom: `${bottomDockHeight + 24}px` }}
+            className="mx-auto max-w-3xl space-y-5 pb-[var(--dock-space)]"
+            style={
+              { "--dock-space": `${bottomDockHeight + 24}px` } as CSSProperties
+            }
           >
             {showOptimisticUserBubble && optimisticUserText && (
               <div
