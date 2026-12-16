@@ -187,6 +187,8 @@ export class ProxyServer {
   private app: OpenAPIHono;
   private context: vscode.ExtensionContext;
   private isRunning = false;
+  private readonly podiumStatusChanged = new vscode.EventEmitter<void>();
+  readonly onDidChangePodiumStatus = this.podiumStatusChanged.event;
   private port: number;
   private server?: ServerType;
   private portMonitorInterval?: NodeJS.Timeout;
@@ -1388,6 +1390,7 @@ export class ProxyServer {
           await boundPromise;
           this.server = server;
           this.isRunning = true;
+          this.podiumStatusChanged.fire();
           void this.notificationManager.start(this.sessionHub).catch((err) => {
             logger.warn(
               "Failed to initialize Podium notification manager:",
@@ -1467,6 +1470,7 @@ export class ProxyServer {
       const server = this.server;
       this.server = undefined;
       this.isRunning = false;
+      this.podiumStatusChanged.fire();
       if (server) {
         // Close idle keep-alive sockets immediately; if open streams do not
         // close within a short grace window, force-close remaining sockets so
@@ -1601,6 +1605,10 @@ export class ProxyServer {
       (kind) => !sameKeyState(prev[kind], next[kind]),
     );
     this.apiKeys = next;
+    // SecretStorage can notify listeners before the asynchronous refresh finishes.
+    if (prev.admin.status !== next.admin.status) {
+      this.podiumStatusChanged.fire();
+    }
     if (changed.length === 0) {
       return;
     }

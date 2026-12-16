@@ -152,7 +152,7 @@ The configurator warns about a workspace-root `.env` that can override user sett
 
 On the computer running AM, open `http://127.0.0.1:23333/podium` to watch, start and continue local Codex, Claude Code, GitHub Copilot and Antigravity sessions. Each agent can keep its existing model provider.
 
-**On a phone or another computer**, run **Agent Maestro: Set Admin API Key** on the host, [forward the port](#remote-access) and open `/podium` at the forwarded address. Sign in to AM even on a private tunnel. Podium uses an `HttpOnly` session cookie after sign-in.
+**On a phone**, run **Agent Maestro: Open Podium on Your Phone** in the local VS Code window serving AM. The [setup guide](#remote-access) walks you through setting an Admin API Key, forwarding the port and scanning a QR code. On another computer you can open the same address directly. Sign in to AM even on a private tunnel. Podium uses an `HttpOnly` session cookie after sign-in.
 
 [Find sessions](#find-a-session) · [Start a chat](#start-or-fork-a-chat) · [Reply and approve](#reply-to-an-open-session) · [Review history](#review-a-conversation) · [Connect machines](#connect-another-machine) · [Install and update](#install-podium-and-enable-notifications)
 
@@ -287,7 +287,14 @@ AM listens on all interfaces. Set an Admin API Key on each remote host. Remote m
 
 AM checks the connection address, Host and forwarding information to identify direct loopback traffic. Requests carrying an Origin must also be same-origin to qualify. A browser app on another port requires credentials even if its origin is on the CORS allowlist. Transparent TCP forwarding (including SSH local port forwarding) can make remote clients indistinguishable from local processes. Set **both** keys before using it. An Admin key alone leaves local inference open.
 
-To reach AM from another machine with VS Code port forwarding, forward port `23333` and keep the Ports-panel protocol at **HTTP**: AM serves plain HTTP and the tunnel supplies HTTPS. A private tunnel adds its own login before AM sign-in. A public tunnel lets anyone reach the login page. For LAN browser access, also configure the exact origin described below.
+Select **Set up phone** in the server startup notification or run **Agent Maestro: Open Podium on Your Phone** in the local VS Code window serving AM. The guide opens only on request. Opening it leaves port visibility and sign-in unchanged.
+
+1. Set an Admin API Key if prompted. Save it before copying an address.
+2. Choose **Forward a Port** and enter the port shown in the guide (default `23333`). If the port is already forwarded, reuse that row. Keep visibility **Private** and the protocol **HTTP**. AM serves plain HTTP and the tunnel supplies HTTPS. A public tunnel lets anyone reach the login page.
+3. In **Ports**, click the phone icon on the AM row while the guide is open, or right-click the row and choose **Show Podium QR Code**. If the action is unavailable, copy that row's **Forwarded Address** and choose **Paste address** in the guide.
+4. Scan the code. For a private tunnel, sign in with the same GitHub account as VS Code, then enter the AM Admin API Key. The QR is generated locally and contains only the HTTPS Dev Tunnel address and `/podium`.
+
+If the address changes, select the port again. Closing the guide does not stop forwarding. Use **Stop Forwarding** in **Ports** to disconnect the tunnel. For LAN browser access, configure the exact origin described below.
 
 ### Browser Origins
 
@@ -309,6 +316,7 @@ The default HTTP origin is `http://127.0.0.1:23333`. Inspect the running instanc
 Use these Command Palette actions to manage the extension:
 
 - **Agent Maestro: Start API Server**, **Stop API Server**, **Restart API Server**, **Get API Server Status**.
+- **Agent Maestro: Open Podium on Your Phone** to [set up port forwarding and display a QR code](#remote-access).
 - **Agent Maestro: Set LLM API Key** and **Set Admin API Key** to configure server authentication; see [Access and Authentication](#access-and-authentication).
 - **Agent Maestro: Regenerate Podium Node ID** to rotate this machine's Podium peer identity (useful after cloning a VM or VS Code profile).
 - **Agent Maestro: Set Exa API Key** to configure or clear an optional search-provider key.

@@ -4,6 +4,7 @@ import { ProxyServer } from "../server/ProxyServer";
 import { ANOTHER_INSTANCE_RUNNING_MESSAGE } from "../utils/constant";
 import { logger } from "../utils/logger";
 import { createCommandHandler } from "./commandHandler";
+import { guideCommands } from "./podiumPhoneGuide";
 
 export function registerProxyCommands(
   proxy: ProxyServer,
@@ -21,9 +22,18 @@ export function registerProxyCommands(
         const result = await proxy.start();
 
         if (result.started) {
-          vscode.window.showInformationMessage(
-            `Agent Maestro proxy server started successfully. View API documentation at ${proxy.getOpenApiUrl()}`,
-          );
+          const setup = "Set up phone";
+          // Activation must not wait for the startup notification to be dismissed.
+          void vscode.window
+            .showInformationMessage(
+              `Agent Maestro proxy server started successfully. View API documentation at ${proxy.getOpenApiUrl()}`,
+              ...(vscode.env.remoteName ? [] : [setup]),
+            )
+            .then((choice) => {
+              if (choice === setup) {
+                void vscode.commands.executeCommand(guideCommands.open);
+              }
+            });
         } else {
           // Don't show error message for "another instance running" case
           if (result.reason === ANOTHER_INSTANCE_RUNNING_MESSAGE) {

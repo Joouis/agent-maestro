@@ -37,6 +37,8 @@ suite("Extension Test Suite", () => {
         "agent-maestro.stopProxyServer",
         "agent-maestro.restartProxyServer",
         "agent-maestro.getProxyServerStatus",
+        "agent-maestro.openPodiumOnPhone",
+        "agent-maestro.showPodiumQr",
       ];
 
       for (const cmd of proxyCommands) {
