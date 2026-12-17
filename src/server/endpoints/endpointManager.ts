@@ -376,6 +376,7 @@ export function federateSession(
 }
 
 export class EndpointManager {
+  private multiEndpoint = false;
   private readonly context: vscode.ExtensionContext;
   private readonly getAuthRequired: () => boolean;
   private readonly platform: NodeJS.Platform;
@@ -403,7 +404,11 @@ export class EndpointManager {
   private totalActiveSessionStreams = 0;
   private stopEpoch = 0;
   private idleGraceTimer?: NodeJS.Timeout;
-  private stopped = false;
+  private discovery = new AbortController();
+
+  get stopped(): boolean {
+    return this.discovery.signal.aborted;
+  }
 
   constructor(options: EndpointManagerOptions) {
     this.context = options.context;
@@ -439,7 +444,11 @@ export class EndpointManager {
       this.now,
     );
     this.nodeId = this.loadOrCreateNodeId();
-    this.loadPersistedEndpoints();
+  }
+
+  /** Only the current port owner can opt into managing other hosts. */
+  get multiEndpointEnabled(): boolean {
+    return this.multiEndpoint && !this.stopped;
   }
 
   private loadOrCreateNodeId(): string {
@@ -570,6 +579,15 @@ export class EndpointManager {
    * `MAX_ENDPOINTS` or uniqueness checks, or resurrect deleted endpoints.
    */
   private withMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (!this.multiEndpointEnabled) {
+      return Promise.reject(
+        new EndpointOperationError(
+          503,
+          "endpoints_unavailable",
+          "Endpoint management is unavailable on this host.",
+        ),
+      );
+    }
     const run = this.mutationQueue.then(fn, fn);
     this.mutationQueue = run.then(
       () => undefined,
@@ -630,8 +648,8 @@ export class EndpointManager {
     listener: EndpointEventListener,
     options?: { immediateStopWhenIdle?: boolean },
   ): () => void {
-    if (this.stopped) {
-      this.stopped = false;
+    if (!this.multiEndpointEnabled) {
+      return () => {};
     }
     if (this.idleGraceTimer) {
       clearTimeout(this.idleGraceTimer);
@@ -685,8 +703,8 @@ export class EndpointManager {
    * Aborts all upstream SSE streams, reconnect timers, and active proxied
    * session streams without erasing persisted endpoints (safe for `ProxyServer.restart()`).
    */
-  stop(): void {
-    this.stopped = true;
+  stop(): Promise<void> {
+    this.discovery.abort();
     this.stopEpoch++;
     this.tunnels.stop();
     if (this.idleGraceTimer) {
@@ -704,11 +722,22 @@ export class EndpointManager {
     this.activeSessionStreamControllers.clear();
     this.totalActiveSessionStreams = 0;
     this.federatedListeners.clear();
+    // The queue settles even on failure. Each caller still gets its own result or error.
+    return this.mutationQueue;
   }
 
-  /** Re-enables manager after `ProxyServer.restart()`. */
-  resume(): void {
-    this.stopped = false;
+  // A waiting window may have been open while another owner changed the setting or paired peers.
+  resume(multiEndpoint: boolean): void {
+    this.discovery = new AbortController();
+    this.multiEndpoint = multiEndpoint;
+    this.endpoints.clear();
+    this.secretCache.clear();
+    for (const origin of this.tunnels.origins()) {
+      this.tunnels.remove(origin);
+    }
+    if (multiEndpoint) {
+      this.loadPersistedEndpoints();
+    }
   }
 
   matchesPinOwner(id: string, nodeId?: string): boolean {
@@ -1194,6 +1223,13 @@ export class EndpointManager {
       );
     }
 
+    if (options?.signal?.aborted) {
+      throw new EndpointOperationError(
+        503,
+        "endpoints_unavailable",
+        "Endpoint discovery stopped.",
+      );
+    }
     const gatewayError = tunnelProblem(healthRes!, true);
     if (gatewayError) {
       if (
@@ -1554,7 +1590,9 @@ export class EndpointManager {
 
     try {
       const apiKey = input.apiKey?.trim() || undefined;
-      const { node, latencyMs } = await this.runHandshake(normalized, apiKey);
+      const { node, latencyMs } = await this.runHandshake(normalized, apiKey, {
+        signal: this.discovery.signal,
+      });
       if (node.nodeId === this.nodeId) {
         return {
           ok: false,
@@ -1634,7 +1672,9 @@ export class EndpointManager {
 
     const normalized = normalizeAndValidateEndpointUrl(snapshotRecord.baseUrl);
     try {
-      const { node, latencyMs } = await this.runHandshake(normalized, apiKey);
+      const { node, latencyMs } = await this.runHandshake(normalized, apiKey, {
+        signal: this.discovery.signal,
+      });
       if (node.nodeId === this.nodeId) {
         if (isStillCurrent() && state.record.enabled) {
           this.setEndpointStatus(state, "node_mismatch", {
@@ -2594,6 +2634,9 @@ export class EndpointManager {
       rejected?: TunnelTicket;
     },
   ): Promise<T> {
+    // Background reads have no browser abort signal. Tie them to this server lifetime.
+    const signal =
+      input.signal ?? (input.isMutation ? undefined : this.discovery.signal);
     const gen = state.generation;
     const { normalized, apiKey, authRequired, ticket } =
       await this.ensureVerifiedPeer(state, {
@@ -2601,7 +2644,7 @@ export class EndpointManager {
           input.forceVerify || input.requireAdmin || !!input.rejected,
         rejected: input.rejected,
         noRenew: !!input.rejected,
-        signal: input.signal,
+        signal,
       });
     if (input.requireAdmin && (!apiKey || !authRequired)) {
       throw new EndpointOperationError(
@@ -2624,7 +2667,7 @@ export class EndpointManager {
             input.timeoutMs ??
             (input.isMutation ? this.mutationTimeoutMs : this.jsonTimeoutMs),
           maxBodyBytes: input.maxBodyBytes ?? DEFAULT_JSON_MAX_BYTES,
-          signal: input.signal,
+          signal,
         },
         this.transportOptions,
       );
@@ -2659,12 +2702,12 @@ export class EndpointManager {
     }
 
     if (res.status < 200 || res.status >= 300 || tunnelProblem(res)) {
-      const rejected = await this.rejectedTicket(res, ticket, input.signal);
+      const rejected = await this.rejectedTicket(res, ticket, signal);
       if (
         gen !== state.generation ||
         this.endpoints.get(state.record.id) !== state ||
         this.stopped ||
-        input.signal?.aborted
+        signal?.aborted
       ) {
         throw new EndpointOperationError(
           409,

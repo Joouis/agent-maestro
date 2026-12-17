@@ -89,7 +89,7 @@ The [interaction tray](../../web/src/components/InteractionTray.tsx) targets the
 
 - [Turn attribution](../../web/src/components/turnChanges.ts) correlates calls and results by call ID. A late result belongs to its original call even after a later prompt. Prefer native turn IDs and use positional inference only when unambiguous. Exclude failed or incomplete evidence from confirmed edits.
 - Group exact recorded paths within a turn. Keep the ordered edit links for repeated changes and show both paths for a rename. Show counts only for one unambiguous edit with reliable statistics. Adding successive patches together would overcount overwritten lines.
-- A jump reveals the corresponding tool detail. It requires no current file access. [Local resource preview](../v3-requirements.md#follow-ups-without-a-scheduled-priority) remains a separate proposal.
+- A jump reveals the corresponding tool detail. It requires no current file access. The [local resource preview plan](roadmap.md#local-resource-preview-p1) covers opening current files from a conversation.
 
 ### Diffs and diagrams
 

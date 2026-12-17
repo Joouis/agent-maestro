@@ -2,7 +2,11 @@
 
 The **primary** is the Agent Maestro instance serving the browser. A **peer** is an AM instance paired with that primary. The **owner** is the machine on which the selected agent runs. These roles depend on where the user opened Podium. A host can serve its own users while supplying local sessions to another primary.
 
-See [Connect another machine](../../README.md#connect-another-machine) for setup. The [endpoint manager](../../src/server/endpoints/endpointManager.ts) implements discovery, registration, forwarding, event sharing and recovery.
+See [Connect another machine](../../README.md#connect-another-machine) for setup. The [endpoint manager](../../src/server/endpoints/endpointManager.ts) implements discovery, registration, forwarding, event sharing and recovery. The [roadmap](roadmap.md#multiple-endpoints) covers mixed-version support and mobile QR scanning.
+
+The primary reads `agent-maestro.experimental.multiEndpoint` when it takes ownership of the server port, including after another VS Code window closes. With the default setting off, it serves its own sessions and node identity, pauses outgoing connections, and hides endpoint management and private pairing commands. Saved pairings return when re-enabled. A peer can still serve authenticated requests with the setting off. Reload the VS Code window and refresh Podium after changing it.
+
+During a server restart, AM stops accepting changes to pairings and finishes any changes already in progress before releasing the port. The next owner reads the saved list only if the setting is enabled. In single-host mode, opening a saved link to a remote session returns the browser to the local session list.
 
 ## Routing and identity
 

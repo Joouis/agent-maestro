@@ -105,6 +105,15 @@
           "default": "",
           "description": "Optional override for the Antigravity CLI data directory (defaults to ~/.gemini/antigravity-cli).",
           "scope": "application"
+        },
+        "agent-maestro.experimental.multiEndpoint": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "tags": [
+            "experimental"
+          ],
+          "description": "Manage other Agent Maestro hosts from this Podium. Enable only on the managing computer. Reload the VS Code window and refresh Podium after changing this setting."
         }
       }
     },
@@ -223,6 +232,14 @@
     ],
     "menus": {
       "commandPalette": [
+        {
+          "command": "agent-maestro.connectPrivateDevTunnel",
+          "when": "config.agent-maestro.experimental.multiEndpoint"
+        },
+        {
+          "command": "agent-maestro.disconnectPrivateDevTunnel",
+          "when": "config.agent-maestro.experimental.multiEndpoint"
+        },
         {
           "command": "agent-maestro.showPodiumQr",
           "when": "false"

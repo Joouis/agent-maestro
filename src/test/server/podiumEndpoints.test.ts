@@ -45,7 +45,10 @@ import {
   isLoopbackHostname,
   normalizeAndValidateEndpointUrl,
 } from "../../server/endpoints/urlSafety";
-import { ENDPOINT_API_KEY_SECRET_PREFIX } from "../../utils/constant";
+import {
+  ENDPOINT_API_KEY_SECRET_PREFIX,
+  PODIUM_ENDPOINTS_STATE_KEY,
+} from "../../utils/constant";
 
 const PEER_B_KEY = "peer-b-admin-key-secret-0123456789";
 const PRIMARY_KEY = "primary-admin-key-secret-9876543210";
@@ -335,6 +338,147 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       protocolVersion: 1,
       authRequired: true,
     };
+    test("a single-host restart waits for an admitted pairing before reloading the peer list", async function () {
+      this.timeout(10000);
+      const fake = createFakeContext("11111111-1111-4111-8111-111111111111");
+      const existing = {
+        id: "peer1234",
+        name: "Saved",
+        baseUrl: "https://saved.example.com",
+        enabled: false,
+        hasApiKey: true,
+      };
+      fake.globalStore.set(PODIUM_ENDPOINTS_STATE_KEY, [existing]);
+      let enabled = true;
+      const port = await findFreePort();
+      const proxy = new ProxyServer(port, fake.context, {
+        hostname: "127.0.0.1",
+        getMultiEndpoint: () => enabled,
+      });
+      const manager = proxy.getEndpointManager();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let inFlight = false;
+      const json = mock.method(
+        transport,
+        "safePeerJsonRequest",
+        async (input: transport.PeerJsonRequestInput) => {
+          inFlight = true;
+          await gate;
+          return {
+            target: normalizeAndValidateEndpointUrl(input.baseUrl),
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify(
+              input.path === "/health" ? { name: "Agent Maestro" } : node,
+            ),
+          };
+        },
+      );
+      try {
+        assert.ok((await proxy.start()).started);
+        const add = manager.createEndpoint({
+          name: "Added",
+          baseUrl: origin,
+          apiKey: PEER_B_KEY,
+        });
+        await waitForCondition(() => inFlight);
+        enabled = false;
+        const restart = proxy.restart();
+        const denied = assert.rejects(
+          manager.deleteEndpoint(existing.id),
+          /unavailable/,
+        );
+        // The owner must retain the port without reporting a permanent opt-out to active tabs.
+        const draining = await fetch(
+          "http://127.0.0.1:" + port + "/api/v1/endpoints",
+          { headers: { Connection: "close" } },
+        );
+        assert.strictEqual(draining.status, 503);
+        await draining.text();
+        release();
+        const [created, result] = await Promise.all([add, restart, denied]);
+        assert.ok(result.started);
+        const persisted = fake.globalStore.get(PODIUM_ENDPOINTS_STATE_KEY) as {
+          id: string;
+        }[];
+        assert.deepStrictEqual(
+          persisted.map((peer) => peer.id).sort(),
+          [existing.id, created.id].sort(),
+        );
+        assert.deepStrictEqual(manager.listPublicEndpoints(), []);
+        enabled = true;
+        assert.ok((await proxy.restart()).started);
+        assert.deepStrictEqual(
+          manager
+            .listPublicEndpoints()
+            .map((p) => p.id)
+            .sort(),
+          [existing.id, created.id].sort(),
+        );
+      } finally {
+        release();
+        await proxy.stop();
+        json.mock.restore();
+      }
+    });
+
+    test("an old discovery probe stops after opt-out even if its health response arrives late", async () => {
+      const fake = createFakeContext("11111111-1111-4111-8111-111111111111");
+      fake.globalStore.set(PODIUM_ENDPOINTS_STATE_KEY, [
+        {
+          id: "peer1234",
+          name: "Remote",
+          baseUrl: "http://127.0.0.1:33487",
+          enabled: true,
+        },
+      ]);
+      const manager = new EndpointManager({
+        context: fake.context,
+        getAuthRequired: () => true,
+      });
+      manager.resume(true);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const paths: string[] = [];
+      let signal: AbortSignal | undefined;
+      const json = mock.method(
+        transport,
+        "safePeerJsonRequest",
+        async (input: transport.PeerJsonRequestInput) => {
+          paths.push(input.path);
+          signal = input.signal;
+          await gate;
+          return {
+            target: normalizeAndValidateEndpointUrl(input.baseUrl),
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify(
+              input.path === "/health" ? { name: "Agent Maestro" } : node,
+            ),
+          };
+        },
+      );
+      try {
+        const refresh = manager.listAllRemoteSessionsNonBlocking();
+        await waitForCondition(() => paths.length > 0);
+        await manager.stop();
+        manager.resume(false);
+        release();
+        await refresh;
+        assert.deepStrictEqual(paths, ["/health"]);
+        assert.strictEqual(signal?.aborted, true);
+      } finally {
+        release();
+        await manager.stop();
+        json.mock.restore();
+      }
+    });
+
     test("recognizes only the forwarded origin or its Podium link, and separates sign-in from HTML and AM errors", () => {
       assert.deepStrictEqual(devTunnelAddress(origin + "/podium/"), {
         origin,
@@ -532,6 +676,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           },
         },
       });
+      manager.resume(true);
       const queries: transport.PeerJsonRequestInput[] = [];
       const streams: transport.PeerSseRequestInput[] = [];
       const json = mock.method(
@@ -758,6 +903,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         upstreamIdleGraceMs: 0,
         reconnectBackoffBaseMs: 200,
       });
+      manager.resume(true);
       server = http.createServer((req, res) => {
         if (req.url?.startsWith("/api/v1/events")) {
           streams++;
@@ -1196,6 +1342,158 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       await fs.rm(webDir, { recursive: true, force: true });
     });
 
+    test("single-host Podium keeps its identity, skips saved peers, and preserves them for re-enabling", async () => {
+      const fake = createFakeContext("11111111-1111-4111-8111-111111111111");
+      const saved = [
+        {
+          id: "peer1234",
+          name: "Remote",
+          baseUrl: "https://peer.example.com",
+          enabled: true,
+          hasApiKey: true,
+        },
+      ];
+      fake.globalStore.set(PODIUM_ENDPOINTS_STATE_KEY, saved);
+      const proxy = new ProxyServer(33478, fake.context, {
+        webDistDir: webDir,
+        sessionHub: new SessionHub([]),
+      });
+      proxy.setAdminApiKey(PRIMARY_KEY);
+      const app = (proxy as unknown as { app: OpenAPIHono }).app;
+      const request = (route: string, body?: object) =>
+        app.request("http://127.0.0.1:33478/api/v1/" + route, {
+          headers: {
+            Host: "127.0.0.1:33478",
+            Authorization: "Bearer " + PRIMARY_KEY,
+            "Content-Type": "application/json",
+          },
+          ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+        });
+      try {
+        const node = await request("podium/node");
+        assert.strictEqual(node.status, 200);
+        const identity = await node.json();
+        assert.deepStrictEqual(await (await request("endpoints")).json(), {
+          local: identity,
+          endpoints: [],
+          federationAllowed: false,
+          federationReason: "disabled",
+        });
+        assert.deepStrictEqual(await (await request("sessions")).json(), []);
+        const manager = proxy.getEndpointManager();
+        assert.deepStrictEqual(manager.listPublicEndpoints(), []);
+        const events: string[] = [];
+        const off = manager.subscribeFederatedEvents((frame) =>
+          events.push(frame.event),
+        );
+        assert.strictEqual(manager.federatedClientCount, 0);
+        assert.strictEqual(manager.activeUpstreamSseCount, 0);
+        assert.deepStrictEqual(events, []);
+        off();
+        await assert.rejects(
+          manager.setPrivateTunnel("https://lab-33486.usw2.devtunnels.ms"),
+          (error: unknown) =>
+            error instanceof Error &&
+            "code" in error &&
+            error.code === "endpoints_unavailable",
+        );
+        for (const route of ["endpoints", "endpoints/test"]) {
+          const res = await request(route, {
+            name: "Peer",
+            baseUrl: saved[0].baseUrl,
+            apiKey: PEER_B_KEY,
+          });
+          assert.strictEqual(res.status, 503);
+          assert.strictEqual(
+            ((await res.json()) as { code: string }).code,
+            "endpoints_unavailable",
+          );
+        }
+      } finally {
+        await proxy.stop();
+      }
+      assert.deepStrictEqual(
+        fake.globalStore.get(PODIUM_ENDPOINTS_STATE_KEY),
+        saved,
+      );
+      const enabled = new EndpointManager({
+        context: fake.context,
+        getAuthRequired: () => true,
+      });
+      try {
+        enabled.resume(true);
+        assert.deepStrictEqual(
+          enabled.listPublicEndpoints().map((e) => e.id),
+          [saved[0].id],
+        );
+      } finally {
+        enabled.stop();
+      }
+    });
+
+    test("a waiting window reads the latest multi-endpoint setting and saved peers on port handoff", async function () {
+      this.timeout(10000);
+      const port = await findFreePort();
+      const fake = createFakeContext("11111111-1111-4111-8111-111111111111");
+      let enabled = false;
+      const options = {
+        hostname: "127.0.0.1",
+        webDistDir: webDir,
+        getMultiEndpoint: () => enabled,
+      };
+      const owner = new ProxyServer(port, fake.context, options);
+      const waiting = new ProxyServer(port, fake.context, options);
+      const saved = [
+        {
+          id: "peer1234",
+          name: "Remote",
+          baseUrl: "https://peer.example.com",
+          enabled: false,
+          hasApiKey: true,
+        },
+      ];
+      const list = async () => {
+        const res = await fetch(
+          "http://127.0.0.1:" + port + "/api/v1/endpoints",
+          { headers: { Connection: "close" } },
+        );
+        assert.strictEqual(res.status, 200);
+        return (await res.json()) as {
+          federationAllowed: boolean;
+          endpoints: { id: string }[];
+        };
+      };
+      try {
+        assert.ok((await owner.start()).started);
+        assert.strictEqual((await waiting.start()).started, false);
+        enabled = true;
+        fake.globalStore.set(PODIUM_ENDPOINTS_STATE_KEY, saved);
+        assert.strictEqual((await list()).federationAllowed, false);
+        await owner.stop();
+        assert.ok((await waiting.start()).started);
+        assert.strictEqual((await list()).federationAllowed, true);
+        assert.deepStrictEqual(
+          (await list()).endpoints.map((ep) => ep.id),
+          [saved[0].id],
+        );
+        enabled = false;
+        await waiting.stop();
+        assert.ok((await waiting.start()).started);
+        assert.strictEqual((await list()).federationAllowed, false);
+        assert.deepStrictEqual(
+          waiting.getEndpointManager().listPublicEndpoints(),
+          [],
+        );
+        assert.deepStrictEqual(
+          fake.globalStore.get(PODIUM_ENDPOINTS_STATE_KEY),
+          saved,
+        );
+      } finally {
+        await waiting.stop();
+        await owner.stop();
+      }
+    });
+
     test("non-loopback Host accepts valid non-browser Admin Bearer, returns 401 on wrong key, and rejects X-Forwarded-Host/Origin/Cookie/Sec-Fetch/keyless", async () => {
       const fake = createFakeContext("node-origin-test");
       const proxy = new ProxyServer(23333, fake.context, {
@@ -1417,6 +1715,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           webDistDir: tmpDir,
           getWorkspaceFolders: () => [{ name: "ws-a", path: wsA }],
           podiumSseKeepAliveMs: 250,
+          getMultiEndpoint: () => true,
           endpointManagerOptions: {
             hostname: "host-a",
             upstreamIdleGraceMs: 0,
@@ -1431,6 +1730,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           webDistDir: tmpDir,
           getWorkspaceFolders: () => [{ name: "ws-b", path: wsB }],
           podiumSseKeepAliveMs: 250,
+          getMultiEndpoint: () => true,
           endpointManagerOptions: {
             hostname: "host-b",
             upstreamIdleGraceMs: 0,
@@ -2448,6 +2748,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
             webDistDir: tmpDir,
             podiumSseKeepAliveMs: 250,
             podiumSseStallTimeoutMs: 250,
+            getMultiEndpoint: () => true,
             endpointManagerOptions: {
               hostname: "stall-portal",
               upstreamIdleGraceMs: 0,
@@ -2881,6 +3182,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           sessionHub: fastHub,
           webDistDir: tmpDir,
           podiumSseKeepAliveMs: 250,
+          getMultiEndpoint: () => true,
           endpointManagerOptions: {
             hostname: "fast-hub",
             upstreamIdleGraceMs: 0,
@@ -3002,6 +3304,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           hostname: "127.0.0.1",
           sessionHub: dnsHub,
           webDistDir: tmpDir,
+          getMultiEndpoint: () => true,
           endpointManagerOptions: {
             hostname: "dns-hub",
             upstreamIdleGraceMs: 0,

@@ -124,6 +124,8 @@ export interface ProxyServerOptions {
   awayDisconnectGraceMs?: number;
   /** Override platform for cross-OS hook checks (useful in tests). */
   platform?: NodeJS.Platform;
+  /** Read the machine setting when this window takes ownership of the port. */
+  getMultiEndpoint?: () => boolean;
   /** Override EndpointManager options (timeouts, DNS resolver, idle grace in tests). */
   endpointManagerOptions?: Partial<
     Omit<EndpointManagerOptions, "context" | "getAuthRequired" | "platform">
@@ -220,6 +222,7 @@ export class ProxyServer {
   private readonly podiumSseKeepAliveMs?: number;
   private readonly podiumSseStallTimeoutMs?: number;
   private readonly serverInstanceId = randomUUID();
+  private readonly getMultiEndpoint: () => boolean;
   private readonly endpointManager: EndpointManager;
   private readonly notificationManager: NotificationManager;
   private readonly clientSseClosers = new Map<() => void, string | undefined>();
@@ -269,6 +272,8 @@ export class ProxyServer {
         PODIUM_AWAY_MODE_STATE_KEY,
         false,
       ) ?? false;
+    this.getMultiEndpoint =
+      options.getMultiEndpoint ?? (() => DEFAULT_CONFIG.multiEndpoint);
     this.endpointManager = new EndpointManager({
       context: this.context,
       getAuthRequired: () => this.apiKeys.admin.status === "set",
@@ -1344,7 +1349,6 @@ export class ProxyServer {
       return { started: false, reason: "Proxy server is already running" };
     }
     this.stopping = false;
-    this.endpointManager.resume();
     if (this.hubDisposed) {
       if (!this.customSessionHub) {
         this.sessionHub = this.createDefaultSessionHub();
@@ -1388,6 +1392,7 @@ export class ProxyServer {
           );
           server.once("error", onBindError);
           await boundPromise;
+          this.endpointManager.resume(this.getMultiEndpoint());
           this.server = server;
           this.isRunning = true;
           this.podiumStatusChanged.fire();
@@ -1451,15 +1456,16 @@ export class ProxyServer {
     this.stopPortMonitoring();
     this.notificationManager.stop();
     this.closeClientSseStreams();
-    this.endpointManager.stop();
+    const pendingEndpoints = this.endpointManager.stop();
     this.connector.reset();
     this.sessionHub.dispose();
     this.hubDisposed = true;
 
-    // Wait for any already-admitted notification storage mutations (e.g. a running
-    // Clear command deleting secrets/VAPID) to settle BEFORE releasing the port so
-    // a subsequent port owner can never race with our cleanup writes.
-    await this.notificationManager.waitForIdleMutations();
+    // The next port owner must read a settled snapshot of pairings and notification settings.
+    await Promise.all([
+      pendingEndpoints,
+      this.notificationManager.waitForIdleMutations(),
+    ]);
 
     if (!this.isRunning) {
       logger.warn("Server is not running");

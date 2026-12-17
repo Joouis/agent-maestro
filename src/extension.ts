@@ -33,6 +33,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const config = readConfiguration();
   const proxyPort = envProxyPort ? envProxyPort : config.proxyServerPort;
   proxy = new ProxyServer(proxyPort, context, {
+    getMultiEndpoint: () => readConfiguration().multiEndpoint,
     ...(context.extensionMode !== vscode.ExtensionMode.Production &&
     process.env.AGENT_MAESTRO_E2E_LOOPBACK === "1"
       ? { hostname: "127.0.0.1" }

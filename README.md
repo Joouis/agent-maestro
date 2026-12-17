@@ -127,7 +127,7 @@ Run **Agent Maestro: Select Fallback Model** to choose a model for requests whos
 
 ## Configuration
 
-Use VS Code settings for the following options. The port can be set per workspace; the other settings have application scope.
+The proxy port can be set per workspace. The experimental multi-endpoint setting applies to this machine. The remaining VS Code settings have application scope.
 
 | Setting                                     | Default | Purpose                                                                                                                      |
 | ------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------- |
@@ -139,6 +139,7 @@ Use VS Code settings for the following options. The port can be set per workspac
 | `agent-maestro.claudeHome`                  | `""`    | Optional override for Claude Code home directory (defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`)                            |
 | `agent-maestro.copilotHome`                 | `""`    | Optional override for GitHub Copilot CLI home directory (defaults to `COPILOT_HOME` or `~/.copilot`)                         |
 | `agent-maestro.agyHome`                     | `""`    | Optional override for Antigravity CLI data directory (defaults to `~/.gemini/antigravity-cli`)                               |
+| `agent-maestro.experimental.multiEndpoint`  | `false` | Manage other Agent Maestro hosts from this Podium. Reload the VS Code window after changing this setting.                    |
 
 The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. Restart the extension host after changing the port.
 
@@ -173,7 +174,7 @@ Switch views without resetting search, machine or agent filters. Counts cover lo
 
 ### Start or fork a chat
 
-Choose **New chat** in the sidebar, then select a machine, agent and workspace. The AM host serving Podium remembers the last model and reasoning effort you chose for each agent in `~/.agent-maestro/podium.json`, alongside pinned sessions. New chats reuse compatible choices across browsers, ports and paired machines. With no saved choice, the agent supplies its default. Changing the model or effort in an existing session also updates the preference once the change succeeds.
+Choose **New chat** in the sidebar. If you have enabled peers, select a machine first. Then choose an agent and workspace. The AM host serving Podium remembers the last model and reasoning effort you chose for each agent in `~/.agent-maestro/podium.json`, alongside pinned sessions. New chats reuse compatible choices across browsers, ports and paired machines. With no saved choice, the agent supplies its default. Changing the model or effort in an existing session also updates the preference once the change succeeds.
 
 New chats start with safe permissions. Choosing a **High risk** mode lets the agent act without approval prompts when you send. Podium shows an amber warning in the toolbar and does not remember that choice for the next chat.
 
@@ -212,6 +213,10 @@ The receipt survives session switches in this tab. If the original client closes
 - **Diagrams.** Mermaid renders offline on demand in light and dark themes. Use **Source / Diagram** or open the zoomable preview. See [how Podium renders diffs and diagrams](docs/podium/experience.md#diffs-and-diagrams).
 
 ### Connect another machine
+
+**Experimental.** Podium shows sessions from the serving computer by default. To manage other computers, enable `agent-maestro.experimental.multiEndpoint` in VS Code Settings on the computer serving Podium, run **Developer: Reload Window**, then refresh Podium. Leave the setting off on other computers unless they also manage peers. **Podium Anywhere** works with either setting.
+
+If you used an earlier v3 preview, your saved pairings return when you enable this setting. Turning it off pauses outgoing connections and keeps those pairings.
 
 Open **Endpoints** in the sidebar footer and pair each remote Agent Maestro using its Admin API Key. The host serving Podium must be able to reach the remote AM directly, for example over LAN, Tailscale or SSH port forwarding.
 

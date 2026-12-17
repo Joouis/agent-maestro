@@ -135,6 +135,11 @@ const configValues = {
 };
 
 const vscodeStub = {
+  // The standalone peer has no VS Code views listening for Podium status changes.
+  EventEmitter: class {
+    event = () => ({ dispose() {} });
+    fire() {}
+  },
   window: {
     createOutputChannel: () => ({
       info: () => {},

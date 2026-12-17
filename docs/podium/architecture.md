@@ -1,6 +1,6 @@
 # Podium architecture
 
-A developer can leave an agent running on one computer and return to its conversation from another device. The VS Code extension serves the web app and control API. Closing the browser leaves the original agent running. The extension host must stay up for Podium to remain reachable.
+A developer can leave coding agents running on a computer and use [Podium](../../README.md#podium-remote-companion-ui) from a phone or another computer to watch progress, review approvals, answer questions and continue conversations. The original client keeps control while someone reads the transcript. Closing the browser leaves the agent running. The VS Code extension host must stay up for Podium to remain reachable.
 
 | Question                                                  | Start here                                                                                     |
 | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -10,6 +10,22 @@ A developer can leave an agent running on one computer and return to its convers
 | Which computer executes an action?                        | [Endpoint routing](endpoints.md#routing-and-identity)                                          |
 | How do alerts and approvals work with the browser closed? | [Notifications](notifications.md#presence-and-away-mode)                                       |
 | Where would I add another agent?                          | [Driver integration](drivers.md#adding-a-driver)                                               |
+
+## Product scope
+
+- **Hosts and browsers.** Agent Maestro (AM) serves Podium at `/podium` on its local server (default port `23333`). The primary hosts are VS Code on macOS and Windows, with basic Linux support. Podium targets desktop browsers, iOS Safari and Android Chrome.
+- **Remote access.** [Podium Anywhere](../../README.md#remote-access) uses VS Code port forwarding for HTTPS access to a single host. Remote access requires AM Admin sign-in, including through private tunnels. [Model access](../../README.md#access-and-authentication) is separate. Setting only an Admin key leaves direct local model calls available without a key.
+- **Multiple computers.** Podium shows the serving host's sessions by default. The experimental `agent-maestro.experimental.multiEndpoint` setting lets that host [manage peers](endpoints.md). Only the managing host needs to opt in. Environment Doctor can inspect paired machines. Installation changes stay on the owning computer.
+- **Sessions.** The owner applies workspace rules and client permissions when creating, resuming or forking sessions. The driver decides whether the current turn accepts replies, steering, approvals, answers or interruption. The browser preserves the selected destination, drafts and reading position during navigation.
+
+### Boundaries
+
+Podium uses native session records and supported client integrations. The extension ships without native C++ add-ons. The following are outside the scope of v3.0.
+
+- Cloud-only sessions with no local execution or history, and cross-host WSL Desktop control.
+- Terminal screen scraping, full terminal emulation and direct injection into desktop applications.
+- Third-party chat or webhook delivery. Podium supports [Web Push](notifications.md).
+- The retired Roo Code and Cline orchestration and MCP task server.
 
 ## Components and data flow
 

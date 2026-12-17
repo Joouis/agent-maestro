@@ -11,6 +11,7 @@ suite("Config Test Suite", () => {
   suite("DEFAULT_CONFIG", () => {
     test("should have correct default values", () => {
       assert.strictEqual(DEFAULT_CONFIG.proxyServerPort, 23333);
+      assert.strictEqual(DEFAULT_CONFIG.multiEndpoint, false);
       assert.strictEqual(DEFAULT_CONFIG.allowOutsideWorkspaceAccess, false);
       assert.strictEqual(DEFAULT_CONFIG.fallbackModelId, "");
     });
@@ -36,6 +37,22 @@ suite("Config Test Suite", () => {
   suite("readConfiguration", () => {
     test("should return configuration object with all required fields", () => {
       const config = readConfiguration();
+      assert.strictEqual(
+        CONFIG_KEYS.MULTI_ENDPOINT,
+        "agent-maestro.experimental.multiEndpoint",
+      );
+      assert.strictEqual(
+        vscode.workspace
+          .getConfiguration()
+          .inspect<boolean>(CONFIG_KEYS.MULTI_ENDPOINT)?.defaultValue,
+        false,
+      );
+      assert.strictEqual(
+        config.multiEndpoint,
+        vscode.workspace
+          .getConfiguration()
+          .get<boolean>(CONFIG_KEYS.MULTI_ENDPOINT),
+      );
 
       // Check that all fields exist
       assert.ok(

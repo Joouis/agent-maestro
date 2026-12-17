@@ -192,7 +192,12 @@ export function App() {
   >({});
   const [localNode, setLocalNode] = useState<PodiumNodeInfo | null>(null);
   const [endpoints, setEndpoints] = useState<EndpointPublicView[]>([]);
-  const [federationAllowed, setFederationAllowed] = useState(true);
+  const [endpointAccess, setEndpointAccess] =
+    useState<
+      Pick<EndpointsListResponse, "federationAllowed" | "federationReason">
+    >();
+  const singleHost = endpointAccess?.federationReason === "disabled";
+  const showEndpoints = endpointAccess && !singleHost;
   const [selectedEndpointFilter, setSelectedEndpointFilter] =
     useState<string>("all");
   const [newChatEndpointId, setNewChatEndpointId] = useState<string>("local");
@@ -245,6 +250,8 @@ export function App() {
   const [drafts] = useState(() => new ReplyDrafts());
   const draftIds = useSyncExternalStore(drafts.subscribe, drafts.markers);
   const connectionVersion = useRef(0);
+  // Peer status changes can race a successful edit. Only a change of host or access retires it.
+  const endpointScope = useRef(0);
   const [identityAttempt, refreshIdentity] = useState(0);
   const [verifiedHosts, verifyHosts] = useState<EndpointsListResponse>();
   const verifiedPrimary = verifiedHosts?.local.nodeId;
@@ -260,6 +267,7 @@ export function App() {
       currentPrimary.current !== localNode.nodeId
     ) {
       connectionVersion.current++;
+      endpointScope.current++;
       pendingForkRef.current = null;
       readingPositions.current.clear();
       // Session IDs and sequence numbers can overlap on a replacement host.
@@ -465,6 +473,8 @@ export function App() {
 
   const isAuthorized =
     authStatus !== "unavailable" && authStatus?.authenticated === true;
+  const signedOut =
+    authStatus !== "unavailable" && authStatus?.authenticated === false;
   const { updateAvailable, checkForUpdate } = usePodiumUpdate(
     isAuthorized,
     doctorModalOpen,
@@ -723,7 +733,7 @@ export function App() {
       let machines = endpointsRef.current;
       if (endpointsResp) {
         setLocalNode(endpointsResp.local);
-        setFederationAllowed(endpointsResp.federationAllowed);
+        setEndpointAccess(endpointsResp);
         const reconcile = (live: EndpointPublicView[]) =>
           mergeEndpointSnapshot(
             originalEndpoints,
@@ -821,6 +831,8 @@ export function App() {
   // Initial fetch + global SSE stream for session list updates.
   useEffect(() => {
     if (!isAuthorized) {
+      envRefreshEpochRef.current++;
+      setEndpointAccess(undefined);
       setLiveRetryNonce(0);
       setNewChatView("closed");
       setRestoredDraft(null);
@@ -935,7 +947,10 @@ export function App() {
         try {
           const ev = JSON.parse(raw.data) as EndpointStatusEvent;
           if (ev.endpointId === "*" && ev.status === "federation_unavailable") {
-            setFederationAllowed(false);
+            setEndpointAccess({
+              federationAllowed: false,
+              federationReason: "admin_key_required",
+            });
             return;
           }
           if (deletedEndpointsRef.current.has(ev.endpointId)) {
@@ -965,7 +980,7 @@ export function App() {
                 }
                 endpointListMutationVersionRef.current += 1;
                 setLocalNode(resp.local);
-                setFederationAllowed(resp.federationAllowed);
+                setEndpointAccess(resp);
                 setEndpoints((prev) =>
                   prev.some((ep) => ep.id === targetId)
                     ? prev
@@ -1149,6 +1164,7 @@ export function App() {
         const hosts = await fetchEndpoints(ctrl.signal);
         if (valid()) {
           setLocalNode(hosts.local);
+          setEndpointAccess(hosts);
           verifyHosts(hosts);
         }
       } catch (err) {
@@ -1238,11 +1254,29 @@ export function App() {
             ep.enabled &&
             ep.nodeId === selectedPeer.nodeId,
         )));
-  // A reconnect can reveal a disable that the disconnected stream missed.
+  // After sign-out or opt-out, wait for fresh discovery before showing any peer controls.
   useLayoutEffect(() => {
-    if (selectedPeer && !selectedPeer.enabled)
-      clearDisabledEndpointSelections(selectedPeer.id);
-  }, [selectedPeer, clearDisabledEndpointSelections]);
+    if (!singleHost && !signedOut) return;
+    endpointScope.current++;
+    endpointListMutationVersionRef.current++;
+    remoteAgentsEpochRef.current = {};
+    setEndpointsModalOpen(false);
+    setEndpoints([]);
+    setAgentsByEndpoint({});
+    setSessions((rows) =>
+      rows.filter((row) => getSessionEndpointId(row) === "local"),
+    );
+    setSelectedEndpointFilter("all");
+  }, [singleHost, signedOut]);
+  useLayoutEffect(() => {
+    if (singleHost || (selectedPeer && !selectedPeer.enabled))
+      clearDisabledEndpointSelections(selectedSessionEndpointId);
+  }, [
+    singleHost,
+    selectedSessionEndpointId,
+    selectedPeer,
+    clearDisabledEndpointSelections,
+  ]);
   const selectedEndpointDegraded = isEndpointStatusDegraded(
     selectedPeer?.status,
   );
@@ -2491,6 +2525,7 @@ export function App() {
   }, [loadWorkspaces, loadRemoteAgents]);
 
   const handleLogout = async () => {
+    endpointScope.current++;
     setPendingTarget(undefined);
     connectionVersion.current++;
     envRefreshEpochRef.current += 1;
@@ -2565,6 +2600,7 @@ export function App() {
     setNotificationsModalOpen(false);
     setRemoteModalReturnFocusSelector(undefined);
     setLocalNode(null);
+    setEndpointAccess(undefined);
     setEndpoints([]);
     setAgentsByEndpoint({});
     setSelectedEndpointFilter("all");
@@ -3075,7 +3111,9 @@ export function App() {
 
   const handleCreateEndpoint = useCallback(
     async (input: CreateEndpointInput) => {
+      const scope = endpointScope.current;
       const created = await createEndpoint(input);
+      if (scope !== endpointScope.current) return created;
       endpointListMutationVersionRef.current += 1;
       deletedEndpointsRef.current.delete(created.id);
       setEndpoints((prev) => [
@@ -3090,7 +3128,9 @@ export function App() {
 
   const handleUpdateEndpoint = useCallback(
     async (endpointId: string, patch: UpdateEndpointInput) => {
+      const scope = endpointScope.current;
       const updated = await updateEndpoint(endpointId, patch);
+      if (scope !== endpointScope.current) return updated;
       endpointListMutationVersionRef.current += 1;
       if (updated.replacedEndpointId) {
         purgeEndpointState(updated.replacedEndpointId);
@@ -3128,7 +3168,9 @@ export function App() {
 
   const handleDeleteEndpoint = useCallback(
     async (endpointId: string) => {
+      const scope = endpointScope.current;
       const res = await deleteEndpoint(endpointId);
+      if (scope !== endpointScope.current) return res;
       endpointListMutationVersionRef.current += 1;
       setEndpoints((prev) => prev.filter((ep) => ep.id !== endpointId));
       purgeEndpointState(endpointId);
@@ -3138,17 +3180,23 @@ export function App() {
   );
 
   const handleTestSavedEndpoint = useCallback(async (endpointId: string) => {
+    const scope = endpointScope.current;
     const result = await testSavedEndpoint(endpointId);
+    if (scope !== endpointScope.current) return result;
     const startVersion = endpointListMutationVersionRef.current;
     const refreshed = await fetchEndpoints().catch(() => null);
-    if (refreshed && endpointListMutationVersionRef.current === startVersion) {
+    if (
+      refreshed &&
+      scope === endpointScope.current &&
+      endpointListMutationVersionRef.current === startVersion
+    ) {
       setLocalNode(refreshed.local);
       setEndpoints(
         refreshed.endpoints.filter(
           (ep) => !deletedEndpointsRef.current.has(ep.id),
         ),
       );
-      setFederationAllowed(refreshed.federationAllowed);
+      setEndpointAccess(refreshed);
     }
     return result;
   }, []);
@@ -3303,7 +3351,9 @@ export function App() {
             }}
             onOpenDoctorModal={() => setDoctorModalOpen(true)}
             updateAvailable={updateAvailable}
-            onOpenEndpointsModal={() => setEndpointsModalOpen(true)}
+            onOpenEndpointsModal={
+              showEndpoints ? () => setEndpointsModalOpen(true) : undefined
+            }
             onOpenNotificationsModal={() => setNotificationsModalOpen(true)}
             notificationBellStatus={deriveNotificationBellStatus({
               currentSub: currentPushSub,
@@ -3446,13 +3496,13 @@ export function App() {
         />
       )}
 
-      {endpointsModalOpen && (
+      {showEndpoints && endpointsModalOpen && (
         <Suspense fallback={null}>
           <EndpointsModal
             open={endpointsModalOpen}
             localNode={localNode}
             endpoints={endpoints}
-            federationAllowed={federationAllowed}
+            federationAllowed={endpointAccess.federationAllowed}
             onClose={() => setEndpointsModalOpen(false)}
             onTestCandidate={testCandidateEndpoint}
             onTestSaved={handleTestSavedEndpoint}

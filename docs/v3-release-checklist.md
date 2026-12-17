@@ -80,3 +80,12 @@ The initial consent wait ended before inference completed. Timings above start a
 - [x] **Explicit loopback handoff on macOS.** Two `ProxyServer` instances shared one `127.0.0.1` address and port in a local harness. Before the fix the second instance failed with `EADDRINUSE`. With the configured address used for both checks and binding, it kept waiting through the first 60-second check. After the first instance stopped, the second took over at the next check, served `/health` and released the port on shutdown.
 - [ ] **Onboarding.** Zero installed clients showed the empty list, Doctor guidance and unavailable New Chat state. Adding only Codex to an empty home showed one healthy agent after Re-check. Enter created one session (HTTP 201) and displayed the fixture reply in read-only mode. Exercise the VS Code **Configure** commands end to end in a disposable profile.
 - [x] **Caching and reload.** All 19 web files matched the build byte for byte. The 10 hashed assets returned `public, max-age=31536000, immutable`. The remaining files and `/podium` returned `no-cache`. Endpoint, notification, remote approval and Mermaid code load on demand. Doctor ships with the initial page. A two-build browser test with an active service worker retained the loaded page on resume, then **Reload Podium** picked up the new build at the same URL.
+
+## V3 launch materials
+
+**Deferred during hands-on testing.** Wait for the maintainer to confirm readiness before starting. No date is scheduled.
+
+- [ ] **Product introduction.** Prepare reusable copy about Podium and the Copilot model proxy for the README, VS Code Marketplace, Open VSX, project website and GitHub release notes. Consider “Your coding agents, in concert.” as a working tagline.
+- [ ] **Screenshots.** Lead with the same conversation on desktop and phone. Show multiple agents, mobile approvals and a conversation with steps, file changes, diffs and diagrams. Label any [multi-endpoint](podium/endpoints.md) example as experimental while the feature is opt-in.
+- [ ] **Demo GIF.** Storyboard about 15 seconds following a developer away from the desk. Show a phone notification, approval, live progress, file review and a follow-up message.
+- [ ] **Capture.** Use the real Podium UI with synthetic sessions. Consider automating capture so the visuals can be refreshed after UI changes.

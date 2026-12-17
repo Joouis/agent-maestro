@@ -11,7 +11,7 @@ Start with the [project README](../README.md) to install Agent Maestro and conne
 | Upgrade from v2                            | [Retired commands and settings](../README.md#migrating-from-roo-cline-or-mcp-task-orchestration) and [local and remote access](../README.md#access-and-authentication)                         |
 | Use Podium from a phone or another machine | [Open Podium](../README.md#podium-remote-companion-ui), [pair machines](../README.md#connect-another-machine) and [set up notifications](../README.md#install-podium-and-enable-notifications) |
 | Understand what each agent can do          | [Agent matrix](podium/drivers.md#capability-matrix) and [replies to open sessions](../README.md#reply-to-an-open-session)                                                                      |
-| Find current features and planned work     | [v3 scope](v3-requirements.md) and [session backlog](v3-requirements.md#podium-session-experience-backlog)                                                                                     |
+| Find current features and planned work     | [Product scope](podium/architecture.md#product-scope) and [Podium roadmap](podium/roadmap.md)                                                                                                  |
 | Check release readiness                    | [v3 release checklist](v3-release-checklist.md) and [testing guide](testing.md)                                                                                                                |
 | Understand a design decision               | [Podium architecture and design](#design-records)                                                                                                                                              |
 
@@ -39,7 +39,7 @@ The running server exposes route schemas at `/openapi.json`. For provider-specif
 
 ### Podium architecture and design
 
-Start with the [architecture overview](podium/architecture.md). The guides describe the current implementation. [Product scope and planned work](v3-requirements.md) and [release evidence](v3-release-checklist.md) have separate lifetimes.
+Start with the [architecture overview](podium/architecture.md). The guides describe the current implementation. The [Podium roadmap](podium/roadmap.md) tracks outstanding work. The [v3 checklist](v3-release-checklist.md) covers release validation and [launch materials](v3-release-checklist.md#v3-launch-materials).
 
 | Guide                                      | Decisions it owns                                                                 | Useful entry point                                                                                                                                      |
 | ------------------------------------------ | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -58,4 +58,6 @@ Start with the [architecture overview](podium/architecture.md). The guides descr
 
 ## Maintaining Documentation
 
-Use the main README for setup, the six Podium guides for current behavior, requirements for product scope and open ideas, and the release checklist for candidate validation. When a client changes, update its matrix entry and dated observations in the driver guide. Preserve the original client version, result and reason for a decision. Link to the responsible guide from other pages. Keep the source diagrams in sync with the implementation. Git retains the earlier development records.
+Use the main README for setup, the architecture guide for product scope and the release checklist for candidate validation. Keep only unfinished work on the Podium roadmap. When a feature ships, document its behavior in the relevant guide and remove the roadmap item.
+
+When a client changes, update its matrix entry and dated observations in the driver guide. Preserve the original client version, result and reason for a decision. Link to the responsible guide from other pages. Keep the source diagrams in sync with the implementation. Git retains the earlier development records.

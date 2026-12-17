@@ -1465,7 +1465,7 @@ export function registerPodiumRoutes(
         "Set a local Admin API Key in VS Code before accessing remote endpoints over a tunnel or LAN",
       );
     }
-    if (!endpointManager) {
+    if (!endpointManager?.multiEndpointEnabled) {
       throw new EndpointOperationError(
         503,
         "endpoints_unavailable",
@@ -1522,7 +1522,7 @@ export function registerPodiumRoutes(
         "Set a local Admin API Key in VS Code before accessing remote sessions over a tunnel or LAN",
       );
     }
-    if (!endpointManager) {
+    if (!endpointManager?.multiEndpointEnabled) {
       throw new EndpointOperationError(
         503,
         "endpoints_unavailable",
@@ -1552,7 +1552,7 @@ export function registerPodiumRoutes(
         "Set a local Admin API Key in VS Code before managing remote endpoints over a tunnel or LAN",
       );
     }
-    if (!endpointManager) {
+    if (!endpointManager?.multiEndpointEnabled) {
       throw new EndpointOperationError(
         503,
         "endpoints_unavailable",
@@ -1743,17 +1743,20 @@ export function registerPodiumRoutes(
         400,
       );
     }
-    if (!endpointManager) {
+    // A draining server has no authoritative peer list. An empty list would retire browser drafts.
+    if (!endpointManager || endpointManager.stopped) {
       return c.json({ message: "Multi-endpoint manager is unavailable" }, 503);
     }
     const local = endpointManager.getLocalNodeInfo();
-    if (!checkFederationAccess(c)) {
+    if (!endpointManager.multiEndpointEnabled || !checkFederationAccess(c)) {
       return c.json(
         {
           local,
           endpoints: [],
           federationAllowed: false,
-          federationReason: "admin_key_required" as const,
+          federationReason: endpointManager.multiEndpointEnabled
+            ? ("admin_key_required" as const)
+            : ("disabled" as const),
         },
         200,
       );
@@ -2190,7 +2193,7 @@ export function registerPodiumRoutes(
       // Unified default degrades gracefully to local-only for peer-scoped
       // requests or when keyless primary is accessed over a non-loopback tunnel.
       if (
-        !endpointManager ||
+        !endpointManager?.multiEndpointEnabled ||
         isPeerScopedRequest(c) ||
         !checkFederationAccess(c)
       ) {
@@ -2871,7 +2874,9 @@ export function registerPodiumRoutes(
     const isPeer = isPeerHubSubscriber(c);
     const peerScoped = isPeerScopedRequest(c);
     const canFederate =
-      Boolean(endpointManager) && !peerScoped && checkFederationAccess(c);
+      endpointManager?.multiEndpointEnabled &&
+      !peerScoped &&
+      checkFederationAccess(c);
 
     c.header("Content-Type", "text/event-stream; charset=utf-8");
     c.header("Cache-Control", "no-cache, no-transform");
@@ -3053,7 +3058,7 @@ export function registerPodiumRoutes(
         } else if (
           !peerScoped &&
           !isPeer &&
-          endpointManager &&
+          endpointManager?.multiEndpointEnabled &&
           !checkFederationAccess(c) &&
           !closed
         ) {

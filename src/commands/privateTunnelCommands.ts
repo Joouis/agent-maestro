@@ -18,6 +18,12 @@ export function registerPrivateTunnelCommands(
       );
       return false;
     }
+    if (!manager.multiEndpointEnabled) {
+      void vscode.window.showInformationMessage(
+        "Enable agent-maestro.experimental.multiEndpoint and reload the VS Code window to manage private endpoints.",
+      );
+      return false;
+    }
     return true;
   }
   async function find(origin: string): Promise<string | undefined> {

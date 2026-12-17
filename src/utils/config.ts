@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 
 export interface AgentMaestroConfiguration {
   proxyServerPort: number;
+  multiEndpoint: boolean;
   allowOutsideWorkspaceAccess: boolean;
   fallbackModelId: string;
   proxyServerCorsOrigins: string[];
@@ -16,6 +17,7 @@ export interface AgentMaestroConfiguration {
  */
 export const CONFIG_KEYS = {
   PROXY_SERVER_PORT: "agent-maestro.proxyServerPort",
+  MULTI_ENDPOINT: "agent-maestro.experimental.multiEndpoint",
   ALLOW_OUTSIDE_WORKSPACE_ACCESS: "agent-maestro.allowOutsideWorkspaceAccess",
   FALLBACK_MODEL_ID: "agent-maestro.fallbackModelId",
   PROXY_SERVER_CORS_ORIGINS: "agent-maestro.proxyServerCorsOrigins",
@@ -30,6 +32,7 @@ export const CONFIG_KEYS = {
  */
 export const DEFAULT_CONFIG: AgentMaestroConfiguration = {
   proxyServerPort: 23333,
+  multiEndpoint: false,
   allowOutsideWorkspaceAccess: false,
   fallbackModelId: "",
   proxyServerCorsOrigins: [],
@@ -46,6 +49,10 @@ export const readConfiguration = (): AgentMaestroConfiguration => {
   const config = vscode.workspace.getConfiguration();
 
   return {
+    multiEndpoint: config.get<boolean>(
+      CONFIG_KEYS.MULTI_ENDPOINT,
+      DEFAULT_CONFIG.multiEndpoint,
+    ),
     proxyServerPort: config.get<number>(
       CONFIG_KEYS.PROXY_SERVER_PORT,
       DEFAULT_CONFIG.proxyServerPort,
