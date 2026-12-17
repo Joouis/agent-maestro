@@ -8,6 +8,7 @@ import {
   normalizeCopilotEventLine,
   parseCopilotWorkspaceYaml,
 } from "../../agents/drivers/copilotDriver";
+import { notificationRequests } from "../../agents/interactionSignals";
 import type { SessionDelta, SessionStreamEvent } from "../../agents/types";
 
 async function writeCopilotSession(
@@ -240,6 +241,107 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       .filter((e) => e.type === "turn_status")
       .map((e) => e.status);
     assert.deepStrictEqual(statuses, ["running", "idle"]);
+  });
+
+  test("distinguishes ask_user, permissions and stale history on a locked session", async () => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-000000000012";
+    const dir = await writeCopilotSession(tmpDir, id, {
+      yaml: "name: Cards\ncwd: /demo\n",
+      inusePids: [9001],
+      events: [
+        { type: "assistant.turn_start", data: { turnId: "t" } },
+        {
+          type: "tool.execution_start",
+          data: {
+            toolCallId: "call",
+            toolName: "ask_user",
+            arguments: { question: "Choose?", choices: ["Blue", "Green"] },
+          },
+        },
+      ],
+    });
+    const append = async (type: string, data: unknown) =>
+      fs.appendFile(
+        path.join(dir, "events.jsonl"),
+        JSON.stringify({ type, data }) + "\n",
+      );
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => pid === 9001,
+    });
+    try {
+      const beforeWatch = new Date(Date.now() - 60_000);
+      await fs.utimes(path.join(dir, "events.jsonl"), beforeWatch, beforeWatch);
+      const session = (await driver.listSessions(10))[0];
+      assert.strictEqual(session.status, "waiting_question");
+      assert.strictEqual(session.observedRequestId, "call");
+      const observed: string[] = [];
+      driver.startWatching(
+        (delta) => {
+          if (delta.session?.observedRequestId) {
+            observed.push(delta.session.observedRequestId);
+          }
+        },
+        () => {},
+      );
+      // Join the initial scan so a delayed first upsert cannot escape the assertion.
+      const watcher = driver as unknown as { triggerRescan(): Promise<void> };
+      await watcher.triggerRescan();
+      assert.deepStrictEqual(observed, []);
+      assert.ok(!session.pendingInteractions?.length);
+      await append("tool.execution_complete", {
+        toolCallId: "call",
+        success: true,
+        result: { content: "User selected: Blue" },
+      });
+      assert.strictEqual((await driver.getSession(id))?.status, "running");
+      await append("permission.requested", {
+        requestId: "p",
+        permissionRequest: { kind: "extension-permission-access" },
+      });
+      assert.strictEqual(
+        (await driver.getSession(id))?.status,
+        "waiting_approval",
+      );
+      await watcher.triggerRescan();
+      assert.deepStrictEqual(observed, ["p"]);
+      await append("permission.requested", { requestId: "p2" });
+      await watcher.triggerRescan();
+      assert.deepStrictEqual(
+        notificationRequests((await driver.getSession(id))!).map(
+          (i) => i.requestId,
+        ),
+        ["observed:waiting_approval:p", "observed:waiting_approval:p2"],
+      );
+      await append("permission.completed", { requestId: "p2" });
+      driver.stopWatching();
+      await append("permission.completed", {
+        requestId: "p",
+        decisionSource: "host_policy",
+        result: { kind: "approved" },
+      });
+      await append("tool.execution_start", {
+        toolCallId: "other",
+        toolName: "ask_user",
+        mcpServerName: "third-party",
+        arguments: { question: "Ignore?" },
+      });
+      assert.strictEqual((await driver.getSession(id))?.status, "running");
+      const events = await driver.getEvents(id, 0);
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === "tool_result" &&
+            e.approval?.decision === "accepted" &&
+            e.approval.byPolicy,
+        ),
+      );
+      await append("assistant.turn_end", {});
+      assert.strictEqual((await driver.getSession(id))?.status, "idle");
+    } finally {
+      driver.dispose();
+    }
   });
 
   test("discovers real Copilot sessions, skips empty vscode-agent-host stubs and zero-message files, uses max(yaml, mtime), and detects inuse.<pid>.lock", async () => {

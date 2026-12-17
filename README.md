@@ -189,13 +189,17 @@ In both New Chat and replies, `Enter` starts a new line on touch-first devices. 
 
 An idle session can still belong to another client. Look for **Work with** and the agent name when a reply is available. If Send is unavailable, check the [agent matrix](docs/podium/drivers.md#capability-matrix) for the client holding the session. For [Codex on macOS](docs/podium/drivers.md#codex-external-replies), check that **Environment Doctor** can find the Codex CLI, even when using Desktop. See also [Copilot connector setup](#copilot-external-replies) and [Claude Code approvals](#opt-in-claude-code-remote-approvals--away-mode).
 
-**Sending and retrying.** You can draft an external Codex reply while recent history loads. After you send, a dashed message appears immediately. It pulses after acceptance and turns solid when the transcript catches up. The input stays blank and disabled while the button shows progress. During execution the button offers Stop where supported. Animations respect reduced motion. Screen readers announce acceptance for Codex and Copilot.
+**Sending and retrying.** Type in the full-width text area. Model, effort and permission controls share the bottom row with the action button in both New Chat and replies. You can draft an external Codex reply while recent history loads. After you send, a dashed message appears immediately. It pulses after acceptance and turns solid when the transcript catches up. The input stays blank and disabled while the button shows progress. During execution the button offers Stop where supported. Animations respect reduced motion. Screen readers announce acceptance for Codex and Copilot.
 
 The receipt survives session switches in this tab. If the original client closes while the receipt is pending, use **Retry** when it appears. It refreshes the session without resending. Check the original conversation before retrying an uncertain delivery. A renewed offer for the same verified client and idle turn keeps your draft ready. If the destination, delivery path or turn changes, review the draft before sending. If the client cannot take a reply, close the session there and choose **Retry**, or use **Fork** to branch from eligible history.
 
 **If the spinner stays on.** When opening a session, Podium reconnects once after 15 seconds without progress. If another 15 seconds pass without progress, choose **Retry**. Once the session is open, the refresh icon still appears after 30 seconds of stalled activity. These checks never resend a message. A send still waiting for its response has a separate timeout. If New Chat times out on a phone, go back to the session list and tap **New chat** to return to the same draft. Selecting another session closes the form. If delivery is uncertain, check the original conversation before trying again.
 
 **Steering Codex.** During a steerable turn, the round button shows **Stop** when the input is empty. Type a message to switch it to the send arrow. Sending adds the instruction to the current turn. Clear the text to bring back **Stop**. If the turn changes, review the draft before sending. Update the AM serving the conversation if an older endpoint cannot provide the active turn ID.
+
+**Questions and approvals.** Podium shows [recorded prompts from all four agents](docs/podium/drivers.md#recorded-interactions) and explicit approval decisions. For a live request, use its controls above the composer. If a Codex question has selectable options, choose an answer or type your own for each question, then submit. **Queue answer** sends it to the original Codex Desktop queue on macOS. The client may wait until the next turn to read it. For an immediate response to an external question, answer directly in Desktop. Use just one client to avoid duplicate replies. Past answers remain read-only.
+
+**Codex goals.** A new `/goal` appears as a user message with the objective, including in Turns. Progress updates and automatic continuation instructions stay out of the transcript.
 
 **Approvals on a phone.** Scroll the command, file details and permission scope inside the card. For a four-choice request, **Accept** and **Decline** stay visible. Tap **…** for remembered approvals or **Cancel turn**. Check the scope before allowing future requests. The arrows switch between simultaneous requests.
 
@@ -211,7 +215,13 @@ The receipt survives session switches in this tab. If the original client closes
 
 Open **Endpoints** in the sidebar footer and pair each remote Agent Maestro using its Admin API Key. The host serving Podium must be able to reach the remote AM directly, for example over LAN, Tailscale or SSH port forwarding.
 
-**VS Code Dev Tunnels.** A browser can sign in to a private tunnel. AM cannot complete that interactive login when pairing. To keep the tunnel private, pair over a direct network route. Pairing through a Dev Tunnel requires **Public** port visibility. Set the remote Admin API Key first, since anyone can reach the sign-in page on a public tunnel.
+**Private VS Code Dev Tunnels.** Keep the forwarded port **Private**. Pairing uses VS Code's built-in GitHub sign-in on the computer serving Podium. No separate Dev Tunnels CLI installation is required.
+
+1. On the remote machine, set an AM Admin API Key and copy the forwarded address or Podium link from **Podium Setup**.
+2. In the local VS Code window serving Podium, run **Agent Maestro: Connect Private Dev Tunnel**. Paste the link, allow GitHub access using the account that forwarded the port and confirm the destination.
+3. Within ten minutes, open **Endpoints → Add Endpoint**, paste the same link, enter the remote Admin API Key and choose **Test Connection** and **Save**. For a saved endpoint, use **Test** after reconnecting. If the address changes, authorize the new address before editing the endpoint.
+
+The host requests a connect credential for the selected port. Background renewal uses silent VS Code authentication. **Agent Maestro: Disconnect Private Dev Tunnel** retires the local grant and keeps forwarding, VS Code sign-in and the remote Admin API Key intact. See [troubleshooting and verification](docs/podium/endpoints.md#private-dev-tunnels).
 
 AM stores keys in VS Code `SecretStorage`. Paired sessions share the sidebar. Choose a machine in **New chat** or **Environment Doctor**. After cloning a VM or profile, run **Agent Maestro: Regenerate Podium Node ID** on the clone.
 

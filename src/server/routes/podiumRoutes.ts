@@ -3032,13 +3032,19 @@ export function registerPodiumRoutes(
               if (frame.event === "endpoint_sessions_sync") {
                 // Strip internal NotificationManager metadata before emitting browser SSE.
                 const {
-                  isCachedReplay: _cached,
-                  upstreamActive: _upstreamActive,
-                  liveRequestKeys: _liveKeys,
+                  isCachedReplay,
+                  upstreamActive,
                   bufferedRemovedErrors: _remErrors,
                   ...publicSync
                 } = frame.data;
-                enqueue(formatSseFrame(frame.event, publicSync));
+                enqueue(
+                  formatSseFrame(
+                    frame.event,
+                    isCachedReplay && !upstreamActive
+                      ? { ...publicSync, stale: true }
+                      : publicSync,
+                  ),
+                );
               } else {
                 enqueue(formatSseFrame(frame.event, frame.data));
               }

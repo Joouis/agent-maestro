@@ -21,6 +21,7 @@ import {
   useSyncExternalStore,
 } from "react";
 
+import { codexQuestionReply } from "../../../src/agents/codexQuestionReply";
 import { formatAgentSourceBadge } from "../agentMeta";
 import { ApiError } from "../api";
 import type { ResolvedTheme } from "../theme";
@@ -41,6 +42,7 @@ import {
 import { BrandIcon } from "./BrandIcon";
 import { Composer } from "./Composer";
 import { InteractionTray } from "./InteractionTray";
+import type { QuestionAction } from "./RecordedQuestions";
 import {
   TranscriptBlockView,
   UserMessageBubble,
@@ -343,8 +345,13 @@ export function TranscriptPane({
   );
   const blocks = useMemo(() => {
     void localTimeZone;
-    return buildTranscriptBlocks(events, isSessionActive, agentId);
-  }, [events, isSessionActive, localTimeZone, agentId]);
+    return buildTranscriptBlocks(
+      events,
+      isSessionActive,
+      agentId,
+      pendingInteractions,
+    );
+  }, [events, isSessionActive, localTimeZone, agentId, pendingInteractions]);
 
   // Track floating composer/interaction dock height so scroll clearance and
   // the centered scroll-to-latest button sit cleanly right above the composer.
@@ -531,6 +538,69 @@ export function TranscriptPane({
   const waitingForQuestion =
     !waitingForApproval &&
     (session.status === "waiting_question" || pendingInteractions.length > 0);
+  let latestPrompt: (typeof blocks)[number] | undefined;
+  if (agentId === "codex") {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.kind === "user_message") {
+        break;
+      }
+      if (b.kind === "assistant_final" && b.prompt) {
+        latestPrompt = b;
+        break;
+      }
+    }
+  }
+  let questionAction: QuestionAction | undefined;
+  if (
+    latestPrompt?.kind === "assistant_final" &&
+    latestPrompt.prompt &&
+    session.status === "waiting_question" &&
+    session.observedRequestId === latestPrompt.id &&
+    ownerReady &&
+    deliveryReady &&
+    replayComplete &&
+    connectionState === "connected" &&
+    globalConnectionState === "connected" &&
+    !pendingInteractions.length &&
+    !awaitingEcho
+  ) {
+    const { prompt, id: callId } = latestPrompt;
+    const token =
+      session.capabilities.replyToExternalSession && session.externalReplyToken;
+    const serialize = (answers: string[]) =>
+      codexQuestionReply(callId, prompt.questions, answers);
+    if (token) {
+      questionAction = {
+        queued: true,
+        send: (answers) =>
+          onSendMessage(serialize(answers), "externalReply", token),
+      };
+    } else if (
+      session.controlMode !== "discovered" &&
+      session.capabilities.sendMessage &&
+      session.lockState !== "busy" &&
+      session.capabilities.steerTurn &&
+      session.activeTurnId &&
+      events.some(
+        (e) =>
+          e.type === "assistant_text" &&
+          e.id === callId &&
+          e.turnId === session.activeTurnId,
+      )
+    ) {
+      questionAction = {
+        queued: false,
+        send: (answers) =>
+          onSendMessage(
+            serialize(answers),
+            "steer",
+            undefined,
+            session.activeTurnId,
+          ),
+      };
+    }
+  }
   const canRename = Boolean(
     onRenameSession && session.capabilities.renameSession,
   );
@@ -806,6 +876,20 @@ export function TranscriptPane({
         </div>
       </header>
 
+      {!questionAction &&
+        !session.externalReplyContext &&
+        session.observedRequestId &&
+        !pendingInteractions.length &&
+        (waitingForQuestion || waitingForApproval) && (
+          <div
+            role="status"
+            className="px-4 py-1.5 text-center text-xs text-amber-800 dark:text-amber-200"
+          >
+            {waitingForQuestion
+              ? "Answer in the original client."
+              : "Review this request in the original client."}
+          </div>
+        )}
       {timedOut && !(loading && emptyTranscript) && startupStatus}
       {(streamError || connectionNotice) && (
         <div
@@ -930,9 +1014,13 @@ export function TranscriptPane({
                   key={
                     block.kind === "work_log"
                       ? block.key
-                      : `${block.kind}-${block.seq}`
+                      : `${session.id}-${block.kind}-${block.seq}-${block.id}`
                   }
                   block={block}
+                  latestQuestion={block === latestPrompt}
+                  questionAction={
+                    block === latestPrompt ? questionAction : undefined
+                  }
                   reveal={
                     reveal &&
                     block.kind === "work_log" &&

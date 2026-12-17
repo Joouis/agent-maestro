@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { SecretStorage } from "vscode";
 
+import { codexQuestionReply } from "../../agents/codexQuestionReply";
 import { CopilotConnector } from "../../agents/copilotConnector";
 import { CodexAppServerClient } from "../../agents/drivers/codexAppServerClient";
 import { CodexDriver } from "../../agents/drivers/codexDriver";
@@ -187,6 +188,121 @@ suite("External reply transports", () => {
     assert.strictEqual(await latestCompletedTurn(file), undefined);
   });
 
+  test("a live Desktop question offer accepts its exact answer once and refuses a stale or unrelated reply", async () => {
+    const id = randomUUID(),
+      dir = path.join(home, "sessions", "2026", "12", "09");
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, "rollout-2026-12-09T12-00-00-" + id + ".jsonl");
+    const questions = [{ title: "Pick?", options: ["Blue", "Green"] }];
+    const item = (type: string, id: string) => ({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        turn_id: "turn",
+        item: {
+          type,
+          id,
+          delivery: "async",
+          phase: "final_answer",
+          questions,
+          content: [{ type: "Text", text: "Pick?\n- Blue\n- Green" }],
+        },
+      },
+    });
+    const recs = [
+      {
+        type: "session_meta",
+        payload: {
+          id,
+          cwd: home,
+          source: "vscode",
+          originator: "Codex Desktop",
+        },
+      },
+      { type: "turn_context", payload: { turn_id: "turn", cwd: home } },
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+      item("AgentMessage", "q1"),
+      {
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "previous" },
+      },
+    ];
+    await fs.writeFile(
+      file,
+      recs.map((r) => JSON.stringify(r) + "\n").join(""),
+    );
+    const writes: string[] = [];
+    const quiet = new Date(Date.now() - 5 * 60_000);
+    await fs.utimes(file, quiet, quiet);
+    let writer = "desktop:123";
+    const driver = new CodexDriver({
+      platform: "darwin",
+      getCodexHome: () => home,
+      checkCliAvailable: async () => true,
+      checkExternalWriter: async () => writer,
+      createAppServerClient: () =>
+        ({
+          connect: async () => {},
+          close() {},
+          request: async (
+            method: string,
+            args: { input: { text: string }[] },
+          ) => {
+            if (method === "thread/turns/list") {
+              return { data: [{ id: "turn", status: "interrupted" }] };
+            }
+            if (method === "thread/queue/list") {
+              return { data: [] };
+            }
+            assert.equal(method, "thread/queue/add");
+            writes.push(args.input[0].text);
+            return { queuedSubmission: { id: "receipt" } };
+          },
+        }) as unknown as CodexAppServerClient,
+    });
+    const hub = new SessionHub([driver]);
+    const key = "codex:" + id;
+    const text = codexQuestionReply("q1", questions, ["Blue"]);
+    const offer = async () => {
+      const detail = await hub.getSessionDetail(key);
+      assert.ok(detail?.externalReplyToken);
+      return detail.externalReplyToken;
+    };
+    const send = (token: string, value = text) =>
+      hub.sendMessage(key, {
+        mode: "externalReply",
+        text: value,
+        clientRequestId: randomUUID(),
+        externalReplyToken: token,
+      });
+    try {
+      await driver.listSessions();
+      assert.strictEqual(
+        (await hub.getSessionDetail(key))?.status,
+        "waiting_question",
+      );
+      await assert.rejects(async () => send("missing"));
+      await assert.rejects(send(await offer(), "unrelated"));
+      await assert.rejects(
+        send(await offer(), codexQuestionReply("q2", questions, ["Blue"])),
+      );
+      const first = await offer();
+      writer = "desktop:456";
+      await assert.rejects(send(first));
+      assert.equal(writes.length, 0);
+      const accepted = await offer();
+      await send(accepted);
+      await assert.rejects(send(accepted));
+      assert.deepStrictEqual(writes, [text]);
+      await fs.appendFile(
+        file,
+        JSON.stringify(item("UserMessage", "reply")) + "\n",
+      );
+      assert.strictEqual(await driver.externalReplyState(id, "q1"), undefined);
+    } finally {
+      hub.dispose();
+    }
+  });
   test("a Codex queue waiting beyond the submission hold retains its receipt without another offer", async () => {
     const id = randomUUID(),
       dir = path.join(home, "sessions", "2026", "12", "09");

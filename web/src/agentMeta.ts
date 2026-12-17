@@ -39,7 +39,10 @@ export const AGENT_DISPLAY: Record<AgentId, AgentDisplayMeta> = {
 
 export function needsExternalReplyProbe(session: UnifiedSession): boolean {
   return (
-    session.status === "idle" &&
+    (session.status === "idle" ||
+      (session.agentId === "codex" &&
+        session.status === "waiting_question" &&
+        !!session.observedRequestId)) &&
     session.controlMode === "discovered" &&
     (session.agentId === "codex" || session.agentId === "copilot")
   );

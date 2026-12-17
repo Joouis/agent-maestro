@@ -290,6 +290,125 @@ suite("ClaudeDriver Discovery, Normalizer & Live Tail Test Suite", () => {
     assert.strictEqual(normalizer.turnSignal, "idle");
   });
 
+  test("reads a linked AskUserQuestion and explicit user decisions without treating config as approval", async () => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-000000000013";
+    const questions = [
+      {
+        header: "Color",
+        question: "Choose?",
+        options: [{ label: "Blue", description: "Sky" }],
+        multiSelect: false,
+      },
+    ];
+    const assistant = (call: string, name: string) => ({
+      type: "assistant",
+      uuid: call,
+      sessionId: id,
+      message: {
+        role: "assistant",
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: call, name, input: { questions } }],
+      },
+    });
+    const file = await writeClaudeSessionFile(tmpDir, "-workspace-live", id, [
+      {
+        type: "user",
+        uuid: "u",
+        sessionId: id,
+        cwd: "/workspace/live",
+        message: { role: "user", content: "Start" },
+      },
+      assistant("ask", "AskUserQuestion"),
+      assistant("other", "Read"),
+    ]);
+    await writePidRegistryFile(tmpDir, 4242, {
+      pid: 4242,
+      sessionId: id,
+      cwd: "/workspace/live",
+      status: "busy",
+      startedAt: Date.now(),
+    });
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => pid === 4242,
+    });
+    try {
+      const session = (await driver.listSessions(10))[0];
+      assert.strictEqual(session.status, "waiting_question");
+      assert.strictEqual(session.observedRequestId, "ask");
+      await driver.getEvents(id, 0);
+      assert.strictEqual(
+        (await driver.getSession(id))?.status,
+        "waiting_question",
+      );
+      const result = (call: string, source: string) => ({
+        type: "user",
+        sessionId: id,
+        message: {
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: call,
+              content: "native result",
+            },
+          ],
+        },
+        permissionDecision: { source, decision: "accept" },
+      });
+      await fs.appendFile(
+        file,
+        [
+          assistant("parallel", "Read"),
+          {
+            ...result("ask", "user_temporary"),
+            toolUseResult: {
+              questions,
+              answers: { "Choose?": "Blue" },
+              annotations: {},
+            },
+          },
+          assistant("file", "Edit"),
+          result("file", "user_temporary"),
+          assistant("auto", "Read"),
+          result("auto", "config"),
+        ]
+          .map((v) => JSON.stringify(v) + "\n")
+          .join(""),
+      );
+      const events = await driver.getEvents(id, 0);
+      const results = events.filter((e) => e.type === "tool_result");
+      assert.deepStrictEqual(results[0].questionAnswers, { "Choose?": "Blue" });
+      assert.deepStrictEqual(
+        results.filter((e) => e.approval).map((e) => e.callId),
+        ["file"],
+      );
+      assert.strictEqual(
+        (await driver.getSession(id))?.observedRequestId,
+        undefined,
+      );
+      // Exercise a background poll without a competing file watcher forcing a full broadcast.
+      const seen: string[] = [];
+      (
+        driver as unknown as { onSessionCb: (d: SessionDelta) => void }
+      ).onSessionCb = ({ session }) => {
+        if (session?.observedRequestId) {
+          seen.push(session.observedRequestId);
+        }
+      };
+      for (const call of ["second", "third"]) {
+        await fs.appendFile(
+          file,
+          JSON.stringify(assistant(call, "AskUserQuestion")) + "\n",
+        );
+        await driver.getEvents(id, 0);
+      }
+      assert.deepStrictEqual(seen, ["second", "third"]);
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("scans metadata past >64KB head boilerplate, prefers latest custom-title in tail, and resolves deep-link sessions outside top-N", async () => {
     const bigSessionId = "11111111-1111-4111-8111-111111111111";
     // Build > 72 KB of leading non-user boilerplate lines before the real user prompt

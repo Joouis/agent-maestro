@@ -667,6 +667,112 @@ it("does not re-render settled Markdown when another session or a new prompt arr
   expect(screen.queryByText("Fresh answer")).toBeTruthy();
 });
 
+it("alerts only on live requests buffered during peer sync and deduplicates a replay", async () => {
+  const alerts = vi.fn();
+  vi.stubGlobal(
+    "Notification",
+    class {
+      static permission = "granted";
+      constructor(title: string) {
+        alerts(title);
+      }
+      close() {}
+    },
+  );
+  localStorage.setItem("podium.browserFallbackNotifications", "1");
+  try {
+    const { row, global, machine } = await renderLiveConversation({
+      peer: true,
+    });
+    const live = {
+      ...row,
+      id: "ep:peer1234:codex:other",
+      nativeId: "other",
+      status: "waiting_question",
+      observedRequestId: "q",
+    };
+    const old = { ...live, id: "ep:peer1234:codex:old", nativeId: "old" };
+    const sync = {
+      endpointId: machine.id,
+      generation: 1,
+      sessions: [row, old, live],
+      liveRequestKeys: [live.id + ":observed:waiting_question:q"],
+    };
+    act(() =>
+      global.send("endpoint_sessions_sync", {
+        ...sync,
+        stale: true,
+        sessions: [row],
+        liveRequestKeys: [],
+      }),
+    );
+    act(() => global.send("endpoint_sessions_sync", sync));
+    expect(alerts).toHaveBeenCalledTimes(1);
+    act(() => global.send("endpoint_sessions_sync", sync));
+    act(() =>
+      global.send("session_upsert", {
+        type: "session_upsert",
+        session: live,
+        sessionId: live.id,
+      }),
+    );
+    expect(alerts).toHaveBeenCalledTimes(1);
+    const reconnected = {
+      ...sync,
+      liveRequestKeys: [],
+      sessions: [row, old, { ...live, observedRequestId: "opened-offline" }],
+    };
+    act(() => global.send("endpoint_sessions_sync", reconnected));
+    act(() => global.send("endpoint_sessions_sync", reconnected));
+    expect(alerts).toHaveBeenCalledTimes(2);
+  } finally {
+    localStorage.removeItem("podium.browserFallbackNotifications");
+  }
+});
+
+it("keeps an observed question actionable through an empty runtime interaction replay", async () => {
+  const { row, global, stream, emit } = await renderLiveConversation({
+    mode: "replaying",
+  });
+  const waiting = {
+    ...row,
+    observedRequestId: "call",
+    status: "waiting_question" as const,
+  };
+  vi.spyOn(api, "fetchSession").mockResolvedValue({
+    ...waiting,
+    lockState: "busy",
+    externalReplyToken: "one-use",
+    capabilities: { ...waiting.capabilities, replyToExternalSession: true },
+  });
+  await act(async () => {
+    global.send("session_upsert", {
+      type: "session_upsert",
+      sessionId: row.id,
+      session: waiting,
+    });
+    emit({
+      type: "tool_call",
+      callId: "call",
+      name: "request_user_input_async",
+      kind: "other",
+      status: "running",
+      input: { questions: [{ title: "Choose?", options: ["Blue", "Green"] }] },
+    });
+    emit({
+      type: "assistant_text",
+      phase: "final",
+      id: "call",
+      text: "Choose?\n- Blue\n- Green",
+    });
+    stream.send("replay_complete", {});
+  });
+  expect(
+    await screen.findByRole("button", { name: "Queue answer" }),
+  ).toHaveProperty("disabled", true);
+  expect(screen.getByText("Input needed")).toBeTruthy();
+});
+
 it("accepts refreshed managed status after an empty card replay", async () => {
   const { row, stream, replace } = await renderLiveConversation({
     managed: true,

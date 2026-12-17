@@ -11,6 +11,7 @@ import {
   useSyncExternalStore,
 } from "react";
 
+import { notificationRequests } from "../../src/agents/interactionSignals";
 import {
   ApiError,
   createEndpoint,
@@ -376,6 +377,7 @@ export function App() {
   const fallbackNotificationsRef = useRef<Map<string, Notification[]>>(
     new Map(),
   );
+  const syncedFallbackPeers = useRef(new Set<string>());
   const fallbackNotifiedRequestsRef = useRef<Set<string>>(new Set());
   const fallbackCooldownsRef = useRef<Map<string, number>>(new Map());
   const lastSettingsRef = useRef<{
@@ -532,6 +534,7 @@ export function App() {
     if (!endpointId || endpointId === "local") {
       return;
     }
+    syncedFallbackPeers.current.delete(endpointId);
     setSessions((prev) =>
       prev.filter((s) => getSessionEndpointId(s) !== endpointId),
     );
@@ -558,6 +561,7 @@ export function App() {
       if (!endpointId || endpointId === "local") {
         return;
       }
+      syncedFallbackPeers.current.delete(endpointId);
       deletedEndpointsRef.current.add(endpointId);
       drafts.dropWhere((id) => getEndpointIdFromSessionId(id) === endpointId);
       purgeEndpointDraftStorage(endpointId);
@@ -978,6 +982,9 @@ export function App() {
                 ? {
                     ...ep,
                     enabled: ev.status !== "disabled",
+                    ...(ev.privateTunnel !== undefined
+                      ? { privateTunnel: ev.privateTunnel }
+                      : {}),
                     status: ev.status,
                     lastError: ev.lastError,
                     lastErrorCode: ev.lastErrorCode,
@@ -1015,6 +1022,20 @@ export function App() {
             deletedEndpointsRef.current,
           );
           if (excluded.has(ev.endpointId)) return;
+          // Only a current peer snapshot establishes a baseline. A cached offline replay cannot.
+          const reconnect = syncedFallbackPeers.current.has(ev.endpointId);
+          if (!ev.stale) syncedFallbackPeers.current.add(ev.endpointId);
+          if (!ev.stale && (reconnect || ev.liveRequestKeys?.length)) {
+            const live = reconnect ? "reconnect" : new Set(ev.liveRequestKeys);
+            const previous = new Map(sessionsRef.current.map((s) => [s.id, s]));
+            for (const row of ev.sessions) {
+              maybeShowForegroundFallbackAlertRef.current(
+                previous.get(row.id),
+                row,
+                live,
+              );
+            }
+          }
           if (scan.current) {
             scan.current.synced.add(ev.endpointId);
             // A peer may confirm the selected session while its detail lookup is still in flight.
@@ -1984,7 +2005,11 @@ export function App() {
   );
 
   const maybeShowForegroundFallbackAlert = useCallback(
-    (prev: UnifiedSession | undefined, incoming: UnifiedSession) => {
+    (
+      prev: UnifiedSession | undefined,
+      incoming: UnifiedSession,
+      live?: ReadonlySet<string> | "reconnect",
+    ) => {
       // Skip all tracking allocations when foreground fallback is disabled or
       // suppressed by a healthy Web Push subscription.
       if (
@@ -2032,14 +2057,15 @@ export function App() {
       const isRemote =
         getSessionEndpointId(incoming) !== "local" ||
         incoming.id.startsWith("ep:");
-      const pending = incoming.pendingInteractions ?? [];
+      const pending = notificationRequests(incoming);
       if (pending.length > 0) {
         const prevPendingIds = new Set(
-          (prev?.pendingInteractions ?? []).map((p) => p.requestId),
+          (prev ? notificationRequests(prev) : []).map((p) => p.requestId),
         );
         for (const item of pending) {
           const reqKey = `${incoming.id}:${item.requestId}`;
           if (
+            (!live || live === "reconnect" || live.has(reqKey)) &&
             !prevPendingIds.has(item.requestId) &&
             !fallbackNotifiedRequestsRef.current.has(reqKey)
           ) {
@@ -2053,6 +2079,7 @@ export function App() {
           }
         }
       } else if (
+        !live &&
         (incoming.status === "waiting_approval" ||
           incoming.status === "waiting_question") &&
         prev !== undefined &&
@@ -2072,6 +2099,8 @@ export function App() {
         }
       }
 
+      // A peer snapshot can include unrelated history alongside its buffered requests.
+      if (live) return;
       const enteredError =
         incoming.status === "error" && prev?.status !== "error";
       const newLastError =

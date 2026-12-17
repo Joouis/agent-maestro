@@ -16,8 +16,9 @@ function readingKey(event: UnifiedEvent): string | undefined {
     case "assistant_thinking":
       return "thinking:" + event.id;
     case "tool_call":
-    case "tool_result":
       return "tool:" + event.callId;
+    case "tool_result":
+      return "result:" + event.callId;
     default:
       return undefined;
   }
@@ -40,7 +41,11 @@ export function transcriptWindow(
   }
   // A truncated log may still contain the saved message under a new sequence.
   const includeSeq = page.anchorKey
-    ? events.find((e) => readingKey(e) === page.anchorKey)?.seq
+    ? events.find(
+        (e) =>
+          readingKey(e) === page.anchorKey ||
+          (e.type === "tool_result" && page.anchorKey === "tool:" + e.callId),
+      )?.seq
     : page.includeSeq;
   let start = end;
   let turns = 0;

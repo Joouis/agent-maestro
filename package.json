@@ -180,6 +180,16 @@
         "category": "Agent Maestro"
       },
       {
+        "command": "agent-maestro.connectPrivateDevTunnel",
+        "title": "Connect Private Dev Tunnel",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.disconnectPrivateDevTunnel",
+        "title": "Disconnect Private Dev Tunnel",
+        "category": "Agent Maestro"
+      },
+      {
         "command": "agent-maestro.openPodiumOnPhone",
         "title": "Set Up Podium Anywhere",
         "category": "Agent Maestro"

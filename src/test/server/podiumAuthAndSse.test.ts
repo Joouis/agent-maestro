@@ -935,6 +935,10 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
         [...older, ...latest],
       );
       assert.deepEqual(
+        await get("turnLimit=5&includeSeq=80&anchorKey=result%3At3"),
+        [...older, ...latest],
+      );
+      assert.deepEqual(
         await get("turnLimit=5&includeSeq=2&anchorKey=tool%3Aremoved"),
         latest,
       );

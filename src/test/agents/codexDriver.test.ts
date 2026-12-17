@@ -27,6 +27,97 @@ suite("CodexDriver Test Suite", () => {
   });
 
   suite("CodexRolloutNormalizer", () => {
+    test("strips internal parts before joining Codex goal content", () => {
+      for (const type of ["event_msg", "response_item"]) {
+        const n = new CodexRolloutNormalizer("demo", "2026-12-18T01:00:00Z");
+        const content = [
+          { text: "<codex_internal_context>hidden</codex_internal_context>" },
+          { text: "<external_goal_objective>Plan</external_goal_objective>" },
+        ];
+        const payload =
+          type === "event_msg"
+            ? { type: "item_completed", item: { type: "UserMessage", content } }
+            : { type: "message", role: "user", content };
+        const [event] = n.feedLine(JSON.stringify({ type, payload }));
+        assert.ok(event?.type === "user_message");
+        assert.strictEqual(event.text, "/goal Plan");
+        assert.strictEqual(n.meta.title, "/goal Plan");
+      }
+    });
+    test("keeps a Desktop goal in mixed history once, across read boundaries and automatic updates", () => {
+      const n = new CodexRolloutNormalizer("demo", "2026-12-18T01:00:00Z");
+      const feed = (type: string, payload: object) =>
+        n.feedLine(JSON.stringify({ type, payload }));
+      const item = (type: string, text: string) =>
+        feed("event_msg", {
+          type: "item_completed",
+          item: { id: "text", type, content: [{ type: "Text", text }] },
+        });
+      const update = (status: string, tokensUsed: number) =>
+        feed("event_msg", {
+          type: "thread_goal_updated",
+          threadId: "demo",
+          goal: {
+            threadId: "demo",
+            objective: "Build\nand test",
+            createdAt: 10,
+            updatedAt: 10 + tokensUsed,
+            status,
+            tokensUsed,
+          },
+        });
+      const wrapper = (text: string) =>
+        feed("response_item", {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text }],
+        });
+      item("UserMessage", "Hello");
+      item("AgentMessage", "Hi");
+      feed("event_msg", { type: "task_complete", turn_id: "prior" });
+      assert.deepStrictEqual(update("active", 0), []);
+      const start = feed("event_msg", {
+        type: "task_started",
+        turn_id: "goal-turn",
+      });
+      assert.strictEqual(start.length, 2);
+      const goal = start[1];
+      assert.ok(goal.type === "user_message");
+      assert.strictEqual(goal.turnId, "goal-turn");
+      assert.strictEqual(goal.text, "/goal Build\nand test");
+      assert.deepStrictEqual(
+        wrapper(
+          "<external_goal_objective>Build\nand test</external_goal_objective>",
+        ),
+        [],
+      );
+      assert.deepStrictEqual(
+        wrapper(
+          '<codex_internal_context source="goal">private instructions</codex_internal_context>',
+        ),
+        [],
+      );
+      assert.deepStrictEqual(
+        item(
+          "UserMessage",
+          "<external_goal_objective>Build\nand test</external_goal_objective>",
+        ),
+        [],
+      );
+      assert.deepStrictEqual(update("active", 12), []);
+      feed("event_msg", { type: "task_complete", turn_id: "goal-turn" });
+      update("complete", 22);
+      update("active", 24);
+      assert.strictEqual(
+        feed("event_msg", { type: "task_started", turn_id: "auto" }).length,
+        1,
+      );
+      const [next] = wrapper(
+        "<external_goal_objective>Next</external_goal_objective>",
+      );
+      assert.ok(next.type === "user_message" && next.text === "/goal Next");
+      assert.deepStrictEqual(n.flushFallbackMessages(), []);
+    });
     test("normalizes modern Codex rollout records and deduplicates response_item mirrors", () => {
       const normalizer = new CodexRolloutNormalizer(
         "fallback-id",
@@ -565,6 +656,81 @@ suite("CodexDriver Test Suite", () => {
         driver.dispose();
       }
     });
+    test("observes an asynchronous question from metadata and clears it on a user reply", async () => {
+      const id = "question";
+      const file = path.join(
+        tmpDir,
+        "sessions",
+        "2026",
+        "12",
+        "14",
+        "rollout-2026-12-14T12-00-00-question.jsonl",
+      );
+      const item = (value: object) => ({
+        type: "event_msg",
+        payload: { type: "item_completed", turn_id: "a", item: value },
+      });
+      await writeJsonl(file, [
+        { type: "session_meta", payload: { id, cwd: "/project" } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: "a" } },
+        item({
+          type: "UserMessage",
+          id: "initial",
+          content: [{ type: "Text", text: "Start" }],
+        }),
+        // The lightweight scan no longer sees task_started after a large tool result.
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "long",
+            output: "x".repeat(192 * 1024),
+          },
+        },
+        item({
+          type: "AgentMessage",
+          id: "q1",
+          phase: "final_answer",
+          delivery: "async",
+          questions: [{ title: "Pick?" }],
+          content: [{ type: "Text", text: "Pick?" }],
+        }),
+        {
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "older-turn" },
+        },
+      ]);
+      const driver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => false,
+      });
+      try {
+        assert.strictEqual(
+          (await driver.listSessions())[0]?.status,
+          "waiting_question",
+        );
+        await driver.getEvents(id, 0);
+        assert.strictEqual(
+          (await driver.getSession(id))?.observedRequestId,
+          "q1",
+        );
+        await fs.appendFile(
+          file,
+          JSON.stringify(
+            item({
+              type: "UserMessage",
+              id: "u",
+              content: [{ type: "Text", text: "Response" }],
+            }),
+          ) + "\n",
+        );
+        await driver.getEvents(id, 0);
+        assert.strictEqual((await driver.getSession(id))?.status, "running");
+      } finally {
+        driver.dispose();
+      }
+    });
+
     test("inherited Codex metadata cannot replace the owner of a child rollout", async () => {
       const dir = path.join(tmpDir, "sessions", "2026", "12", "14");
       const parent = {

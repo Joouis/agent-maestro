@@ -304,6 +304,10 @@ export interface UnifiedSession {
   /** Canonical session ID (`${agentId}:${nativeId}`) this session was forked from, when applicable. */
   forkedFrom?: string;
   pendingInteractions?: PendingInteraction[];
+  /** Native prompt visible in a transcript. Never a control request ID. */
+  observedRequestId?: string;
+  /** Concurrent approval prompts beyond the first, for alert deduplication only. */
+  additionalApprovalIds?: string[];
   /** Owning endpoint identifier ("local" or remote endpoint ID). */
   endpointId?: string;
   /** Human-readable owning endpoint label (set for remote federated sessions). */
@@ -372,6 +376,11 @@ export type UnifiedEvent =
       type: "tool_result";
       callId: string;
       output: string;
+      questionAnswers?: Record<string, string>;
+      approval?: {
+        decision: "accepted" | "declined" | "cancelled";
+        byPolicy?: boolean;
+      };
       isError?: boolean;
       exitCode?: number;
     }
@@ -487,6 +496,7 @@ export type EndpointStatus =
   | "federation_unavailable";
 
 export interface StoredEndpointRecord {
+  privateTunnelId?: string;
   id: string;
   name: string;
   baseUrl: string;
@@ -505,6 +515,7 @@ export interface StoredEndpointRecord {
 }
 
 export interface EndpointPublicView {
+  privateTunnel?: boolean;
   id: string;
   name: string;
   baseUrl: string;
@@ -525,6 +536,7 @@ export interface EndpointPublicView {
 }
 
 export interface EndpointStatusEvent {
+  privateTunnel?: boolean;
   endpointId: string;
   status: EndpointStatus;
   latencyMs?: number;
@@ -550,9 +562,8 @@ export interface EndpointSessionsSyncEvent {
    */
   upstreamActive?: boolean;
   /**
-   * Internal-only keys (`${sessionId}:${requestId}`) of pending interactions
-   * received live in `syncBuffer` while the initial peer snapshot was in flight.
-   * Stripped before serializing browser SSE frames.
+   * Keys (`${sessionId}:${requestId}`) received while the peer snapshot was in flight.
+   * Both notification paths use them to distinguish live requests from history.
    */
   liveRequestKeys?: string[];
   /**

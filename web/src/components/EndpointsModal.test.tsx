@@ -49,6 +49,94 @@ describe("EndpointsModal", () => {
     }
   });
 
+  it("shows a temporary private connection outage without prompting to pair again", () => {
+    const endpoint = {
+      ...REMOTE_ENDPOINT,
+      status: "unreachable" as const,
+      lastErrorCode: "tunnel_access_unavailable",
+      lastError: "Temporarily offline",
+    };
+    render(
+      <EndpointsModal
+        open
+        localNode={LOCAL_NODE}
+        endpoints={[endpoint]}
+        federationAllowed
+        onClose={vi.fn()}
+        onTestCandidate={vi.fn()}
+        onTestSaved={vi.fn()}
+        onCreateEndpoint={vi.fn()}
+        onUpdateEndpoint={vi.fn()}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Offline")).toBeTruthy();
+    expect(screen.queryByText("Tunnel access")).toBeNull();
+    expect(screen.getByText("Temporarily offline")).toBeTruthy();
+  });
+
+  it("recognizes copied Podium links and shows private access on the primary without sending a tunnel credential", async () => {
+    const onTestCandidate = vi.fn().mockResolvedValue({
+      ok: false,
+      code: "tunnel_auth_required",
+      message: "Sign in on the primary.",
+    });
+    const onCreateEndpoint = vi.fn().mockResolvedValue(REMOTE_ENDPOINT);
+    render(
+      <EndpointsModal
+        open
+        localNode={LOCAL_NODE}
+        endpoints={[]}
+        federationAllowed
+        onClose={vi.fn()}
+        onTestCandidate={onTestCandidate}
+        onTestSaved={vi.fn()}
+        onCreateEndpoint={onCreateEndpoint}
+        onUpdateEndpoint={vi.fn()}
+        onDeleteEndpoint={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("open-add-endpoint-button"));
+    const input = screen.getByLabelText("Endpoint URL");
+    fireEvent.change(input, {
+      target: { value: REMOTE_ENDPOINT.baseUrl + "/podium?key=example" },
+    });
+    expect(screen.getByTestId("test-endpoint-button")).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(screen.getByText(/Remove credentials/)).toBeTruthy();
+    fireEvent.change(input, {
+      target: { value: REMOTE_ENDPOINT.baseUrl + "/podium" },
+    });
+    fireEvent.change(screen.getByLabelText("Display Name"), {
+      target: { value: "Remote" },
+    });
+    fireEvent.click(screen.getByTestId("test-endpoint-button"));
+    await screen.findByText("Sign in on the primary.");
+    expect(
+      screen.getByText("Set up private access").closest("details")?.open,
+    ).toBe(true);
+    expect(
+      screen.getByText("Agent Maestro: Connect Private Dev Tunnel")
+        .parentElement?.textContent,
+    ).toContain(LOCAL_NODE.hostname);
+    expect(onTestCandidate).toHaveBeenCalledWith({
+      baseUrl: REMOTE_ENDPOINT.baseUrl,
+    });
+    fireEvent.change(screen.getByLabelText(/Remote Admin API Key/), {
+      target: { value: "example-key" },
+    });
+    fireEvent.click(screen.getByTestId("save-endpoint-button"));
+    await waitFor(() =>
+      expect(onCreateEndpoint).toHaveBeenCalledWith({
+        name: "Remote",
+        baseUrl: REMOTE_ENDPOINT.baseUrl,
+        apiKey: "example-key",
+      }),
+    );
+  });
+
   it("sets #root inert, traps focus, and closes on Escape", () => {
     const rootDiv = document.createElement("div");
     rootDiv.id = "root";

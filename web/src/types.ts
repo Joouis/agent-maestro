@@ -213,6 +213,10 @@ export interface UnifiedSession {
   lastError?: string;
   forkedFrom?: string;
   pendingInteractions?: PendingInteraction[];
+  /** Native prompt visible in a transcript. Never a control request ID. */
+  observedRequestId?: string;
+  /** Concurrent approval prompts beyond the first, for alert deduplication only. */
+  additionalApprovalIds?: string[];
   endpointId?: string;
   endpointName?: string;
   createdAt: string;
@@ -279,6 +283,11 @@ export type UnifiedEvent =
       type: "tool_result";
       callId: string;
       output: string;
+      questionAnswers?: Record<string, string>;
+      approval?: {
+        decision: "accepted" | "declined" | "cancelled";
+        byPolicy?: boolean;
+      };
       isError?: boolean;
       exitCode?: number;
     }
@@ -356,6 +365,7 @@ export type EndpointStatus =
   | "federation_unavailable";
 
 export interface EndpointPublicView {
+  privateTunnel?: boolean;
   id: string;
   name: string;
   baseUrl: string;
@@ -473,6 +483,7 @@ export interface UpdateEndpointInput {
 }
 
 export interface EndpointStatusEvent {
+  privateTunnel?: boolean;
   endpointId: string;
   status: EndpointStatus;
   latencyMs?: number;
@@ -482,6 +493,8 @@ export interface EndpointStatusEvent {
 }
 
 export interface EndpointSessionsSyncEvent {
+  stale?: boolean;
+  liveRequestKeys?: string[];
   endpointId: string;
   generation: number;
   sessions: UnifiedSession[];

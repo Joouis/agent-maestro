@@ -107,7 +107,9 @@ export function applyProgress(
       : {}),
     pendingInteractions,
     status:
-      changes.pendingInteractions?.length === 0 && status.startsWith("waiting_")
+      !row.observedRequestId &&
+      changes.pendingInteractions?.length === 0 &&
+      status.startsWith("waiting_")
         ? "running"
         : status,
   };

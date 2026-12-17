@@ -2,7 +2,6 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowUp,
-  Loader2,
   Lock,
   RotateCw,
   Shield,
@@ -22,6 +21,7 @@ import {
   isRemoteSession,
 } from "../types";
 import { submitOnEnter } from "../utils/messageInput";
+import { ComposerBox } from "./ComposerBox";
 import { SessionConfigToolbar } from "./SessionConfigToolbar";
 import { getComposerState } from "./composerState";
 import { ReplyDrafts, useReplyDraft } from "./replyDrafts";
@@ -326,13 +326,13 @@ export function Composer({
       label: action.label,
       title: action.title,
       onClick: submitMessage,
-      icon: <ArrowUp className="h-4 w-4 stroke-[2.25]" />,
+      icon: <ArrowUp className="size-3.5 stroke-[2.25]" />,
       disabled: !action.canSubmit,
       busy: action.busy,
     };
   }
   const button = getActionButton();
-  const busy = interrupting || recheckingLock || button.busy;
+  const busy = interrupting || recheckingLock || !!button.busy;
 
   return (
     <div className="pointer-events-none px-3 pb-3 md:px-6 md:pb-4">
@@ -494,12 +494,31 @@ export function Composer({
             );
           })()}
 
-        <div
-          className={`flex items-end gap-2 rounded-2xl border px-3.5 py-2 backdrop-blur-xl transition ${
-            input.readOnly
-              ? "border-slate-200/90 bg-white/75 shadow-sm shadow-slate-900/5 dark:border-slate-800/90 dark:bg-slate-900/75 dark:shadow-lg dark:shadow-black/30"
-              : "border-slate-200/95 bg-white/85 shadow-lg shadow-slate-900/8 focus-within:border-indigo-400 focus-within:bg-white/95 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-900/80 dark:shadow-xl dark:shadow-black/40 dark:ring-1 dark:ring-white/5 dark:focus-within:border-indigo-400/70 dark:focus-within:bg-slate-900/95 dark:focus-within:ring-indigo-400/20"
-          }`}
+        <ComposerBox
+          readOnly={input.readOnly}
+          action={{
+            disabled: busy || !!button.disabled,
+            busy,
+            label: button.label,
+            title: button.title,
+            onClick: button.onClick,
+            icon: button.icon,
+          }}
+          controls={
+            <SessionConfigToolbar
+              session={session}
+              options={configOptions}
+              loading={configOptionsLoading}
+              disabled={state.configDisabled}
+              onUpdateConfig={
+                onUpdateSessionConfig
+                  ? (patch) => onUpdateSessionConfig(session.id, patch)
+                  : undefined
+              }
+              onUpdatingChange={setConfigUpdating}
+              onError={setError}
+            />
+          }
         >
           {input.lockHint && (
             <span className="flex h-8 shrink-0 items-center">
@@ -527,40 +546,7 @@ export function Composer({
                 : "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
             }
           />
-
-          <button
-            type="button"
-            disabled={busy || button.disabled}
-            aria-busy={busy || undefined}
-            aria-label={button.label}
-            title={button.title}
-            onClick={(event) => {
-              // A fast response can put a different action under the second click.
-              if (event.detail <= 1) void button.onClick();
-            }}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-white shadow-2xs transition enabled:hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-35 disabled:aria-busy:opacity-70 dark:bg-indigo-600 dark:enabled:hover:bg-indigo-500"
-          >
-            {busy ? (
-              <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-            ) : (
-              button.icon
-            )}
-          </button>
-        </div>
-
-        <SessionConfigToolbar
-          session={session}
-          options={configOptions}
-          loading={configOptionsLoading}
-          disabled={state.configDisabled}
-          onUpdateConfig={
-            onUpdateSessionConfig
-              ? (patch) => onUpdateSessionConfig(session.id, patch)
-              : undefined
-          }
-          onUpdatingChange={setConfigUpdating}
-          onError={setError}
-        />
+        </ComposerBox>
       </div>
     </div>
   );

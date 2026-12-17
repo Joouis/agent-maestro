@@ -27,6 +27,7 @@ import type {
 } from "../types";
 import { messageShortcuts, submitOnEnter } from "../utils/messageInput";
 import { BrandIcon } from "./BrandIcon";
+import { ComposerBox } from "./ComposerBox";
 import {
   ConfigMenu,
   formatEffortDisplay,
@@ -852,158 +853,160 @@ export function NewChatPane({
             </div>
           )}
 
-          <div className="rounded-2xl border border-slate-200/90 bg-white shadow-sm transition focus-within:border-indigo-400/80 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-900 dark:focus-within:border-indigo-400/70">
-            <div className="flex items-end gap-2 px-3 py-2">
-              <textarea
-                ref={textareaRef}
-                data-draft-prompt
-                rows={2}
-                value={text}
-                disabled={submitting}
-                onChange={(e) => {
-                  const nextValue = e.target.value;
-                  const unchanged = nextValue.trim() === text.trim();
-                  setText(nextValue);
-                  if (!unchanged) {
-                    if (submitError) {
-                      setSubmitError(null);
-                    }
-                    resetIdempotencyIfDraftChanged();
+          <ComposerBox
+            action={{
+              disabled: !canSend,
+              busy: submitting,
+              label: "Start new chat",
+              title: `Send ${messageShortcuts()}`,
+              onClick: handleSubmit,
+              icon: <ArrowUp className="size-3.5 stroke-[2.25]" />,
+            }}
+            controls={
+              <div
+                ref={configBarRef}
+                data-testid="draft-config-toolbar"
+                className="flex min-w-0 items-center gap-0.5"
+              >
+                <ConfigMenu
+                  fieldLabel="Model"
+                  placeholder="Default"
+                  value={model}
+                  displayLabel={selectedModelMeta?.label ?? model}
+                  title={
+                    selectedModelMeta?.description
+                      ? `${selectedModelMeta.label} — ${selectedModelMeta.description}`
+                      : model
+                        ? `Model: ${model}`
+                        : "Model (Default)"
                   }
-                }}
-                enterKeyHint="enter"
-                onKeyDown={(event) => submitOnEnter(event, handleSubmit)}
-                placeholder="What would you like to work on?"
-                aria-label="Initial prompt"
-                className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent text-sm leading-relaxed text-slate-900 outline-none placeholder:text-slate-400 disabled:opacity-60 dark:text-slate-100 dark:placeholder:text-slate-500"
-              />
-              <button
-                type="button"
-                disabled={!canSend}
-                onClick={() => void handleSubmit()}
-                aria-label="Start new chat"
-                title={`Send ${messageShortcuts()}`}
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-slate-800 dark:disabled:text-slate-600"
-              >
-                {submitting ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <ArrowUp className="h-4 w-4" />
+                  icon={<Cpu className="h-3 w-3" />}
+                  options={modelOptions}
+                  editable={
+                    !submitting &&
+                    !targetUnavailable &&
+                    agentCanCreate &&
+                    modelOptions.length > 0
+                  }
+                  open={openMenu === "model"}
+                  saving={false}
+                  busyAny={submitting}
+                  align="left"
+                  onOpenChange={(next) => setOpenMenu(next ? "model" : null)}
+                  onSelect={(nextModel) =>
+                    selectModelChoice({ model: nextModel })
+                  }
+                />
+
+                <ConfigMenu
+                  fieldLabel="Reasoning effort"
+                  placeholder="Auto"
+                  value={effort}
+                  displayLabel={
+                    effort ? formatEffortDisplay(effort) : undefined
+                  }
+                  title={
+                    effort
+                      ? `Reasoning effort: ${formatEffortDisplay(effort)}`
+                      : "Reasoning effort"
+                  }
+                  icon={<Gauge className="h-3 w-3" />}
+                  options={effortOptions}
+                  editable={
+                    !submitting &&
+                    !targetUnavailable &&
+                    agentCanCreate &&
+                    effortOptions.length > 0
+                  }
+                  open={openMenu === "effort"}
+                  saving={false}
+                  busyAny={submitting}
+                  align="left"
+                  compactMenu
+                  onOpenChange={(next) => setOpenMenu(next ? "effort" : null)}
+                  onSelect={(nextEffort) =>
+                    selectModelChoice({ effort: nextEffort })
+                  }
+                />
+
+                <ConfigMenu
+                  fieldLabel="Permission mode"
+                  placeholder="Mode"
+                  value={effectivePermissionMode}
+                  displayLabel={permMeta?.label}
+                  title={
+                    permMeta
+                      ? permMeta.dangerous
+                        ? `${permMeta.label} — skips approval prompts (elevated risk)`
+                        : `Permission mode: ${permMeta.label}`
+                      : "Permission mode"
+                  }
+                  icon={
+                    permMeta?.dangerous ? (
+                      <AlertTriangle className="h-3 w-3" />
+                    ) : (
+                      <Shield className="h-3 w-3" />
+                    )
+                  }
+                  options={permOptions}
+                  editable={
+                    !submitting &&
+                    !targetUnavailable &&
+                    agentCanCreate &&
+                    permOptions.length > 0
+                  }
+                  open={openMenu === "permissionMode"}
+                  saving={false}
+                  busyAny={submitting}
+                  dangerous={Boolean(permMeta?.dangerous)}
+                  align="right"
+                  separateDangerous
+                  onOpenChange={(next) =>
+                    setOpenMenu(next ? "permissionMode" : null)
+                  }
+                  onSelect={handleSelectPermissionMode}
+                />
+
+                {isConfigLoading && (
+                  <span
+                    className="ml-0.5 inline-flex items-center gap-1 text-[10.5px] text-slate-400 dark:text-slate-500"
+                    aria-live="polite"
+                  >
+                    <Loader2
+                      className="h-3 w-3 animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span className="sr-only">Loading options...</span>
+                  </span>
                 )}
-              </button>
-            </div>
-          </div>
-
-          <div
-            ref={configBarRef}
-            data-testid="draft-config-toolbar"
-            className="relative mt-1.5 flex flex-wrap items-center gap-0.5 px-1.5"
+              </div>
+            }
           >
-            <ConfigMenu
-              fieldLabel="Model"
-              placeholder="Default"
-              value={model}
-              displayLabel={selectedModelMeta?.label ?? model}
-              title={
-                selectedModelMeta?.description
-                  ? `${selectedModelMeta.label} — ${selectedModelMeta.description}`
-                  : model
-                    ? `Model: ${model}`
-                    : "Model (Default)"
-              }
-              icon={<Cpu className="h-3 w-3" />}
-              options={modelOptions}
-              editable={
-                !submitting &&
-                !targetUnavailable &&
-                agentCanCreate &&
-                modelOptions.length > 0
-              }
-              open={openMenu === "model"}
-              saving={false}
-              busyAny={submitting}
-              align="left"
-              onOpenChange={(next) => setOpenMenu(next ? "model" : null)}
-              onSelect={(nextModel) => selectModelChoice({ model: nextModel })}
+            {" "}
+            <textarea
+              ref={textareaRef}
+              data-draft-prompt
+              rows={2}
+              value={text}
+              disabled={submitting}
+              onChange={(e) => {
+                const nextValue = e.target.value;
+                const unchanged = nextValue.trim() === text.trim();
+                setText(nextValue);
+                if (!unchanged) {
+                  if (submitError) {
+                    setSubmitError(null);
+                  }
+                  resetIdempotencyIfDraftChanged();
+                }
+              }}
+              enterKeyHint="enter"
+              onKeyDown={(event) => submitOnEnter(event, handleSubmit)}
+              placeholder="What would you like to work on?"
+              aria-label="Initial prompt"
+              className="max-h-40 min-h-[44px] min-w-0 flex-1 resize-none bg-transparent text-base sm:text-sm leading-relaxed text-slate-900 outline-none placeholder:text-slate-400 disabled:opacity-60 dark:text-slate-100 dark:placeholder:text-slate-500"
             />
-
-            <ConfigMenu
-              fieldLabel="Reasoning effort"
-              placeholder="Auto"
-              value={effort}
-              displayLabel={effort ? formatEffortDisplay(effort) : undefined}
-              title={
-                effort
-                  ? `Reasoning effort: ${formatEffortDisplay(effort)}`
-                  : "Reasoning effort"
-              }
-              icon={<Gauge className="h-3 w-3" />}
-              options={effortOptions}
-              editable={
-                !submitting &&
-                !targetUnavailable &&
-                agentCanCreate &&
-                effortOptions.length > 0
-              }
-              open={openMenu === "effort"}
-              saving={false}
-              busyAny={submitting}
-              align="left"
-              compactMenu
-              onOpenChange={(next) => setOpenMenu(next ? "effort" : null)}
-              onSelect={(nextEffort) =>
-                selectModelChoice({ effort: nextEffort })
-              }
-            />
-
-            <ConfigMenu
-              fieldLabel="Permission mode"
-              placeholder="Mode"
-              value={effectivePermissionMode}
-              displayLabel={permMeta?.label}
-              title={
-                permMeta
-                  ? permMeta.dangerous
-                    ? `${permMeta.label} — skips approval prompts (elevated risk)`
-                    : `Permission mode: ${permMeta.label}`
-                  : "Permission mode"
-              }
-              icon={
-                permMeta?.dangerous ? (
-                  <AlertTriangle className="h-3 w-3" />
-                ) : (
-                  <Shield className="h-3 w-3" />
-                )
-              }
-              options={permOptions}
-              editable={
-                !submitting &&
-                !targetUnavailable &&
-                agentCanCreate &&
-                permOptions.length > 0
-              }
-              open={openMenu === "permissionMode"}
-              saving={false}
-              busyAny={submitting}
-              dangerous={Boolean(permMeta?.dangerous)}
-              align="right"
-              separateDangerous
-              onOpenChange={(next) =>
-                setOpenMenu(next ? "permissionMode" : null)
-              }
-              onSelect={handleSelectPermissionMode}
-            />
-
-            {isConfigLoading && (
-              <span
-                className="ml-0.5 inline-flex items-center gap-1 text-[10.5px] text-slate-400 dark:text-slate-500"
-                aria-live="polite"
-              >
-                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                <span className="sr-only">Loading options...</span>
-              </span>
-            )}
-          </div>
+          </ComposerBox>
         </div>
       </div>
     </main>

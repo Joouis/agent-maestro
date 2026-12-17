@@ -9,6 +9,7 @@ import {
 } from "./types";
 
 interface Offer {
+  questionId?: string;
   state: string;
   token: string;
   until: number;
@@ -58,6 +59,7 @@ export class ExternalReplies {
   private withOffer(session: UnifiedSession, offer: Offer): UnifiedSession {
     return {
       ...session,
+      ...(offer.questionId ? { status: "waiting_question" as const } : {}),
       externalReplyContext: this.context(session, offer),
       externalReplyToken: offer.token,
       capabilities: { ...session.capabilities, replyToExternalSession: true },
@@ -70,11 +72,16 @@ export class ExternalReplies {
   ): Promise<UnifiedSession> {
     this.prune();
     const current = this.offers.get(s.id);
+    const questionId =
+      s.agentId === "codex" &&
+      (s.status === "waiting_question" || s.status === "idle")
+        ? s.observedRequestId
+        : undefined;
     if (
       this.disposed ||
       !driver.externalReplyState ||
       !driver.sendExternalReply ||
-      s.status !== "idle" ||
+      (s.status !== "idle" && !questionId) ||
       s.controlMode !== "discovered" ||
       s.pendingInteractions?.length
     ) {
@@ -104,7 +111,7 @@ export class ExternalReplies {
       return locked;
     }
     const state = await driver
-      .externalReplyState(s.nativeId)
+      .externalReplyState(s.nativeId, questionId)
       .catch(() => undefined);
     if (this.disposed) {
       return s;
@@ -119,7 +126,7 @@ export class ExternalReplies {
       }
       return locked;
     }
-    // Two concurrent detail reads of the same idle turn must share one offer.
+    // Two concurrent detail reads of the same observation must share one offer.
     if (latest !== current) {
       if (!state && !latest?.pending) {
         return s;
@@ -154,7 +161,12 @@ export class ExternalReplies {
     const offer =
       current?.state === state
         ? current
-        : { state, token: randomUUID(), until: this.now() + RETENTION_MS };
+        : {
+            state,
+            questionId,
+            token: randomUUID(),
+            until: this.now() + RETENTION_MS,
+          };
     this.offers.set(s.id, offer);
     return this.withOffer(locked, offer);
   }
@@ -209,7 +221,7 @@ export class ExternalReplies {
         "Too many recent replies. Try again later.",
       );
     }
-    // Reserve synchronously so two tabs cannot both consume the same idle observation.
+    // Reserve synchronously so two tabs cannot both consume the same observation.
     offer.pending = true;
     offer.until = Infinity;
     const send = driver.sendExternalReply.bind(driver);
@@ -218,7 +230,12 @@ export class ExternalReplies {
         if (this.disposed) {
           throw new AgentControlError("runtime_unavailable", "Host stopped");
         }
-        const receiptId = await send(nativeId, offer.state, text);
+        const receiptId = await send(
+          nativeId,
+          offer.state,
+          text,
+          offer.questionId,
+        );
         return { action: "submitted", receiptId };
       })
       .catch((error: unknown) => {

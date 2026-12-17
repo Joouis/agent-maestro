@@ -14,6 +14,7 @@ import {
   MessageSquareText,
   Plug,
   Search,
+  Shield,
   Sparkles,
   Terminal,
   Wrench,
@@ -28,16 +29,22 @@ import {
 } from "react";
 
 import type { ResolvedTheme } from "../theme";
-import type { AgentId, ToolKind, UnifiedEvent } from "../types";
+import type {
+  AgentId,
+  PendingInteraction,
+  ToolKind,
+  UnifiedEvent,
+} from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { extractToolStepDiff } from "../utils/diff";
 import { DiffView } from "./DiffView";
 import { MarkdownContent } from "./MarkdownContent";
+import { type QuestionAction, RecordedQuestions } from "./RecordedQuestions";
 import {
-  type RecordedQuestion,
-  RecordedQuestions,
+  type RecordedPrompt,
+  approvalText,
   recordedQuestions,
-} from "./RecordedQuestions";
+} from "./recordedInteractions";
 import type { EditLink } from "./turnChanges";
 import { type QuestionReply, presentUserMessage } from "./userMessage";
 
@@ -82,19 +89,22 @@ export interface WorkLogBlock {
   isActive: boolean;
 }
 
+interface UserBubbleBlock {
+  seq: number;
+  ts: string;
+  id: string;
+  text: string;
+  replies?: QuestionReply[];
+  showTimeDivider: boolean;
+}
 export type TranscriptBlock =
-  | {
-      kind: "user_message";
-      seq: number;
-      ts: string;
-      id: string;
-      text: string;
-      replies?: QuestionReply[];
-      showTimeDivider: boolean;
-    }
+  | (UserBubbleBlock & { kind: "user_message" })
+  | (UserBubbleBlock & { kind: "question_answer"; readingKey: string })
   | {
       kind: "assistant_final";
-      questions?: RecordedQuestion[];
+      prompt?: RecordedPrompt;
+      approval?: boolean;
+      readingKey?: string;
       seq: number;
       ts: string;
       id: string;
@@ -154,12 +164,20 @@ export function buildTranscriptBlocks(
   events: UnifiedEvent[],
   sessionRunning = false,
   agentId?: AgentId,
+  pending: PendingInteraction[] = [],
 ): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
-  const questions = agentId === "codex" ? recordedQuestions(events) : undefined;
+  const questions = agentId ? recordedQuestions(events, agentId) : undefined;
   const toolLocationByCallId = new Map<
     string,
     { log: WorkLogBlock; stepIndex: number }
+  >();
+  const permissions = new Map<
+    string,
+    {
+      block: Extract<TranscriptBlock, { kind: "assistant_final" }>;
+      label: string;
+    }
   >();
   let currentWorkLog: WorkLogBlock | null = null;
 
@@ -271,11 +289,81 @@ export function buildTranscriptBlocks(
 
   for (let i = 0; i < events.length; i++) {
     const event = events[i];
+    if (event.type === "tool_call" || event.type === "tool_result") {
+      const prompt = questions?.get(event.callId);
+      if (prompt) {
+        if (agentId === "codex") continue;
+        if (event.type === "tool_call") {
+          if (
+            !prompt.replies &&
+            pending.some(
+              (p) =>
+                p.kind === "user_input" &&
+                p.questions?.length === prompt.questions.length &&
+                p.questions.every(
+                  (q, index) => q.question === prompt.questions[index].title,
+                ),
+            )
+          )
+            continue;
+          closeWorkLog();
+          blocks.push({
+            kind: "assistant_final",
+            id: event.callId,
+            readingKey: "tool:" + event.callId,
+            seq: event.seq,
+            ts: event.ts,
+            text: prompt.text,
+            prompt,
+          });
+        } else if (prompt.replies) {
+          closeWorkLog();
+          blocks.push({
+            kind: "question_answer",
+            id: "reply:" + event.callId,
+            readingKey: "result:" + event.callId,
+            seq: event.seq,
+            ts: event.ts,
+            text: prompt.replies
+              .map((r) => r.question + "\n" + r.answer)
+              .join("\n\n"),
+            replies: prompt.replies,
+            showTimeDivider: false,
+          });
+        }
+        continue;
+      }
+    }
     if (
-      (event.type === "tool_call" || event.type === "tool_result") &&
-      questions?.has(event.callId)
-    )
+      agentId === "copilot" &&
+      event.type === "tool_call" &&
+      event.name === "permission.requested" &&
+      event.meta?.permission === true
+    ) {
+      const label = event.summary ?? "Tool access";
+      closeWorkLog();
+      const block = {
+        kind: "assistant_final" as const,
+        id: event.callId,
+        readingKey: "tool:" + event.callId,
+        seq: event.seq,
+        ts: event.ts,
+        text: `Permission requested · ${label}`,
+        approval: true,
+      };
+      permissions.set(event.callId, { block, label });
+      blocks.push(block);
       continue;
+    }
+    if (event.type === "tool_result") {
+      const request = permissions.get(event.callId);
+      if (request) {
+        request.block.text = event.approval
+          ? approvalText(event.approval, request.label)
+          : `Permission result · ${event.output}`;
+        continue;
+      }
+    }
     switch (event.type) {
       case "turn_status": {
         if (event.status === "idle") {
@@ -379,6 +467,23 @@ export function buildTranscriptBlocks(
             status: event.isError ? "error" : "done",
           };
           existingLoc.log.steps[existingLoc.stepIndex] = updated;
+          if (
+            agentId === "claude" &&
+            event.approval &&
+            prev.name !== "AskUserQuestion"
+          ) {
+            const text = approvalText(event.approval, prev.name);
+            closeWorkLog();
+            blocks.push({
+              kind: "assistant_final",
+              id: "permission:" + event.callId,
+              readingKey: "result:" + event.callId,
+              seq: event.seq,
+              ts: event.ts,
+              text,
+              approval: true,
+            });
+          }
         } else {
           const log = ensureWorkLog(event.seq, event.turnId);
           const orphan: PairedToolStep = {
@@ -416,7 +521,7 @@ export function buildTranscriptBlocks(
           closeWorkLog();
           blocks.push({
             kind: "assistant_final",
-            questions: questions?.get(event.id),
+            prompt: agentId === "codex" ? questions?.get(event.id) : undefined,
             seq: event.seq,
             ts: event.ts,
             id: event.id,
@@ -1160,6 +1265,8 @@ export function UserMessageBubble({
 
 export function TranscriptBlockView({
   block,
+  questionAction,
+  latestQuestion,
   footer,
   reveal,
   now = new Date(),
@@ -1167,6 +1274,8 @@ export function TranscriptBlockView({
   isStreaming,
 }: {
   block: TranscriptBlock;
+  questionAction?: QuestionAction;
+  latestQuestion?: boolean;
   footer?: ReactNode;
   reveal?: EditLink;
   now?: Date;
@@ -1174,6 +1283,7 @@ export function TranscriptBlockView({
   isStreaming?: boolean;
 }) {
   switch (block.kind) {
+    case "question_answer":
     case "user_message": {
       const parsedDate = block.showTimeDivider
         ? parseValidDate(block.ts)
@@ -1182,7 +1292,14 @@ export function TranscriptBlockView({
         ? formatDividerTimestamp(parsedDate, now)
         : "";
       return (
-        <div data-reading-key={"user:" + block.id} data-reading-seq={block.seq}>
+        <div
+          data-reading-key={
+            block.kind === "question_answer"
+              ? block.readingKey
+              : "user:" + block.id
+          }
+          data-reading-seq={block.seq}
+        >
           {dividerLabel && (
             <div className="mb-3 flex justify-center">
               <time
@@ -1217,13 +1334,20 @@ export function TranscriptBlockView({
     case "assistant_final":
       return (
         <div
-          data-reading-key={"assistant:" + block.id}
+          data-reading-key={block.readingKey ?? "assistant:" + block.id}
           data-reading-seq={block.seq}
           className="group px-1 py-0.5"
         >
-          {block.questions ? (
+          {block.approval ? (
+            <div className="flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-sm text-slate-700 dark:border-slate-700 dark:text-slate-300">
+              <Shield className="size-4 shrink-0" />
+              {block.text}
+            </div>
+          ) : block.prompt ? (
             <RecordedQuestions
-              questions={block.questions}
+              key={latestQuestion ? "current" : "recorded"}
+              action={questionAction}
+              prompt={block.prompt}
               resolvedTheme={resolvedTheme}
             />
           ) : (

@@ -833,6 +833,135 @@ suite("NotificationManager & Podium Notifications API", () => {
     mgr.stop();
   });
 
+  test("deduplicates native waits by request across updates and keeps both kinds private on paired sessions", async () => {
+    const { hub } = createControllableHub();
+    const ep = createFakeEndpointManager();
+    const client = createClientKeys();
+    const received: PodiumPushPayload[] = [];
+    const mgr = new NotificationManager({
+      context: createMockContext(tmpDir, createMockSecretStorage()),
+      port: 34042,
+      storageDir: tmpDir,
+      endpointManager: ep.manager,
+      getApiKeys: () => ({
+        admin: { status: "set", value: "admin-secret-0123456789" },
+        llm: { status: "unset" },
+      }),
+      sendPushFn: async (req) => {
+        received.push(
+          JSON.parse(
+            decryptWebPushPayload(
+              req.body,
+              client.privateKey,
+              client.auth,
+            ).toString("utf8"),
+          ) as PodiumPushPayload,
+        );
+        return { status: 201, headers: {} };
+      },
+    });
+    await mgr.start(hub);
+    try {
+      await mgr.upsertSubscription(
+        {
+          endpoint: "https://fcm.googleapis.com/fcm/send/native-waits",
+          keys: { p256dh: client.p256dh, auth: client.authB64 },
+        },
+        mgr.authGeneration,
+      );
+      await waitFor(() => ep.getBgClients() === 1);
+      const endpointId = "ep12345678";
+      const sessions = (
+        ["codex", "claude", "copilot", "antigravity"] as const
+      ).map((agentId) => ({
+        ...makeSession({
+          id: `ep:${endpointId}:${agentId}:native`,
+          agentId,
+          nativeId: "native",
+          endpointId,
+          status: "waiting_question",
+        }),
+        observedRequestId: "secret-old",
+      }));
+      ep.emit({
+        event: "endpoint_sessions_sync",
+        data: { endpointId, sessions, liveRequestKeys: [] },
+      });
+      const update = (session: UnifiedSession) =>
+        ep.emit({
+          event: "session_upsert",
+          data: { type: "session_upsert", sessionId: session.id, session },
+        });
+      for (const row of sessions) {
+        update({ ...row, updatedAt: "2026-12-15T01:10:00.000Z" });
+        const question = { ...row, observedRequestId: "secret-new" };
+        update(question);
+        update({ ...question, updatedAt: "2026-12-15T01:11:00.000Z" });
+        const approval = {
+          ...row,
+          status: "waiting_approval" as const,
+          pendingInteractions: [
+            {
+              sessionId: row.id,
+              requestId: "secret-approval",
+              kind: "command_approval" as const,
+              title: "secret-command",
+              ts: row.updatedAt,
+            },
+          ],
+        };
+        update(approval);
+        update(approval);
+      }
+      await waitFor(() => received.length >= 8);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.strictEqual(received.length, 8);
+      for (const row of sessions) {
+        assert.deepStrictEqual(
+          received
+            .filter((n) => n.sessionId === row.id)
+            .map((n) => n.kind)
+            .sort(),
+          ["approval", "question"],
+        );
+      }
+      const live = {
+        ...sessions[0],
+        id: "ep:live1234:codex:other",
+        endpointId: "live1234",
+        nativeId: "other",
+        observedRequestId: "secret-synced",
+      };
+      ep.emit({
+        event: "endpoint_sessions_sync",
+        data: {
+          endpointId: "live1234",
+          sessions: [live],
+          liveRequestKeys: [
+            `${live.id}:observed:waiting_question:secret-synced`,
+          ],
+        },
+      });
+      await waitFor(() => received.length >= 9);
+      assert.strictEqual(received[8].kind, "question");
+      update({ ...live, updatedAt: "2026-12-15T01:12:00.000Z" });
+      const permission = {
+        ...sessions[2],
+        observedRequestId: "secret-permission",
+        status: "waiting_approval" as const,
+      };
+      update(permission);
+      update({ ...permission, updatedAt: "2026-12-15T01:13:00.000Z" });
+      await waitFor(() => received.length >= 10);
+      await new Promise((r) => setTimeout(r, 35));
+      assert.strictEqual(received.length, 10);
+      assert.strictEqual(received[9].kind, "approval");
+      assert.ok(!JSON.stringify(received).includes("secret"));
+    } finally {
+      mgr.stop();
+    }
+  });
+
   test("handles 410 auto-prune, 403 vapid_mismatch, >=5 failures retirement, and late-response secretRef guard", async () => {
     const secrets = createMockSecretStorage();
     const ctx = createMockContext(tmpDir, secrets);

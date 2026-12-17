@@ -14,6 +14,7 @@ import {
 } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
 import type { AgentDriver, ProbeOptions } from "../driver";
+import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -343,7 +344,11 @@ interface HistoryEntryMeta {
 
 interface AgyNormalizerState {
   seq: number;
-  pendingToolCallIds: Array<{ callId: string; name: string }>;
+  pendingToolCallIds: Array<{
+    callId: string;
+    name: string;
+    question?: boolean;
+  }>;
   firstUserText?: string;
   createdAt?: string;
   model?: string;
@@ -652,7 +657,13 @@ export function normalizeAgyTranscriptLine(
             ...(args !== undefined ? { input: args } : {}),
             status: "running",
           });
-          state.pendingToolCallIds.push({ callId, name: toolName });
+          state.pendingToolCallIds.push({
+            callId,
+            name: toolName,
+            ...(readQuestions("antigravity", toolName, args)
+              ? { question: true }
+              : {}),
+          });
         }
       } else if (rawContent) {
         state.lastStepKind = "planner_final";
@@ -690,8 +701,13 @@ export function normalizeAgyTranscriptLine(
         status === "CANCELED" ||
         (exitCode !== undefined && exitCode !== 0);
 
-      state.lastStepKind =
-        status === "RUNNING" ? "generic_running" : "generic_done";
+      state.lastStepKind = state.pendingToolCallIds.some(
+        (call) => call.question,
+      )
+        ? "planner_tools"
+        : status === "RUNNING"
+          ? "generic_running"
+          : "generic_done";
 
       push({
         ts,
@@ -705,6 +721,7 @@ export function normalizeAgyTranscriptLine(
     }
 
     case "ERROR_MESSAGE": {
+      state.pendingToolCallIds = [];
       state.lastStepKind = "error";
       const errText =
         asString(entry.error) ??
@@ -909,6 +926,7 @@ export class AgyDriver implements AgentDriver {
   private activeIdsFallbackInFlight?: Promise<Set<string>>;
 
   private watching = false;
+  private watchingSince = 0;
   private onSessionCb?: (delta: SessionDelta) => void;
   private onEventCb?: (nativeId: string, event: SessionStreamEvent) => void;
   private dirWatcher?: fs.FSWatcher;
@@ -2070,6 +2088,7 @@ export class AgyDriver implements AgentDriver {
       return;
     }
     this.watching = true;
+    this.watchingSince = Date.now();
     this.ensureBrainWatcher();
 
     void this.triggerRescan();
@@ -3508,6 +3527,13 @@ export class AgyDriver implements AgentDriver {
       status = tail?.normalizer.lastStepKind === "error" ? "error" : "idle";
     }
 
+    const observedRequestId =
+      status === "running" && tail?.normalizer.lastStepKind === "planner_tools"
+        ? tail.normalizer.pendingToolCallIds.find((c) => c.question)?.callId
+        : undefined;
+    if (observedRequestId) {
+      status = "waiting_question";
+    }
     let lockState: SessionLockState | undefined;
     let lockReason: string | undefined;
     let capabilities: AgentCapabilities;
@@ -3652,6 +3678,7 @@ export class AgyDriver implements AgentDriver {
       ...(forkMarker?.forkedFrom ? { forkedFrom: forkMarker.forkedFrom } : {}),
       ...(lockState ? { lockState } : {}),
       ...(lockReason ? { lockReason } : {}),
+      ...(observedRequestId ? { observedRequestId } : {}),
       ...(lastError && status === "error" ? { lastError } : {}),
       ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
       createdAt,
@@ -3689,12 +3716,24 @@ export class AgyDriver implements AgentDriver {
       session.config?.model,
       session.config?.effort,
       session.config?.permissionMode,
+      session.observedRequestId,
       session.pendingInteractions?.map((p) => p.requestId),
     ]);
-    if (this.lastEmittedState.get(nativeId) === fingerprint) {
+    const previous = this.lastEmittedState.get(nativeId);
+    if (previous === fingerprint) {
       return;
     }
     this.lastEmittedState.set(nativeId, fingerprint);
+    // The initial list already includes this request. Only later writes are live alerts.
+    if (
+      !previous &&
+      session.observedRequestId &&
+      !session.pendingInteractions?.length &&
+      (this.activeTails.get(nativeId)?.lastMtimeMs ?? Infinity) <
+        this.watchingSince
+    ) {
+      return;
+    }
     this.onSessionCb({
       type: "session_upsert",
       sessionId: session.id,

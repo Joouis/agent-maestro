@@ -6,7 +6,12 @@ import * as path from "path";
 
 import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
+import {
+  codexQuestionReplyId,
+  matchesCodexQuestion,
+} from "../codexQuestionReply";
 import type { AgentDriver, ExternalReplyState, ProbeOptions } from "../driver";
+import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -62,6 +67,7 @@ import {
   codexWriter,
   completedThreadState,
   latestCompletedTurn,
+  pendingCodexQuestion,
   submitCodexReply,
 } from "./codexExternalReply";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
@@ -478,7 +484,19 @@ interface SessionIndexCache {
 
 const CODEX_MODEL_LIST_MAX_PAGES = 10;
 
+function codexQuestionId(item: Record<string, unknown>): string | undefined {
+  if (
+    item.type !== "AgentMessage" ||
+    item.delivery !== "async" ||
+    !readQuestions("codex", "request_user_input_async", item)
+  ) {
+    return;
+  }
+  return asString(item.id);
+}
+
 interface RolloutMeta {
+  observedRequestId?: string;
   nativeId: string;
   cwd: string;
   source: string;
@@ -577,7 +595,7 @@ export function parseCodexSessionIndex(content: string): Map<string, string> {
   return names;
 }
 
-function extractTextFromContent(content: unknown): string {
+function extractTextFromContent(content: unknown, role?: unknown): string {
   if (typeof content === "string") {
     return content;
   }
@@ -602,7 +620,9 @@ function extractTextFromContent(content: unknown): string {
       parts.push(text);
     }
   }
-  return parts.join("");
+  return role === "user"
+    ? parts.filter((part) => !internalCodexContext(part.trim())).join("")
+    : parts.join("");
 }
 
 function normalizeSource(source: unknown, originator: unknown): string {
@@ -652,9 +672,24 @@ function extractNativeIdFromFilename(filePath: string): string {
   return base.replace(/^rollout-/, "") || base;
 }
 
+function externalGoal(text: string): string | undefined {
+  return (
+    /^<external_goal_objective>([\s\S]+)<\/external_goal_objective>$/
+      .exec(text)?.[1]
+      .trim() || undefined
+  );
+}
+
+function internalCodexContext(text: string): boolean {
+  return /^<codex_internal_context(?:\s[^>]*)?>[\s\S]*<\/codex_internal_context>$/.test(
+    text,
+  );
+}
+
 function isBoilerplateUserMessage(text: string): boolean {
   const trimmed = text.trimStart();
   return (
+    internalCodexContext(trimmed) ||
     trimmed.startsWith("# AGENTS.md instructions") ||
     trimmed.startsWith("<environment_context>") ||
     trimmed.startsWith("<INSTRUCTIONS>")
@@ -944,8 +979,12 @@ export class CodexRolloutNormalizer {
   private hasTurnContextFlag = false;
   private forkedFromId: string | undefined;
   private currentTurnId: string | undefined;
+  private questionId?: string;
   private lastTurnSignal: "running" | "idle" | undefined;
   private sawItemCompletedMessages = false;
+  private pendingGoal?: string;
+  private lastGoalKey?: string;
+  private turnGoal?: string;
   /** Call IDs emitted via `response_item` function_call/custom_tool_call so CommandExecution can supersede them. */
   private readonly pendingToolCalls = new Set<string>();
   /** Call IDs already finalized by `CommandExecution` so trailing `function_call_output` is not duplicated. */
@@ -1096,11 +1135,12 @@ export class CodexRolloutNormalizer {
       agentId: "codex",
       nativeId: this.nativeId,
       title: this.title || "Untitled Codex Session",
+      ...(this.questionId ? { observedRequestId: this.questionId } : {}),
       cwd: this.cwd,
       source: this.source,
       controlMode: "discovered",
       status,
-      ...(status === "running" && this.currentTurnId
+      ...((status === "running" || this.questionId) && this.currentTurnId
         ? { activeTurnId: this.currentTurnId }
         : {}),
       capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },
@@ -1136,11 +1176,66 @@ export class CodexRolloutNormalizer {
     }
   }
 
+  private goalMessage(
+    objective: string,
+    ts: string,
+    turnId?: string,
+  ): UnifiedEvent[] {
+    if (this.turnGoal === objective) {
+      return [];
+    }
+    this.turnGoal = objective;
+    this.pendingGoal = undefined;
+    const text = "/goal " + objective;
+    if (!this.title) {
+      this.title = truncateTitle(text);
+    }
+    const id =
+      "goal_" +
+      createHash("sha256")
+        .update(JSON.stringify([turnId, ts, objective]))
+        .digest("hex");
+    return [
+      { type: "user_message", seq: this.nextSeq++, id, ts, turnId, text },
+    ];
+  }
+
   private handleEventMsg(
     payload: Record<string, unknown>,
     ts: string,
   ): UnifiedEvent[] {
     const eventType = asString(payload.type);
+    // Desktop sets an objective just before task_started. Usage and status updates are not prompts.
+    if (eventType === "thread_goal_cleared") {
+      this.pendingGoal = undefined;
+      this.lastGoalKey = undefined;
+      return [];
+    }
+    if (eventType === "thread_goal_updated") {
+      const goal = asRecord(payload.goal);
+      if (
+        !goal ||
+        (payload.threadId && payload.threadId !== this.nativeId) ||
+        (goal.threadId && goal.threadId !== this.nativeId)
+      ) {
+        return [];
+      }
+      const objective = asString(goal.objective)?.trim();
+      if (goal.status !== "active" || !objective) {
+        this.pendingGoal = undefined;
+        return [];
+      }
+      const key = JSON.stringify([goal.createdAt, objective]);
+      if (
+        this.lastGoalKey !== key &&
+        this.lastTurnSignal !== "running" &&
+        payload.origin !== "automatic"
+      ) {
+        this.pendingGoal = objective;
+      }
+      this.lastGoalKey = key;
+      return [];
+    }
     const turnId =
       extractTurnId(payload) ??
       (eventType === "task_started" ? undefined : this.currentTurnId);
@@ -1153,6 +1248,8 @@ export class CodexRolloutNormalizer {
     }
     if (eventType === "task_started") {
       this.lastTurnSignal = "running";
+      this.turnGoal = undefined;
+      this.questionId = undefined;
       return [
         {
           seq: this.nextSeq++,
@@ -1161,11 +1258,15 @@ export class CodexRolloutNormalizer {
           type: "turn_status",
           status: "running",
         },
+        ...(this.pendingGoal
+          ? this.goalMessage(this.pendingGoal, ts, turnId)
+          : []),
       ];
     }
 
     if (terminal) {
       if (!delayed) {
+        this.questionId = undefined;
         this.lastTurnSignal = "idle";
       }
       return [
@@ -1192,10 +1293,19 @@ export class CodexRolloutNormalizer {
 
     switch (itemType) {
       case "UserMessage": {
+        this.questionId = undefined;
         this.sawItemCompletedMessages = true;
         this.fallbackMessages.length = 0;
-        const text = extractTextFromContent(item.content).trim();
-        if (!text) {
+        const text = extractTextFromContent(item.content, "user").trim();
+        const goal = externalGoal(text);
+        if (goal) {
+          return this.goalMessage(goal, ts, turnId);
+        }
+        if (
+          !text ||
+          internalCodexContext(text) ||
+          (this.turnGoal && text === "/goal " + this.turnGoal)
+        ) {
           return [];
         }
         if (!this.title) {
@@ -1214,6 +1324,7 @@ export class CodexRolloutNormalizer {
       }
 
       case "AgentMessage": {
+        this.questionId = codexQuestionId(item) ?? this.questionId;
         this.sawItemCompletedMessages = true;
         this.fallbackMessages.length = 0;
         const text = extractTextFromContent(item.content);
@@ -1396,12 +1507,21 @@ export class CodexRolloutNormalizer {
       ];
     }
 
+    // The explicit objective has no UserMessage counterpart in mixed Desktop rollouts.
+    if (itemType === "message" && payload.role === "user") {
+      const goal = externalGoal(
+        extractTextFromContent(payload.content, payload.role).trim(),
+      );
+      if (goal) {
+        return this.goalMessage(goal, ts, turnId);
+      }
+    }
     if (itemType === "message" && !this.sawItemCompletedMessages) {
       const role = asString(payload.role);
       if (role !== "user" && role !== "assistant") {
         return [];
       }
-      const text = extractTextFromContent(payload.content).trim();
+      const text = extractTextFromContent(payload.content, payload.role).trim();
       if (!text) {
         return [];
       }
@@ -1572,9 +1692,12 @@ async function scanRolloutMetadata(
               payload?.type === "item_completed" &&
               item?.type === "UserMessage"
             ) {
-              const text = extractTextFromContent(item.content).trim();
-              if (text) {
-                meta.title = truncateTitle(text);
+              const text = extractTextFromContent(item.content, "user").trim();
+              if (text && !internalCodexContext(text)) {
+                const objective = externalGoal(text);
+                meta.title = truncateTitle(
+                  objective ? "/goal " + objective : text,
+                );
                 foundTitle = true;
               }
             }
@@ -1598,9 +1721,18 @@ async function scanRolloutMetadata(
               payload?.type === "message" &&
               payload?.role === "user"
             ) {
-              const text = extractTextFromContent(payload.content).trim();
+              const text = extractTextFromContent(
+                payload.content,
+                payload.role,
+              ).trim();
               if (text && !isBoilerplateUserMessage(text)) {
-                fallbackUserTitle = truncateTitle(text);
+                const objective = externalGoal(text);
+                if (objective) {
+                  meta.title = truncateTitle("/goal " + objective);
+                  foundTitle = true;
+                } else {
+                  fallbackUserTitle = truncateTitle(text);
+                }
               }
             }
           } catch {
@@ -1631,6 +1763,55 @@ async function scanRolloutMetadata(
           .subarray(0, bytesRead)
           .toString("utf8")
           .split("\n");
+        // Questions can be waiting even with no detail subscriber. Inspect the same bounded tail.
+        if (tailLines.some((line) => line.includes('"questions"'))) {
+          for (const line of tailLines) {
+            if (
+              !/"(?:task_started|task_complete|turn_aborted|UserMessage|questions)"/.test(
+                line,
+              )
+            ) {
+              continue;
+            }
+            try {
+              const record = asRecord(JSON.parse(line));
+              if (record?.type !== "event_msg") {
+                continue;
+              }
+              const payload = asRecord(record.payload);
+              if (payload?.type === "item_completed") {
+                const item = asRecord(payload.item);
+                if (item?.type === "UserMessage") {
+                  meta.observedRequestId = undefined;
+                } else if (item) {
+                  const questionId = codexQuestionId(item);
+                  if (questionId) {
+                    meta.observedRequestId = questionId;
+                    meta.activeTurnId = extractTurnId(payload);
+                  }
+                }
+              } else if (payload?.type === "task_started") {
+                meta.observedRequestId = undefined;
+                meta.activeTurnId = extractTurnId(payload);
+              } else if (
+                payload?.type === "task_complete" ||
+                payload?.type === "turn_aborted"
+              ) {
+                const finished = extractTurnId(payload);
+                if (
+                  !finished ||
+                  !meta.activeTurnId ||
+                  finished === meta.activeTurnId
+                ) {
+                  meta.observedRequestId = undefined;
+                  meta.activeTurnId = undefined;
+                }
+              }
+            } catch {
+              /* Partial first line. */
+            }
+          }
+        }
         let foundTailContext = false;
         let foundSignal = !needTurnSignal;
         const completions = new Set<string>();
@@ -1701,13 +1882,13 @@ async function scanRolloutMetadata(
             // The bounded tail may start inside a record.
           }
         }
-        // Active rollout being written without a trailing task_complete yet.
+        // The latest start can be outside the bounded tail. Only a matching or
+        // untagged completion would have cleared the question in the forward scan.
         if (
           needTurnSignal &&
-          meta.lastTurnSignal === undefined &&
-          position >= stat.size
+          ((!foundSignal && meta.observedRequestId) ||
+            (meta.lastTurnSignal === undefined && position >= stat.size))
         ) {
-          // Small file: already read from the beginning.
           meta.lastTurnSignal = "running";
         }
       }
@@ -2512,7 +2693,25 @@ export class CodexDriver implements AgentDriver {
         : forcePreTurnForkIdle
           ? "idle"
           : base.status;
-    if (pending.some((p) => p.kind === "user_input")) {
+    // An idle Desktop row is only a probe hint. The verified owner can confirm a quiet question.
+    const quietDesktop =
+      !runtime &&
+      !forcePreTurnForkIdle &&
+      status === "idle" &&
+      base.source === "desktop";
+    const observedRequestId =
+      !pending.length &&
+      (quietDesktop ||
+        (status === "running" &&
+          (!runtime ||
+            (runtime.activeTurnId &&
+              runtime.activeTurnId === base.activeTurnId))))
+        ? base.observedRequestId
+        : undefined;
+    if (
+      (observedRequestId && !quietDesktop) ||
+      pending.some((p) => p.kind === "user_input")
+    ) {
       status = "waiting_question";
     } else if (pending.length > 0) {
       status = "waiting_approval";
@@ -2572,12 +2771,13 @@ export class CodexDriver implements AgentDriver {
 
     return {
       ...base,
+      observedRequestId,
       title: customTitle || fallbackTitle || "Untitled Codex Session",
       cwd: effectiveCwd,
       controlMode,
       status,
       activeTurnId:
-        status === "running"
+        status === "running" || (observedRequestId && runtime)
           ? runtime
             ? runtime.activeTurnId
             : base.activeTurnId
@@ -3707,6 +3907,7 @@ export class CodexDriver implements AgentDriver {
 
   private async withExternalWriter(
     id: string,
+    questionId?: string,
     send?: { expected: string; text: string },
   ): Promise<ExternalReplyState> {
     if (
@@ -3726,7 +3927,7 @@ export class CodexDriver implements AgentDriver {
     ) {
       return;
     }
-    if (!writer) {
+    if (!writer || (questionId && !writer.startsWith("desktop:"))) {
       return;
     }
     const client = this.createClientFn({
@@ -3744,11 +3945,34 @@ export class CodexDriver implements AgentDriver {
       if (!rollout) {
         return;
       }
-      const last = await latestCompletedTurn(rollout);
+      const readTurn = async () => {
+        if (!questionId) {
+          if (send && codexQuestionReplyId(send.text.trim())) {
+            return;
+          }
+          return latestCompletedTurn(rollout);
+        }
+        const pending = await pendingCodexQuestion(rollout, questionId);
+        if (
+          !pending ||
+          (send &&
+            !matchesCodexQuestion(send.text, questionId, pending.questions))
+        ) {
+          return;
+        }
+        return pending.turnId;
+      };
+      const last = await readTurn();
       if (!last) {
         return;
       }
-      const observation = await completedThreadState(client, id, writer, last);
+      const observation = await completedThreadState(
+        client,
+        id,
+        writer,
+        last,
+        questionId,
+      );
       if (
         !observation ||
         !this.canReplyExternally(id) ||
@@ -3766,7 +3990,7 @@ export class CodexDriver implements AgentDriver {
       if (
         send.expected !== state ||
         (await this.checkExternalWriter(home, id)) !== writer ||
-        (await latestCompletedTurn(rollout)) !== last ||
+        (await readTurn()) !== last ||
         (await this.loadForkSidecar(id, { fresh: true, strict: true })) ||
         this.getCodexHome() !== home ||
         !this.canReplyExternally(id)
@@ -3801,24 +4025,38 @@ export class CodexDriver implements AgentDriver {
     string,
     Promise<ExternalReplyState>
   >();
-  externalReplyState(id: string): Promise<ExternalReplyState> {
-    const active = this.externalProbes.get(id);
+  externalReplyState(
+    id: string,
+    questionId?: string,
+  ): Promise<ExternalReplyState> {
+    const key = JSON.stringify([id, questionId]);
+    const active = this.externalProbes.get(key);
     if (active) {
       return active;
     }
-    const pending = this.withExternalWriter(id).finally(() =>
-      this.externalProbes.delete(id),
+    const pending = this.withExternalWriter(id, questionId).finally(() =>
+      this.externalProbes.delete(key),
     );
-    this.externalProbes.set(id, pending);
+    this.externalProbes.set(key, pending);
     return pending;
   }
 
-  async sendExternalReply(id: string, expected: string, text: string) {
-    const receipt = await this.withExternalWriter(id, { expected, text });
+  async sendExternalReply(
+    id: string,
+    expected: string,
+    text: string,
+    questionId?: string,
+  ) {
+    const receipt = await this.withExternalWriter(id, questionId, {
+      expected,
+      text,
+    });
     if (typeof receipt !== "string" || !receipt) {
       throw new AgentControlError(
         "session_busy",
-        "Codex is no longer idle in the original client",
+        questionId
+          ? "This question is no longer available in the original Codex window."
+          : "Codex is no longer idle in the original client",
       );
     }
     return receipt;
@@ -3896,15 +4134,41 @@ export class CodexDriver implements AgentDriver {
       (this.sendAdmissions.get(nativeId) ?? 0) + 1,
     );
     try {
-      const runtime = await this.ensureThreadRuntime(nativeId);
-      this.clearIdleTimer(runtime);
-
-      // Ensure the JSONL tailer is initialized so newly written events stream promptly.
-      void this.ensureActiveTail(nativeId);
-
       const mode = input.mode ?? "auto";
+      const questionId = codexQuestionReplyId(text);
+      // A card can only steer its existing writer. Never resume an expired one to check an answer.
+      const runtime = questionId
+        ? this.runtimes.get(nativeId)
+        : await this.ensureThreadRuntime(nativeId);
+      if (!runtime) {
+        throw new AgentControlError(
+          "session_busy",
+          "This question is no longer available. Refresh the session.",
+        );
+      }
+      if (questionId) {
+        const file = await this.resolveFilePath(nativeId);
+        const current = file && (await pendingCodexQuestion(file, questionId));
+        if (
+          !current ||
+          mode !== "steer" ||
+          !input.expectedTurnId ||
+          this.runtimes.get(nativeId) !== runtime ||
+          runtime.status !== "running" ||
+          runtime.activeTurnId !== input.expectedTurnId ||
+          current.turnId !== input.expectedTurnId ||
+          !matchesCodexQuestion(text, questionId, current.questions) ||
+          this.getPendingInteractions(nativeId).length
+        ) {
+          throw new AgentControlError(
+            "session_busy",
+            "This question is no longer available. Refresh the session.",
+          );
+        }
+      }
+      this.clearIdleTimer(runtime);
+      void this.ensureActiveTail(nativeId);
       const wireInput = [{ type: "text", text }];
-
       if (runtime.activeTurnId && mode !== "start") {
         if (
           input.expectedTurnId &&
@@ -5868,7 +6132,9 @@ export class CodexDriver implements AgentDriver {
         cached.session = {
           ...cached.session,
           status: decayedStatus,
-          activeTurnId: undefined,
+          activeTurnId: cached.session.observedRequestId
+            ? cached.session.activeTurnId
+            : undefined,
         };
       }
       return cached;
@@ -5893,11 +6159,15 @@ export class CodexDriver implements AgentDriver {
         agentId: "codex",
         nativeId: meta.nativeId,
         title: meta.title || "Untitled Codex Session",
+        ...(meta.observedRequestId
+          ? { observedRequestId: meta.observedRequestId }
+          : {}),
         cwd: meta.cwd,
         source: meta.source,
         controlMode: "discovered",
         status,
-        ...(status === "running" && meta.activeTurnId
+        ...((status === "running" || meta.observedRequestId) &&
+        meta.activeTurnId
           ? { activeTurnId: meta.activeTurnId }
           : {}),
         capabilities: { ...READ_ONLY_CODEX_CAPABILITIES },

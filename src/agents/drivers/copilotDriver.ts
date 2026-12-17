@@ -14,6 +14,7 @@ import {
 import { logger } from "../../utils/logger";
 import type { CopilotConnector } from "../copilotConnector";
 import type { AgentDriver, ProbeOptions } from "../driver";
+import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -244,6 +245,8 @@ interface CopilotNormalizerState {
   seq: number;
   turnRunning: boolean;
   pendingPermissionIds: Set<string>;
+  questionId?: string;
+  recordedPermissions?: Set<string>;
   sawError: boolean;
   userTurnCount?: number;
   firstUserText?: string;
@@ -802,6 +805,7 @@ export function normalizeCopilotEventLine(
     }
 
     case "assistant.turn_start": {
+      state.questionId = undefined;
       state.turnRunning = true;
       state.sawError = false;
       push({
@@ -855,6 +859,9 @@ export function normalizeCopilotEventLine(
       const args = asRecord(data.arguments);
       const mcpServerName = asString(data.mcpServerName);
       const toolTitle = asString(data.toolTitle);
+      if (!mcpServerName && readQuestions("copilot", toolName, args)) {
+        state.questionId = callId;
+      }
       const kind = classifyCopilotToolKind(toolName, mcpServerName);
       const summary = summarizeCopilotToolCall(toolName, args, toolTitle);
       push({
@@ -874,6 +881,9 @@ export function normalizeCopilotEventLine(
 
     case "tool.execution_complete": {
       const callId = asString(data.toolCallId) ?? id;
+      if (state.questionId === callId) {
+        state.questionId = undefined;
+      }
       const resultRec = asRecord(data.result);
       const shellRec = asRecord(data.shellExecution);
       const rawContent =
@@ -909,6 +919,22 @@ export function normalizeCopilotEventLine(
     case "permission.requested": {
       const reqId = asString(data.requestId) ?? id;
       state.pendingPermissionIds.add(reqId);
+      const kind = asString(asRecord(data.permissionRequest)?.kind);
+      if (kind) {
+        (state.recordedPermissions ??= new Set()).add(reqId);
+        push({
+          ts,
+          turnId,
+          type: "tool_call",
+          callId: "permission:" + reqId,
+          kind: "other",
+          name: "permission.requested",
+          summary:
+            kind === "extension-permission-access" ? "Extension access" : kind,
+          meta: { permission: true },
+          status: "running",
+        });
+      }
       break;
     }
 
@@ -916,33 +942,63 @@ export function normalizeCopilotEventLine(
       const reqId = asString(data.requestId);
       if (reqId) {
         state.pendingPermissionIds.delete(reqId);
+        if (state.recordedPermissions?.delete(reqId)) {
+          const result = asString(asRecord(data.result)?.kind);
+          const decision =
+            result === "approved"
+              ? "accepted"
+              : result === "denied-interactively-by-user" || result === "denied"
+                ? "declined"
+                : result === "cancelled"
+                  ? "cancelled"
+                  : undefined;
+          push({
+            ts,
+            turnId,
+            type: "tool_result",
+            callId: "permission:" + reqId,
+            output: result ?? "Completed",
+            ...(decision
+              ? {
+                  approval: {
+                    decision,
+                    byPolicy: data.decisionSource === "host_policy",
+                  },
+                }
+              : {}),
+          });
+        }
       }
       break;
     }
 
+    case "abort":
     case "assistant.turn_end":
-    case "session.shutdown": {
-      state.turnRunning = false;
-      state.pendingPermissionIds.clear();
-      push({
-        ts,
-        ...(turnId ? { turnId } : {}),
-        type: "turn_status",
-        status: "idle",
-      });
-      break;
-    }
-
+    case "session.shutdown":
     case "session.error": {
       state.turnRunning = false;
       state.pendingPermissionIds.clear();
-      state.sawError = true;
+      state.recordedPermissions?.clear();
+      state.questionId = undefined;
+      if (type === "abort") {
+        break;
+      }
+      const failed = type === "session.error";
+      if (failed) {
+        state.sawError = true;
+      }
       push({
         ts,
         ...(turnId ? { turnId } : {}),
         type: "turn_status",
-        status: "error",
-        error: extractCopilotErrorMessage(data.error) ?? asString(data.message),
+        status: failed ? "error" : "idle",
+        ...(failed
+          ? {
+              error:
+                extractCopilotErrorMessage(data.error) ??
+                asString(data.message),
+            }
+          : {}),
       });
       break;
     }
@@ -1024,6 +1080,7 @@ export class CopilotDriver implements AgentDriver {
 
   private cliAvailableCache?: { value: boolean; checkedAt: number };
   private watching = false;
+  private watchingSince = 0;
   private onSessionCb?: (delta: SessionDelta) => void;
   private onEventCb?: (nativeId: string, event: SessionStreamEvent) => void;
   private dirWatcher?: fs.FSWatcher;
@@ -3096,6 +3153,7 @@ export class CopilotDriver implements AgentDriver {
       return;
     }
     this.watching = true;
+    this.watchingSince = Date.now();
     this.ensureSessionStateWatcher();
 
     void this.triggerRescan();
@@ -4090,6 +4148,19 @@ export class CopilotDriver implements AgentDriver {
       status = tail?.normalizer.sawError ? "error" : "idle";
     }
 
+    const questionId = tail?.normalizer.questionId;
+    if (status === "running" && questionId && !pendingInteractions.length) {
+      status = "waiting_question";
+    }
+    const [firstApproval, ...additionalApprovalIds] =
+      status === "waiting_approval" && !pendingInteractions.length && tail
+        ? Array.from(tail.normalizer.pendingPermissionIds)
+            .filter((id) => id && id.length <= 512)
+            .slice(0, 128)
+        : [];
+    const observedRequestId =
+      status === "waiting_question" ? questionId : firstApproval;
+
     let lockState: SessionLockState | undefined;
     let lockReason: string | undefined;
     let capabilities: AgentCapabilities;
@@ -4217,6 +4288,8 @@ export class CopilotDriver implements AgentDriver {
         : {}),
       ...(lockState ? { lockState } : {}),
       ...(lockReason ? { lockReason } : {}),
+      ...(observedRequestId ? { observedRequestId } : {}),
+      ...(additionalApprovalIds.length ? { additionalApprovalIds } : {}),
       ...(lastError && status === "error" ? { lastError } : {}),
       ...(pendingInteractions.length > 0 ? { pendingInteractions } : {}),
       createdAt,
@@ -4236,6 +4309,8 @@ export class CopilotDriver implements AgentDriver {
       session.config?.model,
       session.config?.effort,
       session.config?.permissionMode,
+      session.observedRequestId,
+      session.additionalApprovalIds,
       session.pendingInteractions?.map((p) => p.requestId),
     ]);
   }
@@ -4261,10 +4336,21 @@ export class CopilotDriver implements AgentDriver {
       return;
     }
     const fingerprint = this.computeSessionFingerprint(session);
-    if (this.lastEmittedState.get(nativeId) === fingerprint) {
+    const previous = this.lastEmittedState.get(nativeId);
+    if (previous === fingerprint) {
       return;
     }
     this.lastEmittedState.set(nativeId, fingerprint);
+    // The initial list already includes this request. Only later writes are live alerts.
+    if (
+      !previous &&
+      session.observedRequestId &&
+      !session.pendingInteractions?.length &&
+      (this.activeTails.get(nativeId)?.lastMtimeMs ?? Infinity) <
+        this.watchingSince
+    ) {
+      return;
+    }
     this.onSessionCb({
       type: "session_upsert",
       sessionId: session.id,

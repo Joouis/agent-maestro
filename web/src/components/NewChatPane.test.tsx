@@ -360,6 +360,12 @@ describe("NewChatPane", () => {
     const permBtn = screen.getByRole("button", { name: "Permission mode" });
     expect(permBtn.textContent).toContain("Workspace Write");
 
+    const box = screen.getByTestId("composer-box");
+    const toolbar = screen.getByTestId("draft-config-toolbar");
+    expect(box.contains(toolbar)).toBe(true);
+    expect(toolbar.parentElement?.lastElementChild).toBe(
+      screen.getByLabelText("Start new chat"),
+    );
     const promptInput = screen.getByLabelText("Initial prompt");
     fireEvent.change(promptInput, { target: { value: "Implement feature" } });
 

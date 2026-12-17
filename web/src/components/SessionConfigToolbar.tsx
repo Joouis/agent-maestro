@@ -370,10 +370,17 @@ export function ConfigMenu({
     }
     return (
       <span
-        className="inline-flex h-6 max-w-[180px] cursor-default items-center gap-1 rounded-full px-1.5 text-[11.5px] font-medium text-slate-400 dark:text-slate-500"
+        className="inline-flex h-7 min-w-0 max-w-[180px] cursor-default items-center gap-1 rounded-full px-1.5 text-[11.5px] font-medium text-slate-400 dark:text-slate-500"
         title={title ?? `${fieldLabel}: ${displayLabel}`}
       >
-        <span className="shrink-0 opacity-75" aria-hidden="true">
+        <span
+          className={
+            dangerous
+              ? "shrink-0 opacity-75"
+              : "hidden shrink-0 opacity-75 @md:inline-flex"
+          }
+          aria-hidden="true"
+        >
           {icon}
         </span>
         <span className="truncate">{displayLabel} </span>
@@ -383,13 +390,13 @@ export function ConfigMenu({
 
   const triggerClass =
     dangerous && !busyAny
-      ? "inline-flex h-7 max-w-[175px] items-center gap-1 rounded-full bg-amber-500/[0.07] px-2 text-[11.5px] font-medium text-amber-700 transition-colors outline-none hover:bg-amber-500/14 hover:text-amber-800 aria-expanded:bg-amber-500/14 dark:bg-amber-500/12 dark:text-amber-300 dark:hover:bg-amber-500/20 dark:hover:text-amber-200 dark:aria-expanded:bg-amber-500/20"
-      : "inline-flex h-7 max-w-[175px] items-center gap-1 rounded-full px-2 text-[11.5px] font-medium text-slate-500 transition-colors outline-none hover:bg-slate-200/70 hover:text-slate-800 aria-expanded:bg-slate-200/70 aria-expanded:text-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 dark:aria-expanded:bg-slate-800/80 dark:aria-expanded:text-slate-100";
+      ? "inline-flex h-8 max-w-[min(175px,100%)] items-center gap-1 rounded-full bg-amber-500/[0.07] px-2 text-[11.5px] font-medium text-amber-700 transition-colors outline-none hover:bg-amber-500/14 hover:text-amber-800 aria-expanded:bg-amber-500/14 dark:bg-amber-500/[0.09] dark:text-amber-300 dark:hover:bg-amber-500/20 dark:hover:text-amber-200 dark:aria-expanded:bg-amber-500/20"
+      : "inline-flex h-8 max-w-[min(175px,100%)] items-center gap-1 rounded-full px-2 text-[11.5px] font-medium text-slate-500 transition-colors outline-none hover:bg-slate-200/70 hover:text-slate-800 aria-expanded:bg-slate-200/70 aria-expanded:text-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 dark:aria-expanded:bg-slate-800/80 dark:aria-expanded:text-slate-100";
 
   const alignClass = align === "right" ? "right-0" : "left-0";
 
   return (
-    <div className="sm:relative">
+    <div className="flex min-w-0 @xl:relative">
       <button
         ref={triggerRef}
         type="button"
@@ -402,13 +409,13 @@ export function ConfigMenu({
         disabled={busyAny}
         onClick={() => onOpenChange(!open)}
         onKeyDown={handleTriggerKeyDown}
-        className={triggerClass}
+        className={`${triggerClass} @max-[340px]:px-1`}
       >
         <span
           className={
             dangerous
               ? "inline-flex shrink-0"
-              : "hidden shrink-0 opacity-70 sm:inline-flex"
+              : "hidden shrink-0 opacity-70 @md:inline-flex"
           }
           aria-hidden="true"
         >
@@ -422,7 +429,7 @@ export function ConfigMenu({
           />
         ) : (
           <ChevronDown
-            className={`h-3 w-3 shrink-0 opacity-50 transition-transform duration-150 ${
+            className={`h-3 w-3 shrink-0 opacity-50 transition-transform duration-150 @max-[340px]:hidden ${
               open ? "rotate-180 opacity-80" : ""
             }`}
             aria-hidden="true"
@@ -445,7 +452,7 @@ export function ConfigMenu({
           onKeyDown={handleListboxKeyDown}
           className={`podium-popover-enter absolute bottom-full ${alignClass} z-50 mb-1.5 w-max ${
             compactMenu ? "min-w-[140px]" : "min-w-[200px]"
-          } max-w-[min(300px,calc(100vw-24px))] max-h-[min(320px,50vh)] overflow-y-auto overscroll-contain rounded-xl border border-slate-200/85 bg-white/95 p-1 shadow-lg shadow-slate-900/10 backdrop-blur-xl outline-none dark:border-slate-700/75 dark:bg-slate-900/95 dark:shadow-black/40`}
+          } max-w-[min(300px,100cqw)] max-h-[min(320px,50vh)] overflow-y-auto overscroll-contain rounded-xl border border-slate-200/85 bg-white/95 p-1 shadow-lg shadow-slate-900/10 backdrop-blur-xl outline-none dark:border-slate-700/75 dark:bg-slate-900/95 dark:shadow-black/40`}
         >
           {orderedOptions.map((opt, idx) => {
             const isSelected = opt.value === value;
@@ -706,7 +713,7 @@ export function SessionConfigToolbar({
     <div
       ref={rootRef}
       data-testid="session-config-toolbar"
-      className="relative mt-1 flex flex-wrap items-center gap-0.5 px-1.5"
+      className="flex min-w-0 items-center gap-0.5"
     >
       <ConfigMenu
         fieldLabel="Model"

@@ -3,6 +3,7 @@ import * as assert from "assert";
 import * as fs from "fs/promises";
 import * as http from "node:http";
 import * as net from "node:net";
+import { mock } from "node:test";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
@@ -18,11 +19,18 @@ import {
   makeFederatedSessionId,
   parseFederatedSessionId,
 } from "../../agents/types";
+import { devTunnelAddress } from "../../devTunnel";
 import { ProxyServer } from "../../server/ProxyServer";
+import {
+  DevTunnelAccess,
+  VSCodeTunnelProvider,
+} from "../../server/endpoints/devTunnelAccess";
 import {
   EndpointManager,
   federateSession,
+  tunnelProblem,
 } from "../../server/endpoints/endpointManager";
+import * as transport from "../../server/endpoints/safePeerTransport";
 import {
   PeerSseStatusError,
   PeerTransportError,
@@ -314,6 +322,416 @@ async function waitForCondition(
 }
 
 suite("Podium Multi-AM Endpoints Test Suite", () => {
+  suite("Private Dev Tunnels", () => {
+    const origin = "https://preview-33482.usw2.devtunnels.ms";
+    const tunnelId = "my-test-123.usw2";
+    const auth = "https://global.rel.tunnels.api.visualstudio.com/auth/github";
+    const node = {
+      nodeId: "22222222-2222-4222-8222-222222222222",
+      hostname: "peer",
+      version: "3.0.0",
+      platform: "darwin",
+      pathSeparator: "/",
+      protocolVersion: 1,
+      authRequired: true,
+    };
+    test("recognizes only the forwarded origin or its Podium link, and separates sign-in from HTML and AM errors", () => {
+      assert.deepStrictEqual(devTunnelAddress(origin + "/podium/"), {
+        origin,
+        cluster: "usw2",
+        port: 33482,
+      });
+      for (const url of [
+        origin + "?t=1",
+        origin + "/podium#fragment",
+        origin + "/../podium",
+        origin + ".example.com",
+        origin.replace("https", "http"),
+        origin.replace("33482", "65536"),
+        origin.replace("preview", "user@preview"),
+        origin + "/other",
+      ]) {
+        assert.strictEqual(devTunnelAddress(url), undefined);
+      }
+      const target = normalizeAndValidateEndpointUrl(origin);
+      assert.strictEqual(
+        tunnelProblem({ target, status: 302, headers: { location: auth } })
+          ?.code,
+        "tunnel_auth_required",
+      );
+      assert.strictEqual(
+        tunnelProblem({
+          target,
+          status: 302,
+          headers: { location: "/unrelated" },
+        }),
+        undefined,
+      );
+      assert.strictEqual(
+        tunnelProblem({
+          target,
+          status: 200,
+          headers: { "content-type": "text/html;charset=utf-8" },
+        })?.code,
+        "tunnel_page",
+      );
+      assert.strictEqual(
+        tunnelProblem({ target, status: 401, headers: {} }, true)?.code,
+        "tunnel_auth_required",
+      );
+      assert.strictEqual(
+        tunnelProblem({ target, status: 401, headers: {} }),
+        undefined,
+      );
+      assert.strictEqual(
+        tunnelProblem({
+          target: normalizeAndValidateEndpointUrl("https://example.org"),
+          status: 302,
+          headers: { location: auth },
+        }),
+        undefined,
+      );
+    });
+    test("uses VS Code sign-in only on the management service and requests a single port silently for renewal", async () => {
+      const prompts: boolean[] = [];
+      const requests: string[] = [];
+      let signedIn = true;
+      let port = 33482;
+      let uri = "https://preview-{port}.usw2.devtunnels.ms/";
+      let grantedPort = 33482;
+      const tunnel = () => ({
+        clusterId: "usw2",
+        tunnelId: "my-test-123",
+        ports: [{ portNumber: port }],
+        endpoints: [{ portUriFormat: uri }],
+      });
+      const provider = new VSCodeTunnelProvider(
+        async (interactive) => {
+          prompts.push(interactive);
+          return signedIn ? { accessToken: "test-account" } : undefined;
+        },
+        async (input, opts) => {
+          const url = new URL(String(input));
+          requests.push(String(url));
+          assert.strictEqual(url.protocol, "https:");
+          assert.ok(
+            [
+              "global.rel.tunnels.api.visualstudio.com",
+              "usw2.rel.tunnels.api.visualstudio.com",
+            ].includes(url.host),
+          );
+          assert.strictEqual(opts?.redirect, "error");
+          assert.strictEqual(
+            new Headers(opts?.headers).get("Authorization"),
+            "github test-account",
+          );
+          if (url.pathname === "/tunnels") {
+            return Response.json({ value: [{ value: [tunnel()] }] });
+          }
+          if (url.pathname.includes("/ports/")) {
+            assert.strictEqual(
+              url.pathname,
+              "/tunnels/my-test-123/ports/33482",
+            );
+            assert.strictEqual(url.searchParams.get("tokenScopes"), "connect");
+            return Response.json({
+              tunnelId: "my-test-123",
+              portNumber: grantedPort,
+              accessTokens: { connect: "demo-connect" },
+            });
+          }
+          return Response.json(tunnel());
+        },
+      );
+      const issue = () =>
+        provider.issue(origin, tunnelId, new AbortController().signal);
+      assert.strictEqual(await provider.find(origin), tunnelId);
+      assert.strictEqual((await issue()).token, "demo-connect");
+      assert.deepStrictEqual(prompts, [true, false]);
+      grantedPort = 9999;
+      await assert.rejects(issue, /verify/);
+      const grants = () =>
+        requests.filter((r) => r.includes("tokenScopes")).length;
+      port = 1;
+      await assert.rejects(issue, /No active/);
+      port = 33482;
+      uri = "https://unrelated-{port}.usw2.devtunnels.ms/";
+      await assert.rejects(issue, /No active/);
+      assert.strictEqual(grants(), 2);
+      signedIn = false;
+      await assert.rejects(issue, /Reconnect/);
+      assert.strictEqual(prompts.at(-1), false);
+      assert.ok(!requests.some((r) => r.includes("test-account")));
+    });
+    test("coalesces refresh, ignores late issuance, expires temporary grants and removes rejected grants", async () => {
+      let now = 100;
+      let count = 0;
+      let unblock: (() => void) | undefined;
+      const access = new DevTunnelAccess(
+        {
+          issue: async () => {
+            count++;
+            if (count === 3) {
+              await new Promise<void>((r) => {
+                unblock = r;
+              });
+            }
+            return { token: "demo-" + count, expiresAt: now + 120000 };
+          },
+        },
+        () => now,
+      );
+      access.bind(origin, tunnelId, true);
+      const first = await access.ticket(origin);
+      assert.ok(first);
+      await Promise.all([
+        access.ticket(origin, first),
+        access.ticket(origin, first),
+        access.ticket(origin),
+      ]);
+      assert.strictEqual(count, 2);
+      now += 61000;
+      const pending = access.ticket(origin);
+      access.remove(origin);
+      unblock?.();
+      await assert.rejects(pending);
+      assert.strictEqual(await access.ticket(origin), undefined);
+      access.bind(origin, tunnelId, true);
+      now += 600001;
+      assert.strictEqual(await access.ticket(origin), undefined);
+      assert.throws(() => access.bind(origin, "sample.elsewhere"));
+      assert.throws(() => access.bind(origin + "/podium", tunnelId));
+    });
+    test("pairs once, renews rejected reads and both streams, keeps writes single-shot and retires credentials on URL change", async () => {
+      const fake = createFakeContext("11111111-1111-4111-8111-111111111111");
+      let now = 1000,
+        issued = 0,
+        offlineOnce = false,
+        failGate = false,
+        wrongAdmin = false,
+        denyWrite = false,
+        writes = 0,
+        denyStream = false;
+      const manager = new EndpointManager({
+        context: fake.context,
+        getAuthRequired: () => true,
+        now: () => now,
+        probeErrorFloorMs: 0,
+        upstreamIdleGraceMs: 0,
+        reconnectBackoffBaseMs: 10,
+        tunnelProvider: {
+          issue: async () => {
+            if (offlineOnce) {
+              offlineOnce = false;
+              throw new Error("temporary network interruption");
+            }
+            return {
+              token: "private-grant-" + ++issued,
+              expiresAt: now + 120000,
+            };
+          },
+        },
+      });
+      const queries: transport.PeerJsonRequestInput[] = [];
+      const streams: transport.PeerSseRequestInput[] = [];
+      const json = mock.method(
+        transport,
+        "safePeerJsonRequest",
+        async (input: transport.PeerJsonRequestInput) => {
+          queries.push(input);
+          const target = normalizeAndValidateEndpointUrl(input.baseUrl);
+          const ok = (body: unknown, status = 200) => ({
+            target,
+            status,
+            headers: { "content-type": "application/json" },
+            bodyText: JSON.stringify(body),
+          });
+          const rejected = () => ({
+            target,
+            status: 302,
+            headers: { location: auth },
+            bodyText: "",
+          });
+          if (input.method === "POST") {
+            writes++;
+            if (denyWrite) {
+              return rejected();
+            }
+          }
+          if (input.baseUrl === origin) {
+            if (!input.headers?.["X-Tunnel-Authorization"]) {
+              return rejected();
+            }
+            if (failGate && input.path === "/api/v1/agents") {
+              failGate = false;
+              return rejected();
+            }
+          }
+          if (input.path === "/health") {
+            return ok({ name: "Agent Maestro" });
+          }
+          if (input.path === "/api/v1/podium/node") {
+            return wrongAdmin ? ok({ message: "Unauthorized" }, 401) : ok(node);
+          }
+          return ok([]);
+        },
+      );
+      const sse = mock.method(
+        transport,
+        "safePeerSseRequest",
+        async (input: transport.PeerSseRequestInput) => {
+          streams.push(input);
+          if (denyStream) {
+            denyStream = false;
+            throw new PeerSseStatusError(302, { location: auth }, "");
+          }
+          if (input.path.includes("/sessions/")) {
+            return;
+          }
+          input.onOpen?.(
+            { status: 200, headers: {} },
+            { pause() {}, resume() {} },
+          );
+          await new Promise<void>((r) =>
+            input.signal?.addEventListener("abort", () => r(), { once: true }),
+          );
+        },
+      );
+      try {
+        const test = async () =>
+          manager.testCandidateEndpoint({
+            baseUrl: origin + "/podium",
+            apiKey: PEER_B_KEY,
+          });
+        const challenge = await test();
+        assert.ok(!challenge.ok && challenge.code === "tunnel_auth_required");
+        assert.strictEqual(issued, 0);
+        await manager.setPrivateTunnel(origin, tunnelId);
+        const noKey = await manager.testCandidateEndpoint({ baseUrl: origin });
+        assert.ok(!noKey.ok && noKey.code === "endpoint_admin_key_required");
+        assert.ok(queries.every((q) => q.path === "/health"));
+        wrongAdmin = true;
+        const invalid = await test();
+        assert.ok(!invalid.ok && invalid.code === "endpoint_auth_failed");
+        assert.strictEqual(issued, 1);
+        wrongAdmin = false;
+        const ep = await manager.createEndpoint({
+          baseUrl: origin + "/podium",
+          name: "Peer",
+          apiKey: PEER_B_KEY,
+        });
+        assert.strictEqual(ep.baseUrl, origin);
+        assert.strictEqual(ep.privateTunnel, true);
+        assert.ok(
+          !JSON.stringify([
+            ...fake.globalStore.values(),
+            ...fake.secretStore.values(),
+            ep,
+          ]).includes("private-grant-"),
+        );
+        assert.ok(!JSON.stringify(ep).includes(tunnelId));
+        now += 61000;
+        await Promise.all([
+          manager.proxyListAgents(ep.id),
+          manager.proxyListAgents(ep.id),
+        ]);
+        assert.strictEqual(issued, 2);
+        failGate = true;
+        await manager.proxyListAgents(ep.id);
+        assert.strictEqual(issued, 3);
+        denyStream = true;
+        const remoteSessionId = "codex:abc";
+        const prepared = await manager.prepareRemoteSessionStream(
+          ep.id,
+          remoteSessionId,
+        );
+        await manager.runRemoteSessionStream({
+          prepared,
+          remoteSessionId,
+          afterSeq: 4,
+          signal: new AbortController().signal,
+          emitFrame: () => assert.fail("unexpected relay error"),
+        });
+        assert.strictEqual(streams.length, 2);
+        assert.strictEqual(streams[1].headers?.["Last-Event-ID"], "4");
+        assert.strictEqual(issued, 4);
+        now += 61_000;
+        offlineOnce = true;
+        denyStream = true;
+        const off = manager.subscribeFederatedEvents(() => {});
+        await waitForCondition(() => streams.length >= 4, 2000);
+        assert.strictEqual(offlineOnce, false);
+        assert.strictEqual(issued, 6);
+        // The global SSE connection stays healthy while a detail probe loses connectivity.
+        now += 61_000;
+        offlineOnce = true;
+        await assert.rejects(
+          manager.prepareRemoteSessionStream(ep.id, remoteSessionId),
+          /private access/,
+        );
+        await waitForCondition(
+          () =>
+            manager.listPublicEndpoints()[0].status === "connected" &&
+            issued > 6,
+          1500,
+        );
+        off();
+        for (const stream of streams) {
+          assert.ok(
+            stream.headers?.["X-Tunnel-Authorization"]?.startsWith(
+              "tunnel private-grant-",
+            ),
+          );
+          assert.strictEqual(
+            stream.headers?.Authorization,
+            "Bearer " + PEER_B_KEY,
+          );
+        }
+        denyWrite = true;
+        await assert.rejects(
+          () =>
+            manager.proxyCreateSession(ep.id, {
+              agentId: "codex",
+              cwd: "/tmp",
+              text: "test",
+            }),
+          /tunnel/,
+        );
+        assert.strictEqual(writes, 1);
+        const beforeDisable = issued;
+        await manager.updateEndpoint(ep.id, { enabled: false });
+        await assert.rejects(() => manager.proxyListAgents(ep.id));
+        assert.strictEqual(issued, beforeDisable);
+        await manager.updateEndpoint(ep.id, { enabled: true });
+        await manager.proxyListAgents(ep.id);
+        assert.strictEqual(issued, beforeDisable + 1);
+        await manager.setPrivateTunnel(origin);
+        const revoked = await manager.testSavedEndpoint(ep.id);
+        assert.ok(!revoked.ok && revoked.code === "tunnel_auth_required");
+        assert.ok(!queries.at(-1)?.headers?.["X-Tunnel-Authorization"]);
+        await manager.setPrivateTunnel(origin, tunnelId);
+        await manager.proxyListAgents(ep.id);
+        await manager.updateEndpoint(ep.id, {
+          baseUrl: "https://elsewhere.example",
+          apiKey: "other-key",
+        });
+        await manager.proxyListAgents(ep.id);
+        for (const q of queries) {
+          if (q.path === "/health") {
+            assert.ok(!q.headers?.Authorization);
+          }
+          if (q.baseUrl !== origin) {
+            assert.ok(!q.headers?.["X-Tunnel-Authorization"]);
+          }
+        }
+        assert.deepStrictEqual(manager.privateTunnelOrigins(), []);
+      } finally {
+        manager.stop();
+        sse.mock.restore();
+        json.mock.restore();
+      }
+    });
+  });
   suite("Peer SSE recovery", () => {
     let manager: EndpointManager;
     let server: http.Server;

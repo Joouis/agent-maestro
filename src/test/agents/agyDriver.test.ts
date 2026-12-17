@@ -240,6 +240,96 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
     );
   });
 
+  test("observes native ask_question while its owner is present and settles the FIFO result", async () => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-000000000011";
+    const transcript = await seedAgySession(tmpDir, id, {
+      createPresenceLock: true,
+      transcript: [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          content: "Choose",
+        },
+        {
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          tool_calls: [
+            {
+              name: "ask_question",
+              args: {
+                questions: JSON.stringify([
+                  {
+                    question: "Pick",
+                    options: ["Blue", "Green"],
+                    is_multi_select: false,
+                  },
+                ]),
+              },
+            },
+          ],
+        },
+      ],
+    });
+    let locked = true;
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      isPresenceLocked: async () => locked,
+      checkCliAvailable: async () => true,
+      fetchAcpSessionList: async () => [],
+    });
+    try {
+      const beforeWatch = new Date(Date.now() - 60_000);
+      await fs.utimes(transcript, beforeWatch, beforeWatch);
+      const session = (await driver.listSessions(10))[0];
+      assert.strictEqual(session.status, "waiting_question");
+      assert.strictEqual(session.observedRequestId, "agy-step-1-0");
+      const observed: string[] = [];
+      driver.startWatching(
+        (delta) => {
+          if (delta.session?.observedRequestId) {
+            observed.push(delta.session.observedRequestId);
+          }
+        },
+        () => {},
+      );
+      // Join the initial scan so a delayed first upsert cannot escape the assertion.
+      await (
+        driver as unknown as { triggerRescan(): Promise<void> }
+      ).triggerRescan();
+      assert.deepStrictEqual(observed, []);
+      driver.stopWatching();
+      assert.ok(!session.pendingInteractions?.length);
+      locked = false;
+      assert.strictEqual((await driver.getSession(id))?.status, "idle");
+      locked = true;
+      await fs.appendFile(
+        transcript,
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          content:
+            "Created At: 2026-12-16\nCompleted At: 2026-12-16\nDuration: 19s\nA1: Blue",
+        }) + "\n",
+      );
+      assert.strictEqual(
+        (await driver.getSession(id))?.observedRequestId,
+        undefined,
+      );
+      const events = await driver.getEvents(id, 0);
+      const call = events.find((e) => e.type === "tool_call");
+      const answer = events.find((e) => e.type === "tool_result");
+      assert.ok(call && answer && call.callId === answer.callId);
+      assert.match(answer.output, /A1: Blue$/);
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("discovers main conversations only (excludes subagent brain dirs), hydrates titles & cwd via ACP session/list cache, detects presence lock, and tails live appends", async () => {
     const mainId = "11111111-1111-4111-8111-111111111111";
     const subagentNoDbId = "22222222-2222-4222-8222-222222222222";

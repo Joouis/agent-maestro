@@ -1,0 +1,117 @@
+import type { AgentId, PendingInteraction, UnifiedSession } from "./types";
+
+export interface RecordedQuestion {
+  title: string;
+  options?: string[];
+  descriptions?: (string | undefined)[];
+  multiSelect?: boolean;
+}
+
+function hasText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+const questionTool: Record<AgentId, string> = {
+  codex: "request_user_input_async",
+  claude: "AskUserQuestion",
+  copilot: "ask_user",
+  antigravity: "ask_question",
+};
+
+/** Only native question tools have this contract. Never infer a prompt from prose. */
+export function readQuestions(
+  agent: AgentId,
+  name: string,
+  input: unknown,
+): RecordedQuestion[] | undefined {
+  if (name !== questionTool[agent] || !input || typeof input !== "object") {
+    return;
+  }
+  const items =
+    agent === "copilot"
+      ? [input]
+      : "questions" in input
+        ? input.questions
+        : undefined;
+  if (!Array.isArray(items) || !items.length) {
+    return;
+  }
+  const out: RecordedQuestion[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") {
+      return;
+    }
+    const title = agent === "codex" ? item.title : item.question;
+    if (!hasText(title)) {
+      return;
+    }
+    const choices = agent === "copilot" ? item.choices : item.options;
+    if (
+      choices !== undefined &&
+      !(agent === "codex" && choices === null) &&
+      !Array.isArray(choices)
+    ) {
+      return;
+    }
+    const question: RecordedQuestion = { title };
+    if (Array.isArray(choices) && choices.length) {
+      if (agent === "claude") {
+        if (
+          !choices.every(
+            (o) =>
+              o &&
+              hasText(o.label) &&
+              (o.description === undefined ||
+                typeof o.description === "string"),
+          )
+        ) {
+          return;
+        }
+        question.options = choices.map((o) => o.label);
+        question.descriptions = choices.map((o) => o.description);
+      } else {
+        if (!choices.every(hasText)) {
+          return;
+        }
+        question.options = choices;
+      }
+    }
+    if (item.multiSelect === true || item.is_multi_select === true) {
+      question.multiSelect = true;
+    }
+    out.push(question);
+  }
+  return out;
+}
+
+/** Merge evidence only for alert delivery. A transcript ID cannot authorize a reply. */
+export function notificationRequests(
+  session: Pick<
+    UnifiedSession,
+    | "pendingInteractions"
+    | "observedRequestId"
+    | "additionalApprovalIds"
+    | "status"
+  >,
+): Pick<PendingInteraction, "requestId" | "kind">[] {
+  if (session.pendingInteractions?.length) {
+    return session.pendingInteractions;
+  }
+  const { observedRequestId: id, status } = session;
+  if (
+    typeof id !== "string" ||
+    !id ||
+    id.length > 512 ||
+    (status !== "waiting_question" && status !== "waiting_approval")
+  ) {
+    return [];
+  }
+  const ids =
+    status === "waiting_approval" && session.additionalApprovalIds
+      ? [id, ...session.additionalApprovalIds]
+      : [id];
+  return ids.map((requestId) => ({
+    requestId: `observed:${status}:${requestId}`,
+    kind: status === "waiting_question" ? "user_input" : "command_approval",
+  }));
+}

@@ -5,6 +5,7 @@ import type * as vscode from "vscode";
 import { z } from "zod";
 
 import { isSafeNativeId } from "../../agents/drivers/pathSafety";
+import { notificationRequests } from "../../agents/interactionSignals";
 import type { SessionHub } from "../../agents/sessionHub";
 import {
   type AgentId,
@@ -1207,7 +1208,7 @@ export class NotificationManager {
           }
           for (const session of snapshot) {
             const seededPending = new Set<string>();
-            for (const interaction of session.pendingInteractions ?? []) {
+            for (const interaction of notificationRequests(session)) {
               const reqKey = `${session.id}:${interaction.requestId}`;
               // Exclude interactions observed live during the snapshot scan from
               // both `seededPending` and `notifiedRequestKeys` so buffer drain emits them once.
@@ -1219,7 +1220,7 @@ export class NotificationManager {
                   (d) =>
                     d.type === "session_upsert" &&
                     d.session?.id === session.id &&
-                    (d.session.pendingInteractions ?? []).some(
+                    notificationRequests(d.session).some(
                       (p) => p.requestId === interaction.requestId,
                     ),
                 )
@@ -1285,7 +1286,7 @@ export class NotificationManager {
             // Always record live pending request IDs even after buffer overflow so
             // the replacement snapshot emits still-pending approvals once instead of
             // silently marking them as baselined.
-            for (const interaction of delta.session.pendingInteractions ?? []) {
+            for (const interaction of notificationRequests(delta.session)) {
               const reqKey = `${delta.session.id}:${interaction.requestId}`;
               if (!this.notifiedRequestKeys.has(reqKey)) {
                 this.liveDuringSyncKeys.add(reqKey);
@@ -2985,7 +2986,7 @@ export class NotificationManager {
       if (isFirstSeed) {
         for (const session of sessions) {
           const pendingIds = new Set<string>();
-          for (const interaction of session.pendingInteractions ?? []) {
+          for (const interaction of notificationRequests(session)) {
             const reqKey = `${session.id}:${interaction.requestId}`;
             pendingIds.add(interaction.requestId);
             if (liveKeys.has(reqKey) && !this.notifiedRequestKeys.has(reqKey)) {
@@ -3103,7 +3104,7 @@ export class NotificationManager {
     options: { suppressTurnComplete: boolean },
   ): void {
     const prev = this.trackedSessions.get(session.id);
-    const pending = session.pendingInteractions ?? [];
+    const pending = notificationRequests(session);
     const nextPendingIds = new Set<string>();
 
     // 1. Approval / Question notifications
@@ -3125,7 +3126,7 @@ export class NotificationManager {
       session.status === "waiting_approval" ||
       session.status === "waiting_question"
     ) {
-      // Fallback ONLY when structured pendingInteractions is empty.
+      // Older peers can send only the waiting status.
       const statusChanged =
         prev === undefined ||
         prev.status !== session.status ||

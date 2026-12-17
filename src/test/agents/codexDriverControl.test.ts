@@ -4,6 +4,7 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
+import { codexQuestionReply } from "../../agents/codexQuestionReply";
 import {
   CodexAppServerClient,
   type CodexAppServerClientOptions,
@@ -176,6 +177,77 @@ suite("CodexDriver Interactive Control Test Suite", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  test("managed async answers bind to the latest question, turn and original titles", async () => {
+    const id = "00000000-0000-4000-8000-000000000112";
+    const file = await writeRollout(tmpDir, id);
+    const record = (payload: object) =>
+      fs.appendFile(
+        file,
+        JSON.stringify({ type: "event_msg", payload }) + "\n",
+      );
+    const ask = (call: string) =>
+      record({
+        type: "item_completed",
+        turn_id: "turn",
+        item: {
+          id: call,
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Choose?" }],
+          content: [{ text: "Choose?" }],
+        },
+      });
+    let steers = 0;
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) =>
+        new CodexAppServerClient({
+          ...opts,
+          transport: new ScriptedTransport((method) => {
+            if (method === "thread/resume") {
+              return { result: { thread: { status: { type: "idle" } } } };
+            }
+            if (method === "turn/start") {
+              return { result: { turn: { id: "turn" } } };
+            }
+            if (method === "turn/steer") {
+              steers++;
+            }
+            return { result: {} };
+          }),
+        }),
+    });
+    try {
+      await driver.listSessions();
+      await driver.sendMessage(id, { text: "Continue" });
+      await record({ type: "task_started", turn_id: "turn" });
+      await ask("q1");
+      await driver.getEvents(id, 0);
+      const row = await driver.getSession(id);
+      assert.strictEqual(row?.observedRequestId, "q1");
+      assert.strictEqual(row?.activeTurnId, "turn");
+      assert.strictEqual(row?.status, "waiting_question");
+      const answer = (call: string, title = "Choose?") =>
+        driver.sendMessage(id, {
+          text: codexQuestionReply(call, [{ title }], ["Yes"]),
+          mode: "steer",
+          expectedTurnId: "turn",
+        });
+      await ask("q2");
+      await assert.rejects(answer("q1"), /question/);
+      await assert.rejects(answer("q2", "Changed?"), /question/);
+      await record({ type: "task_complete", turn_id: "earlier" });
+      await answer("q2");
+      await record({ type: "task_complete", turn_id: "turn" });
+      await assert.rejects(answer("q2"), /question/);
+      assert.strictEqual(steers, 1);
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("viewing sessions never spawns app-server; first write uses managed mode with excludeTurns and no policy override", async () => {
     const threadId = "00000000-0000-4000-8000-000000000101";
     await writeRollout(tmpDir, threadId, "Lazy spawn test");
@@ -217,6 +289,19 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         "read-only viewing must never spawn app-server",
       );
 
+      await assert.rejects(
+        driver.sendMessage(threadId, {
+          text: codexQuestionReply("expired", [{ title: "Q" }], ["A"]),
+          mode: "steer",
+          expectedTurnId: "expired",
+        }),
+        /question/,
+      );
+      assert.strictEqual(
+        spawned.length,
+        0,
+        "a stale answer must not resume the session",
+      );
       const res = await driver.sendMessage(threadId, { text: "Continue" });
       assert.deepStrictEqual(res, { action: "started", turnId: "turn_1" });
       assert.strictEqual(spawned.length, 1);

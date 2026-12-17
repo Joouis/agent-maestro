@@ -79,6 +79,7 @@ function pane(
     earlierTurns?: EarlierTurns;
     replayComplete?: boolean;
     deliveryReady?: boolean;
+    ownerReady?: boolean;
     connectionState?: ConnectionState;
     streamError?: { code: string; message: string };
     loading?: boolean;
@@ -99,6 +100,7 @@ function pane(
       earlierTurns={options.earlierTurns}
       replayComplete={options.replayComplete}
       deliveryReady={options.deliveryReady}
+      ownerReady={options.ownerReady}
       session={session}
       replyDrafts={options.replyDrafts}
       configOptions={options.configOptions}
@@ -200,6 +202,146 @@ describe("Recorded Codex questions", () => {
     output: '{"accepted":true}',
   };
 
+  it("queues just the latest observed question with stable answer IDs and never changes the composer draft", async () => {
+    const session = makeSession({
+      source: "desktop",
+      status: "waiting_question",
+      observedRequestId: "call_1",
+      lockState: "busy",
+      externalReplyToken: "one-use",
+      capabilities: {
+        ...makeSession().capabilities,
+        replyToExternalSession: true,
+        sendMessage: false,
+      },
+    });
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const replyDrafts = new ReplyDrafts();
+    replyDrafts.edit(session.id, "Separate draft");
+    const options = {
+      session,
+      onSendMessage,
+      replyDrafts,
+      ownerReady: true,
+      deliveryReady: true,
+    };
+    const { rerender } = renderPane([call, message, accepted], options);
+    const submit = screen.getByRole("button", { name: "Queue answer" });
+    expect(submit).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+      target: { value: "Sample <one>" },
+    });
+    await act(async () => {
+      fireEvent.click(submit);
+      fireEvent.click(submit);
+    });
+    expect(onSendMessage).toHaveBeenCalledTimes(1);
+    const [text, mode, token] = onSendMessage.mock.calls[0];
+    expect(mode).toBe("externalReply");
+    expect(token).toBe("one-use");
+    const answers = JSON.parse(text.split("\n")[1]);
+    expect(answers.map((r: { answer: string }) => r.answer)).toEqual([
+      "Yes",
+      "Sample <one>",
+    ]);
+    expect(JSON.parse(answers[1].questionItemId)).toEqual([
+      "request_user_input_async",
+      "call_1",
+      1,
+    ]);
+    expect(screen.getByText("Answer queued in Codex Desktop.")).toBeTruthy();
+    expect(screen.getByLabelText("Message input")).toHaveProperty(
+      "value",
+      "Separate draft",
+    );
+    rerender(
+      pane(
+        [
+          call,
+          message,
+          accepted,
+          { type: "user_message", id: "later", text, ts, seq: 4 },
+        ],
+        options,
+      ),
+    );
+    expect(screen.queryByRole("button", { name: "Queue answer" })).toBeNull();
+  });
+
+  it.each(["discovered", "managed"] as const)(
+    "never revives an old question on an idle %s session",
+    (controlMode) => {
+      const session = makeSession({
+        controlMode,
+        status: "idle",
+        externalReplyToken: "idle",
+        capabilities: {
+          ...makeSession().capabilities,
+          replyToExternalSession: controlMode === "discovered",
+        },
+      });
+      renderPane([call, message], {
+        session,
+        ownerReady: true,
+        deliveryReady: true,
+      });
+      expect(
+        screen.queryByRole("button", { name: /^(Send|Queue) answer$/ }),
+      ).toBeNull();
+    },
+  );
+
+  it("requires the verified current turn and a completed replay to steer an answer", async () => {
+    const session = makeSession({
+      controlMode: "managed",
+      status: "waiting_question",
+      observedRequestId: "call_1",
+      activeTurnId: "new",
+      capabilities: { ...makeSession().capabilities, steerTurn: true },
+    });
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const opts = {
+      session,
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    };
+    const { rerender } = renderPane(
+      [call, { ...message, turnId: "old" }],
+      opts,
+    );
+    const action = () => screen.queryByRole("button", { name: "Send answer" });
+    expect(action()).toBeNull();
+    const events = [call, { ...message, turnId: "new" }];
+    rerender(
+      pane(events, {
+        ...opts,
+        session: { ...session, observedRequestId: "newer" },
+      }),
+    );
+    expect(action()).toBeNull();
+    rerender(pane(events, { ...opts, replayComplete: false }));
+    expect(action()).toBeNull();
+    rerender(pane(events, { ...opts, ownerReady: false }));
+    expect(action()).toBeNull();
+    rerender(pane(events, opts));
+    fireEvent.click(screen.getByRole("button", { name: /2 No/ }));
+    fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+      target: { value: "demo" },
+    });
+    await act(async () => {
+      fireEvent.click(action()!);
+    });
+    expect(onSendMessage).toHaveBeenCalledWith(
+      expect.stringContaining("call_1"),
+      "steer",
+      undefined,
+      "new",
+    );
+  });
+
   it("groups matched questions as a read-only card and keeps the original message for copy", async () => {
     const clipboard = vi
       .spyOn(navigator.clipboard, "writeText")
@@ -256,6 +398,254 @@ describe("Recorded Codex questions", () => {
       }),
     );
     plain();
+  });
+});
+
+describe("Recorded native interactions", () => {
+  const ts = "2026-12-17T01:12:00Z";
+  const cases = [
+    [
+      "claude",
+      "Claude",
+      "AskUserQuestion",
+      {
+        questions: [
+          {
+            question: "Pick?",
+            multiSelect: true,
+            options: [
+              { label: "Blue", description: "Sky" },
+              { label: "Orange" },
+            ],
+          },
+        ],
+      },
+      "The user answered",
+      { "Pick?": "Blue" },
+    ],
+    [
+      "copilot",
+      "Copilot",
+      "ask_user",
+      { question: "Pick?", choices: ["Blue", "Orange"] },
+      "User selected: Blue",
+      undefined,
+    ],
+    [
+      "copilot",
+      "Copilot",
+      "ask_user",
+      { question: "Pick?" },
+      "User responded: Blue",
+      undefined,
+    ],
+    [
+      "antigravity",
+      "Agy",
+      "ask_question",
+      {
+        questions: [
+          {
+            question: "Pick?",
+            options: ["Blue", "Orange"],
+            is_multi_select: false,
+          },
+        ],
+      },
+      "Duration: 19s\nA1: Blue",
+      undefined,
+    ],
+  ] as const;
+  it.each(cases)(
+    "shows the %s question and linked answer without creating a new turn",
+    (agentId, label, name, input, output, questionAnswers) => {
+      const session = makeSession({ agentId, id: agentId + ":ask" });
+      const call: UnifiedEvent = {
+        seq: 2,
+        ts,
+        type: "tool_call",
+        callId: "q",
+        name,
+        kind: "other",
+        status: "running",
+        input,
+      };
+      const result: UnifiedEvent = {
+        seq: 3,
+        ts,
+        type: "tool_result",
+        callId: "q",
+        output,
+        questionAnswers,
+      };
+      const events: UnifiedEvent[] = [
+        {
+          seq: 1,
+          type: "user_message",
+          ts,
+          id: "prompt",
+          text: "Choose a color",
+        },
+        call,
+        result,
+        { seq: 4, type: "turn_status", status: "idle", ts },
+      ];
+      const { container, rerender } = renderPane(events, { session });
+      expect(
+        container.querySelector('[data-reading-key="tool:q"]'),
+      ).toBeTruthy();
+      expect(
+        container.querySelector('[data-reading-key="result:q"]'),
+      ).toBeTruthy();
+      const card = screen.getByRole("group", { name: label + " questions" });
+      expect(card.textContent).toContain("Pick?");
+      expect(card.querySelector("button,input")).toBeNull();
+      expect(container.querySelector("dl dd")?.textContent).toBe("Blue");
+      expect(screen.queryByText(/Worked/)).toBeNull();
+      if (agentId === "claude") expect(card.textContent).toContain("Sky");
+      rerender(pane([call, { ...result, isError: true }], { session }));
+      expect(
+        screen.queryByRole("group", { name: label + " questions" }),
+      ).toBeNull();
+      expect(container.querySelector("dl dd")).toBeNull();
+    },
+  );
+  it("keeps ambiguous results and unrelated tools in the work log", () => {
+    const session = makeSession({ agentId: "copilot", id: "copilot:q" });
+    const call: UnifiedEvent = {
+      seq: 1,
+      ts,
+      type: "tool_call",
+      callId: "q",
+      name: "ask_user",
+      kind: "other",
+      status: "running",
+      input: { question: "Choose?", choices: ["Green"] },
+    };
+    const result: UnifiedEvent = {
+      seq: 2,
+      ts,
+      type: "tool_result",
+      callId: "q",
+      output: "User selected: Yellow",
+    };
+    const { rerender } = renderPane([call, result], { session });
+    const absent = () =>
+      expect(
+        screen.queryByRole("group", { name: "Copilot questions" }),
+      ).toBeNull();
+    absent();
+    rerender(
+      pane([{ ...call, meta: { mcpServerName: "custom" } }], { session }),
+    );
+    absent();
+    rerender(
+      pane([call, { ...result, output: "Unknown format" }], { session }),
+    );
+    absent();
+    rerender(
+      pane([call], {
+        session: {
+          ...session,
+          status: "waiting_question",
+          observedRequestId: "q",
+        },
+      }),
+    );
+    expect(screen.getByText("Answer in the original client.")).toBeTruthy();
+    expect(
+      screen.getByRole("group", { name: "Copilot questions" }),
+    ).toBeTruthy();
+  });
+  it("hides only the recorded copy of the question that the tray can answer", () => {
+    const session = makeSession({
+      agentId: "claude",
+      id: "claude:q",
+      status: "waiting_question",
+      pendingInteractions: [
+        {
+          requestId: "active",
+          sessionId: "claude:q",
+          ts,
+          kind: "user_input",
+          title: "Decision",
+          questions: [
+            {
+              id: "0",
+              header: "Decision",
+              question: "Current?",
+              options: [{ id: "Yes", label: "Yes" }],
+            },
+          ],
+        },
+      ],
+    });
+    const call = (seq: number, title: string): UnifiedEvent => ({
+      type: "tool_call",
+      ts,
+      seq,
+      callId: "q" + seq,
+      name: "AskUserQuestion",
+      kind: "other",
+      status: "running",
+      input: { questions: [{ question: title, options: [{ label: "Yes" }] }] },
+    });
+    const { container } = renderPane([call(1, "Older?"), call(2, "Current?")], {
+      session,
+    });
+    expect(
+      screen.getByRole("group", { name: "Claude questions" }).textContent,
+    ).toContain("Older?");
+    expect(screen.getAllByText("Current?")).toHaveLength(1);
+    expect(
+      container.querySelector('[data-pending-request="active"]'),
+    ).toBeTruthy();
+  });
+
+  it("shows only explicit permission outcomes and retains the original tool step", () => {
+    const call: UnifiedEvent = {
+      seq: 1,
+      ts,
+      type: "tool_call",
+      name: "Edit",
+      callId: "t",
+      status: "running",
+      kind: "file_edit",
+    };
+    const result: UnifiedEvent = {
+      seq: 2,
+      ts,
+      type: "tool_result",
+      callId: "t",
+      output: "Done",
+    };
+    const session = makeSession({ agentId: "claude", id: "claude:p" });
+    const { rerender } = renderPane([call, result], { session });
+    expect(screen.queryByText(/Approved/)).toBeNull();
+    rerender(
+      pane([call, { ...result, approval: { decision: "accepted" } }], {
+        session,
+      }),
+    );
+    expect(screen.getByText("Approved · Edit")).toBeTruthy();
+    const permission: UnifiedEvent = {
+      ...call,
+      name: "permission.requested",
+      kind: "other",
+      summary: "shell",
+      meta: { permission: true },
+    };
+    rerender(
+      pane(
+        [
+          permission,
+          { ...result, approval: { decision: "accepted", byPolicy: true } },
+        ],
+        { session: makeSession({ id: "copilot:p", agentId: "copilot" }) },
+      ),
+    );
+    expect(screen.getByText("Approved by policy · shell")).toBeTruthy();
+    expect(screen.queryByText(/Permission requested/)).toBeNull();
   });
 });
 

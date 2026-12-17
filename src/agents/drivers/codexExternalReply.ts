@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 
 import type { ExternalReplyState } from "../driver";
+import { readQuestions } from "../interactionSignals";
 import { AgentControlError } from "../types";
 import {
   type CodexAppServerClient,
@@ -57,10 +58,7 @@ export function isDesktopCodexWriter(exe: string, parent: string): boolean {
   );
 }
 
-/** Require an explicit terminal signal even if an old running turn has aged out of display status. */
-export async function latestCompletedTurn(
-  file: string,
-): Promise<string | undefined> {
+async function recentLines(file: string) {
   const { fh, size } = await openSafeRegularFile(file, Number.MAX_SAFE_INTEGER);
   try {
     const count = Math.min(size, 512 * 1024);
@@ -69,14 +67,89 @@ export async function latestCompletedTurn(
       !count ||
       (await fh.read(buf, 0, count, size - count)).bytesRead !== count
     ) {
-      return;
+      return [];
     }
     const lines = buf.toString("utf8").split("\n");
     if (size > count) {
       lines.shift();
     }
+    return lines.reverse();
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Recheck the open question on disk right before dispatch. Never resume the owner's thread. */
+export async function pendingCodexQuestion(file: string, callId: string) {
+  try {
+    const finished = new Set<string>();
+    for (const line of await recentLines(file)) {
+      if (!line.trim()) {
+        continue;
+      }
+      const record = JSON.parse(line);
+      const ev = record?.payload;
+      if (
+        record?.type === "response_item" &&
+        ev?.type === "function_call_output" &&
+        ev.call_id === callId &&
+        ev.output?.trim() !== '{"accepted":true}'
+      ) {
+        return;
+      }
+      if (record?.type !== "event_msg") {
+        continue;
+      }
+      if (ev?.type === "task_complete" || ev?.type === "turn_aborted") {
+        if (typeof ev.turn_id !== "string" || !ev.turn_id) {
+          return;
+        }
+        finished.add(ev.turn_id);
+        continue;
+      }
+      if (ev?.type === "task_started" || ev?.type === "user_message") {
+        return;
+      }
+      if (ev?.type !== "item_completed") {
+        continue;
+      }
+      const item = ev.item;
+      if (item?.type === "UserMessage") {
+        return;
+      }
+      if (item?.type !== "AgentMessage" || !item.questions?.length) {
+        continue;
+      }
+      if (
+        finished.has(ev.turn_id) ||
+        item.id !== callId ||
+        item.delivery !== "async" ||
+        typeof ev.turn_id !== "string" ||
+        !ev.turn_id
+      ) {
+        return;
+      }
+      const questions = readQuestions(
+        "codex",
+        "request_user_input_async",
+        item,
+      );
+      return questions ? { turnId: ev.turn_id, questions } : undefined;
+    }
+  } catch {
+    return;
+  }
+  return;
+}
+
+/** Require an explicit terminal signal even if an old running turn has aged out of display status. */
+export async function latestCompletedTurn(
+  file: string,
+): Promise<string | undefined> {
+  try {
+    const lines = await recentLines(file);
     const completed = new Set<string>();
-    for (const line of lines.reverse()) {
+    for (const line of lines) {
       if (!line.trim()) {
         continue;
       }
@@ -124,8 +197,6 @@ export async function latestCompletedTurn(
     }
   } catch {
     return;
-  } finally {
-    await fh.close();
   }
 }
 
@@ -206,12 +277,22 @@ export async function completedThreadState(
   threadId: string,
   writer: string,
   completedId: string,
+  questionId?: string,
 ): Promise<ExternalReplyState> {
   const turns = await client.request<{
     data: { id: string; status: string }[];
   }>("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
   const turn = turns?.data?.[0];
-  if (!turn?.id || turn.id !== completedId || turn.status !== "completed") {
+  // A separate app server reports an externally running Desktop turn as interrupted.
+  // Accept that snapshot only with an independently verified writer, turn and open question.
+  if (
+    !turn?.id ||
+    turn.id !== completedId ||
+    (questionId
+      ? !writer.startsWith("desktop:") ||
+        !["interrupted", "inProgress"].includes(turn.status)
+      : turn.status !== "completed")
+  ) {
     return;
   }
   const queue = await client.request<{
@@ -224,7 +305,9 @@ export async function completedThreadState(
   if (queue.data.length || queue.nextCursor) {
     return { queued: true };
   }
-  return JSON.stringify([writer, turn.id]);
+  return JSON.stringify(
+    questionId ? [writer, turn.id, questionId] : [writer, turn.id],
+  );
 }
 
 export async function submitCodexReply(

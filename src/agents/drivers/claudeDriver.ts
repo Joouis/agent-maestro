@@ -8,6 +8,7 @@ import { StringDecoder } from "string_decoder";
 import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
 import type { AgentDriver, ProbeOptions } from "../driver";
+import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
   type AgentCapabilities,
@@ -993,6 +994,21 @@ function parseAskUserQuestions(raw: unknown): {
   return { questions, questionTextById };
 }
 
+function claudeQuestionId(content: unknown): string | undefined {
+  if (!Array.isArray(content)) {
+    return;
+  }
+  for (const block of content) {
+    if (
+      block?.type === "tool_use" &&
+      readQuestions("claude", block.name, block.input)
+    ) {
+      return asString(block.id);
+    }
+  }
+  return;
+}
+
 function isQualifyingClaudeTurnRecord(rec: Record<string, unknown>): boolean {
   if (rec.isSidechain === true) {
     return false;
@@ -1030,6 +1046,7 @@ export class ClaudeTranscriptNormalizer {
   private updatedAt: string;
   private lastTurnSignal?: "running" | "idle";
   private currentTurnId?: string;
+  private readonly questionIds = new Set<string>();
   private readonly emittedToolCalls = new Set<string>();
 
   constructor(fallbackId: string, createdAtIso: string) {
@@ -1129,6 +1146,7 @@ export class ClaudeTranscriptNormalizer {
     if (type === "system") {
       const subtype = asString(rec.subtype);
       if (subtype === "turn_duration") {
+        this.questionIds.clear();
         this.lastTurnSignal = "idle";
         return [
           {
@@ -1153,6 +1171,10 @@ export class ClaudeTranscriptNormalizer {
     if (type === "assistant") {
       if (this.forkSafeMode && isQualifyingClaudeTurnRecord(rec)) {
         this.hasPostForkTurnFlag = true;
+      }
+      const questionId = claudeQuestionId(asRecord(rec.message)?.content);
+      if (questionId) {
+        this.questionIds.add(questionId);
       }
       return this.handleAssistantRecord(rec, ts);
     }
@@ -1206,6 +1228,9 @@ export class ClaudeTranscriptNormalizer {
       agentId: "claude",
       nativeId: this.nativeId,
       title: this.customTitle || this.title || "Untitled Claude Session",
+      ...(this.questionIds.size
+        ? { observedRequestId: Array.from(this.questionIds).at(-1) }
+        : {}),
       cwd: this.cwd,
       source: this.source,
       controlMode: "discovered",
@@ -1246,6 +1271,29 @@ export class ClaudeTranscriptNormalizer {
           continue;
         }
         const output = extractToolResultOutput(b.content);
+        const isQuestion = this.questionIds.delete(callId);
+        // The human-readable result varies across Claude versions. The answer map is stable.
+        const result =
+          isQuestion && content.length === 1
+            ? asRecord(rec.toolUseResult)
+            : undefined;
+        const answers = asRecord(result?.answers);
+        const permission =
+          !isQuestion && content.length === 1
+            ? asRecord(rec.permissionDecision)
+            : undefined;
+        const decision =
+          permission?.decision === "accept"
+            ? "accepted"
+            : permission?.decision === "reject"
+              ? "declined"
+              : permission?.decision === "cancelled"
+                ? "cancelled"
+                : undefined;
+        const byUser =
+          permission?.source === "user_temporary" ||
+          permission?.source === "user_permanent" ||
+          permission?.source === "user_abort";
         const isError = b.is_error === true;
         out.push({
           seq: this.nextSeq++,
@@ -1254,6 +1302,12 @@ export class ClaudeTranscriptNormalizer {
           type: "tool_result",
           callId,
           output,
+          ...(answers &&
+          Object.values(answers).every((a) => typeof a === "string") &&
+          !Object.keys(asRecord(result?.annotations) ?? {}).length
+            ? { questionAnswers: answers as Record<string, string> }
+            : {}),
+          ...(decision && byUser ? { approval: { decision } } : {}),
           ...(isError ? { isError: true } : {}),
         });
       }
@@ -1267,6 +1321,7 @@ export class ClaudeTranscriptNormalizer {
     if (!text || isLocalCommandBoilerplate(text)) {
       return [];
     }
+    this.questionIds.clear();
     if (isInterruptedUserText(text)) {
       this.lastTurnSignal = "idle";
       return [
@@ -1381,6 +1436,7 @@ export class ClaudeTranscriptNormalizer {
 }
 
 interface ScannedClaudeMetadata {
+  observedRequestId?: string;
   nativeId: string;
   title: string;
   cwd: string;
@@ -1581,6 +1637,8 @@ async function scanClaudeSessionMetadata(
       }
       const rawTail = tailSlice.subarray(scanStart).toString("utf8");
       const tailLines = rawTail.split("\n");
+      const resolved = new Set<string>();
+      let lookForQuestion = rawTail.includes('"AskUserQuestion"');
 
       for (let i = tailLines.length - 1; i >= 0; i--) {
         const trimmed = tailLines[i].trim();
@@ -1637,6 +1695,41 @@ async function scanClaudeSessionMetadata(
         if (!tailFoundForkSafeMode && isQualifyingClaudeTurnRecord(rec)) {
           sawPostForkTurnInTail = true;
         }
+        // The latest tool may be unrelated. Walk back only within the current turn.
+        if (lookForQuestion) {
+          const message = asRecord(rec.message);
+          const content = message?.content;
+          if (
+            (rec.type === "system" && rec.subtype === "turn_duration") ||
+            (rec.type === "assistant" && message?.stop_reason === "end_turn")
+          ) {
+            lookForQuestion = false;
+          } else if (
+            rec.type === "user" &&
+            !rec.isMeta &&
+            !rec.isCompactSummary
+          ) {
+            if (Array.isArray(content)) {
+              for (const block of content) {
+                if (
+                  block?.type === "tool_result" &&
+                  typeof block.tool_use_id === "string"
+                ) {
+                  resolved.add(block.tool_use_id);
+                }
+              }
+            }
+            if (extractUserText(content).trim()) {
+              lookForQuestion = false;
+            }
+          } else if (rec.type === "assistant") {
+            const question = claudeQuestionId(content);
+            if (question && !resolved.has(question)) {
+              meta.observedRequestId = question;
+              lookForQuestion = false;
+            }
+          }
+        }
         if (meta.lastTurnSignal === undefined) {
           if (rec.type === "system" && rec.subtype === "turn_duration") {
             meta.lastTurnSignal = "idle";
@@ -1661,6 +1754,7 @@ async function scanClaudeSessionMetadata(
           }
         }
         if (
+          !lookForQuestion &&
           tailCustomTitle &&
           meta.forkedFrom &&
           tailFoundForkSafeMode &&
@@ -2223,7 +2317,11 @@ export class ClaudeDriver implements AgentDriver {
             this.now(),
           );
 
-    if (pending.some((p) => p.kind === "user_input")) {
+    const observedRequestId =
+      !runtime && !pending.length && status === "running"
+        ? base.observedRequestId
+        : undefined;
+    if (observedRequestId || pending.some((p) => p.kind === "user_input")) {
       status = "waiting_question";
     } else if (pending.length > 0) {
       status = "waiting_approval";
@@ -2279,6 +2377,7 @@ export class ClaudeDriver implements AgentDriver {
       lockReason: _prevLockReason,
       lastError: _prevLastError,
       pendingInteractions: _prevPending,
+      observedRequestId: _prevObserved,
       ...cleanBase
     } = base;
 
@@ -2300,6 +2399,7 @@ export class ClaudeDriver implements AgentDriver {
 
     return {
       ...cleanBase,
+      ...(observedRequestId ? { observedRequestId } : {}),
       title: fallbackTitle || "Untitled Claude Session",
       cwd: effectiveCwd,
       controlMode,
@@ -6428,6 +6528,9 @@ export class ClaudeDriver implements AgentDriver {
         agentId: "claude",
         nativeId: meta.nativeId,
         title: meta.title || "Untitled Claude Session",
+        ...(meta.observedRequestId
+          ? { observedRequestId: meta.observedRequestId }
+          : {}),
         cwd: meta.cwd,
         source: meta.source,
         controlMode: "discovered",
@@ -6894,6 +6997,7 @@ export class ClaudeDriver implements AgentDriver {
           const configKey = this.formatConfigKey(decorated.config);
           if (
             emitBatch ||
+            prevSession.observedRequestId !== nextSession.observedRequestId ||
             !prevEmitted ||
             prevEmitted.title !== decorated.title ||
             prevEmitted.status !== decorated.status ||

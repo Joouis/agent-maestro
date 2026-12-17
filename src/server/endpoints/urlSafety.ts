@@ -464,7 +464,14 @@ export function isDevTunnelAuthRedirectLocation(
   try {
     const resolved = new URL(locationHeader, baseUrl);
     const host = stripIpv6Brackets(resolved.hostname).toLowerCase();
-    return DEV_TUNNEL_AUTH_HOSTS.has(host) || isDevTunnelHostname(host);
+    return (
+      resolved.protocol === "https:" &&
+      (DEV_TUNNEL_AUTH_HOSTS.has(host) ||
+        (host === "global.rel.tunnels.api.visualstudio.com" &&
+          resolved.pathname.startsWith("/auth/")) ||
+        (isDevTunnelHostname(host) &&
+          /^\/(?:auth|login|signin)(?:\/|$)/i.test(resolved.pathname)))
+    );
   } catch {
     return false;
   }

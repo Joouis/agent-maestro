@@ -217,6 +217,11 @@ export const UnifiedSessionSchema = z
     lastError: z.string().optional(),
     forkedFrom: z.string().optional(),
     pendingInteractions: z.array(PendingInteractionSchema).optional(),
+    observedRequestId: z.string().min(1).max(512).optional(),
+    additionalApprovalIds: z
+      .array(z.string().min(1).max(512))
+      .max(127)
+      .optional(),
     endpointId: z.string().optional(),
     endpointName: z.string().optional(),
     createdAt: z.string(),
@@ -477,6 +482,13 @@ export const UnifiedEventSchema = z
       type: z.literal("tool_result"),
       callId: z.string(),
       output: z.string(),
+      questionAnswers: z.record(z.string(), z.string()).optional(),
+      approval: z
+        .object({
+          decision: z.enum(["accepted", "declined", "cancelled"]),
+          byPolicy: z.boolean().optional(),
+        })
+        .optional(),
       isError: z.boolean().optional(),
       exitCode: z.number().int().optional(),
     }),
@@ -592,6 +604,7 @@ export const PodiumNodeInfoSchema = z
 
 export const EndpointPublicViewSchema = z
   .object({
+    privateTunnel: z.boolean().optional(),
     id: z.string(),
     name: z.string(),
     baseUrl: z.string(),

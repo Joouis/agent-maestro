@@ -16,6 +16,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { devTunnelAddress, needsTunnelAttention } from "../../../src/devTunnel";
 import { ApiError } from "../api";
 import type {
   CreateEndpointInput,
@@ -102,6 +103,34 @@ function endpointStatusBadge(status: EndpointStatus): {
           "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-300",
       };
   }
+}
+
+function TunnelHelp({
+  hostname,
+  expanded,
+}: {
+  hostname?: string;
+  expanded?: boolean;
+}) {
+  return (
+    <details
+      open={expanded}
+      className="text-xs leading-relaxed text-slate-600 dark:text-slate-300"
+    >
+      <summary className="cursor-pointer font-medium text-indigo-700 dark:text-indigo-300">
+        Set up private access
+      </summary>
+      <p className="mt-1">
+        In VS Code on{" "}
+        <strong>{hostname || "the computer serving Podium"}</strong>, run{" "}
+        <strong>Agent Maestro: Connect Private Dev Tunnel</strong>.
+      </p>
+      <p className="mt-1">
+        Paste this address, sign in as the port owner, then test here with the
+        remote Admin API Key.
+      </p>
+    </details>
+  );
 }
 
 export function EndpointsModal({
@@ -283,8 +312,12 @@ export function EndpointsModal({
     setListNotice(null);
   };
 
+  const tunnel = devTunnelAddress(baseUrl);
+  const invalidLink =
+    /[?#]/.test(baseUrl) || /^[a-z]+:\/\/[^/]*@/i.test(baseUrl.trim());
+  const endpointUrl = tunnel?.origin ?? baseUrl.trim();
   const normalizedEditedBaseUrl = (() => {
-    const trimmed = baseUrl.trim();
+    const trimmed = endpointUrl;
     if (!trimmed) {
       return "";
     }
@@ -333,7 +366,7 @@ export function EndpointsModal({
   })();
 
   const handleTestForm = async () => {
-    if (testing || !baseUrl.trim()) {
+    if (testing || invalidLink || !baseUrl.trim()) {
       return;
     }
     const seq = ++testSeqRef.current;
@@ -350,7 +383,7 @@ export function EndpointsModal({
       const result = useSavedEndpointKey
         ? await onTestSaved(editingEndpoint.id)
         : await onTestCandidate({
-            baseUrl: baseUrl.trim(),
+            baseUrl: endpointUrl,
             ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
           });
       if (testSeqRef.current !== seq) {
@@ -383,11 +416,11 @@ export function EndpointsModal({
 
   const handleSubmitForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) {
+    if (saving || invalidLink) {
       return;
     }
     const trimmedName = name.trim();
-    const trimmedUrl = baseUrl.trim();
+    const trimmedUrl = endpointUrl;
     if (!trimmedName || !trimmedUrl) {
       setFormError("Name and Endpoint URL are required.");
       return;
@@ -657,15 +690,17 @@ export function EndpointsModal({
                     No remote endpoints connected
                   </p>
                   <p className="mt-1 max-w-sm text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                    Add another machine running Agent Maestro via a Public VS
-                    Code Dev Tunnel, Tailscale/LAN URL, or SSH tunnel to manage
-                    all agents from this Podium tab.
+                    Add another machine running Agent Maestro via a VS Code Dev
+                    Tunnel, Tailscale/LAN URL, or SSH tunnel to manage all
+                    agents from this Podium tab.
                   </p>
                 </div>
               ) : (
                 <ul className="space-y-2">
                   {endpoints.map((ep) => {
                     const badge = endpointStatusBadge(ep.status);
+                    const needsSetup =
+                      ep.enabled && needsTunnelAttention(ep.lastErrorCode);
                     const busy = busyEndpointId === ep.id;
                     return (
                       <li
@@ -686,7 +721,7 @@ export function EndpointsModal({
                                   aria-hidden="true"
                                   className={`h-1.5 w-1.5 rounded-full ${badge.dotClass}`}
                                 />
-                                {badge.label}
+                                {needsSetup ? "Tunnel access" : badge.label}
                               </span>
                               {ep.latencyMs !== undefined &&
                                 ep.status === "connected" && (
@@ -705,6 +740,9 @@ export function EndpointsModal({
                                   ep.version ? `v${ep.version}` : undefined,
                                   ep.platform,
                                   ep.hasApiKey ? "Key saved" : "No key",
+                                  ep.privateTunnel
+                                    ? "Private tunnel"
+                                    : undefined,
                                 ]
                                   .filter(Boolean)
                                   .join(" · ")}
@@ -778,6 +816,9 @@ export function EndpointsModal({
                             </span>
                           </div>
                         )}
+                        {needsSetup && devTunnelAddress(ep.baseUrl) && (
+                          <TunnelHelp hostname={localNode?.hostname} />
+                        )}
                       </li>
                     );
                   })}
@@ -840,6 +881,7 @@ export function EndpointsModal({
                     testSeqRef.current += 1;
                     setTesting(false);
                     setBaseUrl(e.target.value);
+                    setFormError(null);
                     setTestResult(null);
                     setAllowUnauthenticatedRemote(false);
                     setPromptUnauthenticatedConfirm(false);
@@ -847,6 +889,30 @@ export function EndpointsModal({
                   placeholder="https://abc-23333.usw2.devtunnels.ms"
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
+                {invalidLink && (
+                  <p
+                    role="alert"
+                    className="text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    Remove credentials, query parameters and fragments from the
+                    URL.
+                  </p>
+                )}
+                {tunnel && (
+                  <div className="mt-1.5 rounded-lg bg-slate-50 px-2.5 py-2 text-[11px] leading-relaxed text-slate-600 dark:bg-slate-800/75 dark:text-slate-300">
+                    {tunnel.origin !== baseUrl.trim().replace(/\/$/, "") && (
+                      <p className="break-all font-mono">{tunnel.origin}</p>
+                    )}
+                    <TunnelHelp
+                      hostname={localNode?.hostname}
+                      expanded={
+                        !!testResult &&
+                        !testResult.ok &&
+                        needsTunnelAttention(testResult.code)
+                      }
+                    />
+                  </div>
+                )}
                 {isPlainHttpNonLoopback && (
                   <p className="text-[11px] text-amber-700 dark:text-amber-400">
                     Plain HTTP sends the Admin API Key unencrypted; use HTTPS
@@ -867,7 +933,9 @@ export function EndpointsModal({
                     ? "(leave blank to keep saved key)"
                     : urlChangedInEdit && editingEndpoint?.hasApiKey
                       ? "(required when changing URL)"
-                      : "(recommended)"}
+                      : tunnel
+                        ? "(required for private access)"
+                        : "(recommended)"}
                 </label>
                 <input
                   id="endpoint-key-input"
@@ -961,7 +1029,7 @@ export function EndpointsModal({
               <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  disabled={testing || saving || !baseUrl.trim()}
+                  disabled={testing || saving || invalidLink || !baseUrl.trim()}
                   onClick={() => void handleTestForm()}
                   data-testid="test-endpoint-button"
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -972,7 +1040,11 @@ export function EndpointsModal({
                 <button
                   type="submit"
                   disabled={
-                    saving || testing || !name.trim() || !baseUrl.trim()
+                    saving ||
+                    testing ||
+                    invalidLink ||
+                    !name.trim() ||
+                    !baseUrl.trim()
                   }
                   data-testid="save-endpoint-button"
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"

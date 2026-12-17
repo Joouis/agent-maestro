@@ -652,7 +652,10 @@ describe("Composer", () => {
     });
 
     const toolbar = screen.getByTestId("session-config-toolbar");
-    expect(toolbar).toBeTruthy();
+    const box = screen.getByTestId("composer-box");
+    expect(box.contains(toolbar)).toBe(true);
+    expect(box.contains(screen.getByLabelText("Message input"))).toBe(true);
+    expect(toolbar.parentElement?.lastElementChild?.tagName).toBe("BUTTON");
     // Because the session is busy, selectors degrade to read-only pills.
     expect(screen.queryByLabelText("Model")).toBeNull();
     expect(toolbar.textContent).toContain("Opus 5.5");

@@ -64,3 +64,36 @@ The normal upstream idle grace period is five seconds. The last background liste
 | `endpoint_outcome_unknown`                    | A mutation may already have reached the owner. Check the destination before retrying. Preserve the draft and [request identity](sessions.md#retries-and-duplicate-creation) where applicable.                                        |
 
 Use the [paired host tests](../../src/test/server/podiumEndpoints.test.ts) to check duplicate IDs, local-only scope, slow peers, reconnection and stale responses. The [browser smoke workflow](../../.agents/skills/podium-e2e/SKILL.md) covers a real paired selection, mutation and return to local sessions.
+
+## Private Dev Tunnels
+
+[VS Code Ports](https://code.visualstudio.com/docs/debugtest/port-forwarding) defaults to private forwarding. A browser can authenticate to that tunnel independently of Agent Maestro. The primary AM makes its own requests to the owner, including when all Podium tabs are closed. See [setup on the primary](../../README.md#connect-another-machine).
+
+### Grant and identity
+
+The [VS Code command](../../src/commands/privateTunnelCommands.ts) accepts the forwarded HTTPS origin or its exact `/podium` link. The UI shows the normalized endpoint address. Credentials, query strings and fragments are rejected. Only a local command can grant access. A request from the browser cannot select a GitHub account or initiate login.
+
+The [tunnel provider](../../src/server/endpoints/devTunnelAccess.ts) uses [VS Code authentication](https://code.visualstudio.com/api/references/vscode-api#authentication) with the GitHub scopes used by [VS Code Ports](https://github.com/microsoft/vscode/blob/main/extensions/tunnel-forwarding/src/extension.ts). A local user action may prompt for sign-in. Background renewal always requests the session silently. The account credential goes only to Microsoft's Dev Tunnels management service over HTTPS. Management requests reject redirects.
+
+The management service lists tunnels by region. Match the returned cluster, port and the exact HTTPS origin derived from the service's `portUriFormat`. The hostname prefix is an alias. Before issuing a credential, verify this binding again and request only `connect` for the selected port using the [port resource](https://github.com/microsoft/dev-tunnels/blob/main/ts/src/management/tunnelManagementHttpClient.ts). A missing or mismatched grant stops the operation. The provider never silently widens access to every port. VS Code's built-in forwarding continues to host the destination.
+
+After local confirmation the grant lasts ten minutes for a new endpoint. Saving records the tunnel ID alongside the endpoint URL in VS Code global state. A saved endpoint can be reauthorized directly. The primary verifies the association again before each token issuance. Tokens stay in memory. The remote Admin API Key remains in SecretStorage. The SPA sees only a private-access indicator and diagnostic status. Disabling clears the cached token, removing or replacing a destination retires its grant, and disconnecting stops AM from using the credential without changing the remote tunnel.
+
+### Handshake and recovery
+
+1. Without a grant, the ordinary `/health` check sends no credentials. With a grant, the primary obtains a `connect` token and sends only `X-Tunnel-Authorization: tunnel <connect-token>` to the bound HTTPS origin. All requests keep URL validation, DNS pinning, TLS validation and redirect refusal.
+2. After AM health is verified, the primary adds `Authorization: Bearer <remote-admin-key>` and `X-AM-Peer-Hop: 1` for the node descriptor. Private pairing requires an authenticated AM node. Node identity pinning still applies. The same two credentials cover JSON, global SSE and conversation SSE.
+3. Use the [tunnel authorization header](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/security#tunnel-access) separately from the AM key. Use the grant expiry as a cache hint and cap reuse at 23 hours. A request within one minute of expiry triggers renewal. Concurrent callers share issuance. A change to GitHub sessions invalidates cached access. The next opening verifies the destination and obtains a fresh port credential.
+4. For ambiguous 401 or 403 responses AM checks health through the tunnel before blaming the Admin key. A rejected tunnel credential can trigger one fresh handshake and retry of a GET or an SSE opening. The detail stream retains its cursor. A message, approval, new chat or other mutation is never replayed automatically. Reconnect locally if VS Code needs user interaction.
+
+| Symptom                                    | Recovery                                                                                                                           |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Tunnel sign-in required                    | Run **Connect Private Dev Tunnel** on the computer named in **Endpoints**. Use the account that owns the forward, then test again. |
+| Web page instead of AM health              | Verify the port and protocol in Ports. An interstitial or a different web application can also return HTML.                        |
+| Address missing from the signed-in account | Verify the active forwarded URL and account. For a recreated port, copy the current link and reauthorize it.                       |
+| Remote Admin API Key missing or rejected   | Set or update the remote AM key. Keep the port private.                                                                            |
+| Network unreachable or identity changed    | Check connectivity or confirm the replacement host before reconnecting. A direct VPN or LAN route remains available.               |
+
+### Verification
+
+On 2026-12-17, a separate VS Code window used the built-in GitHub provider, found the specified VS Code-forwarded port, requested a port-specific connect credential and verified an AM `/health` response over the private tunnel. This read-only check did not send an AM key or exercise chat. The two-instance private tunnel experiment earlier that day used a CLI-issued credential and verified pairing, JSON, both SSE streams, restart and disconnect. Automated tests cover routing, renewal, mismatches, cancelled issuance and single-dispatch writes. The native provider has not been tested end to end across two physical computers or a natural token expiry.

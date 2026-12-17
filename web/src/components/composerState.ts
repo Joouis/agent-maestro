@@ -54,9 +54,17 @@ export function getComposerState({
     ? (session.externalReplyContext ?? replyToken)
     : undefined;
   const external = !!replyToken && submitted !== observation;
+  const steerableQuestion =
+    session.agentId === "codex" &&
+    session.status === "waiting_question" &&
+    !!session.observedRequestId &&
+    !!session.activeTurnId &&
+    session.capabilities.steerTurn &&
+    !hasPendingInteractions;
+  const isRunning = session.status === "running" || steerableQuestion;
   const mode: "externalReply" | "steer" | "start" = external
     ? "externalReply"
-    : session.status === "running"
+    : isRunning
       ? "steer"
       : "start";
   const route = JSON.stringify([
@@ -97,11 +105,10 @@ export function getComposerState({
     isBusyLocked || (submitted && !external)
       ? false
       : external || session.capabilities.sendMessage || retryUnlocked;
-  const isRunning = session.status === "running";
   const isWaitingInteraction =
     hasPendingInteractions ||
     session.status === "waiting_approval" ||
-    session.status === "waiting_question";
+    (session.status === "waiting_question" && !steerableQuestion);
   // A timeout alone cannot tell us that the original client picked up the message.
   const receiptResolved =
     session.status !== "idle" ||

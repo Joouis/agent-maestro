@@ -7,6 +7,7 @@ import { registerConfiguratorCommands } from "./configuratorCommands";
 import { registerLlmApiKeyCommands } from "./llmApiKeyCommands";
 import { registerModelCommands } from "./modelCommands";
 import { registerPodiumSetupCommands } from "./podiumSetupCommands";
+import { registerPrivateTunnelCommands } from "./privateTunnelCommands";
 import { registerProxyCommands } from "./proxyCommands";
 import { registerWebSearchCommands } from "./webSearchCommands";
 
@@ -20,6 +21,7 @@ export function registerAllCommands(
   registerLlmApiKeyCommands(proxy, context);
   registerAdminApiKeyCommands(proxy, context);
   registerPodiumSetupCommands(proxy, context);
+  registerPrivateTunnelCommands(proxy, context);
   registerWebSearchCommands(context);
   context.subscriptions.push(...registerAntigravityCommands(proxy, context));
 }

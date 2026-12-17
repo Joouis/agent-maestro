@@ -38,6 +38,8 @@ suite("Extension Test Suite", () => {
         "agent-maestro.restartProxyServer",
         "agent-maestro.getProxyServerStatus",
         "agent-maestro.openPodiumOnPhone",
+        "agent-maestro.connectPrivateDevTunnel",
+        "agent-maestro.disconnectPrivateDevTunnel",
         "agent-maestro.showPodiumQr",
       ];
 

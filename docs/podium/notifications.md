@@ -50,6 +50,14 @@ sequenceDiagram
 
 The [Web Push implementation](../../src/server/notifications/webPushCrypto.ts) uses Node crypto for VAPID and `aes128gcm` payloads. [Push transport](../../src/server/notifications/pushTransport.ts) sends directly to the approved gateway with bounded responses and deadlines. It does not depend on a third-party push account or the model proxy. Environments requiring a corporate HTTP proxy may prevent direct delivery.
 
+### Actionable and observed requests
+
+The [shared alert selector](../../src/agents/interactionSignals.ts) prefers live control requests. A driver can also report an [observed native prompt](drivers.md#recorded-interactions) in a running session. Use its stable ID and event kind for deduplication across timestamp changes, initial snapshot buffering and peer reconnects. Older peers can still report only a waiting status. The browser fallback and server push both distinguish questions from approvals and apply the same **Approvals & questions** preference.
+
+The first current peer snapshot establishes the notification baseline. Requests received live during that snapshot can still alert. Later reconnects compare pending requests against the previous state, including questions opened during the outage. A stale cache cannot establish a baseline. For overlapping Copilot approvals, the first observed ID and up to 127 additional IDs let each request alert separately.
+
+Only the driver can establish a pending request. Rendering a historical card never triggers delivery. A prompt that opens and closes between scans may appear only in history. If the original client never records a decision or exposes a live request, Podium cannot reconstruct it from a tool's exit code.
+
 ## Presence and Away Mode
 
 An enrolled device can justify keeping file watchers alive. Holding an external permission prompt requires stronger evidence that somebody could respond.
