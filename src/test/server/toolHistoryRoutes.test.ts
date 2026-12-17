@@ -622,6 +622,16 @@ suite("Normalized history through official SDKs", () => {
           if (callCount === 1) {
             return {
               stream: (async function* () {
+                yield new runtime.Thinking("First check ", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+                yield new runtime.Thinking("lookup status.", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+                yield new runtime.Thinking("", "", {
+                  vscode_reasoning_done: true,
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
                 yield new vscode.LanguageModelTextPart("Checking files first.");
                 yield new runtime.Thinking("", "gem-sig-1", {
                   encrypted_content: "opaque-gemini-thought-sig",
@@ -637,6 +647,9 @@ suite("Normalized history through official SDKs", () => {
           }
           return {
             stream: (async function* () {
+              yield new runtime.Thinking("Status is clean.", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              });
               yield new vscode.LanguageModelTextPart("All systems healthy.");
               yield new runtime.Thinking("", "gem-sig-2", {
                 encrypted_content: "opaque-gemini-final-sig",
@@ -669,6 +682,7 @@ suite("Normalized history through official SDKs", () => {
       });
       let firstOutput: OpenAI.Responses.ResponseOutputItem[] = [];
       const donePhases: Array<string | null | undefined> = [];
+      const streamedReasoningDeltas: string[] = [];
       if ("output" in firstResponse) {
         firstOutput = firstResponse.output;
       } else {
@@ -678,11 +692,17 @@ suite("Normalized history through official SDKs", () => {
             event.item.type === "message"
           ) {
             donePhases.push(event.item.phase);
+          } else if (event.type === "response.reasoning_text.delta") {
+            streamedReasoningDeltas.push(event.delta);
           } else if (event.type === "response.completed") {
             firstOutput = event.response.output;
           }
         }
         assert.deepStrictEqual(donePhases, ["commentary"]);
+        assert.strictEqual(
+          streamedReasoningDeltas.join(""),
+          "First check lookup status.",
+        );
       }
       assert.deepStrictEqual(
         firstOutput.map((item) =>
@@ -711,6 +731,9 @@ suite("Normalized history through official SDKs", () => {
           "am_reasoning_v2:chatCompletions:",
         ),
       );
+      assert.deepStrictEqual(reasoningItem.content, [
+        { type: "reasoning_text", text: "First check lookup status." },
+      ]);
 
       const secondResponse = await client.responses.create({
         model: model.id,
@@ -769,9 +792,14 @@ suite("Normalized history through official SDKs", () => {
       );
       const replayedThinking = replayedAssistantWithTool.content.find(
         (part) => part instanceof runtime.Thinking,
-      ) as unknown as { id?: string; metadata?: Record<string, unknown> };
+      ) as unknown as {
+        id?: string;
+        value?: string;
+        metadata?: Record<string, unknown>;
+      };
       assert.ok(replayedThinking);
       assert.strictEqual(replayedThinking.id, "gem-sig-1");
+      assert.strictEqual(replayedThinking.value, "First check lookup status.");
       assert.strictEqual(
         replayedThinking.metadata?.encrypted_content,
         "opaque-gemini-thought-sig",
@@ -816,7 +844,10 @@ suite("Normalized history through official SDKs", () => {
         thirdAssistantMessages[1].content.some(
           (part) =>
             part instanceof runtime.Thinking &&
-            (part as unknown as { id?: string }).id === "gem-sig-2",
+            (part as unknown as { id?: string; value?: string }).id ===
+              "gem-sig-2" &&
+            (part as unknown as { id?: string; value?: string }).value ===
+              "Status is clean.",
         ),
       );
     }

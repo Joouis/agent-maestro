@@ -39,6 +39,7 @@ import {
   hasEncryptedThinking,
   isSupportedEncryptedOriginApi,
   isThinkingPart,
+  thinkingPartText,
 } from "./languageModelThinking";
 import { SSE_HEARTBEAT_INTERVAL_MS } from "./sseHeartbeat";
 import {
@@ -209,10 +210,38 @@ function decodeReasoningState(item: Record<string, unknown>): {
   );
 }
 
+function extractReasoningContentText(content: unknown): string {
+  if (content === undefined || content === null) {
+    return "";
+  }
+  if (!Array.isArray(content)) {
+    logger.warn("Rejecting Responses reasoning: invalid content array");
+    throw new ResponsesReasoningError(
+      "Reasoning content must be an array when provided",
+      "invalid_reasoning",
+    );
+  }
+  let text = "";
+  for (const entry of content) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const typed = entry as { type?: unknown; text?: unknown };
+    if (
+      (typed.type === "reasoning_text" || typed.type === "text") &&
+      typeof typed.text === "string"
+    ) {
+      text += typed.text;
+    }
+  }
+  return text;
+}
+
 export function restoreReasoningPart(
   item: ResponseReasoningItem,
   runtime: ReturnType<typeof getThinkingRuntime>,
   originApi: EncryptedThinkingOriginApi = "responses",
+  thoughtText = "",
 ): ThinkingPart {
   if (!runtime) {
     logger.warn(
@@ -223,13 +252,15 @@ export function restoreReasoningPart(
       "reasoning_unavailable",
     );
   }
-  const part = new runtime.Thinking("", item.id, {
+  const effectiveText = originApi === "chatCompletions" ? thoughtText : "";
+  const part = new runtime.Thinking(effectiveText, item.id, {
     encrypted_content: item.encrypted_content,
     vscode_thinking_origin_api: originApi,
   });
   if (
     !hasEncryptedThinking(part) ||
     part.id !== item.id ||
+    thinkingPartText(part) !== effectiveText ||
     part.metadata.encrypted_content !== item.encrypted_content ||
     part.metadata.vscode_thinking_origin_api !== originApi
   ) {
@@ -246,6 +277,7 @@ export function restoreReasoningPart(
 
 export const thinkingToResponseReasoning = (
   part: ThinkingPart,
+  precedingChatCompletionsText = "",
 ): (ResponseReasoningItem & { encrypted_content: string }) | undefined => {
   if (!hasEncryptedThinking(part)) {
     return undefined;
@@ -257,6 +289,10 @@ export const thinkingToResponseReasoning = (
   }
   const encrypted = part.metadata.encrypted_content;
   const originApi = part.metadata.vscode_thinking_origin_api;
+  const thoughtText =
+    originApi === "chatCompletions"
+      ? precedingChatCompletionsText + thinkingPartText(part)
+      : "";
   // Keep Responses-origin envelopes in v1 for backwards compatibility; use v2
   // with explicit originApi for chatCompletions (e.g. Gemini thoughtSignature).
   const prefix =
@@ -270,6 +306,9 @@ export const thinkingToResponseReasoning = (
     // ID without re-encoding the ciphertext or adding server-side storage.
     encrypted_content: prefix + idBytes.length + ":" + part.id + encrypted,
     summary: [],
+    ...(thoughtText
+      ? { content: [{ type: "reasoning_text" as const, text: thoughtText }] }
+      : {}),
   };
 };
 
@@ -311,6 +350,7 @@ export const buildResponseOutputFromParts = (
   const reasoning = new ReasoningItems("provider");
   let text = "";
   let fallbackWhitespace = "";
+  let pendingChatCompletionsThought = "";
   const flushText = (dropWhitespaceOnly: boolean) => {
     if (!text) {
       return;
@@ -331,7 +371,19 @@ export const buildResponseOutputFromParts = (
       text += part.value;
     } else if (isThinkingPart(part)) {
       flushText(true);
-      const item = thinkingToResponseReasoning(part);
+      if (!hasEncryptedThinking(part)) {
+        if (part.metadata?.vscode_thinking_origin_api === "chatCompletions") {
+          pendingChatCompletionsThought += thinkingPartText(part);
+        }
+        continue;
+      }
+      const item = thinkingToResponseReasoning(
+        part,
+        pendingChatCompletionsThought,
+      );
+      if (part.metadata.vscode_thinking_origin_api === "chatCompletions") {
+        pendingChatCompletionsThought = "";
+      }
       if (item && reasoning.accept(item.id, item.encrypted_content)) {
         output.push(item);
       }
@@ -359,20 +411,49 @@ export const writeReasoningOutputItem = async (
   outputIndex: number,
   sequenceNumberRef: { value: number },
 ): Promise<void> => {
-  for (const event of [
-    "response.output_item.added",
-    "response.output_item.done",
-  ]) {
+  const contentParts = item.content ?? [];
+  await writeSSE({
+    event: "response.output_item.added",
+    data: JSON.stringify({
+      type: "response.output_item.added",
+      output_index: outputIndex,
+      item: contentParts.length > 0 ? { ...item, content: [] } : item,
+      sequence_number: sequenceNumberRef.value++,
+    }),
+  });
+  for (const [contentIndex, part] of contentParts.entries()) {
     await writeSSE({
-      event,
+      event: "response.reasoning_text.delta",
       data: JSON.stringify({
-        type: event,
+        type: "response.reasoning_text.delta",
+        item_id: item.id,
         output_index: outputIndex,
-        item,
+        content_index: contentIndex,
+        delta: part.text,
+        sequence_number: sequenceNumberRef.value++,
+      }),
+    });
+    await writeSSE({
+      event: "response.reasoning_text.done",
+      data: JSON.stringify({
+        type: "response.reasoning_text.done",
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: contentIndex,
+        text: part.text,
         sequence_number: sequenceNumberRef.value++,
       }),
     });
   }
+  await writeSSE({
+    event: "response.output_item.done",
+    data: JSON.stringify({
+      type: "response.output_item.done",
+      output_index: outputIndex,
+      item,
+      sequence_number: sequenceNumberRef.value++,
+    }),
+  });
 };
 
 export type OpenAIResponsesStatus =
@@ -1029,6 +1110,10 @@ export const convertResponsesItemToVSCode = (
       );
     }
     const { id, encrypted, originApi } = decodeReasoningState(typedItem);
+    const thoughtText =
+      originApi === "chatCompletions"
+        ? extractReasoningContentText(typedItem.content)
+        : "";
     return createModelMessage(vscode.LanguageModelChatMessageRole.Assistant, [
       restoreReasoningPart(
         {
@@ -1039,6 +1124,7 @@ export const convertResponsesItemToVSCode = (
         },
         getThinkingRuntime(),
         originApi,
+        thoughtText,
       ),
     ]);
   }
