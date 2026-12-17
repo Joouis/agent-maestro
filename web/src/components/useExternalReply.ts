@@ -45,19 +45,21 @@ export function useExternalReply(
   useEffect(() => {
     setOffer(undefined);
     if (!id || !key) return;
-    const controller = new AbortController();
-    const { signal } = controller;
+    let closed = false;
+    let active: AbortController | undefined;
     let timer: number | undefined;
     const probe = async () => {
-      if (signal.aborted) return;
+      if (closed) return;
       if (document.visibilityState !== "hidden") {
         const startRow = readSessionRow(id);
+        const request = new AbortController();
+        active = request;
+        timer = window.setTimeout(() => request.abort(), 30_000);
         try {
-          const detail = await fetchSession(id, true, signal);
-          if (!signal.aborted)
-            setOffer(detail.id === id ? { key, detail } : { key });
+          const detail = await fetchSession(id, true, request.signal);
+          if (!closed) setOffer(detail.id === id ? { key, detail } : { key });
         } catch (error) {
-          if (signal.aborted) return;
+          if (closed) return;
           setOffer({ key });
           // Another snapshot may have just confirmed this conversation, even
           // when the offer key did not change. Let the next probe settle it.
@@ -68,9 +70,12 @@ export function useExternalReply(
               readSessionRow(id) === startRow)
           )
             onError(id, error);
+        } finally {
+          window.clearTimeout(timer);
+          active = undefined;
         }
       }
-      if (!signal.aborted) timer = window.setTimeout(probe, 15_000);
+      if (!closed) timer = window.setTimeout(probe, 15_000);
     };
     const onVisibility = () => {
       if (document.visibilityState === "visible") refresh();
@@ -78,7 +83,8 @@ export function useExternalReply(
     document.addEventListener("visibilitychange", onVisibility);
     void probe();
     return () => {
-      controller.abort();
+      closed = true;
+      active?.abort();
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
@@ -91,6 +97,9 @@ export function useExternalReply(
     session: row && detail ? { ...detail, title: row.title } : row,
     ready: enabled && !!row && (!needsProbe || !!detail),
     refresh,
-    retry: current && !detail ? refresh : undefined,
+    retry:
+      current && (!detail || detail.externalReplyBlockedReason)
+        ? refresh
+        : undefined,
   };
 }

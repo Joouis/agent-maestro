@@ -325,11 +325,13 @@ export function federateSession(
 ): UnifiedSession | undefined {
   if (
     !allowExternal &&
-    (raw.externalReplyContext !== undefined ||
+    (raw.externalReplyBlockedReason !== undefined ||
+      raw.externalReplyContext !== undefined ||
       raw.externalReplyToken !== undefined ||
       raw.capabilities.replyToExternalSession !== undefined)
   ) {
     const {
+      externalReplyBlockedReason: _blockedReason,
       externalReplyContext: _context,
       externalReplyToken: _token,
       ...session

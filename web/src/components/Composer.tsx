@@ -264,7 +264,11 @@ export function Composer({
       if (!mountedRef.current || !fresh || fresh.id !== session.id) {
         return;
       }
-      if (fresh.externalReplyToken || fresh.externalReplyContext) {
+      if (
+        fresh.externalReplyToken ||
+        fresh.externalReplyContext ||
+        fresh.externalReplyBlockedReason
+      ) {
         setRetryUnlocked(false);
       } else if (fresh.lockState !== "busy") {
         setRetryUnlocked(false);
@@ -294,6 +298,12 @@ export function Composer({
       }
     }
   };
+
+  const replyNotice =
+    lockNotice ??
+    (input.lockHint && !revision.failure
+      ? session.externalReplyBlockedReason
+      : undefined);
 
   function getActionButton() {
     if (refreshStatus) {
@@ -389,14 +399,14 @@ export function Composer({
           </div>
         )}
 
-        {lockNotice && !error && (
+        {replyNotice && !error && (
           <div
             role="status"
             aria-live="polite"
             className="mb-2 flex items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white/85 px-3 py-1.5 text-[11px] text-slate-600 shadow-xs backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/85 dark:text-slate-300"
           >
             <Lock className="h-3 w-3 shrink-0 text-slate-400" />
-            <span className="min-w-0 flex-1">{lockNotice}</span>
+            <span className="min-w-0 flex-1">{replyNotice}</span>
           </div>
         )}
 

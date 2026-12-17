@@ -22,7 +22,7 @@ export interface ProbeOptions {
 }
 
 /** Only a verified writer observation can yield a new offer. A queued reply keeps the session locked. */
-export type ExternalReplyState = string | { queued: true } | undefined;
+export type ExternalReplyState = string | { blockedReason: string } | undefined;
 
 export interface AgentDriver {
   readonly id: AgentId;

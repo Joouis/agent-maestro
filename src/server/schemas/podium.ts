@@ -212,6 +212,7 @@ export const UnifiedSessionSchema = z
       .regex(/^[0-9a-f]{64}$/)
       .optional(),
     externalReplyToken: z.string().uuid().optional(),
+    externalReplyBlockedReason: z.string().max(512).optional(),
     lockState: SessionLockStateSchema.optional(),
     lockReason: z.string().optional(),
     lastError: z.string().optional(),

@@ -2643,7 +2643,9 @@ export function App() {
         // External observations belong to the selected detail, never to list rows.
         if (
           recheckOwner &&
-          (fresh.externalReplyContext || fresh.externalReplyToken)
+          (fresh.externalReplyContext ||
+            fresh.externalReplyToken ||
+            fresh.externalReplyBlockedReason)
         ) {
           refreshReply();
           return fresh;

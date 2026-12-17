@@ -983,6 +983,102 @@ it("leaves a selected peer on discovering it was disabled while offline", async 
   expect(screen.queryByLabelText("Message input")).toBeNull();
 });
 
+it("rechecks an unconfirmed Codex idle state without falling back to a managed send", async () => {
+  const { row, replace } = await renderLiveConversation({ mode: "idle" });
+  await screen.findByPlaceholderText("Work with Codex");
+  const send = vi.spyOn(api, "sendSessionMessage");
+  const message =
+    "Podium couldn't confirm that Codex is idle. Check the original session, then retry.";
+  const unavailable: UnifiedSession = {
+    ...row,
+    lockState: "busy",
+    externalReplyBlockedReason: message,
+    capabilities: { ...row.capabilities, sendMessage: false },
+  };
+  const fetch = vi.spyOn(api, "fetchSession").mockResolvedValue(unavailable);
+  await act(async () => replace("first"));
+  expect(await screen.findByText(message)).toBeTruthy();
+  const retry = () => screen.getByRole("button", { name: "Retry" });
+  const input = screen.getByLabelText("Message input");
+  expect(input).toHaveProperty("disabled", true);
+  fetch.mockClear();
+  const queued = "Codex has a message in its queue.";
+  fetch.mockResolvedValue({
+    ...unavailable,
+    externalReplyBlockedReason: queued,
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await act(async () => {
+      fireEvent.click(retry());
+    });
+    expect(await screen.findByText(queued)).toBeTruthy();
+    expect(fetch.mock.calls.at(-1)?.[1]).toBe(true);
+    expect(input).toHaveProperty("disabled", true);
+  }
+  expect(input).toHaveProperty("disabled", true);
+  fetch.mockResolvedValue({
+    ...row,
+    lockState: "busy",
+    externalReplyToken: "fresh",
+    capabilities: { ...row.capabilities, replyToExternalSession: true },
+  });
+  await act(async () => {
+    fireEvent.click(retry());
+  });
+  expect(await screen.findByPlaceholderText("Work with Codex")).toBeTruthy();
+  expect(screen.queryByText(message)).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("can recheck an idle owner without AbortSignal.any or AbortSignal.timeout", async () => {
+  await renderLiveConversation({ mode: "idle" });
+  await screen.findByPlaceholderText("Work with Codex");
+  const check = vi.spyOn(api, "fetchSession");
+  vi.stubGlobal("AbortSignal", class {});
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(check).toHaveBeenCalledOnce();
+  expect(await screen.findByPlaceholderText("Work with Codex")).toBeTruthy();
+});
+
+it("a stalled external Retry times out without losing the draft or sending", async () => {
+  const { row, replace } = await renderLiveConversation({ mode: "idle" });
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  fireEvent.change(input, { target: { value: "keep this" } });
+  const send = vi.spyOn(api, "sendSessionMessage");
+  const check = vi.spyOn(api, "fetchSession").mockResolvedValue({
+    ...row,
+    lockState: "busy",
+    externalReplyBlockedReason: "Check Codex",
+    capabilities: { ...row.capabilities, sendMessage: false },
+  });
+  await act(async () => replace("first"));
+  await screen.findByText("Check Codex");
+  vi.useFakeTimers();
+  check.mockImplementationOnce(
+    (_id, _ext, signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () =>
+          reject(new Error("probe timed out")),
+        );
+      }),
+  );
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  });
+  const signal = check.mock.calls.at(-1)?.[2];
+  expect(signal?.aborted).toBe(false);
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  expect(signal?.aborted).toBe(true);
+  expect(screen.getByRole("button", { name: "Retry" })).toHaveProperty(
+    "disabled",
+    false,
+  );
+  expect(input).toHaveProperty("value", "keep this");
+  expect(send).not.toHaveBeenCalled();
+});
+
 it.each([401, 404, 503])(
   "handles an idle probe failure (%i) without dispatching a draft",
   async (status) => {
@@ -1353,18 +1449,25 @@ it("preserves a draft when a stalled idle check is interrupted by a manual refre
   const input = await screen.findByPlaceholderText("Work with Codex");
   fireEvent.change(input, { target: { value: "still here" } });
   const post = vi.spyOn(api, "sendSessionMessage");
-  const check = vi.spyOn(api, "fetchSession").mockImplementationOnce(
-    (_id, _external, signal) =>
-      new Promise((_resolve, reject) => {
-        signal?.addEventListener("abort", () => reject(new Error("Cancelled")));
-      }),
-  );
+  const stall: typeof api.fetchSession = (_id, _external, signal) =>
+    new Promise((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new Error("Cancelled")));
+    });
+  const check = vi
+    .spyOn(api, "fetchSession")
+    .mockImplementationOnce(stall)
+    .mockImplementationOnce(stall);
   vi.useFakeTimers();
-  await act(async () => {
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
-  const signal = check.mock.calls[0][2];
-  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  // Returning to the tab restarts the probe while the composer keeps waiting.
+  for (let i = 0; i < 2; i++) {
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  }
+  expect(check.mock.calls[0][2]?.aborted).toBe(true);
+  const signal = check.mock.calls[1][2];
+  expect(signal?.aborted).toBe(false);
   await act(async () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Refresh session status" }),
@@ -1461,6 +1564,45 @@ it("requires review of a draft after a send times out and never resends it autom
   expect(input).toHaveProperty("value", "preserve this");
   fireEvent.keyDown(input, { key: "Enter" });
   expect(posts).toBe(1);
+});
+
+it("retains the receipt if a lock recheck finds queued work after a host restart", async () => {
+  const { row, global, stream } = await renderLiveConversation({
+    mode: "replaying",
+  });
+  act(() => stream.send("replay_complete", {}));
+  const busy = {
+    ...row,
+    lockState: "busy" as const,
+    capabilities: { ...row.capabilities, sendMessage: false },
+  };
+  act(() =>
+    global.send("session_upsert", {
+      type: "session_upsert",
+      sessionId: row.id,
+      session: busy,
+    }),
+  );
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  const send = vi
+    .spyOn(api, "sendSessionMessage")
+    .mockResolvedValue({ action: "submitted", receiptId: "once" });
+  const check = vi
+    .spyOn(api, "fetchSession")
+    .mockResolvedValueOnce(busy)
+    .mockResolvedValue({ ...busy, externalReplyBlockedReason: "Queued" });
+  fireEvent.change(input, { target: { value: "only once" } });
+  await act(async () => {
+    fireEvent.keyDown(input, { key: "Enter" });
+  });
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  await act(async () => {
+    fireEvent.click(retry);
+  });
+  expect(screen.getByTestId("pending-codex-reply")).toBeTruthy();
+  expect(input).toHaveProperty("disabled", true);
+  expect(check.mock.calls.every(([, external]) => external)).toBe(true);
+  expect(send).toHaveBeenCalledOnce();
 });
 
 it("keeps the pending preview busy on a transient offer error until an explicit lock check is possible", async () => {

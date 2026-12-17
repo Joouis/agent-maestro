@@ -142,59 +142,117 @@ export async function pendingCodexQuestion(file: string, callId: string) {
   return;
 }
 
+/** Lines are newest first. A delayed task_complete can belong to a different turn. */
+function latestCompletion(
+  lines: string[],
+): { id: string; index: number } | undefined {
+  const completions = new Map<string, number>();
+  for (const [index, line] of lines.entries()) {
+    if (!/"(?:task_started|task_complete|turn_aborted)"/.test(line)) {
+      continue;
+    }
+    const record = JSON.parse(line);
+    if (record?.type !== "event_msg") {
+      continue;
+    }
+    const event = record.payload;
+    if (event?.type === "turn_aborted") {
+      return;
+    }
+    const id = event?.turn_id;
+    if (event?.type === "task_started") {
+      const end = completions.get(id);
+      return end === undefined ? undefined : { id, index: end };
+    }
+    if (event?.type === "task_complete") {
+      if (typeof id !== "string" || !id || id !== id.trim()) {
+        return;
+      }
+      if (!completions.has(id)) {
+        completions.set(id, index);
+      }
+    }
+  }
+  // A long turn may have started before the bounded tail.
+  if (completions.size === 1) {
+    const [[id, index]] = completions;
+    return { id, index };
+  }
+  return;
+}
+
 /** Require an explicit terminal signal even if an old running turn has aged out of display status. */
 export async function latestCompletedTurn(
   file: string,
 ): Promise<string | undefined> {
   try {
     const lines = await recentLines(file);
-    const completed = new Set<string>();
-    for (const line of lines) {
-      if (!line.trim()) {
+    const end = latestCompletion(lines);
+    if (!end) {
+      return;
+    }
+    // Check the whole suffix after the matching completion, including activity
+    // that an out-of-order completion from an older turn could otherwise hide.
+    const metadata = new Set<string>();
+    for (let i = end.index - 1; i >= 0; i--) {
+      if (!lines[i].trim()) {
         continue;
       }
-      // Once we have a final completion, match it against the newest start
-      // still visible in the bounded tail. Older turns may finish out of order.
-      if (
-        completed.size &&
-        !/"(?:task_started|task_complete|turn_aborted)"/.test(line)
-      ) {
-        continue;
-      }
-      const record = JSON.parse(line);
+      const record = JSON.parse(lines[i]);
       if (record?.type === "turn_context") {
+        return;
+      }
+      if (record?.type === "response_item") {
+        const item = record.payload;
+        const id = item?.call_id;
+        // Desktop appends paired untrusted_input records for UI state after a turn.
+        // Only recognize complete pairs in this suffix. Never read their contents.
+        if (
+          item?.type === "function_call" &&
+          item.name === "untrusted_input" &&
+          typeof id === "string" &&
+          id.trim() &&
+          !metadata.has(id)
+        ) {
+          metadata.add(id);
+          continue;
+        }
+        if (item?.type === "function_call_output" && metadata.delete(id)) {
+          continue;
+        }
         return;
       }
       if (record?.type !== "event_msg") {
         continue;
       }
       const event = record.payload;
-      if (event?.type === "task_complete") {
-        if (typeof event.turn_id !== "string" || !event.turn_id) {
+      if (event?.type === "item_completed") {
+        // Desktop shutdown can finish logging old commands. Only a different,
+        // explicit turn ID is eligible, subject to the native latest-turn check.
+        const id = event.turn_id;
+        if (
+          event.item?.type !== "CommandExecution" ||
+          !["completed", "failed"].includes(event.item.status) ||
+          typeof id !== "string" ||
+          !id ||
+          id !== id.trim() ||
+          id === end.id
+        ) {
           return;
         }
-        completed.add(event.turn_id);
-        continue;
-      }
-      if (event?.type === "task_started") {
-        return completed.has(event.turn_id) ? event.turn_id : undefined;
       }
       if (
-        [
-          "turn_aborted",
-          "user_message",
-          "item_started",
-          "item_completed",
-        ].includes(event?.type)
+        event?.type === "user_message" ||
+        event?.type === "agent_message" ||
+        event?.type === "item_started" ||
+        (event?.type === "thread_goal_updated" &&
+          event.origin !== "automatic" &&
+          event.goal?.status === "active")
       ) {
         return;
       }
     }
-    // The start of a long turn can be outside the tail. Require one
-    // unambiguous completion and still check it against the native client.
-    if (completed.size === 1) {
-      return completed.values().next().value;
-    }
+    return metadata.size ? undefined : end.id;
   } catch {
     return;
   }
@@ -283,6 +341,12 @@ export async function completedThreadState(
     data: { id: string; status: string }[];
   }>("thread/turns/list", { threadId, limit: 1, sortDirection: "desc" });
   const turn = turns?.data?.[0];
+  if (!questionId && turn?.id === completedId && turn.status === "inProgress") {
+    return {
+      blockedReason:
+        "Codex is still working. Wait for the current turn to finish.",
+    };
+  }
   // A separate app server reports an externally running Desktop turn as interrupted.
   // Accept that snapshot only with an independently verified writer, turn and open question.
   if (
@@ -303,7 +367,10 @@ export async function completedThreadState(
     return;
   }
   if (queue.data.length || queue.nextCursor) {
-    return { queued: true };
+    return {
+      blockedReason:
+        "Codex has a queued message. Wait for it to appear before sending another.",
+    };
   }
   return JSON.stringify(
     questionId ? [writer, turn.id, questionId] : [writer, turn.id],

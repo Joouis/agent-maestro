@@ -100,7 +100,7 @@ export function getComposerState({
   const isBusyLocked =
     session.lockState === "busy" &&
     !external &&
-    (!retryUnlocked || !!replyToken);
+    (!retryUnlocked || !!replyToken || !!session.externalReplyBlockedReason);
   const canSend =
     isBusyLocked || (submitted && !external)
       ? false
@@ -178,7 +178,9 @@ export function getComposerState({
       : "";
   const lockHint =
     showLock && !waitingForUpdate && !revision.preview
-      ? session.lockReason || DEFAULT_LOCK_HINT
+      ? session.externalReplyBlockedReason ||
+        session.lockReason ||
+        DEFAULT_LOCK_HINT
       : undefined;
 
   const sendLabel = showSteer

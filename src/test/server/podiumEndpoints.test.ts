@@ -1291,6 +1291,19 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           },
         ],
       });
+      const blocked = {
+        ...raw,
+        externalReplyBlockedReason: "Checking idle status",
+      };
+      const peer = { id: "ep123456", name: "MacBook" };
+      assert.strictEqual(
+        federateSession(peer, blocked)?.externalReplyBlockedReason,
+        undefined,
+      );
+      assert.strictEqual(
+        federateSession(peer, blocked, true)?.externalReplyBlockedReason,
+        blocked.externalReplyBlockedReason,
+      );
       raw.externalReplyToken = "private-token";
       raw.externalReplyContext = "a".repeat(64);
       raw.capabilities.replyToExternalSession = true;

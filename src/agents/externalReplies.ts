@@ -124,6 +124,11 @@ export class ExternalReplies {
       if (latest === current && !current?.pending) {
         this.offers.delete(s.id);
       }
+      // Live question cards already explain where to answer. A quiet idle row
+      // still needs the blocked reason to route Retry through the owner check.
+      if (s.status === "idle") {
+        locked.externalReplyBlockedReason = state.blockedReason;
+      }
       return locked;
     }
     // Two concurrent detail reads of the same observation must share one offer.

@@ -7,7 +7,11 @@ import type { SecretStorage } from "vscode";
 
 import { codexQuestionReply } from "../../agents/codexQuestionReply";
 import { CopilotConnector } from "../../agents/copilotConnector";
-import { CodexAppServerClient } from "../../agents/drivers/codexAppServerClient";
+import {
+  CodexAppServerClient,
+  CodexRpcError,
+  JSON_RPC_ERROR_METHOD_NOT_FOUND,
+} from "../../agents/drivers/codexAppServerClient";
 import { CodexDriver } from "../../agents/drivers/codexDriver";
 import {
   completedThreadState,
@@ -49,9 +53,9 @@ suite("External reply transports", () => {
       undefined,
     );
     status = "completed";
-    assert.deepEqual(await completedThreadState(client, "abc", "cli", "last"), {
-      queued: true,
-    });
+    const pending = await completedThreadState(client, "abc", "cli", "last");
+    assert.ok(typeof pending === "object");
+    assert.match(pending.blockedReason, /queued message/i);
     queued = false;
     assert.ok(await completedThreadState(client, "abc", "cli", "last"));
     assert.equal(await submitCodexReply(client, "abc", "hello"), "receipt");
@@ -188,6 +192,315 @@ suite("External reply transports", () => {
     assert.strictEqual(await latestCompletedTurn(file), undefined);
   });
 
+  test("late command results from earlier turns do not mask a completed Codex turn", async () => {
+    const file = path.join(home, "late-commands.jsonl");
+    const event = (type: string, turn_id?: string, item?: object) =>
+      JSON.stringify({ type: "event_msg", payload: { type, turn_id, item } }) +
+      "\n";
+    const command = (turn: string | undefined, status = "failed") =>
+      event("item_completed", turn, {
+        type: "CommandExecution",
+        id: "cmd-" + turn,
+        status,
+        exit_code: status === "failed" ? -1 : 0,
+      });
+    const done =
+      event("task_started", "current") + event("task_complete", "current");
+    const old = command("old");
+    const check = async (records: string, expected?: string) => {
+      await fs.writeFile(file, records);
+      assert.strictEqual(await latestCompletedTurn(file), expected);
+    };
+    await check(
+      event("task_started", "old") + event("task_complete", "old") + done + old,
+      "current",
+    );
+    const priorCompletion = event("task_complete", "old");
+    await check(done + old + command("older", "completed"), "current");
+    await check(done + old + priorCompletion + old, "current");
+    await check(
+      event("task_started", "current") +
+        command("current") +
+        event("task_complete", "current") +
+        priorCompletion,
+      "current",
+    );
+    await check(
+      done +
+        old +
+        event("task_started", "next") +
+        event("task_complete", "next"),
+      "next",
+    );
+    for (const blocker of [
+      command("current"),
+      command(undefined),
+      command(""),
+      command(" "),
+      command(" current "),
+      command("old", "in_progress"),
+      event("item_completed", "old", { type: "AgentMessage" }),
+      event("item_completed", "old", { type: "UserMessage" }),
+      event("item_started", "old", { type: "CommandExecution" }),
+      event("user_message", "other"),
+      event("agent_message", "other"),
+      event("task_started", "next"),
+      event("turn_aborted", "current"),
+      '{"type":',
+    ]) {
+      await check(done + blocker + old);
+      await check(done + blocker + priorCompletion + old);
+    }
+    const response = (type: string, extra: object = {}) =>
+      JSON.stringify({
+        type: "response_item",
+        payload: { type, call_id: "t", ...extra },
+      }) + "\n";
+    for (const type of [
+      "function_call",
+      "custom_tool_call",
+      "function_call_output",
+      "custom_tool_call_output",
+      "reasoning",
+      "unknown_tool_output",
+    ]) {
+      await check(done + old + response(type));
+    }
+    await check(done + old + response("message", { role: "user" }));
+    const metadata = response("function_call", { name: "untrusted_input" });
+    await check(done + old + '{"type":"response_item","payload":{}}\n');
+    const output = response("function_call_output");
+    await check(done + old + metadata);
+    await check(done + old + output + metadata);
+    await check(done + old + metadata + output + output);
+    await check(
+      done +
+        old +
+        metadata +
+        response("function_call_output", { call_id: "unrelated" }),
+    );
+    await check(done + old + metadata + output, "current");
+    await check(old);
+    await check(
+      event("task_started", "current") + event("task_complete", "older") + old,
+    );
+    await check(
+      event("task_complete", "older") + event("task_complete", "current") + old,
+    );
+    await check(done + event("task_complete", "old") + command("current"));
+  });
+
+  test("a newly requested Codex goal blocks idle replies before its turn starts", async () => {
+    const file = path.join(home, "goal.jsonl");
+    const record = (payload: object) =>
+      JSON.stringify({ type: "event_msg", payload }) + "\n";
+    const done =
+      record({ type: "task_complete", turn_id: "finished" }) +
+      record({
+        type: "item_completed",
+        turn_id: "old",
+        item: { type: "CommandExecution", status: "failed", exit_code: -1 },
+      });
+    const goal = {
+      type: "thread_goal_updated",
+      goal: { status: "active", objective: "Test" },
+    };
+    await fs.writeFile(file, done + record(goal));
+    assert.strictEqual(await latestCompletedTurn(file), undefined);
+    await fs.writeFile(file, done + record({ ...goal, origin: "automatic" }));
+    assert.strictEqual(await latestCompletedTurn(file), "finished");
+    await fs.writeFile(
+      file,
+      done + record({ ...goal, goal: { ...goal.goal, status: "complete" } }),
+    );
+    assert.strictEqual(await latestCompletedTurn(file), "finished");
+  });
+
+  test("Desktop restart preserves a verified idle offer after six late commands and still rechecks before dispatch", async () => {
+    const id = randomUUID();
+    const dir = path.join(home, "sessions", "2026", "12", "17");
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, "rollout-2026-12-17T04-14-50-" + id + ".jsonl");
+    const record = (type: string, payload: object) =>
+      JSON.stringify({ type, payload }) + "\n";
+    const event = (type: string, turn_id: string, item?: object) =>
+      record("event_msg", { type, turn_id, item });
+    const old = Array.from({ length: 6 }, (_, i) => "earlier-" + i);
+    const done =
+      record("session_meta", {
+        id,
+        cwd: home,
+        source: "vscode",
+        originator: "Codex Desktop",
+      }) +
+      old
+        .map((t) => event("task_started", t) + event("task_complete", t))
+        .join("") +
+      event("task_started", "latest") +
+      record("turn_context", { turn_id: "latest", cwd: home }) +
+      record("response_item", {
+        type: "function_call_output",
+        call_id: "large",
+        output: "x".repeat(600 * 1024),
+      }) +
+      event("task_complete", "latest");
+    const cleanup = old
+      .map((t, i) =>
+        event("item_completed", t, {
+          type: "CommandExecution",
+          id: "cmd-" + i,
+          status: "failed",
+          exit_code: -1,
+        }),
+      )
+      .join("");
+    await fs.writeFile(file, done);
+    let turn = { id: "latest", status: "completed" },
+      queued = false,
+      writer = "desktop:123",
+      submissions = 0;
+    let duringCheck = "";
+    let onQueue: (() => Promise<void>) | undefined;
+    let onRename: (() => Promise<void>) | undefined;
+    const driver = new CodexDriver({
+      platform: "darwin",
+      getCodexHome: () => home,
+      checkCliAvailable: async () => true,
+      checkExternalWriter: async () => writer,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: () =>
+        ({
+          connect: async () => {},
+          close() {},
+          request: async (method: string) => {
+            if (method === "thread/turns/list") {
+              return { data: [turn] };
+            }
+            if (method === "thread/name/set") {
+              await onRename?.();
+              return {};
+            }
+            if (method === "thread/queue/list") {
+              await onQueue?.();
+              if (duringCheck) {
+                await fs.appendFile(file, duringCheck);
+              }
+              return { data: queued ? [{}] : [] };
+            }
+            assert.strictEqual(method, "thread/queue/add");
+            submissions++;
+            return { queuedSubmission: { id: "receipt" } };
+          },
+        }) as unknown as CodexAppServerClient,
+    });
+    const hub = new SessionHub([driver]);
+    const key = "codex:" + id;
+    const detail = async () => (await hub.getSessionDetail(key))!;
+    const send = (token: string) =>
+      hub.sendMessage(key, {
+        text: "test",
+        mode: "externalReply",
+        externalReplyToken: token,
+        clientRequestId: randomUUID(),
+      });
+    try {
+      await hub.listSessions();
+      const before = (await detail()).externalReplyToken;
+      assert.ok(before);
+      writer = "desktop:456";
+      await fs.appendFile(file, cleanup);
+      const after = (await detail()).externalReplyToken;
+      assert.ok(after && before !== after);
+      await assert.rejects(send(before), { code: "session_busy" });
+      turn = { id: "another", status: "completed" };
+      assert.strictEqual((await detail()).externalReplyToken, undefined);
+      turn = { id: "latest", status: "inProgress" };
+      const working = await detail();
+      assert.strictEqual(working.externalReplyToken, undefined);
+      assert.match(working.externalReplyBlockedReason ?? "", /still working/i);
+      turn.status = "completed";
+      queued = true;
+      const waiting = await detail();
+      assert.strictEqual(waiting.externalReplyToken, undefined);
+      assert.match(waiting.externalReplyBlockedReason ?? "", /queue/i);
+      // Hold a rename in another tab until the queue check has returned.
+      for (const hasMessage of [true, false]) {
+        queued = hasMessage;
+        let release!: () => void;
+        let rename!: Promise<unknown>;
+        onQueue = () =>
+          new Promise<void>((started, reject) => {
+            onRename = () =>
+              new Promise<void>((resolve) => {
+                release = resolve;
+                started();
+              });
+            rename = driver.renameSession(id, queued ? "First" : "Second");
+            void rename.catch(reject);
+          });
+        const pending = await detail();
+        release();
+        await rename;
+        assert.strictEqual(pending.capabilities.sendMessage, false);
+        assert.strictEqual(pending.externalReplyToken, undefined);
+        assert.match(
+          pending.externalReplyBlockedReason ?? "",
+          queued ? /queue/i : /confirm.*idle/i,
+        );
+      }
+      queued = false;
+      onQueue = undefined;
+      for (const type of ["function_call_output", "unknown_tool_output"]) {
+        const beforeOutput = (await detail()).externalReplyToken;
+        assert.ok(beforeOutput);
+        duringCheck = record("response_item", {
+          type,
+          call_id: "unrelated",
+          output: "ok",
+        });
+        await assert.rejects(send(beforeOutput), { code: "session_busy" });
+        assert.strictEqual(submissions, 0);
+        duringCheck = "";
+        turn.id = "after-" + type;
+        await fs.appendFile(
+          file,
+          event("task_started", turn.id) + event("task_complete", turn.id),
+        );
+      }
+      const stale = (await detail()).externalReplyToken;
+      assert.ok(stale);
+      duringCheck = event("item_completed", turn.id, {
+        id: "same",
+        type: "CommandExecution",
+        status: "completed",
+        exit_code: 0,
+      });
+      await assert.rejects(send(stale), {
+        code: "session_busy",
+        message: /confirm.*idle/i,
+      });
+      assert.strictEqual(submissions, 0);
+      duringCheck = "";
+      const blocked = await detail();
+      assert.strictEqual(blocked.externalReplyToken, undefined);
+      assert.strictEqual(blocked.capabilities.sendMessage, false);
+      assert.match(blocked.externalReplyBlockedReason ?? "", /confirm.*idle/i);
+      await fs.appendFile(
+        file,
+        event("task_started", "new") + event("task_complete", "new"),
+      );
+      turn.id = "new";
+      const token = (await detail()).externalReplyToken;
+      assert.ok(token);
+      await fs.appendFile(file, cleanup);
+      await send(token);
+      await assert.rejects(send(token), { code: "session_busy" });
+      assert.strictEqual(submissions, 1);
+    } finally {
+      hub.dispose();
+    }
+  });
+
   test("a live Desktop question offer accepts its exact answer once and refuses a stale or unrelated reply", async () => {
     const id = randomUUID(),
       dir = path.join(home, "sessions", "2026", "12", "09");
@@ -235,6 +548,7 @@ suite("External reply transports", () => {
     const quiet = new Date(Date.now() - 5 * 60_000);
     await fs.utimes(file, quiet, quiet);
     let writer = "desktop:123";
+    let queueMode = "empty";
     const driver = new CodexDriver({
       platform: "darwin",
       getCodexHome: () => home,
@@ -252,7 +566,16 @@ suite("External reply transports", () => {
               return { data: [{ id: "turn", status: "interrupted" }] };
             }
             if (method === "thread/queue/list") {
-              return { data: [] };
+              if (queueMode === "timeout") {
+                throw new Error("timeout");
+              }
+              if (queueMode === "unsupported") {
+                throw new CodexRpcError(
+                  JSON_RPC_ERROR_METHOD_NOT_FOUND,
+                  "unknown method",
+                );
+              }
+              return { data: queueMode === "queued" ? [{}] : [] };
             }
             assert.equal(method, "thread/queue/add");
             writes.push(args.input[0].text);
@@ -281,6 +604,23 @@ suite("External reply transports", () => {
         (await hub.getSessionDetail(key))?.status,
         "waiting_question",
       );
+      writer = "cli:321";
+      const reopened = await hub.getSessionDetail(key);
+      assert.strictEqual(reopened?.externalReplyToken, undefined);
+      assert.strictEqual(reopened?.capabilities.sendMessage, false);
+      assert.strictEqual(reopened?.lockState, "busy");
+      writer = "desktop:123";
+      for (queueMode of ["timeout", "unsupported", "queued"]) {
+        const blocked = await hub.getSessionDetail(key);
+        assert.strictEqual(blocked?.externalReplyToken, undefined);
+        assert.strictEqual(blocked?.capabilities.sendMessage, false);
+        assert.strictEqual(blocked?.lockState, "busy");
+      }
+      await fs.utimes(file, new Date(), new Date());
+      const waiting = await hub.getSessionDetail(key);
+      assert.strictEqual(waiting?.status, "waiting_question");
+      assert.strictEqual(waiting?.externalReplyBlockedReason, undefined);
+      queueMode = "empty";
       await assert.rejects(async () => send("missing"));
       await assert.rejects(send(await offer(), "unrelated"));
       await assert.rejects(
@@ -298,7 +638,9 @@ suite("External reply transports", () => {
         file,
         JSON.stringify(item("UserMessage", "reply")) + "\n",
       );
-      assert.strictEqual(await driver.externalReplyState(id, "q1"), undefined);
+      const answered = await driver.externalReplyState(id, "q1");
+      assert.ok(typeof answered === "object" && answered.blockedReason);
+      assert.deepStrictEqual(writes, [text]);
     } finally {
       hub.dispose();
     }
@@ -379,8 +721,11 @@ suite("External reply transports", () => {
     });
     for (const size of [96, 600]) {
       const extra = JSON.stringify({
-        type: "response_item",
-        payload: "a".repeat(size * 1024),
+        type: "event_msg",
+        payload: {
+          type: "thread_settings_applied",
+          padding: "a".repeat(size * 1024),
+        },
       });
       await fs.writeFile(file, done + "\n" + extra + "\n");
       assert.equal(
@@ -408,6 +753,7 @@ suite("External reply transports", () => {
         .join("\n") + "\n",
     );
     let fail = false;
+    let unsupported = false;
     let selectedHome = home;
     let switchAfter = 0;
     let submissions = 0;
@@ -430,6 +776,12 @@ suite("External reply transports", () => {
           },
           request: async (method: string) => {
             if (method === "thread/turns/list") {
+              if (unsupported) {
+                throw new CodexRpcError(
+                  JSON_RPC_ERROR_METHOD_NOT_FOUND,
+                  "unknown method",
+                );
+              }
               return { data: [{ id: "done", status: "completed" }] };
             }
             if (method === "thread/queue/add") {
@@ -447,17 +799,41 @@ suite("External reply transports", () => {
       const key = "codex:" + id;
       const offer = (await hub.getSessionDetail(key))?.externalReplyToken;
       assert.ok(offer);
+      const sidecars = path.join(home, ".podium-forks");
+      await fs.mkdir(sidecars, { recursive: true });
+      const sidecar = path.join(sidecars, id + ".json");
+      await fs.writeFile(sidecar, "invalid");
+      const unsafe = await hub.getSessionDetail(key);
+      assert.strictEqual(unsafe?.capabilities.sendMessage, false);
+      assert.ok(unsafe?.externalReplyBlockedReason);
+      await fs.unlink(sidecar);
+      const refreshed = (await hub.getSessionDetail(key))?.externalReplyToken;
+      assert.ok(refreshed);
       fail = true;
       await assert.rejects(
         hub.sendMessage(key, {
           mode: "externalReply",
           text: "test",
-          externalReplyToken: offer,
+          externalReplyToken: refreshed,
           clientRequestId: randomUUID(),
         }),
         { code: "session_busy" },
       );
+      const unavailable = await hub.getSessionDetail(key);
+      assert.strictEqual(unavailable?.capabilities.sendMessage, false);
+      assert.match(
+        unavailable?.externalReplyBlockedReason ?? "",
+        /confirm.*idle/i,
+      );
       fail = false;
+      unsupported = true;
+      const legacy = await hub.getSessionDetail(key);
+      assert.match(
+        legacy?.externalReplyBlockedReason ?? "",
+        /Environment Doctor/,
+      );
+      assert.strictEqual(legacy?.capabilities.sendMessage, false);
+      unsupported = false;
       const next = (await hub.getSessionDetail(key))?.externalReplyToken;
       assert.ok(next && next !== offer);
       switchAfter = 2;

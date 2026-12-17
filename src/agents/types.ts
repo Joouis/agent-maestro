@@ -297,6 +297,8 @@ export interface UnifiedSession {
   /** Opaque marker for comparing the owner and turn across offer renewals. */
   externalReplyContext?: string;
   externalReplyToken?: string;
+  /** Selected detail only. Retry the external check without attempting a managed resume. */
+  externalReplyBlockedReason?: string;
   lockState?: SessionLockState;
   lockReason?: string;
   /** Most recent terminal runtime error (e.g. turn-1 prompt rejection or session_id mismatch), cleared on next turn start. */

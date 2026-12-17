@@ -402,6 +402,8 @@ const WATCH_DEBOUNCE_MS = 150;
 const FALLBACK_POLL_MS = 2_000;
 const DEFAULT_MANAGED_IDLE_TIMEOUT_MS = 60_000;
 const CODEX_TIMEOUT_RECONCILE_GRACE_MS = 10_000;
+const IDLE_UNCONFIRMED =
+  "Podium couldn't confirm that Codex is idle. Check the original session, then retry.";
 const BUSY_LOCK_REASON = "Open in another Codex window — live watch only";
 const CLI_MISSING_REASON = "Codex CLI not found on PATH — live watch only";
 const CROSS_OS_REASON =
@@ -3921,29 +3923,36 @@ export class CodexDriver implements AgentDriver {
     }
     const home = this.getCodexHome();
     const writer = await this.checkExternalWriter(home, id);
-    if (
-      writer &&
-      (await this.loadForkSidecar(id, { fresh: true, strict: true }))
-    ) {
+    if (!writer) {
       return;
     }
-    if (!writer || (questionId && !writer.startsWith("desktop:"))) {
-      return;
+    // Once an external writer is known, an inconclusive idle check cannot grant a managed resume.
+    const unconfirmed = {
+      blockedReason: questionId
+        ? "Podium couldn't verify this question. Check the original Codex window."
+        : IDLE_UNCONFIRMED,
+    };
+    if (questionId && !writer.startsWith("desktop:")) {
+      return unconfirmed;
     }
-    const client = this.createClientFn({
-      mode: "managed",
-      codexHome: home,
-      codexCommand: this.codexCommand,
-      experimentalApi: true,
-      requestTimeoutMs: 5000,
-    });
-    this.ephemeralClients.add(client);
+    let client: CodexAppServerClient | undefined;
     let dispatching = false;
     try {
+      if (await this.loadForkSidecar(id, { fresh: true, strict: true })) {
+        return unconfirmed;
+      }
+      client = this.createClientFn({
+        mode: "managed",
+        codexHome: home,
+        codexCommand: this.codexCommand,
+        experimentalApi: true,
+        requestTimeoutMs: 5000,
+      });
+      this.ephemeralClients.add(client);
       await client.connect();
       const rollout = await this.resolveFilePath(id);
       if (!rollout) {
-        return;
+        return unconfirmed;
       }
       const readTurn = async () => {
         if (!questionId) {
@@ -3964,7 +3973,7 @@ export class CodexDriver implements AgentDriver {
       };
       const last = await readTurn();
       if (!last) {
-        return;
+        return unconfirmed;
       }
       const observation = await completedThreadState(
         client,
@@ -3973,15 +3982,11 @@ export class CodexDriver implements AgentDriver {
         last,
         questionId,
       );
-      if (
-        !observation ||
-        !this.canReplyExternally(id) ||
-        this.getCodexHome() !== home
-      ) {
-        return;
-      }
       if (typeof observation !== "string") {
-        return send ? undefined : observation;
+        return observation ?? unconfirmed;
+      }
+      if (!this.canReplyExternally(id) || this.getCodexHome() !== home) {
+        return unconfirmed;
       }
       const state = JSON.stringify([home, observation]);
       if (!send) {
@@ -3989,8 +3994,14 @@ export class CodexDriver implements AgentDriver {
       }
       if (
         send.expected !== state ||
-        (await this.checkExternalWriter(home, id)) !== writer ||
-        (await readTurn()) !== last ||
+        (await this.checkExternalWriter(home, id)) !== writer
+      ) {
+        return;
+      }
+      if ((await readTurn()) !== last) {
+        return unconfirmed;
+      }
+      if (
         (await this.loadForkSidecar(id, { fresh: true, strict: true })) ||
         this.getCodexHome() !== home ||
         !this.canReplyExternally(id)
@@ -4010,14 +4021,21 @@ export class CodexDriver implements AgentDriver {
         }
       }
     } catch (error) {
-      if (dispatching || error instanceof AgentControlError) {
+      if (dispatching || (send && error instanceof AgentControlError)) {
         throw error;
       }
-      // Initialization and read-only probes cannot have submitted a message.
-      return;
+      if (isUnsupportedMethodError(error)) {
+        return {
+          blockedReason:
+            "This Codex CLI lacks reply support. Check the CLI in Environment Doctor.",
+        };
+      }
+      return unconfirmed;
     } finally {
-      this.ephemeralClients.delete(client);
-      client.close();
+      if (client) {
+        this.ephemeralClients.delete(client);
+        client.close();
+      }
     }
   }
 
@@ -4056,7 +4074,9 @@ export class CodexDriver implements AgentDriver {
         "session_busy",
         questionId
           ? "This question is no longer available in the original Codex window."
-          : "Codex is no longer idle in the original client",
+          : typeof receipt === "object"
+            ? receipt.blockedReason
+            : "The original Codex session changed. Check the conversation before retrying.",
       );
     }
     return receipt;
