@@ -2,10 +2,15 @@ import { renderSVG } from "uqr";
 
 import type { ApiKeyState } from "../server/middleware/authMiddleware";
 
+export const ADDRESS_LOOKUP_TIMEOUT_MS = 10_000;
+
 export const guideCommands = {
   open: "agent-maestro.openPodiumOnPhone",
   qr: "agent-maestro.showPodiumQr",
+  copy: "agent-maestro.copyPodiumAddress",
   forward: "agent-maestro.forwardPodiumPort",
+  manual: "agent-maestro.useForwardedPort",
+  back: "agent-maestro.backToPortForwarding",
   admin: "agent-maestro.setAdminApiKey",
   start: "agent-maestro.startProxyServer",
 };
@@ -28,8 +33,71 @@ export function podiumAddress(
   return `https://${match[1].toLowerCase()}/podium`;
 }
 
-function action(command: string, title: string, primary = false): string {
-  return `<a class="${primary ? "primary" : "link"}" href="command:${command}">${title}</a>`;
+function action(
+  command: string,
+  label: string,
+  style: "primary" | "link" = "link",
+  describedBy?: string,
+): string {
+  const description = describedBy ? ` aria-describedby="${describedBy}"` : "";
+  return `<a class="${style}" href="command:${command}"${description}>${label}</a>`;
+}
+
+const mark = `<svg viewBox="0 0 32 32" aria-hidden="true">
+  <path d="M20 16v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h9M10 25h3"/>
+  <path fill="currentColor" stroke="none" d="M22 1Q23 8 29 9Q23 10 22 17Q21 10 15 9Q21 8 22 1M13 10Q13.5 14 17 14.5Q13.5 15 13 19Q12.5 15 9 14.5Q12.5 14 13 10"/>
+</svg>`;
+const checkmark =
+  '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4.5 10 3.5 3.5 7.5-7.5"/></svg>';
+const phone =
+  '<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="5" y="2" width="10" height="16" rx="2"/><path d="M9 15h2"/></svg>';
+
+function setup(
+  port: number,
+  running: boolean,
+  status: ApiKeyState["status"],
+): string {
+  if (!running) {
+    return `<p>This window is not serving port ${port}. If another window owns it, open the guide there.</p>
+      <div class="actions">${action(guideCommands.start, "Start server", "primary")}${action(guideCommands.open, "Check again")}</div>`;
+  }
+  if (status === "locked") {
+    return `<p>Unlock VS Code secret storage to check your Admin API Key.</p>
+      <div class="actions">${action(guideCommands.open, "Check again", "primary")}</div>`;
+  }
+  return `<p>Save the key somewhere you can access on your phone. You’ll need it to sign in.</p>
+    <div class="actions">${action(guideCommands.admin, "Set Admin API Key", "primary")}${action(guideCommands.open, "Check again")}</div>`;
+}
+
+function forward(port: number): string {
+  return `<p>Type <bdi>${port}</bdi> and press Enter. Keep visibility <strong>Private</strong> and protocol <strong>HTTP</strong>.</p>
+    <p class="hint" id="clipboard-notice">Save your key. After the prompt, Podium reads and may replace your clipboard for up to ${ADDRESS_LOOKUP_TIMEOUT_MS / 1000} seconds.</p>
+    <div class="actions">${action(guideCommands.forward, "Forward a Port", "primary", "clipboard-notice")}${action(guideCommands.manual, "Already forwarded?")}</div>`;
+}
+
+function getAddress(port: number, checking: boolean): string {
+  if (checking) {
+    return `<p class="checking" role="status"><span aria-hidden="true"></span>Looking for the forwarded address (up to ${ADDRESS_LOOKUP_TIMEOUT_MS / 1000} seconds)…</p>`;
+  }
+  return `<p>Wait for the address to appear in <strong>Ports</strong>.</p>
+    <div class="actions">${action(guideCommands.copy, "Copy Address and Show QR Code", "primary")}${action(guideCommands.qr, "Paste Forwarded Address")}</div>
+    <p class="hint">To skip copying, use the ${phone} phone icon or choose Show Podium QR Code from the menu for <bdi>${port}</bdi>.</p>
+    <p class="hint">${action(guideCommands.back, "Back to port forwarding")}</p>`;
+}
+
+function scan(port: number, url: string): string {
+  const qr = Buffer.from(renderSVG(url, { border: 4, ecc: "M" })).toString(
+    "base64",
+  );
+  return `<div class="scan">
+    <img alt="Scan to open Podium" src="data:image/svg+xml;base64,${qr}">
+    <div>
+      <p>In <strong>Ports</strong>, verify that <bdi>${port}</bdi> uses <strong>Private</strong> and <strong>HTTP</strong>. Check that the host below matches the forwarded address.</p>
+      <code>${url}</code>
+      <div class="address">Only the address is encoded. ${action(guideCommands.qr, "Change address")}</div>
+      <p>Scan with your phone camera. Sign in with the same GitHub account as VS Code, then enter your Admin API Key.</p>
+    </div>
+  </div>`;
 }
 
 export function phoneGuideHtml(
@@ -37,82 +105,123 @@ export function phoneGuideHtml(
   running: boolean,
   admin: ApiKeyState["status"],
   address?: string,
+  mode: "forward" | "checking" | "manual" = "forward",
 ): string {
   const ready = running && admin === "set";
   const url = ready ? address : undefined;
-  const step = !ready ? 1 : url ? 3 : 2;
-  const check = action(guideCommands.open, "Check again");
-  const paste = action(guideCommands.qr, "Paste address");
-  const setup = !running
-    ? `This window is not serving port ${port}. If another window owns it, open the guide there.<div class="actions">${action(guideCommands.start, "Start server", true)}${check}</div>`
-    : admin === "locked"
-      ? `Unlock VS Code secret storage to check your Admin API Key.<div class="actions">${check}</div>`
-      : admin === "unset"
-        ? `Set an Admin API Key and save it for your phone.<div class="actions">${action(guideCommands.admin, "Set Admin API Key", true)}${check}</div>`
-        : "Admin API Key set in VS Code.";
-
-  function item(number: number, heading: string, body: string): string {
-    const done = step > number;
-    return `<li class="${done ? "done" : ""}" ${step === number ? 'aria-current="step"' : ""}>
-      <span class="step">${done ? '<span class="sr">Complete</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg>' : number}</span>
-      <div><h2>${heading}</h2>${number <= step ? body : ""}</div></li>`;
+  const current = !ready ? 1 : url ? 4 : mode === "forward" ? 2 : 3;
+  function step(n: number, title: string, content = ""): string {
+    // Closing the native prompt, including cancellation, never proves a port was forwarded.
+    const done = n === 1 ? ready : !!url && n < 4;
+    const state = done ? "done" : current === n ? "active" : "later";
+    return `<li class="${state}"${current === n ? ' aria-current="step"' : ""}>
+      <span>${done ? '<span class="sr">Complete</span>' + checkmark : n}</span>
+      <div><h2>${title}</h2>${n === current ? content : ""}</div>
+    </li>`;
   }
-
-  const qr = url
-    ? Buffer.from(renderSVG(url, { border: 4, ecc: "M" })).toString("base64")
-    : undefined;
   return `<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Podium on Your Phone</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;background:var(--vscode-editor-background);color:var(--vscode-foreground);font:var(--vscode-font-size)/1.55 var(--vscode-font-family)}
-main{width:min(730px,100% - 48px);margin:clamp(28px,8vh,90px) auto}
-h1,h2{font-weight:600;color:var(--vscode-foreground)}
-h1{margin:10px 0 6px;font-size:clamp(24px,4vw,32px);letter-spacing:-.03em;line-height:1.25}
-h2{margin:0 0 3px;font-size:1.12em;line-height:27px}
-p{margin:0}.brand,small{color:var(--vscode-descriptionForeground)}.brand{font-weight:600;letter-spacing:.04em}
-section{display:flex;align-items:center;gap:24px;padding:26px;margin:24px 0 14px;border:1px solid var(--vscode-widget-border,var(--vscode-panel-border));border-radius:14px}
-ol{list-style:none;margin:0;padding:0;flex:1;min-width:0}
-li{display:flex;align-items:flex-start;position:relative;gap:13px;color:var(--vscode-descriptionForeground)}
-li+li{margin-top:25px}li:not(:last-child)::before{content:'';position:absolute;top:33px;bottom:-19px;left:13px;border-left:1px solid var(--vscode-panel-border)}
-.step{width:27px;height:27px;border-radius:50%;display:grid;place-items:center;flex:none;background:var(--vscode-badge-background);color:var(--vscode-badge-foreground);font-weight:600}
-[aria-current] .step,.actions a.primary,.actions a.primary:visited{background:var(--vscode-button-background);color:var(--vscode-button-foreground)}
-.done .step{color:var(--vscode-testing-iconPassed);background:color-mix(in srgb,currentColor 14%,transparent)}
-.actions{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:12px}
-.primary{padding:6px 12px;border-radius:5px;text-decoration:none}.actions a.primary:hover{background:var(--vscode-button-hoverBackground);color:var(--vscode-button-foreground)}
-a:focus-visible{outline:2px solid var(--vscode-focusBorder);outline-offset:3px}
-aside{display:grid;justify-items:center;text-align:center;gap:10px;width:min(225px,100%);color:var(--vscode-descriptionForeground)}
-img{display:block;background:white;border-radius:12px;padding:4px;width:min(204px,100%);height:auto}
-code{font:12px/1.45 var(--vscode-editor-font-family);word-break:break-all;user-select:all}
-svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-aside svg{width:42px;height:42px;stroke-width:1.4}.sr{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
-@media(max-width:660px){main{width:calc(100% - 28px)}section{flex-direction:column;align-items:stretch;padding:18px}aside{align-self:center}aside.empty{display:none}}
-</style></head>
+<style>${styles}</style></head>
 <body><main>
-<div class="brand">Agent Maestro</div>
-<h1>Open Podium on your phone</h1>
-<p>Follow sessions and reply while VS Code stays open.</p>
-<section aria-label="Phone setup"><ol>
-${item(1, "Protect Podium", setup)}
-${item(
-  2,
-  `Forward port ${port}`,
-  url
-    ? `Check that visibility is <strong>Private</strong> and protocol is <strong>HTTP</strong>. ${paste} if the address changes.`
-    : `Enter ${port} in VS Code. Keep visibility <strong>Private</strong> and protocol <strong>HTTP</strong>. If this port is already forwarded, reuse it. Click the phone icon on its row in Ports or paste its forwarded address.<div class="actions">${action(guideCommands.forward, "Forward a Port", true)}${paste}</div>`,
-)}
-${item(3, "Scan and sign in", "Check the address matches your Ports row. Scan with your phone camera, sign in with the same GitHub account as VS Code, then enter your Admin API Key.")}
-</ol>
-${
-  qr
-    ? `<aside><img alt="Scan to open Podium" src="data:image/svg+xml;base64,${qr}"><code>${url}</code><small>Only the address is in the QR code.</small></aside>`
-    : `<aside class="empty"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/></svg>Your QR code will appear here after setup.</aside>`
-}
-</section>
-<small>To disconnect this tunnel, go to Ports and select Stop Forwarding for port ${port}.</small>
+  <header>${mark}<div><h1>Podium on your phone</h1>
+    <p>Follow sessions and reply while VS Code stays open.</p></div>
+  </header>
+  <ol aria-label="Phone setup">
+    ${step(1, !running ? "Start Agent Maestro" : ready ? "Admin API Key set" : "Set up your Admin API Key", setup(port, running, admin))}
+    ${step(2, url ? `Address for port <bdi>${port}</bdi>` : `Forward port <bdi>${port}</bdi>`, forward(port))}
+    ${step(3, url ? "QR code ready" : "Get your QR code", getAddress(port, mode === "checking"))}
+    ${step(4, "Scan and sign in", url ? scan(port, url) : "")}
+  </ol>
+  <footer>To disconnect, choose <strong>Stop Forwarding</strong> for port <bdi>${port}</bdi> in Ports.</footer>
 </main></body></html>`;
 }
+
+const styles = `
+* { box-sizing: border-box }
+body {
+  --canvas: color-mix(in srgb, var(--vscode-editor-background) 22%, #16191f);
+  --ink: #edf3f8; --text: #c1ccd5; --muted: #a2b0bd;
+  --accent: #70dfc9; --on-accent: #082e2c;
+  --line: color-mix(in srgb, var(--ink) 16%, transparent);
+  --tint: color-mix(in srgb, var(--accent) 11%, transparent);
+  margin: 0; padding: 0; background: var(--canvas); color: var(--text);
+  font: max(13px, var(--vscode-font-size))/1.5 var(--vscode-font-family);
+}
+body.vscode-light {
+  --canvas: var(--vscode-editor-background); --ink: #182437; --text: #46586b; --muted: #53677a;
+  --accent: #006f68; --on-accent: white;
+}
+body.vscode-high-contrast, body.vscode-high-contrast-light {
+  --canvas: var(--vscode-editor-background); --ink: var(--vscode-foreground); --text: var(--ink); --muted: var(--ink);
+  --accent: var(--vscode-textLink-foreground); --on-accent: var(--canvas); --line: var(--ink);
+}
+main { width: min(640px, 100% - 56px); margin: clamp(32px, 10vh, 104px) auto 20px; overflow-wrap: anywhere }
+main:dir(rtl) { text-align: right }
+h1, h2, p, ol { margin: 0; padding: 0 }
+h1, h2, strong { color: var(--ink); font-weight: 600 }
+header { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 32px }
+header svg { width: 32px; height: 32px; margin-inline-start: -2px; flex: none; color: var(--accent) }
+header p { margin-top: 4px; color: var(--muted) }
+h1 { font-size: clamp(21px, 3vw, 26px); line-height: 1.25; letter-spacing: -.035em }
+h2 { font-size: 1.16em; line-height: 24px; letter-spacing: -.01em }
+h2, p, footer, .address { unicode-bidi: plaintext; text-align: match-parent }
+p { margin-top: 6px }
+bdi { font-variant-numeric: tabular-nums; user-select: all; color: inherit; font-weight: 600 }
+svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; vertical-align: -.2em }
+ol { list-style: none }
+li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 16px; position: relative; padding-bottom: 24px }
+li:not(:last-child)::before { content: ''; position: absolute; inset-inline-start: 11.5px; inset-block: 24px 0; border-inline-start: 1px solid var(--line) }
+li > span { display: grid; place-items: center; height: 24px; color: var(--text); border: 1px solid var(--line); border-radius: 50%; font-size: 12px; font-weight: 600 }
+li.done > span { color: var(--accent); background: var(--tint); border-color: transparent }
+li:not([aria-current]) h2, li:not([aria-current]) bdi { font-weight: 400; color: var(--muted) }
+li:not([aria-current]) h2 { font-size: 1.06em }
+li[aria-current] > span { color: var(--on-accent); background: var(--accent); border-color: transparent }
+.sr { position: absolute; clip-path: inset(50%); height: 1px; width: 1px; overflow: hidden }
+main a, main a:visited { color: var(--accent); font-weight: 500; text-underline-offset: 3px }
+main a:hover { text-decoration: underline }
+main a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+.actions, .address { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; color: var(--muted) }
+.actions { margin-top: 12px }
+main a.primary { padding: 6px 14px; border-radius: 6px; text-align: center; font-weight: 600; text-decoration: none; background: var(--accent); color: var(--on-accent) }
+main a.primary:hover { filter: brightness(1.08) }
+.actions a.link, .actions a.link:visited { color: var(--text); text-decoration: underline; text-decoration-color: var(--line) }
+.actions a.link:hover { text-decoration-color: currentColor }
+.hint, .address, footer { color: var(--muted); font-size: .94em }
+.hint { margin-top: 10px }
+.checking { display: flex; align-items: center; gap: 8px }
+.checking span { width: 14px; height: 14px; border: 2px solid var(--line); border-block-start-color: var(--accent); border-radius: 50%; flex: none }
+@media (prefers-reduced-motion: no-preference) {
+  .checking span { animation: spin .85s linear infinite }
+  @keyframes spin { to { transform: rotate(1turn) } }
+}
+footer strong { color: inherit }
+.scan { display: flex; align-items: center; gap: 22px; margin-top: 14px }
+.scan img { flex: none; width: 180px; max-width: 100%; height: auto; padding: 4px; background: white; border-radius: 9px }
+.scan > div { min-width: 0 }
+.scan p:first-child { margin: 0 }
+code { display: block; direction: ltr; unicode-bidi: isolate; text-align: match-parent; margin: 8px 0 5px; font: .94em/1.45 var(--vscode-editor-font-family); color: var(--ink); background: var(--tint); padding: 7px 9px; border-radius: 5px; overflow-wrap: anywhere; user-select: all }
+.address { justify-content: space-between; margin-bottom: 12px }
+footer { border-block-start: 1px solid var(--line); padding-top: 16px }
+@media(max-height: 540px) {
+  main { margin-block: 14px }
+  header { margin-bottom: 16px }
+  header p { display: none }
+  li { padding-bottom: 12px }
+  .actions, .hint, .scan { margin-top: 7px }
+  footer { padding-top: 10px }
+}
+@media(max-width: 600px) {
+  main { width: calc(100% - 32px); margin-top: 20px }
+  li { gap: 12px }
+  .scan { flex-direction: column; align-items: flex-start; gap: 12px }
+  .scan img { align-self: center }
+}
+@media(max-width: 420px) {
+  .actions { align-items: stretch; flex-direction: column }
+  .actions .link { align-self: start }
+}
+`;

@@ -289,12 +289,12 @@ AM checks the connection address, Host and forwarding information to identify di
 
 Select **Set up phone** in the server startup notification or run **Agent Maestro: Open Podium on Your Phone** in the local VS Code window serving AM. The guide opens only on request. Opening it leaves port visibility and sign-in unchanged.
 
-1. Set an Admin API Key if prompted. Save it before copying an address.
-2. Choose **Forward a Port** and enter the port shown in the guide (default `23333`). If the port is already forwarded, reuse that row. Keep visibility **Private** and the protocol **HTTP**. AM serves plain HTTP and the tunnel supplies HTTPS. A public tunnel lets anyone reach the login page.
-3. In **Ports**, click the phone icon on the AM row while the guide is open, or right-click the row and choose **Show Podium QR Code**. If the action is unavailable, copy that row's **Forwarded Address** and choose **Paste address** in the guide.
-4. Scan the code. For a private tunnel, sign in with the same GitHub account as VS Code, then enter the AM Admin API Key. The QR is generated locally and contains only the HTTPS Dev Tunnel address and `/podium`.
+1. **Set an Admin API Key** if prompted. Save it before forwarding the port. The guide uses the clipboard to retrieve the address.
+2. **Forward the port.** Choose **Forward a Port** and enter the port shown in the guide (default `23333`). Keep visibility **Private** and protocol **HTTP**. AM serves plain HTTP and the tunnel supplies HTTPS. A public tunnel lets anyone reach the login page. If the port is already listed in **Ports**, choose **Already forwarded?** to open the manual options directly.
+3. **Get your QR code.** After the VS Code prompt closes, the guide asks VS Code to copy the forwarded address every 500 ms for up to 10 seconds. This reads and can replace your clipboard. The check also runs if you dismissed the prompt. As soon as a new address matches the AM port, the guide stops checking and shows the QR code. Otherwise the guide shows **Copy Address and Show QR Code** and **Paste Forwarded Address** without opening another prompt. **Back to port forwarding** lets you retry even while a manual copy is pending.
+4. **Scan and sign in.** Check the address against the Ports panel and scan the code. For a private tunnel, sign in with the same GitHub account as VS Code, then enter the AM Admin API Key. The QR is generated locally and contains only the HTTPS Dev Tunnel address and `/podium`.
 
-If the address changes, select the port again. Closing the guide does not stop forwarding. Use **Stop Forwarding** in **Ports** to disconnect the tunnel. For LAN browser access, configure the exact origin described below.
+To keep your clipboard untouched, start forwarding directly in **Ports** instead of using the guide's button. With the guide open, hover over the port number and click its phone icon, or right-click the row and select **Show Podium QR Code**. If the address changes, select the port again. Closing the guide stops the address check and leaves forwarding in place. Use **Stop Forwarding** in **Ports** to disconnect the tunnel. For LAN browser access, configure the exact origin described below.
 
 ### Browser Origins
 
