@@ -173,7 +173,9 @@ Switch views without resetting search, machine or agent filters. Counts cover lo
 
 ### Start or fork a chat
 
-Choose **New chat** in the sidebar, then select a machine, agent and workspace. The toolbar offers model, reasoning effort and permission controls where supported. New sessions start with safe permission defaults. Elevated modes show an amber warning when editable and a warning icon when read-only.
+Choose **New chat** in the sidebar, then select a machine, agent and workspace. The AM host serving Podium remembers the last model and reasoning effort you chose for each agent in `~/.agent-maestro/podium.json`, alongside pinned sessions. New chats reuse compatible choices across browsers, ports and paired machines. With no saved choice, the agent supplies its default. Changing the model or effort in an existing session also updates the preference once the change succeeds.
+
+New chats start with safe permissions. Choosing a **High risk** mode lets the agent act without approval prompts when you send. Podium shows an amber warning in the toolbar and does not remember that choice for the next chat.
 
 With `agent-maestro.allowOutsideWorkspaceAccess` off by default, the folder picker stays within open VS Code workspaces. A new session can also use an exact eligible recent project directory. The setting restricts remote workspace changes through `POST /api/v1/workspace/updateWorkspaceFolders`. Claude Code needs the directory to be trusted in the active Claude profile (`.claude.json`) or open in a trusted VS Code workspace.
 
@@ -217,7 +219,7 @@ A pulsing amber dot means live updates are reconnecting. Repeated timeouts show 
 
 ### Install Podium and enable notifications
 
-On iOS or iPadOS 16.4+, choose **Share → Add to Home Screen** in Safari. Open the installed app and sign in there before enabling push. It has a separate cookie store. Remote enrollment requires the host's Admin API Key.
+On iOS or iPadOS 16.4+, open Podium in Safari and finish any private tunnel sign-in before choosing **Share → Add to Home Screen**. The page includes the Home Screen icon so saving it needs no separate icon request through the tunnel. Open the installed app and sign in there before enabling push. It has a separate cookie store. Remote enrollment requires the host's Admin API Key.
 
 - **Notifications.** Use the sidebar bell to enable Web Push for this device. **Approvals & questions** and **Session errors** are on by default. **Reply finished** is optional. Lock-screen text shows only the agent and event type. The host aggregates alerts from local and paired sessions even with all tabs closed. Without an enrolled device, push adds no background watchers. No separate push service account is needed.
 - **Updates.** A blue up-arrow on **Environment Doctor** means the host is serving a different Podium build, including after a rollback. Choose **Update** to reload the current page. This clears unsent drafts and local delivery status in this tab. The refresh icon in the header only reruns diagnostics for the selected machine.

@@ -18,6 +18,8 @@ import type {
   AgentInfo,
   CreateSessionInput,
   EndpointPublicView,
+  ModelChoice,
+  ModelPreferences,
   PodiumWorkspacesResponse,
   SessionConfig,
   SessionConfigOption,
@@ -34,8 +36,6 @@ import { WorkspacePicker } from "./WorkspacePicker";
 
 const STORAGE_LAST_AGENT_KEY = "podium.newChat.lastAgent";
 const STORAGE_LAST_CWD_KEY = "podium.newChat.lastCwd";
-const STORAGE_MODEL_BY_AGENT_KEY = "podium.newChat.modelByAgent";
-const STORAGE_EFFORT_BY_AGENT_KEY = "podium.newChat.effortByAgent";
 
 function scopedStorageKey(baseKey: string, endpointId: string): string {
   return endpointId === "local" ? baseKey : `${baseKey}.${endpointId}`;
@@ -51,12 +51,6 @@ export function purgeEndpointDraftStorage(endpointId: string): void {
     );
     window.localStorage.removeItem(
       scopedStorageKey(STORAGE_LAST_CWD_KEY, endpointId),
-    );
-    window.localStorage.removeItem(
-      scopedStorageKey(STORAGE_MODEL_BY_AGENT_KEY, endpointId),
-    );
-    window.localStorage.removeItem(
-      scopedStorageKey(STORAGE_EFFORT_BY_AGENT_KEY, endpointId),
     );
   } catch {
     // Ignore storage failures.
@@ -84,6 +78,8 @@ export interface NewChatPaneProps {
   workspacesLoading: boolean;
   configOptionsByAgent: Partial<Record<AgentId, SessionConfigOptions>>;
   configLoadingAgent: AgentId | null;
+  modelPreferences?: ModelPreferences | null;
+  onChooseModel?: (agentId: AgentId, choice: ModelChoice) => void;
   restoredDraft: RestoredDraftState | null;
   onRequestAgentConfig: (agentId: AgentId, endpointId?: string) => void;
   onCreateSession: (input: CreateSessionInput) => Promise<void>;
@@ -117,40 +113,6 @@ function writeStorageString(key: string, value: string): void {
   }
 }
 
-function readStorageRecord(key: string): Partial<Record<AgentId, string>> {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) {
-      return {};
-    }
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed === "object" && parsed !== null) {
-      return parsed as Partial<Record<AgentId, string>>;
-    }
-    return {};
-  } catch {
-    return {};
-  }
-}
-
-function writeStorageRecord(
-  key: string,
-  agentId: AgentId,
-  value: string | undefined,
-): void {
-  try {
-    const prev = readStorageRecord(key);
-    if (value) {
-      prev[agentId] = value;
-    } else {
-      delete prev[agentId];
-    }
-    window.localStorage.setItem(key, JSON.stringify(prev));
-  } catch {
-    // Ignore storage failures.
-  }
-}
-
 /**
  * Resolves a safe initial permission mode for Draft View: never pre-selects a
  * dangerous mode even if the agent catalog reported one as its current default.
@@ -178,6 +140,51 @@ export function resolveSafeDraftPermissionMode(
     (opt) => !formatPermissionModeDisplay(opt.value, permList).dangerous,
   );
   return firstSafe?.value ?? preferredSafe;
+}
+
+// An unchanged retry keeps its original payload. A recovered draft starts a new request.
+function configForNewDraft(
+  config: SessionConfig = {},
+  options?: SessionConfigOptions | null,
+): SessionConfig {
+  const mode = config.permissionMode;
+  return mode &&
+    formatPermissionModeDisplay(mode, options?.permissionModes).dangerous
+    ? { ...config, permissionMode: undefined }
+    : config;
+}
+
+function resolveModelChoice(
+  choice: ModelChoice,
+  options: SessionConfigOptions | null,
+  explicitEffort?: string,
+): ModelChoice {
+  // A slow or missing catalog must not turn an explicit choice into an implicit agent default.
+  if (
+    !options ||
+    (!options.models.length &&
+      !options.efforts.length &&
+      !options.current?.model)
+  ) {
+    return { model: choice.model, effort: explicitEffort ?? choice.effort };
+  }
+  const missing =
+    choice.model &&
+    options.models.length > 0 &&
+    !options.models.some((m) => m.value === choice.model);
+  const model = missing
+    ? options.current?.model
+    : (choice.model ?? options.current?.model);
+  const meta = options.models.find((m) => m.value === model);
+  const supported =
+    meta?.supportedEfforts ?? options.efforts.map((e) => e.value);
+  const preferred = explicitEffort ?? (missing ? undefined : choice.effort);
+  const current =
+    model === options.current?.model ? options.current?.effort : undefined;
+  const effort = [preferred, current, meta?.defaultEffort].find(
+    (e) => e && supported.includes(e),
+  );
+  return { model, effort };
 }
 
 function pickInitialAgent(
@@ -240,6 +247,8 @@ export function NewChatPane({
   workspacesLoading,
   configOptionsByAgent,
   configLoadingAgent,
+  modelPreferences,
+  onChooseModel,
   restoredDraft,
   onRequestAgentConfig,
   onCreateSession,
@@ -268,10 +277,9 @@ export function NewChatPane({
       : pickInitialCwd(workspaces, targetEndpointId),
   );
   const [text, setText] = useState<string>(() => restoredDraft?.text ?? "");
-  const [draftConfig, setDraftConfig] = useState<SessionConfig>(
-    () => restoredDraft?.config ?? {},
+  const [draftConfig, setDraftConfig] = useState<SessionConfig>(() =>
+    configForNewDraft(restoredDraft?.config, configOptionsByAgent[agentId]),
   );
-  const [dangerousConfirmed, setDangerousConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(
     () => restoredDraft?.error ?? null,
@@ -284,9 +292,6 @@ export function NewChatPane({
   const pendingSubmissionRef = useRef<CreateSessionInput | null>(null);
   const userTouchedCwdRef = useRef(Boolean(restoredDraft?.cwd));
   const userTouchedAgentRef = useRef(Boolean(restoredDraft?.agentId));
-  const userTouchedPermRef = useRef(
-    Boolean(restoredDraft?.config?.permissionMode),
-  );
   const restoredIdRef = useRef<number | null>(restoredDraft?.id ?? null);
   const prevTargetEndpointRef = useRef<string>(targetEndpointId);
   const unavailableTarget = useRef<string | null>(null);
@@ -299,8 +304,7 @@ export function NewChatPane({
     };
   }, []);
 
-  // Reset cwd, draft config, idempotency token, and dangerous confirmation
-  // whenever the user switches Target Machine so paths & modes never cross OSes.
+  // Paths, permissions and retry IDs belong to the selected machine.
   useEffect(() => {
     if (prevTargetEndpointRef.current === targetEndpointId) {
       return;
@@ -308,11 +312,9 @@ export function NewChatPane({
     prevTargetEndpointRef.current = targetEndpointId;
     userTouchedCwdRef.current = false;
     userTouchedAgentRef.current = false;
-    userTouchedPermRef.current = false;
     pendingSubmissionRef.current = null;
     setCwd("");
     setDraftConfig({});
-    setDangerousConfirmed(false);
     setOpenMenu(null);
     setSubmitError(null);
     setIdempotencyConflict(false);
@@ -342,19 +344,21 @@ export function NewChatPane({
     restoredIdRef.current = restoredDraft.id;
     userTouchedAgentRef.current = true;
     userTouchedCwdRef.current = true;
-    userTouchedPermRef.current = Boolean(restoredDraft.config?.permissionMode);
+    const config = configForNewDraft(
+      restoredDraft.config,
+      configOptionsByAgent[restoredDraft.agentId],
+    );
     setAgentId(restoredDraft.agentId);
     setCwd(restoredDraft.cwd);
     setText(restoredDraft.text);
-    setDraftConfig(restoredDraft.config ?? {});
-    setDangerousConfirmed(false);
+    setDraftConfig(config);
     setSubmitError(restoredDraft.error ?? null);
     setIdempotencyConflict(false);
     pendingSubmissionRef.current = null;
     window.requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
-  }, [restoredDraft]);
+  }, [restoredDraft, configOptionsByAgent]);
 
   // Focus prompt input on mount.
   useEffect(() => {
@@ -363,7 +367,7 @@ export function NewChatPane({
 
   // Keep selected agent valid if `agents` finishes loading asynchronously.
   useEffect(() => {
-    if (userTouchedAgentRef.current) {
+    if (userTouchedAgentRef.current || pendingSubmissionRef.current) {
       return;
     }
     const currentAgentInfo = agents.find((a) => a.id === agentId);
@@ -406,81 +410,11 @@ export function NewChatPane({
 
   const options = configOptionsByAgent[agentId] ?? null;
 
-  // Initialize model / effort / sanitized safe permissionMode when agent or options change.
-  useEffect(() => {
-    const savedModels = readStorageRecord(
-      scopedStorageKey(STORAGE_MODEL_BY_AGENT_KEY, targetEndpointId),
-    );
-    const savedEfforts = readStorageRecord(
-      scopedStorageKey(STORAGE_EFFORT_BY_AGENT_KEY, targetEndpointId),
-    );
-    setDraftConfig((prev) => {
-      const next: SessionConfig = { ...prev };
-
-      // Model: prefer explicit user choice, then saved localStorage model (if present), else catalog current.
-      if (!next.model) {
-        const savedModel = savedModels[agentId];
-        if (savedModel && options?.models.some((m) => m.value === savedModel)) {
-          next.model = savedModel;
-        } else if (options?.current?.model) {
-          next.model = options.current.model;
-        }
-      }
-
-      // Reconcile effort against selected model's supportedEfforts.
-      const selectedModelMeta = next.model
-        ? options?.models.find((m) => m.value === next.model)
-        : undefined;
-      if (selectedModelMeta?.supportedEfforts !== undefined) {
-        const supported = selectedModelMeta.supportedEfforts;
-        if (supported.length === 0) {
-          delete next.effort;
-        } else if (!next.effort || !supported.includes(next.effort)) {
-          const savedEffort = savedEfforts[agentId];
-          if (savedEffort && supported.includes(savedEffort)) {
-            next.effort = savedEffort;
-          } else if (
-            selectedModelMeta.defaultEffort &&
-            supported.includes(selectedModelMeta.defaultEffort)
-          ) {
-            next.effort = selectedModelMeta.defaultEffort;
-          } else {
-            delete next.effort;
-          }
-        }
-      } else if (!next.effort) {
-        const savedEffort = savedEfforts[agentId];
-        if (
-          savedEffort &&
-          options?.efforts.some((e) => e.value === savedEffort)
-        ) {
-          next.effort = savedEffort;
-        } else if (options?.current?.effort) {
-          next.effort = options.current.effort;
-        }
-      }
-
-      // Permission mode: wait for catalog options to arrive before locking an
-      // untouched draft mode so a configured safe default (e.g. Codex `read-only`)
-      // is honored instead of being overwritten by a premature fallback. When an
-      // expired catalog is cleared during refresh (`options === null`), clear any
-      // previously hydrated default so a cold submit omits `permissionMode`.
-      if (!userTouchedPermRef.current) {
-        if (options) {
-          const safeMode = resolveSafeDraftPermissionMode(agentId, options);
-          if (safeMode) {
-            next.permissionMode = safeMode;
-          } else {
-            delete next.permissionMode;
-          }
-        } else {
-          delete next.permissionMode;
-        }
-      }
-
-      return next;
-    });
-  }, [agentId, options, targetEndpointId]);
+  const { model, effort } = resolveModelChoice(
+    draftConfig.model ? draftConfig : (modelPreferences?.[agentId] ?? {}),
+    options,
+    draftConfig.effort,
+  );
 
   // Dismiss open config popovers on outside click.
   useEffect(() => {
@@ -510,14 +444,14 @@ export function NewChatPane({
 
   const modelOptions: SessionConfigOption[] = useMemo(() => {
     const base = options?.models ?? [];
-    if (draftConfig.model && !base.some((m) => m.value === draftConfig.model)) {
-      return [{ value: draftConfig.model, label: draftConfig.model }, ...base];
+    if (model && !base.some((m) => m.value === model)) {
+      return [{ value: model, label: model }, ...base];
     }
     return base;
-  }, [options, draftConfig.model]);
+  }, [options, model]);
 
-  const selectedModelMeta = draftConfig.model
-    ? modelOptions.find((m) => m.value === draftConfig.model)
+  const selectedModelMeta = model
+    ? modelOptions.find((m) => m.value === model)
     : undefined;
 
   const effortOptions: SessionConfigOption[] = useMemo(() => {
@@ -556,12 +490,6 @@ export function NewChatPane({
   const permMeta = effectivePermissionMode
     ? formatPermissionModeDisplay(effectivePermissionMode, permOptions)
     : undefined;
-  const isDangerousMode = Boolean(permMeta?.dangerous);
-
-  // Reset confirmation whenever permission mode changes.
-  useEffect(() => {
-    setDangerousConfirmed(false);
-  }, [effectivePermissionMode, agentId]);
 
   const noEligibleWorkspaces =
     workspaces !== null &&
@@ -579,7 +507,6 @@ export function NewChatPane({
       return;
     }
     userTouchedAgentRef.current = true;
-    userTouchedPermRef.current = false;
     setAgentId(nextAgent);
     setDraftConfig({});
     setOpenMenu(null);
@@ -606,97 +533,48 @@ export function NewChatPane({
     );
   };
 
-  const handleSelectModel = (nextModel: string) => {
-    writeStorageRecord(
-      scopedStorageKey(STORAGE_MODEL_BY_AGENT_KEY, targetEndpointId),
-      agentId,
-      nextModel,
-    );
-    if (nextModel === draftConfig.model) {
-      return;
+  const selectModelChoice = (change: ModelChoice) => {
+    userTouchedAgentRef.current = true;
+    const next = resolveModelChoice({ model, effort, ...change }, options);
+    onChooseModel?.(agentId, change.model ? next : change);
+    // The refreshed catalog can already display a different model from the failed request.
+    const pending = pendingSubmissionRef.current;
+    const previous = pending ? pending.config : { model, effort };
+    if (next.model !== previous?.model || next.effort !== previous?.effort) {
+      resetIdempotencyIfDraftChanged();
+      setSubmitError(null);
     }
-    resetIdempotencyIfDraftChanged();
-    setSubmitError(null);
-    const modelMeta = modelOptions.find((m) => m.value === nextModel);
-    setDraftConfig((prev) => {
-      const next: SessionConfig = { ...prev, model: nextModel };
-      if (modelMeta?.supportedEfforts !== undefined) {
-        if (modelMeta.supportedEfforts.length === 0) {
-          delete next.effort;
-        } else if (
-          !next.effort ||
-          !modelMeta.supportedEfforts.includes(next.effort)
-        ) {
-          if (
-            modelMeta.defaultEffort &&
-            modelMeta.supportedEfforts.includes(modelMeta.defaultEffort)
-          ) {
-            next.effort = modelMeta.defaultEffort;
-          } else {
-            delete next.effort;
-          }
-        }
-      }
-      return next;
-    });
-  };
-
-  const handleSelectEffort = (nextEffort: string) => {
-    writeStorageRecord(
-      scopedStorageKey(STORAGE_EFFORT_BY_AGENT_KEY, targetEndpointId),
-      agentId,
-      nextEffort,
-    );
-    if (nextEffort === draftConfig.effort) {
-      return;
-    }
-    resetIdempotencyIfDraftChanged();
-    setSubmitError(null);
-    setDraftConfig((prev) => ({ ...prev, effort: nextEffort }));
+    // An effort-only edit must leave the model free to hydrate from a slow preference read.
+    setDraftConfig((prev) => ({ ...prev, ...(change.model ? next : change) }));
   };
 
   const handleSelectPermissionMode = (nextMode: string) => {
-    userTouchedPermRef.current = true;
-    if (nextMode === effectivePermissionMode) {
-      if (draftConfig.permissionMode !== nextMode) {
-        setDraftConfig((prev) => ({ ...prev, permissionMode: nextMode }));
-      }
-      return;
+    userTouchedAgentRef.current = true;
+    const pending = pendingSubmissionRef.current;
+    if (
+      nextMode !==
+      (pending ? pending.config?.permissionMode : effectivePermissionMode)
+    ) {
+      resetIdempotencyIfDraftChanged();
+      setSubmitError(null);
     }
-    resetIdempotencyIfDraftChanged();
-    setSubmitError(null);
-    // Never persist dangerous permission modes to localStorage.
     setDraftConfig((prev) => ({ ...prev, permissionMode: nextMode }));
   };
 
   const canSend =
+    modelPreferences !== null &&
     !targetUnavailable &&
     !submitting &&
     agentCanCreate &&
     !noEligibleWorkspaces &&
     cwd.trim().length > 0 &&
-    text.trim().length > 0 &&
-    (!isDangerousMode || dangerousConfirmed);
+    text.trim().length > 0;
 
   const buildPayloadConfig = (): SessionConfig | undefined => {
     const out: SessionConfig = {};
-    if (draftConfig.model) {
-      out.model = draftConfig.model;
-    }
-    if (
-      draftConfig.effort &&
-      effortOptions.some((opt) => opt.value === draftConfig.effort)
-    ) {
-      out.effort = draftConfig.effort;
-    }
-    if (draftConfig.permissionMode && (userTouchedPermRef.current || options)) {
-      out.permissionMode = draftConfig.permissionMode;
-    } else if (options && effectivePermissionMode) {
-      out.permissionMode = effectivePermissionMode;
-    }
-    // When `options` has not loaded yet and the user did not manually choose a
-    // permission mode, omit `permissionMode` so the backend resolves the safe
-    // config default (e.g. Codex `config.toml` `"read-only"`).
+    if (model) out.model = model;
+    if (effort) out.effort = effort;
+    if (effectivePermissionMode) out.permissionMode = effectivePermissionMode;
     return Object.keys(out).length > 0 ? out : undefined;
   };
 
@@ -755,7 +633,8 @@ export function NewChatPane({
     }
   };
 
-  const isConfigLoading = configLoadingAgent === agentId && !options;
+  const isConfigLoading =
+    modelPreferences === null || (configLoadingAgent === agentId && !options);
 
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
@@ -956,6 +835,11 @@ export function NewChatPane({
                       type="button"
                       onClick={() => {
                         resetIdempotencyIfDraftChanged();
+                        if (permMeta?.dangerous) {
+                          setDraftConfig(
+                            configForNewDraft(draftConfig, options),
+                          );
+                        }
                         setSubmitError(null);
                       }}
                       className="rounded-md border border-red-300/90 bg-white px-2 py-0.5 text-[11px] font-medium text-red-700 transition hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/50"
@@ -964,33 +848,6 @@ export function NewChatPane({
                     </button>
                   </div>
                 )}
-              </div>
-            </div>
-          )}
-
-          {isDangerousMode && (
-            <div
-              role="alert"
-              className="mb-2 rounded-xl border border-red-200 bg-red-50/90 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-200"
-            >
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" />
-                <div className="min-w-0 flex-1">
-                  <p className="font-medium">
-                    {permMeta?.label} allows actions without approval prompts.
-                  </p>
-                  <label className="mt-1.5 flex cursor-pointer items-center gap-2 text-[11.5px]">
-                    <input
-                      type="checkbox"
-                      checked={dangerousConfirmed}
-                      onChange={(e) => setDangerousConfirmed(e.target.checked)}
-                      className="h-3.5 w-3.5 rounded border-red-300"
-                    />
-                    <span>
-                      I understand this allows actions without approval
-                    </span>
-                  </label>
-                </div>
               </div>
             </div>
           )}
@@ -1045,13 +902,13 @@ export function NewChatPane({
             <ConfigMenu
               fieldLabel="Model"
               placeholder="Default"
-              value={draftConfig.model}
-              displayLabel={selectedModelMeta?.label ?? draftConfig.model}
+              value={model}
+              displayLabel={selectedModelMeta?.label ?? model}
               title={
                 selectedModelMeta?.description
                   ? `${selectedModelMeta.label} — ${selectedModelMeta.description}`
-                  : draftConfig.model
-                    ? `Model: ${draftConfig.model}`
+                  : model
+                    ? `Model: ${model}`
                     : "Model (Default)"
               }
               icon={<Cpu className="h-3 w-3" />}
@@ -1067,21 +924,17 @@ export function NewChatPane({
               busyAny={submitting}
               align="left"
               onOpenChange={(next) => setOpenMenu(next ? "model" : null)}
-              onSelect={handleSelectModel}
+              onSelect={(nextModel) => selectModelChoice({ model: nextModel })}
             />
 
             <ConfigMenu
               fieldLabel="Reasoning effort"
               placeholder="Auto"
-              value={draftConfig.effort}
-              displayLabel={
-                draftConfig.effort
-                  ? formatEffortDisplay(draftConfig.effort)
-                  : undefined
-              }
+              value={effort}
+              displayLabel={effort ? formatEffortDisplay(effort) : undefined}
               title={
-                draftConfig.effort
-                  ? `Reasoning effort: ${formatEffortDisplay(draftConfig.effort)}`
+                effort
+                  ? `Reasoning effort: ${formatEffortDisplay(effort)}`
                   : "Reasoning effort"
               }
               icon={<Gauge className="h-3 w-3" />}
@@ -1098,7 +951,9 @@ export function NewChatPane({
               align="left"
               compactMenu
               onOpenChange={(next) => setOpenMenu(next ? "effort" : null)}
-              onSelect={handleSelectEffort}
+              onSelect={(nextEffort) =>
+                selectModelChoice({ effort: nextEffort })
+              }
             />
 
             <ConfigMenu
@@ -1130,7 +985,7 @@ export function NewChatPane({
               open={openMenu === "permissionMode"}
               saving={false}
               busyAny={submitting}
-              dangerous={isDangerousMode}
+              dangerous={Boolean(permMeta?.dangerous)}
               align="right"
               separateDangerous
               onOpenChange={(next) =>

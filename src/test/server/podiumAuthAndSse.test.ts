@@ -708,6 +708,33 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     );
   });
 
+  test("the built Podium page includes its Apple touch icon without a second request", async () => {
+    const extension = vscode.extensions.getExtension("Joouis.agent-maestro");
+    assert.ok(extension);
+    const { app } = createServer(
+      path.join(extension.extensionPath, "dist/web"),
+    );
+    const page = await app.request("/podium");
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    const links = html.match(/<link\b[^>]*rel="apple-touch-icon"[^>]*>/g);
+    assert.equal(links?.length, 1);
+    const link = links![0];
+    assert.match(link, /sizes="180x180"/);
+    const png = /href="data:image\/png;base64,([\w+/=]+)"/.exec(link);
+    assert.ok(
+      png,
+      "Home Screen installation must not require a tunnel cookie to fetch the icon",
+    );
+    const expected = await fs.readFile(
+      path.join(
+        extension.extensionPath,
+        "web/public/icons/apple-touch-icon.png",
+      ),
+    );
+    assert.deepStrictEqual(Buffer.from(png[1], "base64"), expected);
+  });
+
   test("static routes redirect / to /podium, serve SPA fallback and assets", async () => {
     const { app } = createServer(webDir);
 

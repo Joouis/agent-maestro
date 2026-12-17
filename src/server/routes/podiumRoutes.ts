@@ -91,7 +91,13 @@ import {
   UpsertPushSubscriptionRequestSchema,
   VapidKeyResponseSchema,
 } from "../schemas/podium";
-import { PinError, SessionPins, pinSchema } from "../utils/sessionPins";
+import {
+  PodiumPreferences,
+  PreferenceError,
+  modelPreferenceSchema,
+  modelPreferencesSchema,
+  pinSchema,
+} from "../utils/podiumPreferences";
 import { sessionProjects } from "../utils/sessionProjects";
 import { transcriptWindow } from "../utils/transcriptWindow";
 
@@ -580,6 +586,41 @@ const createSessionRoute = createRoute({
         },
       },
       description: "New session created and turn 1 submitted",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const getModelPreferencesRoute = createRoute({
+  method: "get",
+  path: "/podium/model-preferences",
+  tags: ["Podium"],
+  summary: "Read the primary host's model and effort preferences",
+  responses: {
+    200: {
+      description: "Saved choices by agent",
+      content: { "application/json": { schema: modelPreferencesSchema } },
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+const setModelPreferenceRoute = createRoute({
+  method: "patch",
+  path: "/podium/model-preferences/{agentId}",
+  tags: ["Podium"],
+  summary:
+    "Set a model and its compatible effort, or update only the effort on the primary",
+  request: {
+    params: z.object({ agentId: AgentIdSchema }),
+    body: {
+      required: true,
+      content: { "application/json": { schema: modelPreferenceSchema } },
+    },
+  },
+  responses: {
+    200: {
+      description: "Saved choice",
+      content: { "application/json": { schema: modelPreferenceSchema } },
     },
     ...FEDERATION_ERROR_RESPONSES,
   },
@@ -1522,7 +1563,7 @@ export function registerPodiumRoutes(
   };
   const platform = options.platform ?? process.platform;
   const getHomedir = options.getHomedir ?? os.homedir;
-  const pins = new SessionPins(getHomedir());
+  const preferences = new PodiumPreferences(getHomedir());
   const getWorkspaceFolders = options.getWorkspaceFolders ?? (() => []);
   const getAllowOutsideWorkspaceAccess =
     options.getAllowOutsideWorkspaceAccess ?? (() => false);
@@ -2275,11 +2316,43 @@ export function registerPodiumRoutes(
     }
   });
 
-  const pinError = (error: unknown) => ({
+  const preferenceError = (error: unknown) => ({
     message:
-      error instanceof PinError
+      error instanceof PreferenceError
         ? error.message
-        : "Could not access pinned sessions. Check the host and try again.",
+        : "Could not access Podium preferences. Check the host and try again.",
+  });
+  app.openapi(getModelPreferencesRoute, async (c) => {
+    if (isPeerScopedRequest(c)) {
+      return c.json(
+        { message: "Preferences belong to the primary host." },
+        400,
+      );
+    }
+    c.header("Cache-Control", "no-store");
+    try {
+      return c.json(await preferences.getModelPreferences(), 200);
+    } catch (err) {
+      return c.json(preferenceError(err), 500);
+    }
+  });
+  app.openapi(setModelPreferenceRoute, async (c) => {
+    if (isPeerScopedRequest(c)) {
+      return c.json(
+        { message: "Preferences belong to the primary host." },
+        400,
+      );
+    }
+    const choice = c.req.valid("json");
+    try {
+      const saved = await preferences.setModelPreference(
+        c.req.valid("param").agentId,
+        choice,
+      );
+      return c.json(saved, 200);
+    } catch (err) {
+      return c.json(preferenceError(err), 500);
+    }
   });
   app.openapi(getPinsRoute, async (c) => {
     if (isPeerScopedRequest(c)) {
@@ -2287,9 +2360,9 @@ export function registerPodiumRoutes(
     }
     c.header("Cache-Control", "no-store");
     try {
-      return c.json(await pins.list(), 200);
+      return c.json(await preferences.listPins(), 200);
     } catch (err) {
-      return c.json(pinError(err), 500);
+      return c.json(preferenceError(err), 500);
     }
   });
   app.openapi(setPinRoute, async (c) => {
@@ -2341,10 +2414,10 @@ export function registerPodiumRoutes(
           }
         }
       }
-      return c.json(await pins.set(pin, pinned), 200);
+      return c.json(await preferences.setPin(pin, pinned), 200);
     } catch (err) {
-      if (err instanceof PinError) {
-        return c.json(pinError(err), 400);
+      if (err instanceof PreferenceError) {
+        return c.json(preferenceError(err), 400);
       }
       const result = toControlErrorResponse(
         err,
@@ -2925,7 +2998,7 @@ export function registerPodiumRoutes(
         keepAliveTimer.unref();
 
         if (!peerScoped) {
-          unsubscribePins = pins.subscribe(() =>
+          unsubscribePins = preferences.onPinsChanged(() =>
             enqueue(formatSseFrame("pins_changed", {})),
           );
         }

@@ -101,7 +101,7 @@ export function LoginScreen({
               )}
             </p>
             <button
-              className="mt-3 min-h-10 rounded-lg bg-amber-900 px-4 text-sm font-medium text-white hover:bg-amber-800 dark:bg-amber-200 dark:text-amber-950"
+              className="mx-auto mt-3 block min-h-10 rounded-lg bg-amber-900 px-4 text-sm font-medium text-white hover:bg-amber-800 dark:bg-amber-200 dark:text-amber-950"
               type="button"
               onClick={onCheckAccess}
             >

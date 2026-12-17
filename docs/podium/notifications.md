@@ -78,7 +78,7 @@ A background subscription and an inbound peer connection do not count as interac
 
 An installed Podium window can stay in memory across an extension update. Returning from the background can bring the same JavaScript back to the foreground. The service worker handles notifications and subscription synchronization. It does not serve a cached application shell.
 
-The SVG favicon keeps a dark wand in both browser color schemes. The in-page logo follows the Podium theme. Home Screen PNG icons have their own background and artwork.
+The SVG favicon keeps a dark wand in both browser color schemes. The in-page logo follows the Podium theme. Vite embeds the 180 × 180 Apple touch PNG in the page so the Home Screen installer can read it without another request through a private tunnel. The manifest and notification icons still use the PNG files under `/podium/icons/`.
 
 [Static routes](../../src/server/routes/staticRoutes.ts) use revalidation for the entry page, manifest, worker and other stable filenames. Content-hashed assets can be cached immutably. [Vite](../../web/vite.config.ts) supplies a build identifier so two builds with the same extension version can be distinguished.
 

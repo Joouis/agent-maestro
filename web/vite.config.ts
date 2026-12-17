@@ -1,6 +1,7 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 
 const proxyTarget =
@@ -8,6 +9,15 @@ const proxyTarget =
 
 export default defineConfig({
   base: "/podium/",
+  // The iOS Home Screen installer may fetch icons without the private tunnel's login cookie.
+  define: {
+    "import.meta.env.PODIUM_TOUCH_ICON": JSON.stringify(
+      readFileSync(
+        new URL("./public/icons/apple-touch-icon.png", import.meta.url),
+        "base64",
+      ),
+    ),
+  },
   plugins: [
     react(),
     tailwindcss(),

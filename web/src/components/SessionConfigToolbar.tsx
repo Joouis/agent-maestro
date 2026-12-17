@@ -75,7 +75,7 @@ export function formatPermissionModeDisplay(
   if (matched) {
     return {
       label: matched.label,
-      dangerous: Boolean(matched.dangerous),
+      dangerous: matched.dangerous ?? fallback.dangerous,
       description: matched.description ?? fallback.description,
     };
   }

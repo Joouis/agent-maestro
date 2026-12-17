@@ -35,6 +35,9 @@ export interface SessionConfig {
   permissionMode?: string;
 }
 
+export type ModelChoice = Pick<SessionConfig, "model" | "effort">;
+export type ModelPreferences = Partial<Record<AgentId, ModelChoice>>;
+
 export interface SessionConfigOptions {
   models: SessionConfigOption[];
   efforts: SessionConfigOption[];

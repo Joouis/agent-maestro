@@ -4,14 +4,15 @@ The [user guide](../../README.md#podium-remote-companion-ui) describes gestures 
 
 ## Where state lives
 
-| State                                               | Owner and lifetime                                                                           | Identity                                                             |
-| --------------------------------------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| Transcript, title and working directory             | Native client on the machine running the session                                             | Agent and native session ID                                          |
-| Ordered pins                                        | [Primary AM preferences](../../src/server/utils/sessionPins.ts) across browsers and restarts | Agent-qualified session ID, plus stable peer node ID for remote pins |
-| Endpoint registration                               | [Primary AM](endpoints.md)                                                                   | Saved endpoint and paired node                                       |
-| Recent visits, unread results and reading positions | This browser tab                                                                             | Full session identity within the current host and endpoint set       |
-| Reply draft, submission and delivery warning        | This tab while the destination remains valid                                                 | Primary identity, session, verified destination and draft revision   |
-| New Chat                                            | [Draft pane](../../web/src/components/NewChatPane.tsx) until creation or dismissal           | Target machine, agent, folder, configuration and request ID          |
+| State                                               | Owner and lifetime                                                                                 | Identity                                                             |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Transcript, title and working directory             | Native client on the machine running the session                                                   | Agent and native session ID                                          |
+| Ordered pins                                        | [Primary AM preferences](../../src/server/utils/podiumPreferences.ts) across browsers and restarts | Agent-qualified session ID, plus stable peer node ID for remote pins |
+| New Chat model and reasoning effort                 | [Primary AM preferences](../../src/server/utils/podiumPreferences.ts) across browsers and restarts | Agent ID                                                             |
+| Endpoint registration                               | [Primary AM](endpoints.md)                                                                         | Saved endpoint and paired node                                       |
+| Recent visits, unread results and reading positions | This browser tab                                                                                   | Full session identity within the current host and endpoint set       |
+| Reply draft, submission and delivery warning        | This tab while the destination remains valid                                                       | Primary identity, session, verified destination and draft revision   |
+| New Chat                                            | [Draft pane](../../web/src/components/NewChatPane.tsx) until creation or dismissal                 | Target machine, agent, folder, configuration and request ID          |
 
 A list refresh can omit an open session. Keep the conversation and unsent text through a partial response, temporary disconnect or delayed detail request. Retire state on confirmed deletion, endpoint replacement, sign-out or a change of primary identity. A reload loses in-memory state. [Updating an installed app](notifications.md#updates-and-caching) explains the reload warning.
 
@@ -29,7 +30,7 @@ The [view logic](../../web/src/components/sessionViews.ts) marks an initially id
 
 ### Pins and recent visits
 
-[Pin updates](../../web/src/components/useSessionPins.ts) go to `/api/v1/podium/pins` on the primary. That host serializes changes to `~/.agent-maestro/podium.json`, deduplicates entries and atomically replaces the file. A missing file means empty preferences. An invalid or unsupported file must survive for recovery. The store accepts up to 50 pins and bounds the file at 64 KiB.
+[Pin updates](../../web/src/components/useSessionPins.ts) go to `/api/v1/podium/pins` on the primary. The primary serializes changes to `~/.agent-maestro/podium.json` with a shared file lock, deduplicates pins and atomically replaces the file. Unknown model entries stay on disk and do not prevent access to pins. A missing file means empty preferences. An invalid or unsupported file must survive for recovery. The store accepts up to 50 pins and bounds the file at 64 KiB.
 
 Local pins omit `nodeId`. A remote pin keeps the verified peer node ID and its original agent-qualified ID. Never persist a browser endpoint prefix as a portable reference. When moving the file, pair the corresponding remote hosts again. An unresolved pin stays on disk until matched or explicitly removed. A similarly named host cannot claim it.
 

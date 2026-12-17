@@ -115,6 +115,25 @@
   }
 }
 
+@media (pointer: coarse) and (display-mode: browser) {
+  /* Keep the page anchored when Safari moves its toolbars. Nested panes own scrolling. */
+  body {
+    position: fixed;
+    inset: 0;
+    height: auto;
+    overflow: clip;
+  }
+
+  /* Small form controls can leave the visual viewport zoomed after editing. */
+  :where(
+    input:not([type="checkbox"], [type="radio"]),
+    textarea,
+    select
+  ):enabled {
+    font-size: max(1rem, 16px);
+  }
+}
+
 @keyframes podium-popover-in {
   from {
     opacity: 0;

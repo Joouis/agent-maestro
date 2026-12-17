@@ -74,6 +74,7 @@ import {
 } from "./components/sessionViews";
 import { useEarlierTurns } from "./components/useEarlierTurns";
 import { useExternalReply } from "./components/useExternalReply";
+import { useModelPreferences } from "./components/useModelPreferences";
 import { usePodiumUpdate } from "./components/usePodiumUpdate";
 import {
   readSelectedSessionFromUrl,
@@ -2830,6 +2831,16 @@ export function App() {
       : sessions;
   }, [sessions, pendingInteractions, selectedSessionId]);
 
+  const {
+    choices,
+    remember,
+    beginChoice,
+    error: preferenceError,
+    dismissError: dismissPreferenceError,
+  } = useModelPreferences(
+    isAuthorized && newChatView !== "closed",
+    localNode?.nodeId,
+  );
   const pins = useSessionPins(
     isAuthorized,
     localNode?.nodeId,
@@ -2866,9 +2877,20 @@ export function App() {
     async (sessionId: string, patch: UpdateSessionConfigInput) => {
       const startConfigVersion =
         sessionConfigVersionRef.current.get(sessionId) ?? 0;
+      const confirmChoice =
+        patch.model || patch.effort ? beginChoice() : undefined;
       inFlightConfigUpdatesRef.current.add(sessionId);
       try {
         const updated = await updateSessionConfig(sessionId, patch);
+        confirmChoice?.(
+          updated.agentId,
+          patch.model
+            ? {
+                model: patch.model,
+                effort: patch.effort ?? updated.config?.effort,
+              }
+            : { effort: patch.effort },
+        );
         if (
           (sessionConfigVersionRef.current.get(sessionId) ?? 0) ===
           startConfigVersion
@@ -2895,7 +2917,7 @@ export function App() {
         inFlightConfigUpdatesRef.current.delete(sessionId);
       }
     },
-    [handleControlError],
+    [handleControlError, beginChoice],
   );
 
   const handleInterruptTurn = useCallback(async () => {
@@ -3144,6 +3166,19 @@ export function App() {
 
   return (
     <div className="flex h-full flex-col">
+      {preferenceError && (
+        <div className="flex items-center justify-between gap-2 px-3 py-1 text-xs text-amber-700 dark:text-amber-300">
+          <p role="status">{preferenceError}</p>
+          <button
+            type="button"
+            aria-label="Dismiss preference warning"
+            className="shrink-0 rounded p-1"
+            onClick={dismissPreferenceError}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
       {showKeylessBanner && (
         <div className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-200">
           <div className="flex items-center gap-2">
@@ -3246,6 +3281,8 @@ export function App() {
               workspacesLoading={workspacesLoading}
               configOptionsByAgent={agentConfigOptions}
               configLoadingAgent={agentConfigLoading}
+              modelPreferences={choices}
+              onChooseModel={remember}
               restoredDraft={restoredDraft}
               onRequestAgentConfig={requestAgentConfigOptions}
               onCreateSession={handleCreateSession}

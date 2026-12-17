@@ -11,6 +11,8 @@ import type {
   ForkSessionInput,
   ForkSessionResult,
   InteractionReply,
+  ModelChoice,
+  ModelPreferences,
   NotificationPreferences,
   NotificationsConfigResponse,
   PodiumDirectoriesResponse,
@@ -186,6 +188,31 @@ export interface SessionPin {
   sessionId: string;
   nodeId?: string;
 }
+// A stalled preference request must not hold up the next draft indefinitely.
+const PREFERENCE_TIMEOUT_MS = 5000;
+
+export function fetchModelPreferences() {
+  return requestJson<ModelPreferences>("/api/v1/podium/model-preferences", {
+    signal: AbortSignal.timeout(PREFERENCE_TIMEOUT_MS),
+    cache: "no-store",
+  });
+}
+
+export function saveModelPreference(
+  agentId: AgentId,
+  { model, effort }: ModelChoice,
+) {
+  return requestJson<ModelChoice>(
+    `/api/v1/podium/model-preferences/${agentId}`,
+    {
+      method: "PATCH",
+      signal: AbortSignal.timeout(PREFERENCE_TIMEOUT_MS),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, effort }),
+    },
+  );
+}
+
 export function fetchPins(signal: AbortSignal) {
   return requestJson<SessionPin[]>("/api/v1/podium/pins", {
     signal,
