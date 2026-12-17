@@ -18,6 +18,15 @@ export interface ThinkingPart {
   metadata?: Readonly<Record<string, unknown>>;
 }
 
+export const thinkingPartText = (part: ThinkingPart): string =>
+  Array.isArray(part.value)
+    ? part.value
+        .filter((entry): entry is string => typeof entry === "string")
+        .join("")
+    : typeof part.value === "string"
+      ? part.value
+      : "";
+
 export function hasEncryptedThinking(
   part: ThinkingPart,
 ): part is ThinkingPart & {

@@ -30,7 +30,9 @@ import {
 } from "../../utils/languageModelRequestLifecycle";
 import {
   encryptedThinkingOptions,
+  hasEncryptedThinking,
   isThinkingPart,
+  thinkingPartText,
 } from "../../utils/languageModelThinking";
 import { extractOpenAIResponsesUsage } from "../../utils/openai";
 import {
@@ -567,6 +569,7 @@ export function registerOpenaiResponsesRoutes(
               // Defer closing an open message across thinking parts until the
               // next output arrives or the stream ends so `phase` is exact.
               let pendingThinkingBoundary = false;
+              let pendingChatCompletionsThought = "";
               const pendingReasoningItems: Array<
                 NonNullable<ReturnType<typeof thinkingToResponseReasoning>>
               > = [];
@@ -737,7 +740,25 @@ export function registerOpenaiResponsesRoutes(
                   if (currentMessageId) {
                     pendingThinkingBoundary = true;
                   }
-                  const item = thinkingToResponseReasoning(chunk);
+                  if (!hasEncryptedThinking(chunk)) {
+                    if (
+                      chunk.metadata?.vscode_thinking_origin_api ===
+                      "chatCompletions"
+                    ) {
+                      pendingChatCompletionsThought += thinkingPartText(chunk);
+                    }
+                    continue;
+                  }
+                  const item = thinkingToResponseReasoning(
+                    chunk,
+                    pendingChatCompletionsThought,
+                  );
+                  if (
+                    chunk.metadata.vscode_thinking_origin_api ===
+                    "chatCompletions"
+                  ) {
+                    pendingChatCompletionsThought = "";
+                  }
                   if (
                     !item ||
                     !reasoning.accept(item.id, item.encrypted_content)

@@ -622,6 +622,16 @@ suite("Normalized history through official SDKs", () => {
           if (callCount === 1) {
             return {
               stream: (async function* () {
+                yield new runtime.Thinking("First check ", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+                yield new runtime.Thinking("lookup status.", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+                yield new runtime.Thinking("", "", {
+                  vscode_reasoning_done: true,
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
                 yield new vscode.LanguageModelTextPart("Checking files first.");
                 yield new runtime.Thinking("", "gem-sig-1", {
                   encrypted_content: "opaque-gemini-thought-sig",
@@ -637,6 +647,9 @@ suite("Normalized history through official SDKs", () => {
           }
           return {
             stream: (async function* () {
+              yield new runtime.Thinking("Status is clean.", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              });
               yield new vscode.LanguageModelTextPart("All systems healthy.");
               yield new runtime.Thinking("", "gem-sig-2", {
                 encrypted_content: "opaque-gemini-final-sig",
@@ -669,6 +682,7 @@ suite("Normalized history through official SDKs", () => {
       });
       let firstOutput: OpenAI.Responses.ResponseOutputItem[] = [];
       const donePhases: Array<string | null | undefined> = [];
+      const streamedReasoningDeltas: string[] = [];
       if ("output" in firstResponse) {
         firstOutput = firstResponse.output;
       } else {
@@ -678,11 +692,17 @@ suite("Normalized history through official SDKs", () => {
             event.item.type === "message"
           ) {
             donePhases.push(event.item.phase);
+          } else if (event.type === "response.reasoning_text.delta") {
+            streamedReasoningDeltas.push(event.delta);
           } else if (event.type === "response.completed") {
             firstOutput = event.response.output;
           }
         }
         assert.deepStrictEqual(donePhases, ["commentary"]);
+        assert.strictEqual(
+          streamedReasoningDeltas.join(""),
+          "First check lookup status.",
+        );
       }
       assert.deepStrictEqual(
         firstOutput.map((item) =>
@@ -711,6 +731,9 @@ suite("Normalized history through official SDKs", () => {
           "am_reasoning_v2:chatCompletions:",
         ),
       );
+      assert.deepStrictEqual(reasoningItem.content, [
+        { type: "reasoning_text", text: "First check lookup status." },
+      ]);
 
       const secondResponse = await client.responses.create({
         model: model.id,
@@ -751,16 +774,32 @@ suite("Normalized history through official SDKs", () => {
       );
 
       // Verify the second upstream dispatch preserved Gemini thoughtSignature on the tool-call assistant message.
+      const secondAssistantMessages = capturedMessages[1].filter(
+        (msg) => msg.role === vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      assert.strictEqual(secondAssistantMessages.length, 1);
       const replayedAssistantWithTool = capturedMessages[1].find((msg) =>
         msg.content.some(
           (part) => part instanceof vscode.LanguageModelToolCallPart,
         ),
       )!;
+      assert.strictEqual(
+        replayedAssistantWithTool.content
+          .filter((part) => part instanceof vscode.LanguageModelTextPart)
+          .map((part) => (part as vscode.LanguageModelTextPart).value)
+          .join(""),
+        "Checking files first.",
+      );
       const replayedThinking = replayedAssistantWithTool.content.find(
         (part) => part instanceof runtime.Thinking,
-      ) as unknown as { id?: string; metadata?: Record<string, unknown> };
+      ) as unknown as {
+        id?: string;
+        value?: string;
+        metadata?: Record<string, unknown>;
+      };
       assert.ok(replayedThinking);
       assert.strictEqual(replayedThinking.id, "gem-sig-1");
+      assert.strictEqual(replayedThinking.value, "First check lookup status.");
       assert.strictEqual(
         replayedThinking.metadata?.encrypted_content,
         "opaque-gemini-thought-sig",
@@ -768,6 +807,48 @@ suite("Normalized history through official SDKs", () => {
       assert.strictEqual(
         replayedThinking.metadata?.vscode_thinking_origin_api,
         "chatCompletions",
+      );
+
+      const thirdResponse = await client.responses.create({
+        model: model.id,
+        input: [
+          { role: "user", content: "Check status" },
+          ...(firstOutput as OpenAI.Responses.ResponseInputItem[]),
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: "ok",
+          },
+          ...(secondOutput as OpenAI.Responses.ResponseInputItem[]),
+          { role: "user", content: "Any warnings?" },
+        ],
+        stream,
+      });
+      if (!("output" in thirdResponse)) {
+        for await (const _event of thirdResponse) {
+          // Drain SSE stream so streamSSE dispatches the third model call.
+        }
+      }
+      const thirdAssistantMessages = capturedMessages[2].filter(
+        (msg) => msg.role === vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      assert.strictEqual(thirdAssistantMessages.length, 2);
+      assert.strictEqual(
+        thirdAssistantMessages[1].content
+          .filter((part) => part instanceof vscode.LanguageModelTextPart)
+          .map((part) => (part as vscode.LanguageModelTextPart).value)
+          .join(""),
+        "All systems healthy.",
+      );
+      assert.ok(
+        thirdAssistantMessages[1].content.some(
+          (part) =>
+            part instanceof runtime.Thinking &&
+            (part as unknown as { id?: string; value?: string }).id ===
+              "gem-sig-2" &&
+            (part as unknown as { id?: string; value?: string }).value ===
+              "Status is clean.",
+        ),
       );
     }
   });

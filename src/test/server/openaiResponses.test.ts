@@ -10,6 +10,7 @@ import { extractOpenAIResponsesUsage } from "../../server/utils/openai";
 import {
   CLIENT_TOOL_SEARCH_LM_NAME,
   CUSTOM_TOOL_INPUT_SCHEMA,
+  type OutputItem,
   ProviderReasoningError,
   ResponsesReasoningError,
   ResponsesToolSearchError,
@@ -1140,6 +1141,120 @@ suite("OpenAI Responses Conversion Utils Test Suite", () => {
       assert.strictEqual(
         restored.metadata?.vscode_thinking_origin_api,
         "chatCompletions",
+      );
+    });
+
+    test("merges trailing chatCompletions reasoning carrier with preceding commentary/final text and tool calls", () => {
+      const runtime = getThinkingRuntime()!;
+      const toolTurnOutput = buildResponseOutputFromParts(
+        [
+          new runtime.Thinking("Inspecting ", undefined, {
+            vscode_thinking_origin_api: "chatCompletions",
+          }),
+          new runtime.Thinking("git status first.", undefined, {
+            vscode_thinking_origin_api: "chatCompletions",
+          }),
+          new vscode.LanguageModelTextPart("Checking files."),
+          new runtime.Thinking("", "gemini-sig-tool", {
+            encrypted_content: "gemini-sig-tool",
+            vscode_thinking_origin_api: "chatCompletions",
+          }),
+          new vscode.LanguageModelToolCallPart("call_1", "exec", {
+            input: "git status",
+          }),
+        ],
+        new Map([["exec", { name: "exec", isCustom: true }]]),
+      );
+      const toolTurnReasoning = toolTurnOutput.find(
+        (item): item is Extract<OutputItem, { type: "reasoning" }> =>
+          item.type === "reasoning",
+      )!;
+      assert.deepStrictEqual(toolTurnReasoning.content, [
+        { type: "reasoning_text", text: "Inspecting git status first." },
+      ]);
+      const finalTurnReasoning = thinkingToResponseReasoning(
+        new runtime.Thinking("", "gemini-sig-final", {
+          encrypted_content: "gemini-sig-final",
+          vscode_thinking_origin_api: "chatCompletions",
+        }),
+      )!;
+
+      const messages = convertResponsesInputToVSCode([
+        { role: "user", content: "Inspect state" },
+        {
+          type: "message",
+          id: "msg_1",
+          role: "assistant",
+          status: "completed",
+          phase: "commentary",
+          content: [
+            { type: "output_text", text: "Checking files.", annotations: [] },
+          ],
+        },
+        toolTurnReasoning,
+        {
+          type: "custom_tool_call",
+          id: "ctc_1",
+          call_id: "call_1",
+          name: "exec",
+          input: "git status",
+        },
+        {
+          type: "custom_tool_call_output",
+          call_id: "call_1",
+          output: "clean",
+        },
+        {
+          type: "message",
+          id: "msg_2",
+          role: "assistant",
+          status: "completed",
+          phase: "final_answer",
+          content: [
+            {
+              type: "output_text",
+              text: "Working tree is clean.",
+              annotations: [],
+            },
+          ],
+        },
+        { ...finalTurnReasoning, content: null },
+        { role: "user", content: "Follow up" },
+      ] as any);
+
+      assert.deepStrictEqual(
+        messages.map((m) => m.role),
+        [
+          vscode.LanguageModelChatMessageRole.User,
+          vscode.LanguageModelChatMessageRole.Assistant,
+          vscode.LanguageModelChatMessageRole.User,
+          vscode.LanguageModelChatMessageRole.Assistant,
+          vscode.LanguageModelChatMessageRole.User,
+        ],
+      );
+      assert.strictEqual(messages[1].content.length, 3);
+      assert.ok(messages[1].content[0] instanceof runtime.Thinking);
+      assert.strictEqual(
+        (messages[1].content[0] as unknown as ThinkingPart).value,
+        "Inspecting git status first.",
+      );
+      assert.strictEqual(
+        (messages[1].content[1] as vscode.LanguageModelTextPart).value,
+        "Checking files.",
+      );
+      assert.ok(
+        messages[1].content[2] instanceof vscode.LanguageModelToolCallPart,
+      );
+
+      assert.strictEqual(messages[3].content.length, 2);
+      assert.ok(messages[3].content[0] instanceof runtime.Thinking);
+      assert.strictEqual(
+        (messages[3].content[0] as unknown as ThinkingPart).value,
+        "",
+      );
+      assert.strictEqual(
+        (messages[3].content[1] as vscode.LanguageModelTextPart).value,
+        "Working tree is clean.",
       );
     });
 

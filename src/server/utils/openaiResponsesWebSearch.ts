@@ -27,8 +27,10 @@ import {
 } from "./languageModelRequestLifecycle";
 import {
   createModelMessage,
+  getThinkingRuntime,
   hasEncryptedThinking,
   isThinkingPart,
+  thinkingPartText,
 } from "./languageModelThinking";
 import { extractOpenAIResponsesUsage } from "./openai";
 import {
@@ -750,7 +752,10 @@ const collectModelRound = async ({
           if (reasoning.accept(chunk.id, chunk.metadata.encrypted_content)) {
             parts.push(chunk);
           }
-        } else if (!isThinkingPart(parts.at(-1))) {
+        } else if (
+          chunk.metadata?.vscode_thinking_origin_api === "chatCompletions" ||
+          !isThinkingPart(parts.at(-1))
+        ) {
           parts.push(chunk);
         }
       } else if (chunk instanceof vscode.LanguageModelDataPart) {
@@ -1188,15 +1193,44 @@ export async function runOpenAIResponsesWebSearchLoop({
     maxOutputTokens === undefined
       ? undefined
       : maxOutputTokens - firstRound.usage.output_tokens;
+  const continuationRuntime = getThinkingRuntime();
+  const continuationParts: vscode.LanguageModelInputPart[] = [];
+  let pendingSearchThought = "";
+  for (const part of firstRound.parts) {
+    if (!isThinkingPart(part)) {
+      continuationParts.push(part);
+      continue;
+    }
+    if (!hasEncryptedThinking(part)) {
+      if (part.metadata?.vscode_thinking_origin_api === "chatCompletions") {
+        pendingSearchThought += thinkingPartText(part);
+      }
+      continue;
+    }
+    if (
+      part.metadata.vscode_thinking_origin_api === "chatCompletions" &&
+      pendingSearchThought &&
+      continuationRuntime
+    ) {
+      continuationParts.push(
+        new continuationRuntime.Thinking(
+          pendingSearchThought + thinkingPartText(part),
+          part.id,
+          part.metadata,
+        ) as unknown as vscode.LanguageModelInputPart,
+      );
+      pendingSearchThought = "";
+      continue;
+    }
+    continuationParts.push(part as unknown as vscode.LanguageModelInputPart);
+  }
   const synthesisRound = await collectModelRound({
     client,
     messages: [
       ...messages,
       createModelMessage(
         vscode.LanguageModelChatMessageRole.Assistant,
-        firstRound.parts.filter(
-          (part) => !isThinkingPart(part) || hasEncryptedThinking(part),
-        ),
+        continuationParts,
       ),
       vscode.LanguageModelChatMessage.User(toolResults),
     ],
