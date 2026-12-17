@@ -166,6 +166,99 @@ it("shows a single interruption notice and clears it on recovery", () => {
   ).toBeNull();
 });
 
+describe("Recorded Codex questions", () => {
+  const ts = "2026-12-15T16:30:00Z";
+  const call: UnifiedEvent = {
+    type: "tool_call",
+    callId: "call_1",
+    name: "request_user_input_async",
+    seq: 1,
+    ts,
+    status: "running",
+    kind: "other",
+    input: {
+      questions: [
+        { title: "Update `settings.json`?", options: ["Yes", "No"] },
+        { title: "Which folder?" },
+      ],
+    },
+  };
+  const text = "Update `settings.json`?\n- Yes\n- No\n\nWhich folder?";
+  const message: UnifiedEvent = {
+    type: "assistant_text",
+    id: "call_1",
+    phase: "final",
+    seq: 2,
+    ts,
+    text,
+  };
+  const accepted: UnifiedEvent = {
+    type: "tool_result",
+    callId: "call_1",
+    seq: 3,
+    ts,
+    output: '{"accepted":true}',
+  };
+
+  it("groups matched questions as a read-only card and keeps the original message for copy", async () => {
+    const clipboard = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    const { container, rerender } = renderPane([call, message]);
+    const card = screen.getByRole("group", { name: "Codex questions" });
+    expect(card.querySelector("code")?.textContent).toBe("settings.json");
+    expect(card.textContent).toContain("Which folder?");
+    expect(
+      Array.from(
+        card.querySelectorAll("li .podium-markdown"),
+        (el) => el.textContent,
+      ),
+    ).toEqual(["Yes", "No"]);
+    expect(card.querySelector("button, input, textarea")).toBeNull();
+    rerender(pane([call, message, accepted]));
+    expect(container.textContent).not.toContain("request_user_input_async");
+    expect(screen.queryByText(/Worked/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    });
+    expect(clipboard).toHaveBeenCalledWith(text);
+  });
+
+  it("preserves ordinary lists, mismatched or malformed calls and other agents", () => {
+    const { container, rerender } = renderPane([message]);
+    const plain = () => {
+      expect(
+        screen.queryByRole("group", { name: "Codex questions" }),
+      ).toBeNull();
+      expect(container.querySelector(".podium-markdown ul")).toBeTruthy();
+    };
+    plain();
+    for (const bad of [
+      { callId: "call_other" },
+      { name: "other" },
+      { input: { questions: [{ title: "question", options: [1] }] } },
+    ]) {
+      rerender(pane([{ ...call, ...bad }, message]));
+      plain();
+    }
+    rerender(pane([call, { ...message, text: text + "\n\nMore text" }]));
+    plain();
+    expect(screen.getByText("More text")).toBeTruthy();
+    rerender(pane([call, message, { ...accepted, isError: true }]));
+    plain();
+    rerender(pane([call, message, { ...call, seq: 3, status: "error" }]));
+    plain();
+    rerender(pane([call, { ...message, text: "    " + text }]));
+    expect(screen.queryByRole("group", { name: "Codex questions" })).toBeNull();
+    rerender(
+      pane([call, message], {
+        session: makeSession({ agentId: "claude", id: "claude:test" }),
+      }),
+    );
+    plain();
+  });
+});
+
 describe("Recorded Codex question replies", () => {
   const pair = {
     questionItemId: JSON.stringify([

@@ -32,6 +32,7 @@ async function renderLiveConversation({
   mode = "running",
   peer = false,
   managed = false,
+  pendingMetadata = false,
   hostPage,
   hostVersion = version,
 }: {
@@ -40,6 +41,7 @@ async function renderLiveConversation({
   mode?: "running" | "idle" | "replaying";
   peer?: boolean;
   managed?: boolean;
+  pendingMetadata?: boolean;
   hostPage?: () => Response | Promise<Response>;
   hostVersion?: string;
 } = {}) {
@@ -124,7 +126,10 @@ async function renderLiveConversation({
         recentWorkspaces: [],
         allowOutsideWorkspaceAccess: false,
       });
-    if (url.includes("/sessions?")) return Response.json([row]);
+    if (url.includes("/sessions?"))
+      return Response.json(pendingMetadata ? [] : [row]);
+    if (pendingMetadata && url.includes("/sessions/"))
+      return new Promise<Response>(() => {});
     if (mode === "replaying" && url.includes("externalReply=1"))
       return Response.json({
         ...row,
@@ -155,7 +160,7 @@ async function renderLiveConversation({
   vi.stubGlobal("EventSource", Stream);
   render(<App />);
   await waitFor(() => expect(stream).toBeDefined());
-  await screen.findByLabelText("Message input");
+  if (!pendingMetadata) await screen.findByLabelText("Message input");
   await act(async () => {
     global.onopen?.();
     stream.onopen?.();
@@ -915,6 +920,148 @@ it("rescans the list after the replacement global stream opens", async () => {
   await act(async () => view.currentGlobal().onopen?.());
   expect(scan).toHaveBeenCalledOnce();
   expect(screen.getByText("Created during reconnect")).toBeTruthy();
+});
+
+it("reconnects a stalled opening once from the last event, then offers a manual retry", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  const post = vi.spyOn(api, "sendSessionMessage");
+  const input = screen.getByLabelText("Message input");
+  fireEvent.change(input, { target: { value: "draft during replay" } });
+  vi.useFakeTimers();
+  act(() =>
+    view.emit({ type: "assistant_text", id: "a", text: "Earlier reply" }),
+  );
+  await act(async () => vi.advanceTimersByTimeAsync(14_000));
+  act(() =>
+    view.emit({ type: "assistant_text", id: "b", text: "More history" }),
+  );
+  await act(async () => vi.advanceTimersByTimeAsync(14_999));
+  expect(view.stream.close).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  expect(view.stream.close).toHaveBeenCalledOnce();
+  expect(view.global.close).toHaveBeenCalledOnce();
+  const second = view.currentStream();
+  expect(second.url).toContain("afterSeq=2");
+  act(() =>
+    view.emit({ type: "turn_status", turnId: "older", status: "running" }),
+  );
+  expect(screen.queryByTitle("Running")).toBeNull();
+  const retry = () =>
+    screen.queryByRole("button", { name: "Retry loading session" });
+  expect(retry()).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  expect(retry()).toBeTruthy();
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(second.close).not.toHaveBeenCalled();
+  fireEvent.click(retry()!);
+  expect(second.close).toHaveBeenCalledOnce();
+  await act(async () => {
+    view.currentGlobal().onopen?.();
+    view.currentStream().onopen?.();
+    view.currentStream().send("replay_complete", {});
+  });
+  expect(retry()).toBeNull();
+  expect(screen.getByLabelText("Message input")).toHaveProperty(
+    "value",
+    "draft during replay",
+  );
+  expect(screen.getByText("Earlier reply")).toBeTruthy();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("keeps the startup retry limit across a peer drop", async () => {
+  const view = await renderLiveConversation({ mode: "replaying", peer: true });
+  vi.useFakeTimers();
+  act(() => view.emit({ type: "assistant_text", id: "a", text: "History" }));
+  await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  const secondGlobal = view.currentGlobal();
+  expect(view.global.close).toHaveBeenCalledOnce();
+  act(() =>
+    view.currentStream().send("peer_error", {
+      code: "stream_dropped",
+      message: "Disconnected",
+    }),
+  );
+  await act(async () => vi.advanceTimersByTimeAsync(2_000));
+  act(() => view.currentStream().onopen?.());
+  await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  expect(secondGlobal.close).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("Retry loading session")).toBeTruthy();
+});
+
+it("leaves a terminal peer error for manual retry when returning to an unfinished opening", async () => {
+  const view = await renderLiveConversation({ mode: "replaying", peer: true });
+  vi.useFakeTimers();
+  act(() => view.emit({ type: "assistant_text", id: "a", text: "History" }));
+  await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  const replacement = view.currentGlobal();
+  expect(view.global.close).toHaveBeenCalledOnce();
+  await act(async () => {
+    replacement.onopen?.();
+    view.currentStream().onopen?.();
+    view.currentStream().send("peer_error", {
+      code: "too_many_streams",
+      message: "Too many streams",
+    });
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(31_000));
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(replacement.close).not.toHaveBeenCalled();
+  expect(screen.getByText("Too many streams")).toBeTruthy();
+});
+
+it("keeps Back and Retry available for a peer error before the deep link has loaded", async () => {
+  const view = await renderLiveConversation({
+    peer: true,
+    pendingMetadata: true,
+    mode: "replaying",
+  });
+  act(() =>
+    view.stream.send("peer_error", {
+      code: "too_many_streams",
+      message: "Too many streams",
+    }),
+  );
+  expect(screen.getByText("Too many streams")).toBeTruthy();
+  expect(screen.getByLabelText("Back to sessions")).toBeTruthy();
+  const fetch = vi.spyOn(api, "fetchSession").mockResolvedValue(view.row);
+  await act(async () =>
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry loading session" }),
+    ),
+  );
+  expect(fetch).toHaveBeenCalled();
+  expect(screen.getByLabelText("Message input")).toBeTruthy();
+});
+
+it("waits for the foreground to recover a stalled opening and settles on a watch-only session", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  const visibility = vi
+    .spyOn(document, "visibilityState", "get")
+    .mockReturnValue("hidden");
+  act(() => view.emit({ type: "assistant_text", id: "a", text: "History" }));
+  await act(async () => vi.advanceTimersByTimeAsync(31_000));
+  expect(view.stream.close).not.toHaveBeenCalled();
+
+  vi.spyOn(api, "fetchSession").mockResolvedValue(view.row);
+  visibility.mockReturnValue("visible");
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(view.stream.close).toHaveBeenCalledOnce();
+  const resumed = view.currentStream();
+  await act(async () => {
+    view.currentGlobal().onopen?.();
+    resumed.onopen?.();
+    resumed.send("replay_complete", {});
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(31_000));
+  expect(resumed.close).not.toHaveBeenCalled();
+  expect(screen.queryByLabelText("Retry loading session")).toBeNull();
+  expect(screen.getByText("History")).toBeTruthy();
 });
 
 it("a stalled receipt refresh keeps the pending preview and never repeats the POST", async () => {

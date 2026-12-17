@@ -152,7 +152,7 @@ The configurator warns about a workspace-root `.env` that can override user sett
 
 On the computer running AM, open `http://127.0.0.1:23333/podium` to watch, start and continue local Codex, Claude Code, GitHub Copilot and Antigravity sessions. Each agent can keep its existing model provider.
 
-**On a phone**, run **Agent Maestro: Open Podium on Your Phone** in the local VS Code window serving AM. The [setup guide](#remote-access) walks you through setting an Admin API Key, forwarding the port and scanning a QR code. On another computer you can open the same address directly. Sign in to AM even on a private tunnel. Podium uses an `HttpOnly` session cookie after sign-in.
+**For remote access**, run **Agent Maestro: Set Up Podium Anywhere** in the local VS Code window serving AM. The [Podium Setup](#remote-access) tab walks you through setting an Admin API Key and forwarding the port. Scan the QR code or choose **Copy link** to open Podium in a browser on a phone, tablet or computer. Sign in to AM even on a private tunnel. Podium uses an `HttpOnly` session cookie after sign-in.
 
 [Find sessions](#find-a-session) · [Start a chat](#start-or-fork-a-chat) · [Reply and approve](#reply-to-an-open-session) · [Review history](#review-a-conversation) · [Connect machines](#connect-another-machine) · [Install and update](#install-podium-and-enable-notifications)
 
@@ -193,7 +193,7 @@ An idle session can still belong to another client. Look for **Work with** and t
 
 The receipt survives session switches in this tab. If the original client closes while the receipt is pending, use **Retry** when it appears. It refreshes the session without resending. Check the original conversation before retrying an uncertain delivery. A renewed offer for the same verified client and idle turn keeps your draft ready. If the destination, delivery path or turn changes, review the draft before sending. If the client cannot take a reply, close the session there and choose **Retry**, or use **Fork** to branch from eligible history.
 
-**If the spinner stays on.** After 30 seconds without conversation progress, a refresh icon lets you reconnect and check the session without resending. A send still waiting for its response has a separate timeout. If New Chat times out on a phone, go back to the session list and tap **New chat** to return to the same draft. Selecting another session closes the form. If delivery is uncertain, check the original conversation before trying again.
+**If the spinner stays on.** When opening a session, Podium reconnects once after 15 seconds without progress. If another 15 seconds pass without progress, choose **Retry**. Once the session is open, the refresh icon still appears after 30 seconds of stalled activity. These checks never resend a message. A send still waiting for its response has a separate timeout. If New Chat times out on a phone, go back to the session list and tap **New chat** to return to the same draft. Selecting another session closes the form. If delivery is uncertain, check the original conversation before trying again.
 
 **Steering Codex.** During a steerable turn, the round button shows **Stop** when the input is empty. Type a message to switch it to the send arrow. Sending adds the instruction to the current turn. Clear the text to bring back **Stop**. If the turn changes, review the draft before sending. Update the AM serving the conversation if an older endpoint cannot provide the active turn ID.
 
@@ -289,12 +289,12 @@ AM listens on all interfaces. Set an Admin API Key on each remote host. Remote m
 
 AM checks the connection address, Host and forwarding information to identify direct loopback traffic. Requests carrying an Origin must also be same-origin to qualify. A browser app on another port requires credentials even if its origin is on the CORS allowlist. Transparent TCP forwarding (including SSH local port forwarding) can make remote clients indistinguishable from local processes. Set **both** keys before using it. An Admin key alone leaves local inference open.
 
-Select **Set up phone** in the server startup notification or run **Agent Maestro: Open Podium on Your Phone** in the local VS Code window serving AM. The guide opens only on request. Opening it leaves port visibility and sign-in unchanged.
+Select **Podium Anywhere** in the server startup notification or run **Agent Maestro: Set Up Podium Anywhere** in the local VS Code window serving AM. The guide opens only on request. Opening it leaves port visibility and sign-in unchanged.
 
 1. **Set an Admin API Key** if prompted. Save it before forwarding the port. The guide uses the clipboard to retrieve the address.
 2. **Forward the port.** Choose **Forward a Port** and enter the port shown in the guide (default `23333`). Keep visibility **Private** and protocol **HTTP**. AM serves plain HTTP and the tunnel supplies HTTPS. A public tunnel lets anyone reach the login page. If the port is already listed in **Ports**, choose **Already forwarded?** to open the manual options directly.
 3. **Get your QR code.** After the VS Code prompt closes, the guide asks VS Code to copy the forwarded address every 500 ms for up to 10 seconds. This reads and can replace your clipboard. The check also runs if you dismissed the prompt. As soon as a new address matches the AM port, the guide stops checking and shows the QR code. Otherwise the guide shows **Copy Address and Show QR Code** and **Paste Forwarded Address** without opening another prompt. **Back to port forwarding** lets you retry even while a manual copy is pending.
-4. **Scan and sign in.** Check the address against the Ports panel and scan the code. For a private tunnel, sign in with the same GitHub account as VS Code, then enter the AM Admin API Key. The QR is generated locally and contains only the HTTPS Dev Tunnel address and `/podium`.
+4. **Ready to connect.** Verify the address in **Ports**. Scan the QR code or choose **Copy link** and open the link in your browser. For a private tunnel, sign in with the same GitHub account as VS Code, then enter the AM Admin API Key. Both the local QR code and copied link contain only the HTTPS Dev Tunnel address and `/podium`.
 
 To keep your clipboard untouched, start forwarding directly in **Ports** instead of using the guide's button. With the guide open, hover over the port number and click its phone icon, or right-click the row and select **Show Podium QR Code**. If the address changes, select the port again. Closing the guide stops the address check and leaves forwarding in place. Use **Stop Forwarding** in **Ports** to disconnect the tunnel. For LAN browser access, configure the exact origin described below.
 
@@ -318,7 +318,7 @@ The default HTTP origin is `http://127.0.0.1:23333`. Inspect the running instanc
 Use these Command Palette actions to manage the extension:
 
 - **Agent Maestro: Start API Server**, **Stop API Server**, **Restart API Server**, **Get API Server Status**.
-- **Agent Maestro: Open Podium on Your Phone** to [set up port forwarding and display a QR code](#remote-access).
+- **Agent Maestro: Set Up Podium Anywhere** to [set up port forwarding and get a link or QR code](#remote-access).
 - **Agent Maestro: Set LLM API Key** and **Set Admin API Key** to configure server authentication; see [Access and Authentication](#access-and-authentication).
 - **Agent Maestro: Regenerate Podium Node ID** to rotate this machine's Podium peer identity (useful after cloning a VM or VS Code profile).
 - **Agent Maestro: Set Exa API Key** to configure or clear an optional search-provider key.

@@ -33,6 +33,11 @@ import { copyTextToClipboard } from "../utils/clipboard";
 import { extractToolStepDiff } from "../utils/diff";
 import { DiffView } from "./DiffView";
 import { MarkdownContent } from "./MarkdownContent";
+import {
+  type RecordedQuestion,
+  RecordedQuestions,
+  recordedQuestions,
+} from "./RecordedQuestions";
 import type { EditLink } from "./turnChanges";
 import { type QuestionReply, presentUserMessage } from "./userMessage";
 
@@ -89,6 +94,7 @@ export type TranscriptBlock =
     }
   | {
       kind: "assistant_final";
+      questions?: RecordedQuestion[];
       seq: number;
       ts: string;
       id: string;
@@ -150,6 +156,7 @@ export function buildTranscriptBlocks(
   agentId?: AgentId,
 ): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
+  const questions = agentId === "codex" ? recordedQuestions(events) : undefined;
   const toolLocationByCallId = new Map<
     string,
     { log: WorkLogBlock; stepIndex: number }
@@ -264,6 +271,11 @@ export function buildTranscriptBlocks(
 
   for (let i = 0; i < events.length; i++) {
     const event = events[i];
+    if (
+      (event.type === "tool_call" || event.type === "tool_result") &&
+      questions?.has(event.callId)
+    )
+      continue;
     switch (event.type) {
       case "turn_status": {
         if (event.status === "idle") {
@@ -404,6 +416,7 @@ export function buildTranscriptBlocks(
           closeWorkLog();
           blocks.push({
             kind: "assistant_final",
+            questions: questions?.get(event.id),
             seq: event.seq,
             ts: event.ts,
             id: event.id,
@@ -1208,13 +1221,20 @@ export function TranscriptBlockView({
           data-reading-seq={block.seq}
           className="group px-1 py-0.5"
         >
-          <div className="podium-markdown text-slate-800 dark:text-slate-100">
-            <MarkdownContent
-              text={block.text}
+          {block.questions ? (
+            <RecordedQuestions
+              questions={block.questions}
               resolvedTheme={resolvedTheme}
-              isStreaming={isStreaming}
             />
-          </div>
+          ) : (
+            <div className="podium-markdown text-slate-800 dark:text-slate-100">
+              <MarkdownContent
+                text={block.text}
+                resolvedTheme={resolvedTheme}
+                isStreaming={isStreaming}
+              />
+            </div>
+          )}
           <MessageActionBar text={block.text} ts={block.ts} align="left" />
           {footer}
         </div>

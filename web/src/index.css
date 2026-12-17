@@ -11,7 +11,7 @@
   @keyframes podium-breathe {
     0%,
     100% {
-      opacity: 0.2;
+      opacity: 0.25;
     }
     50% {
       opacity: 1;

@@ -53,6 +53,7 @@ import { ReplyDrafts } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
 import type { EarlierTurns } from "./useEarlierTurns";
+import type { StartupPhase } from "./useSessionStartup";
 import {
   type ReadingPosition,
   useTranscriptScroll,
@@ -65,6 +66,7 @@ interface TranscriptPaneProps {
   readingPositions?: Map<string, ReadingPosition>;
   earlierTurns?: EarlierTurns;
   replayComplete?: boolean;
+  startup?: StartupPhase;
   session: UnifiedSession | null;
   configOptions?: SessionConfigOptions | null;
   configOptionsLoading?: boolean;
@@ -148,6 +150,7 @@ export function TranscriptPane({
   readingPositions,
   earlierTurns,
   replayComplete = !loading,
+  startup,
   connectionState,
   globalConnectionState,
   podiumSettings,
@@ -443,6 +446,50 @@ export function TranscriptPane({
     });
     return () => cancelAnimationFrame(frame);
   }, [reveal, contentRef, jumpToElement]);
+  const timedOut = startup === "stalled";
+  const openingError = !session ? streamError : null;
+  const startupStatus =
+    timedOut || openingError ? (
+      <div
+        role={openingError ? "alert" : "status"}
+        className="flex items-center justify-center gap-3 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+      >
+        <span className="min-w-0 break-words">
+          {openingError?.message ?? "Session is taking longer than expected."}
+        </span>
+        <button
+          type="button"
+          aria-label="Retry loading session"
+          className="shrink-0 rounded-md border border-current px-3 py-1.5 font-medium"
+          onClick={onRetryStream}
+        >
+          Retry
+        </button>
+      </div>
+    ) : (
+      <div
+        role="status"
+        className="flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400"
+      >
+        <Loader2 className="h-4 w-4 animate-spin" />
+        {startup === "retrying" ? "Reconnecting…" : "Loading transcript..."}
+      </div>
+    );
+  if (!session && (startup || openingError)) {
+    return (
+      <main className="relative flex flex-1 items-center justify-center">
+        <button
+          type="button"
+          aria-label="Back to sessions"
+          onClick={onBackMobile}
+          className="absolute top-3 left-3 p-2 md:hidden"
+        >
+          <ArrowLeft className="size-4" />
+        </button>
+        {startupStatus}
+      </main>
+    );
+  }
   if (!session) {
     return (
       <main className="hidden flex-1 flex-col items-center justify-center bg-slate-50/70 px-6 text-center md:flex dark:bg-slate-950">
@@ -472,7 +519,7 @@ export function TranscriptPane({
   }
 
   const connectionNotice =
-    !loading && connectionState !== "connected"
+    !timedOut && !loading && connectionState !== "connected"
       ? connectionState === "reconnecting"
         ? "Reconnecting…"
         : "Live updates paused. This session is offline."
@@ -759,6 +806,7 @@ export function TranscriptPane({
         </div>
       </header>
 
+      {timedOut && !(loading && emptyTranscript) && startupStatus}
       {(streamError || connectionNotice) && (
         <div
           role={streamError ? "alert" : "status"}
@@ -864,10 +912,7 @@ export function TranscriptPane({
             )}
 
             {loading && emptyTranscript ? (
-              <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-500 dark:text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Loading transcript...
-              </div>
+              <div className="py-16">{startupStatus}</div>
             ) : emptyTranscript ? (
               <div
                 data-testid={

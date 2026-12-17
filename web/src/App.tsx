@@ -81,6 +81,7 @@ import {
   useSessionHistory,
 } from "./components/useSessionHistory";
 import { useSessionPins } from "./components/useSessionPins";
+import { useSessionStartup } from "./components/useSessionStartup";
 import type { ReadingPosition } from "./components/useTranscriptScroll";
 import { useTheme } from "./theme";
 import {
@@ -326,6 +327,7 @@ export function App() {
   });
 
   const highestSeqRef = useRef(0);
+  const initialReplayComplete = useRef(false);
   const latestTurnId = useRef<string | undefined>(undefined);
   const awaitingTurnPrompt = useRef(false);
   const prevStreamSessionIdRef = useRef<string | null>(null);
@@ -1157,10 +1159,10 @@ export function App() {
     if (sessionsRef.current.some((s) => s.id === selectedSessionId)) {
       return;
     }
-    let cancelled = false;
-    void fetchSession(selectedSessionId)
+    const controller = new AbortController();
+    void fetchSession(selectedSessionId, false, controller.signal)
       .then((session) => {
-        if (cancelled) {
+        if (controller.signal.aborted) {
           return;
         }
         if (removedSessionReasonsRef.current.has(session.id)) return;
@@ -1171,7 +1173,7 @@ export function App() {
         );
       })
       .catch((err) => {
-        if (cancelled) {
+        if (controller.signal.aborted) {
           return;
         }
         if (isAuthOrOriginError(err)) {
@@ -1187,9 +1189,15 @@ export function App() {
         }
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [isAuthorized, selectedSessionId, checkAuth, handleDeadSelectedSession]);
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    liveRetryNonce,
+    checkAuth,
+    handleDeadSelectedSession,
+  ]);
 
   const selectedSessionEndpointId =
     getEndpointIdFromSessionId(selectedSessionId);
@@ -1316,6 +1324,7 @@ export function App() {
         return;
       }
       if (!afterSeq) {
+        initialReplayComplete.current = false;
         latestTurnId.current = undefined;
         awaitingTurnPrompt.current = false;
       }
@@ -1427,6 +1436,7 @@ export function App() {
       source.addEventListener("replay_complete", () => {
         if (!closed) {
           replayComplete = true;
+          initialReplayComplete.current = true;
           // Replace even the first snapshot. Cards can resolve before subscribe.
           syncCards();
           setEventsLoading(false);
@@ -1465,8 +1475,8 @@ export function App() {
               prev && prev.sessionId === selectedSessionId ? null : prev,
             );
           }
-          // Ignore cold history on first open and after a sequence reset.
-          if (ev.type === "turn_status" && (replayComplete || afterSeq > 0)) {
+          // A positive cursor can resume a partial first replay, still containing old turns.
+          if (ev.type === "turn_status" && initialReplayComplete.current) {
             if (
               ev.turnId &&
               latestTurnId.current &&
@@ -3125,10 +3135,30 @@ export function App() {
 
   // Selection changes before the new stream replaces the previous transcript.
   const currentHistory = transcriptReplay?.id === selectedSessionId;
+  const replayComplete = currentHistory && !!transcriptReplay?.complete;
+  const streamError =
+    peerStreamError?.sessionId === selectedSessionId
+      ? peerStreamError
+      : !selectedRow && selectedEndpointDegraded
+        ? {
+            code: selectedPeer?.status ?? "unreachable",
+            message:
+              selectedPeer?.lastError || "The remote host is unavailable.",
+          }
+        : null;
+  const startup = useSessionStartup({
+    sessionId: isAuthorized ? selectedSessionId : null,
+    paused: selectedEndpointDegraded || !!streamError,
+    ready:
+      replayComplete &&
+      ownerReady &&
+      sessionConn === "connected" &&
+      (replyReady || !!retryReply),
+    lastSeq: currentHistory ? (events.at(-1)?.seq ?? 0) : 0,
+    refresh: refreshLiveSession,
+  });
   const earlierTurns = useEarlierTurns(
-    isAuthorized && currentHistory && transcriptReplay?.complete
-      ? selectedSessionId
-      : null,
+    isAuthorized && replayComplete ? selectedSessionId : null,
     events[0]?.seq,
     setEvents,
     handleSessionError,
@@ -3306,7 +3336,8 @@ export function App() {
               events={currentHistory ? events : []}
               readingPositions={readingPositions.current}
               earlierTurns={earlierTurns}
-              replayComplete={currentHistory && !!transcriptReplay?.complete}
+              replayComplete={replayComplete}
+              startup={startup.phase}
               optimisticUserText={
                 optimisticUserMessage?.sessionId === selectedSessionId
                   ? optimisticUserMessage.text
@@ -3319,16 +3350,11 @@ export function App() {
               podiumSettings={podiumSettings}
               resolvedTheme={resolvedTheme}
               hasRemoteEndpoints={endpoints.length > 0}
-              streamError={
-                peerStreamError?.sessionId === selectedSessionId
-                  ? {
-                      code: peerStreamError.code,
-                      message: peerStreamError.message,
-                    }
-                  : null
-              }
+              streamError={streamError}
               onRetryStream={() => {
                 setPeerStreamError(null);
+                if (!selectedRow || startup.phase === "stalled")
+                  return startup.retry();
                 setStreamRetryNonce((n) => n + 1);
               }}
               onStartNewChat={handleStartNewChat}
@@ -3346,7 +3372,9 @@ export function App() {
               onForkSession={handleForkSession}
               replyDrafts={drafts}
               onRetryReply={retryReply}
-              onRefreshLiveSession={refreshLiveSession}
+              onRefreshLiveSession={
+                startup.complete ? refreshLiveSession : undefined
+              }
               deliveryReady={
                 replyReady && !!selectedRow && !retired(selectedRow.id)
               }

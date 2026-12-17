@@ -4,18 +4,18 @@ import * as vscode from "vscode";
 
 import {
   addressFromPortRow,
-  registerPodiumPhoneCommands,
-} from "../commands/podiumPhoneCommands";
+  registerPodiumSetupCommands,
+} from "../commands/podiumSetupCommands";
 import {
   guideCommands,
-  phoneGuideHtml,
   podiumAddress,
-} from "../commands/podiumPhoneGuide";
+  podiumSetupHtml,
+} from "../commands/podiumSetupGuide";
 import { registerProxyCommands } from "../commands/proxyCommands";
 import { ProxyServer } from "../server/ProxyServer";
 import { ADMIN_API_KEY_SECRET_KEY } from "../utils/constant";
 
-suite("Podium phone setup", () => {
+suite("Podium setup", () => {
   suiteSetup(async function () {
     // Finish real command registration before the tests stub the shared VS Code API.
     this.timeout(10_000);
@@ -68,13 +68,13 @@ suite("Podium phone setup", () => {
         { subscriptions: [] } as unknown as vscode.ExtensionContext,
       );
       await start();
-      assert.deepEqual(offers, [["Set up phone"]]);
+      assert.deepEqual(offers, [["Podium Anywhere"]]);
       assert.deepEqual(opened, []);
       answer();
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.deepEqual(opened, []);
       await start();
-      answer("Set up phone");
+      answer("Podium Anywhere");
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.deepEqual(opened, [guideCommands.open]);
     } finally {
@@ -136,7 +136,10 @@ suite("Podium phone setup", () => {
           onDidDispose: closed.event,
           dispose: () => closed.fire(),
         }) as unknown as vscode.WebviewPanel;
-      registerPodiumPhoneCommands(proxy, context, {
+      registerPodiumSetupCommands(proxy, context, {
+        async writeText() {
+          assert.fail("Unexpected clipboard write");
+        },
         async readText() {
           reads++;
           return "";
@@ -318,7 +321,10 @@ suite("Podium phone setup", () => {
         prompts.push(opts!);
         return pasted;
       };
-      registerPodiumPhoneCommands(proxy, context, {
+      registerPodiumSetupCommands(proxy, context, {
+        writeText: async (value) => {
+          contents = value;
+        },
         readText: async () => {
           reads++;
           if (denied) {
@@ -342,6 +348,28 @@ suite("Podium phone setup", () => {
     suiteTeardown(() => {
       windowState.dispose();
       status.dispose();
+    });
+
+    test("Copy link only writes the displayed Podium URL from the active guide", async () => {
+      const copyLink = () =>
+        handlers.get(guideCommands.copyLink)!("https://unrelated.example/");
+      await open();
+      contents = "unchanged";
+      await copyLink();
+      assert.equal(contents, "unchanged");
+      await handlers.get(guideCommands.qr)!(row);
+      assert.match(webview.html, /Copy link/);
+      active = false;
+      await copyLink();
+      assert.equal(contents, "unchanged");
+      active = true;
+      await copyLink();
+      assert.equal(contents, expected);
+      assert.equal(reads, 0);
+      closePanel();
+      contents = "after close";
+      await copyLink();
+      assert.equal(contents, "after close");
     });
 
     test("skipping to an existing port and returning never touches the clipboard", async () => {
@@ -623,7 +651,7 @@ suite("Podium phone setup", () => {
       [true, "unset", "Set Admin API Key"],
       [true, "locked", "Unlock VS Code"],
     ] as const) {
-      const html = phoneGuideHtml(port, running, status, expected);
+      const html = podiumSetupHtml(port, running, status, expected);
       assert.equal(html.match(/<li\b/g)?.length, 4);
       assert.match(html, /aria-current="step">\s*<span>1<\/span>/);
       assert.ok(html.includes(help));
@@ -637,11 +665,11 @@ suite("Podium phone setup", () => {
 
   test("keeps descriptions and actions inside the current step only", () => {
     for (const [html, step] of [
-      [phoneGuideHtml(port, true, "unset"), 1],
-      [phoneGuideHtml(port, true, "set"), 2],
-      [phoneGuideHtml(port, true, "set", undefined, "checking"), 3],
-      [phoneGuideHtml(port, true, "set", undefined, "manual"), 3],
-      [phoneGuideHtml(port, true, "set", expected), 4],
+      [podiumSetupHtml(port, true, "unset"), 1],
+      [podiumSetupHtml(port, true, "set"), 2],
+      [podiumSetupHtml(port, true, "set", undefined, "checking"), 3],
+      [podiumSetupHtml(port, true, "set", undefined, "manual"), 3],
+      [podiumSetupHtml(port, true, "set", expected), 4],
     ] as const) {
       const items = html.match(/<li\b[^>]*>[\s\S]*?<\/li>/g)!;
       assert.equal(items.length, 4);
@@ -656,7 +684,7 @@ suite("Podium phone setup", () => {
   });
 
   test("shows port setup first and allows manual QR generation as a separate step", () => {
-    const page = phoneGuideHtml(port, true, "set");
+    const page = podiumSetupHtml(port, true, "set");
     const items = page.match(/<li\b[^>]*>[\s\S]*?<\/li>/g)!;
     assert.equal(items.length, 4);
     assert.match(items[1], /Forward port <bdi>33489<\/bdi>/);
@@ -666,13 +694,17 @@ suite("Podium phone setup", () => {
       /id="clipboard-notice"[^>]*>[^<]*reads and may replace your clipboard for up to 10 seconds[\s\S]*aria-describedby="clipboard-notice"[^>]*>Forward a Port/,
     );
     assert.match(items[2], /Get your QR code/);
-    assert.match(items[3], /Scan and sign in/);
+    assert.match(items[3], /Ready to connect/);
+    assert.match(page, /<title>Podium Setup<\/title>/);
+    assert.match(page, /Agent Maestro/);
+    assert.match(page, /<h1>Podium Anywhere<\/h1>/);
+    assert.ok(!page.includes(guideCommands.copyLink));
     assert.doesNotMatch(page, /23333|<img|<script|<figure|<input/);
     assert.deepEqual(
       Array.from(page.matchAll(/href="command:([^"]+)"/g), (match) => match[1]),
       [guideCommands.forward, guideCommands.manual],
     );
-    const options = phoneGuideHtml(port, true, "set", undefined, "manual");
+    const options = podiumSetupHtml(port, true, "set", undefined, "manual");
     assert.match(options, /Copy Address and Show QR Code/);
     assert.match(options, /phone icon/);
     assert.match(options, /choose Show Podium QR Code from the menu/);
@@ -687,7 +719,7 @@ suite("Podium phone setup", () => {
   });
 
   test("embeds the QR locally and displays the destination for verification", () => {
-    const html = phoneGuideHtml(port, true, "set", expected);
+    const html = podiumSetupHtml(port, true, "set", expected);
     assert.equal(html.match(/<li\b/g)?.length, 4);
     assert.match(html, /aria-current="step">\s*<span>4<\/span>/);
     assert.ok(!html.includes(guideCommands.copy));

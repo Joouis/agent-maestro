@@ -101,7 +101,7 @@ Pick a unique marker string (e.g., `PODIUM_LIVE_TEST_<timestamp>`) so you can un
 2. **Without calling `reload`**, poll `$PW snapshot` / `$PW find "$MARKER"` every ~2–3 seconds while Codex runs:
    - Assert the new session with `$MARKER` appears automatically in the left sidebar via `/api/v1/events` SSE (`session_upsert`).
    - Click the new session in the sidebar (`$PW click <ref>`).
-   - Capture the sidebar's **Running** indicator, user message (`$MARKER`) and incoming tool cards without reloading. The transcript header shows the agent and working directory without a running badge, control mode label or normal connection badge. Check that a dropped stream shows a single connection notice and that recovery clears it. The green dot before the active work log’s step count eases from 20% to 100% opacity and back over three seconds, including when collapsed. With reduced motion, the dot stays solid.
+   - Capture the sidebar's **Running** indicator, user message (`$MARKER`) and incoming tool cards without reloading. The transcript header shows the agent and working directory without a running badge, control mode label or normal connection badge. Check that a dropped stream shows a single connection notice and that recovery clears it. The green dot before the active work log’s step count eases from 25% to 100% opacity and back over three seconds, including when collapsed. With reduced motion, the dot stays solid.
    - Take a screenshot (`$PW screenshot --filename ...`) during or right after completion.
    - Click a collapsed tool card (`$PW click <ref>`) to verify it expands and displays `Input` / `Output` and `exit 0`.
 3. Once `codex exec` exits `0`, confirm (still without reloading):
@@ -317,6 +317,10 @@ Use a fixture with more than fifteen turns at desktop and phone widths. Open Tur
 Replay synthetic edits, failures and multiple files in the same turn with a completed transcript. Expand a long footer at the live end and check that its heading stays in view. Verify a single footer per edited turn, supported paths, conservative counts and the absence of failed or read-only operations. Open an edit in a collapsed work log, including the fourth file in a patch. Confirm the requested Diff file expands, receives focus and remains above the composer. Use a Raw link for a recognized tool without a diff. Check phone and desktop overflow. No filesystem edits or calls to agents are needed.
 
 ### Mobile navigation and approval layout
+
+Hold the initial history replay and host verification in a synthetic session. Verify one automatic reconnect after 15 seconds without progress, a visible **Retry** on a second 15-second stall, and no repeated submission. Check that a new event postpones the timeout, leaving the session cancels it, and a quiet running turn after successful startup keeps its connection. Switch A → B → A and confirm one global stream and one selected-session stream, with the latest events replayed on return.
+
+Pair a Codex `request_user_input_async` call with its assistant message. Check the read-only question card, numbered options, and the answer bubble. A plain Markdown list without the matching call must remain Markdown.
 
 In a touch browser tab, check the initial login and session list before focusing any input. Try dragging the page horizontally, focus the filter, and open a conversation with a wide code block. The outer page should stay aligned with the viewport while the code block scrolls independently. Repeat after a viewport height change. Verify pinch zoom remains enabled. Report real Safari toolbar and Home Screen gestures separately from mobile WebKit emulation.
 

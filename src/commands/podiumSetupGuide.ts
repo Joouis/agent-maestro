@@ -8,6 +8,7 @@ export const guideCommands = {
   open: "agent-maestro.openPodiumOnPhone",
   qr: "agent-maestro.showPodiumQr",
   copy: "agent-maestro.copyPodiumAddress",
+  copyLink: "agent-maestro.copyPodiumLink",
   forward: "agent-maestro.forwardPodiumPort",
   manual: "agent-maestro.useForwardedPort",
   back: "agent-maestro.backToPortForwarding",
@@ -43,9 +44,10 @@ function action(
   return `<a class="${style}" href="command:${command}"${description}>${label}</a>`;
 }
 
-const mark = `<svg viewBox="0 0 32 32" aria-hidden="true">
-  <path d="M20 16v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h9M10 25h3"/>
-  <path fill="currentColor" stroke="none" d="M22 1Q23 8 29 9Q23 10 22 17Q21 10 15 9Q21 8 22 1M13 10Q13.5 14 17 14.5Q13.5 15 13 19Q12.5 15 9 14.5Q12.5 14 13 10"/>
+const mark = `<svg viewBox="0 0 56 56" aria-hidden="true">
+  <path stroke="none" fill="#fbbf24" d="M22 4Q23 9 28 10Q23 11 22 16Q21 11 16 10Q21 9 22 4M41 10Q42 16 48 17Q42 18 41 24Q40 18 34 17Q40 16 41 10M9 17Q10 23 16 24Q10 25 9 31Q8 25 2 24Q8 23 9 17M17 31Q19 40 28 42Q19 44 17 53Q15 44 6 42Q15 40 17 31"/>
+  <path stroke="currentColor" stroke-width="6" d="M24 24 49 49"/>
+  <path stroke="var(--canvas)" stroke-width="2" d="M24 24 31 31"/>
 </svg>`;
 const checkmark =
   '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4.5 10 3.5 3.5 7.5-7.5"/></svg>';
@@ -65,7 +67,7 @@ function setup(
     return `<p>Unlock VS Code secret storage to check your Admin API Key.</p>
       <div class="actions">${action(guideCommands.open, "Check again", "primary")}</div>`;
   }
-  return `<p>Save the key somewhere you can access on your phone. You’ll need it to sign in.</p>
+  return `<p>Keep the key handy. You’ll need it to sign in from a new browser.</p>
     <div class="actions">${action(guideCommands.admin, "Set Admin API Key", "primary")}${action(guideCommands.open, "Check again")}</div>`;
 }
 
@@ -93,14 +95,16 @@ function scan(port: number, url: string): string {
     <img alt="Scan to open Podium" src="data:image/svg+xml;base64,${qr}">
     <div>
       <p>In <strong>Ports</strong>, verify that <bdi>${port}</bdi> uses <strong>Private</strong> and <strong>HTTP</strong>. Check that the host below matches the forwarded address.</p>
-      <code>${url}</code>
+      <div class="link-row"><code>${url}</code>
+        <a class="copy-link" href="command:${guideCommands.copyLink}" title="Copy link" aria-label="Copy link"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M4 13H3a1 1 0 0 1-1-1V4a2 2 0 0 1 2-2h8a1 1 0 0 1 1 1v1"/></svg></a>
+      </div>
       <div class="address">Only the address is encoded. ${action(guideCommands.qr, "Change address")}</div>
-      <p>Scan with your phone camera. Sign in with the same GitHub account as VS Code, then enter your Admin API Key.</p>
+      <p>Scan or open the link. Use the same GitHub account as VS Code, then enter your Admin API Key.</p>
     </div>
   </div>`;
 }
 
-export function phoneGuideHtml(
+export function podiumSetupHtml(
   port: number,
   running: boolean,
   admin: ApiKeyState["status"],
@@ -124,17 +128,19 @@ export function phoneGuideHtml(
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Podium on Your Phone</title>
+<title>Podium Setup</title>
 <style>${styles}</style></head>
 <body><main>
-  <header>${mark}<div><h1>Podium on your phone</h1>
-    <p>Follow sessions and reply while VS Code stays open.</p></div>
+  <header>
+    <div class="brand">${mark}Agent Maestro</div>
+    <h1>Podium Anywhere</h1>
+    <p>Follow sessions and reply from any browser while VS Code stays open.</p>
   </header>
-  <ol aria-label="Phone setup">
+  <ol aria-label="Podium setup">
     ${step(1, !running ? "Start Agent Maestro" : ready ? "Admin API Key set" : "Set up your Admin API Key", setup(port, running, admin))}
     ${step(2, url ? `Address for port <bdi>${port}</bdi>` : `Forward port <bdi>${port}</bdi>`, forward(port))}
     ${step(3, url ? "QR code ready" : "Get your QR code", getAddress(port, mode === "checking"))}
-    ${step(4, "Scan and sign in", url ? scan(port, url) : "")}
+    ${step(4, "Ready to connect", url ? scan(port, url) : "")}
   </ol>
   <footer>To disconnect, choose <strong>Stop Forwarding</strong> for port <bdi>${port}</bdi> in Ports.</footer>
 </main></body></html>`;
@@ -163,8 +169,9 @@ main { width: min(640px, 100% - 56px); margin: clamp(32px, 10vh, 104px) auto 20p
 main:dir(rtl) { text-align: right }
 h1, h2, p, ol { margin: 0; padding: 0 }
 h1, h2, strong { color: var(--ink); font-weight: 600 }
-header { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 32px }
-header svg { width: 32px; height: 32px; margin-inline-start: -2px; flex: none; color: var(--accent) }
+header { margin-bottom: 28px }
+.brand { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; font-size: 1em; font-weight: 500; color: var(--text) }
+.brand svg { width: 23px; height: 23px; margin-inline-start: -1px; flex: none; color: var(--ink) }
 header p { margin-top: 4px; color: var(--muted) }
 h1 { font-size: clamp(21px, 3vw, 26px); line-height: 1.25; letter-spacing: -.035em }
 h2 { font-size: 1.16em; line-height: 24px; letter-spacing: -.01em }
@@ -203,16 +210,26 @@ footer strong { color: inherit }
 .scan img { flex: none; width: 180px; max-width: 100%; height: auto; padding: 4px; background: white; border-radius: 9px }
 .scan > div { min-width: 0 }
 .scan p:first-child { margin: 0 }
-code { display: block; direction: ltr; unicode-bidi: isolate; text-align: match-parent; margin: 8px 0 5px; font: .94em/1.45 var(--vscode-editor-font-family); color: var(--ink); background: var(--tint); padding: 7px 9px; border-radius: 5px; overflow-wrap: anywhere; user-select: all }
+.link-row { display: flex; align-items: center; gap: 6px; margin: 8px 0 5px; padding-inline-start: 9px; background: var(--tint); border-radius: 5px }
+code { min-width: 0; flex: 1; direction: ltr; unicode-bidi: isolate; text-align: match-parent; padding: 7px 0; background: transparent; font: .94em/1.45 var(--vscode-editor-font-family); color: var(--ink); overflow-wrap: anywhere; user-select: all }
+.copy-link { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 5px; flex: none }
+.copy-link:hover { background: var(--tint) }
 .address { justify-content: space-between; margin-bottom: 12px }
 footer { border-block-start: 1px solid var(--line); padding-top: 16px }
 @media(max-height: 540px) {
   main { margin-block: 14px }
   header { margin-bottom: 16px }
+  .brand { margin-bottom: 4px }
   header p { display: none }
   li { padding-bottom: 12px }
   .actions, .hint, .scan { margin-top: 7px }
   footer { padding-top: 10px }
+}
+@media(min-width: 481px) {
+  header { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 24px }
+  .brand { grid-area: 1 / 2; margin: 0; color: var(--muted) }
+  .brand svg { width: 20px; height: 20px; color: var(--text) }
+  header p { grid-column: 1 / -1 }
 }
 @media(max-width: 600px) {
   main { width: calc(100% - 32px); margin-top: 20px }

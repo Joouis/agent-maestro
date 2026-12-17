@@ -181,7 +181,7 @@
       },
       {
         "command": "agent-maestro.openPodiumOnPhone",
-        "title": "Open Podium on Your Phone",
+        "title": "Set Up Podium Anywhere",
         "category": "Agent Maestro"
       },
       {
@@ -221,7 +221,7 @@
       "ports/item/port/inline": [
         {
           "command": "agent-maestro.showPodiumQr",
-          "when": "tunnelType == Forwarded && agent-maestro.phoneGuideOpen && !remoteName",
+          "when": "tunnelType == Forwarded && agent-maestro.podiumSetupOpen && !remoteName",
           "group": "navigation@1"
         }
       ],

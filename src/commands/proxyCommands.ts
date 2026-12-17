@@ -4,7 +4,7 @@ import { ProxyServer } from "../server/ProxyServer";
 import { ANOTHER_INSTANCE_RUNNING_MESSAGE } from "../utils/constant";
 import { logger } from "../utils/logger";
 import { createCommandHandler } from "./commandHandler";
-import { guideCommands } from "./podiumPhoneGuide";
+import { guideCommands } from "./podiumSetupGuide";
 
 export function registerProxyCommands(
   proxy: ProxyServer,
@@ -22,7 +22,7 @@ export function registerProxyCommands(
         const result = await proxy.start();
 
         if (result.started) {
-          const setup = "Set up phone";
+          const setup = "Podium Anywhere";
           // Activation must not wait for the startup notification to be dismissed.
           void vscode.window
             .showInformationMessage(

@@ -5,9 +5,9 @@ import { createCommandHandler } from "./commandHandler";
 import {
   ADDRESS_LOOKUP_TIMEOUT_MS,
   guideCommands,
-  phoneGuideHtml,
   podiumAddress,
-} from "./podiumPhoneGuide";
+  podiumSetupHtml,
+} from "./podiumSetupGuide";
 
 const CHECK_INTERVAL_MS = 500;
 
@@ -52,10 +52,11 @@ export function addressFromPortRow(
   );
 }
 
-export function registerPodiumPhoneCommands(
+export function registerPodiumSetupCommands(
   proxy: ProxyServer,
   context: vscode.ExtensionContext,
-  clipboard: Pick<vscode.Clipboard, "readText"> = vscode.env.clipboard,
+  clipboard: Pick<vscode.Clipboard, "readText" | "writeText"> = vscode.env
+    .clipboard,
 ): void {
   let panel: vscode.WebviewPanel | undefined;
   let address: string | undefined;
@@ -84,7 +85,7 @@ export function registerPodiumPhoneCommands(
     if (!isRunning) {
       address = undefined;
     }
-    const html = phoneGuideHtml(
+    const html = podiumSetupHtml(
       port,
       isRunning,
       keyStatus,
@@ -99,7 +100,7 @@ export function registerPodiumPhoneCommands(
   function open() {
     if (vscode.env.remoteName) {
       void vscode.window.showInformationMessage(
-        "Open the phone guide in the local VS Code window running Agent Maestro.",
+        "Open Podium Setup in the local VS Code window running Agent Maestro.",
       );
       return;
     }
@@ -107,8 +108,8 @@ export function registerPodiumPhoneCommands(
       panel.reveal();
     } else {
       panel = vscode.window.createWebviewPanel(
-        "agent-maestro.podiumPhone",
-        "Podium on Your Phone",
+        "agent-maestro.podiumSetup",
+        "Podium Setup",
         vscode.ViewColumn.Active,
         {
           enableScripts: false,
@@ -124,7 +125,7 @@ export function registerPodiumPhoneCommands(
       );
       void vscode.commands.executeCommand(
         "setContext",
-        "agent-maestro.phoneGuideOpen",
+        "agent-maestro.podiumSetupOpen",
         true,
       );
       const changes = proxy.onDidChangePodiumStatus(render);
@@ -151,7 +152,7 @@ export function registerPodiumPhoneCommands(
         step = "forward";
         void vscode.commands.executeCommand(
           "setContext",
-          "agent-maestro.phoneGuideOpen",
+          "agent-maestro.podiumSetupOpen",
           false,
         );
       });
@@ -196,7 +197,7 @@ export function registerPodiumPhoneCommands(
         open();
       }
       void vscode.window.showWarningMessage(
-        `Select the local Dev Tunnel row for port ${port}, or use Paste Forwarded Address in the phone guide.`,
+        `Select the local Dev Tunnel row for port ${port}, or use Paste Forwarded Address in Podium Setup.`,
       );
       return;
     }
@@ -351,7 +352,7 @@ export function registerPodiumPhoneCommands(
         ) {
           await proxy.refreshApiKey("admin");
         }
-      }, "Could not open the phone guide"),
+      }, "Could not open Podium Setup"),
     ),
     vscode.commands.registerCommand(
       guideCommands.qr,
@@ -365,6 +366,21 @@ export function registerPodiumPhoneCommands(
     ),
     vscode.commands.registerCommand(guideCommands.back, () =>
       selectStep("forward"),
+    ),
+    vscode.commands.registerCommand(
+      guideCommands.copyLink,
+      createCommandHandler(async () => {
+        if (
+          !panel?.active ||
+          !address ||
+          !proxy.getStatus().isRunning ||
+          proxy.getApiKeys().admin.status !== "set"
+        ) {
+          return;
+        }
+        await clipboard.writeText(address);
+        vscode.window.setStatusBarMessage("Podium link copied", 2000);
+      }, "Could not copy the Podium link"),
     ),
     vscode.commands.registerCommand(
       guideCommands.copy,
