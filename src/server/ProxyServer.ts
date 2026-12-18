@@ -29,7 +29,11 @@ import {
 } from "../agents/drivers/cwdValidation";
 import { SessionHub } from "../agents/sessionHub";
 import { AgentControlError, type PodiumSettings } from "../agents/types";
-import { DEFAULT_CONFIG, readConfiguration } from "../utils/config";
+import {
+  CONFIG_KEYS,
+  DEFAULT_CONFIG,
+  readConfiguration,
+} from "../utils/config";
 import {
   ADMIN_API_KEY_SECRET_KEY,
   ANOTHER_INSTANCE_RUNNING_MESSAGE,
@@ -71,6 +75,7 @@ import {
 import {
   createCorsMiddleware,
   createOriginGuardMiddleware,
+  isSameOrigin,
 } from "./middleware/originMiddleware";
 import {
   NotificationManager,
@@ -120,6 +125,8 @@ export interface ProxyServerOptions {
   getWorkspaceFolders?: () => Array<{ name: string; path: string }>;
   /** Override `agent-maestro.allowOutsideWorkspaceAccess` (useful in tests). */
   getAllowOutsideWorkspaceAccess?: () => boolean;
+  /** Pair with the test configuration reader to avoid changing VS Code settings. */
+  setAllowOutsideWorkspaceAccess?: (enabled: boolean) => Promise<void>;
   /** Override disconnect grace period before releasing external hook prompts (default 15_000ms). */
   awayDisconnectGraceMs?: number;
   /** Override platform for cross-OS hook checks (useful in tests). */
@@ -217,6 +224,9 @@ export class ProxyServer {
     path: string;
   }>;
   private readonly customGetAllowOutsideWorkspaceAccess?: () => boolean;
+  private readonly setAllowOutsideWorkspaceAccess?: (
+    enabled: boolean,
+  ) => Promise<void>;
   private readonly awayDisconnectGraceMs: number;
   private readonly platformOverride?: NodeJS.Platform;
   private readonly podiumSseKeepAliveMs?: number;
@@ -262,6 +272,19 @@ export class ProxyServer {
     this.customGetWorkspaceFolders = options.getWorkspaceFolders;
     this.customGetAllowOutsideWorkspaceAccess =
       options.getAllowOutsideWorkspaceAccess;
+    this.setAllowOutsideWorkspaceAccess =
+      options.setAllowOutsideWorkspaceAccess ??
+      (options.getAllowOutsideWorkspaceAccess
+        ? undefined
+        : async (enabled) => {
+            await vscode.workspace
+              .getConfiguration()
+              .update(
+                CONFIG_KEYS.ALLOW_OUTSIDE_WORKSPACE_ACCESS,
+                enabled,
+                vscode.ConfigurationTarget.Global,
+              );
+          });
     this.awayDisconnectGraceMs =
       options.awayDisconnectGraceMs ?? DEFAULT_AWAY_DISCONNECT_GRACE_MS;
     this.platformOverride = options.platform;
@@ -1221,6 +1244,21 @@ export class ProxyServer {
       endpointManager: this.endpointManager,
       notificationManager: this.notificationManager,
       checkFederationAccess: (c) => this.checkFederationAccess(c),
+      canSetWorkspaceAccess: (c) => {
+        // Recheck after body parsing. A keyless loopback request must never grant global file writes.
+        if (
+          this.stopping ||
+          this.apiKeys.admin.status !== "set" ||
+          !checkAdminRequest(c, this.apiKeys, this.sessionStore).ok
+        ) {
+          return false;
+        }
+        const origin = c.req.header("origin");
+        return origin !== undefined
+          ? isSameOrigin(origin, c, readConfiguration().proxyServerCorsOrigins)
+          : !c.req.header("cookie");
+      },
+      setAllowOutsideWorkspaceAccess: this.setAllowOutsideWorkspaceAccess,
       canUseExternalReplies: (c) =>
         this.checkFederationAccess(c) &&
         (!c.req.header("x-am-peer-hop") || this.apiKeys.admin.status === "set"),

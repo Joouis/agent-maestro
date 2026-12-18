@@ -66,6 +66,7 @@ interface TranscriptPaneProps {
   onPendingSelect?: (target: PendingTarget) => void;
   onNextPending?: () => void;
   readingPositions?: Map<string, ReadingPosition>;
+  previewCovering?: boolean;
   earlierTurns?: EarlierTurns;
   replayComplete?: boolean;
   startup?: StartupPhase;
@@ -150,6 +151,7 @@ export function TranscriptPane({
   pendingInteractions,
   loading,
   readingPositions,
+  previewCovering,
   earlierTurns,
   replayComplete = !loading,
   startup,
@@ -402,6 +404,7 @@ export function TranscriptPane({
   } = useTranscriptScroll({
     sessionId: session?.id,
     positions: readingPositions,
+    previewCovering,
     replayComplete,
     onNearTop: earlierTurns?.state === "ready" ? earlierTurns.load : undefined,
     hasHistoryButton: !!earlierTurns,

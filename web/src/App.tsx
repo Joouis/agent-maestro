@@ -57,8 +57,13 @@ import {
   type RestoredDraftState,
   purgeEndpointDraftStorage,
 } from "./components/NewChatPane";
+import {
+  ResourcePreview,
+  useResourcePreview,
+} from "./components/ResourcePreview";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
+import { PreviewLinks } from "./components/previewLinks";
 import { ReplyDrafts } from "./components/replyDrafts";
 import {
   excludedEndpoints,
@@ -458,6 +463,7 @@ export function App() {
     const channel = new BroadcastChannel("podium:sign-out");
     signOutChannel.current = channel;
     channel.onmessage = () => {
+      setAuthStatus(null);
       drafts.clear();
       pendingForkRef.current = null;
       readingPositions.current.clear();
@@ -1927,12 +1933,35 @@ export function App() {
     setSelectedSessionId(null);
   }, [newChatView]);
 
+  const previewOwner =
+    selectedSessionEndpointId === "local" ? localNode : selectedPeer;
+  // Preserve a loaded document across transport outages only while its owner is still trusted.
+  const keepPreview =
+    selectedSessionEndpointId === "local" ||
+    (selectedPeer?.enabled &&
+      (selectedPeer.status === "connected" ||
+        selectedPeer.status === "connecting" ||
+        selectedPeer.status === "unreachable"));
+  const preview = useResourcePreview(
+    isAuthorized &&
+      keepPreview &&
+      localNode?.nodeId &&
+      selectedSession &&
+      previewOwner?.nodeId
+      ? JSON.stringify([
+          localNode?.nodeId,
+          previewOwner.nodeId,
+          selectedSession.id,
+        ])
+      : undefined,
+  );
   const handleBackMobile = useSessionHistory(
     selectedSessionId,
     isCreatingChat,
     handleSelectSession,
     handleStartNewChat,
     showSessionList,
+    preview,
   );
   const handleBackMobileRef = useRef(handleBackMobile);
   handleBackMobileRef.current = handleBackMobile;
@@ -2576,6 +2605,7 @@ export function App() {
     setSessionsLoading(false);
     remoteAgentsEpochRef.current = {};
     forkingSessionIdRef.current = null;
+    setAuthStatus(null);
     verifyHosts(undefined);
     drafts.clear();
     readingPositions.current.clear();
@@ -3341,8 +3371,9 @@ export function App() {
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
+          inert={preview.covering}
           className={`h-full w-full md:flex md:w-auto ${
             selectedSessionId || isCreatingChat ? "hidden md:flex" : "flex"
           }`}
@@ -3403,6 +3434,7 @@ export function App() {
         </div>
 
         <div
+          inert={preview.covering}
           className={`h-full min-w-0 flex-1 ${
             selectedSessionId || isCreatingChat ? "flex" : "hidden md:flex"
           }`}
@@ -3439,74 +3471,99 @@ export function App() {
               }}
             />
           ) : (
-            <TranscriptPane
-              session={selectedSession}
-              configOptions={
-                sessionConfigOptions?.sessionId === selectedSessionId
-                  ? sessionConfigOptions.options
-                  : null
-              }
-              configOptionsLoading={configOptionsLoading}
-              events={currentHistory ? events : []}
-              readingPositions={readingPositions.current}
-              earlierTurns={earlierTurns}
-              replayComplete={replayComplete}
-              startup={startup.phase}
-              optimisticUserText={
-                optimisticUserMessage?.sessionId === selectedSessionId
-                  ? optimisticUserMessage.text
-                  : null
-              }
-              pendingInteractions={currentHistory ? pendingInteractions : []}
-              loading={!currentHistory || eventsLoading}
-              connectionState={selectedSessionId ? sessionConn : globalConn}
-              globalConnectionState={globalConn}
-              podiumSettings={podiumSettings}
-              resolvedTheme={resolvedTheme}
-              hasRemoteEndpoints={endpoints.length > 0}
-              streamError={streamError}
-              onRetryStream={() => {
-                setPeerStreamError(null);
-                if (!selectedRow || startup.phase === "stalled")
-                  return startup.retry();
-                setStreamRetryNonce((n) => n + 1);
-              }}
-              onStartNewChat={handleStartNewChat}
-              onRestoreOptimisticToDraft={handleRestoreOptimisticToDraft}
-              onBackMobile={handleBackMobile}
-              pendingTarget={pendingTarget}
-              onPendingSelect={setPendingTarget}
-              onNextPending={pendingTargets.length ? goToPending : undefined}
-              forking={
-                selectedSessionId !== null &&
-                forkingSessionId === selectedSessionId
-              }
-              forkDisabled={forkingSessionId !== null || !ownerReady}
-              ownerReady={ownerReady}
-              onForkSession={handleForkSession}
-              replyDrafts={drafts}
-              onRetryReply={retryReply}
-              onRefreshLiveSession={
-                startup.complete ? refreshLiveSession : undefined
-              }
-              deliveryReady={
-                replyReady && !!selectedRow && !retired(selectedRow.id)
-              }
-              onSelectSession={handleSelectSession}
-              onRenameSession={handleRenameSession}
-              onUpdateSessionConfig={handleUpdateSessionConfig}
-              onRefreshSession={handleRefreshSelectedSession}
-              onSendMessage={handleSendMessage}
-              onInterruptTurn={handleInterruptTurn}
-              onRespondInteraction={handleRespondInteraction}
-              onToggleAwayMode={handleToggleAwayMode}
-              onOpenRemoteApprovalModal={() => {
-                setRemoteModalReturnFocusSelector(undefined);
-                setRemoteModalOpen(true);
-              }}
-            />
+            <PreviewLinks.Provider value={preview.open}>
+              <TranscriptPane
+                session={selectedSession}
+                configOptions={
+                  sessionConfigOptions?.sessionId === selectedSessionId
+                    ? sessionConfigOptions.options
+                    : null
+                }
+                configOptionsLoading={configOptionsLoading}
+                events={currentHistory ? events : []}
+                readingPositions={readingPositions.current}
+                previewCovering={preview.covering}
+                earlierTurns={earlierTurns}
+                replayComplete={replayComplete}
+                startup={startup.phase}
+                optimisticUserText={
+                  optimisticUserMessage?.sessionId === selectedSessionId
+                    ? optimisticUserMessage.text
+                    : null
+                }
+                pendingInteractions={currentHistory ? pendingInteractions : []}
+                loading={!currentHistory || eventsLoading}
+                connectionState={selectedSessionId ? sessionConn : globalConn}
+                globalConnectionState={globalConn}
+                podiumSettings={podiumSettings}
+                resolvedTheme={resolvedTheme}
+                hasRemoteEndpoints={endpoints.length > 0}
+                streamError={streamError}
+                onRetryStream={() => {
+                  setPeerStreamError(null);
+                  if (!selectedRow || startup.phase === "stalled")
+                    return startup.retry();
+                  setStreamRetryNonce((n) => n + 1);
+                }}
+                onStartNewChat={handleStartNewChat}
+                onRestoreOptimisticToDraft={handleRestoreOptimisticToDraft}
+                onBackMobile={handleBackMobile}
+                pendingTarget={pendingTarget}
+                onPendingSelect={setPendingTarget}
+                onNextPending={pendingTargets.length ? goToPending : undefined}
+                forking={
+                  selectedSessionId !== null &&
+                  forkingSessionId === selectedSessionId
+                }
+                forkDisabled={forkingSessionId !== null || !ownerReady}
+                ownerReady={ownerReady}
+                onForkSession={handleForkSession}
+                replyDrafts={drafts}
+                onRetryReply={retryReply}
+                onRefreshLiveSession={
+                  startup.complete ? refreshLiveSession : undefined
+                }
+                deliveryReady={
+                  replyReady && !!selectedRow && !retired(selectedRow.id)
+                }
+                onSelectSession={handleSelectSession}
+                onRenameSession={handleRenameSession}
+                onUpdateSessionConfig={handleUpdateSessionConfig}
+                onRefreshSession={handleRefreshSelectedSession}
+                onSendMessage={handleSendMessage}
+                onInterruptTurn={handleInterruptTurn}
+                onRespondInteraction={handleRespondInteraction}
+                onToggleAwayMode={handleToggleAwayMode}
+                onOpenRemoteApprovalModal={() => {
+                  setRemoteModalReturnFocusSelector(undefined);
+                  setRemoteModalOpen(true);
+                }}
+              />
+            </PreviewLinks.Provider>
           )}
         </div>
+        {preview.current && selectedSession && previewOwner?.nodeId && (
+          <ResourcePreview
+            key={preview.current.id}
+            entry={preview.current}
+            preview={preview}
+            sessionId={selectedSession.id}
+            ownerNodeId={previewOwner.nodeId}
+            ownerReady={ownerReady}
+            canUpdateAccess={
+              authStatus.adminKeyConfigured &&
+              (selectedSessionEndpointId === "local" ||
+                !!selectedPeer?.hasApiKey)
+            }
+            host={
+              previewOwner.hostname ||
+              selectedSession.endpointName ||
+              "Session host"
+            }
+            theme={resolvedTheme}
+            onAuthError={handleControlError}
+          />
+        )}
       </div>
 
       {doctorModalOpen && (

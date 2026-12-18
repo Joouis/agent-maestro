@@ -51,9 +51,13 @@ import {
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
   SessionDeltaSchema,
+  type SessionPreviewRequest,
+  SessionPreviewSchema,
   SessionProjectsSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
+  type WorkspaceAccess,
+  WorkspaceAccessSchema,
 } from "../schemas/podium";
 import {
   type TranscriptWindow,
@@ -742,7 +746,7 @@ export class EndpointManager {
     }
   }
 
-  matchesPinOwner(id: string, nodeId?: string): boolean {
+  matchesVerifiedOwner(id: string, nodeId?: string): boolean {
     const peer = this.endpoints.get(id);
     return (
       !!nodeId &&
@@ -1457,8 +1461,11 @@ export class EndpointManager {
     }
 
     if (status === 403) {
-      if (code === "workspace_forbidden") {
-        return new EndpointOperationError(403, "workspace_forbidden", message);
+      if (
+        code === "workspace_forbidden" ||
+        code === "preview_outside_workspace"
+      ) {
+        return new EndpointOperationError(403, code, message);
       }
       if (code === "host_not_allowed" || message === "Host not allowed") {
         return new EndpointOperationError(
@@ -2605,7 +2612,11 @@ export class EndpointManager {
       state.verifiedTicket = ticket;
       return { normalized, apiKey, ticket, authRequired: node.authRequired };
     } catch (err) {
-      if (err instanceof EndpointOperationError && isStillCurrent()) {
+      if (
+        err instanceof EndpointOperationError &&
+        !options?.signal?.aborted &&
+        isStillCurrent()
+      ) {
         this.setEndpointStatus(state, this.errorCodeToStatus(err.code), {
           lastError: err.message,
           lastErrorCode: err.code,
@@ -2652,7 +2663,7 @@ export class EndpointManager {
       throw new EndpointOperationError(
         403,
         "federation_admin_key_required",
-        "External replies require an authenticated destination",
+        "This operation requires an authenticated destination",
       );
     }
 
@@ -2692,6 +2703,7 @@ export class EndpointManager {
       );
       if (
         mapped.status === 502 &&
+        !signal?.aborted &&
         gen === state.generation &&
         this.endpoints.get(state.record.id) === state
       ) {
@@ -3036,6 +3048,75 @@ export class EndpointManager {
       session,
       ...(raw.turnId ? { turnId: raw.turnId } : {}),
     };
+  }
+
+  async proxyUpdateWorkspaceAccess(
+    endpointId: string,
+    input: WorkspaceAccess,
+  ): Promise<WorkspaceAccess> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const generation = state.generation;
+    if (!this.matchesVerifiedOwner(endpointId, input.ownerNodeId)) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "The target computer changed. Refresh the preview.",
+      );
+    }
+    const result = await this.requestPeerJson(state, {
+      path: "/api/v1/podium/settings/workspace-access",
+      method: "PATCH",
+      body: input,
+      schema: WorkspaceAccessSchema,
+      requireAdmin: true,
+      isMutation: true,
+    });
+    if (
+      this.endpoints.get(endpointId) !== state ||
+      generation !== state.generation ||
+      result.ownerNodeId !== input.ownerNodeId ||
+      result.allowOutsideWorkspaceAccess !== input.allowOutsideWorkspaceAccess
+    ) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "Could not verify the change. Check workspace access on the session computer.",
+      );
+    }
+    return result;
+  }
+
+  async proxySessionPreview(
+    endpointId: string,
+    remoteSessionId: string,
+    input: SessionPreviewRequest,
+    signal: AbortSignal,
+  ) {
+    const state = this.requireEnabledEndpoint(endpointId);
+    if (!this.matchesVerifiedOwner(endpointId, input.ownerNodeId)) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "The session owner changed. Refresh the session list.",
+      );
+    }
+    const result = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/preview`,
+      method: "POST",
+      body: input,
+      schema: SessionPreviewSchema,
+      signal,
+      requireAdmin: true,
+      maxBodyBytes: 6 * 1024 * 1024,
+    });
+    if (!this.matchesVerifiedOwner(endpointId, input.ownerNodeId)) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "The session owner changed. Refresh the session list.",
+      );
+    }
+    return result;
   }
 
   async proxyGetSession(

@@ -80,6 +80,8 @@ import {
   SendMessageRequestSchema,
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
+  SessionPreviewRequestSchema,
+  SessionPreviewSchema,
   SessionProjectsSchema,
   TestEndpointRequestSchema,
   UnifiedEventSchema,
@@ -88,8 +90,10 @@ import {
   UpdatePodiumSettingsRequestSchema,
   UpdatePushSubscriptionRequestSchema,
   UpdateSessionConfigRequestSchema,
+  UpdateWorkspaceAccessSchema,
   UpsertPushSubscriptionRequestSchema,
   VapidKeyResponseSchema,
+  WorkspaceAccessSchema,
 } from "../schemas/podium";
 import {
   PodiumPreferences,
@@ -98,6 +102,7 @@ import {
   modelPreferencesSchema,
   pinSchema,
 } from "../utils/podiumPreferences";
+import { readSessionPreview } from "../utils/sessionPreview";
 import { sessionProjects } from "../utils/sessionProjects";
 import { transcriptWindow } from "../utils/transcriptWindow";
 
@@ -192,6 +197,8 @@ export interface PodiumRoutesOptions {
   getWorkspaceFolders?: () => PodiumWorkspaceFolder[];
   /** Mirrors `agent-maestro.allowOutsideWorkspaceAccess` (defaults to `false`). */
   getAllowOutsideWorkspaceAccess?: () => boolean;
+  canSetWorkspaceAccess?: (c: Context) => boolean;
+  setAllowOutsideWorkspaceAccess?: (enabled: boolean) => Promise<void>;
   /** Returns resolved agent storage homes (excluded from eligible recent dirs). */
   getAgentHomes?: () => string[];
   /** Optional platform override for deterministic cross-platform tests. */
@@ -748,6 +755,27 @@ const getPodiumDirectoriesRoute = createRoute({
   },
 });
 
+const previewSessionRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/preview",
+  tags: ["Podium"],
+  summary: "Preview a current workspace file on the session owner",
+  request: {
+    params: z.object({ id: z.string().min(1) }),
+    body: {
+      required: true,
+      content: { "application/json": { schema: SessionPreviewRequestSchema } },
+    },
+  },
+  responses: {
+    200: {
+      description: "Read-only file preview",
+      content: { "application/json": { schema: SessionPreviewSchema } },
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
 const getSessionRoute = createRoute({
   method: "get",
   path: "/sessions/{id}",
@@ -1066,6 +1094,31 @@ const getPodiumSettingsRoute = createRoute({
       },
       description: "Podium settings controller unavailable",
     },
+  },
+});
+
+const updateWorkspaceAccessRoute = createRoute({
+  method: "patch",
+  path: "/podium/settings/workspace-access",
+  tags: ["Podium"],
+  summary:
+    "Set persistent access outside open VS Code folders on a verified host (Admin authentication required)",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: UpdateWorkspaceAccessSchema } },
+    },
+  },
+  responses: {
+    200: {
+      description: "Effective workspace access on the requested host",
+      content: { "application/json": { schema: WorkspaceAccessSchema } },
+    },
+    401: {
+      description: "Sign in with the host Admin API Key",
+      content: { "application/json": { schema: ErrorResponseSchema } },
+    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -2383,7 +2436,9 @@ export function registerPodiumRoutes(
           );
         }
         if (owner.scope === "remote") {
-          if (!owner.manager.matchesPinOwner(owner.endpointId, pin.nodeId)) {
+          if (
+            !owner.manager.matchesVerifiedOwner(owner.endpointId, pin.nodeId)
+          ) {
             return c.json(
               { message: "Reconnect the original machine before pinning." },
               409,
@@ -2396,7 +2451,7 @@ export function registerPodiumRoutes(
           if (
             !session ||
             session.id !== `ep:${owner.endpointId}:${pin.sessionId}` ||
-            !owner.manager.matchesPinOwner(owner.endpointId, pin.nodeId)
+            !owner.manager.matchesVerifiedOwner(owner.endpointId, pin.nodeId)
           ) {
             return c.json(
               { message: "The remote session is no longer available." },
@@ -2550,6 +2605,58 @@ export function registerPodiumRoutes(
         error,
         "Failed to list Podium directories",
         "Failed to list directories",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(previewSessionRoute, async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const { id } = c.req.valid("param");
+    const input = c.req.valid("json");
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const preview = await target.manager.proxySessionPreview(
+          target.endpointId,
+          target.remoteSessionId,
+          input,
+          c.req.raw.signal,
+        );
+        return c.json(preview, 200);
+      }
+      const owner = endpointManager?.getLocalNodeInfo();
+      if (owner?.nodeId !== input.ownerNodeId) {
+        return c.json(
+          {
+            message: "The session owner changed. Refresh the session list.",
+            code: "endpoint_modified",
+          },
+          409,
+        );
+      }
+      const row = await resolveHub().getSession(target.localSessionId);
+      if (!row) {
+        return c.json(
+          { message: "Session not found", code: "session_not_found" },
+          404,
+        );
+      }
+      const preview = await readSessionPreview(
+        row.cwd,
+        input,
+        getWorkspaceFolders(),
+        {
+          allowOutside: getAllowOutsideWorkspaceAccess(),
+          host: owner.hostname,
+        },
+      );
+      return c.json(preview, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Session file preview failed",
+        "Could not load this preview.",
       );
       return c.json(err.body, err.status);
     }
@@ -4103,6 +4210,101 @@ export function registerPodiumRoutes(
     }
     const settings = await settingsController.getPodiumSettings();
     return c.json(settings, 200);
+  });
+
+  let updatingWorkspaceAccess = false;
+  app.openapi(updateWorkspaceAccessRoute, async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (!options.canSetWorkspaceAccess?.(c)) {
+      return c.json(
+        {
+          code: "workspace_forbidden",
+          message:
+            "Sign in to Podium on this host with an Admin key or change the setting in VS Code.",
+        },
+        403,
+      );
+    }
+    const { endpointId, ...input } = c.req.valid("json");
+    try {
+      const target = resolveRemoteEndpointParam(c, endpointId);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyUpdateWorkspaceAccess(
+          target.endpointId,
+          input,
+        );
+        return c.json(result, 200);
+      }
+      if (endpointManager?.getLocalNodeInfo().nodeId !== input.ownerNodeId) {
+        return c.json(
+          {
+            code: "endpoint_modified",
+            message: "The target computer changed. Refresh the preview.",
+          },
+          409,
+        );
+      }
+      if (!options.setAllowOutsideWorkspaceAccess) {
+        return c.json(
+          {
+            code: "workspace_update_unavailable",
+            message:
+              "Change workspace access in VS Code on the session computer.",
+          },
+          503,
+        );
+      }
+      if (updatingWorkspaceAccess) {
+        return c.json(
+          {
+            code: "workspace_update_busy",
+            message: "Workspace access is being updated. Refresh the preview.",
+          },
+          409,
+        );
+      }
+      updatingWorkspaceAccess = true;
+      try {
+        if (
+          getAllowOutsideWorkspaceAccess() !== input.allowOutsideWorkspaceAccess
+        ) {
+          await options.setAllowOutsideWorkspaceAccess(
+            input.allowOutsideWorkspaceAccess,
+          );
+        }
+        if (
+          getAllowOutsideWorkspaceAccess() !== input.allowOutsideWorkspaceAccess
+        ) {
+          return c.json(
+            {
+              code: "workspace_update_failed",
+              message:
+                "VS Code did not apply the setting. Check the user settings on the session computer.",
+            },
+            409,
+          );
+        }
+        return c.json(input, 200);
+      } catch {
+        return c.json(
+          {
+            code: "workspace_update_failed",
+            message:
+              "Could not save workspace access. Check the VS Code settings on the session computer.",
+          },
+          409,
+        );
+      } finally {
+        updatingWorkspaceAccess = false;
+      }
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Workspace access update failed",
+        "Could not update workspace access.",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 
   app.openapi(updatePodiumSettingsRoute, async (c) => {

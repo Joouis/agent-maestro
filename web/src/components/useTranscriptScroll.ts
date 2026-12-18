@@ -1,4 +1,11 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { type TranscriptBlock, workStepReadingKey } from "./TranscriptItem";
 import type { Prompt } from "./promptIndex";
@@ -135,6 +142,7 @@ function resolveReadingTarget(
 interface ScrollOptions {
   sessionId?: string;
   positions?: Map<string, ReadingPosition>;
+  previewCovering?: boolean;
   replayComplete: boolean;
   onNearTop?: () => void;
   blocks: TranscriptBlock[];
@@ -145,6 +153,7 @@ interface ScrollOptions {
 export function useTranscriptScroll({
   sessionId,
   positions,
+  previewCovering,
   replayComplete,
   onNearTop,
   blocks,
@@ -190,6 +199,25 @@ export function useTranscriptScroll({
       memory.set(sessionId, position);
     }
   }, [memory, sessionId, repeated]);
+
+  // A replay changes the rows, but only closing the preview should release its anchor.
+  const capturePreviewPosition = useEffectEvent(rememberPosition);
+  useLayoutEffect(() => {
+    const view = scrollRef.current;
+    if (!view || !previewCovering || !sessionId || memory.has(sessionId))
+      return;
+    capturePreviewPosition();
+    const anchor = memory.get(sessionId);
+    return () => {
+      // Resume live following when the reader is still at the end.
+      if (
+        memory.get(sessionId) === anchor &&
+        view.scrollHeight - view.clientHeight - view.scrollTop <= 2
+      ) {
+        memory.delete(sessionId);
+      }
+    };
+  }, [previewCovering, sessionId, memory]);
 
   // Commit the target before the browser dispatches the programmatic scroll.
   // Even a jump clamped to the bottom is an explicit reading position.

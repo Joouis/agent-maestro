@@ -14,6 +14,47 @@ export const MAX_CWD_PATH_LENGTH = 4_096;
 const PATH_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const CLIENT_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
 
+export const MAX_PREVIEW_TEXT_BYTES = 512 * 1024;
+export const MAX_PREVIEW_IMAGE_BYTES = 4 * 1024 * 1024;
+const previewPath = z
+  .string()
+  .min(1)
+  .max(MAX_CWD_PATH_LENGTH)
+  .refine((p) => !PATH_CONTROL_CHAR_PATTERN.test(p));
+export const WorkspaceAccessSchema = z
+  .object({
+    ownerNodeId: z.string().min(1).max(128),
+    allowOutsideWorkspaceAccess: z.boolean(),
+  })
+  .strict();
+export const UpdateWorkspaceAccessSchema = WorkspaceAccessSchema.extend({
+  endpointId: z.string().min(1).max(32).optional(),
+}).strict();
+export type WorkspaceAccess = z.infer<typeof WorkspaceAccessSchema>;
+
+export const SessionPreviewRequestSchema = z
+  .object({
+    ownerNodeId: z.string().min(1).max(128),
+    path: previewPath,
+    relativeTo: previewPath.optional(),
+  })
+  .strict();
+export type SessionPreviewRequest = z.infer<typeof SessionPreviewRequestSchema>;
+export const SessionPreviewSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.enum(["markdown", "html", "text"]),
+    path: previewPath,
+    content: z.string().max(MAX_PREVIEW_TEXT_BYTES),
+  }),
+  z.object({
+    kind: z.literal("image"),
+    path: previewPath,
+    mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]),
+    content: z.string().max(Math.ceil(MAX_PREVIEW_IMAGE_BYTES / 3) * 4),
+  }),
+]);
+export type SessionPreview = z.infer<typeof SessionPreviewSchema>;
+
 export const AgentCapabilitiesSchema = z.object({
   discoverSessions: z.boolean(),
   liveTail: z.boolean(),

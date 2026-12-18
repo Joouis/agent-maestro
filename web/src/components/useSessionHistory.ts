@@ -15,7 +15,9 @@ export function useSessionHistory(
   select: (id: string) => void,
   newChat: () => void,
   showList: () => void,
+  preview?: { depth: number; covering: boolean; pop: () => void },
 ) {
+  const { depth: previewDepth = 0, covering, pop: popPreview } = preview ?? {};
   useLayoutEffect(() => {
     const narrow = window.matchMedia(
       "(width < 48rem), (pointer: coarse) and (width < 64rem)",
@@ -26,7 +28,8 @@ export function useSessionHistory(
       const detail = !!sessionId || creating;
       const owned = history.state?.podiumDetail === true;
       url.searchParams.delete("session");
-      if (detail && narrow.matches && !owned) {
+      // On resize, wait for Back to expose the conversation before inserting its list entry.
+      if (detail && narrow.matches && !owned && !history.state?.podiumPreview) {
         // A cold notification link can open directly on a session. Seed the
         // list first. Reloads and switches between sessions reuse this entry.
         if (location.href !== url.href)
@@ -37,30 +40,48 @@ export function useSessionHistory(
           "",
           url.href,
         );
-        return;
       }
       if (sessionId) url.searchParams.set("session", sessionId);
       if (location.href !== url.href || (owned && !detail)) {
         const state = { ...history.state };
+        delete state.podiumPreview;
         if (!detail) delete state.podiumDetail;
         history.replaceState(state, "", url.href);
+      }
+      // Keep a single anonymous preview entry, even across nested documents.
+      if (
+        sessionId &&
+        covering &&
+        previewDepth &&
+        !history.state?.podiumPreview
+      ) {
+        history.pushState(
+          { ...history.state, podiumPreview: true },
+          "",
+          url.href,
+        );
       }
     };
     sync();
     narrow.addEventListener("change", sync);
     return () => narrow.removeEventListener("change", sync);
-  }, [sessionId, creating]);
+  }, [sessionId, creating, previewDepth, covering]);
 
   useLayoutEffect(() => {
     const restore = () => {
       const id = readSelectedSessionFromUrl();
+      if (previewDepth && popPreview && id === sessionId) {
+        popPreview();
+        return;
+      }
+      if (id && id === sessionId) return;
       if (id) select(id);
       else if (window.history.state?.podiumDetail === true) newChat();
       else showList();
     };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
-  }, [select, newChat, showList]);
+  }, [select, newChat, showList, previewDepth, popPreview, sessionId]);
 
   return () => {
     if (window.history.state?.podiumDetail === true) window.history.back();

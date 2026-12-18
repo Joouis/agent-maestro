@@ -15,10 +15,8 @@
 
 ### Local resource preview (P1)
 
-- [ ] **Open local Markdown links and images** across agents and endpoints. For example, tapping **Podium Roadmap** should render `docs/podium/roadmap.md` in Podium. Handle absolute paths on the session's computer and resolve relative paths against the session's working directory. Preserve line and range references such as `src/app.ts:42` and `#L42-L50`. Leave ordinary HTTPS links alone.
-- [ ] **Preview current files.** Reuse the [Files changed viewer](experience.md#reviewing-changes) for read-only code and text with line numbers. Distinguish current contents from recorded edits. Support rendered Markdown with a Raw toggle, zoomable images and explicit downloads for artifacts such as VSIX and ZIP files.
-- [ ] **Preserve reading position.** Use a side panel on desktop and a full-screen preview on mobile. Back should return to the same point in the conversation.
-- [ ] **Define access limits.** Route requests through the primary to the session owner. Have the owner enforce workspace and file limits. Never substitute a same-named local file. Decide how to authorize individual artifacts outside the workspace, including temporary screenshots.
+- [ ] Extend [current file previews](experience.md#local-file-previews) to the Files changed viewer and support explicit downloads for artifacts such as VSIX and ZIP files.
+- [ ] Decide how to authorize individual artifacts outside the workspace, including temporary screenshots.
 
 ### Conversations
 

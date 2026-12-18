@@ -58,10 +58,8 @@ export function isDeliveryUncertain(error: unknown): boolean {
 }
 
 /**
- * Returns true when an error represents an authentication or Origin rejection
- * that should trigger `checkAuth()`. Explicitly excludes `403 workspace_forbidden`,
- * `403 federation_admin_key_required`, and `403 notifications_admin_key_required`
- * so Podium never bounces the user into a login/checkAuth loop.
+ * Only authentication or Origin rejections warrant a login check. Workspace
+ * and feature restrictions stay in the view that requested the operation.
  */
 export function isAuthOrOriginError(err: unknown): boolean {
   if (!(err instanceof ApiError)) {
@@ -73,6 +71,7 @@ export function isAuthOrOriginError(err: unknown): boolean {
   return (
     err.status === 403 &&
     err.code !== "workspace_forbidden" &&
+    err.code !== "preview_outside_workspace" &&
     err.code !== "federation_admin_key_required" &&
     err.code !== "notifications_admin_key_required"
   );
@@ -456,6 +455,33 @@ export function fetchPodiumSettings(): Promise<PodiumSettings> {
   return requestJson<PodiumSettings>("/api/v1/podium/settings");
 }
 
+export async function updateWorkspaceAccess(
+  ownerNodeId: string,
+  allowOutsideWorkspaceAccess: boolean,
+  endpointId?: string,
+): Promise<void> {
+  const result = await requestJson<{
+    ownerNodeId: string;
+    allowOutsideWorkspaceAccess: boolean;
+  }>("/api/v1/podium/settings/workspace-access", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    redirect: "error",
+    body: JSON.stringify({
+      ownerNodeId,
+      allowOutsideWorkspaceAccess,
+      endpointId: endpointId === "local" ? undefined : endpointId,
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (
+    result.ownerNodeId !== ownerNodeId ||
+    result.allowOutsideWorkspaceAccess !== allowOutsideWorkspaceAccess
+  ) {
+    throw new Error("Could not confirm the workspace access setting.");
+  }
+}
+
 export function updatePodiumSettings(
   awayMode: boolean,
 ): Promise<PodiumSettings> {
@@ -489,6 +515,34 @@ export function fetchAgentConfigOptions(
   const qs = params.toString();
   return requestJson<SessionConfigOptions>(
     `/api/v1/agents/${encodeURIComponent(agentId)}/config-options${qs ? `?${qs}` : ""}`,
+  );
+}
+
+export type FilePreview =
+  | { kind: "markdown" | "html" | "text"; path: string; content: string }
+  | {
+      kind: "image";
+      path: string;
+      mime: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+      content: string;
+    };
+
+export function fetchPreview(
+  sessionId: string,
+  ownerNodeId: string,
+  path: string,
+  relativeTo: string | undefined,
+  signal: AbortSignal,
+): Promise<FilePreview> {
+  return requestJson<FilePreview>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/preview`,
+    {
+      method: "POST",
+      cache: "no-store",
+      signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ownerNodeId, path, relativeTo }),
+    },
   );
 }
 

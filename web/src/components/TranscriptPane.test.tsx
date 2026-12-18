@@ -76,6 +76,7 @@ function pane(
   events: UnifiedEvent[],
   options: {
     readingPositions?: Map<string, ReadingPosition>;
+    previewCovering?: boolean;
     earlierTurns?: EarlierTurns;
     replayComplete?: boolean;
     deliveryReady?: boolean;
@@ -97,6 +98,7 @@ function pane(
   return (
     <TranscriptPane
       readingPositions={options.readingPositions}
+      previewCovering={options.previewCovering}
       earlierTurns={options.earlierTurns}
       replayComplete={options.replayComplete}
       deliveryReady={options.deliveryReady}
@@ -1083,9 +1085,11 @@ describe("Transcript reading position", () => {
       session: UnifiedSession,
       events: UnifiedEvent[],
       replayComplete: boolean,
+      previewCovering = false,
     ) =>
       pane(events, {
         session,
+        previewCovering,
         readingPositions: positions,
         replayComplete,
         earlierTurns,
@@ -1144,6 +1148,8 @@ describe("Transcript reading position", () => {
           rerender(
             element(session, messages.slice(skip, skip + count), complete),
           ),
+        cover: (count: number, complete = true) =>
+          rerender(element(session, messages.slice(0, count), complete, true)),
         scroll: (y: number) => {
           view.scrollTop = y;
           fireEvent.scroll(view);
@@ -1180,6 +1186,42 @@ describe("Transcript reading position", () => {
       expect(page.view.scrollTop).toBe(repeated ? 200 : 0);
     },
   );
+  it("keeps the covered message through a stream reset and replay", () => {
+    const page = fixture().open();
+    page.load(6, true);
+    page.cover(6);
+    page.cover(0, false);
+    page.cover(10);
+    page.load(10, true);
+    expect(page.view.scrollTop).toBe(400);
+  });
+
+  it("holds the covered message if a diagram above it grows, then resumes live following at the end", () => {
+    const page = fixture().open();
+    page.load(6, true);
+    page.cover(6);
+    page.grow(300);
+    page.load(6, true);
+    expect(page.view.scrollTop).toBe(700);
+    page.load(7, true);
+    expect(page.view.scrollTop).toBe(800);
+  });
+
+  it("keeps the originating message when replies arrive behind a mobile preview", () => {
+    const page = fixture().open();
+    page.load(5, true);
+    page.cover(5);
+    page.load(5, true);
+    page.load(6, true);
+    expect(page.view.scrollTop).toBe(400);
+    page.cover(6);
+    page.cover(10);
+    page.load(10, true);
+    expect(page.view.scrollTop).toBe(400);
+    fireEvent.click(screen.getByRole("button", { name: "Scroll to latest" }));
+    expect(page.view.scrollTop).toBe(800);
+  });
+
   it("follows new batches, ignores delayed scroll events and follows late content resizing", () => {
     const { open } = fixture();
     const a = open();

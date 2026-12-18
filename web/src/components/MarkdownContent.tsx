@@ -1,11 +1,18 @@
+import { Image as ImageIcon } from "lucide-react";
 import { createContext, memo, useContext, useMemo } from "react";
-import Markdown, { type Components, type ExtraProps } from "react-markdown";
+import Markdown, {
+  type Components,
+  type ExtraProps,
+  type UrlTransform,
+  defaultUrlTransform,
+} from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import type { ResolvedTheme } from "../theme";
 import { parseFencedDiff } from "../utils/diff";
 import { DiffView } from "./DiffView";
 import { MermaidBlock } from "./MermaidBlock";
+import { PreviewLinks, parsePreviewLink } from "./previewLinks";
 
 interface MarkdownRenderContextValue {
   resolvedTheme: ResolvedTheme;
@@ -119,10 +126,74 @@ function PreRenderer({
   return <pre {...props}>{children}</pre>;
 }
 
+// Preserve drive letters and file: only for our two renderers, never as DOM URLs.
+const urlTransform: UrlTransform = (url, key, node) =>
+  (node.tagName === "a" && key === "href") ||
+  (node.tagName === "img" && key === "src")
+    ? url
+    : defaultUrlTransform(url);
+
+function ResourceLink({
+  href = "",
+  children,
+  title,
+}: {
+  href?: string;
+  children: React.ReactNode;
+  title?: string;
+}) {
+  const open = useContext(PreviewLinks);
+  const target = parsePreviewLink(href);
+  if (target && open)
+    return (
+      <button
+        type="button"
+        className="podium-file-link"
+        title={title ?? href}
+        onClick={() => open(target)}
+      >
+        {children}
+      </button>
+    );
+  if ((/^https?:\/\//i.test(href) && !target) || /^mailto:/i.test(href))
+    return (
+      <a
+        href={defaultUrlTransform(href)}
+        title={title}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        {children}
+      </a>
+    );
+  return <>{children}</>;
+}
+
 // Module-level constant keeps `react-markdown` component identities strictly
 // stable across re-renders so Mermaid/Diff cards never remount mid-stream.
 const MARKDOWN_COMPONENTS: Components = {
   pre: PreRenderer,
+  a: ({ href, children, title, node }) => {
+    const image = node?.children.find(
+      (child) => child.type === "element" && child.tagName === "img",
+    );
+    return (
+      <ResourceLink href={href} title={title}>
+        {image && image.type === "element"
+          ? String(image.properties.alt || "Open image")
+          : children}
+      </ResourceLink>
+    );
+  },
+  img: ({ src, alt, title }) => (
+    <ResourceLink
+      href={typeof src === "string" ? src : undefined}
+      title={title}
+    >
+      <ImageIcon className="mr-1 inline size-3.5" aria-hidden="true" />
+      {alt || "View image"}
+    </ResourceLink>
+  ),
 };
 
 const REMARK_PLUGINS = [remarkGfm];
@@ -145,7 +216,11 @@ export const MarkdownContent = memo(function MarkdownContent({
 
   return (
     <MarkdownRenderContext.Provider value={ctxValue}>
-      <Markdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+      <Markdown
+        urlTransform={urlTransform}
+        remarkPlugins={REMARK_PLUGINS}
+        components={MARKDOWN_COMPONENTS}
+      >
         {text}
       </Markdown>
     </MarkdownRenderContext.Provider>

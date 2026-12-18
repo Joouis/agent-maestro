@@ -70,6 +70,16 @@ New Chat and replies share a [keyboard handler](../../web/src/utils/messageInput
 
 ## Reading and navigating
 
+### Local file previews
+
+Select an explicit Markdown link or image in an agent reply to open the current file. The browser keeps the conversation mounted and preserves its draft. On phones Back steps through linked documents before returning to the conversation. **Raw** displays Markdown or HTML source. Line references such as `src/app.ts:42` or `#L42-L50` open the source at that line. Jumps to source lines or Markdown headings scroll only the preview body, keeping both headers and your place in the conversation fixed. Opening a link again reads the current file.
+
+`POST /api/v1/sessions/{id}/preview` routes to the session owner. The owner resolves relative paths from the session working directory or from the referring document. A supported file in any open local folder is eligible even when the session started elsewhere. The session directory alone and recent folders grant no access. The owner checks `agent-maestro.allowOutsideWorkspaceAccess` on every request. When unset or `false`, out-of-workspace links show which computer owns the file. Signed-in admins can choose **Review access** to see the permissions for all sessions on that computer. Only **Enable and retry** changes the setting. **Set up manually** reveals the setting ID to copy into VS Code Settings search. Without an Admin key, Podium shows the manual instructions directly. Podium retries the preview after the owner confirms the change. The setting persists across sessions and affects file writes, New Chat and workspace updates. Turn it off in VS Code to restore the workspace limit. Paired hosts must support previews and authenticate with an Admin key. A missing peer file never falls back to another computer.
+
+`PATCH /api/v1/podium/settings/workspace-access` accepts only `ownerNodeId`, a boolean `allowOutsideWorkspaceAccess`, and an optional `endpointId`. Read the node ID from `GET /api/v1/endpoints`. Omit `endpointId` for the primary. The response includes the owner ID and effective value. The primary and any destination must have configured Admin keys and authenticate the operation. Browser requests must come from the same origin. Keyless local clients can still preview workspace files and change the setting manually in VS Code. If a response is lost, refresh the preview to check the result before trying again.
+
+Podium skips symbolic links and hard-linked files. Preview supports UTF-8 text and source up to 512 KiB and PNG, JPEG, GIF and WebP up to 4 MiB and 16 megapixels. Use standalone HTML with inline CSS and embedded images. Scripts, form submission, navigation and external assets are disabled. Markdown images open on request. Links to a local web server show the owning machine and a copy action. Podium does not proxy the server.
+
 [Transcript scrolling](../../web/src/components/useTranscriptScroll.ts) separates following the end from reading earlier material. While following, changes in diagram height, the composer or the work log keep the latest message in view. A deliberate upward scroll pauses following. Returning to the bottom or selecting **Scroll to latest** resumes it.
 
 1. On session switch save a visible message or step and its offset, or remember that the reader was at the end. The [history window](sessions.md#history-paging) can include a saved anchor outside the default five turns.
@@ -93,7 +103,7 @@ The [interaction tray](../../web/src/components/InteractionTray.tsx) targets the
 
 - [Turn attribution](../../web/src/components/turnChanges.ts) correlates calls and results by call ID. A late result belongs to its original call even after a later prompt. Prefer native turn IDs and use positional inference only when unambiguous. Exclude failed or incomplete evidence from confirmed edits.
 - Group exact recorded paths within a turn. Keep the ordered edit links for repeated changes and show both paths for a rename. Show counts only for one unambiguous edit with reliable statistics. Adding successive patches together would overcount overwritten lines.
-- A jump reveals the corresponding tool detail. It requires no current file access. The [local resource preview plan](roadmap.md#local-resource-preview-p1) covers opening current files from a conversation.
+- A jump reveals the corresponding tool detail. It requires no current file access. [Local file previews](#local-file-previews) show current files separately.
 
 ### Diffs and diagrams
 

@@ -45,6 +45,7 @@ import {
   isLoopbackHostname,
   normalizeAndValidateEndpointUrl,
 } from "../../server/endpoints/urlSafety";
+import { isSameOrigin } from "../../server/middleware/originMiddleware";
 import {
   ENDPOINT_API_KEY_SECRET_PREFIX,
   PODIUM_ENDPOINTS_STATE_KEY,
@@ -1693,8 +1694,16 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       let driverB: ReturnType<typeof createMockDriver>;
       let hubA: SessionHub;
       let hubB: SessionHub;
+      let outsideA: boolean;
+      let outsideB: boolean;
+      let writeA: (enabled: boolean) => Promise<void>;
 
       setup(async () => {
+        outsideA = false;
+        outsideB = false;
+        writeA = async (enabled) => {
+          outsideA = enabled;
+        };
         tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-ep-two-"));
         wsA = path.join(tmpDir, "ws-a");
         wsB = path.join(tmpDir, "ws-b");
@@ -1725,6 +1734,8 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
 
         proxyA = new ProxyServer(portA, fakeA.context, {
           sessionHub: hubA,
+          getAllowOutsideWorkspaceAccess: () => outsideA,
+          setAllowOutsideWorkspaceAccess: (enabled) => writeA(enabled),
           webDistDir: tmpDir,
           getWorkspaceFolders: () => [{ name: "ws-a", path: wsA }],
           podiumSseKeepAliveMs: 250,
@@ -1740,6 +1751,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
 
         proxyB = new ProxyServer(portB, fakeB.context, {
           sessionHub: hubB,
+          getAllowOutsideWorkspaceAccess: () => outsideB,
+          setAllowOutsideWorkspaceAccess: async (enabled) => {
+            outsideB = enabled;
+          },
           webDistDir: tmpDir,
           getWorkspaceFolders: () => [{ name: "ws-b", path: wsB }],
           podiumSseKeepAliveMs: 250,
@@ -1767,6 +1782,378 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       const authHeadersA = () => ({
         Authorization: `Bearer ${PRIMARY_KEY}`,
         "Content-Type": "application/json",
+      });
+
+      const workspaceAccess = (
+        body: unknown,
+        headers: Record<string, string> = authHeadersA(),
+      ) =>
+        fetch(
+          `http://127.0.0.1:${portA}/api/v1/podium/settings/workspace-access`,
+          {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify(body),
+          },
+        );
+      const localAccess = {
+        ownerNodeId: "11111111-1111-4111-8111-111111111111",
+        allowOutsideWorkspaceAccess: true,
+      };
+
+      test("workspace access can match a configured LAN origin but never a different host or wildcard alone", async () => {
+        const origin = "http://192.168.1.50:23333";
+        const app = new OpenAPIHono();
+        app.patch("/setting", (c) =>
+          c.json({
+            configured: isSameOrigin(c.req.header("origin")!, c, [origin]),
+            wildcard: isSameOrigin(c.req.header("origin")!, c, ["*"]),
+          }),
+        );
+        const check = async (source: string) =>
+          (
+            await app.request(origin + "/setting", {
+              method: "PATCH",
+              headers: { origin: source },
+            })
+          ).json();
+        assert.deepStrictEqual(await check(origin), {
+          configured: true,
+          wildcard: false,
+        });
+        assert.deepStrictEqual(await check("http://192.168.1.50:34444"), {
+          configured: false,
+          wildcard: false,
+        });
+      });
+
+      test("workspace access requires Admin authentication, a matching owner and a strictly typed setting", async () => {
+        const json = { "Content-Type": "application/json" };
+        const base = `http://127.0.0.1:${portA}`;
+        assert.strictEqual(
+          (await workspaceAccess(localAccess, json)).status,
+          401,
+        );
+        for (const body of [
+          { ...localAccess, allowOutsideWorkspaceAccess: "true" },
+          { ...localAccess, other: true },
+          { ownerNodeId: localAccess.ownerNodeId },
+          { allowOutsideWorkspaceAccess: true },
+        ]) {
+          assert.strictEqual((await workspaceAccess(body)).status, 400);
+        }
+        assert.strictEqual(
+          (await workspaceAccess({ ...localAccess, ownerNodeId: "different" }))
+            .status,
+          409,
+        );
+        const signIn = await fetch(base + "/api/v1/auth/session", {
+          method: "POST",
+          headers: json,
+          body: JSON.stringify({ apiKey: PRIMARY_KEY }),
+        });
+        const cookie = signIn.headers.get("set-cookie")?.split(";")[0];
+        assert.ok(cookie);
+        assert.strictEqual(
+          (await workspaceAccess(localAccess, { ...json, cookie })).status,
+          403,
+        );
+        assert.strictEqual(
+          (
+            await workspaceAccess(localAccess, {
+              ...json,
+              cookie,
+              origin: "https://example.invalid",
+            })
+          ).status,
+          403,
+        );
+        assert.strictEqual(outsideA, false);
+        const allowed = await workspaceAccess(localAccess, {
+          ...json,
+          cookie,
+          origin: base,
+        });
+        assert.strictEqual(allowed.status, 200);
+        assert.deepStrictEqual(await allowed.json(), localAccess);
+        assert.strictEqual(outsideA, true);
+        assert.strictEqual(
+          (
+            await workspaceAccess({
+              ...localAccess,
+              allowOutsideWorkspaceAccess: false,
+            })
+          ).status,
+          200,
+        );
+        assert.strictEqual(outsideA, false);
+        proxyA.setAdminApiKey(null);
+        assert.strictEqual(
+          (await workspaceAccess(localAccess, { ...json, origin: base }))
+            .status,
+          403,
+        );
+        assert.strictEqual(outsideA, false);
+      });
+
+      test("workspace access accepts a signed-in same-origin forwarded browser and rejects overlapping updates", async () => {
+        const origin = `http://127.0.0.1:${portA}`;
+        const login = await fetch(origin + "/api/v1/auth/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ apiKey: PRIMARY_KEY }),
+        });
+        const cookie = login.headers.get("set-cookie")?.split(";")[0];
+        assert.ok(cookie);
+        const headers = {
+          "Content-Type": "application/json",
+          cookie,
+          origin,
+          "X-Forwarded-Host": "example-33478.usw2.devtunnels.ms",
+          "X-Forwarded-Proto": "https",
+          "Sec-Fetch-Site": "same-origin",
+        };
+        let finish!: () => void;
+        let writes = 0;
+        writeA = async (enabled) => {
+          writes++;
+          await new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          outsideA = enabled;
+        };
+        const first = workspaceAccess(localAccess, headers);
+        try {
+          await waitForCondition(() => writes === 1, 1000);
+          assert.strictEqual(
+            (
+              await workspaceAccess({
+                ...localAccess,
+                allowOutsideWorkspaceAccess: false,
+              })
+            ).status,
+            409,
+          );
+        } finally {
+          finish?.();
+        }
+        assert.strictEqual((await first).status, 200);
+        assert.strictEqual(
+          (await workspaceAccess(localAccess, headers)).status,
+          200,
+        );
+        assert.strictEqual(writes, 1);
+      });
+
+      test("workspace access only reports success after VS Code applies the change", async () => {
+        writeA = async () => {
+          throw new Error("test write failure");
+        };
+        assert.strictEqual((await workspaceAccess(localAccess)).status, 409);
+        writeA = async () => {};
+        assert.strictEqual((await workspaceAccess(localAccess)).status, 409);
+        assert.strictEqual(outsideA, false);
+      });
+
+      test("workspace access targets only the paired owner and a blocked preview can be retried", async function () {
+        this.timeout(10000);
+        const add = await fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Owner",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.strictEqual(add.status, 201);
+        const peer = (await add.json()) as { id: string; nodeId: string };
+        const id = makeFederatedSessionId(peer.id, "codex:remote-1");
+        const report = path.join(tmpDir, "external.md");
+        await fs.writeFile(report, "Remote report");
+        const preview = () =>
+          fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(id)}/preview`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ path: report, ownerNodeId: peer.nodeId }),
+            },
+          );
+        const request = {
+          endpointId: peer.id,
+          ownerNodeId: peer.nodeId,
+          allowOutsideWorkspaceAccess: true,
+        };
+        assert.strictEqual((await preview()).status, 403);
+        assert.strictEqual(
+          (
+            await workspaceAccess({
+              ...request,
+              ownerNodeId: localAccess.ownerNodeId,
+            })
+          ).status,
+          409,
+        );
+        assert.strictEqual(
+          (
+            await workspaceAccess(request, {
+              ...authHeadersA(),
+              "X-AM-Peer-Hop": "1",
+            })
+          ).status,
+          400,
+        );
+        assert.strictEqual(outsideB, false);
+        const saved = await workspaceAccess(request);
+        assert.strictEqual(saved.status, 200);
+        assert.deepStrictEqual(await saved.json(), {
+          ownerNodeId: peer.nodeId,
+          allowOutsideWorkspaceAccess: true,
+        });
+        assert.strictEqual(outsideB, true);
+        assert.strictEqual(outsideA, false);
+        assert.strictEqual((await preview()).status, 200);
+        assert.strictEqual(
+          (
+            await workspaceAccess({
+              ...request,
+              allowOutsideWorkspaceAccess: false,
+            })
+          ).status,
+          200,
+        );
+        assert.strictEqual((await preview()).status, 403);
+        assert.strictEqual(outsideB, false);
+      });
+
+      test("cancelling a preview in flight leaves the shared peer verified", async function () {
+        this.timeout(10000);
+        const manager = proxyA.getEndpointManager();
+        const peer = await manager.createEndpoint({
+          name: "Preview peer",
+          baseUrl: `http://127.0.0.1:${portB}`,
+          apiKey: PEER_B_KEY,
+        });
+        assert.ok(peer.nodeId);
+        await waitForCondition(() =>
+          manager.matchesVerifiedOwner(peer.id, peer.nodeId),
+        );
+        const controller = new AbortController();
+        const read = driverB.driver.getSession.bind(driverB.driver);
+        let reached = false;
+        driverB.driver.getSession = async (id) => {
+          reached = true;
+          controller.abort();
+          return read(id);
+        };
+        await assert.rejects(
+          manager.proxySessionPreview(
+            peer.id,
+            "codex:remote-1",
+            { ownerNodeId: peer.nodeId, path: "preview.md" },
+            controller.signal,
+          ),
+        );
+        assert.ok(reached);
+        assert.ok(manager.matchesVerifiedOwner(peer.id, peer.nodeId));
+        assert.strictEqual(
+          manager.listPublicEndpoints()[0].status,
+          "connected",
+        );
+      });
+
+      test("file previews use only the authenticated session owner, including for identical paths", async function () {
+        this.timeout(10000);
+        const local = "11111111-1111-4111-8111-111111111111";
+        const preview = (
+          id: string,
+          file: string,
+          ownerNodeId = local,
+          headers: Record<string, string> = authHeadersA(),
+        ) =>
+          fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(id)}/preview`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ path: file, ownerNodeId }),
+            },
+          );
+        await fs.writeFile(path.join(wsA, "notes.md"), "Local");
+        await fs.writeFile(path.join(wsB, "notes.md"), "Peer");
+        const id = "codex:local-1";
+        assert.strictEqual(
+          (
+            await preview(id, "notes.md", local, {
+              "Content-Type": "application/json",
+            })
+          ).status,
+          401,
+        );
+        const here = await preview(id, "notes.md");
+        assert.strictEqual(here.status, 200);
+        assert.match(here.headers.get("cache-control") ?? "", /no-store/);
+        assert.strictEqual(
+          ((await here.json()) as { content: string }).content,
+          "Local",
+        );
+        assert.strictEqual(
+          (await preview(id, path.join(wsB, "notes.md"))).status,
+          403,
+        );
+        assert.strictEqual(
+          (await preview("codex:missing", "notes.md")).status,
+          404,
+        );
+        const add = await fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Preview peer",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.strictEqual(add.status, 201);
+        const peer = (await add.json()) as { id: string; nodeId: string };
+        const remote = makeFederatedSessionId(peer.id, "codex:remote-1");
+        assert.strictEqual((await preview(remote, "notes.md")).status, 409);
+        const blocked = await preview(
+          remote,
+          path.join(wsA, "notes.md"),
+          peer.nodeId,
+        );
+        assert.strictEqual(blocked.status, 403);
+        const refusal = (await blocked.json()) as {
+          code: string;
+          message: string;
+        };
+        assert.strictEqual(refusal.code, "preview_outside_workspace");
+        assert.match(
+          refusal.message,
+          /host-b.*agent-maestro\.allowOutsideWorkspaceAccess/i,
+        );
+        const there = await preview(remote, "notes.md", peer.nodeId);
+        assert.strictEqual(there.status, 200);
+        assert.strictEqual(
+          ((await there.json()) as { content: string }).content,
+          "Peer",
+        );
+        await fs.unlink(path.join(wsB, "notes.md"));
+        assert.strictEqual(
+          (await preview(remote, "notes.md", peer.nodeId)).status,
+          404,
+        );
+        assert.strictEqual(
+          (
+            await preview(remote, "notes.md", peer.nodeId, {
+              ...authHeadersA(),
+              "X-AM-Peer-Hop": "1",
+            })
+          ).status,
+          400,
+        );
       });
 
       test("peer global SSE flushes its opening and heartbeat through a 4 KiB relay buffer", async () => {

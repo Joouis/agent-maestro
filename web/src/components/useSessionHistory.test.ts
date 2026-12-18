@@ -28,10 +28,23 @@ function setup(mobile: boolean, id: string | null) {
     list = vi.fn();
   const push = vi.spyOn(history, "pushState");
   const back = vi.spyOn(history, "back").mockImplementation(() => {});
+  const initialProps: {
+    session: string | null;
+    creating: boolean;
+    depth?: number;
+    pop?: () => void;
+  } = { session: id, creating: false };
   const hook = renderHook(
-    ({ session, creating }) =>
-      useSessionHistory(session, creating, select, newChat, list),
-    { initialProps: { session: id, creating: false } },
+    ({ session, creating, depth = 0, pop }) =>
+      useSessionHistory(
+        session,
+        creating,
+        select,
+        newChat,
+        list,
+        pop ? { depth, covering: depth > 0, pop } : undefined,
+      ),
+    { initialProps },
   );
   return { select, newChat, list, push, back, media, ...hook };
 }
@@ -85,4 +98,76 @@ it("keeps desktop selection flat and adds a back destination on narrowing", () =
     h.media.dispatchEvent(new Event("change"));
   });
   expect(h.push).toHaveBeenCalledOnce();
+});
+
+it("supports browser Back in a full-screen preview on a narrow fine-pointer desktop", () => {
+  const session = "codex:one";
+  const h = setup(false, session);
+  const pop = vi.fn();
+  const state = history.state;
+  h.rerender({ session, creating: false, depth: 1, pop });
+  expect(history.state).toEqual({ ...state, podiumPreview: true });
+  act(() => {
+    history.replaceState(state, "", location.href);
+    window.dispatchEvent(new PopStateEvent("popstate", { state }));
+  });
+  expect(pop).toHaveBeenCalledOnce();
+  h.rerender({ session, creating: false, depth: 0, pop });
+  act(() => {
+    window.dispatchEvent(new PopStateEvent("popstate", { state }));
+  });
+  expect(h.select).not.toHaveBeenCalled();
+});
+
+it("leaves the preview entry intact when a narrow desktop crosses the list breakpoint", () => {
+  const session = "codex:one";
+  const h = setup(false, session);
+  const pop = vi.fn();
+  const detail = history.state;
+  h.rerender({ session, creating: false, depth: 2, pop });
+  act(() => {
+    h.media.matches = true;
+    h.media.dispatchEvent(new Event("change"));
+  });
+  expect(h.push).toHaveBeenCalledOnce();
+  expect(history.state).toEqual({ ...detail, podiumPreview: true });
+  act(() => {
+    history.replaceState(detail, "", location.href);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: detail }));
+  });
+  expect(pop).toHaveBeenCalledOnce();
+  h.rerender({ session, creating: false, depth: 1, pop });
+  expect(history.state).toEqual({
+    ...detail,
+    podiumDetail: true,
+    podiumPreview: true,
+  });
+  expect(h.list).not.toHaveBeenCalled();
+});
+
+it("returns from nested previews before leaving the conversation without putting paths in history", () => {
+  const id = "codex:one";
+  const h = setup(true, id);
+  const pop = vi.fn();
+  const sessionState = history.state;
+  for (const depth of [2, 1]) {
+    h.rerender({ session: id, creating: false, depth, pop });
+    expect(history.state).toEqual({ ...sessionState, podiumPreview: true });
+    expect(readSelectedSessionFromUrl()).toBe(id);
+    act(() => {
+      history.replaceState(sessionState, "", location.href);
+      window.dispatchEvent(
+        new PopStateEvent("popstate", { state: sessionState }),
+      );
+    });
+    expect(pop).toHaveBeenCalledTimes(3 - depth);
+    expect(h.select).not.toHaveBeenCalled();
+    expect(h.list).not.toHaveBeenCalled();
+  }
+  h.rerender({ session: id, creating: false, depth: 0, pop });
+  act(() => {
+    history.replaceState({}, "", "/podium");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  expect(h.list).toHaveBeenCalledOnce();
 });

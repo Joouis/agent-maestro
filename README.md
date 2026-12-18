@@ -209,6 +209,8 @@ The receipt survives session switches in this tab. If the original client closes
 
 ### Review a conversation
 
+- **Preview a file.** Tap a local link in an agent reply to read the current Markdown, static HTML, image or source file. On a phone, go Back to return to your message. On wider screens, read alongside the conversation. **Raw** shows the source. By default, Podium can preview supported files in any open VS Code folder on the session’s computer. For files elsewhere, signed-in admins can choose **Review access**, check the computer and permissions, then select **Enable and retry**. Podium saves `agent-maestro.allowOutsideWorkspaceAccess` in that computer’s VS Code user settings and retries the preview. This also expands access for writes, New Chat and workspace changes. Without an Admin key, copy the setting ID and change it in VS Code. [Preview limits](docs/podium/experience.md#local-file-previews) still apply. Local server links offer a copy action without opening or forwarding a port.
+
 - **History.** Podium opens the latest five turns, including work in progress. Recent messages and steps appear together, or in batches on slower connections. Scroll up near the top or choose **Load earlier messages** for ten earlier turns. Update paired hosts to limit the initial transfer. **Turns** jumps to a prompt or steps through prompts.
 - **Reading position.** Scroll up to pause automatic following. **Scroll to latest** resumes it. Returning to a session in this tab restores the visible message and loads intervening turns, or follows the latest reply if you left at the bottom. Reloading clears saved positions.
 - **Steps.** An expanded log uses up to half the screen. Scroll inside it while the heading stays in place. At either end, keep scrolling to move through the conversation. Return to the bottom to follow new steps. The inner scrollbar is hidden and the conversation scrollbar appears briefly while scrolling.
@@ -332,6 +334,8 @@ The default HTTP origin is `http://127.0.0.1:23333`. Inspect the running instanc
 | Codex standalone search | `/api/openai/v1/alpha/search`                                                                                              | [Search compatibility](docs/llm-compatibility.md#web-search)                                                             |
 | Files and workspace     | `/api/v1/fs/read`, `/api/v1/fs/write`, `/api/v1/workspace/*`, `/api/v1/info`                                               | Running OpenAPI document                                                                                                 |
 | Model discovery         | `/api/v1/lm/chatModels`, `/api/v1/lm/tools`                                                                                | Running OpenAPI document                                                                                                 |
+
+`PATCH /api/v1/podium/settings/workspace-access` sets `allowOutsideWorkspaceAccess` to `true` or `false`. Supply the target `ownerNodeId` and, for a paired computer, its `endpointId`. This persistent change [requires Admin authentication](docs/podium/experience.md#local-file-previews) even on localhost.
 
 Use these Command Palette actions to manage the extension:
 

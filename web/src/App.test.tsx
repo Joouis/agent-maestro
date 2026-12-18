@@ -861,6 +861,138 @@ it("shows the confirmed rename in the header without waiting for the next idle p
   expect(heading.textContent).toBe("Revised title");
 });
 
+it("opens current files on the conversation owner and keeps the composer and event stream mounted", async () => {
+  const { emit, stream, row } = await renderLiveConversation({
+    mode: "idle",
+    peer: true,
+  });
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  fireEvent.change(input, { target: { value: "keep draft" } });
+  const load = vi.spyOn(api, "fetchPreview").mockResolvedValue({
+    kind: "markdown",
+    path: "C:/project/plan.md",
+    content: "# Open plan",
+  });
+  act(() =>
+    emit({
+      type: "assistant_text",
+      phase: "final",
+      id: "answer",
+      text: "[Plan](plan.md)",
+    }),
+  );
+  expect(load).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Plan"));
+  await screen.findByText("Open plan");
+  expect(load).toHaveBeenCalledWith(
+    row.id,
+    "second",
+    "plan.md",
+    undefined,
+    expect.any(AbortSignal),
+  );
+  expect(location.href).not.toContain("plan.md");
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.queryByText("Open plan")).toBeNull();
+  expect(screen.getByLabelText("Message input")).toBe(input);
+  expect(input).toHaveProperty("value", "keep draft");
+  expect(stream.close).not.toHaveBeenCalled();
+});
+
+it.each(["sign-out", "node_mismatch", "auth_error"])(
+  "retires an open document immediately on %s",
+  async (reason) => {
+    let signOut!: { onmessage?: () => void };
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        onmessage?: () => void;
+        constructor(name: string) {
+          if (name === "podium:sign-out") signOut = this;
+        }
+        postMessage() {}
+        close() {}
+      },
+    );
+    const view = await renderLiveConversation({ mode: "idle", peer: true });
+    vi.spyOn(api, "fetchPreview").mockResolvedValue({
+      kind: "markdown",
+      path: "/repo/doc.md",
+      content: "# Open report",
+    });
+    act(() =>
+      view.emit({
+        type: "assistant_text",
+        phase: "final",
+        id: "answer",
+        text: "[Plan](doc.md)",
+      }),
+    );
+    fireEvent.click(await screen.findByText("Plan"));
+    await screen.findByText("Open report");
+    vi.spyOn(api, "fetchAuthStatus").mockImplementation(
+      () => new Promise(() => {}),
+    );
+    act(() => {
+      if (reason === "sign-out") signOut.onmessage!();
+      else
+        view.global.send("endpoint_status", {
+          endpointId: view.machine.id,
+          status: reason,
+          node: { nodeId: view.machine.nodeId },
+        });
+    });
+    expect(screen.queryByLabelText("Resource preview")).toBeNull();
+  },
+);
+
+it("preserves the preview through a disconnect and waits for the same computer before reading a nested link", async () => {
+  const view = await renderLiveConversation({ mode: "idle", peer: true });
+  const load = vi
+    .spyOn(api, "fetchPreview")
+    .mockResolvedValueOnce({
+      kind: "markdown",
+      path: "/project/doc.md",
+      content: "[Next file](more.md)",
+    })
+    .mockResolvedValue({
+      kind: "markdown",
+      path: "/project/more.md",
+      content: "# Next report",
+    });
+  act(() =>
+    view.emit({
+      type: "assistant_text",
+      phase: "final",
+      id: "answer",
+      text: "[Plan](doc.md)",
+    }),
+  );
+  fireEvent.click(await screen.findByText("Plan"));
+  const link = await screen.findByText("Next file");
+  vi.useFakeTimers();
+  act(() => view.global.onerror?.());
+  expect(screen.getByText("Next file")).toBe(link);
+  expect(screen.getByLabelText("Refresh preview")).toHaveProperty(
+    "disabled",
+    true,
+  );
+  fireEvent.click(link);
+  expect(load).toHaveBeenCalledOnce();
+  await act(async () => vi.advanceTimersByTimeAsync(2500));
+  await act(async () => view.currentGlobal().onopen?.());
+  vi.useRealTimers();
+  await screen.findByText("Next report");
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(load.mock.calls[1].slice(0, 4)).toEqual([
+    view.row.id,
+    "second",
+    "more.md",
+    "/project/doc.md",
+  ]);
+  expect(screen.getByLabelText("Back to previous file")).toBeTruthy();
+});
+
 it("does not re-render settled Markdown when another session or a new prompt arrives", async () => {
   const { emit, global, row } = await renderLiveConversation({ mode: "idle" });
   await act(async () => {

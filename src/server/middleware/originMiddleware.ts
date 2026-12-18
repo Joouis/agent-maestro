@@ -328,7 +328,11 @@ export function getEffectiveBrowserOrigin(c: Context): string | undefined {
   return getRequestOrigin(c);
 }
 
-export function isSameOrigin(origin: string, c: Context): boolean {
+export function isSameOrigin(
+  origin: string,
+  c: Context,
+  explicitOrigins: readonly string[] = [],
+): boolean {
   const requestOrigin = getRequestOrigin(c);
   if (requestOrigin === undefined) {
     return false;
@@ -337,7 +341,10 @@ export function isSameOrigin(origin: string, c: Context): boolean {
     parseCanonicalOriginUrl(origin)?.origin ?? origin.toLowerCase();
   if (
     canonicalOrigin === requestOrigin &&
-    isTrustedSameOriginUrl(requestOrigin)
+    (isTrustedSameOriginUrl(requestOrigin) ||
+      explicitOrigins.some(
+        (entry) => parseCanonicalOriginUrl(entry)?.origin === requestOrigin,
+      ))
   ) {
     return true;
   }
