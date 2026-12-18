@@ -45,12 +45,21 @@ it("offers manual copy on rejection and announces success only after a write", a
 
 it("introduces the proxy and Podium and keeps the setup example noninteractive", () => {
   render(<Hero />);
-  expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(
-    /Your coding agents,\s*in concert/,
+  expect(screen.getByRole("heading", { level: 1 })).toHaveAccessibleName(
+    "Your coding agents, in concert.",
   );
   expect(screen.getByText(/VS Code Command Palette/)).toBeVisible();
   expect(screen.getByText(/OpenAI, Anthropic and Gemini/)).toBeVisible();
   expect(screen.getByText(/Podium brings/)).toBeVisible();
+  const preview = screen.getByRole("figure");
+  for (const client of ["Claude Code", "Codex", "Gemini CLI"]) {
+    expect(preview).toHaveTextContent(`Configure ${client} Settings`);
+  }
+  expect(preview).toHaveTextContent("Fix the login redirect loop");
+  expect(preview.querySelector("code")).toHaveTextContent(
+    /^pnpm test login\.test\.ts$/,
+  );
+  expect(preview.querySelector("button, input, a, [tabindex]")).toBeNull();
   expect(
     screen.getByRole("link", { name: "Install for VS Code" }),
   ).toHaveAttribute(

@@ -939,7 +939,7 @@ export function SessionSidebar({
         <div className="flex min-w-0 items-center gap-2.5">
           <BrandIcon className="h-7 w-7 shrink-0" />
           <div className="min-w-0">
-            <h1 className="truncate text-lg font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+            <h1 className="font-newsreader truncate text-lg leading-tight tracking-tight text-slate-900 dark:text-slate-100">
               Podium
             </h1>
             <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">

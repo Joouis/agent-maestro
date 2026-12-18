@@ -718,7 +718,7 @@ export function DoctorModal({
         <footer className="flex shrink-0 items-center gap-1 border-t border-slate-200/80 bg-slate-50/60 px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3 dark:border-slate-800 dark:bg-slate-950/20">
           <div className="min-w-0 flex-1">
             <div className="text-[11px] font-medium text-slate-700 wrap-anywhere dark:text-slate-200">
-              <span>Podium </span>
+              <span className="font-newsreader">Podium</span>{" "}
               <span>v{podiumVersion}</span>
             </div>
             <div className="mt-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">

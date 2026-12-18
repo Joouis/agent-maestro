@@ -797,6 +797,12 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     assert.match(asset.headers.get("cache-control") ?? "", /immutable/);
     assert.strictEqual(asset.headers.get("x-content-type-options"), "nosniff");
 
+    await fs.writeFile(path.join(webDir, "assets", "text.woff2"), "wOF2");
+    const font = await app.request("/podium/assets/text.woff2");
+    assert.strictEqual(font.status, 200);
+    assert.strictEqual(font.headers.get("content-type"), "font/woff2");
+    assert.match(spaCsp, /font-src 'self'/);
+
     const missingAsset = await app.request("/podium/assets/missing.js");
     assert.strictEqual(missingAsset.status, 404);
 

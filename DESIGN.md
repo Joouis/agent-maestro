@@ -28,39 +28,45 @@ colors:
   site-accent: "hsl(263 70% 58%)"
   site-install: "#60a5fa"
 typography:
+  podium-wordmark:
+    fontFamily: "Newsreader, Georgia, serif"
+    fontSize: "1.125rem"
+    fontWeight: 520
+    lineHeight: 1.25
+    letterSpacing: "-0.025em"
   podium-title:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "0.875rem"
     fontWeight: 600
     lineHeight: 1.25
     letterSpacing: "-0.025em"
   podium-session:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "0.875rem"
     fontWeight: 500
     lineHeight: 1.375
   podium-body:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "0.9375rem"
     fontWeight: 400
     lineHeight: 1.65
   podium-message:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "0.875rem"
     fontWeight: 400
     lineHeight: 1.625
   podium-label:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "0.75rem"
     fontWeight: 500
     lineHeight: "1rem"
   podium-source:
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace"
+    fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
     fontSize: "0.75rem"
     fontWeight: 400
     lineHeight: "1.25rem"
   podium-action:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontWeight: 500
     fontSize: "0.875rem"
     lineHeight: "1.25rem"
@@ -70,19 +76,25 @@ typography:
     fontWeight: 600
     lineHeight: 1.5
   site-headline:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "clamp(1.75rem, 8.5vw, 3.75rem)"
-    fontWeight: 700
+    fontWeight: 650
     lineHeight: 1.06
-    letterSpacing: "-0.045em"
+    letterSpacing: "-0.038em"
   site-headline-lg:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "clamp(2.75rem, 4.75vw, 4rem)"
-    fontWeight: 700
+    fontWeight: 650
     lineHeight: 1.06
-    letterSpacing: "-0.045em"
+    letterSpacing: "-0.038em"
+  site-headline-accent:
+    fontFamily: "Newsreader, Georgia, serif"
+    fontSize: "1.12em"
+    fontWeight: 520
+    lineHeight: 1.08
+    letterSpacing: "-0.03em"
   site-action:
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "0.875rem"
     fontWeight: 500
     lineHeight: "1.25rem"
@@ -149,7 +161,7 @@ components:
 
 ## Overview
 
-Agent Maestro has three visible environments. The website introduces the extension, VS Code hosts setup and diagnostics, and Podium carries the conversation across devices. Their shared identifier is the wand with gold sparkles. Each environment currently has its own controls, typography and use of color.
+Agent Maestro has three visible environments. The website introduces the extension, VS Code hosts setup and diagnostics, and Podium carries the conversation across devices. Their shared identifier is the wand with gold sparkles. The website and Podium share typefaces. VS Code uses the workbench fonts.
 
 The [product brief](PRODUCT.md) prioritizes resuming work on a phone while supporting sustained desktop use. Show what needs attention first and keep each decision in the context of its conversation. The values above describe existing implementations. The [Impeccable panel data](.impeccable/design.json) includes isolated examples.
 
@@ -188,10 +200,11 @@ The [extension icon](assets/icons/icon.svg), [site logo](website/public/logo.svg
 
 ## Typography
 
-- **Podium.** Inter leads a system fallback stack. Conversation titles use 14px semibold with tight tracking. Session titles use 14px and clamp at two lines. The agent, path and time use 12px. The composer toolbar uses 11.5px labels. These sizes describe the current build.
-- **Reading.** Assistant Markdown uses 15px text at 1.65 line height. Headings step through 20, 18 and 16px. User messages use 14px at 1.625. Fenced code uses 13px at 1.55. The [source viewer](web/src/components/PreviewSource.tsx) uses 12px monospace on a 20px line. These pixel equivalents assume a 16px root.
+- **Podium wordmark.** Set the name in upright Newsreader 520. Keep the surrounding type size in the website preview (12 or 14px), sidebar (18px), sign-in heading (16px) and version label (11px). Mentions in sentences and controls follow the surrounding typeface.
+- **Podium.** Instrument Sans leads the [shared font stack](assets/fonts/fonts.css). Chinese text uses locally installed fonts. Conversation titles use 14px semibold with tight tracking. Session titles use 14px and clamp at two lines. The agent, path and time use 12px. The composer toolbar uses 11.5px labels. These sizes describe the current build.
+- **Reading.** Assistant Markdown uses 15px text at 1.65 line height. Headings step through 20, 18 and 16px. User messages use 14px at 1.625. Code and commands use JetBrains Mono with ligatures disabled. Fenced code uses 13px at 1.55. The [source viewer](web/src/components/PreviewSource.tsx) uses 12px monospace on a 20px line. These pixel equivalents assume a 16px root.
 - **VS Code.** The guide inherits the workbench family and a body size of at least 13px. The title ranges from 21 to 26px. Addresses use the editor font and left-to-right isolation. Native picker labels and descriptions inherit VS Code settings.
-- **Website.** [The entry page](website/index.html) requests Inter and JetBrains Mono. The headline scales between 28 and 60px in one column, and between 44 and 64px in the two-column layout. Section headings grow from 30 to 36px at medium width.
+- **Website.** The [headline](website/src/components/landing/Hero.tsx) starts in Instrument Sans 650 with its original comma. The second line “in concert.” uses upright Newsreader 520, set at 112% of the first line’s size. The first line scales between 28 and 60px in one column, and between 44 and 64px in the two-column layout. Section headings grow from 30 to 36px at medium width.
 
 ## Layout
 
@@ -232,7 +245,7 @@ Podium uses 6px for small badges, 8px for compact controls, 12px for session row
 
 ### Website
 
-The [64px header](website/src/components/landing/Header.tsx) retains the install link when navigation collapses. The hero pairs a solid Marketplace link with a secondary Open VSX link. An illustrative command palette and a Podium request show setup and mobile follow-up. The [button variants](website/src/components/ui/button.tsx) share a focus ring and offset. The page continues through features, a Claude Code setup demo, a three-step explanation, installation and the footer. The [404 page](website/src/pages/NotFound.tsx) links home.
+The [64px header](website/src/components/landing/Header.tsx) retains the install link when navigation collapses. The hero pairs a solid Marketplace link with a secondary Open VSX link. The VS Code command palette highlights the Claude Code setup command above a separate Podium request. Narrow palettes keep the Agent Maestro prefix in the search field and omit it from the results. Both examples are static. The [button variants](website/src/components/ui/button.tsx) share a focus ring and offset. The page continues through features, a Claude Code setup demo, a three-step explanation, installation and the footer. The [404 page](website/src/pages/NotFound.tsx) links home.
 
 ## Do's and Don'ts
 

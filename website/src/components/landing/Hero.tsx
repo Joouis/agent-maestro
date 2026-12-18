@@ -1,69 +1,110 @@
 import { Button } from "@/components/ui/button";
 import {
   ArrowUpRight,
+  Blocks,
   ChevronRight,
   CornerDownLeft,
+  Files,
   Folder,
-  PanelsTopLeft,
-  Settings2,
+  GitBranch,
+  PanelBottom,
+  PanelLeft,
+  PanelRight,
+  Search,
   ShieldAlert,
 } from "lucide-react";
+
+function CommandPalettePreview() {
+  return (
+    <div
+      aria-hidden="true"
+      className="overflow-hidden rounded-xl border border-slate-700 bg-[#101620] sm:mr-12"
+    >
+      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-slate-700/70 bg-[#171e2a] px-3 py-2.5 text-xs font-medium text-slate-300">
+        <div className="flex gap-1.5">
+          <span className="size-2 rounded-full bg-red-400" />
+          <span className="size-2 rounded-full bg-amber-300" />
+          <span className="size-2 rounded-full bg-emerald-400" />
+        </div>
+        <span>
+          login.ts — <span className="sm:hidden">VS Code</span>
+          <span className="hidden sm:inline">Visual Studio Code</span>
+        </span>
+        <div className="hidden justify-end gap-2 text-slate-400 sm:flex">
+          <PanelLeft className="size-3.5" />
+          <PanelBottom className="size-3.5" />
+          <PanelRight className="size-3.5" />
+        </div>
+      </div>
+      <div className="flex">
+        <div className="hidden flex-col items-center gap-5 border-r border-slate-700/60 px-3 py-5 text-slate-400 sm:flex">
+          <Files className="size-5 text-slate-200" strokeWidth={1.5} />
+          <Search className="size-5" strokeWidth={1.5} />
+          <GitBranch className="size-5" strokeWidth={1.5} />
+          <Blocks className="size-5" strokeWidth={1.5} />
+        </div>
+        <div className="mx-2 my-4 min-w-0 flex-1 rounded-lg bg-[#202939] p-1.5 text-[0.8125rem] font-medium leading-5 shadow-lg [container-type:inline-size] sm:m-5 sm:text-sm">
+          <div className="mb-1.5 flex items-center rounded border border-blue-400 bg-[#101722] px-2 py-1.5">
+            <ChevronRight className="mr-1 size-4 shrink-0 text-blue-300" />
+            <span>
+              Agent Maestro: Configure
+              <span className="ml-px inline-block h-4 w-px bg-blue-200 align-text-bottom" />
+            </span>
+          </div>
+          {["Claude Code", "Codex", "Gemini CLI"].map((name, i) => (
+            <div
+              key={name}
+              className={`flex items-center gap-1 rounded px-2 py-1.5 ${i === 0 ? "bg-[#164978] text-white" : "text-slate-200"}`}
+            >
+              <span>
+                <span className="hidden font-normal opacity-80 [@container(min-width:23rem)]:inline">
+                  Agent Maestro:{" "}
+                </span>
+                <span className={i === 0 ? "text-sky-200" : "text-blue-300"}>
+                  Configure
+                </span>{" "}
+                {name} Settings
+              </span>
+              {i === 0 && (
+                <CornerDownLeft className="ml-auto size-3.5 shrink-0" />
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function SetupPreview() {
   return (
     <figure className="mx-auto w-full max-w-xl min-w-0 select-none text-xs sm:text-sm">
       <figcaption className="sr-only">
-        Example showing the Claude Code setup command in VS Code and a request
-        to check release notes in Podium.
+        VS Code shows the Claude Code setup command. In Podium, Claude is
+        waiting for approval to run a test for a login redirect loop.
       </figcaption>
-      <div
-        aria-hidden="true"
-        className="rounded-2xl border border-slate-700/70 bg-slate-900 p-2 pb-4 shadow-xl sm:mr-12"
-      >
-        <div className="-mx-2 mb-2 flex items-center gap-2 border-b border-slate-700/70 px-4 pb-3 pt-1.5">
-          <PanelsTopLeft className="size-4" /> VS Code
-          <span className="ml-auto text-xs text-slate-400">
-            Command Palette
-          </span>
-        </div>
-        <div className="mb-1.5 flex items-center gap-2 rounded-lg border border-blue-400/70 bg-slate-950/70 px-2 py-2.5">
-          <ChevronRight className="size-4 shrink-0" />
-          Agent Maestro: Configure
-        </div>
-        {["Claude Code", "Codex", "Gemini CLI"].map((name, i) => (
-          <div
-            key={name}
-            className={`flex items-center gap-2 rounded-lg px-2.5 py-2 ${i === 0 ? "bg-blue-500/25 text-white" : "text-slate-300"}`}
-          >
-            <Settings2 className="size-4 shrink-0" />
-            Configure {name} Settings
-            {i === 0 && <CornerDownLeft className="ml-auto size-4 shrink-0" />}
-          </div>
-        ))}
-      </div>
+      <CommandPalettePreview />
       <div
         aria-hidden="true"
         className="ml-auto mt-3 w-full max-w-xs space-y-2.5 rounded-2xl border border-[#7c86ff]/30 bg-slate-900 p-4 shadow-2xl"
       >
-        <div className="flex items-center gap-2 border-b border-slate-700/70 pb-3 font-semibold">
+        <div className="flex items-center gap-2 border-b border-slate-700/70 pb-3">
           <img src="/logo.svg" alt="" width="20" height="20" />
-          Podium
+          <span className="font-newsreader">Podium</span>
           <span className="ml-auto text-xs font-medium text-slate-300">
             Needs you · 2
           </span>
         </div>
         <div className="flex items-center gap-2 text-xs text-slate-300">
-          Claude CLI <Folder className="size-3.5" /> docs
+          Claude CLI <Folder className="size-3.5" /> web
         </div>
-        <div className="text-sm font-semibold">Review release notes</div>
+        <div className="text-sm font-semibold">Fix the login redirect loop</div>
         <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
           <ShieldAlert className="size-3.5 text-[#a3b3ff]" strokeWidth={2.15} />
           Approval needed
         </div>
         <code className="block break-words rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs leading-relaxed text-slate-200">
-          pnpm exec prettier --check
-          <br />
-          docs/release/section-1.md …
+          pnpm test login.test.ts
         </code>
         <div className="grid grid-cols-2 items-center gap-2 text-center text-xs font-medium">
           <span className="rounded-lg bg-emerald-400 py-2.5 text-emerald-950">
@@ -81,10 +122,11 @@ function SetupPreview() {
 const Hero = () => (
   <section className="mx-auto grid max-w-[1320px] items-center gap-10 px-5 pb-16 pt-28 sm:px-10 lg:min-h-[95svh] lg:grid-cols-2 lg:gap-12 lg:pb-20 lg:pt-36">
     <div className="mx-auto min-w-0 max-w-xl">
-      <h1 className="text-[clamp(1.75rem,8.5vw,3.75rem)] font-bold leading-[1.06] tracking-[-0.045em] lg:text-[clamp(2.75rem,4.75vw,4rem)]">
-        Your coding agents,
-        <br />
-        <span className="text-blue-300">in concert.</span>
+      <h1 className="text-[clamp(1.75rem,8.5vw,3.75rem)] font-[650] leading-[1.06] tracking-[-0.038em] lg:text-[clamp(2.75rem,4.75vw,4rem)]">
+        Your coding agents,{" "}
+        <span className="font-newsreader block pt-[0.08em] text-[1.12em] leading-[1.08] tracking-[-0.03em] text-blue-300">
+          in concert.
+        </span>
       </h1>
       <div className="mt-6 max-w-lg space-y-3 text-base leading-relaxed text-slate-300 sm:text-lg">
         <p>

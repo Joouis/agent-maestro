@@ -69,7 +69,7 @@ export function LoginScreen({
           </div>
           <div>
             <h1 className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-              Agent Maestro Podium
+              Agent Maestro <span className="font-newsreader">Podium</span>
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {adminKeyConfigured

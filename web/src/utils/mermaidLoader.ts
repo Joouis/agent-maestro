@@ -53,7 +53,7 @@ const LIGHT_THEME_OPTIONS: MermaidThemeOptions = {
   surface: "#f8fafc",
   border: "#cbd5e1",
   muted: "#64748b",
-  font: "Inter",
+  font: "Instrument Sans",
   transparent: false,
 };
 
@@ -65,7 +65,7 @@ const DARK_THEME_OPTIONS: MermaidThemeOptions = {
   surface: "#1e293b",
   border: "#334155",
   muted: "#94a3b8",
-  font: "Inter",
+  font: "Instrument Sans",
   transparent: false,
 };
 

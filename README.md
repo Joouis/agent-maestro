@@ -392,4 +392,4 @@ Potential future work includes code-server deployment support. Roadmap items are
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). Instrument Sans, JetBrains Mono and Newsreader are distributed under the [SIL Open Font License 1.1](assets/fonts/OFL.txt).

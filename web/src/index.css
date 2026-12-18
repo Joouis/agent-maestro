@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "../../assets/fonts/fonts.css";
 @source not "./**/*.test.ts";
 @source not "./**/*.test.tsx";
 @custom-variant dark (&:where(.dark, .dark *));
@@ -19,6 +20,9 @@
 }
 
 @theme {
+  --font-sans: var(--maestro-sans);
+  --font-mono: var(--maestro-mono);
+
   --animate-podium-breathe: podium-breathe 3s cubic-bezier(0.4, 0, 0.6, 1)
     infinite;
   --animate-podium-reply: podium-reply 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
@@ -94,18 +98,6 @@
     box-sizing: border-box;
     padding: env(safe-area-inset-top) env(safe-area-inset-right)
       env(safe-area-inset-bottom) env(safe-area-inset-left);
-  }
-
-  body {
-    font-family:
-      Inter,
-      -apple-system,
-      BlinkMacSystemFont,
-      "Segoe UI",
-      Roboto,
-      "Helvetica Neue",
-      sans-serif;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   button:not(:disabled),
@@ -221,9 +213,6 @@
 }
 
 .podium-markdown :not(pre) > code {
-  font-family:
-    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
-    monospace;
   font-size: 0.84em;
   padding: 0.14rem 0.38rem;
   border-radius: 0.35rem;
@@ -251,9 +240,6 @@
 }
 
 .podium-markdown pre code {
-  font-family:
-    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
-    monospace;
   padding: 0;
   background: transparent;
   color: inherit;

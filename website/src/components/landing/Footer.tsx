@@ -1,5 +1,7 @@
 import { ExternalLink, Github } from "lucide-react";
 
+import fontLicense from "../../../../assets/fonts/OFL.txt?url";
+
 const Footer = () => {
   return (
     <footer className="py-12 border-t border-border/50">
@@ -16,7 +18,10 @@ const Footer = () => {
               <span className="font-semibold">Agent Maestro</span>
               <p className="text-xs text-muted-foreground">
                 © 2025 - {new Date().getFullYear()} Agent Maestro. Licensed
-                under MIT.
+                under MIT.{" "}
+                <a href={fontLicense} className="underline underline-offset-2">
+                  Font licenses
+                </a>
               </p>
             </div>
           </div>
