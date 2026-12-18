@@ -1,7 +1,12 @@
 import { useSyncExternalStore } from "react";
 
 import { isDeliveryUncertain } from "../api";
-import { type EndpointPublicView, getSessionEndpointId } from "../types";
+import {
+  type ApprovalAction,
+  type EndpointPublicView,
+  type PendingInteraction,
+  getSessionEndpointId,
+} from "../types";
 
 export interface ReplyDraft {
   text: string;
@@ -13,6 +18,41 @@ export interface ReplyDraft {
   failure?: string;
 }
 const empty: ReplyDraft = { text: "" };
+
+export type QuestionAnswers = Record<
+  string,
+  { selected: string[]; text: string }
+>;
+export interface RequestDraft {
+  signature: string;
+  answers: QuestionAnswers;
+  phase?: "sending" | "cancelling" | "sent" | "queued";
+  decision?: ApprovalAction;
+  error?: string;
+  uncertain?: boolean;
+}
+
+export function requestSignature(request: PendingInteraction): string {
+  return JSON.stringify([
+    request.sessionId,
+    request.requestId,
+    request.turnId,
+    request.kind,
+    request.kind === "user_input"
+      ? request.questions
+      : [
+          request.ts,
+          request.title,
+          request.command,
+          request.detail,
+          request.cwd,
+          request.reason,
+          request.actions,
+          request.sessionScopeSummary,
+          request.sessionScopeRules,
+        ],
+  ]);
+}
 
 /** Tab lifetime only. Object identity binds delivery to the submitted revision. */
 export class ReplyDrafts {
@@ -44,9 +84,113 @@ export class ReplyDrafts {
     this.peers = peers;
     if (primary) this.primary = primary;
   }
+  // Pending requests share the tab and owner lifetime of replies but never fork with them.
+  private requests = new Map<string, Map<string, RequestDraft>>();
+  readRequest(sessionId: string, requestId: string, signature: string) {
+    const draft = this.requests.get(sessionId)?.get(requestId);
+    return draft?.signature === signature ? draft : undefined;
+  }
+  editRequest(
+    sessionId: string,
+    requestId: string,
+    signature: string,
+    answers: QuestionAnswers,
+  ) {
+    const current = this.readRequest(sessionId, requestId, signature);
+    if (current?.phase) return;
+    this.saveRequest(sessionId, requestId, {
+      signature,
+      answers,
+      uncertain: current?.uncertain,
+    });
+  }
+  reviewRequest(sessionId: string, requestId: string, signature: string) {
+    const current = this.readRequest(sessionId, requestId, signature);
+    if (current?.uncertain)
+      this.saveRequest(sessionId, requestId, {
+        signature,
+        answers: current.answers,
+      });
+  }
+  private saveRequest(
+    sessionId: string,
+    requestId: string,
+    draft: RequestDraft,
+  ) {
+    if (
+      !draft.phase &&
+      !draft.error &&
+      !draft.uncertain &&
+      !Object.values(draft.answers).some((a) => a.selected.length || a.text)
+    ) {
+      this.pruneRequests(sessionId, (id) => id !== requestId);
+      return;
+    }
+    const requests =
+      this.requests.get(sessionId) ?? new Map<string, RequestDraft>();
+    requests.set(requestId, draft);
+    this.requests.set(sessionId, requests);
+    for (const listener of this.listeners) listener();
+  }
+  // A remount may happen while the original client is still processing the answer.
+  async submitRequest(
+    sessionId: string,
+    requestId: string,
+    signature: string,
+    mode: "send" | "queue" | ApprovalAction,
+    send: () => Promise<void>,
+  ): Promise<void> {
+    const current = this.readRequest(sessionId, requestId, signature);
+    if (current?.phase || current?.uncertain) return;
+    const pending: RequestDraft = {
+      signature,
+      answers: current?.answers ?? Object.create(null),
+      phase: mode === "cancel" ? "cancelling" : "sending",
+      decision: mode === "send" || mode === "queue" ? undefined : mode,
+    };
+    this.saveRequest(sessionId, requestId, pending);
+    const stillCurrent = () =>
+      this.readRequest(sessionId, requestId, signature) === pending;
+    try {
+      await send();
+      if (stillCurrent())
+        this.saveRequest(sessionId, requestId, {
+          signature,
+          answers: Object.create(null),
+          phase: mode === "queue" ? "queued" : "sent",
+          decision: pending.decision,
+        });
+    } catch (err) {
+      if (!stillCurrent()) return;
+      this.saveRequest(sessionId, requestId, {
+        signature,
+        answers: pending.answers,
+        uncertain: isDeliveryUncertain(err),
+        error: err instanceof Error ? err.message : "Unable to send response.",
+      });
+    }
+  }
+  pruneRequests(
+    sessionId: string,
+    keep: (requestId: string, signature: string) => boolean,
+  ) {
+    const requests = this.requests.get(sessionId);
+    if (!requests) return;
+    const originalSize = requests.size;
+    for (const [id, draft] of requests)
+      if (!keep(id, draft.signature)) requests.delete(id);
+    if (!requests.size) this.requests.delete(sessionId);
+    if (originalSize !== requests.size)
+      for (const listener of this.listeners) listener();
+  }
   private entries = new Map<string, ReplyDraft>();
   hasUnsavedWork(): boolean {
-    return this.entries.size > 0;
+    if (this.entries.size) return true;
+    for (const requests of this.requests.values()) {
+      for (const { phase } of requests.values())
+        if (phase !== "sent" && phase !== "queued") return true;
+    }
+    return false;
   }
   private listeners = new Set<() => void>();
   private marked = new Set<string>();
@@ -104,6 +248,8 @@ export class ReplyDrafts {
       this.put(destination, { text: from.text });
   }
   dropWhere(test: (id: string) => boolean) {
+    for (const id of this.requests.keys())
+      if (test(id)) this.pruneRequests(id, () => false);
     for (const id of this.entries.keys()) if (test(id)) this.put(id, empty);
   }
   async submit(
@@ -158,4 +304,18 @@ export class ReplyDrafts {
 }
 export function useReplyDraft(store: ReplyDrafts, id: string) {
   return useSyncExternalStore(store.subscribe, () => store.read(id));
+}
+
+const noSubscription = () => () => {};
+export function useRequestDraft(
+  store: ReplyDrafts | undefined,
+  sessionId: string | undefined,
+  requestId: string | undefined,
+  signature: string,
+) {
+  return useSyncExternalStore(store?.subscribe ?? noSubscription, () =>
+    sessionId && requestId
+      ? store?.readRequest(sessionId, requestId, signature)
+      : undefined,
+  );
 }

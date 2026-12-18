@@ -348,7 +348,7 @@ describe("SessionSidebar", () => {
     expect(targets).toHaveBeenLastCalledWith([]);
     expect(screen.getByText("1 of 3 loaded")).toBeTruthy();
     fireEvent.click(toggle);
-    expect(rows()).toEqual([sdk.id, normal.id, exec.id]);
+    expect(rows()).toEqual([exec.id, sdk.id, normal.id]);
     expect(screen.getByText("Claude SDK")).toBeTruthy();
     expect(screen.getByText("Codex Exec")).toBeTruthy();
     expect(
@@ -356,7 +356,7 @@ describe("SessionSidebar", () => {
     ).toBe(exec.id);
     expect(targets).toHaveBeenLastCalledWith([{ sessionId: exec.id }]);
     fireEvent.click(screen.getByRole("button", { name: "Activity view" }));
-    expect(rows()).toEqual([exec.id, sdk.id]);
+    expect(rows()).toEqual([exec.id, sdk.id, normal.id]);
     fireEvent.click(screen.getByRole("button", { name: "By project view" }));
     expect(rows()).toHaveLength(3);
     fireEvent.click(toggle);
@@ -405,7 +405,7 @@ describe("SessionSidebar", () => {
     rerenderWith({ sessions });
     expect(rows()).toEqual([ask.id, done.id, run.id]);
     rerenderWith({ sessions, selectedSessionId: done.id });
-    expect(rows()).toEqual([ask.id, run.id]);
+    expect(rows()).toEqual([ask.id, run.id, done.id]);
     fireEvent.click(screen.getByRole("button", { name: "All view" }));
     expect(rows()).toEqual([run.id, done.id, ask.id]);
   });
@@ -433,6 +433,62 @@ describe("SessionSidebar", () => {
       ).status,
     ).toBe("running");
   });
+  it("opens on Activity, moves pinned requests once and restores their pin after review", () => {
+    const a = makeSession({ status: "waiting_approval" });
+    const b = makeSession({ id: "codex:b", status: "running" });
+    const c = makeSession({ id: "codex:c" });
+    const pins = {
+      sessions: [a],
+      byId: new Map([[a.id, { sessionId: a.id }]]),
+      recent: [],
+      unavailable: [],
+      enabled: true,
+      error: "",
+      saving: false,
+      canPin: () => true,
+      toggle: vi.fn(),
+      unpin: vi.fn(),
+    };
+    const { container, rerenderWith } = renderSidebar({
+      sessions: [c, b, a],
+      pins,
+    });
+    const groups = () =>
+      Array.from(container.querySelectorAll("[data-session-group]"), (g) =>
+        g.getAttribute("data-session-group"),
+      );
+    expect(
+      screen
+        .getByRole("button", { name: "Activity view" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(groups()).toEqual(["waiting", "running", "all"]);
+    expect(container.querySelectorAll("[data-session-row]")).toHaveLength(3);
+    expect(screen.getByText("Approval")).toBeTruthy();
+    rerenderWith({
+      sessions: [c, b, { ...a, status: "idle" }],
+      selectedSessionId: a.id,
+      pins,
+    });
+    expect(groups()).toEqual(["running", "pinned", "all"]);
+    fireEvent.click(screen.getByRole("button", { name: "Search sessions" }));
+    const search = screen.getByLabelText("Filter sessions");
+    expect(document.activeElement).toBe(search);
+    fireEvent.change(search, { target: { value: "absent" } });
+    expect(groups()).toEqual([]);
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(groups()).toEqual(["running", "pinned", "all"]);
+  });
+  it("shows the loaded count without requiring a filter panel", () => {
+    renderSidebar({ sessions: [makeSession({})], agents: [makeAgent({})] });
+    expect(screen.getByRole("button", { name: "All agents" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(
+      screen.getByText("1 of 1 loaded").classList.contains("sr-only"),
+    ).toBe(false);
+  });
   it("keeps pins unique and recent visits reachable outside the discovery window", () => {
     const a = makeSession({}),
       b = makeSession({ id: "codex:b", title: "Old conversation" });
@@ -457,7 +513,7 @@ describe("SessionSidebar", () => {
       screen.getByRole("button", { name: /Return to Old conversation/ }),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Activity view" }));
-    expect(container.querySelector("[data-session-row]")).toBeNull();
+    expect(container.querySelectorAll("[data-session-row]")).toHaveLength(1);
   });
   it("keeps request navigation and project grouping machine-specific", () => {
     const a = makeSession({

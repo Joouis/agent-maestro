@@ -87,6 +87,9 @@ function pane(
     session?: UnifiedSession;
     replyDrafts?: ReplyDrafts;
     onSendMessage?: (text: string) => Promise<void>;
+    onRespondInteraction?: React.ComponentProps<
+      typeof TranscriptPane
+    >["onRespondInteraction"];
     configOptions?: SessionConfigOptions | null;
     onRenameSession?: (
       sessionId: string,
@@ -102,7 +105,7 @@ function pane(
       earlierTurns={options.earlierTurns}
       replayComplete={options.replayComplete}
       deliveryReady={options.deliveryReady}
-      ownerReady={options.ownerReady}
+      ownerReady={options.ownerReady ?? true}
       session={session}
       replyDrafts={options.replyDrafts}
       configOptions={options.configOptions}
@@ -118,7 +121,7 @@ function pane(
       onRefreshSession={vi.fn()}
       onSendMessage={options.onSendMessage ?? vi.fn()}
       onInterruptTurn={vi.fn()}
-      onRespondInteraction={vi.fn()}
+      onRespondInteraction={options.onRespondInteraction ?? vi.fn()}
       onToggleAwayMode={vi.fn()}
       onOpenRemoteApprovalModal={vi.fn()}
     />
@@ -170,6 +173,57 @@ it("shows a single interruption notice and clears it on recovery", () => {
   ).toBeNull();
 });
 
+it("keeps a question through reconnect but retires its answers when the question changes", () => {
+  const drafts = new ReplyDrafts();
+  const session = makeSession({
+    status: "waiting_question",
+    controlMode: "managed",
+  });
+  const show = (title: string, replayComplete = true, ownerReady = true) =>
+    pane([], {
+      session: {
+        ...session,
+        pendingInteractions: [
+          {
+            sessionId: session.id,
+            requestId: "stable",
+            ts: session.updatedAt,
+            kind: "user_input",
+            title: "Question",
+            questions: [
+              {
+                id: "constructor",
+                header: "Folder",
+                question: title,
+                options: [],
+              },
+            ],
+          },
+        ],
+      },
+      replayComplete,
+      ownerReady,
+      replyDrafts: drafts,
+    });
+  const view = render(show("Which folder?"));
+  fireEvent.change(screen.getByLabelText("Which folder?"), {
+    target: { value: "docs" },
+  });
+  view.rerender(show("Which folder?", false));
+  expect(screen.queryByLabelText("Which folder?")).toBeNull();
+  view.rerender(show("Which folder?", true, false));
+  expect(screen.queryByLabelText("Which folder?")).toBeNull();
+  view.rerender(show("Which folder?"));
+  expect(screen.getByLabelText("Which folder?")).toHaveProperty(
+    "value",
+    "docs",
+  );
+  view.rerender(show("Which file?"));
+  expect(drafts.hasUnsavedWork()).toBe(false);
+  view.rerender(show("Which folder?"));
+  expect(screen.getByLabelText("Which folder?")).toHaveProperty("value", "");
+});
+
 describe("Recorded Codex questions", () => {
   const ts = "2026-12-15T16:30:00Z";
   const call: UnifiedEvent = {
@@ -203,6 +257,203 @@ describe("Recorded Codex questions", () => {
     ts,
     output: '{"accepted":true}',
   };
+
+  it("restores the same live Codex question after remount and drops answers after submission", async () => {
+    const session = makeSession({
+      source: "desktop",
+      status: "waiting_question",
+      observedRequestId: "call_1",
+      lockState: "busy",
+      externalReplyToken: "one-use",
+      capabilities: {
+        ...makeSession().capabilities,
+        replyToExternalSession: true,
+        sendMessage: false,
+      },
+    });
+    const replyDrafts = new ReplyDrafts();
+    const options = {
+      session,
+      replyDrafts,
+      ownerReady: true,
+      deliveryReady: true,
+      onSendMessage: vi.fn().mockResolvedValue(undefined),
+    };
+    const view = renderPane([call, message, accepted], options);
+    const custom = screen.getByLabelText("Custom answer 2");
+    fireEvent.change(custom, { target: { value: "Temporary" } });
+    fireEvent.change(custom, { target: { value: "" } });
+    expect(replyDrafts.hasUnsavedWork()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+    fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+      target: { value: "Keep this" },
+    });
+    view.unmount();
+    const resumed = renderPane([call, message, accepted], {
+      ...options,
+      deliveryReady: false,
+      session: { ...session, status: "idle", externalReplyToken: undefined },
+    });
+    expect(replyDrafts.hasUnsavedWork()).toBe(true);
+    resumed.rerender(pane([call, message, accepted], options));
+    expect(screen.getByLabelText("Custom answer 2")).toHaveProperty(
+      "value",
+      "Keep this",
+    );
+    expect(
+      screen
+        .getByRole("button", { name: /1 Yes/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Queue answer" }));
+    });
+    expect(replyDrafts.hasUnsavedWork()).toBe(false);
+  });
+
+  it.each([false, true])(
+    "keeps a pending answer and its outcome across a detour (uncertain %s)",
+    async (uncertain) => {
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const send = vi.fn(async () => {
+        await pending;
+        if (uncertain) throw new Error("lost connection");
+      });
+      const session = makeSession({
+        source: "desktop",
+        status: "waiting_question",
+        observedRequestId: "call_1",
+        externalReplyToken: "one-use",
+        capabilities: {
+          ...makeSession().capabilities,
+          replyToExternalSession: true,
+          sendMessage: false,
+        },
+      });
+      const options = {
+        session,
+        replyDrafts: new ReplyDrafts(),
+        ownerReady: true,
+        deliveryReady: true,
+        onSendMessage: send,
+      };
+      const open = () => renderPane([call, message, accepted], options);
+      const view = open();
+      fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+      fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+        target: { value: "keep" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Queue answer" }));
+      view.unmount();
+      const restored = open();
+      const retry = screen.queryByRole("button", { name: "Queue answer" });
+      if (retry) fireEvent.click(retry);
+      await act(async () => finish());
+      expect(send).toHaveBeenCalledOnce();
+      restored.unmount();
+      const locked = renderPane([call, message, accepted], {
+        ...options,
+        session: {
+          ...session,
+          status: "idle",
+          lockState: "busy",
+          externalReplyToken: undefined,
+          externalReplyContext: "consumed",
+        },
+      });
+      expect(screen.queryByRole("button", { name: "Queue answer" })).toBeNull();
+      expect(screen.queryByLabelText("Custom answer 2")).toBeNull();
+      expect(
+        screen.getByText(
+          uncertain ? /Delivery unconfirmed/ : /Answer queued in Codex Desktop/,
+        ),
+      ).toBeTruthy();
+      locked.unmount();
+      const refreshed = open();
+      expect(options.replyDrafts.hasUnsavedWork()).toBe(uncertain);
+      if (uncertain) {
+        expect(screen.getByText(/Delivery unconfirmed/)).toBeTruthy();
+        expect(screen.getByLabelText("Custom answer 2")).toHaveProperty(
+          "value",
+          "keep",
+        );
+        fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+          target: { value: "edited" },
+        });
+        expect(
+          screen.getByRole("button", { name: "Queue answer" }),
+        ).toHaveProperty("disabled", true);
+        fireEvent.click(screen.getByText("I checked the conversation"));
+        expect(
+          screen.getByRole("button", { name: "Queue answer" }),
+        ).toHaveProperty("disabled", false);
+        expect(send).toHaveBeenCalledOnce();
+      } else {
+        expect(
+          screen.getByText("Answer queued in Codex Desktop."),
+        ).toBeTruthy();
+        expect(
+          screen.queryByRole("button", { name: "Queue answer" }),
+        ).toBeNull();
+      }
+      refreshed.rerender(
+        pane([call, message, accepted], {
+          ...options,
+          session: { ...session, status: "idle", observedRequestId: undefined },
+        }),
+      );
+      expect(options.replyDrafts.hasUnsavedWork()).toBe(false);
+      expect(screen.queryByText(/Answer queued in Codex Desktop/)).toBeNull();
+    },
+  );
+
+  it("keeps a rejected Desktop answer visible without re-enabling a consumed offer", async () => {
+    const session = makeSession({
+      source: "desktop",
+      status: "waiting_question",
+      observedRequestId: "call_1",
+      externalReplyToken: "one-use",
+      capabilities: {
+        ...makeSession().capabilities,
+        replyToExternalSession: true,
+      },
+    });
+    const opts = {
+      session,
+      deliveryReady: true,
+      replyDrafts: new ReplyDrafts(),
+      onSendMessage: vi
+        .fn()
+        .mockRejectedValue(
+          new ApiError(409, "Refresh this session before sending again"),
+        ),
+    };
+    const view = renderPane([call, message, accepted], opts);
+    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+    fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+      target: { value: "docs" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Queue answer" }));
+    await screen.findByText("Refresh this session before sending again");
+    view.rerender(
+      pane([call, message, accepted], {
+        ...opts,
+        session: {
+          ...session,
+          externalReplyToken: undefined,
+          lockState: "busy",
+        },
+      }),
+    );
+    expect(
+      screen.getByText("Refresh this session before sending again"),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Queue answer" })).toBeNull();
+    expect(opts.onSendMessage).toHaveBeenCalledOnce();
+  });
 
   it("queues just the latest observed question with stable answer IDs and never changes the composer draft", async () => {
     const session = makeSession({
@@ -979,6 +1230,156 @@ describe("Codex external reply preview", () => {
       ).toBe(text);
       expect(post).toHaveBeenCalledTimes(1);
     },
+  );
+});
+
+it("keeps mobile approval details in the conversation, and actions and stop in the dock", () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("bottom-0"))
+        return new DOMRect(0, 610, 390, 190);
+      if (this.classList.contains("empty:hidden"))
+        return new DOMRect(0, 360, 390, 240);
+      return new DOMRect(0, 0, 390, 800);
+    },
+  );
+  const media = window.matchMedia("(width < 64rem)");
+  let narrow = true;
+  vi.spyOn(media, "matches", "get").mockImplementation(() => narrow);
+  vi.spyOn(window, "matchMedia").mockReturnValue(media);
+  const session = makeSession({
+    status: "waiting_approval",
+    pendingInteractions: [
+      {
+        requestId: "ask",
+        sessionId: "codex:s1",
+        ts: "2026-12-15T12:00:00Z",
+        kind: "command_approval",
+        title: "Run format check",
+        command: "pnpm lint",
+        actions: ["accept", "decline"],
+      },
+    ],
+  });
+  const { container, rerender } = render(pane([]));
+  fireEvent.change(screen.getByLabelText("Message input"), {
+    target: { value: "keep this" },
+  });
+  rerender(pane([], { session }));
+  const transcript = container.querySelector(".podium-transcript")!;
+  expect(transcript.contains(screen.getByText("pnpm lint"))).toBe(true);
+  const allow = screen.getByRole("button", { name: "Allow once" });
+  expect(transcript.contains(allow)).toBe(false);
+  expect(screen.getByRole("button", { name: "Stop turn" })).toBeTruthy();
+  expect(screen.queryByLabelText("Message input")).toBeNull();
+  expect(
+    screen
+      .getByRole("button", { name: "Session actions" })
+      .getAttribute("aria-expanded"),
+  ).toBe("false");
+  narrow = false;
+  act(() => {
+    media.dispatchEvent(new Event("change"));
+  });
+  expect(transcript.contains(screen.getByText("pnpm lint"))).toBe(false);
+  expect(screen.getByRole("button", { name: "Allow once" })).toBe(allow);
+  rerender(pane([]));
+  expect(screen.getByLabelText("Message input")).toHaveProperty(
+    "value",
+    "keep this",
+  );
+});
+
+it.each(["command", "detail"] as const)(
+  "reveals the hidden approval %s before deciding even when the card title is visible",
+  (field) => {
+    const media = window.matchMedia("(width < 64rem)");
+    vi.spyOn(media, "matches", "get").mockReturnValue(true);
+    vi.spyOn(window, "matchMedia").mockReturnValue(media);
+    let top = 300;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.classList.contains("bottom-0"))
+          return new DOMRect(0, 400, 390, 100);
+        if (this.tagName === "PRE" && this.textContent === "docs/example.md")
+          return new DOMRect(0, top, 350, 50);
+        return new DOMRect(0, 0, 390, 500);
+      },
+    );
+    const respond = vi.fn().mockResolvedValue(undefined);
+    const session = makeSession({
+      status: "waiting_approval",
+      pendingInteractions: [
+        {
+          sessionId: "codex:s1",
+          requestId: "review",
+          ts: "2026-12-15T12:00:00Z",
+          kind:
+            field === "command" ? "command_approval" : "file_change_approval",
+          title: "Review formatting",
+          detail: "Additional arguments",
+          [field]: "docs/example.md",
+          actions: ["accept", "decline"],
+        },
+      ],
+    });
+    renderPane([], { session, onRespondInteraction: respond });
+    const content = screen.getByText("docs/example.md");
+    const reveal = vi.spyOn(content, "scrollIntoView");
+    const allow = screen.getByRole("button", { name: "Allow once" });
+    // The scroll event can precede the observer callback.
+    top = 430;
+    fireEvent.click(allow);
+    expect(respond).not.toHaveBeenCalled();
+    expect(reveal).toHaveBeenCalledOnce();
+    const review = screen.getByRole("button", { name: "Review request" });
+    review.focus();
+    top = 300;
+    fireEvent.click(review, { detail: 0 });
+    expect(document.activeElement).toBe(content);
+    expect(respond).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps the answer in place when a phone user expands session actions", () => {
+  const media = window.matchMedia("(width < 64rem)");
+  vi.spyOn(media, "matches", "get").mockReturnValue(true);
+  vi.spyOn(window, "matchMedia").mockReturnValue(media);
+  const session = makeSession({
+    status: "waiting_question",
+    pendingInteractions: [
+      {
+        requestId: "ask",
+        sessionId: "codex:s1",
+        ts: "2026-12-15T12:00:00Z",
+        kind: "user_input",
+        title: "Activity",
+        questions: [
+          {
+            id: "view",
+            header: "Activity",
+            question: "Which view?",
+            options: [],
+          },
+        ],
+      },
+    ],
+  });
+  renderPane([], { session });
+  const actions = screen.getByRole("button", { name: "Session actions" });
+  expect(actions.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.change(screen.getByLabelText("Which view?"), {
+    target: { value: "Projects" },
+  });
+  fireEvent.click(actions);
+  expect(actions.getAttribute("aria-expanded")).toBe("true");
+  expect(screen.getByLabelText("Which view?")).toHaveProperty(
+    "value",
+    "Projects",
+  );
+  expect(screen.getByRole("button", { name: "Submit" })).toHaveProperty(
+    "disabled",
+    false,
   );
 });
 
@@ -2233,6 +2634,7 @@ describe("TranscriptPane", () => {
       "very-long-unbroken-segment-".repeat(12);
     const { container } = render(
       <TranscriptPane
+        ownerReady
         session={makeSession()}
         events={[]}
         loading={false}
@@ -2269,8 +2671,7 @@ describe("TranscriptPane", () => {
 
     const body = region?.querySelector("[data-approval-body]");
     const actions = region?.querySelector("[data-approval-actions]");
-    expect(body?.className).toContain("overflow-y-auto");
-    expect(body?.className).toContain("overscroll-y-contain");
+    expect(body?.textContent).toContain("/home/john/very/long/workspace/path");
     expect(body?.contains(actions!)).toBe(false);
     expect(actions?.querySelectorAll("button")).toHaveLength(3);
     expect(body?.textContent).toContain(longCmd);
@@ -2280,7 +2681,8 @@ describe("TranscriptPane", () => {
     for (const pre of preBlocks) {
       expect(pre.className).toContain("max-w-full");
       expect(pre.className).toContain("whitespace-pre-wrap");
-      expect(pre.className).toContain("lg:overflow-auto");
+      expect(pre.className).toContain("overflow-y-auto");
+      expect(pre.className).toContain("max-h-[8lh]");
     }
   });
 });

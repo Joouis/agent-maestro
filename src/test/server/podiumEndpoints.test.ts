@@ -969,6 +969,53 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
 
+    test("a dispatched interaction gets the mutation deadline and leaves the peer connected on timeout", async () => {
+      const request = transport.safePeerJsonRequest;
+      const deadlines: number[] = [];
+      const json = mock.method(
+        transport,
+        "safePeerJsonRequest",
+        async (
+          input: transport.PeerJsonRequestInput,
+          options?: Parameters<typeof request>[1],
+        ) => {
+          if (!input.path.includes("/interactions/")) {
+            return request(input, options);
+          }
+          deadlines.push(input.timeoutMs);
+          if (input.path.endsWith("/gateway")) {
+            return {
+              target: normalizeAndValidateEndpointUrl(input.baseUrl),
+              status: 504,
+              headers: { "content-type": "text/html" },
+              bodyText: "Gateway timeout",
+            };
+          }
+          throw new PeerTransportError("timeout", "Delayed acknowledgement", {
+            afterDispatch: true,
+          });
+        },
+      );
+      try {
+        for (const requestId of ["transport", "gateway"]) {
+          await assert.rejects(
+            manager.proxyReplyInteraction(id, "codex:remote-1", requestId, {
+              kind: "approval",
+              decision: "accept",
+            }),
+            { status: 504, code: "endpoint_outcome_unknown" },
+          );
+          assert.strictEqual(
+            manager.listPublicEndpoints()[0].status,
+            "connected",
+          );
+        }
+        assert.deepStrictEqual(deadlines, [75_000, 75_000]);
+      } finally {
+        json.mock.restore();
+      }
+    });
+
     test("a session header timeout uses the browser retry path without marking the whole peer offline", async () => {
       const remoteSessionId = "codex:remote-1";
       const prepared = await manager.prepareRemoteSessionStream(

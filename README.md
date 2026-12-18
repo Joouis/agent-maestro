@@ -159,11 +159,11 @@ On the computer running AM, open `http://127.0.0.1:23333/podium` to watch, start
 
 ### Find a session
 
-Switch views without resetting search, machine or agent filters. Counts cover loaded sessions.
+Podium opens in **Activity**. Use the magnifying glass to search. Open **All agents** to filter by agent or machine. Filters carry across views. Counts cover loaded sessions.
 
 | View           | What appears                                                                                                                                   |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Activity**   | Pending requests first, then unseen results observed in this tab and running sessions. **Next pending** moves between requests.                |
+| **Activity**   | Requests first, then new results, running work, pins and recent updates. **Next pending** moves between requests.                              |
 | **All**        | Sessions across selected machines and agents, with pinned sessions first.                                                                      |
 | **By project** | The same pins, followed by sessions grouped by machine and checkout root. Podium falls back to the workspace or working directory outside Git. |
 
@@ -176,6 +176,8 @@ Switch views without resetting search, machine or agent filters. Counts cover lo
 ### Start or fork a chat
 
 Choose **New chat** in the sidebar. If you have enabled peers, select a machine first. Then choose an agent and workspace. The AM host serving Podium remembers the last model and reasoning effort you chose for each agent in `~/.agent-maestro/podium.json`, alongside pinned sessions. New chats reuse compatible choices across browsers, ports and paired machines. With no saved choice, the agent supplies its default. Changing the model or effort in an existing session also updates the preference once the change succeeds.
+
+An unsent first message stays in this tab when you visit another session. Choose **New chat** to return to the same form and check its destination.
 
 New chats start with safe permissions. Choosing a **High risk** mode lets the agent act without approval prompts when you send. Podium marks these modes with an amber icon and label in the toolbar and does not remember that choice for the next chat.
 
@@ -197,7 +199,7 @@ If Podium cannot confirm that Codex is idle, check the original client and choos
 
 The receipt survives session switches in this tab. If the original client closes while the receipt is pending, use **Retry** when it appears. It refreshes the session without resending. Check the original conversation before retrying an uncertain delivery. A renewed offer for the same verified client and idle turn keeps your draft ready. If the destination, delivery path or turn changes, review the draft before sending. If the client cannot take a reply, close the session there and choose **Retry**, or use **Fork** to branch from eligible history.
 
-**If the spinner stays on.** When opening a session, Podium reconnects once after 15 seconds without progress. If another 15 seconds pass without progress, choose **Retry**. Once the session is open, the refresh icon still appears after 30 seconds of stalled activity. These checks never resend a message. A send still waiting for its response has a separate timeout. If New Chat times out on a phone, go back to the session list and tap **New chat** to return to the same draft. Selecting another session closes the form. If delivery is uncertain, check the original conversation before trying again.
+**If the spinner stays on.** When opening a session, Podium reconnects once after 15 seconds without progress. If another 15 seconds pass without progress, choose **Retry**. Once the session is open, the refresh icon still appears after 30 seconds of stalled activity. These checks never resend a message. A send still waiting for its response has a separate timeout. If New Chat times out on a phone, go back to the session list and tap **New chat** to return to the same draft. Selecting another session discards only an empty form. If delivery is uncertain, check the original conversation before trying again.
 
 **Steering Codex.** During a steerable turn, the round button shows **Stop** when the input is empty. Type a message to switch it to the send arrow. Sending adds the instruction to the current turn. Clear the text to bring back **Stop**. If the turn changes, review the draft before sending. Update the AM serving the conversation if an older endpoint cannot provide the active turn ID.
 
@@ -205,7 +207,9 @@ The receipt survives session switches in this tab. If the original client closes
 
 **Codex goals.** A new `/goal` appears as a user message with the objective, including in Turns. Progress updates and automatic continuation instructions stay out of the transcript.
 
-**Approvals on a phone.** Scroll the command, file details and permission scope inside the card. For a four-choice request, **Accept** and **Decline** stay visible. Tap **…** for remembered approvals or **Cancel turn**. Check the scope before allowing future requests. The arrows switch between simultaneous requests.
+**Approvals on a phone.** Read each request in the conversation. Open **Session actions** in the header for turns, pending requests and supported fork actions. Commands wrap to fit and scroll after eight lines. The actions stay at the bottom. When the command or file details scroll out of view, tap **Review request** to see them again before deciding. For a four-choice request, **Allow once** and **Decline** stay visible. Tap **…** for remembered approvals or **Cancel turn**. Check the scope before allowing future requests. The arrows switch between simultaneous requests.
+
+**Questions.** Circles indicate a single choice. Checkboxes allow multiple answers. Type a custom answer when available. Once you have answered every question, choose **Submit**. On a phone, open **Session actions** in the header to access the conversation tools. Podium restores unfinished non-secret answers after confirming the same host and pending request. Switching conversations in this tab keeps a submission in progress. If an answer or approval is still unconfirmed after 90 seconds, check the conversation and choose **I checked the conversation** before trying again. Password fields start empty when you return.
 
 ### Review a conversation
 

@@ -497,6 +497,32 @@ it.each([true, false])(
   },
 );
 
+it("returns to the same New Chat draft after visiting another session and the list", async () => {
+  await renderLiveConversation({ mode: "idle" });
+  fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+  const prompt = await screen.findByLabelText("Initial prompt");
+  fireEvent.change(prompt, { target: { value: "Keep my prompt" } });
+  fireEvent.click(document.querySelector('[data-session-row="codex:one"]')!);
+  await screen.findByLabelText("Message input");
+  fireEvent.click(screen.getByRole("button", { name: "Back to sessions" }));
+  expect(screen.queryByLabelText("Message input")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+  expect(screen.getByLabelText("Initial prompt")).toHaveProperty(
+    "value",
+    "Keep my prompt",
+  );
+});
+
+it("a late creation clears the parked draft without selecting its new session", async () => {
+  const { finish, create } = await startPendingChat(false);
+  fireEvent.click(document.querySelector('[data-session-row="codex:one"]')!);
+  await act(async () => finish());
+  expect(screen.getByText("Late response")).toBeTruthy();
+  expect(screen.queryByLabelText("Initial prompt")).toBeNull();
+  expect(location.search).toContain("codex%3Aone");
+  expect(create).toHaveBeenCalledOnce();
+});
+
 it("adds a late New Chat success without navigating away from the session list", async () => {
   const { finish } = await startPendingChat(false);
   fireEvent.click(screen.getByRole("button", { name: "Back to sessions" }));
@@ -1035,10 +1061,14 @@ it("does not re-render settled Markdown when another session or a new prompt arr
 
 it("alerts only on live requests buffered during peer sync and deduplicates a replay", async () => {
   const alerts = vi.fn();
+  let clickNotification: (() => void) | undefined;
   vi.stubGlobal(
     "Notification",
     class {
       static permission = "granted";
+      set onclick(click: () => void) {
+        clickNotification = click;
+      }
       constructor(title: string) {
         alerts(title);
       }
@@ -1091,9 +1121,126 @@ it("alerts only on live requests buffered during peer sync and deduplicates a re
     act(() => global.send("endpoint_sessions_sync", reconnected));
     act(() => global.send("endpoint_sessions_sync", reconnected));
     expect(alerts).toHaveBeenCalledTimes(2);
+    // The notification predates the prompt it must preserve.
+    fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+    fireEvent.change(await screen.findByLabelText("Initial prompt"), {
+      target: { value: "a later draft" },
+    });
+    expect(clickNotification).toBeDefined();
+    act(() => clickNotification!());
+    expect(location.search).toContain(encodeURIComponent(live.id));
+    fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+    expect(screen.getByLabelText("Initial prompt")).toHaveProperty(
+      "value",
+      "a later draft",
+    );
   } finally {
     localStorage.removeItem("podium.browserFallbackNotifications");
   }
+});
+
+it("preserves a managed answer after a 409 and retires the card on confirmed resolution", async () => {
+  const { stream, row } = await renderLiveConversation({ managed: true });
+  const respond = vi
+    .spyOn(api, "respondToInteraction")
+    .mockRejectedValueOnce(
+      new api.ApiError(
+        409,
+        "Wait for this request to reconnect before responding.",
+      ),
+    )
+    .mockResolvedValue({ resolved: true });
+  act(() =>
+    stream.send("interaction_request", {
+      requestId: "folder",
+      sessionId: row.id,
+      ts: row.updatedAt,
+      kind: "user_input",
+      title: "Destination",
+      questions: [
+        { id: "q", header: "Folder", question: "Which folder?", options: [] },
+      ],
+    }),
+  );
+  const input = await screen.findByLabelText("Which folder?");
+  fireEvent.change(input, { target: { value: "docs" } });
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  await screen.findByText(
+    "Wait for this request to reconnect before responding.",
+  );
+  expect(screen.queryByText(/Delivery unconfirmed/)).toBeNull();
+  expect(input).toHaveProperty("value", "docs");
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  await waitFor(() =>
+    expect(screen.queryByLabelText("Which folder?")).toBeNull(),
+  );
+  expect(respond).toHaveBeenCalledTimes(2);
+  expect(respond).toHaveBeenLastCalledWith(row.id, "folder", {
+    kind: "user_input",
+    answers: { q: ["docs"] },
+  });
+});
+
+it("keeps a confirmed approval out of the next stream update", async () => {
+  const { stream, row } = await renderLiveConversation({ managed: true });
+  const respond = vi
+    .spyOn(api, "respondToInteraction")
+    .mockResolvedValue({ resolved: true });
+  const request = {
+    sessionId: row.id,
+    requestId: "first",
+    ts: row.updatedAt,
+    kind: "command_approval",
+    title: "First check",
+    command: "pnpm lint",
+    actions: ["accept", "decline"],
+  };
+  act(() => stream.send("interaction_request", request));
+  fireEvent.click(await screen.findByRole("button", { name: "Allow once" }));
+  await waitFor(() => expect(screen.queryByText("First check")).toBeNull());
+  // The next request can arrive before the stream confirms the first decision.
+  act(() =>
+    stream.send("interaction_request", {
+      ...request,
+      requestId: "other",
+      title: "Other check",
+    }),
+  );
+  expect(screen.getByText("Other check")).toBeTruthy();
+  expect(screen.queryByText("First check")).toBeNull();
+  expect(respond).toHaveBeenCalledOnce();
+});
+
+it("keeps a peer decision receipt until the peer confirms resolution", async () => {
+  const { stream, row } = await renderLiveConversation({
+    peer: true,
+    managed: true,
+  });
+  const respond = vi
+    .spyOn(api, "respondToInteraction")
+    .mockResolvedValue({ resolved: false });
+  const request = {
+    requestId: "review",
+    sessionId: row.id,
+    ts: row.updatedAt,
+    kind: "command_approval",
+    title: "Run checks",
+    command: "pnpm lint",
+    actions: ["accept", "decline"],
+  };
+  act(() => stream.send("interaction_request", request));
+  fireEvent.click(await screen.findByRole("button", { name: "Allow once" }));
+  await screen.findByText("Decision sent.");
+  expect(screen.queryByRole("button", { name: "Decline" })).toBeNull();
+  expect(respond).toHaveBeenCalledOnce();
+  act(() =>
+    stream.send("interaction_resolved", {
+      sessionId: row.id,
+      requestId: request.requestId,
+      outcome: "accepted",
+    }),
+  );
+  expect(screen.queryByText("Decision sent.")).toBeNull();
 });
 
 it("keeps an observed question actionable through an empty runtime interaction replay", async () => {

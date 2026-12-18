@@ -2738,6 +2738,14 @@ export class EndpointManager {
       ) {
         return this.requestPeerJson(state, { ...input, rejected: ticket });
       }
+      // A gateway may time out after the owner has already applied the write.
+      if (input.isMutation && res.status === 504 && !rejected) {
+        throw new EndpointOperationError(
+          504,
+          "endpoint_outcome_unknown",
+          "The remote operation timed out. Check the destination before retrying.",
+        );
+      }
       const mapped = rejected
         ? new EndpointOperationError(
             502,
@@ -3331,6 +3339,7 @@ export class EndpointManager {
       method: "POST",
       body: reply,
       schema: InteractionReplyResponseSchema,
+      isMutation: true,
     });
   }
 

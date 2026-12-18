@@ -231,6 +231,19 @@ export function App() {
     "closed",
   );
   const isCreatingChat = newChatView === "form";
+  // A notification can hold an older select callback while the user edits New Chat.
+  const hasNewChatPrompt = useRef(false);
+  const setHasNewChatPrompt = useCallback((hasPrompt: boolean) => {
+    hasNewChatPrompt.current = hasPrompt;
+  }, []);
+  // A detour changes the navigation epoch but leaves this form and its retry ID alive.
+  const newChatGeneration = useRef(0);
+  useLayoutEffect(() => {
+    if (newChatView === "closed") {
+      newChatGeneration.current++;
+      hasNewChatPrompt.current = false;
+    }
+  }, [newChatView]);
   const newChatVisible = useRef(isCreatingChat);
   newChatVisible.current = isCreatingChat;
   const [selectedSidebarAgent, setSelectedSidebarAgent] = useState<
@@ -302,6 +315,9 @@ export function App() {
   const [pendingInteractions, setPendingInteractions] = useState<
     PendingInteraction[]
   >([]);
+  const resolveStreamRequest = useRef<
+    ((request: PendingInteraction) => void) | null
+  >(null);
   const [eventsLoading, setEventsLoading] = useState(false);
   const [sessionConfigOptions, setSessionConfigOptions] = useState<{
     sessionId: string;
@@ -1425,6 +1441,12 @@ export function App() {
         setPendingInteractions(pendingInteractions);
         updateProgress({ pendingInteractions });
       };
+      // HTTP can confirm resolution before the stream publishes its next snapshot.
+      resolveStreamRequest.current = (request) => {
+        if (closed || replayedCards.get(request.requestId) !== request) return;
+        replayedCards.delete(request.requestId);
+        syncCards();
+      };
       const position = readingPositions.current.get(selectedSessionId);
       source = new EventSource(
         getSessionEventsStreamUrl(
@@ -1722,6 +1744,7 @@ export function App() {
 
     return () => {
       // A same-session retry resumes after the last accepted sequence.
+      resolveStreamRequest.current = null;
       if (!closed && selectedSessionIdRef.current === selectedSessionId)
         flush();
       else window.clearTimeout(batchTimer);
@@ -1759,8 +1782,16 @@ export function App() {
 
   const handleStartNewChat = useCallback(() => {
     setPendingTarget(undefined);
-    // Returning from the list keeps the mounted draft and its retry identity.
-    if (newChatView !== "closed" && !selectedSessionIdRef.current) {
+    // Keep the original form and request ID through a detour into another session.
+    if (newChatView !== "closed") {
+      if (selectedSessionIdRef.current) {
+        draftNavEpochRef.current++;
+        pendingForkRef.current = null;
+        selectedSessionIdRef.current = null;
+        setSelectedSessionId(null);
+        setSessionConfigOptions(null);
+        setOptimisticUserMessage(null);
+      }
       setNewChatView("form");
       window.requestAnimationFrame(() => {
         document
@@ -1887,8 +1918,8 @@ export function App() {
       setPendingTarget(undefined);
       draftNavEpochRef.current += 1;
       pendingForkRef.current = null;
-      setNewChatView("closed");
-      setRestoredDraft(null);
+      setNewChatView(hasNewChatPrompt.current ? "list" : "closed");
+      if (!hasNewChatPrompt.current) setRestoredDraft(null);
       if (sessionId !== selectedSessionIdRef.current) {
         setSessionConfigOptions(null);
         setOptimisticUserMessage((prev) =>
@@ -1915,7 +1946,7 @@ export function App() {
 
   const showSessionList = useCallback(() => {
     setPendingTarget(undefined);
-    if (newChatView === "list") return;
+    if (newChatView === "list" && !selectedSessionIdRef.current) return;
     if (newChatView === "form") {
       setNewChatView("list");
       window.requestAnimationFrame(() => {
@@ -1925,8 +1956,7 @@ export function App() {
     }
     draftNavEpochRef.current += 1;
     pendingForkRef.current = null;
-    setNewChatView("closed");
-    setRestoredDraft(null);
+    if (newChatView === "closed") setRestoredDraft(null);
     setSessionConfigOptions(null);
     setOptimisticUserMessage(null);
     selectedSessionIdRef.current = null;
@@ -2479,7 +2509,7 @@ export function App() {
 
   const handleCreateSession = useCallback(
     async (input: CreateSessionInput) => {
-      const submitEpoch = draftNavEpochRef.current;
+      const submitEpoch = newChatGeneration.current;
       const primary = currentPrimary.current;
       const connection = connectionVersion.current;
       const retired = () =>
@@ -2501,7 +2531,7 @@ export function App() {
       if (!result || retired() || peerUnavailable) {
         // A resolved submit clears the form's request ID. Keep it for an
         // explicit retry if the original draft is still on screen.
-        if (draftNavEpochRef.current === submitEpoch) {
+        if (newChatGeneration.current === submitEpoch) {
           throw new Error(
             "The connection changed while starting this chat. Check the session list before retrying.",
           );
@@ -2514,7 +2544,7 @@ export function App() {
       if (alreadyRemoved) {
         // Fast-failure `session_removed` arrived BEFORE the `201` HTTP response:
         // never resurrect the dead row. Keep/restore Draft View with error message.
-        if (draftNavEpochRef.current === submitEpoch) {
+        if (newChatGeneration.current === submitEpoch) {
           throw new Error(alreadyRemoved.reason || "Failed to start session");
         }
         return;
@@ -2529,7 +2559,7 @@ export function App() {
         return upsertSession(prev, created);
       });
 
-      if (draftNavEpochRef.current === submitEpoch) {
+      if (newChatGeneration.current === submitEpoch) {
         setNewChatView("closed");
         setRestoredDraft(null);
         if (!newChatVisible.current) return;
@@ -2833,9 +2863,7 @@ export function App() {
           draftNavEpochRef.current === navEpoch &&
           selectedSessionIdRef.current === sourceSessionId
         ) {
-          setNewChatView("closed");
           setOptimisticUserMessage(null);
-          setRestoredDraft(null);
           selectedSessionIdRef.current = forked.id;
           setSelectedSessionId(forked.id);
         }
@@ -3078,20 +3106,42 @@ export function App() {
 
   const handleRespondInteraction = useCallback(
     async (requestId: string, reply: InteractionReply) => {
-      if (!selectedSessionId) {
-        return;
+      const submitted = pendingInteractions.find(
+        (p) => p.sessionId === selectedSessionId && p.requestId === requestId,
+      );
+      if (
+        !selectedSessionId ||
+        selectedSessionId !== selectedSessionIdRef.current ||
+        !submitted ||
+        !ownerReady ||
+        sessionConn !== "connected" ||
+        globalConn !== "connected"
+      ) {
+        throw new ApiError(
+          409,
+          "Wait for this request to reconnect before responding.",
+        );
       }
       try {
-        await respondToInteraction(selectedSessionId, requestId, reply);
-        setPendingInteractions((prev) =>
-          prev.filter((p) => p.requestId !== requestId),
+        const { resolved } = await respondToInteraction(
+          selectedSessionId,
+          requestId,
+          reply,
         );
+        if (resolved) resolveStreamRequest.current?.(submitted);
       } catch (err) {
         handleControlError(err);
         throw err;
       }
     },
-    [selectedSessionId, handleControlError],
+    [
+      selectedSessionId,
+      handleControlError,
+      pendingInteractions,
+      ownerReady,
+      sessionConn,
+      globalConn,
+    ],
   );
 
   const handleToggleAwayMode = useCallback(
@@ -3439,38 +3489,45 @@ export function App() {
             selectedSessionId || isCreatingChat ? "flex" : "hidden md:flex"
           }`}
         >
-          {newChatView !== "closed" ? (
-            <NewChatPane
-              agents={
-                newChatEndpointId === "local"
-                  ? agents
-                  : (agentsByEndpoint[newChatEndpointId] ?? [])
-              }
-              endpoints={endpoints}
-              targetEndpointId={newChatEndpointId}
-              remoteAgentsError={
-                newChatEndpointId !== "local" ? remoteAgentsError : null
-              }
-              onSelectTargetEndpoint={handleSelectNewChatEndpoint}
-              selectedSidebarAgent={selectedSidebarAgent}
-              workspaces={workspaces}
-              workspacesLoading={workspacesLoading}
-              configOptionsByAgent={agentConfigOptions}
-              configLoadingAgent={agentConfigLoading}
-              modelPreferences={choices}
-              onChooseModel={remember}
-              restoredDraft={restoredDraft}
-              onRequestAgentConfig={requestAgentConfigOptions}
-              onCreateSession={handleCreateSession}
-              onBackMobile={handleBackMobile}
-              onOpenDoctorModal={() => setDoctorModalOpen(true)}
-              onAuthError={(err) => {
-                if (isAuthOrOriginError(err)) {
-                  void checkAuth();
+          {newChatView !== "closed" && (
+            <div
+              hidden={!!selectedSessionId}
+              className={selectedSessionId ? undefined : "contents"}
+            >
+              <NewChatPane
+                onDraftChange={setHasNewChatPrompt}
+                agents={
+                  newChatEndpointId === "local"
+                    ? agents
+                    : (agentsByEndpoint[newChatEndpointId] ?? [])
                 }
-              }}
-            />
-          ) : (
+                endpoints={endpoints}
+                targetEndpointId={newChatEndpointId}
+                remoteAgentsError={
+                  newChatEndpointId !== "local" ? remoteAgentsError : null
+                }
+                onSelectTargetEndpoint={handleSelectNewChatEndpoint}
+                selectedSidebarAgent={selectedSidebarAgent}
+                workspaces={workspaces}
+                workspacesLoading={workspacesLoading}
+                configOptionsByAgent={agentConfigOptions}
+                configLoadingAgent={agentConfigLoading}
+                modelPreferences={choices}
+                onChooseModel={remember}
+                restoredDraft={restoredDraft}
+                onRequestAgentConfig={requestAgentConfigOptions}
+                onCreateSession={handleCreateSession}
+                onBackMobile={handleBackMobile}
+                onOpenDoctorModal={() => setDoctorModalOpen(true)}
+                onAuthError={(err) => {
+                  if (isAuthOrOriginError(err)) {
+                    void checkAuth();
+                  }
+                }}
+              />
+            </div>
+          )}
+          {(newChatView === "closed" || !!selectedSessionId) && (
             <PreviewLinks.Provider value={preview.open}>
               <TranscriptPane
                 session={selectedSession}

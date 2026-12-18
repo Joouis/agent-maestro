@@ -1048,29 +1048,32 @@ export function NotificationsModal({
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        value={deviceLabel}
-                        disabled={busyAction !== null}
-                        onChange={(e) => setDeviceLabel(e.target.value)}
-                        onBlur={(e) => {
-                          const nextFocus =
-                            e.relatedTarget as HTMLElement | null;
-                          if (
-                            nextFocus?.closest(
-                              '[data-testid="disable-push-button"], [data-testid="revoke-all-push-button"], [aria-label="Close notifications settings"]',
-                            )
-                          ) {
-                            return;
-                          }
-                          void handleSaveLabel();
-                        }}
-                        maxLength={60}
-                        aria-label="Device label"
-                        placeholder="Device name (e.g. iPhone Safari)"
-                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-indigo-500 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                      />
+                    <div className="flex flex-wrap items-end gap-2">
+                      <label className="flex min-w-0 basis-full flex-col gap-1 text-xs font-medium text-slate-700 sm:flex-1 dark:text-slate-200">
+                        Device name
+                        <input
+                          type="text"
+                          value={deviceLabel}
+                          disabled={busyAction !== null}
+                          onChange={(e) => setDeviceLabel(e.target.value)}
+                          onBlur={(e) => {
+                            const nextFocus =
+                              e.relatedTarget as HTMLElement | null;
+                            if (
+                              nextFocus?.closest(
+                                '[data-testid="disable-push-button"], [data-testid="revoke-all-push-button"], [aria-label="Close notifications settings"]',
+                              )
+                            ) {
+                              return;
+                            }
+                            void handleSaveLabel();
+                          }}
+                          maxLength={60}
+                          aria-label="Device name"
+                          placeholder="Device name (e.g. iPhone Safari)"
+                          className="min-w-0 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm font-normal text-slate-900 outline-none placeholder:text-slate-600 focus:border-indigo-500 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-400"
+                        />
+                      </label>
 
                       {!currentSub ||
                       currentSub.reauthRequired ||

@@ -9,7 +9,7 @@ import {
   Loader2,
   Shield,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { AGENT_DISPLAY, AGENT_ORDER } from "../agentMeta";
 import { ApiError, generateClientRequestId } from "../api";
@@ -84,6 +84,7 @@ export interface NewChatPaneProps {
   restoredDraft: RestoredDraftState | null;
   onRequestAgentConfig: (agentId: AgentId, endpointId?: string) => void;
   onCreateSession: (input: CreateSessionInput) => Promise<void>;
+  onDraftChange?: (hasPrompt: boolean) => void;
   onBackMobile: () => void;
   onOpenDoctorModal: () => void;
   onAuthError?: (err: unknown) => void;
@@ -253,6 +254,7 @@ export function NewChatPane({
   restoredDraft,
   onRequestAgentConfig,
   onCreateSession,
+  onDraftChange,
   onBackMobile,
   onOpenDoctorModal,
   onAuthError,
@@ -281,6 +283,10 @@ export function NewChatPane({
   const [draftConfig, setDraftConfig] = useState<SessionConfig>(() =>
     configForNewDraft(restoredDraft?.config, configOptionsByAgent[agentId]),
   );
+  const hasPrompt = text.length > 0;
+  useLayoutEffect(() => {
+    onDraftChange?.(hasPrompt);
+  }, [hasPrompt, onDraftChange]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(
     () => restoredDraft?.error ?? null,
@@ -1004,7 +1010,7 @@ export function NewChatPane({
               onKeyDown={(event) => submitOnEnter(event, handleSubmit)}
               placeholder="What would you like to work on?"
               aria-label="Initial prompt"
-              className="max-h-40 min-h-[44px] min-w-0 flex-1 resize-none bg-transparent text-base sm:text-sm leading-relaxed text-slate-900 outline-none placeholder:text-slate-400 disabled:opacity-60 dark:text-slate-100 dark:placeholder:text-slate-500"
+              className="max-h-40 min-h-[44px] min-w-0 flex-1 resize-none bg-transparent text-base sm:text-sm leading-relaxed text-slate-900 outline-none placeholder:text-slate-600 disabled:opacity-60 dark:text-slate-100 dark:placeholder:text-slate-400"
             />
           </ComposerBox>
         </div>

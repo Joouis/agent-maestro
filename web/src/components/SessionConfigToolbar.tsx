@@ -370,7 +370,7 @@ export function ConfigMenu({
     }
     return (
       <span
-        className="inline-flex h-7 min-w-0 max-w-[180px] cursor-default items-center gap-1 rounded-full px-1.5 text-[11.5px] font-medium text-slate-400 dark:text-slate-500"
+        className="inline-flex h-7 min-w-0 max-w-[180px] cursor-default items-center gap-1 rounded-full px-1.5 text-[11.5px] font-medium text-slate-600 dark:text-slate-300"
         title={title ?? `${fieldLabel}: ${displayLabel}`}
       >
         <span

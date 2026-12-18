@@ -7,11 +7,13 @@ import {
   BellOff,
   Check,
   ChevronRight,
+  Filter,
   FolderClosed,
   History,
   ListChecks,
   Loader2,
   LogOut,
+  MessageCircleQuestion,
   Pencil,
   Pin,
   PinOff,
@@ -19,6 +21,7 @@ import {
   Search,
   Server,
   Settings2,
+  ShieldCheck,
   SquarePen,
   Terminal,
   X,
@@ -63,6 +66,7 @@ import {
   projectGroups,
   useProjectRoots,
   useUnreadResults,
+  waiting,
 } from "./sessionViews";
 import { type SessionPins, sidebarEligible } from "./useSessionPins";
 
@@ -323,7 +327,14 @@ export function SessionSidebar({
       return true;
     });
   }, [allSessions]);
-  const [view, setView] = useState<SessionView>("all");
+  const [view, setView] = useState<SessionView>("activity");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  useEffect(() => {
+    if (searchOpen) searchRef.current?.focus();
+  }, [searchOpen]);
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const [refresh, setRefresh] = useState(0);
   const refreshSessions = () => {
@@ -514,43 +525,47 @@ export function SessionSidebar({
     endpoints,
     refresh,
   );
+  const hasFilters =
+    presentAgents.length >= 2 ||
+    enabledEndpoints.length > 0 ||
+    hasProgrammatic ||
+    showProgrammatic;
   const targets = useMemo(() => pendingTargets(matched), [matched]);
   useEffect(() => onPendingChange?.(targets), [targets, onPendingChange]);
   const activity = useMemo(
     () => activityGroups(matched, unread),
     [matched, unread],
   );
-  const activityCount = activity.reduce((n, g) => n + g.rows.length, 0);
   const pinned = pins?.byId;
-  const matching = useMemo(
-    () => new Map(matched.map((s) => [s.id, s])),
-    [matched],
-  );
   const recent = pins?.recent.filter(matches) ?? [];
   const groups = useMemo<SessionGroup[]>(() => {
-    if (view === "activity") return activity;
-    const top = Array.from(pinned?.keys() ?? []).flatMap(
-      (id) => matching.get(id) ?? [],
+    const priority = view === "activity" ? activity : [];
+    const shown = new Set(
+      priority.flatMap((group) => group.rows.map((s) => s.id)),
     );
-    const rest = top.length
-      ? matched.filter((s) => !pinned?.has(s.id))
+    const remaining = shown.size
+      ? matched.filter((s) => !shown.has(s.id))
       : matched;
-    const result =
-      view === "projects"
-        ? projectGroups(rest, projects)
-        : rest.length
-          ? [
-              {
-                key: "all",
-                label: top.length ? "Recently updated" : "",
-                rows: rest,
-              },
-            ]
-          : [];
-    return top.length
-      ? [{ key: "pinned", label: "Pinned", rows: top }, ...result]
-      : result;
-  }, [view, matched, projects, activity, pinned, matching]);
+    const result = [...priority];
+    if (pinned?.size) {
+      const byId = new Map(remaining.map((s) => [s.id, s]));
+      const rows = Array.from(pinned.keys()).flatMap(
+        (id) => byId.get(id) ?? [],
+      );
+      if (rows.length) result.push({ key: "pinned", label: "Pinned", rows });
+    }
+    const rest = pinned?.size
+      ? remaining.filter((s) => !pinned.has(s.id))
+      : remaining;
+    if (view === "projects") result.push(...projectGroups(rest, projects));
+    else if (rest.length)
+      result.push({
+        key: "all",
+        label: result.length ? "Recently updated" : "",
+        rows: rest,
+      });
+    return result;
+  }, [view, matched, projects, activity, pinned]);
   const filtered = useMemo(() => groups.flatMap((g) => g.rows), [groups]);
   const toggleGroup = (key: string) =>
     setCollapsed((prev) => {
@@ -686,11 +701,14 @@ export function SessionSidebar({
     const canRename = Boolean(
       onRenameSession && session.capabilities.renameSession,
     );
-    const isWaiting =
-      session.status === "waiting_approval" ||
-      session.status === "waiting_question" ||
-      (session.pendingInteractions?.length ?? 0) > 0;
-    const isRunning = session.status === "running";
+    const isWaiting = waiting(session);
+    const isQuestion =
+      isWaiting &&
+      (session.pendingInteractions?.length
+        ? session.pendingInteractions.every((p) => p.kind === "user_input")
+        : session.status === "waiting_question");
+    const isRunning = session.status === "running" && !isWaiting;
+    const needsYou = view === "activity" && isWaiting;
     return (
       <li key={session.id}>
         {isEditing ? (
@@ -774,12 +792,14 @@ export function SessionSidebar({
               data-session-row={session.id}
               aria-current={isSelected ? "true" : undefined}
               onClick={() => onSelectSession(session.id)}
-              className={`relative w-full rounded-xl py-2.5 pl-3 text-left transition-colors duration-150 ${
+              className={`relative min-h-[68px] w-full rounded-xl py-2.5 pl-3 text-left transition-colors duration-150 ${
                 showPin || canRename ? "pr-10" : "pr-3"
               } ${
                 isSelected
                   ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
-                  : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
+                  : needsYou
+                    ? "bg-slate-100 text-slate-900 hover:bg-slate-200/80 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                    : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
               }`}
             >
               {isSelected && (
@@ -790,43 +810,24 @@ export function SessionSidebar({
               )}
               <div className="flex items-start justify-between gap-2">
                 <span
-                  className={`line-clamp-2 text-[13px] leading-snug ${
-                    isSelected
-                      ? "font-semibold text-indigo-950 dark:text-white"
+                  className={`min-w-0 flex-1 line-clamp-2 wrap-anywhere text-sm leading-snug ${
+                    needsYou || isSelected
+                      ? "font-semibold"
                       : "font-medium text-slate-800 dark:text-slate-200"
                   }`}
                 >
                   {session.title}
                 </span>
-                {isWaiting ? (
-                  <span
-                    title={
-                      session.status === "waiting_question"
-                        ? "Waiting for input"
-                        : "Waiting for approval"
-                    }
-                    className="mt-1 h-2 w-2 shrink-0 motion-safe:animate-pulse rounded-full bg-amber-500 ring-2 ring-amber-500/25"
-                  >
-                    <span className="sr-only">
-                      {session.status === "waiting_question"
-                        ? "Waiting for input"
-                        : "Waiting for approval"}
-                    </span>
-                  </span>
-                ) : isRunning ? (
-                  <span
-                    title="Running"
-                    className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
-                  >
-                    <span className="sr-only">Running</span>
-                  </span>
-                ) : unread.has(session.id) ? (
+                {unread.has(session.id) && !isRunning && !isWaiting && (
                   <span
                     title="New result"
                     aria-label="New result"
                     className="mt-1.5 size-2 shrink-0 rounded-full bg-indigo-500"
                   />
-                ) : null}
+                )}
+                <span className="shrink-0 pt-0.5 text-xs tabular-nums text-slate-600 dark:text-slate-400">
+                  {formatRelativeTime(session.updatedAt)}
+                </span>
                 {draftIds?.has(session.id) && (
                   <span
                     data-reply-draft=""
@@ -844,14 +845,8 @@ export function SessionSidebar({
                     : "text-slate-500 dark:text-slate-400"
                 }`}
               >
-                <span className="flex min-w-0 items-center gap-1.5 truncate">
-                  <span
-                    className={`max-w-32 shrink-0 truncate rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
-                      isSelected
-                        ? "bg-indigo-100/90 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
-                        : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                    }`}
-                  >
+                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-600 dark:text-slate-300">
+                  <span className="shrink-0">
                     {formatAgentSourceBadge(session.agentId, session.source)}
                   </span>
                   {hasRemoteEndpoints &&
@@ -860,37 +855,43 @@ export function SessionSidebar({
                       <span
                         data-testid="session-endpoint-badge"
                         title={`Machine: ${session.endpointName}`}
-                        className="max-w-[96px] truncate rounded-md border border-sky-200/80 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
+                        className="max-w-full truncate font-medium text-sky-800 dark:text-sky-300"
                       >
                         {session.endpointName}
                       </span>
                     )}
-                  {view === "activity" && isWaiting ? (
-                    <span className="shrink-0 rounded bg-amber-100 px-1 text-amber-900 dark:bg-amber-900 dark:text-amber-100">
-                      {session.status === "waiting_question" ||
-                      session.pendingInteractions?.some(
-                        (p) => p.kind === "user_input",
-                      )
-                        ? "Question"
-                        : "Approval"}
-                    </span>
-                  ) : null}
                   {session.cwd && (
                     <span
                       title={session.cwd}
-                      className={`min-w-0 flex-1 truncate font-mono text-[10.5px] ${
-                        isSelected
-                          ? "text-indigo-700/75 dark:text-indigo-200/75"
-                          : "text-slate-400 dark:text-slate-500"
-                      }`}
+                      className="min-w-0 flex-1 truncate text-left font-mono [direction:rtl]"
                     >
-                      {shortWorkspace(session.cwd)}
+                      <bdi dir="ltr">{shortWorkspace(session.cwd)}</bdi>
                     </span>
                   )}
                 </span>
-                <span className="shrink-0 tabular-nums">
-                  {formatRelativeTime(session.updatedAt)}
-                </span>
+                {isWaiting ? (
+                  <span
+                    title={
+                      isQuestion ? "Waiting for input" : "Waiting for approval"
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-podium-status"
+                  >
+                    {isQuestion ? (
+                      <MessageCircleQuestion className="podium-pending-icon size-3.5" />
+                    ) : (
+                      <ShieldCheck className="podium-pending-icon size-3.5" />
+                    )}
+                    {isQuestion ? "Question" : "Approval"}
+                  </span>
+                ) : isRunning ? (
+                  <span
+                    title="Running"
+                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-podium-status"
+                  >
+                    <Loader2 className="size-3.5 text-[#047857] motion-safe:animate-spin dark:text-[#54e4b6]" />
+                    Running
+                  </span>
+                ) : null}
               </div>
             </button>
 
@@ -934,11 +935,11 @@ export function SessionSidebar({
 
   return (
     <aside className="flex h-full w-full flex-col border-slate-200/80 bg-white md:w-80 md:shrink-0 md:border-r dark:border-slate-800/80 dark:bg-slate-900">
-      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 px-3.5 dark:border-slate-800/80">
+      <header className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-1 px-3 py-2">
         <div className="flex min-w-0 items-center gap-2.5">
           <BrandIcon className="h-7 w-7 shrink-0" />
           <div className="min-w-0">
-            <h1 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+            <h1 className="truncate text-lg font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
               Podium
             </h1>
             <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -963,7 +964,7 @@ export function SessionSidebar({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1">
           {podiumSettings &&
             claudeInstalled &&
             (podiumSettings.claudeHook.state === "installed" ? (
@@ -1046,6 +1047,33 @@ export function SessionSidebar({
               <LogOut className="h-3.5 w-3.5" />
             </button>
           )}
+          <button
+            type="button"
+            ref={searchButton}
+            aria-label="Search sessions"
+            title="Search sessions"
+            aria-expanded={searchOpen || !!query}
+            onClick={() => {
+              if (query) searchRef.current?.focus();
+              else setSearchOpen(!searchOpen);
+            }}
+            className="grid size-10 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 aria-expanded:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:text-indigo-300"
+          >
+            <Search className="size-[18px]" />
+          </button>
+          {onStartNewChat && (
+            <button
+              type="button"
+              data-new-chat-trigger=""
+              title="New chat"
+              onClick={onStartNewChat}
+              aria-pressed={isCreatingChat}
+              className="grid size-10 shrink-0 place-items-center rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 aria-pressed:ring-2 aria-pressed:ring-indigo-400 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25"
+            >
+              <SquarePen className="size-[18px]" />
+              <span className="sr-only">New chat</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -1059,35 +1087,19 @@ export function SessionSidebar({
         </div>
       )}
 
-      <div className="border-b border-slate-200/80 px-3 py-2.5 dark:border-slate-800/80">
-        {onStartNewChat && (
-          <button
-            type="button"
-            data-new-chat-trigger=""
-            onClick={onStartNewChat}
-            aria-pressed={isCreatingChat}
-            className={`mb-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-              isCreatingChat
-                ? "border-indigo-400 bg-indigo-50 text-indigo-800 dark:border-indigo-500/70 dark:bg-indigo-500/20 dark:text-indigo-200"
-                : "border-slate-200/90 bg-white text-slate-700 shadow-2xs hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-800 dark:border-slate-700/80 dark:bg-slate-950/60 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-200"
-            }`}
-          >
-            <SquarePen className="h-3.5 w-3.5 shrink-0" />
-            <span>New chat</span>
-          </button>
-        )}
+      <div className="max-h-[45dvh] shrink-0 overflow-y-auto border-b border-slate-200/80 px-3 pb-1 dark:border-slate-800/80">
         <div
           role="group"
           aria-label="Session view"
-          className="mb-2 flex gap-0.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-800/80"
+          className="mb-1 flex gap-0.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-800/80"
         >
           {(
             [
-              ["activity", "Activity", activityCount],
-              ["all", "All", matched.length],
-              ["projects", "By project", null],
+              ["activity", "Activity"],
+              ["projects", "By project"],
+              ["all", "All"],
             ] as const
-          ).map(([name, label, count]) => (
+          ).map(([name, label]) => (
             <button
               type="button"
               key={name}
@@ -1098,19 +1110,27 @@ export function SessionSidebar({
               className={`flex min-h-9 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs font-medium transition ${view === name ? "bg-white text-indigo-700 shadow-sm dark:bg-slate-700 dark:text-indigo-200" : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"}`}
             >
               {label}
-              {count !== null && (
-                <span className="text-[10px] tabular-nums opacity-80">
-                  {count}
-                </span>
-              )}
             </button>
           ))}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div
+          className={
+            searchOpen || query ? "flex items-center gap-1.5 py-1" : "hidden"
+          }
+        >
           <div className="relative min-w-0 flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
+              ref={searchRef}
               type="search"
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || event.nativeEvent.isComposing)
+                  return;
+                event.preventDefault();
+                setQuery("");
+                setSearchOpen(false);
+                searchButton.current?.focus();
+              }}
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -1118,131 +1138,203 @@ export function SessionSidebar({
               }}
               placeholder="Filter sessions..."
               aria-label="Filter sessions"
-              className="w-full rounded-lg border border-slate-200 bg-slate-50/80 py-1.5 pr-3 pl-8 text-xs text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400/70 dark:focus:bg-slate-950 dark:focus:ring-indigo-400/20"
+              className="w-full rounded-lg border border-slate-200 bg-slate-50/80 py-2 pr-3 pl-8 text-base md:text-sm text-slate-800 outline-none transition placeholder:text-slate-600 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100 dark:placeholder:text-slate-400 dark:focus:border-indigo-400/70 dark:focus:bg-slate-950 dark:focus:ring-indigo-400/20"
             />
           </div>
           <button
             type="button"
-            data-modal-focus-fallback=""
-            onClick={refreshSessions}
-            title="Refresh sessions"
-            aria-label="Refresh sessions"
-            className="shrink-0 rounded-lg border border-slate-200 bg-slate-50/80 p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            aria-label="Close search"
+            onClick={() => {
+              setQuery("");
+              setSearchOpen(false);
+              searchButton.current?.focus();
+            }}
+            className="grid size-10 place-items-center rounded-xl text-slate-600 dark:text-slate-300"
           >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${loading ? "motion-safe:animate-spin" : ""}`}
-            />
+            <X className="size-4" />
           </button>
         </div>
-
-        {enabledEndpoints.length > 0 && (
-          <div
-            role="group"
-            aria-label="Filter by machine"
-            data-testid="endpoint-filter-strip"
-            className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5"
+        <div className="flex flex-wrap items-center gap-1 text-xs">
+          <span
+            className={
+              filtersOpen || searchOpen || !hasFilters
+                ? "order-last w-full text-slate-600 dark:text-slate-300"
+                : "sr-only"
+            }
           >
-            <button
-              type="button"
-              aria-pressed={selectedEndpointFilter === "all"}
-              onClick={() => setSelectedEndpointFilter("all")}
-              className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                selectedEndpointFilter === "all"
-                  ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
-                  : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              }`}
-            >
-              All
-            </button>
-            <button
-              type="button"
-              aria-pressed={selectedEndpointFilter === "local"}
-              onClick={() => setSelectedEndpointFilter("local")}
-              className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                selectedEndpointFilter === "local"
-                  ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
-                  : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              }`}
-            >
+            {filtered.length} of {sessions.length} loaded
+          </span>
+          <button
+            type="button"
+            disabled={!hasFilters}
+            aria-expanded={filtersOpen}
+            title="Session filters"
+            aria-controls="session-filters"
+            onClick={() => setFiltersOpen(!filtersOpen)}
+            className="flex min-h-10 min-w-0 items-center gap-1.5 rounded-lg px-1 text-slate-600 hover:bg-slate-100 aria-expanded:text-indigo-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:text-indigo-300"
+          >
+            <Filter className="size-3.5 shrink-0" />
+            <span className="truncate">
+              {selectedAgent === "all"
+                ? "All agents"
+                : AGENT_DISPLAY[selectedAgent].label}
+            </span>
+            {(selectedEndpointFilter !== "all" || showProgrammatic) && (
               <span
-                aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+                className="size-1.5 shrink-0 rounded-full bg-indigo-500"
+                aria-label="Filters active"
               />
-              <span>Local</span>
-            </button>
-            {enabledEndpoints.map((ep) => {
-              const active = selectedEndpointFilter === ep.id;
-              const dotClass =
-                ep.status === "connected"
-                  ? "bg-emerald-500"
-                  : ep.status === "connecting"
-                    ? "bg-amber-500 motion-safe:animate-pulse"
-                    : ep.status === "auth_error" ||
-                        ep.status === "secret_locked" ||
-                        ep.status === "node_mismatch"
-                      ? "bg-red-500"
-                      : "bg-amber-500";
-              return (
-                <button
-                  key={ep.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setSelectedEndpointFilter(ep.id)}
-                  className={`inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                    active
-                      ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
-                      : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                  }`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}
-                  />
-                  <span className="truncate">{ep.name}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {presentAgents.length >= 2 && (
-          <div
-            role="group"
-            aria-label="Filter by agent"
-            className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5"
-          >
+            )}
+          </button>
+          <div className="ml-auto flex shrink-0 items-center">
+            {targets.length > 0 && onNextPending && (
+              <button
+                data-next-pending=""
+                title="Next pending"
+                aria-label={`Next pending · ${targets.length}`}
+                type="button"
+                onClick={onNextPending}
+                className="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 font-medium text-podium-status hover:bg-sky-50 dark:hover:bg-indigo-400/10"
+              >
+                <ListChecks className="podium-pending-icon size-3.5" />{" "}
+                {targets.length} pending
+              </button>
+            )}
             <button
               type="button"
-              aria-pressed={selectedAgent === "all"}
-              onClick={() => setSelectedAgent("all")}
-              className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                selectedAgent === "all"
-                  ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
-                  : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              }`}
+              data-modal-focus-fallback=""
+              onClick={refreshSessions}
+              title="Refresh sessions"
+              aria-label="Refresh sessions"
+              className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
             >
-              All
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? "motion-safe:animate-spin" : ""}`}
+              />
             </button>
-            {presentAgents.map((agentId) => {
-              const active = selectedAgent === agentId;
-              return (
-                <button
-                  key={agentId}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setSelectedAgent(agentId)}
-                  className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                    active
-                      ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
-                      : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                  }`}
-                >
-                  {AGENT_DISPLAY[agentId].label}
-                </button>
-              );
-            })}
           </div>
-        )}
+        </div>
+        <div id="session-filters" className={filtersOpen ? "pb-1" : "hidden"}>
+          {enabledEndpoints.length > 0 && (
+            <div
+              role="group"
+              aria-label="Filter by machine"
+              data-testid="endpoint-filter-strip"
+              className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={selectedEndpointFilter === "all"}
+                onClick={() => setSelectedEndpointFilter("all")}
+                className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                  selectedEndpointFilter === "all"
+                    ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                aria-pressed={selectedEndpointFilter === "local"}
+                onClick={() => setSelectedEndpointFilter("local")}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                  selectedEndpointFilter === "local"
+                    ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+                />
+                <span>Local</span>
+              </button>
+              {enabledEndpoints.map((ep) => {
+                const active = selectedEndpointFilter === ep.id;
+                const dotClass =
+                  ep.status === "connected"
+                    ? "bg-emerald-500"
+                    : ep.status === "connecting"
+                      ? "bg-amber-500 motion-safe:animate-pulse"
+                      : ep.status === "auth_error" ||
+                          ep.status === "secret_locked" ||
+                          ep.status === "node_mismatch"
+                        ? "bg-red-500"
+                        : "bg-amber-500";
+                return (
+                  <button
+                    key={ep.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setSelectedEndpointFilter(ep.id)}
+                    className={`inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                      active
+                        ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                        : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}
+                    />
+                    <span className="truncate">{ep.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {presentAgents.length >= 2 && (
+            <div
+              role="group"
+              aria-label="Filter by agent"
+              className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={selectedAgent === "all"}
+                onClick={() => setSelectedAgent("all")}
+                className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                  selectedAgent === "all"
+                    ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                All
+              </button>
+              {presentAgents.map((agentId) => {
+                const active = selectedAgent === agentId;
+                return (
+                  <button
+                    key={agentId}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setSelectedAgent(agentId)}
+                    className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                      active
+                        ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                        : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    {AGENT_DISPLAY[agentId].label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {(hasProgrammatic || showProgrammatic) && (
+            <label className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md text-slate-600 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300">
+              <input
+                className="size-3.5 accent-indigo-600"
+                type="checkbox"
+                checked={showProgrammatic}
+                onChange={(event) => setShowProgrammatic(event.target.checked)}
+              />
+              Show SDK &amp; Exec
+            </label>
+          )}
+        </div>
       </div>
 
       <SessionList loading={loading} onRefresh={refreshSessions}>
@@ -1295,33 +1387,6 @@ export function SessionSidebar({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 pb-1 text-[11px] text-slate-500 dark:text-slate-400">
-          <span>
-            {filtered.length} of {sessions.length} loaded
-          </span>
-          {(hasProgrammatic || showProgrammatic) && (
-            <label className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md text-slate-600 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300">
-              <input
-                className="size-3.5 accent-indigo-600"
-                type="checkbox"
-                checked={showProgrammatic}
-                onChange={(event) => setShowProgrammatic(event.target.checked)}
-              />
-              Show SDK &amp; Exec
-            </label>
-          )}
-          {targets.length > 0 && onNextPending && (
-            <button
-              data-next-pending=""
-              type="button"
-              onClick={onNextPending}
-              className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-amber-50 px-2 font-semibold text-amber-800 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-200"
-            >
-              <ListChecks className="size-3.5" /> Next pending ·{" "}
-              {targets.length}
-            </button>
-          )}
-        </div>
         {pins?.error && (
           <p
             role="alert"
@@ -1330,8 +1395,7 @@ export function SessionSidebar({
             {pins.error}
           </p>
         )}
-        {view !== "activity" &&
-          pins &&
+        {pins &&
           pins.unavailable.length > 0 &&
           !query.trim() &&
           selectedEndpointFilter === "all" &&
@@ -1373,19 +1437,17 @@ export function SessionSidebar({
                 ? hasRemoteEndpoints
                   ? "Scanning sessions..."
                   : "Scanning local sessions..."
-                : view === "activity" && matched.length > 0
-                  ? "No matching activity"
-                  : !showProgrammatic &&
-                      hasProgrammatic &&
-                      !query.trim() &&
-                      selectedAgent === "all" &&
-                      selectedEndpointFilter === "all"
-                    ? "SDK and Exec sessions are hidden"
-                    : query.trim() ||
-                        selectedAgent !== "all" ||
-                        selectedEndpointFilter !== "all"
-                      ? "No matching sessions"
-                      : "No sessions discovered yet"}
+                : !showProgrammatic &&
+                    hasProgrammatic &&
+                    !query.trim() &&
+                    selectedAgent === "all" &&
+                    selectedEndpointFilter === "all"
+                  ? "SDK and Exec sessions are hidden"
+                  : query.trim() ||
+                      selectedAgent !== "all" ||
+                      selectedEndpointFilter !== "all"
+                    ? "No matching sessions"
+                    : "No sessions discovered yet"}
             </p>
             {!loading &&
               sessions.length === 0 &&
@@ -1430,20 +1492,23 @@ export function SessionSidebar({
                     </span>
                   </button>
                 ) : group.label ? (
-                  <h2 className="flex items-center gap-2 px-3 pt-2 pb-1 text-[11px] font-semibold tracking-wide text-slate-500 dark:text-slate-400">
-                    {group.key === "pinned" ? (
-                      <Pin className="size-3 rotate-35 text-indigo-500" />
-                    ) : (
-                      <span
-                        className={`size-2 rounded-full ${group.key === "waiting" ? "bg-amber-500" : group.key === "running" ? "bg-emerald-500" : "bg-indigo-500"}`}
-                      />
-                    )}
+                  <h2
+                    className={`flex items-center gap-2 px-3 pt-3 pb-2 text-xs font-semibold ${group.key === "waiting" ? "text-podium-status" : "text-slate-600 dark:text-slate-300"}`}
+                  >
                     {group.label}
                     <span className="tabular-nums">{group.rows.length}</span>
                   </h2>
                 ) : null}
                 {!hidden && (
-                  <ul className="space-y-1">{group.rows.map(renderSession)}</ul>
+                  <ul
+                    className={
+                      group.key === "waiting"
+                        ? "space-y-2"
+                        : "divide-y divide-slate-200/70 dark:divide-slate-800"
+                    }
+                  >
+                    {group.rows.map(renderSession)}
+                  </ul>
                 )}
               </section>
             );

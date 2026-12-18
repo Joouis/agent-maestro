@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowLeft,
   Check,
+  Ellipsis,
   GitFork,
   ListChecks,
   Loader2,
@@ -13,6 +14,7 @@ import {
 } from "lucide-react";
 import {
   type CSSProperties,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -51,10 +53,11 @@ import {
 import { TurnFiles } from "./TurnFiles";
 import { TurnNavigator } from "./TurnNavigator";
 import { promptIndex } from "./promptIndex";
-import { ReplyDrafts } from "./replyDrafts";
+import { ReplyDrafts, requestSignature } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
 import type { EarlierTurns } from "./useEarlierTurns";
+import { useNarrowLayout } from "./useNarrowLayout";
 import type { StartupPhase } from "./useSessionStartup";
 import {
   type ReadingPosition,
@@ -186,6 +189,9 @@ export function TranscriptPane({
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
 }: TranscriptPaneProps) {
+  const narrow = useNarrowLayout();
+  const [expandedTools, setExpandedTools] = useState<string>();
+  const [approvalHost, setApprovalHost] = useState<HTMLDivElement | null>(null);
   const [localDrafts] = useState(() => new ReplyDrafts());
   const drafts = replyDrafts ?? localDrafts;
   // Subscribe only to submissions so typing doesn't render the transcript.
@@ -355,6 +361,46 @@ export function TranscriptPane({
     );
   }, [events, isSessionActive, localTimeZone, agentId, pendingInteractions]);
 
+  const requestsReady =
+    !!ownerReady &&
+    replayComplete &&
+    connectionState === "connected" &&
+    globalConnectionState === "connected";
+  // A consumed Desktop offer can return an idle observation without a send token.
+  const observedQuestionId =
+    session?.status === "waiting_question" ||
+    (session?.status === "idle" &&
+      session.agentId === "codex" &&
+      session.source === "desktop")
+      ? session.observedRequestId
+      : undefined;
+  useLayoutEffect(() => {
+    // An idle Desktop row may still resolve to a live question after the detail probe.
+    if (!session || !requestsReady || deliveryReady === false) return;
+    drafts.pruneRequests(session.id, (id, signature) => {
+      const request = pendingInteractions.find((item) => item.requestId === id);
+      if (request) return requestSignature(request) === signature;
+      if (id !== observedQuestionId) return false;
+      // A partial history may not include the observed Codex question yet.
+      const block = blocks.find(
+        (item) => item.kind === "assistant_final" && item.id === id,
+      );
+      return (
+        block?.kind !== "assistant_final" ||
+        !block.prompt ||
+        JSON.stringify(block.prompt.questions) === signature
+      );
+    });
+  }, [
+    drafts,
+    session,
+    observedQuestionId,
+    requestsReady,
+    deliveryReady,
+    pendingInteractions,
+    blocks,
+  ]);
+
   // Track floating composer/interaction dock height so scroll clearance and
   // the centered scroll-to-latest button sit cleanly right above the composer.
   useLayoutEffect(() => {
@@ -411,6 +457,52 @@ export function TranscriptPane({
     blocks,
     bottomDockHeight,
   });
+
+  // A long reason can leave the heading visible while the command is behind the dock.
+  const [approvalTarget, setApprovalTarget] = useState<HTMLElement | null>(
+    null,
+  );
+  const [approvalVisible, setApprovalVisible] = useState(false);
+  const isApprovalVisible = useCallback(() => {
+    const view = scrollRef.current;
+    const dock = bottomDockRef.current;
+    if (!approvalTarget?.isConnected || !view || !dock) return false;
+    const body = approvalTarget.getBoundingClientRect();
+    const area = view.getBoundingClientRect();
+    return (
+      body.height > 0 &&
+      body.bottom > area.top &&
+      body.top < Math.min(area.bottom, dock.getBoundingClientRect().top)
+    );
+  }, [approvalTarget, scrollRef]);
+  const revealApproval = (focus = false) => {
+    jumpToLatest();
+    if (!approvalTarget?.isConnected) return;
+    if (!isApprovalVisible())
+      approvalTarget.scrollIntoView({ block: "center" });
+    if (focus) approvalTarget.focus({ preventScroll: true });
+    setApprovalVisible(isApprovalVisible());
+  };
+  useLayoutEffect(() => {
+    const view = scrollRef.current;
+    const update = () => setApprovalVisible(isApprovalVisible());
+    update();
+    if (!approvalTarget || !view) return;
+    if (typeof IntersectionObserver === "undefined") {
+      view.addEventListener("scroll", update);
+      window.addEventListener("resize", update);
+      return () => {
+        view.removeEventListener("scroll", update);
+        window.removeEventListener("resize", update);
+      };
+    }
+    const observer = new IntersectionObserver(update, {
+      root: view,
+      rootMargin: `0px 0px -${bottomDockHeight}px 0px`,
+    });
+    observer.observe(approvalTarget);
+    return () => observer.disconnect();
+  }, [approvalTarget, scrollRef, bottomDockHeight, isApprovalVisible]);
 
   const cache = useMemo<ChangeCache>(
     () => new Map(),
@@ -538,6 +630,9 @@ export function TranscriptPane({
   const waitingForApproval =
     session.status === "waiting_approval" ||
     pendingInteractions.some((p) => p.kind !== "user_input");
+  const compactRequest = narrow && pendingInteractions.length > 0;
+  const inlineApproval = compactRequest && waitingForApproval;
+  const toolsVisible = !compactRequest || expandedTools === session.id;
   const waitingForQuestion =
     !waitingForApproval &&
     (session.status === "waiting_question" || pendingInteractions.length > 0);
@@ -558,28 +653,27 @@ export function TranscriptPane({
   if (
     latestPrompt?.kind === "assistant_final" &&
     latestPrompt.prompt &&
-    session.status === "waiting_question" &&
-    session.observedRequestId === latestPrompt.id &&
-    ownerReady &&
+    observedQuestionId === latestPrompt.id &&
+    requestsReady &&
     deliveryReady &&
-    replayComplete &&
-    connectionState === "connected" &&
-    globalConnectionState === "connected" &&
     !pendingInteractions.length &&
     !awaitingEcho
   ) {
     const { prompt, id: callId } = latestPrompt;
+    const draft = { drafts, sessionId: session.id, requestId: callId };
     const token =
       session.capabilities.replyToExternalSession && session.externalReplyToken;
     const serialize = (answers: string[]) =>
       codexQuestionReply(callId, prompt.questions, answers);
-    if (token) {
+    if (session.status === "waiting_question" && token) {
       questionAction = {
+        ...draft,
         queued: true,
         send: (answers) =>
           onSendMessage(serialize(answers), "externalReply", token),
       };
     } else if (
+      session.status === "waiting_question" &&
       session.controlMode !== "discovered" &&
       session.capabilities.sendMessage &&
       session.lockState !== "busy" &&
@@ -593,6 +687,7 @@ export function TranscriptPane({
       )
     ) {
       questionAction = {
+        ...draft,
         queued: false,
         send: (answers) =>
           onSendMessage(
@@ -602,6 +697,14 @@ export function TranscriptPane({
             session.activeTurnId,
           ),
       };
+    } else {
+      const prior = drafts.readRequest(
+        session.id,
+        callId,
+        JSON.stringify(prompt.questions),
+      );
+      if (prior?.phase || prior?.uncertain || prior?.error)
+        questionAction = draft;
     }
   }
   const canRename = Boolean(
@@ -670,8 +773,8 @@ export function TranscriptPane({
   };
 
   return (
-    <main className="relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
-      <header className="flex min-h-14 shrink-0 items-center gap-2.5 border-b border-slate-200/80 bg-white/90 px-3 py-2 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
+    <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
+      <header className="flex min-h-14 flex-wrap shrink-0 items-center gap-x-2.5 gap-y-1 border-b border-slate-200/80 bg-white/90 px-3 py-2 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
         <button
           type="button"
           data-modal-focus-fallback=""
@@ -758,26 +861,19 @@ export function TranscriptPane({
                   title="Rename session"
                   className="-ml-1.5 inline-flex min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
                 >
-                  <h2 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+                  <h2
+                    className={`min-w-0 text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100 ${waitingForApproval || waitingForQuestion ? "line-clamp-2 wrap-anywhere" : "truncate"}`}
+                  >
                     {session.title}
                   </h2>
                 </button>
               ) : (
-                <h2 className="truncate text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+                <h2
+                  className={`min-w-0 text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100 ${waitingForApproval || waitingForQuestion ? "line-clamp-2 wrap-anywhere" : "truncate"}`}
+                >
                   {session.title}
                 </h2>
               )}
-              {waitingForApproval ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
-                  <ShieldAlert className="h-3 w-3" />
-                  Approval needed
-                </span>
-              ) : waitingForQuestion ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60">
-                  <ShieldAlert className="h-3 w-3" />
-                  Input needed
-                </span>
-              ) : null}
             </div>
           )}
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11px] leading-tight text-slate-500 dark:text-slate-400">
@@ -808,16 +904,39 @@ export function TranscriptPane({
                 </span>
                 <span
                   title={session.cwd}
-                  className="min-w-0 flex-1 truncate font-mono"
+                  className="min-w-0 flex-1 truncate text-left font-mono [direction:rtl]"
                 >
-                  {shortWorkspacePath(session.cwd)}
+                  <bdi dir="ltr">{shortWorkspacePath(session.cwd)}</bdi>
                 </span>
               </>
             )}
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        {compactRequest && (
+          <button
+            type="button"
+            aria-label="Session actions"
+            aria-expanded={toolsVisible}
+            aria-controls="session-actions"
+            onClick={() =>
+              setExpandedTools(toolsVisible ? undefined : session.id)
+            }
+            className="grid size-10 shrink-0 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 aria-expanded:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:bg-slate-800"
+          >
+            <Ellipsis className="size-5" />
+          </button>
+        )}
+        <div
+          id="session-actions"
+          className={`${toolsVisible ? "flex" : "hidden"} shrink-0 flex-wrap items-center gap-1.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
+        >
+          {!compactRequest && (waitingForApproval || waitingForQuestion) && (
+            <span className="mr-auto inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium leading-tight text-podium-status ring-1 ring-sky-200/80 dark:bg-indigo-400/10 dark:ring-indigo-400/30">
+              <ShieldAlert className="podium-pending-icon size-3 shrink-0" />
+              {waitingForApproval ? "Approval needed" : "Input needed"}
+            </span>
+          )}
           <TurnNavigator
             key={session.id}
             prompts={prompts}
@@ -834,9 +953,9 @@ export function TranscriptPane({
               onClick={onNextPending}
               aria-label="Next pending request"
               title="Next pending request"
-              className="rounded-lg p-2 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950"
+              className="rounded-lg p-2 hover:bg-sky-50 dark:hover:bg-indigo-400/10"
             >
-              <ListChecks className="size-4" />
+              <ListChecks className="podium-pending-icon size-4" />
             </button>
           )}
 
@@ -886,7 +1005,7 @@ export function TranscriptPane({
         (waitingForQuestion || waitingForApproval) && (
           <div
             role="status"
-            className="px-4 py-1.5 text-center text-xs text-amber-800 dark:text-amber-200"
+            className="px-4 py-1.5 text-center text-xs text-podium-status"
           >
             {waitingForQuestion
               ? "Answer in the original client."
@@ -958,7 +1077,27 @@ export function TranscriptPane({
           key={session.id}
           ref={scrollRef}
           onScroll={onScroll}
-          style={{ overflowAnchor: "none", containerType: "size" }}
+          style={{
+            overflowAnchor: "none",
+            containerType: "size",
+            scrollPaddingBottom: bottomDockHeight + 8,
+          }}
+          onFocusCapture={(event) => {
+            const view = event.currentTarget;
+            if (
+              event.target === view ||
+              !event.target.matches(":focus-visible")
+            )
+              return;
+            const edge = view.getBoundingClientRect();
+            const focused = event.target.getBoundingClientRect();
+            const bottom = edge.bottom - bottomDockHeight - 6;
+            if (focused.bottom > bottom)
+              view.scrollTop += Math.min(
+                focused.top - edge.top - 4,
+                focused.bottom - bottom,
+              );
+          }}
           className="podium-transcript flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
         >
           {earlierTurns && (
@@ -1018,7 +1157,7 @@ export function TranscriptPane({
                   </div>
                 </div>
               )
-            ) : emptyTranscript ? (
+            ) : emptyTranscript && !compactRequest ? (
               <div
                 data-testid={
                   session.forkedFrom ? "forked-empty-banner" : undefined
@@ -1038,6 +1177,7 @@ export function TranscriptPane({
                       : `${session.id}-${block.kind}-${block.seq}-${block.id}`
                   }
                   block={block}
+                  collapseSteps={compactRequest}
                   latestQuestion={block === latestPrompt}
                   questionAction={
                     block === latestPrompt ? questionAction : undefined
@@ -1082,6 +1222,9 @@ export function TranscriptPane({
               />
             )}
 
+            {inlineApproval && (
+              <div ref={setApprovalHost} className="empty:hidden" />
+            )}
             {session.status === "error" && session.lastError && (
               <div
                 role="alert"
@@ -1128,13 +1271,37 @@ export function TranscriptPane({
 
         <div
           ref={bottomDockRef}
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-slate-50/95 via-slate-50/65 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950/95 dark:via-slate-950/65 dark:via-55% dark:to-transparent"
+          className={
+            compactRequest
+              ? "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-h-full flex-col border-t border-slate-200 bg-white pb-1 dark:border-slate-800 dark:bg-slate-900"
+              : "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-slate-50/95 via-slate-50/65 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950/95 dark:via-slate-950/65 dark:via-55% dark:to-transparent"
+          }
         >
-          {pendingInteractions.length > 0 && (
+          {pendingInteractions.length > 0 && !requestsReady && (
+            <p
+              role="status"
+              className="mx-auto px-3 py-2 text-xs text-podium-status"
+            >
+              Checking the pending request…
+            </p>
+          )}
+          {requestsReady && pendingInteractions.length > 0 && (
             <InteractionTray
               key={`requests:${session.id}`}
+              inlineApproval={
+                inlineApproval
+                  ? approvalHost && {
+                      host: approvalHost,
+                      targetRef: setApprovalTarget,
+                      visible: approvalVisible,
+                      isVisible: isApprovalVisible,
+                      reveal: revealApproval,
+                    }
+                  : undefined
+              }
               onSelect={onPendingSelect}
               interactions={pendingInteractions}
+              drafts={drafts}
               target={
                 pendingTarget?.sessionId === session.id
                   ? pendingTarget
@@ -1154,6 +1321,7 @@ export function TranscriptPane({
             configOptionsLoading={
               configOptionsLoading && !pendingInteractions.length
             }
+            compactRequest={compactRequest}
             hasPendingInteractions={pendingInteractions.length > 0}
             podiumSettings={podiumSettings}
             globalConnectionState={globalConnectionState}

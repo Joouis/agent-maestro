@@ -1,14 +1,22 @@
 import { Check, MessageCircleQuestion } from "lucide-react";
-import { useRef, useState } from "react";
 
 import { AGENT_DISPLAY } from "../agentMeta";
 import type { ResolvedTheme } from "../theme";
+import { RequestError } from "./InteractionCard";
 import { MarkdownContent } from "./MarkdownContent";
 import type { RecordedPrompt } from "./recordedInteractions";
+import {
+  type QuestionAnswers,
+  type ReplyDrafts,
+  useRequestDraft,
+} from "./replyDrafts";
 
 export interface QuestionAction {
-  queued: boolean;
-  send: (answers: string[]) => Promise<void>;
+  drafts: ReplyDrafts;
+  sessionId: string;
+  requestId: string;
+  queued?: boolean;
+  send?: (answers: string[]) => Promise<void>;
 }
 
 export function RecordedQuestions({
@@ -21,32 +29,42 @@ export function RecordedQuestions({
   resolvedTheme: ResolvedTheme;
 }) {
   const agent = AGENT_DISPLAY[prompt.agent].label;
-  const [answers, setAnswers] = useState<Record<number, string | number>>({});
-  const [state, setState] = useState<"ready" | "sending" | "sent" | "queued">(
-    "ready",
+  const signature = action ? JSON.stringify(prompt.questions) : "";
+  const draft = useRequestDraft(
+    action?.drafts,
+    action?.sessionId,
+    action?.requestId,
+    signature,
   );
-  const [error, setError] = useState("");
-  const submitting = useRef(false);
-  const active = action && state === "ready";
+  const answers = draft?.answers ?? {};
+  const edit = (index: number, value: QuestionAnswers[string]) => {
+    if (!action) return;
+    const next = { ...answers, [index]: value };
+    action.drafts.editRequest(
+      action.sessionId,
+      action.requestId,
+      signature,
+      next,
+    );
+  };
+  const state = draft?.phase ?? "ready";
+  const send = action?.send;
+  const active = action && send && state === "ready";
   const values = prompt.questions.map((q, i) => {
     const a = answers[i];
-    return typeof a === "number" ? (q.options?.[a] ?? "") : (a?.trim() ?? "");
+    return a?.selected.length
+      ? (q.options?.[Number(a.selected[0])] ?? "")
+      : (a?.text.trim() ?? "");
   });
   async function submit() {
-    if (!action || submitting.current || values.some((v) => !v)) {
-      return;
-    }
-    submitting.current = true;
-    setError("");
-    setState("sending");
-    try {
-      await action.send(values);
-      setState(action.queued ? "queued" : "sent");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to send answer.");
-      setState("ready");
-      submitting.current = false;
-    }
+    if (!action || !send || values.some((v) => !v)) return;
+    await action.drafts.submitRequest(
+      action.sessionId,
+      action.requestId,
+      signature,
+      action.queued ? "queue" : "send",
+      () => send(values),
+    );
   }
   return (
     <div
@@ -73,13 +91,15 @@ export function RecordedQuestions({
               {active ? (
                 <div className="mt-2 space-y-1.5">
                   {options?.map((option, i) => {
-                    const selected = answers[index] === i;
+                    const selected = answers[index]?.selected[0] === String(i);
                     return (
                       <button
                         type="button"
                         key={i}
                         aria-pressed={selected}
-                        onClick={() => setAnswers({ ...answers, [index]: i })}
+                        onClick={() =>
+                          edit(index, { selected: [String(i)], text: "" })
+                        }
                         className="flex min-h-10 w-full items-center gap-2.5 rounded-xl border border-slate-200 px-2.5 py-2 text-left text-sm text-slate-700 transition-colors hover:bg-slate-50 aria-pressed:border-indigo-400 aria-pressed:bg-indigo-50 aria-pressed:text-indigo-800 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 dark:aria-pressed:border-indigo-400 dark:aria-pressed:bg-indigo-500/15 dark:aria-pressed:text-indigo-200"
                       >
                         <span className="grid size-5 shrink-0 place-items-center rounded-md bg-slate-100 text-xs text-slate-500 dark:bg-slate-800 dark:text-slate-300">
@@ -100,16 +120,14 @@ export function RecordedQuestions({
                   <input
                     type="text"
                     aria-label={`Custom answer ${index + 1}`}
-                    value={
-                      typeof answers[index] === "string" ? answers[index] : ""
-                    }
+                    value={answers[index]?.text ?? ""}
                     onChange={(e) =>
-                      setAnswers({ ...answers, [index]: e.target.value })
+                      edit(index, { selected: [], text: e.target.value })
                     }
                     placeholder={
                       options?.length ? "Other answer…" : "Your answer…"
                     }
-                    className="min-h-10 w-full rounded-xl border border-slate-200 bg-transparent px-3 text-base outline-none focus:border-indigo-400 sm:text-sm dark:border-slate-700 dark:focus:border-indigo-400"
+                    className="min-h-10 w-full rounded-xl border border-slate-200 bg-transparent px-3 text-base outline-none placeholder:text-slate-600 focus:border-indigo-400 dark:placeholder:text-slate-400 sm:text-sm dark:border-slate-700 dark:focus:border-indigo-400"
                   />
                 </div>
               ) : (
@@ -143,12 +161,21 @@ export function RecordedQuestions({
           ),
         )}
       </div>
-      {error && (
-        <div
-          className="px-4 pb-2 text-xs text-red-600 dark:text-red-300"
-          role="alert"
-        >
-          {error}
+      {action && (draft?.uncertain || draft?.error) && (
+        <div className="px-4 pb-2">
+          <RequestError
+            draft={draft}
+            onReview={
+              send
+                ? () =>
+                    action.drafts.reviewRequest(
+                      action.sessionId,
+                      action.requestId,
+                      signature,
+                    )
+                : undefined
+            }
+          />
         </div>
       )}
       {active && (
@@ -160,7 +187,7 @@ export function RecordedQuestions({
           )}
           <button
             type="button"
-            disabled={values.some((v) => !v)}
+            disabled={draft?.uncertain || values.some((v) => !v)}
             onClick={() => void submit()}
             className="shrink-0 rounded-full bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white disabled:opacity-40"
           >

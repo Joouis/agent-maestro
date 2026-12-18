@@ -9,7 +9,10 @@ import {
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import { hasObservableExternalLock } from "../agentMeta";
+import {
+  formatAgentSourceBadge,
+  hasObservableExternalLock,
+} from "../agentMeta";
 import { ApiError } from "../api";
 import {
   type ConnectionState,
@@ -40,6 +43,7 @@ interface ComposerProps {
   configOptions?: SessionConfigOptions | null;
   configOptionsLoading?: boolean;
   hasPendingInteractions: boolean;
+  compactRequest?: boolean;
   podiumSettings: PodiumSettings | null;
   globalConnectionState: ConnectionState;
   onRefreshSession: (
@@ -67,6 +71,7 @@ export function Composer({
   configOptions = null,
   configOptionsLoading = false,
   hasPendingInteractions,
+  compactRequest,
   podiumSettings,
   globalConnectionState,
   onRefreshSession,
@@ -346,6 +351,38 @@ export function Composer({
   const button = getActionButton();
   const busy = interrupting || recheckingLock || !!button.busy;
 
+  if (compactRequest) {
+    return (
+      <div className="pointer-events-auto order-first mx-auto w-full max-w-3xl shrink-0 px-4 text-xs text-slate-600 md:px-6 dark:text-slate-300">
+        <div className="flex min-h-10 items-center justify-between gap-3">
+          <span className="truncate">
+            {formatAgentSourceBadge(session.agentId, session.source)}
+            {session.endpointName && ` · ${session.endpointName}`}
+          </span>
+          {action.kind === "stop" && (
+            <button
+              type="button"
+              onClick={handleInterrupt}
+              disabled={interrupting}
+              className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg px-1 hover:text-slate-950 disabled:opacity-50 dark:hover:text-white"
+            >
+              <Square className="size-3" />
+              Stop turn
+            </button>
+          )}
+        </div>
+        {(error || revision.failure) && (
+          <p
+            role="alert"
+            className="mb-2 max-h-12 overflow-y-auto wrap-anywhere text-red-700 dark:text-red-300"
+          >
+            {error ?? revision.failure}
+          </p>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="pointer-events-none px-3 pb-3 md:px-6 md:pb-4">
       <div className="pointer-events-auto mx-auto max-w-3xl">
@@ -562,7 +599,7 @@ export function Composer({
             className={
               input.compact
                 ? "h-8 min-w-0 flex-1 resize-none overflow-hidden bg-transparent py-1.5 text-xs leading-5 whitespace-nowrap text-slate-400 outline-none disabled:cursor-not-allowed sm:text-sm dark:text-slate-400"
-                : "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-400 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
+                : "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-600 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-400"
             }
           />
         </ComposerBox>

@@ -434,13 +434,9 @@ export function respondToInteraction(
 ): Promise<{ resolved: boolean }> {
   const encodedId = encodeURIComponent(sessionId);
   const encodedRequestId = encodeURIComponent(requestId);
-  return requestJson<{ resolved: boolean }>(
+  return requestTurnAction<{ resolved: boolean }>(
     `/api/v1/sessions/${encodedId}/interactions/${encodedRequestId}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(reply),
-    },
+    reply,
   );
 }
 

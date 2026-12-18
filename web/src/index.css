@@ -3,6 +3,21 @@
 @source not "./**/*.test.tsx";
 @custom-variant dark (&:where(.dark, .dark *));
 
+@utility text-podium-status {
+  color: var(--color-slate-700);
+  @variant dark {
+    color: #cbd5e1;
+  }
+}
+
+@utility podium-pending-icon {
+  color: var(--color-sky-700);
+  stroke-width: 2.15;
+  @variant dark {
+    color: var(--color-indigo-300);
+  }
+}
+
 @theme {
   --animate-podium-breathe: podium-breathe 3s cubic-bezier(0.4, 0, 0.6, 1)
     infinite;

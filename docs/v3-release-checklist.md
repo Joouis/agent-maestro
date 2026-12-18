@@ -86,6 +86,7 @@ The initial consent wait ended before inference completed. Timings above start a
 **Deferred during hands-on testing.** Wait for the maintainer to confirm readiness before starting. No date is scheduled.
 
 - [ ] **Product introduction.** Prepare reusable copy about Podium and the Copilot model proxy for the README, VS Code Marketplace, Open VSX, project website and GitHub release notes. Consider “Your coding agents, in concert.” as a working tagline.
+- [ ] **Homepage.** Show how the v2 proxy and [VS Code setup commands](../README.md#2-configure-your-client) connect coding clients to Copilot models through OpenAI-, Anthropic- and Gemini-compatible APIs. Show how v3 Podium brings sessions together so users can find pending requests and pick up work from their phones. Make clear that Podium also works with agents using their own providers. Revisit the headline and layout with the release screenshots.
 - [ ] **Screenshots.** Lead with the same conversation on desktop and phone. Show multiple agents, mobile approvals and a conversation with steps, file changes, diffs and diagrams. Label any [multi-endpoint](podium/endpoints.md) example as experimental while the feature is opt-in.
 - [ ] **Demo GIF.** Storyboard about 15 seconds following a developer away from the desk. Show a phone notification, approval, live progress, file review and a follow-up message.
 - [ ] **Capture.** Use the real Podium UI with synthetic sessions. Consider automating capture so the visuals can be refreshed after UI changes.

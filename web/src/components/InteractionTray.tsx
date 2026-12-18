@@ -2,20 +2,26 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import type { InteractionReply, PendingInteraction } from "../types";
-import { InteractionCard } from "./InteractionCard";
+import { type InlineApproval, InteractionCard } from "./InteractionCard";
+import { ReplyDrafts } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
 
 export function InteractionTray({
   interactions,
+  inlineApproval,
+  drafts,
   target,
   onSelect,
   onRespond,
 }: {
   interactions: PendingInteraction[];
+  inlineApproval?: InlineApproval | null;
+  drafts?: ReplyDrafts;
   target?: PendingTarget;
   onSelect?: (target: PendingTarget) => void;
   onRespond: (requestId: string, reply: InteractionReply) => Promise<void>;
 }) {
+  const [fallbackDrafts] = useState(() => new ReplyDrafts());
   const requestsRef = useRef<HTMLDivElement>(null);
   const located = useRef<PendingTarget | undefined>(undefined);
   const [selected, setSelected] = useState<string>();
@@ -24,6 +30,8 @@ export function InteractionTray({
     interactions.findIndex((i) => i.requestId === selected),
   );
   const current = interactions[index]?.requestId;
+  const asking = interactions[index]?.kind === "user_input";
+  const inline = asking ? undefined : inlineApproval;
   const select = ({ sessionId, requestId }: PendingInteraction) => {
     setSelected(requestId);
     onSelect?.({ sessionId, requestId });
@@ -35,18 +43,23 @@ export function InteractionTray({
         setSelected(target.requestId);
       return;
     }
+    // The transcript slot attaches after the dock. Wait before consuming a deep link.
+    if (inline === null) return;
     const card = requestsRef.current?.children[index];
     if (card instanceof HTMLElement) {
       located.current = target;
       card.focus({ preventScroll: true });
-      card.scrollIntoView({ block: "nearest" });
+      if (inline) inline.reveal();
+      else card.scrollIntoView({ block: "nearest" });
     }
-  }, [target, interactions, current, index]);
+  }, [target, interactions, current, index, inline]);
 
   return (
-    <div className="pointer-events-auto flex min-h-0 max-h-[55dvh] flex-col overflow-hidden max-lg:landscape:max-h-full max-lg:landscape:flex-row px-3 pb-2 lg:block lg:max-h-[45vh] lg:overflow-y-auto md:px-6">
+    <div
+      className={`pointer-events-auto flex min-h-0 flex-col overflow-hidden max-lg:landscape:max-h-full max-lg:landscape:flex-row px-3 pb-2 lg:block lg:[--tray-height:45vh] lg:max-h-[var(--tray-height)] lg:overflow-y-auto md:px-6 ${asking ? "max-h-[max(55dvh,23rem)]" : "max-h-[55dvh]"}`}
+    >
       {interactions.length > 1 && (
-        <div className="mb-1 flex shrink-0 items-center justify-between landscape:mb-0 landscape:mr-1 landscape:w-14 landscape:flex-col rounded-xl border border-amber-200 bg-amber-50 text-xs font-medium text-amber-950 lg:hidden dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
+        <div className="mb-1 flex shrink-0 items-center justify-between landscape:mb-0 landscape:mr-1 landscape:w-14 landscape:flex-col rounded-xl border border-sky-200 bg-sky-50 text-xs font-medium text-podium-status lg:hidden dark:border-indigo-400/30 dark:bg-indigo-400/10">
           <button
             type="button"
             aria-label="Previous request"
@@ -54,7 +67,7 @@ export function InteractionTray({
             disabled={index === 0}
             onClick={() => select(interactions[index - 1])}
           >
-            <ChevronLeft className="size-4" />
+            <ChevronLeft className="podium-pending-icon size-4" />
           </button>
           <span aria-live="polite" className="text-center tabular-nums">
             Request {index + 1} of {interactions.length}
@@ -66,7 +79,7 @@ export function InteractionTray({
             disabled={index === interactions.length - 1}
             onClick={() => select(interactions[index + 1])}
           >
-            <ChevronRight className="size-4" />
+            <ChevronRight className="podium-pending-icon size-4" />
           </button>
         </div>
       )}
@@ -80,9 +93,14 @@ export function InteractionTray({
             key={interaction.requestId}
             data-pending-request={interaction.requestId}
             tabIndex={-1}
-            className={`min-h-0 min-w-0 rounded-xl focus-visible:outline-2 focus-visible:outline-indigo-500 lg:block ${i !== index ? "max-lg:hidden" : interaction.kind === "user_input" ? "max-lg:overflow-y-auto max-lg:overscroll-y-contain" : "max-lg:flex max-lg:flex-col"}`}
+            className={`min-h-0 min-w-0 rounded-xl focus-visible:outline-2 focus-visible:outline-indigo-500 lg:block ${i !== index ? "max-lg:hidden" : "max-lg:flex max-lg:flex-col"}`}
           >
-            <InteractionCard interaction={interaction} onRespond={onRespond} />
+            <InteractionCard
+              interaction={interaction}
+              inline={i === index ? inline : undefined}
+              drafts={drafts ?? fallbackDrafts}
+              onRespond={onRespond}
+            />
           </div>
         ))}
       </div>

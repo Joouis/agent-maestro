@@ -1,16 +1,28 @@
 import { Button } from "@/components/ui/button";
 import { motion } from "framer-motion";
 import { Check, Copy } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 const Installation = () => {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<
+    "ready" | "copying" | "copied" | "failed"
+  >("ready");
   const command = "ext install Joouis.agent-maestro";
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(command);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  useEffect(() => {
+    if (copyState !== "copied") return;
+    const timer = window.setTimeout(() => setCopyState("ready"), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
+
+  const handleCopy = async () => {
+    setCopyState("copying");
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
   };
 
   return (
@@ -44,7 +56,7 @@ const Installation = () => {
                 <p className="text-xs text-muted-foreground mb-2">
                   Run in VS Code Quick Open (Ctrl+P / Cmd+P)
                 </p>
-                <code className="font-mono text-sm md:text-base text-foreground">
+                <code className="select-all font-mono text-sm md:text-base text-foreground">
                   <span className="text-primary">ext install</span>{" "}
                   Joouis.agent-maestro
                 </code>
@@ -52,21 +64,41 @@ const Installation = () => {
               <Button
                 variant="ghost"
                 size="icon"
+                aria-label="Copy installation command"
+                disabled={copyState === "copying"}
                 onClick={handleCopy}
                 className="shrink-0 hover:bg-primary/10"
               >
-                {copied ? (
+                {copyState === "copied" ? (
                   <Check className="w-4 h-4 text-green-500" />
                 ) : (
                   <Copy className="w-4 h-4" />
                 )}
               </Button>
             </div>
+            <p
+              role="status"
+              className={
+                copyState === "failed"
+                  ? "mt-3 text-left text-sm text-foreground"
+                  : "sr-only"
+              }
+            >
+              {copyState === "failed"
+                ? "Couldn’t copy. Select the command above and copy it manually."
+                : copyState === "copied"
+                  ? "Installation command copied."
+                  : ""}
+            </p>
           </div>
 
           {/* Alternative install options */}
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-            <Button size="lg" asChild className="glow-primary w-full sm:w-auto">
+            <Button
+              size="lg"
+              asChild
+              className="max-w-full max-sm:h-auto max-sm:min-h-11 max-sm:whitespace-normal max-sm:px-3 max-sm:py-2 glow-primary w-full sm:w-auto"
+            >
               <a
                 href="https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro"
                 target="_blank"

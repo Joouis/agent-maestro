@@ -41,6 +41,7 @@ import { MarkdownContent } from "./MarkdownContent";
 import { PreviewSource } from "./PreviewSource";
 import { type PreviewLink, PreviewLinks } from "./previewLinks";
 import { staticPreview } from "./staticPreview";
+import { useNarrowLayout } from "./useNarrowLayout";
 
 interface Entry {
   id: number;
@@ -51,15 +52,7 @@ interface Entry {
 
 export function useResourcePreview(scope: string | undefined) {
   const [stack, setStack] = useState<Entry[]>([]);
-  const [narrow, setNarrow] = useState(
-    () => window.matchMedia("(width < 64rem)").matches,
-  );
-  useLayoutEffect(() => {
-    const media = window.matchMedia("(width < 64rem)");
-    const sync = () => setNarrow(media.matches);
-    media.addEventListener("change", sync);
-    return () => media.removeEventListener("change", sync);
-  }, []);
+  const narrow = useNarrowLayout();
   const serial = useRef(0);
   const focus = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {

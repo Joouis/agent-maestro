@@ -1,18 +1,12 @@
 import { Button } from "@/components/ui/button";
-import { motion } from "framer-motion";
 import { ExternalLink, Github } from "lucide-react";
 
 const Header = () => {
   return (
-    <motion.header
-      initial={{ opacity: 0, y: -20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.5 }}
-      className="fixed top-0 left-0 right-0 z-50 border-b border-border/50 backdrop-blur-xl bg-background/80"
-    >
+    <header className="fixed top-0 left-0 right-0 z-50 border-b border-border/50 backdrop-blur-xl bg-background/80">
       <div className="container mx-auto px-6 h-16 flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <img src="/logo.svg" alt="Agent Maestro" className="size-8" />
+          <img src="/logo.svg" alt="" className="size-8" />
           <span className="font-semibold text-lg">Agent Maestro</span>
         </div>
 
@@ -40,6 +34,7 @@ const Header = () => {
         <div className="flex items-center gap-3">
           <Button variant="ghost" size="sm" asChild>
             <a
+              aria-label="Agent Maestro on GitHub"
               href="https://github.com/Joouis/agent-maestro/"
               target="_blank"
               rel="noopener noreferrer"
@@ -62,7 +57,7 @@ const Header = () => {
           </Button>
         </div>
       </div>
-    </motion.header>
+    </header>
   );
 };
 

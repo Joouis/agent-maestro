@@ -971,11 +971,13 @@ export function workStepReadingKey(step: WorkStep): string {
 function WorkLogCard({
   block,
   running,
+  collapseSteps,
   reveal,
   footer,
 }: {
   block: WorkLogBlock;
   running: boolean;
+  collapseSteps?: boolean;
   reveal?: EditLink;
   footer?: ReactNode;
 }) {
@@ -983,7 +985,7 @@ function WorkLogCard({
     if (reveal) setUserToggled(true);
   }, [reveal]);
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
-  const isOpen = userToggled ?? block.isActive;
+  const isOpen = userToggled ?? (block.isActive && !collapseSteps);
   const listRef = useRef<HTMLDivElement>(null);
   const followSteps = useRef(true);
   const [scrollable, setScrollable] = useState(false);
@@ -1060,7 +1062,7 @@ function WorkLogCard({
           </span>
 
           {!isOpen && latestPreview && (
-            <span className="hidden min-w-0 flex-1 truncate font-mono text-[11px] text-slate-400 sm:inline">
+            <span className="hidden min-w-0 flex-1 truncate font-mono text-xs text-slate-600 sm:inline dark:text-slate-300">
               — {latestPreview}
             </span>
           )}
@@ -1272,8 +1274,10 @@ export function TranscriptBlockView({
   now = new Date(),
   resolvedTheme = "light",
   isStreaming,
+  collapseSteps,
 }: {
   block: TranscriptBlock;
+  collapseSteps?: boolean;
   questionAction?: QuestionAction;
   latestQuestion?: boolean;
   footer?: ReactNode;
@@ -1326,6 +1330,7 @@ export function TranscriptBlockView({
         <WorkLogCard
           block={block}
           running={isStreaming ?? block.isActive}
+          collapseSteps={collapseSteps}
           footer={footer}
           reveal={reveal}
         />
@@ -1345,7 +1350,11 @@ export function TranscriptBlockView({
             </div>
           ) : block.prompt ? (
             <RecordedQuestions
-              key={latestQuestion ? "current" : "recorded"}
+              key={
+                latestQuestion
+                  ? JSON.stringify([block.id, block.prompt.questions])
+                  : "recorded"
+              }
               action={questionAction}
               prompt={block.prompt}
               resolvedTheme={resolvedTheme}
