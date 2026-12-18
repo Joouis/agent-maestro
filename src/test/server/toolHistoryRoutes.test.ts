@@ -374,6 +374,41 @@ suite("Normalized history through official SDKs", () => {
     });
 
   for (const stream of [false, true]) {
+    test(`Responses reports upstream 413 once (stream=${stream})`, async () => {
+      let attempts = 0;
+      const app = responsesApp({
+        ...modelMetadata,
+        sendRequest: async () => {
+          attempts++;
+          throw new Error(
+            'Request Failed: 413 {"error":{"message":"failed to parse request"}}',
+          );
+        },
+      } as vscode.LanguageModelChat);
+      const res = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: modelMetadata.id,
+          input: "hello",
+          stream,
+        }),
+      });
+      const body = await res.text();
+      assert.strictEqual(attempts, 1);
+      assert.strictEqual(res.status, stream ? 200 : 413);
+      const error = stream
+        ? JSON.parse(
+            body
+              .split("\n")
+              .filter((line) => line.startsWith("data: "))
+              .at(-1)!
+              .slice(6),
+          ).response.error
+        : JSON.parse(body).error;
+      assert.strictEqual(error.code, "request_too_large");
+      assert.match(error.message, /compact/i);
+    });
     test(`Responses classifies provider reasoning conflicts correctly (stream=${stream})`, async () => {
       const runtime = getThinkingRuntime()!;
       const model = {

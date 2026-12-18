@@ -69,6 +69,7 @@ import {
   OpenAIResponsesRequestValidationError,
   prepareOpenAIResponsesTools,
 } from "../../utils/openaiResponsesWebSearch";
+import { payloadError, shrinkHistoryImages } from "../../utils/responseImages";
 import {
   WEB_SEARCH_PROVIDER_TIMEOUT_MS,
   WebSearchProvider,
@@ -153,6 +154,10 @@ Limitations:
         },
       },
       description: "Model not found",
+    },
+    413: {
+      content: { "application/json": { schema: CommonResponseError } },
+      description: "Upstream request too large",
     },
     500: {
       content: {
@@ -351,6 +356,9 @@ export function registerOpenaiResponsesRoutes(
         client,
         convertResponsesInputToVSCode(input, instructions),
       );
+      if (client.vendor === "copilot") {
+        await shrinkHistoryImages(vsCodeMessages, requestLifecycle.token);
+      }
       lmChatMessages = vsCodeMessages;
 
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
@@ -870,7 +878,7 @@ export function registerOpenaiResponsesRoutes(
                   created_at: createdAt,
                   model: client.id,
                   output: [],
-                  error: {
+                  error: payloadError(error) ?? {
                     code:
                       error instanceof LanguageModelRequestTimeoutError
                         ? "request_timeout"
@@ -895,6 +903,15 @@ export function registerOpenaiResponsesRoutes(
     } catch (error) {
       requestLifecycle?.dispose();
 
+      const oversized = payloadError(error);
+      if (oversized) {
+        return c.json(
+          {
+            error: { ...oversized, type: "invalid_request_error", param: null },
+          },
+          413,
+        );
+      }
       if (error instanceof ProviderReasoningError) {
         logger.error("Responses provider returned conflicting reasoning state");
         return c.json(

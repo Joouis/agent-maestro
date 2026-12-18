@@ -236,6 +236,7 @@
     "hono": "^4.8.9",
     "image-size": "^2.0.4",
     "openai": "^6.46.0",
+    "pngjs": "7.0.0",
     "smol-toml": "^1.6.0",
     "zod": "^4.0.10"
   },
@@ -244,6 +245,7 @@
     "@trivago/prettier-plugin-sort-imports": "^5.2.2",
     "@types/mocha": "^10.0.10",
     "@types/node": "20.x",
+    "@types/pngjs": "^6.0.5",
     "@types/vscode": "^1.140.0",
     "@typescript-eslint/eslint-plugin": "^8.31.1",
     "@typescript-eslint/parser": "^8.31.1",
