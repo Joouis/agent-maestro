@@ -179,6 +179,8 @@ Choose **New chat** in the sidebar. If you have enabled peers, select a machine 
 
 An unsent first message stays in this tab when you visit another session. Choose **New chat** to return to the same form and check its destination.
 
+When the workspace picker fills the screen, `Tab` and `Shift+Tab` stay inside it. Choose a folder or press `Escape` to return to **Workspace** without sending your prompt.
+
 New chats start with safe permissions. Choosing a **High risk** mode lets the agent act without approval prompts when you send. Podium marks these modes with an amber icon and label in the toolbar and does not remember that choice for the next chat.
 
 With `agent-maestro.allowOutsideWorkspaceAccess` off by default, the folder picker stays within open VS Code workspaces. A new session can also use an exact eligible recent project directory. The setting restricts remote workspace changes through `POST /api/v1/workspace/updateWorkspaceFolders`. Claude Code needs the directory to be trusted in the active Claude profile (`.claude.json`) or open in a trusted VS Code workspace.

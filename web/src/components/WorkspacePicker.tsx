@@ -10,7 +10,14 @@ import {
   Loader2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { fetchPodiumDirectories } from "../api";
 import type {
@@ -58,6 +65,8 @@ export function WorkspacePicker({
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDialogElement>(null);
+  const folderPathRef = useRef<HTMLSpanElement>(null);
   const browseEpochRef = useRef(0);
   const mountedRef = useRef(true);
   const panelId = useId();
@@ -119,30 +128,75 @@ export function WorkspacePicker({
     [showHidden, onAuthError, endpointId],
   );
 
-  // Close on click outside (desktop popover) or Escape.
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
+  const closePicker = useCallback(() => {
+    panelRef.current?.close();
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel) return;
+    const mobile = window.matchMedia("(width < 48rem)");
+    const syncLayout = () => {
+      if (panel.open) panel.close();
+      if (mobile.matches) {
+        panel.showModal();
+        panel.querySelector<HTMLElement>('[aria-selected="true"]')?.focus();
+      } else {
+        // The desktop popover leaves focus on the trigger and the page interactive.
+        panel.open = true;
+      }
+    };
+    syncLayout();
+    // Release the modal before App restores list focus on the next animation frame.
+    window.addEventListener("popstate", closePicker);
+    // Opening another session can also hide the draft without a history event.
+    const visibility = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.height === 0) setOpen(false);
+    });
+    visibility.observe(panel);
     const handlePointerDown = (e: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+      if (
+        !mobile.matches &&
+        rootRef.current &&
+        !rootRef.current.contains(e.target as Node)
+      ) {
         setOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (!mobile.matches && !panel.contains(document.activeElement)) {
+          setOpen(false);
+          return;
+        }
         e.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
+        closePicker();
+      } else if (mobile.matches && e.key === "Tab") {
+        const controls = panel.querySelectorAll<HTMLElement>(
+          "button:not([disabled]), input:not([disabled])",
+        );
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (document.activeElement === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
       }
     };
+    mobile.addEventListener("change", syncLayout);
     document.addEventListener("pointerdown", handlePointerDown);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
+      visibility.disconnect();
+      window.removeEventListener("popstate", closePicker);
+      mobile.removeEventListener("change", syncLayout);
       document.removeEventListener("pointerdown", handlePointerDown);
       window.removeEventListener("keydown", handleKeyDown);
+      panel.close();
     };
-  }, [open]);
+  }, [open, closePicker]);
 
   const selectPath = (nextPath: string) => {
     const trimmed = nextPath.trim();
@@ -150,8 +204,13 @@ export function WorkspacePicker({
       return;
     }
     onChange(trimmed);
-    setOpen(false);
-    triggerRef.current?.focus();
+    closePicker();
+  };
+
+  const navigateDirectory = (path: string) => {
+    // The path stays mounted before the browse controls while folder rows reload.
+    folderPathRef.current?.focus({ preventScroll: true });
+    void loadDirectory(path);
   };
 
   const openBrowseTab = () => {
@@ -225,10 +284,7 @@ export function WorkspacePicker({
         </div>
         <button
           type="button"
-          onClick={() => {
-            setOpen(false);
-            triggerRef.current?.focus();
-          }}
+          onClick={closePicker}
           aria-label="Close workspace picker"
           className="rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 md:hidden dark:hover:bg-slate-800 dark:hover:text-slate-200"
         >
@@ -373,7 +429,7 @@ export function WorkspacePicker({
               {listing?.parent !== null && listing?.parent !== undefined && (
                 <button
                   type="button"
-                  onClick={() => void loadDirectory(listing.parent!)}
+                  onClick={() => navigateDirectory(listing.parent!)}
                   title="Parent directory"
                   aria-label="Go to parent directory"
                   className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -383,6 +439,8 @@ export function WorkspacePicker({
                 </button>
               )}
               <span
+                ref={folderPathRef}
+                tabIndex={-1}
                 title={listing?.path ?? ""}
                 className="min-w-0 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300"
               >
@@ -430,7 +488,7 @@ export function WorkspacePicker({
                   <li key={dir.path}>
                     <button
                       type="button"
-                      onClick={() => void loadDirectory(dir.path)}
+                      onClick={() => navigateDirectory(dir.path)}
                       className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                     >
                       <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -518,17 +576,15 @@ export function WorkspacePicker({
       </button>
 
       {open && (
-        <>
-          {/* Mobile (<md): full-screen sheet so long directory lists never clip under virtual keyboards */}
-          <div
-            id={panelId}
-            role="dialog"
-            aria-label="Select workspace"
-            className="fixed inset-0 z-50 flex flex-col bg-white md:absolute md:inset-auto md:top-full md:left-0 md:mt-1.5 md:max-h-[min(420px,60vh)] md:w-[min(440px,calc(100vw-2rem))] md:rounded-xl md:border md:border-slate-200/90 md:bg-white/95 md:shadow-xl md:backdrop-blur-xl dark:bg-slate-900 dark:md:border-slate-700/80 dark:md:bg-slate-900/95"
-          >
-            {panelBody}
-          </div>
-        </>
+        <dialog
+          ref={panelRef}
+          id={panelId}
+          aria-label="Select workspace"
+          onCancel={closePicker}
+          className="fixed inset-0 z-50 m-0 flex h-full max-h-none w-full max-w-none flex-col bg-white p-0 text-inherit md:absolute md:inset-auto md:top-full md:left-0 md:mt-1.5 md:h-auto md:max-h-[min(420px,60vh)] md:w-[min(440px,calc(100vw-2rem))] md:rounded-xl md:border md:border-slate-200/90 md:bg-white/95 md:shadow-xl md:backdrop-blur-xl dark:bg-slate-900 dark:md:border-slate-700/80 dark:md:bg-slate-900/95"
+        >
+          {panelBody}
+        </dialog>
       )}
     </div>
   );
