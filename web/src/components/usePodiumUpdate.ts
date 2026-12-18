@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { version } from "../../../package.json";
 import { fetchEndpoints } from "../api";
 
+const UPDATE_RETRY_MS = 5_000;
+
 export function podiumBuild(page: Document = document): string | undefined {
   return page
     .querySelector<HTMLMetaElement>('meta[name="podium-build"]')
@@ -45,19 +47,31 @@ export function usePodiumUpdate(authorized: boolean, doctorOpen: boolean) {
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const request = useRef<AbortController | null>(null);
 
-  const checkForUpdate = useCallback(async () => {
+  const checkForUpdate = useCallback(() => {
+    request.current?.abort();
     const loaded = podiumBuild();
     if (!authorized || !loaded || document.visibilityState === "hidden") return;
-    request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    try {
-      const changed = await hostBuildChanged(loaded, controller.signal);
-      if (!controller.signal.aborted && changed !== undefined)
+    const { signal } = controller;
+    const check = async (canRetry: boolean) => {
+      // An unavailable host cannot disprove a previously verified mismatch.
+      const changed = await hostBuildChanged(loaded, signal).catch(
+        () => undefined,
+      );
+      if (signal.aborted) return;
+      if (changed !== undefined) {
         setUpdateAvailable(changed);
-    } catch {
-      // A failed check cannot disprove a mismatch seen before suspension.
-    }
+      } else if (canRetry) {
+        const timer = window.setTimeout(() => {
+          if (document.visibilityState !== "hidden") void check(false);
+        }, UPDATE_RETRY_MS);
+        signal.addEventListener("abort", () => window.clearTimeout(timer), {
+          once: true,
+        });
+      }
+    };
+    return check(true);
   }, [authorized]);
 
   useEffect(() => {

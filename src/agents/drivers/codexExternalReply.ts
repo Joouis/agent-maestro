@@ -145,7 +145,7 @@ export async function pendingCodexQuestion(file: string, callId: string) {
 /** Lines are newest first. A delayed task_complete can belong to a different turn. */
 function latestCompletion(
   lines: string[],
-): { id: string; index: number } | undefined {
+): { id: string; index: number } | "unfinished" | undefined {
   const completions = new Map<string, number>();
   for (const [index, line] of lines.entries()) {
     if (!/"(?:task_started|task_complete|turn_aborted)"/.test(line)) {
@@ -160,13 +160,22 @@ function latestCompletion(
       return;
     }
     const id = event?.turn_id;
-    if (event?.type === "task_started") {
-      const end = completions.get(id);
-      return end === undefined ? undefined : { id, index: end };
-    }
-    if (event?.type === "task_complete") {
+    if (event?.type === "task_started" || event?.type === "task_complete") {
       if (typeof id !== "string" || !id || id !== id.trim()) {
         return;
+      }
+      if (event.type === "task_started") {
+        const end = completions.get(id);
+        if (end !== undefined) {
+          return { id, index: end };
+        }
+        // A partial record could be the missing completion.
+        for (let i = 0; i < index; i++) {
+          if (lines[i].trim()) {
+            JSON.parse(lines[i]);
+          }
+        }
+        return "unfinished";
       }
       if (!completions.has(id)) {
         completions.set(id, index);
@@ -182,12 +191,18 @@ function latestCompletion(
 }
 
 /** Require an explicit terminal signal even if an old running turn has aged out of display status. */
-export async function latestCompletedTurn(
+export async function probeRolloutCompletion(
   file: string,
-): Promise<string | undefined> {
+): Promise<ExternalReplyState> {
   try {
     const lines = await recentLines(file);
     const end = latestCompletion(lines);
+    if (end === "unfinished") {
+      return {
+        blockedReason:
+          "Codex hasn't reported this turn as finished. Podium will check again automatically.",
+      };
+    }
     if (!end) {
       return;
     }

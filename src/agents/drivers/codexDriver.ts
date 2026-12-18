@@ -66,8 +66,8 @@ import {
 import {
   codexWriter,
   completedThreadState,
-  latestCompletedTurn,
   pendingCodexQuestion,
+  probeRolloutCompletion,
   submitCodexReply,
 } from "./codexExternalReply";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
@@ -1523,7 +1523,8 @@ export class CodexRolloutNormalizer {
       if (role !== "user" && role !== "assistant") {
         return [];
       }
-      const text = extractTextFromContent(payload.content, payload.role).trim();
+      const content = extractTextFromContent(payload.content, role);
+      const text = content.trim();
       if (!text) {
         return [];
       }
@@ -1545,7 +1546,8 @@ export class CodexRolloutNormalizer {
         turnId,
         role,
         id,
-        text,
+        // Keep the existing trimmed identity, but preserve Markdown indentation.
+        text: role === "assistant" ? content : text,
       });
     }
 
@@ -3941,15 +3943,6 @@ export class CodexDriver implements AgentDriver {
       if (await this.loadForkSidecar(id, { fresh: true, strict: true })) {
         return unconfirmed;
       }
-      client = this.createClientFn({
-        mode: "managed",
-        codexHome: home,
-        codexCommand: this.codexCommand,
-        experimentalApi: true,
-        requestTimeoutMs: 5000,
-      });
-      this.ephemeralClients.add(client);
-      await client.connect();
       const rollout = await this.resolveFilePath(id);
       if (!rollout) {
         return unconfirmed;
@@ -3959,7 +3952,7 @@ export class CodexDriver implements AgentDriver {
           if (send && codexQuestionReplyId(send.text.trim())) {
             return;
           }
-          return latestCompletedTurn(rollout);
+          return probeRolloutCompletion(rollout);
         }
         const pending = await pendingCodexQuestion(rollout, questionId);
         if (
@@ -3972,9 +3965,21 @@ export class CodexDriver implements AgentDriver {
         return pending.turnId;
       };
       const last = await readTurn();
-      if (!last) {
+      if (typeof last !== "string") {
+        return last ?? unconfirmed;
+      }
+      if (this.disposed) {
         return unconfirmed;
       }
+      client = this.createClientFn({
+        mode: "managed",
+        codexHome: home,
+        codexCommand: this.codexCommand,
+        experimentalApi: true,
+        requestTimeoutMs: 5000,
+      });
+      this.ephemeralClients.add(client);
+      await client.connect();
       const observation = await completedThreadState(
         client,
         id,

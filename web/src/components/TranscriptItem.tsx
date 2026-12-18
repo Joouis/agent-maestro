@@ -506,6 +506,15 @@ export function buildTranscriptBlocks(
       }
 
       case "assistant_text": {
+        // Codex Desktop can prefix the answer with a standalone browser UI directive.
+        const text =
+          agentId === "codex"
+            ? event.text.replace(
+                /^::browser-complete\{title="[^"\r\n]+"\}[ \t]*(?:[\r\n]+|$)/,
+                "",
+              )
+            : event.text;
+        if (text !== event.text && !text.trim()) break;
         const isCommentary =
           event.phase === "commentary" || untaggedCommentarySeqs.has(event.seq);
         if (isCommentary) {
@@ -515,7 +524,7 @@ export function buildTranscriptBlocks(
             seq: event.seq,
             ts: event.ts,
             id: event.id,
-            text: event.text,
+            text,
           });
         } else {
           closeWorkLog();
@@ -525,7 +534,7 @@ export function buildTranscriptBlocks(
             seq: event.seq,
             ts: event.ts,
             id: event.id,
-            text: event.text,
+            text,
           });
         }
         break;

@@ -17,7 +17,7 @@ import {
   completedThreadState,
   isDesktopCodexWriter,
   isInteractiveCodexCommand,
-  latestCompletedTurn,
+  probeRolloutCompletion,
   submitCodexReply,
 } from "../../agents/drivers/codexExternalReply";
 import { CopilotDriver } from "../../agents/drivers/copilotDriver";
@@ -25,6 +25,11 @@ import { SessionHub } from "../../agents/sessionHub";
 import { SendMessageRequestSchema } from "../../server/schemas/podium";
 
 suite("External reply transports", () => {
+  const unfinishedTurn = {
+    blockedReason:
+      "Codex hasn't reported this turn as finished. Podium will check again automatically.",
+  };
+
   test("native queue requires completed turn, no pending work and a valid submission receipt", async () => {
     const methods: string[] = [];
     let status = "interrupted",
@@ -139,10 +144,10 @@ suite("External reply transports", () => {
         payload: { type, turn_id: "current" },
       }) + "\n";
     await fs.writeFile(file, event("task_complete"));
-    assert.equal(await latestCompletedTurn(file), "current");
+    assert.equal(await probeRolloutCompletion(file), "current");
     await fs.appendFile(file, event("task_started"));
     await fs.utimes(file, 1, 1);
-    assert.equal(await latestCompletedTurn(file), undefined);
+    assert.deepStrictEqual(await probeRolloutCompletion(file), unfinishedTurn);
     assert.equal(isInteractiveCodexCommand("codex --no-daemon"), true);
     assert.equal(
       isInteractiveCodexCommand("codex --config x app-server --stdio"),
@@ -182,14 +187,14 @@ suite("External reply transports", () => {
       file,
       starts + record("task_complete", "b") + record("task_complete", "a"),
     );
-    assert.strictEqual(await latestCompletedTurn(file), "b");
+    assert.strictEqual(await probeRolloutCompletion(file), "b");
     await fs.writeFile(file, starts + record("task_complete", "a"));
-    assert.strictEqual(await latestCompletedTurn(file), undefined);
+    assert.deepStrictEqual(await probeRolloutCompletion(file), unfinishedTurn);
     await fs.writeFile(
       file,
       starts + record("turn_aborted", "b") + record("task_complete", "a"),
     );
-    assert.strictEqual(await latestCompletedTurn(file), undefined);
+    assert.strictEqual(await probeRolloutCompletion(file), undefined);
   });
 
   test("late command results from earlier turns do not mask a completed Codex turn", async () => {
@@ -207,9 +212,12 @@ suite("External reply transports", () => {
     const done =
       event("task_started", "current") + event("task_complete", "current");
     const old = command("old");
-    const check = async (records: string, expected?: string) => {
+    const check = async (
+      records: string,
+      expected?: string | typeof unfinishedTurn,
+    ) => {
       await fs.writeFile(file, records);
-      assert.strictEqual(await latestCompletedTurn(file), expected);
+      assert.deepStrictEqual(await probeRolloutCompletion(file), expected);
     };
     await check(
       event("task_started", "old") + event("task_complete", "old") + done + old,
@@ -232,6 +240,10 @@ suite("External reply transports", () => {
         event("task_complete", "next"),
       "next",
     );
+    const nextStart = event("task_started", "next");
+    await check(done + nextStart + old, unfinishedTurn);
+    await check(done + nextStart + priorCompletion + old, unfinishedTurn);
+    await check(done + nextStart + '{"type":');
     for (const blocker of [
       command("current"),
       command(undefined),
@@ -244,7 +256,6 @@ suite("External reply transports", () => {
       event("item_started", "old", { type: "CommandExecution" }),
       event("user_message", "other"),
       event("agent_message", "other"),
-      event("task_started", "next"),
       event("turn_aborted", "current"),
       '{"type":',
     ]) {
@@ -283,6 +294,7 @@ suite("External reply transports", () => {
     await check(old);
     await check(
       event("task_started", "current") + event("task_complete", "older") + old,
+      unfinishedTurn,
     );
     await check(
       event("task_complete", "older") + event("task_complete", "current") + old,
@@ -306,14 +318,14 @@ suite("External reply transports", () => {
       goal: { status: "active", objective: "Test" },
     };
     await fs.writeFile(file, done + record(goal));
-    assert.strictEqual(await latestCompletedTurn(file), undefined);
+    assert.strictEqual(await probeRolloutCompletion(file), undefined);
     await fs.writeFile(file, done + record({ ...goal, origin: "automatic" }));
-    assert.strictEqual(await latestCompletedTurn(file), "finished");
+    assert.strictEqual(await probeRolloutCompletion(file), "finished");
     await fs.writeFile(
       file,
       done + record({ ...goal, goal: { ...goal.goal, status: "complete" } }),
     );
-    assert.strictEqual(await latestCompletedTurn(file), "finished");
+    assert.strictEqual(await probeRolloutCompletion(file), "finished");
   });
 
   test("Desktop restart preserves a verified idle offer after six late commands and still rechecks before dispatch", async () => {
@@ -358,6 +370,7 @@ suite("External reply transports", () => {
     let turn = { id: "latest", status: "completed" },
       queued = false,
       writer = "desktop:123",
+      connections = 0,
       submissions = 0;
     let duringCheck = "";
     let onQueue: (() => Promise<void>) | undefined;
@@ -370,7 +383,9 @@ suite("External reply transports", () => {
       checkDaemonSocket: async () => false,
       createAppServerClient: () =>
         ({
-          connect: async () => {},
+          connect: async () => {
+            connections++;
+          },
           close() {},
           request: async (method: string) => {
             if (method === "thread/turns/list") {
@@ -485,10 +500,18 @@ suite("External reply transports", () => {
       assert.strictEqual(blocked.externalReplyToken, undefined);
       assert.strictEqual(blocked.capabilities.sendMessage, false);
       assert.match(blocked.externalReplyBlockedReason ?? "", /confirm.*idle/i);
-      await fs.appendFile(
-        file,
-        event("task_started", "new") + event("task_complete", "new"),
+      await fs.appendFile(file, event("task_started", "new"));
+      await fs.utimes(file, 1, 1);
+      const beforeProbe = connections;
+      const quiet = await detail();
+      assert.strictEqual(connections, beforeProbe);
+      assert.strictEqual(quiet.externalReplyToken, undefined);
+      assert.strictEqual(quiet.capabilities.sendMessage, false);
+      assert.match(
+        quiet.externalReplyBlockedReason ?? "",
+        /check again automatically/i,
       );
+      await fs.appendFile(file, event("task_complete", "new"));
       turn.id = "new";
       const token = (await detail()).externalReplyToken;
       assert.ok(token);
@@ -729,7 +752,7 @@ suite("External reply transports", () => {
       });
       await fs.writeFile(file, done + "\n" + extra + "\n");
       assert.equal(
-        await latestCompletedTurn(file),
+        await probeRolloutCompletion(file),
         size === 96 ? "finished" : undefined,
       );
     }

@@ -493,6 +493,25 @@ suite("CodexDriver Test Suite", () => {
       assert.strictEqual(normalizer.meta.title, "Legacy question");
     });
 
+    test("preserves legacy assistant code indentation without changing message IDs", () => {
+      const read = (text: string) => {
+        const n = new CodexRolloutNormalizer("legacy", "2026-12-18T01:00:00Z");
+        n.feedLine(
+          JSON.stringify({
+            type: "response_item",
+            payload: { type: "message", role: "assistant", content: text },
+          }),
+        );
+        const [event] = n.flushFallbackMessages();
+        assert.ok(event.type === "assistant_text");
+        return event;
+      };
+      const example = '    ::browser-complete{title="Checked the preview"}';
+      const message = read(example);
+      assert.strictEqual(message.text, example);
+      assert.strictEqual(message.id, read(example.trim()).id);
+    });
+
     test("preserves the order of legacy prompts, tool calls and replies across reads", () => {
       const n = new CodexRolloutNormalizer("legacy", new Date().toISOString());
       const batch = (timestamp: string) => {

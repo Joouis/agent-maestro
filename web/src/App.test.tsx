@@ -298,6 +298,77 @@ function hostHtml(build?: string) {
   );
 }
 
+it("checks the serving host on first connection and manual list refresh", async () => {
+  const hostPage = vi.fn(() => hostHtml("other"));
+  await renderLiveConversation({ hostPage });
+  const doctor = screen.getByRole("button", { name: /Environment Doctor/ });
+  expect(hostPage).toHaveBeenCalledOnce();
+  expect(doctor.getAttribute("aria-label")).toMatch(/update available/i);
+
+  hostPage.mockImplementation(() => hostHtml("ab123456"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh sessions" }));
+  await waitFor(() =>
+    expect(doctor.getAttribute("aria-label")).toBe("Environment Doctor"),
+  );
+  expect(hostPage).toHaveBeenCalledTimes(2);
+});
+
+it("retries a failed build check after five seconds and stops after one retry", async () => {
+  const hostPage = vi.fn(() => hostHtml("ab123456"));
+  const { global } = await renderLiveConversation({ hostPage });
+  const doctor = screen.getByRole("button", { name: /Environment Doctor/ });
+  vi.useFakeTimers();
+  hostPage
+    .mockClear()
+    .mockImplementationOnce(() => {
+      throw new TypeError("offline");
+    })
+    .mockImplementation(() => hostHtml("other"));
+  await act(async () => global.onopen?.());
+  await act(async () => vi.advanceTimersByTimeAsync(4999));
+  expect(hostPage).toHaveBeenCalledOnce();
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  expect(hostPage).toHaveBeenCalledTimes(2);
+  expect(doctor.getAttribute("aria-label")).toMatch(/update available/i);
+
+  hostPage
+    .mockClear()
+    .mockImplementation(() => new Response(null, { status: 503 }));
+  await act(async () => global.onopen?.());
+  await act(async () => vi.advanceTimersByTimeAsync(16_000));
+  expect(hostPage).toHaveBeenCalledTimes(2);
+  expect(doctor.getAttribute("aria-label")).toMatch(/update available/i);
+});
+
+it("cancels pending build retries on refresh, backgrounding and unmount", async () => {
+  const hostPage = vi.fn(() => hostHtml("ab123456"));
+  const { global } = await renderLiveConversation({ hostPage });
+  vi.useFakeTimers();
+  const unavailable = () => new Response(null, { status: 503 });
+  hostPage.mockClear().mockImplementationOnce(unavailable);
+  await act(async () => global.onopen?.());
+  await act(async () => global.onopen?.());
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(hostPage).toHaveBeenCalledTimes(2);
+
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  hostPage.mockImplementationOnce(unavailable);
+  await act(async () => global.onopen?.());
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(hostPage).toHaveBeenCalledTimes(3);
+
+  visibility.mockReturnValue("visible");
+  hostPage.mockImplementationOnce(unavailable);
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  cleanup();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(hostPage).toHaveBeenCalledTimes(4);
+});
+
 it("checks the serving host on Doctor open, resume and global reconnect without reloading", async () => {
   const hostPage = vi.fn(() => hostHtml("ab123456"));
   const { global } = await renderLiveConversation({ peer: true, hostPage });
@@ -305,6 +376,7 @@ it("checks the serving host on Doctor open, resume and global reconnect without 
     .spyOn(window.location, "reload")
     .mockImplementation(() => {});
   const trigger = screen.getByRole("button", { name: "Environment Doctor" });
+  hostPage.mockClear();
   fireEvent.click(trigger);
   await waitFor(() => expect(hostPage).toHaveBeenCalledOnce());
   expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
@@ -334,6 +406,7 @@ it("checks the serving host on Doctor open, resume and global reconnect without 
 it("keeps a verified update through a failed recheck until the host matches", async () => {
   const hostPage = vi
     .fn<() => Promise<Response>>()
+    .mockResolvedValueOnce(hostHtml("ab123456"))
     .mockResolvedValueOnce(hostHtml("other"))
     .mockRejectedValueOnce(new Error("offline"))
     .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
@@ -377,6 +450,7 @@ it("ignores an offline host, login HTML and superseded checks", async () => {
   });
   const hostPage = vi
     .fn<() => Promise<Response>>()
+    .mockResolvedValueOnce(hostHtml("ab123456"))
     .mockReturnValueOnce(delayed)
     .mockResolvedValueOnce(hostHtml("ab123456"))
     .mockResolvedValueOnce(
@@ -389,6 +463,7 @@ it("ignores an offline host, login HTML and superseded checks", async () => {
     hostVersion: "9.9.9",
     hostPage,
   });
+  hostPage.mockClear();
   fireEvent.click(screen.getByRole("button", { name: /Environment Doctor/ }));
   await waitFor(() => expect(hostPage).toHaveBeenCalledOnce());
   await act(async () => global.onopen?.());

@@ -889,10 +889,8 @@ export function App() {
           refreshIdentity((n) => n + 1);
           setGlobalConn("connected");
           reloadPins((n) => n + 1);
-          if (hasConnectedOnce || liveRetryNonce > 0) {
-            void loadInitialData();
-            void checkForUpdate();
-          }
+          if (hasConnectedOnce || liveRetryNonce > 0) void loadInitialData();
+          void checkForUpdate();
           hasConnectedOnce = true;
         }
       };
@@ -3456,6 +3454,7 @@ export function App() {
             onRefresh={() => {
               reloadPins((n) => n + 1);
               void loadInitialData();
+              void checkForUpdate();
             }}
             onLogout={() => {
               void handleLogout();

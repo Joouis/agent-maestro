@@ -66,6 +66,46 @@ function userBlocks(blocks: TranscriptBlock[]) {
 }
 
 describe("buildTranscriptBlocks", () => {
+  it("omits Codex browser completion metadata from replies and work logs only", () => {
+    const marker = '::browser-complete{title="Checked the preview"}';
+    const ts = localIso(2026, 12, 18, 4, 10);
+    const events: UnifiedEvent[] = [
+      { seq: 1, ts, id: "user", type: "user_message", text: marker },
+      {
+        seq: 2,
+        ts,
+        id: "meta",
+        type: "assistant_text",
+        phase: "commentary",
+        text: marker,
+      },
+      {
+        seq: 3,
+        ts,
+        id: "reply",
+        type: "assistant_text",
+        phase: "final",
+        text: marker + "\r\n\r\nAll done.",
+      },
+    ];
+    expect(buildTranscriptBlocks(events, false, "codex")).toMatchObject([
+      { kind: "user_message", text: marker },
+      { kind: "assistant_final", text: "All done." },
+    ]);
+    expect(buildTranscriptBlocks(events, false, "claude").at(-1)).toMatchObject(
+      { text: marker + "\r\n\r\nAll done." },
+    );
+    for (const example of ["~~~text\n" + marker + "\n~~~", "    " + marker]) {
+      expect(
+        buildTranscriptBlocks(
+          [{ seq: 1, ts, id: "code", type: "assistant_text", text: example }],
+          false,
+          "codex",
+        )[0],
+      ).toMatchObject({ text: example });
+    }
+  });
+
   it("shows a time divider on the first user message even after leading non-user events", () => {
     const events: UnifiedEvent[] = [
       {

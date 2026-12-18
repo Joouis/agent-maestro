@@ -70,6 +70,8 @@ New Chat and replies share a [keyboard handler](../../web/src/utils/messageInput
 
 ## Reading and navigating
 
+Podium omits the leading Codex browser-completion marker when displaying and copying assistant messages. The original transcript, user text and code examples stay intact.
+
 ### Local file previews
 
 Select an explicit Markdown link or image in an agent reply to open the current file. The browser keeps the conversation mounted and preserves its draft. On phones Back steps through linked documents before returning to the conversation. **Raw** displays Markdown or HTML source. Line references such as `src/app.ts:42` or `#L42-L50` open the source at that line. Jumps to source lines or Markdown headings scroll only the preview body, keeping both headers and your place in the conversation fixed. Opening a link again reads the current file.

@@ -92,7 +92,9 @@ The SVG favicon keeps a dark wand in both browser color schemes. The in-page log
 
 [Environment Doctor](../../web/src/components/DoctorModal.tsx) is available in the initial bundle. It shows the loaded web build. The refresh icon reruns diagnostics for the selected machine. Switching machines never changes which host serves the page.
 
-On return to the foreground, global stream reconnection or opening Doctor, Podium checks the primary host's entry page without using the browser cache. Compare build IDs for equality so a rebuild at the same version or a rollback can trigger an update. A marked page can recognize an older production shell by its Podium entry script and missing build ID. Otherwise fall back to the primary AM version. A failed check preserves the last verified result.
+Podium checks the primary host's entry page without using the browser cache when the global stream opens or reconnects, the page returns to the foreground, the user refreshes the session list (including pull-to-refresh), or Doctor opens. Compare build IDs for equality so a rebuild at the same version or a rollback can trigger an update. A marked page can recognize an older production shell by its Podium entry script and missing build ID. Otherwise fall back to the primary AM version.
+
+A failed or inconclusive check preserves the last verified result and retries once after five seconds. A new check, hiding the page, signing out or closing the page cancels a pending retry. Checks never reload the page automatically.
 
 A mismatch adds a blue arrow to the Doctor entry and shows **Update** in the footer. Only an explicit click reloads the current URL. Podium asks for confirmation when there is unsaved work or a pending interaction in the open conversation. Reinstalling the PWA is unnecessary for an ordinary page update.
 
