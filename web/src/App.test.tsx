@@ -439,7 +439,9 @@ it("retires the old transcript on primary replacement even with the same session
 });
 
 async function startPendingChat(missingIdentity: boolean) {
-  const { row, replace } = await renderLiveConversation({ missingIdentity });
+  const { row, replace, emit, currentGlobal } = await renderLiveConversation({
+    missingIdentity,
+  });
   const created = {
     session: {
       ...row,
@@ -467,8 +469,33 @@ async function startPendingChat(missingIdentity: boolean) {
   await waitFor(() => expect(send).toHaveProperty("disabled", false));
   fireEvent.click(send);
   expect(create).toHaveBeenCalledTimes(1);
-  return { create, send, replace, finish };
+  return { create, send, replace, finish, emit, currentGlobal };
 }
+
+it.each([true, false])(
+  "only restores a removed New Chat before its prompt reaches history (recorded: %s)",
+  async (recorded) => {
+    const { finish, emit, currentGlobal, create } =
+      await startPendingChat(false);
+    await act(async () => finish());
+    expect(screen.getByTestId("optimistic-user-bubble")).toBeTruthy();
+    act(() => {
+      if (recorded)
+        emit({ type: "user_message", id: "echo", text: "old prompt" });
+      currentGlobal().send("session_removed", {
+        type: "session_removed",
+        sessionId: "codex:late",
+      });
+    });
+    if (recorded) expect(screen.queryByLabelText("Initial prompt")).toBeNull();
+    else
+      expect(await screen.findByLabelText("Initial prompt")).toHaveProperty(
+        "value",
+        "old prompt",
+      );
+    expect(create).toHaveBeenCalledOnce();
+  },
+);
 
 it("adds a late New Chat success without navigating away from the session list", async () => {
   const { finish } = await startPendingChat(false);
@@ -670,6 +697,108 @@ it("retains the selected transcript when a bounded refresh omits it and detail l
   await act(async () => replace("first"));
   expect(screen.queryByText("Active transcript")).toBeNull();
   expect(location.search).not.toContain("session=");
+});
+
+it("reveals the opening history and steps together, then streams live messages immediately", async () => {
+  const { stream, emit } = await renderLiveConversation({ mode: "replaying" });
+  act(() => emit({ type: "user_message", id: "old", text: "Earlier prompt" }));
+  act(() =>
+    emit({
+      type: "tool_call",
+      kind: "command",
+      name: "Shell",
+      callId: "a",
+      status: "running",
+    }),
+  );
+  expect(screen.queryByText("Earlier prompt")).toBeNull();
+  expect(screen.getByText("Loading transcript...")).toBeTruthy();
+  expect(document.querySelector("[data-reading-group]")).toBeNull();
+  act(() => emit({ type: "tool_result", callId: "a", output: "ok" }));
+  act(() => stream.send("replay_complete", {}));
+  expect(screen.getByText("Earlier prompt")).toBeTruthy();
+  expect(document.querySelector("[data-reading-group]")).toBeTruthy();
+  expect(screen.queryByText("Loading transcript...")).toBeNull();
+  act(() => emit({ type: "user_message", id: "new", text: "Live message" }));
+  expect(screen.getByText("Live message")).toBeTruthy();
+});
+
+it("shows slow history in batches and drops unfinished records on a stream reset", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => view.emit({ type: "user_message", id: "a", text: "First batch" }));
+  expect(screen.queryByText("First batch")).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(1500));
+  expect(screen.getByText("First batch")).toBeTruthy();
+  act(() =>
+    view.emit({ type: "user_message", id: "b", text: "Retired batch" }),
+  );
+  act(() => view.stream.send("reset", {}));
+  act(() => {
+    view.currentStream().onopen?.();
+    view.currentStream().send("event", {
+      type: "user_message",
+      id: "c",
+      seq: 1,
+      text: "Replacement",
+      ts: view.row.updatedAt,
+    });
+    view.currentStream().send("replay_complete", {});
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(1600));
+  expect(screen.queryByText("First batch")).toBeNull();
+  expect(screen.queryByText("Retired batch")).toBeNull();
+  expect(screen.getByText("Replacement")).toBeTruthy();
+});
+
+it("discards the previous session's opening batch when navigating away", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() =>
+    view.emit({ type: "user_message", id: "stale", text: "Stale prompt" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Back to sessions" }));
+  expect(view.stream.close).toHaveBeenCalledOnce();
+  fireEvent.click(document.querySelector('[data-session-row="codex:one"]')!);
+  const reopened = view.currentStream();
+  expect(reopened).not.toBe(view.stream);
+  expect(reopened.url).toContain("afterSeq=0");
+  act(() => {
+    reopened.onopen?.();
+    view.stream.send("replay_complete", {});
+    view.emit({ type: "user_message", id: "fresh", text: "Fresh prompt" });
+    reopened.send("replay_complete", {});
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(1600));
+  expect(screen.queryByText("Stale prompt")).toBeNull();
+  expect(screen.getByText("Fresh prompt")).toBeTruthy();
+});
+
+it("keeps a partial replay through a disconnect and resumes from its cursor", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() =>
+    view.emit({ type: "user_message", id: "a", text: "Before disconnect" }),
+  );
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  expect(resumed.url).toContain("afterSeq=1");
+  expect(screen.getByText("Before disconnect")).toBeTruthy();
+  act(() => {
+    resumed.onopen?.();
+    resumed.send("event", {
+      type: "user_message",
+      id: "a",
+      seq: 1,
+      text: "Before disconnect",
+      ts: view.row.updatedAt,
+    });
+    view.emit({ type: "user_message", id: "b", text: "After reconnect" });
+    resumed.send("replay_complete", {});
+  });
+  expect(screen.getAllByText("Before disconnect")).toHaveLength(1);
+  expect(screen.getByText("After reconnect")).toBeTruthy();
 });
 
 it("allows drafting but waits for replay before sending the same text as an old Codex message", async () => {
@@ -1271,6 +1400,26 @@ it("rescans the list after the replacement global stream opens", async () => {
   expect(screen.getByText("Created during reconnect")).toBeTruthy();
 });
 
+it("gives a replacement replay the full startup deadline after clearing a partial cursor", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() =>
+    view.emit({
+      type: "user_message",
+      id: "old",
+      text: "History before reset",
+    }),
+  );
+  await act(async () => vi.advanceTimersByTimeAsync(14_900));
+  act(() => view.stream.send("reset", {}));
+  const replacement = view.currentStream();
+  expect(replacement.url).toContain("afterSeq=0");
+  await act(async () => vi.advanceTimersByTimeAsync(14_999));
+  expect(replacement.close).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  expect(replacement.close).toHaveBeenCalledOnce();
+});
+
 it("reconnects a stalled opening once from the last event, then offers a manual retry", async () => {
   const view = await renderLiveConversation({ mode: "replaying" });
   const post = vi.spyOn(api, "sendSessionMessage");
@@ -1284,7 +1433,12 @@ it("reconnects a stalled opening once from the last event, then offers a manual 
   act(() =>
     view.emit({ type: "assistant_text", id: "b", text: "More history" }),
   );
-  await act(async () => vi.advanceTimersByTimeAsync(14_999));
+  // The second event extends the original deadline before its batch is visible.
+  await act(async () => vi.advanceTimersByTimeAsync(1_000));
+  expect(screen.queryByText(/More history/)).toBeNull();
+  expect(view.stream.close).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(13_999));
+  expect(screen.getByText(/More history/)).toBeTruthy();
   expect(view.stream.close).not.toHaveBeenCalled();
   await act(async () => vi.advanceTimersByTimeAsync(1));
   expect(view.stream.close).toHaveBeenCalledOnce();

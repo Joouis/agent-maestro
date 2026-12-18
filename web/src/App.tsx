@@ -337,6 +337,7 @@ export function App() {
 
   const highestSeqRef = useRef(0);
   const initialReplayComplete = useRef(false);
+  const startupProgress = useRef<(() => void) | null>(null);
   const latestTurnId = useRef<string | undefined>(undefined);
   const awaitingTurnPrompt = useRef(false);
   const prevStreamSessionIdRef = useRef<string | null>(null);
@@ -1374,6 +1375,19 @@ export function App() {
     setPeerStreamError(null);
     setSessionConn("reconnecting");
 
+    // Opening history arrives as individual SSE frames. Render it together so
+    // incomplete steps don't repeatedly expand, collapse and move the viewport.
+    let batch: UnifiedEvent[] = [];
+    let batchTimer: number | undefined;
+    const flush = () => {
+      window.clearTimeout(batchTimer);
+      if (!batch.length) return;
+      const incoming = batch;
+      batch = [];
+      setEvents((prev) => prev.concat(incoming));
+      setEventsLoading(false);
+    };
+
     const openStream = (afterSeq: number) => {
       if (closed) {
         return;
@@ -1434,6 +1448,7 @@ export function App() {
         try {
           const payload = JSON.parse(raw.data) as PeerStreamErrorEvent;
           handledPeerError = true;
+          flush();
           source?.close();
           source = null;
 
@@ -1490,6 +1505,7 @@ export function App() {
 
       source.addEventListener("replay_complete", () => {
         if (!closed) {
+          flush();
           replayComplete = true;
           initialReplayComplete.current = true;
           // Replace even the first snapshot. Cards can resolve before subscribe.
@@ -1511,24 +1527,33 @@ export function App() {
             return;
           }
           highestSeqRef.current = ev.seq;
-          setEventsLoading(false);
-          setEvents((prev) => [...prev, ev]);
+          startupProgress.current?.();
+          if (initialReplayComplete.current) {
+            setEvents((prev) => [...prev, ev]);
+          } else {
+            batch.push(ev);
+            // A slow peer must still make visible progress before replay_complete.
+            if (batch.length === 1) batchTimer = window.setTimeout(flush, 1500);
+          }
           // Keep delayed events in history, but don't let a previous turn's
           // completion settle the current work log or create an unread result.
           if (ev.type === "turn_status" && ev.status === "running") {
             latestTurnId.current = ev.turnId;
             awaitingTurnPrompt.current = true;
           } else if (ev.type === "user_message") {
+            if (
+              optimisticUserMessageRef.current?.sessionId === selectedSessionId
+            ) {
+              // A removal may arrive before React paints the recorded prompt.
+              optimisticUserMessageRef.current = null;
+              setOptimisticUserMessage(null);
+              flush();
+            }
             if (ev.turnId || !awaitingTurnPrompt.current)
               latestTurnId.current = ev.turnId;
             awaitingTurnPrompt.current = false;
           } else if (ev.type === "tool_call" && !latestTurnId.current) {
             latestTurnId.current = ev.turnId;
-          }
-          if (ev.type === "user_message") {
-            setOptimisticUserMessage((prev) =>
-              prev && prev.sessionId === selectedSessionId ? null : prev,
-            );
           }
           // A positive cursor can resume a partial first replay, still containing old turns.
           if (ev.type === "turn_status" && initialReplayComplete.current) {
@@ -1594,8 +1619,11 @@ export function App() {
         // A reset starts a new sequence space. Subscribe again from the latest
         // window instead of merging a full JSON snapshot with the retired stream.
         closed = true;
+        window.clearTimeout(batchTimer);
+        batch = [];
         source?.close();
         drafts.resetPreview(selectedSessionId);
+        if (highestSeqRef.current > 0) startupProgress.current?.();
         highestSeqRef.current = 0;
         setTranscriptReplay({ id: selectedSessionId, complete: false });
         setEvents([]);
@@ -1608,6 +1636,7 @@ export function App() {
         if (closed || terminalPeerError || handledPeerError) {
           return;
         }
+        flush();
         if (selectedEndpointDegradedRef.current) {
           setSessionConn("offline");
           setEventsLoading(false);
@@ -1686,6 +1715,10 @@ export function App() {
     openStream(highestSeqRef.current);
 
     return () => {
+      // A same-session retry resumes after the last accepted sequence.
+      if (!closed && selectedSessionIdRef.current === selectedSessionId)
+        flush();
+      else window.clearTimeout(batchTimer);
       closed = true;
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
@@ -3233,7 +3266,7 @@ export function App() {
       ownerReady &&
       sessionConn === "connected" &&
       (replyReady || !!retryReply),
-    lastSeq: currentHistory ? (events.at(-1)?.seq ?? 0) : 0,
+    progress: startupProgress,
     refresh: refreshLiveSession,
   });
   const earlierTurns = useEarlierTurns(

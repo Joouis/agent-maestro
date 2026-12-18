@@ -8,13 +8,13 @@ export function useSessionStartup({
   sessionId,
   ready,
   paused,
-  lastSeq,
+  progress,
   refresh,
 }: {
   sessionId: string | null;
   ready: boolean;
   paused: boolean;
-  lastSeq: number;
+  progress: React.RefObject<(() => void) | null>;
   refresh: () => void;
 }) {
   const [phase, setPhase] = useState<StartupPhase | "ready">("opening");
@@ -28,7 +28,8 @@ export function useSessionStartup({
     }
     if (phase === "stalled") return;
 
-    const deadline = Date.now() + STARTUP_TIMEOUT_MS;
+    let deadline: number;
+    let timer: number;
     let fired = false;
     const expire = () => {
       if (fired || document.visibilityState === "hidden") return;
@@ -44,13 +45,20 @@ export function useSessionStartup({
     const resume = () => {
       if (Date.now() >= deadline) expire();
     };
-    const timer = window.setTimeout(expire, STARTUP_TIMEOUT_MS);
+    // Receipt advances the deadline even while a history batch is off screen.
+    progress.current = () => {
+      window.clearTimeout(timer);
+      deadline = Date.now() + STARTUP_TIMEOUT_MS;
+      timer = window.setTimeout(expire, STARTUP_TIMEOUT_MS);
+    };
+    progress.current();
     document.addEventListener("visibilitychange", resume);
     return () => {
+      progress.current = null;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", resume);
     };
-  }, [sessionId, phase, ready, paused, lastSeq, refresh]);
+  }, [sessionId, phase, ready, paused, progress, refresh]);
 
   return {
     complete: phase === "ready",

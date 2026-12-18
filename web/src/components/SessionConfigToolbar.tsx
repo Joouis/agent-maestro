@@ -388,10 +388,10 @@ export function ConfigMenu({
     );
   }
 
-  const triggerClass =
+  const triggerColor =
     dangerous && !busyAny
-      ? "inline-flex h-8 max-w-[min(175px,100%)] items-center gap-1 rounded-full bg-amber-500/[0.07] px-2 text-[11.5px] font-medium text-amber-700 transition-colors outline-none hover:bg-amber-500/14 hover:text-amber-800 aria-expanded:bg-amber-500/14 dark:bg-amber-500/[0.09] dark:text-amber-300 dark:hover:bg-amber-500/20 dark:hover:text-amber-200 dark:aria-expanded:bg-amber-500/20"
-      : "inline-flex h-8 max-w-[min(175px,100%)] items-center gap-1 rounded-full px-2 text-[11.5px] font-medium text-slate-500 transition-colors outline-none hover:bg-slate-200/70 hover:text-slate-800 aria-expanded:bg-slate-200/70 aria-expanded:text-slate-800 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 dark:aria-expanded:bg-slate-800/80 dark:aria-expanded:text-slate-100";
+      ? "text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200"
+      : "text-slate-500 hover:text-slate-800 aria-expanded:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 dark:aria-expanded:text-slate-100";
 
   const alignClass = align === "right" ? "right-0" : "left-0";
 
@@ -409,7 +409,7 @@ export function ConfigMenu({
         disabled={busyAny}
         onClick={() => onOpenChange(!open)}
         onKeyDown={handleTriggerKeyDown}
-        className={`${triggerClass} @max-[340px]:px-1`}
+        className={`inline-flex h-8 max-w-[min(175px,100%)] items-center gap-1 rounded-full px-2 text-[11.5px] font-medium transition-colors outline-none hover:bg-slate-200/70 aria-expanded:bg-slate-200/70 disabled:cursor-not-allowed disabled:opacity-60 @max-[340px]:px-1 dark:hover:bg-slate-800/80 dark:aria-expanded:bg-slate-800/80 ${triggerColor}`}
       >
         <span
           className={

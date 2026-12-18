@@ -355,7 +355,7 @@ export function TranscriptPane({
 
   // Track floating composer/interaction dock height so scroll clearance and
   // the centered scroll-to-latest button sit cleanly right above the composer.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dock = bottomDockRef.current;
     if (!dock) {
       return;
@@ -996,7 +996,25 @@ export function TranscriptPane({
             )}
 
             {loading && emptyTranscript ? (
-              <div className="py-16">{startupStatus}</div>
+              timedOut || startup === "retrying" ? (
+                <div className="py-16">{startupStatus}</div>
+              ) : (
+                <div
+                  role="status"
+                  className="py-2 motion-safe:transition-opacity motion-safe:delay-100 motion-safe:starting:opacity-0"
+                >
+                  <span className="sr-only">Loading transcript...</span>
+                  <div
+                    aria-hidden="true"
+                    className="space-y-3 motion-safe:animate-pulse"
+                  >
+                    <div className="mb-6 ml-auto h-9 w-2/5 rounded-2xl bg-indigo-100 dark:bg-indigo-950" />
+                    <div className="h-7 w-44 max-w-full rounded-xl bg-slate-200/70 dark:bg-slate-800" />
+                    <div className="h-3 w-5/6 rounded-full bg-slate-200/70 dark:bg-slate-800" />
+                    <div className="h-3 w-2/3 rounded-full bg-slate-200/70 dark:bg-slate-800" />
+                  </div>
+                </div>
+              )
             ) : emptyTranscript ? (
               <div
                 data-testid={

@@ -45,7 +45,7 @@ export function ComposerBox({
           }}
           className="group/action -my-1.5 -mr-1 ml-auto inline-flex size-11 shrink-0 items-center justify-center rounded-full text-white transition disabled:cursor-not-allowed disabled:opacity-35 disabled:aria-busy:opacity-70"
         >
-          <span className="inline-flex size-[30px] items-center justify-center rounded-full bg-indigo-600 transition-colors group-enabled/action:group-hover/action:bg-indigo-700 dark:group-enabled/action:group-hover/action:bg-indigo-500">
+          <span className="inline-flex size-7 items-center justify-center rounded-full bg-indigo-600 transition-colors group-enabled/action:group-hover/action:bg-indigo-700 dark:group-enabled/action:group-hover/action:bg-indigo-500">
             {action.busy ? (
               <Loader2 className="size-4 animate-spin motion-reduce:animate-none" />
             ) : (

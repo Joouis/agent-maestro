@@ -23,7 +23,14 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import {
   AGENT_DISPLAY,
@@ -137,6 +144,137 @@ function shortWorkspace(cwd: string): string {
     : cleaned;
 }
 
+const PULL_THRESHOLD = 72;
+
+function SessionList({
+  children,
+  loading,
+  onRefresh,
+}: {
+  children: ReactNode;
+  loading: boolean;
+  onRefresh: () => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const [pull, setPull] = useState<number | "released">(0);
+  const refresh = useEffectEvent(onRefresh);
+  useEffect(() => {
+    const el = list.current!;
+    if (loading) return;
+    setPull(0);
+    let start: Touch | undefined;
+    let distance = 0;
+    const cancel = () => {
+      el.removeEventListener("touchmove", move);
+      start = undefined;
+      distance = 0;
+      setPull(0);
+    };
+    const move = (event: TouchEvent) => {
+      if (
+        !start ||
+        !event.cancelable ||
+        event.touches.length !== 1 ||
+        el.scrollTop > 0
+      )
+        return cancel();
+      const touch = event.touches[0];
+      const dy = touch.clientY - start.clientY;
+      const dx = Math.abs(touch.clientX - start.clientX);
+      if (!distance && Math.max(Math.abs(dy), dx) < 6) return;
+      if (dy <= dx) return cancel();
+      event.preventDefault();
+      distance = dy;
+      setPull(dy);
+    };
+    const begin = (event: TouchEvent) => {
+      if (
+        event.touches.length !== 1 ||
+        el.scrollTop > 0 ||
+        !window.matchMedia("(width < 48rem)").matches ||
+        (event.target instanceof Element &&
+          event.target.closest("input,textarea,select,[contenteditable]"))
+      )
+        return cancel();
+      start = event.touches[0];
+      // Only intercept a potential pull at the top. Ordinary list scrolling stays native.
+      el.addEventListener("touchmove", move, { passive: false });
+    };
+    const end = (event: TouchEvent) => {
+      const release = event.changedTouches[0];
+      const trigger =
+        start &&
+        release &&
+        distance >= PULL_THRESHOLD &&
+        release.clientY - start.clientY >= PULL_THRESHOLD &&
+        el.scrollTop <= 0;
+      cancel();
+      if (trigger) {
+        setPull("released");
+        refresh();
+      }
+    };
+    el.addEventListener("touchstart", begin, { passive: true });
+    el.addEventListener("touchend", end);
+    el.addEventListener("touchcancel", cancel);
+    return () => {
+      el.removeEventListener("touchmove", move);
+      el.removeEventListener("touchstart", begin);
+      el.removeEventListener("touchend", end);
+      el.removeEventListener("touchcancel", cancel);
+    };
+  }, [loading]);
+
+  const refreshing = loading && pull === "released";
+  const distance = !loading && typeof pull === "number" ? pull : 0;
+  const armed = distance >= PULL_THRESHOLD;
+  // Follow the finger at first, then taper off without a hard stop at the threshold.
+  const offset = refreshing ? 36 : 112 * (1 - Math.exp(-distance / 140));
+  const settle = distance
+    ? ""
+    : "motion-safe:transition-transform motion-safe:duration-300 motion-safe:ease-out";
+  return (
+    <div className="relative min-h-0 flex-1 overflow-hidden">
+      <div
+        ref={list}
+        role="region"
+        aria-label="Session list"
+        className={`h-full overflow-x-hidden overflow-y-auto p-2 max-md:overscroll-y-none ${settle}`}
+        style={{ transform: `translateY(${offset}px)` }}
+      >
+        {children}
+      </div>
+      <div
+        role="status"
+        className={`pointer-events-none absolute inset-x-0 top-0 flex -translate-y-1/2 justify-center gap-1.5 md:hidden ${settle}`}
+        style={{ transform: `translateY(${offset / 2}px)` }}
+      >
+        <span className="sr-only">
+          {refreshing
+            ? "Refreshing sessions"
+            : armed
+              ? "Release to refresh"
+              : distance
+                ? "Pull to refresh"
+                : ""}
+        </span>
+        {[0, 1, 2].map((i) => (
+          <span
+            key={i}
+            aria-hidden="true"
+            className={`size-1.5 rounded-full transition-colors ${armed || refreshing ? "bg-indigo-500 dark:bg-indigo-400" : "bg-slate-400 dark:bg-slate-500"} ${refreshing ? "motion-safe:animate-pulse" : ""}`}
+            style={{
+              opacity: refreshing ? 1 : Math.min(1, distance / PULL_THRESHOLD),
+              animationDuration: "800ms",
+              animationDelay: `${i * 120}ms`,
+            }}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function SessionSidebar({
   sessions: allSessions,
   draftIds,
@@ -188,6 +326,10 @@ export function SessionSidebar({
   const [view, setView] = useState<SessionView>("all");
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const [refresh, setRefresh] = useState(0);
+  const refreshSessions = () => {
+    setRefresh((v) => v + 1);
+    onRefresh();
+  };
   const [query, setQuery] = useState("");
   const [showProgrammatic, setShowProgrammatic] = useState(false);
   const hasProgrammatic =
@@ -763,7 +905,9 @@ export function SessionSidebar({
                 onClick={() => pins.toggle(session)}
                 className={`absolute right-0.5 top-0.5 grid size-8 place-items-center rounded-lg hover:bg-indigo-100 focus-visible:opacity-100 disabled:opacity-50 dark:hover:bg-indigo-950 ${isPinned ? "text-indigo-600 dark:text-indigo-300" : "text-slate-400 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}
               >
-                <Pin className={`size-3.5 ${isPinned ? "fill-current" : ""}`} />
+                <Pin
+                  className={`size-3.5 rotate-35 ${isPinned ? "fill-current" : ""}`}
+                />
               </button>
             )}
             {canRename && (
@@ -980,16 +1124,13 @@ export function SessionSidebar({
           <button
             type="button"
             data-modal-focus-fallback=""
-            onClick={() => {
-              setRefresh((v) => v + 1);
-              onRefresh();
-            }}
+            onClick={refreshSessions}
             title="Refresh sessions"
             aria-label="Refresh sessions"
             className="shrink-0 rounded-lg border border-slate-200 bg-slate-50/80 p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+              className={`h-3.5 w-3.5 ${loading ? "motion-safe:animate-spin" : ""}`}
             />
           </button>
         </div>
@@ -1104,7 +1245,7 @@ export function SessionSidebar({
         )}
       </div>
 
-      <div className="flex-1 overflow-x-hidden overflow-y-auto p-2">
+      <SessionList loading={loading} onRefresh={refreshSessions}>
         {degradedEndpoints.length > 0 && (
           <div
             role="status"
@@ -1291,7 +1432,7 @@ export function SessionSidebar({
                 ) : group.label ? (
                   <h2 className="flex items-center gap-2 px-3 pt-2 pb-1 text-[11px] font-semibold tracking-wide text-slate-500 dark:text-slate-400">
                     {group.key === "pinned" ? (
-                      <Pin className="size-3 text-indigo-500" />
+                      <Pin className="size-3 rotate-35 text-indigo-500" />
                     ) : (
                       <span
                         className={`size-2 rounded-full ${group.key === "waiting" ? "bg-amber-500" : group.key === "running" ? "bg-emerald-500" : "bg-indigo-500"}`}
@@ -1308,7 +1449,7 @@ export function SessionSidebar({
             );
           })
         )}
-      </div>
+      </SessionList>
 
       {recent.length > 0 && (
         <nav

@@ -169,6 +169,7 @@ Switch views without resetting search, machine or agent filters. Counts cover lo
 
 - **Filters.** Podium hides SDK and Exec sessions by default. Use **Show SDK & Exec** to include them across all four agents, views, pins and recent visits in this tab. Automated runs recorded as CLI stay visible. Codex subagents stay out of the list regardless of this switch.
 - **Pins and recent visits.** Copy `~/.agent-maestro/podium.json` to move pins to a new host. **Recently visited** keeps three shortcuts in this tab.
+- **Refresh.** On a phone, pull down from the top of the sessions list and release to refresh it. The refresh button works on all screens. Both keep your filters and drafts.
 - **Selection.** A list refresh keeps the open conversation visible until its removal is confirmed. Forks and independent sessions with the same title stay separate. On a phone, the back gesture or header arrow returns to the list in one step.
 - **Rename.** Edit a supported Codex, Claude Code or Copilot CLI session title in the sidebar or header. This updates the agent's native metadata.
 
@@ -176,7 +177,7 @@ Switch views without resetting search, machine or agent filters. Counts cover lo
 
 Choose **New chat** in the sidebar. If you have enabled peers, select a machine first. Then choose an agent and workspace. The AM host serving Podium remembers the last model and reasoning effort you chose for each agent in `~/.agent-maestro/podium.json`, alongside pinned sessions. New chats reuse compatible choices across browsers, ports and paired machines. With no saved choice, the agent supplies its default. Changing the model or effort in an existing session also updates the preference once the change succeeds.
 
-New chats start with safe permissions. Choosing a **High risk** mode lets the agent act without approval prompts when you send. Podium shows an amber warning in the toolbar and does not remember that choice for the next chat.
+New chats start with safe permissions. Choosing a **High risk** mode lets the agent act without approval prompts when you send. Podium marks these modes with an amber icon and label in the toolbar and does not remember that choice for the next chat.
 
 With `agent-maestro.allowOutsideWorkspaceAccess` off by default, the folder picker stays within open VS Code workspaces. A new session can also use an exact eligible recent project directory. The setting restricts remote workspace changes through `POST /api/v1/workspace/updateWorkspaceFolders`. Claude Code needs the directory to be trusted in the active Claude profile (`.claude.json`) or open in a trusted VS Code workspace.
 
@@ -208,7 +209,7 @@ The receipt survives session switches in this tab. If the original client closes
 
 ### Review a conversation
 
-- **History.** Podium opens the latest five turns, including work in progress. Scroll up near the top or choose **Load earlier messages** for ten earlier turns. Update paired hosts to limit the initial transfer. **Turns** jumps to a prompt or steps through prompts.
+- **History.** Podium opens the latest five turns, including work in progress. Recent messages and steps appear together, or in batches on slower connections. Scroll up near the top or choose **Load earlier messages** for ten earlier turns. Update paired hosts to limit the initial transfer. **Turns** jumps to a prompt or steps through prompts.
 - **Reading position.** Scroll up to pause automatic following. **Scroll to latest** resumes it. Returning to a session in this tab restores the visible message and loads intervening turns, or follows the latest reply if you left at the bottom. Reloading clears saved positions.
 - **Steps.** An expanded log uses up to half the screen. Scroll inside it while the heading stays in place. At either end, keep scrolling to move through the conversation. Return to the bottom to follow new steps. The inner scrollbar is hidden and the conversation scrollbar appears briefly while scrolling.
 - **Files changed.** Expand the summary at the end of a turn to jump to recognized edits. Counts appear only for a single edit with reliable line statistics. File edits and fenced `diff` or `patch` blocks support **Diff / Raw**, collapsing large patches and copying.

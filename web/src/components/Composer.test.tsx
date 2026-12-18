@@ -124,6 +124,29 @@ describe("Composer", () => {
     );
   });
 
+  it("keeps owner checks inside an empty input and visible above an existing draft", () => {
+    const idle = makeSession();
+    const { rerenderWith } = renderComposer(idle, { ownerReady: false });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(input.placeholder).toBe("Checking the session…");
+    expect(
+      screen
+        .getByText(/Checking the session before sending/)
+        .classList.contains("sr-only"),
+    ).toBe(true);
+    rerenderWith(idle, { ownerReady: true });
+    expect(input.placeholder).toBe("Work with Claude");
+    fireEvent.change(input, { target: { value: "keep my draft" } });
+    rerenderWith(idle, { ownerReady: false });
+    expect(input.value).toBe("keep my draft");
+    expect(input.disabled).toBe(true);
+    expect(
+      screen
+        .getByText(/Checking the session before sending/)
+        .classList.contains("sr-only"),
+    ).toBe(false);
+  });
+
   it("keeps the placeholder blank until the session can accept a reply", () => {
     const idle = makeSession();
     const { rerenderWith } = renderComposer(idle);

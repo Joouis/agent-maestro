@@ -144,6 +144,104 @@ function renderSidebar(overrides: Partial<SidebarProps> = {}) {
 }
 
 describe("SessionSidebar", () => {
+  it.each([
+    { cancelable: false, releaseY: 110 },
+    { cancelable: true, releaseY: 85 },
+  ])(
+    "skips a native or withdrawn pull ($cancelable, $releaseY)",
+    ({ cancelable, releaseY }) => {
+      vi.spyOn(window, "matchMedia").mockReturnValue({
+        matches: true,
+      } as MediaQueryList);
+      const { props } = renderSidebar();
+      const list = screen.getByRole("region", { name: "Session list" });
+      const point = (clientY: number) => ({ clientX: 70, clientY });
+      fireEvent.touchStart(list, { touches: [point(20)] });
+      fireEvent.touchMove(list, { touches: [point(95)], cancelable });
+      fireEvent.touchEnd(list, {
+        touches: [],
+        changedTouches: [point(releaseY)],
+      });
+      expect(props.onRefresh).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refreshes once on release of a deliberate mobile pull at the top", () => {
+    const media = vi
+      .spyOn(window, "matchMedia")
+      .mockReturnValue({ matches: true } as MediaQueryList);
+    const { props, rerenderWith } = renderSidebar({
+      sessions: [makeSession({})],
+    });
+    const list = screen.getByRole("region", { name: "Session list" });
+    const at = (clientY: number, clientX = 70) => ({
+      touches: [{ clientX, clientY }],
+    });
+    const pull = (y = 110, x = 70) => {
+      fireEvent.touchStart(list, at(20));
+      fireEvent.touchMove(list, at(y, x));
+      fireEvent.touchEnd(list, {
+        touches: [],
+        changedTouches: at(y, x).touches,
+      });
+    };
+    list.scrollTop = 25;
+    pull();
+    list.scrollTop = 0;
+    pull(48);
+    pull(105, 220);
+    fireEvent.touchStart(list, at(20));
+    fireEvent.touchMove(list, at(116));
+    fireEvent.touchCancel(list);
+    fireEvent.touchStart(list, at(20));
+    fireEvent.touchMove(list, {
+      touches: [...at(103).touches, ...at(105).touches],
+    });
+    fireEvent.touchEnd(list, { touches: [] });
+    fireEvent.touchStart(list, at(20));
+    fireEvent.touchMove(list, at(114));
+    fireEvent.touchMove(list, at(38));
+    fireEvent.touchEnd(list, { touches: [] });
+    expect(props.onRefresh).not.toHaveBeenCalled();
+    list.scrollTop = -1;
+    fireEvent.touchStart(list, at(20));
+    const offset = () =>
+      Number.parseFloat(list.style.transform.slice("translateY(".length));
+    fireEvent.touchMove(list, at(56));
+    const first = offset();
+    expect(first).toBeGreaterThan(0);
+    expect(
+      screen.getByText("Pull to refresh").classList.contains("sr-only"),
+    ).toBe(true);
+    fireEvent.touchMove(list, at(92));
+    const second = offset();
+    expect(second).toBeGreaterThan(first);
+    expect(second - first).toBeLessThan(first);
+    fireEvent.touchMove(list, at(128));
+    expect(offset()).toBeGreaterThan(second);
+    expect(offset() - second).toBeLessThan(second - first);
+    const hint = screen.getByText("Release to refresh");
+    expect(hint.classList.contains("sr-only")).toBe(true);
+    expect(
+      hint.parentElement?.querySelectorAll('[aria-hidden="true"]'),
+    ).toHaveLength(3);
+    expect(props.onRefresh).not.toHaveBeenCalled();
+    fireEvent.touchEnd(list, { touches: [], changedTouches: at(128).touches });
+    expect(props.onRefresh).toHaveBeenCalledOnce();
+    rerenderWith({ loading: true });
+    expect(screen.getByText("Refreshing sessions")).toBeTruthy();
+    expect(offset()).toBeGreaterThan(0);
+    pull();
+    rerenderWith({ loading: false });
+    expect(screen.queryByText("Refreshing sessions")).toBeNull();
+    expect(offset()).toBe(0);
+    media.mockReturnValue({ matches: false } as MediaQueryList);
+    pull();
+    expect(props.onRefresh).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh sessions" }));
+    expect(props.onRefresh).toHaveBeenCalledTimes(2);
+  });
+
   it("distinguishes interrupted live updates from a failed machine connection", () => {
     const peer = {
       id: "peer",

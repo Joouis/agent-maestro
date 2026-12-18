@@ -206,6 +206,7 @@ describe("SessionConfigToolbar", () => {
 
     const modeBtn = screen.getByRole("button", { name: "Permission mode" });
     expect(modeBtn.className).toContain("text-amber-");
+    expect(modeBtn.className).not.toContain("bg-amber-");
     expect(modeBtn.textContent).toBe("Full Access");
     expect(modeBtn.title).toContain("elevated risk");
   });

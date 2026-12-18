@@ -299,6 +299,8 @@ export function Composer({
     }
   };
 
+  const waitingForTurnId = mode === "steer" && !session.activeTurnId;
+  const checkingInInput = state.showChecking && !draft && !waitingForTurnId;
   const replyNotice =
     lockNotice ??
     (input.lockHint && !revision.failure
@@ -362,8 +364,13 @@ export function Composer({
           </button>
         )}
         {state.showChecking && (
-          <p className="mb-2 text-xs text-slate-500" role="status">
-            {mode === "steer" && !session.activeTurnId
+          <p
+            className={
+              checkingInInput ? "sr-only" : "mb-2 text-xs text-slate-500"
+            }
+            role="status"
+          >
+            {waitingForTurnId
               ? "Waiting for the active turn ID before steering…"
               : "Checking the session before sending…"}
           </p>
@@ -546,7 +553,9 @@ export function Composer({
             }}
             enterKeyHint="enter"
             onKeyDown={(event) => submitOnEnter(event, submitMessage)}
-            placeholder={input.placeholder}
+            placeholder={
+              checkingInInput ? "Checking the session…" : input.placeholder
+            }
             title={input.lockHint}
             aria-label="Message input"
             aria-busy={input.checking || undefined}

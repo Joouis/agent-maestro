@@ -14,6 +14,8 @@ The [user guide](../../README.md#podium-remote-companion-ui) describes gestures 
 | Reply draft, submission and delivery warning        | This tab while the destination remains valid                                                       | Primary identity, session, verified destination and draft revision   |
 | New Chat                                            | [Draft pane](../../web/src/components/NewChatPane.tsx) until creation or dismissal                 | Target machine, agent, folder, configuration and request ID          |
 
+On narrow screens, pulling down from the top of the sessions list runs the same refresh as the toolbar button. The list follows the finger with increasing resistance. Three dots brighten at the release threshold and pulse while refreshing. Screen readers announce the gesture state. Preserve the current view, filters, pins and drafts.
+
 A list refresh can omit an open session. Keep the conversation and unsent text through a partial response, temporary disconnect or delayed detail request. Retire state on confirmed deletion, endpoint replacement, sign-out or a change of primary identity. A reload loses in-memory state. [Updating an installed app](notifications.md#updates-and-caching) explains the reload warning.
 
 ## Finding sessions
@@ -56,7 +58,9 @@ Local pins omit `nodeId`. A remote pin keeps the verified peer node ID and its o
 
 For an open Codex client, render a temporary dashed message on explicit Send. Record the last observed sequence. Match the real user message by session, later sequence and matching text even if it arrives before the receipt. Running status alone cannot replace it. A transcript reset discards the obsolete sequence-based preview while retaining pending delivery and failure recovery. Keep previews out of turn numbering, files, history and reading anchors.
 
-New Chat and replies give the text area the full width of the composer. The bottom row holds the model, effort and permission controls alongside a single round action button. The button keeps a 30px circle inside a 44px target through checking, submission and execution. When a running turn supports interruption and steering, an empty or whitespace-only draft shows Stop. Typing text switches the button to Steer. Clearing the draft or successfully submitting it restores Stop if the turn is still running. Only an idle reply-ready session shows **Work with** and the agent name. Progress and acceptance remain available to assistive technology with reduced motion enabled.
+New Chat and replies give the text area the full width of the composer. The bottom row holds the model, effort and permission controls alongside a single round action button. The button keeps a 28px circle inside a 44px target through checking, submission and execution. When a running turn supports interruption and steering, an empty or whitespace-only draft shows Stop. Typing text switches the button to Steer. Clearing the draft or successfully submitting it restores Stop if the turn is still running. When checking the session would add a line above an empty input, use the placeholder instead. Keep the explanation above a draft so typing cannot hide it. Only an idle reply-ready session shows **Work with** and the agent name. Progress and acceptance remain available to assistive technology with reduced motion enabled.
+
+Group the first history replay before rendering messages and steps. If it takes more than 1.5 seconds after the first event, show the history received so far in batches. Live events still appear immediately. Keep the current transcript visible during a reconnect.
 
 When opening a session, allow 15 seconds without transcript progress for the initial history and connection checks. Reconnect once from the last received sequence. If the second attempt stalls for 15 seconds, offer **Retry**. A healthy session does not restart just because a running agent is quiet.
 
