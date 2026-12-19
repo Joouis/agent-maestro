@@ -69,7 +69,11 @@ import {
   OpenAIResponsesRequestValidationError,
   prepareOpenAIResponsesTools,
 } from "../../utils/openaiResponsesWebSearch";
-import { payloadError, shrinkHistoryImages } from "../../utils/responseImages";
+import {
+  imageBudget,
+  payloadError,
+  shrinkHistoryImages,
+} from "../../utils/responseImages";
 import {
   WEB_SEARCH_PROVIDER_TIMEOUT_MS,
   WebSearchProvider,
@@ -357,7 +361,11 @@ export function registerOpenaiResponsesRoutes(
         convertResponsesInputToVSCode(input, instructions),
       );
       if (client.vendor === "copilot") {
-        await shrinkHistoryImages(vsCodeMessages, requestLifecycle.token);
+        await shrinkHistoryImages(
+          vsCodeMessages,
+          cancellationToken,
+          imageBudget(requestBody),
+        );
       }
       lmChatMessages = vsCodeMessages;
 
@@ -402,28 +410,60 @@ export function registerOpenaiResponsesRoutes(
         });
       }
 
+      const lifecycle = requestLifecycle;
+      async function* responseParts() {
+        for (let attempt = 0; ; attempt++) {
+          let started = false;
+          try {
+            const sent = await sendLanguageModelRequest({
+              client,
+              messages: vsCodeMessages,
+              options: lmRequestOptions,
+              copilotConfiguration,
+              lifecycle,
+              resolve: resolveChatModelClient,
+            });
+            client = sent.client;
+            for await (const part of interruptibleLanguageModelStream(
+              sent.response.stream,
+              lifecycle,
+            )) {
+              started = true;
+              yield part;
+            }
+            return;
+          } catch (error) {
+            // Never replay a partially streamed response or resend unchanged input.
+            if (
+              attempt > 0 ||
+              started ||
+              client.vendor !== "copilot" ||
+              !payloadError(error) ||
+              cancellationToken.isCancellationRequested ||
+              !(await shrinkHistoryImages(
+                vsCodeMessages,
+                cancellationToken,
+                0,
+                true,
+              ))
+            ) {
+              throw error;
+            }
+            logger.warn(
+              "Copilot returned HTTP 413 before output. Retrying once with smaller history images.",
+            );
+          }
+        }
+      }
       // 9. Handle non-streaming response
       if (!stream) {
-        const sent = await sendLanguageModelRequest({
-          client,
-          messages: vsCodeMessages,
-          options: lmRequestOptions,
-          copilotConfiguration,
-          lifecycle: requestLifecycle,
-          resolve: resolveChatModelClient,
-        });
-        const response = sent.response;
-        client = sent.client;
         let accumulatedText = "";
         const toolCalls: { callId: string; name: string; input: unknown }[] =
           [];
         const parts: ResponsesModelPart[] = [];
         let responseUsage: ResponseUsage | undefined;
 
-        for await (const chunk of interruptibleLanguageModelStream(
-          response.stream,
-          requestLifecycle,
-        )) {
+        for await (const chunk of responseParts()) {
           if (chunk instanceof vscode.LanguageModelTextPart) {
             accumulatedText += chunk.value;
             parts.push(chunk);
@@ -549,16 +589,6 @@ export function registerOpenaiResponsesRoutes(
             writeSSE,
             sequenceNumberRef,
             async (writeSSE) => {
-              const sent = await sendLanguageModelRequest({
-                client,
-                messages: vsCodeMessages,
-                options: lmRequestOptions,
-                copilotConfiguration,
-                lifecycle: requestLifecycle!,
-                resolve: resolveChatModelClient,
-              });
-              const response = sent.response;
-              client = sent.client;
               // Process stream
               const output: OutputItem[] = [];
               const reasoning = new ReasoningItems("provider");
@@ -614,10 +644,7 @@ export function registerOpenaiResponsesRoutes(
                 accumulatedText = "";
               };
 
-              for await (const chunk of interruptibleLanguageModelStream(
-                response.stream,
-                requestLifecycle!,
-              )) {
+              for await (const chunk of responseParts()) {
                 if (chunk instanceof vscode.LanguageModelTextPart) {
                   if (!chunk.value) {
                     continue;

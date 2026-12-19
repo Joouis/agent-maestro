@@ -1,3 +1,5 @@
+import { imageSize } from "image-size";
+import { decode, encode } from "jpeg-js";
 import { setImmediate } from "node:timers/promises";
 import { PNG } from "pngjs";
 import * as vscode from "vscode";
@@ -24,32 +26,80 @@ export function payloadError(error: unknown) {
   };
 }
 
-function thumbnail(bytes: Uint8Array): Buffer | undefined {
+const encoded = (length: number) => 4 * Math.ceil(length / 3);
+const MiB = 1024 * 1024;
+
+// Account for history, tool arguments/results, instructions and tool schemas once.
+export function imageBudget(request: unknown): number {
+  const text = JSON.stringify(request, (key, value) =>
+    key === "image_url" &&
+    typeof value === "string" &&
+    value.startsWith("data:image/")
+      ? ""
+      : value,
+  );
+  return Math.max(0, Math.min(16 * MiB, 20 * MiB - Buffer.byteLength(text)));
+}
+
+function projectedBytes(data: Uint8Array): number {
+  const original = encoded(data.byteLength);
+  if (data[0] !== 0xff || data[1] !== 0xd8) {
+    return original;
+  }
+  try {
+    const { width, height } = imageSize(data);
+    // VS Code converts large JPEGs to PNG. Reserve RGB bytes at its resized dimensions.
+    if (width > 768 && height > 768) {
+      const scale = Math.min(
+        768 / Math.min(width, height),
+        2048 / Math.max(width, height),
+      );
+      return Math.max(
+        original,
+        encoded(Math.ceil(width * scale) * Math.ceil(height * scale) * 3),
+      );
+    }
+  } catch {
+    /* Leave unrecognized data alone. */
+  }
+  return original;
+}
+
+function thumbnail(bytes: Uint8Array, retry: boolean) {
   const source = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const jpeg = source[0] === 0xff && source[1] === 0xd8;
   if (
-    source.length < 33 ||
-    source.toString("hex", 0, 8) !== "89504e470d0a1a0a"
+    !jpeg &&
+    (source.length < 33 || source.toString("hex", 0, 8) !== "89504e470d0a1a0a")
   ) {
     return;
   }
-  const width = source.readUInt32BE(16),
-    height = source.readUInt32BE(20);
+  const { width, height } = imageSize(source);
   // Bound decoder allocations and skip interlaced or animated PNGs.
   if (
     !width ||
     !height ||
     width * height > 10_000_000 ||
-    source[24] !== 8 ||
-    source[28] !== 0 ||
-    source.includes("acTL")
+    (!jpeg && (source[24] !== 8 || source[28] !== 0 || source.includes("acTL")))
   ) {
     return;
   }
-  const scale = Math.min(768 / width, 576 / height);
+  const scale = retry
+    ? Math.min(512 / width, 384 / height)
+    : Math.min(768 / width, 576 / height);
   if (scale >= 1) {
     return;
   }
-  const image = PNG.sync.read(source);
+  const image = jpeg
+    ? decode(source, {
+        maxResolutionInMP: 10,
+        maxMemoryUsageInMB: 128,
+        tolerantDecoding: false,
+      })
+    : PNG.sync.read(source);
+  if (image.width !== width || image.height !== height) {
+    return;
+  }
   const out = new PNG({
     width: Math.max(1, Math.round(width * scale)),
     height: Math.max(1, Math.round(height * scale)),
@@ -64,22 +114,29 @@ function thumbnail(bytes: Uint8Array): Buffer | undefined {
       );
     }
   }
-  return PNG.sync.write(out, {
-    deflateStrategy: 0,
-    deflateLevel: 3,
-    filterType: 0,
-  });
+  if (jpeg) {
+    return { data: encode(out, retry ? 65 : 82).data, mime: "image/jpeg" };
+  }
+  return {
+    mime: "image/png",
+    data: PNG.sync.write(out, {
+      deflateStrategy: 0,
+      deflateLevel: 3,
+      filterType: 0,
+    }),
+  };
 }
 
 // Mutate only the per-request VS Code parts. The client's history stays intact.
 export async function shrinkHistoryImages(
   messages: vscode.LanguageModelChatMessage[],
   token: vscode.CancellationToken,
-  budget = 16 * 1024 * 1024,
-): Promise<void> {
+  budget = 16 * MiB,
+  retry = false,
+): Promise<boolean> {
   const images: vscode.LanguageModelDataPart[] = [];
   let size = 0;
-  const encoded = (length: number) => 4 * Math.ceil(length / 3);
+  let changed = false;
   for (const message of messages) {
     for (const part of message.content) {
       for (const item of part instanceof vscode.LanguageModelToolResultPart
@@ -90,7 +147,7 @@ export async function shrinkHistoryImages(
           item.mimeType.startsWith("image/")
         ) {
           images.push(item);
-          size += encoded(item.data.byteLength);
+          size += projectedBytes(item.data);
         }
       }
     }
@@ -99,18 +156,21 @@ export async function shrinkHistoryImages(
     if (size <= budget || token.isCancellationRequested) {
       break;
     }
-    if (part.mimeType !== "image/png") {
+    if (part.mimeType !== "image/png" && part.mimeType !== "image/jpeg") {
       continue;
     }
     try {
-      const small = thumbnail(part.data);
-      if (small && small.length < part.data.byteLength) {
-        size -= encoded(part.data.byteLength) - encoded(small.length);
-        part.data = small;
+      const small = thumbnail(part.data, retry);
+      if (small && encoded(small.data.length) < projectedBytes(part.data)) {
+        size -= projectedBytes(part.data) - encoded(small.data.length);
+        part.data = small.data;
+        part.mimeType = small.mime;
+        changed = true;
       }
     } catch {
-      /* Keep the original if the PNG decoder cannot process it. */
+      /* Keep the original if the decoder cannot process it. */
     }
     await setImmediate();
   }
+  return changed;
 }

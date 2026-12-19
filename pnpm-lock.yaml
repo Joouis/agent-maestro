@@ -36,6 +36,9 @@ importers:
       image-size:
         specifier: ^2.0.4
         version: 2.0.4
+      jpeg-js:
+        specifier: 0.4.4
+        version: 0.4.4
       openai:
         specifier: ^6.46.0
         version: 6.46.0(ws@8.18.3)(zod@4.0.10)
@@ -3639,6 +3642,12 @@ packages:
     resolution:
       {
         integrity: sha512-nO6jcEfZWQXDhOiBtG2KvKyEptz7RVbpGP4vTD2hLBdmNQSsCiicO2Ioinv6UI4y9ukqnBpy+XZ9H6uLNgJTlw==,
+      }
+
+  jpeg-js@0.4.4:
+    resolution:
+      {
+        integrity: sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==,
       }
 
   js-tokens@4.0.0:
@@ -8449,6 +8458,8 @@ snapshots:
       "@isaacs/cliui": 8.0.2
 
   javascript-natural-sort@0.7.1: {}
+
+  jpeg-js@0.4.4: {}
 
   js-tokens@4.0.0: {}
 
