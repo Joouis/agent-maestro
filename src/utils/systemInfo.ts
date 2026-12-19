@@ -1,7 +1,11 @@
 import * as os from "os";
 import * as vscode from "vscode";
 
-import packageJson from "../../package.json";
+import {
+  displayName as metaDisplayName,
+  name as metaName,
+  version as metaVersion,
+} from "../../package.json";
 
 export interface OsInfo {
   platform: string;
@@ -25,8 +29,8 @@ export interface SystemInfo {
  */
 export function getSystemInfo(): SystemInfo {
   // Get extension name and version from package.json
-  const name = packageJson.displayName || packageJson.name;
-  const version = packageJson.version;
+  const name = metaDisplayName || metaName;
+  const version = metaVersion;
 
   // Get VSCode version
   const vscodeVersion = vscode.version;

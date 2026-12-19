@@ -6,7 +6,7 @@ Agent Maestro is a VS Code extension that exposes the GitHub Copilot models avai
 
 [Install for VS Code](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro) · [Open VSX](https://open-vsx.org/extension/Joouis/agent-maestro) · [12-second demo](website/public/demo/handoff.gif) · [User guide](docs/user-guide.md)
 
-![In VS Code, Agent Maestro offers to configure Claude Code. In Podium, Claude asks to run the login tests.](website/public/demo/overview.png)
+![In VS Code, Agent Maestro offers to configure Claude Code. In Podium, Claude asks to run the login tests.](assets/demo/overview.png)
 
 ## Quick start
 
@@ -60,9 +60,9 @@ You start a Claude Code chat in Podium to fix a login redirect loop. By the time
 
 On your phone, inspect `login.ts` and check the project and command. Tap **Allow once** to run `pnpm test login.test.ts`. When the tests pass, ask Claude to cover expired sessions too.
 
-![On the desktop, Claude asks to run the regression test. On the phone, the same conversation shows all four tests passing after the follow-up.](website/public/demo/handoff.png)
+![On the desktop, Claude asks to run the regression test. On the phone, the same conversation shows all four tests passing after the follow-up.](assets/demo/handoff.png)
 
-[Step through the demo](https://agent-maestro.joouis.dev/#demo) · [Read `login.ts` on desktop](website/public/demo/desktop.png) · [See the diff and redirect flow](website/public/demo/review.png)
+[Step through the demo](https://agent-maestro.joouis.dev/#demo) · [Read `login.ts` on desktop](website/public/demo/desktop.png) · [See the diff and redirect flow](assets/demo/review.png)
 
 ### Remote access
 

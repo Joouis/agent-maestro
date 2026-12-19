@@ -31,7 +31,8 @@ export interface MermaidRenderResult extends SanitizedSvgResult {
   theme: ResolvedTheme;
 }
 
-type BeautifulMermaidModule = typeof import("beautiful-mermaid");
+type SvgRenderer =
+  (typeof import("beautiful-mermaid"))["renderMermaidSVGAsync"];
 
 type MermaidThemeOptions = {
   bg: string;
@@ -486,7 +487,7 @@ type RawRendererFn = (
   options: MermaidThemeOptions,
 ) => Promise<string> | string;
 
-let libPromise: Promise<BeautifulMermaidModule> | null = null;
+let rendererPromise: Promise<SvgRenderer> | null = null;
 let testRendererOverride: RawRendererFn | null = null;
 
 async function invokeRenderer(
@@ -501,17 +502,19 @@ async function invokeRenderer(
     }
     return await testRendererOverride(code, opts);
   }
-  if (!libPromise) {
-    libPromise = import("beautiful-mermaid").catch((err) => {
-      libPromise = null;
-      throw err;
-    });
+  if (!rendererPromise) {
+    rendererPromise = import("beautiful-mermaid")
+      .then((module) => module.renderMermaidSVGAsync)
+      .catch((err) => {
+        rendererPromise = null;
+        throw err;
+      });
   }
-  const mod = await libPromise;
+  const renderSvg = await rendererPromise;
   if (isCancelled()) {
     throw new MermaidRenderError("Cancelled", "cancelled");
   }
-  return await mod.renderMermaidSVGAsync(code, opts);
+  return await renderSvg(code, opts);
 }
 
 interface PendingJob {

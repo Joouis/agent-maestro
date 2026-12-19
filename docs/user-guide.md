@@ -206,7 +206,7 @@ The receipt survives session switches in this tab. If the original client closes
 
 ### Review a conversation
 
-In the sample login session, open [the file beside the conversation](../website/public/demo/desktop.png) to see the line the agent changed. Then compare [the diff and sign-in diagram](../website/public/demo/review.png) in the same thread.
+In the sample login session, open [the file beside the conversation](../website/public/demo/desktop.png) to see the line the agent changed. Then compare [the diff and sign-in diagram](../assets/demo/review.png) in the same thread.
 
 - **Preview a file.** Tap a local link in an agent reply to read the current Markdown, static HTML, image or source file. On a phone, go Back to return to your message. On wider screens, read alongside the conversation. **Raw** shows the source. By default, Podium can preview supported files in any open VS Code folder on the session’s computer. For files elsewhere, signed-in admins can choose **Review access**, check the computer and permissions, then select **Enable and retry**. Podium saves `agent-maestro.allowOutsideWorkspaceAccess` in that computer’s VS Code user settings and retries the preview. This also expands access for writes, New Chat and workspace changes. Without an Admin key, copy the setting ID and change it in VS Code. [Preview limits](podium/experience.md#local-file-previews) still apply. Local server links offer a copy action without opening or forwarding a port.
 

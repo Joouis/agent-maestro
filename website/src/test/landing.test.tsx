@@ -11,7 +11,15 @@ import {
   screen,
   within,
 } from "@testing-library/react";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+
+const siteRoot = join(import.meta.dirname, "../..");
+
+function expectPublicAsset(pathname: string) {
+  expect(existsSync(join(siteRoot, "public", pathname)), pathname).toBe(true);
+}
 
 afterEach(() => {
   cleanup();
@@ -90,14 +98,36 @@ it("switches walkthrough screenshots without exposing a real approval or send ac
     expect(screen.getByRole("button", { pressed: true })).toBe(step);
     expect(instructions).not.toBeEmptyDOMElement();
     expect(step).toHaveTextContent(instructions.textContent!);
-    expect(screen.getByRole("img")).toHaveAttribute(
-      "src",
-      "/demo/" + shots[i] + ".webp",
-    );
+    const src = "/demo/" + shots[i] + ".webp";
+    expect(screen.getByRole("img")).toHaveAttribute("src", src);
+    expectPublicAsset(src);
   });
   expect(
     screen.getByRole("figure").querySelector("input,button,textarea"),
   ).toBeNull();
+});
+
+it("links to the published walkthrough files and social preview", () => {
+  render(<Demo />);
+  const html = new DOMParser().parseFromString(
+    readFileSync(join(siteRoot, "index.html"), "utf8"),
+    "text/html",
+  );
+  const card = html.querySelector<HTMLMetaElement>(
+    'meta[property="og:image"]',
+  )!;
+  const twitter = html.querySelector<HTMLMetaElement>(
+    'meta[name="twitter:image"]',
+  )!;
+  expect(twitter.content).toBe(card.content);
+  expectPublicAsset(new URL(card.content).pathname);
+  for (const [name, href] of [
+    ["Desktop screenshot", "/demo/desktop.png"],
+    ["12-second GIF", "/demo/handoff.gif"],
+  ]) {
+    expect(screen.getByRole("link", { name })).toHaveAttribute("href", href);
+    expectPublicAsset(href);
+  }
 });
 
 it("keeps model setup and Podium support distinct on both client pickers", () => {
