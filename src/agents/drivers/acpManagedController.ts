@@ -122,6 +122,8 @@ export interface AcpManagedControllerOptions {
   onCreateCommitted?: (nativeId: string) => void;
   /** Optional hook called when `session/update` delivers live config/mode updates. */
   onConfigUpdate?: (nativeId: string, update: Record<string, unknown>) => void;
+  /** Capture the transcript revision on idle, before another writer or watcher teardown can change it. */
+  prepareIdleRelease?: (nativeId: string) => () => void;
   /** Optional hook called when a runtime closes (cleanly or crash) to release tracked PIDs and handle terminal errors. */
   onRuntimeClosed?: (
     nativeId: string,
@@ -171,6 +173,7 @@ interface ManagedAcpRuntime {
   turnInFlight: boolean;
   interruptRequested: boolean;
   idleTimer?: NodeJS.Timeout;
+  onIdleRelease?: () => void;
   pollDebounceTimer?: NodeJS.Timeout;
 }
 
@@ -369,12 +372,14 @@ export class AcpManagedSessionController {
       );
     }
     this.clearIdleTimer(rt);
+    let confirmed = false;
     try {
       const result = await fn(rt.client);
+      confirmed = true;
       return { applied: true, result };
     } finally {
       if (this.runtimes.get(nativeId) === rt && !rt.turnInFlight) {
-        this.scheduleIdleRelease(rt);
+        this.scheduleIdleRelease(rt, confirmed);
       }
     }
   }
@@ -1400,10 +1405,17 @@ export class AcpManagedSessionController {
     runtime.pollDebounceTimer.unref();
   }
 
-  private scheduleIdleRelease(runtime: ManagedAcpRuntime): void {
+  private scheduleIdleRelease(
+    runtime: ManagedAcpRuntime,
+    refreshRevision = true,
+  ): void {
     this.clearIdleTimer(runtime);
     if (this.idleTimeoutMs <= 0) {
       return;
+    }
+    // A rejected edit restarts the timer without adopting an external writer's revision.
+    if (refreshRevision) {
+      runtime.onIdleRelease = this.opts.prepareIdleRelease?.(runtime.nativeId);
     }
     runtime.idleTimer = setTimeout(() => {
       runtime.idleTimer = undefined;
@@ -1414,6 +1426,7 @@ export class AcpManagedSessionController {
       ) {
         return;
       }
+      runtime.onIdleRelease?.();
       this.teardownRuntime(runtime, true);
     }, this.idleTimeoutMs);
     runtime.idleTimer.unref();

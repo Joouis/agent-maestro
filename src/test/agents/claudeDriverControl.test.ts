@@ -244,6 +244,148 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  test("restores managed settings after idle when Claude has not used the new selection yet", async () => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const file = await writeClaudeSession(tmpDir, id, { cwd: workspaceDir });
+    // The last message straddles the 64 KiB metadata window on cold resume.
+    await fs.appendFile(
+      file,
+      JSON.stringify({
+        type: "assistant",
+        uuid: "large",
+        sessionId: id,
+        message: {
+          role: "assistant",
+          model: "claude-sonnet-5-5",
+          content: [{ type: "text", text: "x".repeat(70_000) }],
+        },
+      }) + "\n",
+    );
+    let externalOwner = false;
+    const spawned: Array<{
+      opts: ClaudeStreamClientOptions;
+      transport: ScriptedClaudeTransport;
+    }> = [];
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => pid === 8989 && externalOwner,
+      managedIdleTimeoutMs: 40,
+      createStreamClient: (opts) => {
+        if (spawned.length === 1) {
+          externalOwner = true;
+        }
+        const transport = new ScriptedClaudeTransport({
+          onControlSend(req, request_id, t) {
+            if (req.subtype === "initialize") {
+              return false;
+            }
+            if (req.model === "unavailable-model") {
+              queueMicrotask(() =>
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "error",
+                    request_id,
+                    error: "Model unavailable",
+                  },
+                }),
+              );
+              return true;
+            }
+            queueMicrotask(() =>
+              t.emit({
+                type: "control_response",
+                response: {
+                  subtype: "success",
+                  request_id,
+                  response: { model: req.model, mode: req.mode },
+                },
+              }),
+            );
+            return true;
+          },
+        });
+        spawned.push({ opts, transport });
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+    try {
+      await driver.sendMessage(id, { text: "first" });
+      spawned[0].transport.emitResult();
+      const config = {
+        model: "claude-opus-5-5",
+        effort: "high",
+        permissionMode: "plan",
+      };
+      await driver.updateSessionConfig(id, config);
+      const waitForRelease = async (transport: ScriptedClaudeTransport) => {
+        for (let i = 0; i < 100 && !transport.closed; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.ok(transport.closed);
+      };
+      await waitForRelease(spawned[0].transport);
+      driver.stopWatching();
+      // Claude writes accounting records as the child shuts down.
+      await fs.appendFile(
+        file,
+        JSON.stringify({ type: "cost-state", sessionId: id }) + "\n",
+      );
+      assert.deepStrictEqual((await driver.getSession(id))?.config, config);
+      // A new selection made after idle must also survive a failed ownership check.
+      await driver.updateSessionConfig(id, { effort: "low" });
+      await writePidFile(tmpDir, 8989, {
+        pid: 8989,
+        sessionId: id,
+        cwd: workspaceDir,
+        status: "idle",
+      });
+      await assert.rejects(
+        driver.sendMessage(id, { text: "owner changed" }),
+        (e: unknown) =>
+          e instanceof AgentControlError && e.code === "session_busy",
+      );
+      assert.ok(!spawned[1].transport.sent.some((m) => m.type === "user"));
+      assert.strictEqual(spawned[1].opts.initialEffort, "low");
+      externalOwner = false;
+      await driver.sendMessage(id, { text: "continue" });
+      assert.strictEqual(spawned[2].opts.initialModel, config.model);
+      assert.strictEqual(spawned[2].opts.initialEffort, "low");
+      assert.strictEqual(
+        spawned[2].opts.initialPermissionMode,
+        config.permissionMode,
+      );
+      spawned[2].transport.emitResult();
+      await driver.updateSessionConfig(id, config);
+      await fs.appendFile(
+        file,
+        JSON.stringify({
+          type: "assistant",
+          uuid: "external",
+          sessionId: id,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-5-5",
+            content: [{ type: "text", text: "External turn" }],
+          },
+        }) + "\n",
+      );
+      assert.strictEqual((await driver.getSession(id))?.controlMode, "managed");
+      await assert.rejects(
+        driver.updateSessionConfig(id, { model: "unavailable-model" }),
+        /Model unavailable/,
+      );
+      await waitForRelease(spawned[2].transport);
+      assert.strictEqual(
+        (await driver.getSession(id))?.config?.model,
+        "claude-sonnet-5-5",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("viewing never spawns claude; per-session capabilities expose interruptTurn only in managed mode; missing cwd throws 503", async () => {
     const sessGood = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
     const sessMissingCwd = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
@@ -2127,6 +2269,10 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         effort: "High",
       });
       assert.strictEqual(mixedCaseEffort.config?.effort, "high");
+      const haiku = await driver.updateSessionConfig(sessId, {
+        model: "claude-haiku-4-5",
+      });
+      assert.strictEqual(haiku.config?.effort, undefined);
 
       // After idle release, consumed overrides must NOT shadow later external JSONL edits.
       await new Promise((r) => setTimeout(r, 70));

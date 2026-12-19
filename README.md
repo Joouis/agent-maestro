@@ -191,6 +191,8 @@ With `agent-maestro.allowOutsideWorkspaceAccess` off by default, the folder pick
 
 ### Reply to an open session
 
+When Podium releases an idle Antigravity or Claude Code process, it keeps the model, reasoning effort and Plan mode for the next reply in that conversation. These choices last while the host stays open and the transcript remains unchanged. If another client continues the conversation, check the controls again before sending. If Antigravity cannot restore the selected model or effort, Podium stops before sending. Check the permission mode before retrying.
+
 In both New Chat and replies, `Enter` starts a new line on touch-first devices. Tap the send button to submit. On desktops, `Enter` sends and `Shift+Enter` starts a new line. `Ctrl+Enter` or `Cmd+Enter` sends on either, including with a tablet keyboard. During input method composition, `Enter` confirms the composition. Unsent replies stay in this tab across session switches until reload or sign-out.
 
 An idle session can still belong to another client. Look for **Work with** and the agent name when a reply is available. If Send is unavailable, check the [agent matrix](docs/podium/drivers.md#capability-matrix) for the client holding the session. For [Codex on macOS](docs/podium/drivers.md#codex-external-replies), check that **Environment Doctor** can find the Codex CLI, even when using Desktop. See also [Copilot connector setup](#copilot-external-replies) and [Claude Code approvals](#opt-in-claude-code-remote-approvals--away-mode).

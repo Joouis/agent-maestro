@@ -525,6 +525,218 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     }
   });
 
+  test("restores managed settings after idle before the next Antigravity prompt", async () => {
+    const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    await seedAgyManagedSession(tmpDir, id);
+    const transports: ResumeTransport[] = [];
+    const bypassFlags: boolean[] = [];
+    let ignoreModelChange = false;
+    class ResumeTransport extends ScriptedAgyTransport {
+      readonly current: Record<string, string> = {
+        model: "gemini-3.1-pro",
+        thought_level: "low",
+        mode: "default",
+      };
+      override send(line: string): void {
+        const msg = JSON.parse(line);
+        if (
+          msg.method !== "session/load" &&
+          msg.method !== "session/set_config_option"
+        ) {
+          super.send(line);
+          return;
+        }
+        this.sent.push(msg);
+        if (msg.method === "session/set_config_option") {
+          const { configId, value } = msg.params;
+          if (value === "unavailable-model") {
+            queueMicrotask(() =>
+              this.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32602, message: "Model unavailable" },
+              }),
+            );
+            return;
+          }
+          if (configId !== "model" || !ignoreModelChange) {
+            this.current[configId] = value;
+          }
+          if (configId === "model") {
+            this.current.thought_level = "low";
+          }
+        }
+        const configOptions = Object.entries(this.current).map(
+          ([id, currentValue]) => ({
+            id,
+            currentValue,
+            options: [{ value: currentValue }],
+          }),
+        );
+        queueMicrotask(() =>
+          this.emit({ jsonrpc: "2.0", id: msg.id, result: { configOptions } }),
+        );
+      }
+    }
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      idleTimeoutMs: 30,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [
+        { sessionId: id, cwd: workspaceDir, title: "Idle" },
+      ],
+      createTransport: (_nativeId, _cwd, options) => {
+        const t = new ResumeTransport();
+        bypassFlags.push(options?.bypassPermissions === true);
+        transports.push(t);
+        return t;
+      },
+    });
+    const waitForRelease = async (t: ResumeTransport) => {
+      for (let i = 0; i < 100 && !t.closed; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.ok(t.closed);
+    };
+    try {
+      const config = {
+        model: "gemini-4-carbon",
+        effort: "high",
+        permissionMode: "plan",
+      };
+      await driver.updateSessionConfig(id, config);
+      await driver.sendMessage(id, { text: "first" });
+      const log = path.join(
+        tmpDir,
+        "brain",
+        id,
+        ".system_generated",
+        "logs",
+        "transcript.jsonl",
+      );
+      const response = (step_index: number, model: string) =>
+        JSON.stringify({
+          step_index,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model,
+          content: "Done",
+          tool_calls: [],
+        }) + "\n";
+      await fs.appendFile(log, response(1, "gemini-4-carbon-high"));
+      transports[0].resolvePrompt("end_turn");
+      await driver.updateSessionConfig(id, { permissionMode: "plan" });
+      driver.stopWatching();
+      await waitForRelease(transports[0]);
+      assert.strictEqual(
+        (await driver.getSession(id))?.controlMode,
+        "discovered",
+      );
+      assert.deepStrictEqual(
+        (await driver.getConfigOptions(id)).current,
+        config,
+      );
+      await driver.sendMessage(id, { text: "second" });
+      const second = transports[1];
+      assert.deepStrictEqual(second.current, {
+        model: config.model,
+        thought_level: config.effort,
+        mode: config.permissionMode,
+      });
+      assert.strictEqual(second.sent.at(-1)?.method, "session/prompt");
+      // Finish the turn while a watcher still holds a pre-append read.
+      const tail = driver["activeTails"].get(id)!.tailer;
+      const read = tail.readNewLines.bind(tail);
+      let sampled!: () => void;
+      const started = new Promise<void>((resolve) => {
+        sampled = resolve;
+      });
+      let resume!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      tail.readNewLines = async () => {
+        const result = await read();
+        tail.readNewLines = read;
+        sampled();
+        await gate;
+        return result;
+      };
+      const snapshot = driver.getSession(id);
+      await started;
+      await fs.appendFile(log, response(2, "gemini-4-carbon-high"));
+      second.resolvePrompt("end_turn");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      resume();
+      await snapshot;
+      await waitForRelease(second);
+      assert.deepStrictEqual((await driver.getSession(id))?.config, config);
+      await driver.updateSessionConfig(id, {
+        permissionMode: "bypassPermissions",
+      });
+      ignoreModelChange = true;
+      await assert.rejects(
+        driver.sendMessage(id, { text: "do not send to the default model" }),
+        (e: unknown) =>
+          e instanceof AgentControlError && e.code === "unsupported",
+      );
+      assert.ok(!transports[2].sent.some((m) => m.method === "session/prompt"));
+      assert.strictEqual(bypassFlags[2], true);
+      assert.strictEqual(
+        (await driver.getSession(id))?.config?.permissionMode,
+        "plan",
+      );
+      ignoreModelChange = false;
+      await driver.sendMessage(id, { text: "retry after recovery" });
+      assert.strictEqual(bypassFlags[3], false);
+      assert.strictEqual(transports[3].current.mode, "plan");
+      assert.strictEqual(transports[3].current.model, config.model);
+      assert.strictEqual(transports[3].sent.at(-1)?.method, "session/prompt");
+      transports[3].resolvePrompt("end_turn");
+      await waitForRelease(transports[3]);
+      await fs.appendFile(log, response(3, "gemini-3.1-pro-low"));
+      assert.deepStrictEqual((await driver.getSession(id))?.config, {
+        model: "gemini-3.1-pro",
+        effort: "low",
+      });
+      await driver.sendMessage(id, { text: "after external turn" });
+      assert.ok(
+        !transports[4].sent.some(
+          (m) => m.method === "session/set_config_option",
+        ),
+      );
+      transports[4].resolvePrompt("end_turn");
+      await driver.updateSessionConfig(id, config);
+      // The watcher can observe an external turn while the old process is still idle.
+      await fs.appendFile(log, response(4, "gemini-4-neon-low"));
+      assert.strictEqual((await driver.getSession(id))?.controlMode, "managed");
+      await assert.rejects(
+        driver.updateSessionConfig(id, { model: "unavailable-model" }),
+        /Model unavailable/,
+      );
+      await waitForRelease(transports[4]);
+      assert.deepStrictEqual((await driver.getSession(id))?.config, {
+        model: "gemini-4-neon",
+        effort: "low",
+      });
+      const changed = await driver.updateSessionConfig(id, {
+        model: "gemini-4-carbon",
+      });
+      assert.strictEqual(changed.config?.effort, undefined);
+      await driver.sendMessage(id, { text: "switch back" });
+      transports[5].resolvePrompt("end_turn");
+      await driver.updateSessionConfig(id, config);
+      await waitForRelease(transports[5]);
+      const previous = await driver.updateSessionConfig(id, {
+        model: "gemini-4-neon",
+      });
+      assert.strictEqual(previous.config?.effort, undefined);
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("AgyDriver clears stale effort on non-effort models, validates effort, aborts on afterLoad failure, handles current_mode_update, and isolates per-session current config", async () => {
     const sessA = "77777777-7777-4777-8777-777777777771";
     const sessB = "77777777-7777-4777-8777-777777777772";

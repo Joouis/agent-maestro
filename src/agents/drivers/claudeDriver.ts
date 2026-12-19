@@ -45,6 +45,8 @@ import {
   normalizeSessionTitle,
 } from "../types";
 import {
+  IdleSessionConfigs,
+  applySessionSelection,
   formatEffortLabel,
   mergeConfigValues,
   stripModelPricingText,
@@ -375,6 +377,7 @@ export interface ClaudeDriverOptions {
 }
 
 interface IndexedFile {
+  lastMessageId?: string;
   filePath: string;
   nativeId: string;
   mtimeMs: number;
@@ -417,6 +420,7 @@ interface ClaudeRuntimeState {
   status: SessionStatus;
   interruptRequested: boolean;
   idleTimer?: NodeJS.Timeout;
+  idleMessageId?: string;
 }
 
 interface PendingManagedInteractionEntry {
@@ -1030,6 +1034,7 @@ function isQualifyingClaudeTurnRecord(rec: Record<string, unknown>): boolean {
  * Stateful line-by-line normalizer for a Claude Code session JSONL file.
  */
 export class ClaudeTranscriptNormalizer {
+  lastMessageId?: string;
   private nextSeq = 1;
   private nativeId: string;
   private title = "";
@@ -1161,17 +1166,17 @@ export class ClaudeTranscriptNormalizer {
       return [];
     }
 
-    if (type === "user") {
-      if (this.forkSafeMode && isQualifyingClaudeTurnRecord(rec)) {
+    if (isQualifyingClaudeTurnRecord(rec)) {
+      this.lastMessageId = asString(rec.uuid);
+      if (this.forkSafeMode) {
         this.hasPostForkTurnFlag = true;
       }
+    }
+    if (type === "user") {
       return this.handleUserRecord(rec, ts);
     }
 
     if (type === "assistant") {
-      if (this.forkSafeMode && isQualifyingClaudeTurnRecord(rec)) {
-        this.hasPostForkTurnFlag = true;
-      }
       const questionId = claudeQuestionId(asRecord(rec.message)?.content);
       if (questionId) {
         this.questionIds.add(questionId);
@@ -1436,6 +1441,7 @@ export class ClaudeTranscriptNormalizer {
 }
 
 interface ScannedClaudeMetadata {
+  lastMessageId?: string;
   observedRequestId?: string;
   nativeId: string;
   title: string;
@@ -1655,6 +1661,9 @@ async function scanClaudeSessionMetadata(
         if (!rec || rec.isSidechain === true) {
           continue;
         }
+        if (!meta.lastMessageId && isQualifyingClaudeTurnRecord(rec)) {
+          meta.lastMessageId = asString(rec.uuid);
+        }
         const recConfig = extractClaudeRecordConfig(rec);
         if (recConfig.model || recConfig.effort || recConfig.permissionMode) {
           meta.config = mergeConfigValues(recConfig, meta.config);
@@ -1771,10 +1780,12 @@ async function scanClaudeSessionMetadata(
     // 3. If the session exceeds the tail window and custom-title or fork metadata
     // was not found in the tail, scan backwards in 256 KiB chunks (up to 4 MiB).
     let sawPostForkTurnBeforeMarker = sawPostForkTurnInTail;
-    if (
-      (!tailCustomTitle || !meta.forkedFrom || !tailFoundForkSafeMode) &&
-      stat.size > TAIL_SCAN_BYTES
-    ) {
+    const needsReverseScan = () =>
+      !tailCustomTitle ||
+      !meta.forkedFrom ||
+      !tailFoundForkSafeMode ||
+      !meta.lastMessageId;
+    if (needsReverseScan() && stat.size > TAIL_SCAN_BYTES) {
       const scanFloor = Math.max(0, stat.size - REVERSE_TITLE_SCAN_MAX_BYTES);
       let chunkEnd = stat.size - TAIL_SCAN_BYTES;
       let trailingCarryBuf: Buffer = tailLeadingBytes;
@@ -1787,10 +1798,7 @@ async function scanClaudeSessionMetadata(
         '"type": "assistant"',
         "utf8",
       );
-      while (
-        chunkEnd > scanFloor &&
-        (!tailCustomTitle || !meta.forkedFrom || !tailFoundForkSafeMode)
-      ) {
+      while (chunkEnd > scanFloor && needsReverseScan()) {
         const chunkStart = Math.max(
           scanFloor,
           chunkEnd - REVERSE_TITLE_SCAN_CHUNK_BYTES,
@@ -1831,8 +1839,8 @@ async function scanClaudeSessionMetadata(
           (completeBuf.includes(markerBuf) ||
             completeBuf.includes(forkCfgMarkerBuf));
         const mayHaveTurnRecord =
-          !tailFoundForkSafeMode &&
-          !sawPostForkTurnBeforeMarker &&
+          (!meta.lastMessageId ||
+            (!tailFoundForkSafeMode && !sawPostForkTurnBeforeMarker)) &&
           completeBuf.length > 0 &&
           (completeBuf.includes(userMarkerBuf) ||
             completeBuf.includes(assistantMarkerBuf) ||
@@ -1885,13 +1893,13 @@ async function scanClaudeSessionMetadata(
                 if (cid && !meta.forkCwdIdentity) {
                   meta.forkCwdIdentity = cid;
                 }
-              } else if (
-                !tailFoundForkSafeMode &&
-                isQualifyingClaudeTurnRecord(rec)
-              ) {
-                sawPostForkTurnBeforeMarker = true;
+              } else if (isQualifyingClaudeTurnRecord(rec)) {
+                meta.lastMessageId ??= asString(rec.uuid);
+                if (!tailFoundForkSafeMode) {
+                  sawPostForkTurnBeforeMarker = true;
+                }
               }
-              if (tailCustomTitle && meta.forkedFrom && tailFoundForkSafeMode) {
+              if (!needsReverseScan()) {
                 break;
               }
             } catch {
@@ -2017,6 +2025,7 @@ export class ClaudeDriver implements AgentDriver {
   private readonly sendAdmissions = new Map<string, number>();
   /** Per-session config overrides applied immediately on live runtimes or passed on next spawn. */
   private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  private readonly idleConfigs = new IdleSessionConfigs();
   /** Live config captured from `initialize` / control responses for active runtimes. */
   private readonly runtimeConfigSnapshots = new Map<string, SessionConfig>();
   /** Cached model catalog probed from Claude `initialize`. */
@@ -2282,6 +2291,12 @@ export class ClaudeDriver implements AgentDriver {
     return owners;
   }
 
+  // Claude appends accounting records on shutdown without starting a new turn.
+  private lastMessageId(nativeId: string): string | undefined {
+    const filePath = this.idToPath.get(nativeId);
+    return filePath ? this.metaCache.get(filePath)?.lastMessageId : undefined;
+  }
+
   private decorateSession(
     base: UnifiedSession,
     lastTurnSignal: "running" | "idle" | undefined,
@@ -2389,12 +2404,15 @@ export class ClaudeDriver implements AgentDriver {
     const effectiveCwd = cleanBase.cwd || created?.cwd || "";
     const crashError = this.crashedSessions.get(base.nativeId);
 
-    const mergedConfig = mergeConfigValues(
-      mergeConfigValues(
-        mergeConfigValues(created?.config, cleanBase.config),
-        runtime ? this.runtimeConfigSnapshots.get(base.nativeId) : undefined,
-      ),
-      this.pendingConfigOverrides.get(base.nativeId),
+    const queued = this.pendingConfigOverrides.get(base.nativeId);
+    const restored = isExternallyLocked
+      ? undefined
+      : this.idleConfigs.get(base.nativeId, this.lastMessageId(base.nativeId));
+    const mergedConfig = applySessionSelection(
+      mergeConfigValues(created?.config, cleanBase.config),
+      runtime ? this.runtimeConfigSnapshots.get(base.nativeId) : undefined,
+      restored,
+      queued,
     );
 
     return {
@@ -3960,6 +3978,7 @@ export class ClaudeDriver implements AgentDriver {
       runtime.status = "running";
       try {
         runtime.client.sendUserMessage(text);
+        this.idleConfigs.forget(nativeId);
       } catch (error) {
         runtime.status = "idle";
         this.scheduleIdleRelease(runtime);
@@ -5180,6 +5199,7 @@ export class ClaudeDriver implements AgentDriver {
     this.lastEmittedState.clear();
     this.crashedSessions.clear();
     this.pendingConfigOverrides.clear();
+    this.idleConfigs.clear();
     this.runtimeConfigSnapshots.clear();
     this.configCatalogCache = undefined;
     this.configCatalogInFlight = undefined;
@@ -5454,7 +5474,7 @@ export class ClaudeDriver implements AgentDriver {
         if (!applied.model && !applied.effort && !applied.permissionMode) {
           return;
         }
-        const nextRuntimeConfig = mergeConfigValues(
+        const nextRuntimeConfig = applySessionSelection(
           this.runtimeConfigSnapshots.get(nativeId),
           applied,
         );
@@ -5552,7 +5572,7 @@ export class ClaudeDriver implements AgentDriver {
           runtime.status !== "running" &&
           this.getPendingInteractions(nativeId).length === 0
         ) {
-          this.scheduleIdleRelease(runtime);
+          this.scheduleIdleRelease(runtime, Object.keys(applied).length > 0);
         }
       }
     } else {
@@ -5586,7 +5606,7 @@ export class ClaudeDriver implements AgentDriver {
         }
       }
 
-      const nextPending = mergeConfigValues(
+      const nextPending = applySessionSelection(
         this.pendingConfigOverrides.get(nativeId),
         {
           ...(patch.model !== undefined ? { model: patch.model } : {}),
@@ -5757,12 +5777,16 @@ export class ClaudeDriver implements AgentDriver {
     const profile = await this.resolveClaudeProfile();
     const claudeHome = profile.childConfigDir;
     const pendingOverride = this.pendingConfigOverrides.get(nativeId);
+    const resumeConfig = applySessionSelection(
+      this.idleConfigs.get(nativeId, indexed.lastMessageId),
+      pendingOverride,
+    );
     const persistedForkPermissionMode =
       indexed?.forkSafeMode && !indexed.hasPostForkTurn
         ? (indexed.forkExplicitMode ?? indexed.forkSafeMode)
         : undefined;
     const desiredPermissionMode =
-      pendingOverride?.permissionMode ?? persistedForkPermissionMode;
+      resumeConfig?.permissionMode ?? persistedForkPermissionMode;
     const wantsBypassMode = desiredPermissionMode === "bypassPermissions";
 
     const spawnAndConnect = async (
@@ -5777,12 +5801,8 @@ export class ClaudeDriver implements AgentDriver {
         claudeHome,
         claudeCommand: this.claudeCommand,
         allowDangerouslySkipPermissions: allowBypassFlag,
-        ...(pendingOverride?.model
-          ? { initialModel: pendingOverride.model }
-          : {}),
-        ...(pendingOverride?.effort
-          ? { initialEffort: pendingOverride.effort }
-          : {}),
+        ...(resumeConfig?.model ? { initialModel: resumeConfig.model } : {}),
+        ...(resumeConfig?.effort ? { initialEffort: resumeConfig.effort } : {}),
         ...(desiredPermissionMode
           ? { initialPermissionMode: desiredPermissionMode }
           : {}),
@@ -5945,7 +5965,7 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const runtimeConfig = mergeConfigValues(
-      pendingOverride,
+      resumeConfig,
       effectivePermissionMode
         ? { permissionMode: effectivePermissionMode }
         : undefined,
@@ -5953,12 +5973,13 @@ export class ClaudeDriver implements AgentDriver {
     if (runtimeConfig) {
       this.runtimeConfigSnapshots.set(nativeId, runtimeConfig);
     }
-    // Consume queued overrides once applied to the spawned process so a later
-    // external CLI session can change model/mode without Podium re-imposing old flags.
+    // A writer can take over between child initialization and dispatch. Keep
+    // the new selection for a retry only while the transcript is unchanged.
     if (
       pendingOverride &&
       this.pendingConfigOverrides.get(nativeId) === pendingOverride
     ) {
+      this.idleConfigs.remember(nativeId, indexed.lastMessageId, runtimeConfig);
       this.pendingConfigOverrides.delete(nativeId);
     }
 
@@ -6141,10 +6162,17 @@ export class ClaudeDriver implements AgentDriver {
       }
     }
 
-    if (this.getPendingInteractions(nativeId).length === 0) {
-      this.scheduleIdleRelease(runtime);
-    }
-    this.triggerImmediateTailPoll(nativeId);
+    // Bind the settings to this turn's final message, not a later external reply.
+    void this.triggerImmediateTailPoll(nativeId).then(() => {
+      if (
+        this.runtimes.get(nativeId) === runtime &&
+        runtime.status !== "running" &&
+        !runtime.idleTimer &&
+        this.getPendingInteractions(nativeId).length === 0
+      ) {
+        this.scheduleIdleRelease(runtime);
+      }
+    });
     void this.emitSessionUpdateForThread(nativeId);
   }
 
@@ -6283,8 +6311,14 @@ export class ClaudeDriver implements AgentDriver {
     }
   }
 
-  private scheduleIdleRelease(runtime: ClaudeRuntimeState): void {
+  private scheduleIdleRelease(
+    runtime: ClaudeRuntimeState,
+    refreshRevision = true,
+  ): void {
     this.clearIdleTimer(runtime);
+    if (refreshRevision) {
+      runtime.idleMessageId = this.lastMessageId(runtime.nativeId);
+    }
     const release = () => {
       runtime.idleTimer = undefined;
       if (this.runtimes.get(runtime.nativeId) !== runtime) {
@@ -6298,6 +6332,11 @@ export class ClaudeDriver implements AgentDriver {
       }
       logger.debug(
         `Releasing idle managed Claude Code process for session ${runtime.nativeId}`,
+      );
+      this.idleConfigs.remember(
+        runtime.nativeId,
+        runtime.idleMessageId,
+        this.runtimeConfigSnapshots.get(runtime.nativeId),
       );
       this.runtimes.delete(runtime.nativeId);
       this.runtimeConfigSnapshots.delete(runtime.nativeId);
@@ -6314,11 +6353,10 @@ export class ClaudeDriver implements AgentDriver {
     runtime.idleTimer.unref();
   }
 
-  private triggerImmediateTailPoll(nativeId: string): void {
+  private async triggerImmediateTailPoll(nativeId: string): Promise<void> {
     const active = this.activeTails.get(nativeId);
     if (active) {
-      void this.pollActiveTail(active, true);
-      return;
+      return this.pollActiveTail(active, true);
     }
     if (
       this.viewedNativeIds.has(nativeId) ||
@@ -6326,13 +6364,12 @@ export class ClaudeDriver implements AgentDriver {
       this.runtimes.has(nativeId)
     ) {
       this.projectDirCache.clear();
-      void this.ensureActiveTail(nativeId, {
+      const attached = await this.ensureActiveTail(nativeId, {
         emitInitial: this.viewedNativeIds.has(nativeId),
-      }).then((attached) => {
-        if (attached && this.watching) {
-          this.ensureDirWatched(path.dirname(attached.filePath));
-        }
       });
+      if (attached && this.watching) {
+        this.ensureDirWatched(path.dirname(attached.filePath));
+      }
     }
   }
 
@@ -6543,6 +6580,7 @@ export class ClaudeDriver implements AgentDriver {
       };
       const indexed: IndexedFile = {
         filePath,
+        lastMessageId: meta.lastMessageId,
         nativeId: meta.nativeId,
         mtimeMs: stat.mtimeMs,
         size: stat.size,
@@ -6946,6 +6984,7 @@ export class ClaudeDriver implements AgentDriver {
         const forkMeta = state.normalizer.forkMetadata;
         this.metaCache.set(state.filePath, {
           filePath: state.filePath,
+          lastMessageId: state.normalizer.lastMessageId,
           nativeId: nextSession.nativeId,
           mtimeMs: state.lastMtimeMs,
           size: state.lastSize,

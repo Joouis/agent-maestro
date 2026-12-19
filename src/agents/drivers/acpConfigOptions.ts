@@ -270,3 +270,71 @@ export function mergeConfigValues(
   };
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
+
+/** Effort belongs to a model. A model-only edit lets the new model choose its default. */
+export function applySessionSelection(
+  base?: SessionConfig,
+  ...selections: (SessionConfig | undefined)[]
+): SessionConfig | undefined {
+  let current = base;
+  for (const selection of selections) {
+    if (!selection) {
+      continue;
+    }
+    if (selection.model && selection.model !== current?.model) {
+      current = { permissionMode: current?.permissionMode };
+    }
+    current = mergeConfigValues(current, selection);
+  }
+  return current;
+}
+
+/** An idle child can forget its settings even when the transcript still shows them. */
+export class IdleSessionConfigs {
+  private readonly saved = new Map<
+    string,
+    { revision: string | number; config: SessionConfig }
+  >();
+
+  remember(
+    id: string,
+    revision: string | number | undefined,
+    current: SessionConfig | undefined,
+  ): void {
+    if (!revision || !current) {
+      return;
+    }
+    // Never infer permission to edit or bypass prompts from a previous process.
+    const config = mergeConfigValues({
+      model: current.model,
+      effort: current.effort,
+      permissionMode: current.permissionMode === "plan" ? "plan" : undefined,
+    });
+    if (config) {
+      this.saved.set(id, { revision, config });
+    }
+  }
+
+  get(
+    id: string,
+    revision: string | number | undefined,
+  ): SessionConfig | undefined {
+    const saved = this.saved.get(id);
+    if (!saved) {
+      return;
+    }
+    if (saved.revision !== revision) {
+      this.saved.delete(id);
+      return;
+    }
+    return saved.config;
+  }
+
+  forget(id: string): void {
+    this.saved.delete(id);
+  }
+
+  clear(): void {
+    this.saved.clear();
+  }
+}

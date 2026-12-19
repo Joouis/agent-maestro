@@ -50,7 +50,9 @@ import {
   type AcpTransport,
 } from "./acpClient";
 import {
+  IdleSessionConfigs,
   type ParsedAcpSessionConfigState,
+  applySessionSelection,
   formatEffortLabel,
   mergeConfigValues,
   parseAcpConfigOptionsList,
@@ -858,6 +860,7 @@ export class AgyDriver implements AgentDriver {
   >();
   /** Per-session config overrides queued for `session/set_config_option` upon load or applied on live runtimes. */
   private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  private readonly idleConfigs = new IdleSessionConfigs();
   private readonly configChains = new Map<string, Promise<unknown>>();
   private readonly activeConfigUpdates = new Map<
     string,
@@ -1046,7 +1049,12 @@ export class AgyDriver implements AgentDriver {
           this.sessionBypassEnabled.delete(nativeId);
         }
 
-        const pending = this.pendingConfigOverrides.get(nativeId);
+        const queued = this.pendingConfigOverrides.get(nativeId);
+        const restored = this.idleConfigs.get(
+          nativeId,
+          this.activeTails.get(nativeId)?.lastMtimeMs,
+        );
+        const pending = applySessionSelection(restored, queued);
         const requiredPermissionMode =
           !hasDisk && forkMarker
             ? (pending?.permissionMode ??
@@ -1082,6 +1090,18 @@ export class AgyDriver implements AgentDriver {
               info.client,
               patchToApply,
             );
+            if (restored) {
+              const current = this.acpConfigBySession.get(nativeId)?.current;
+              if (
+                (applied.model && current?.model !== applied.model) ||
+                (applied.effort && current?.effort !== applied.effort)
+              ) {
+                throw new AgentControlError(
+                  "unsupported",
+                  "Antigravity could not restore the selected model and effort. Check the settings before sending again.",
+                );
+              }
+            }
             this.consumePendingOverrides(nativeId, applied);
           } catch (error) {
             logger.warn(
@@ -1090,6 +1110,8 @@ export class AgyDriver implements AgentDriver {
             );
             this.acpConfigBySession.delete(nativeId);
             this.runtimeBypassFlag.delete(nativeId);
+            // A rejected load must not leave a launch flag behind the restored Plan label.
+            this.sessionBypassEnabled.delete(nativeId);
             this.pendingConfigOverrides.delete(nativeId);
             this.lastEmittedState.delete(nativeId);
             void this.emitSessionUpdate(nativeId);
@@ -1298,7 +1320,17 @@ export class AgyDriver implements AgentDriver {
         this.applyAgyConfigUpdate(nativeId, update, true);
       },
       onTurnStart: (nativeId) => {
+        this.idleConfigs.forget(nativeId);
         this.lastErrorBySession.delete(nativeId);
+      },
+      prepareIdleRelease: (nativeId) => {
+        const revision = this.activeTails.get(nativeId)?.lastMtimeMs;
+        return () =>
+          this.idleConfigs.remember(
+            nativeId,
+            revision,
+            this.acpConfigBySession.get(nativeId)?.current,
+          );
       },
       onPromptError: async (nativeId, errorMessage) => {
         const hasDisk =
@@ -2140,6 +2172,7 @@ export class AgyDriver implements AgentDriver {
     this.forkClients.clear();
     this.managed.dispose();
     this.pendingConfigOverrides.clear();
+    this.idleConfigs.clear();
     this.acpConfigBySession.clear();
     this.sessionBypassEnabled.clear();
     this.runtimeBypassFlag.clear();
@@ -2787,7 +2820,7 @@ export class AgyDriver implements AgentDriver {
         ...(prevAcpCurrent?.model ? { model: prevAcpCurrent.model } : {}),
         ...(prevAcpCurrent?.effort ? { effort: prevAcpCurrent.effort } : {}),
       };
-      const nextPending = mergeConfigValues(
+      const nextPending = applySessionSelection(
         mergeConfigValues(carryBase, this.pendingConfigOverrides.get(nativeId)),
         normalizedPatch,
       );
@@ -2866,7 +2899,7 @@ export class AgyDriver implements AgentDriver {
             this.sessionBypassEnabled.delete(nativeId);
           }
         }
-        const nextPending = mergeConfigValues(
+        const nextPending = applySessionSelection(
           this.pendingConfigOverrides.get(nativeId),
           normalizedPatch,
         );
@@ -3402,6 +3435,10 @@ export class AgyDriver implements AgentDriver {
     if (!tail) {
       return;
     }
+    // An overlapping watcher may have sampled the file before the final append.
+    if (tail.polling) {
+      await tail.polling;
+    }
     await this.pollTail(tail, emitEvents);
   }
 
@@ -3653,15 +3690,16 @@ export class AgyDriver implements AgentDriver {
       : this.sessionBypassEnabled.has(nativeId)
         ? { permissionMode: AGY_BYPASS_PERMISSION_MODE }
         : undefined;
-    const sessionConfig = mergeConfigValues(
-      mergeConfigValues(
-        mergeConfigValues(
-          mergeConfigValues(created?.config, diskConfig),
-          forkPermissionConfig,
-        ),
-        acpConfig,
-      ),
-      this.pendingConfigOverrides.get(nativeId),
+    const queued = this.pendingConfigOverrides.get(nativeId);
+    const restored = externallyLocked
+      ? undefined
+      : this.idleConfigs.get(nativeId, tail?.lastMtimeMs);
+    const sessionConfig = applySessionSelection(
+      mergeConfigValues(created?.config, diskConfig),
+      forkPermissionConfig,
+      acpConfig,
+      restored,
+      queued,
     );
 
     return {
