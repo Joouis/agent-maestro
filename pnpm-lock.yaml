@@ -36,9 +36,15 @@ importers:
       image-size:
         specifier: ^2.0.4
         version: 2.0.4
+      jpeg-js:
+        specifier: 0.4.4
+        version: 0.4.4
       openai:
         specifier: ^6.46.0
         version: 6.46.0(ws@8.18.3)(zod@4.0.10)
+      pngjs:
+        specifier: 7.0.0
+        version: 7.0.0
       smol-toml:
         specifier: ^1.6.0
         version: 1.6.0
@@ -58,6 +64,9 @@ importers:
       "@types/node":
         specifier: 20.x
         version: 20.17.57
+      "@types/pngjs":
+        specifier: ^6.0.5
+        version: 6.0.5
       "@types/vscode":
         specifier: ^1.140.0
         version: 1.140.0
@@ -1244,6 +1253,12 @@ packages:
     resolution:
       {
         integrity: sha512-37i+OaWTh9qeK4LSHPsyRC7NahnGotNuZvjLSgcPzblpHB3rrCJxAOgI5gCdKm7coonsaX1Of0ILiTcnZjbfxA==,
+      }
+
+  "@types/pngjs@6.0.5":
+    resolution:
+      {
+        integrity: sha512-0k5eKfrA83JOZPppLtS2C7OUtyNAl2wKNxfyYl9Q5g9lPkgBl/9hNyAu6HuEH2J4XmIv2znEpkDd0SaZVxW6iQ==,
       }
 
   "@types/sarif@2.1.7":
@@ -3629,6 +3644,12 @@ packages:
         integrity: sha512-nO6jcEfZWQXDhOiBtG2KvKyEptz7RVbpGP4vTD2hLBdmNQSsCiicO2Ioinv6UI4y9ukqnBpy+XZ9H6uLNgJTlw==,
       }
 
+  jpeg-js@0.4.4:
+    resolution:
+      {
+        integrity: sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==,
+      }
+
   js-tokens@4.0.0:
     resolution:
       {
@@ -4661,6 +4682,13 @@ packages:
         integrity: sha512-Nc3IT5yHzflTfbjgqWcCPpo7DaKy4FnpB0l/zCAW0Tc7jxAiuqSxHasntB3D7887LSrA93kDJ9IXovxJYxyLCA==,
       }
     engines: { node: ">=4" }
+
+  pngjs@7.0.0:
+    resolution:
+      {
+        integrity: sha512-LKWqWJRhstyYo9pGvgor/ivk2w94eSjE3RGVuzLGlr3NmD8bf7RcYGze1mNdEHRP6TRP6rMuDHk5t44hnTRyow==,
+      }
+    engines: { node: ">=14.19.0" }
 
   possible-typed-array-names@1.1.0:
     resolution:
@@ -6816,6 +6844,10 @@ snapshots:
 
   "@types/normalize-package-data@2.4.4": {}
 
+  "@types/pngjs@6.0.5":
+    dependencies:
+      "@types/node": 20.17.57
+
   "@types/sarif@2.1.7": {}
 
   "@types/vscode@1.140.0": {}
@@ -8427,6 +8459,8 @@ snapshots:
 
   javascript-natural-sort@0.7.1: {}
 
+  jpeg-js@0.4.4: {}
+
   js-tokens@4.0.0: {}
 
   js-yaml@3.14.1:
@@ -9016,6 +9050,8 @@ snapshots:
   pluralize@2.0.0: {}
 
   pluralize@8.0.0: {}
+
+  pngjs@7.0.0: {}
 
   possible-typed-array-names@1.1.0: {}
 
