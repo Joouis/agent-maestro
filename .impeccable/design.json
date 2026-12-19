@@ -58,8 +58,8 @@
       },
       {
         "name": "site-hero",
-        "value": "0.5s",
-        "purpose": "Staggered entrance of the website hero."
+        "value": "none",
+        "purpose": "The headline, five staff lines and setup examples stay still."
       }
     ],
     "breakpoints": [
@@ -80,7 +80,7 @@
         "value": "420px"
       },
       {
-        "name": "guide-inline-brand-min",
+        "name": "guide-devices-min",
         "value": "481px"
       },
       {
@@ -277,17 +277,17 @@
       "guide-action": {
         "role": "primary",
         "displayName": "Guide Action",
-        "canonical": "#70dfc9"
+        "canonical": "#a5b4fc"
       },
       "guide-on-action": {
         "role": "neutral",
         "displayName": "Guide On Action",
-        "canonical": "#082e2c"
+        "canonical": "#171d42"
       },
       "guide-light-action": {
         "role": "primary",
         "displayName": "Guide Light Action",
-        "canonical": "#006f68"
+        "canonical": "#4f46e5"
       },
       "site-background": {
         "role": "neutral",
@@ -453,7 +453,7 @@
       "refersTo": "guide-forward",
       "description": "VS Code dark theme, step two.",
       "html": "<button class=\"ds-forward\" type=\"button\">Forward a Port</button>",
-      "css": ".ds-forward{border:0;background:#70dfc9;color:#082e2c;padding:6px 14px;border-radius:6px;font:600 max(13px,var(--vscode-font-size,13px))/1.5 var(--vscode-font-family,system-ui);cursor:pointer}.ds-forward:hover,.ds-forward:active{filter:brightness(1.08)}.ds-forward:focus-visible{outline:2px solid #70dfc9;outline-offset:3px}"
+      "css": ".ds-forward{border:0;background:#a5b4fc;color:#171d42;padding:8px 16px;border-radius:9px;font:600 max(14px,var(--vscode-font-size,13px))/1.55 \"Instrument Sans\",system-ui,sans-serif;cursor:pointer}.ds-forward:hover,.ds-forward:active{background:#c7d2fe}.ds-forward:focus-visible{outline:2px solid #a5b4fc;outline-offset:3px}"
     },
     {
       "name": "Marketplace installation",
@@ -466,7 +466,7 @@
   ],
   "narrative": {
     "northStar": "Show what needs attention first and keep each decision in the context of its conversation.",
-    "overview": "Agent Maestro has three visible environments. The website introduces the extension, VS Code hosts setup and diagnostics, and Podium carries the conversation across devices. Their shared identifier is the wand with gold sparkles. The website and Podium share typefaces. VS Code uses the workbench fonts.\n\nThe [product brief](PRODUCT.md) prioritizes resuming work on a phone while supporting sustained desktop use. Show what needs attention first and keep each decision in the context of its conversation. The values above describe existing implementations. The [Impeccable panel data](.impeccable/design.json) includes isolated examples.",
+    "overview": "Agent Maestro has three visible environments. The website introduces the extension, VS Code hosts setup and diagnostics, and Podium carries the conversation across devices. Their shared identifier is the wand with gold sparkles. The website, Podium and Podium Setup share typefaces. Native VS Code controls use the workbench fonts.\n\nThe [product brief](PRODUCT.md) prioritizes resuming work on a phone while supporting sustained desktop use. Show what needs attention first and keep each decision in the context of its conversation. The values above describe existing implementations. The [Impeccable panel data](.impeccable/design.json) includes isolated examples.",
     "keyCharacteristics": [
       "Podium places the conversation between session navigation and a bottom composer. It supports light, dark and system themes.",
       "VS Code supplies native commands, pickers, prompts and notifications. Podium Anywhere has a dedicated four-step webview.",
@@ -487,6 +487,6 @@
   "designMdFingerprint": {
     "algorithm": "sha256",
     "normalization": "lf-v1",
-    "digest": "bfd9bf80086b7cefef14e027b3d046e37320456a9331aecb97b5000977838ca9"
+    "digest": "63b36959e73447a56bb2c6fa27563a2dea292b5e4678d2bb77d31bc775c45d94"
   }
 }

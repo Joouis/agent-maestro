@@ -58,6 +58,12 @@ export function registerPodiumSetupCommands(
   clipboard: Pick<vscode.Clipboard, "readText" | "writeText"> = vscode.env
     .clipboard,
 ): void {
+  const assets = vscode.Uri.joinPath(
+    context.extensionUri,
+    "dist",
+    "web",
+    "assets",
+  );
   let panel: vscode.WebviewPanel | undefined;
   let address: string | undefined;
   let step: "forward" | "manual" = "forward";
@@ -86,6 +92,12 @@ export function registerPodiumSetupCommands(
       address = undefined;
     }
     const html = podiumSetupHtml(
+      {
+        href: panel.webview
+          .asWebviewUri(vscode.Uri.joinPath(assets, "setup-fonts.css"))
+          .toString(),
+        cspSource: panel.webview.cspSource,
+      },
       port,
       isRunning,
       keyStatus,
@@ -113,7 +125,7 @@ export function registerPodiumSetupCommands(
         vscode.ViewColumn.Active,
         {
           enableScripts: false,
-          localResourceRoots: [],
+          localResourceRoots: [assets],
           enableCommandUris: Object.values(guideCommands),
         },
       );

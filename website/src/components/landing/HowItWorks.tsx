@@ -1,88 +1,76 @@
-import { motion } from "framer-motion";
-import { Download, Rocket, Terminal } from "lucide-react";
+import { ArrowUpRight, Plus } from "lucide-react";
 
-const steps = [
+const questions = [
   {
-    icon: Download,
-    step: "01",
-    title: "Install Extension",
-    description:
-      "Install Agent Maestro and sign in to GitHub Copilot with an available model.",
+    question: "Do I need a Copilot account?",
+    answer:
+      "To use the model proxy, sign in to GitHub Copilot in VS Code. Your account determines which models you can use and how much usage you have. Podium works independently with the providers your agents already use.",
   },
   {
-    icon: Terminal,
-    step: "02",
-    title: "Run Setup Command",
-    description:
-      "Use Command Palette to configure Claude Code, Claude Desktop, Codex, Gemini CLI, or Grok Build.",
+    question: "Can I connect a tool that isn’t listed?",
+    answer:
+      "If it accepts a custom API endpoint, you can try the local proxy. It supports OpenAI Chat Completions and Responses, Anthropic Messages and Gemini requests. Podium reads sessions from Codex, Claude Code, GitHub Copilot and Antigravity CLI.",
   },
   {
-    icon: Rocket,
-    step: "03",
-    title: "Start Building",
-    description:
-      "Use your favorite AI coding tools with VS Code's built-in language models.",
+    question: "What stays on my computer?",
+    answer:
+      "Your agent runs commands and changes files on the computer hosting the session. Podium streams history and file previews to your browser. Model requests go to the configured provider. If you use the proxy’s web search, Exa receives the query and page URLs.",
+  },
+  {
+    question: "How do I connect my phone?",
+    answer:
+      "Run Agent Maestro: Set Up Podium Anywhere in VS Code. Save your Admin API Key, forward the port privately and scan the QR code. Sign in to the tunnel with the same GitHub account, then enter the Admin key in Podium. Keep the computer awake and VS Code open.",
+  },
+  {
+    question: "Can I reply to a session I started in a terminal?",
+    answer:
+      "Opening a session leaves the original client in control. Podium checks whether it can deliver a reply to that session. Some clients support approvals or live viewing only. Choose your client above for details.",
+  },
+  {
+    question: "What changes when I upgrade from v2?",
+    answer:
+      "Version 3 retires the Roo and Cline task APIs and the MCP task server. The Admin key protects Podium and the control API. Set a separate LLM key to require authentication for direct local model requests. Podium Anywhere requires the Admin key even on a private VS Code tunnel.",
   },
 ];
 
-const HowItWorks = () => {
+export default function HowItWorks() {
   return (
-    <section className="py-24 md:py-32 relative">
-      <div className="container mx-auto px-6">
-        {/* Section header */}
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true }}
-          transition={{ duration: 0.5 }}
-          className="text-center max-w-2xl mx-auto mb-16"
-        >
-          <h2 className="text-3xl md:text-4xl font-bold mb-4">
-            Get Started in <span className="text-gradient">Minutes</span>
+    <section
+      aria-labelledby="questions-title"
+      id="questions"
+      className="border-y bg-[#0b1425]/70"
+    >
+      <div className="page-section grid items-start gap-8 lg:grid-cols-[2fr_3fr] lg:gap-16">
+        <div>
+          <h2 id="questions-title" className="section-heading">
+            Before you{" "}
+            <span className="font-newsreader text-blue-300">start.</span>
           </h2>
-          <p className="text-muted-foreground text-lg">
-            Three simple steps to supercharge your AI development workflow.
-          </p>
-        </motion.div>
-
-        {/* Steps */}
-        <div className="relative">
-          {/* Connection line */}
-          <div className="hidden lg:block absolute top-1/2 left-0 right-0 h-px bg-gradient-to-r from-transparent via-border to-transparent -translate-y-1/2" />
-
-          <div className="grid md:grid-cols-3 gap-8 lg:gap-12">
-            {steps.map((step, index) => (
-              <motion.div
-                key={index}
-                initial={{ opacity: 0, y: 20 }}
-                whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true }}
-                transition={{ duration: 0.5, delay: index * 0.1 }}
-                className="relative text-center"
-              >
-                {/* Step number */}
-                <div className="relative z-10 mx-auto mb-6">
-                  <div className="w-20 h-20 rounded-2xl glass-card flex items-center justify-center mx-auto glow-primary">
-                    <step.icon className="w-8 h-8 text-primary" />
-                  </div>
-                  <div className="absolute -top-2 -right-2 w-8 h-8 rounded-full bg-primary flex items-center justify-center">
-                    <span className="text-xs font-bold text-primary-foreground">
-                      {step.step}
-                    </span>
-                  </div>
-                </div>
-
-                <h3 className="text-xl font-semibold mb-3">{step.title}</h3>
-                <p className="text-muted-foreground text-sm leading-relaxed max-w-xs mx-auto">
-                  {step.description}
-                </p>
-              </motion.div>
-            ))}
-          </div>
+          <a
+            href="https://github.com/Joouis/agent-maestro/blob/main/docs/user-guide.md"
+            className="mt-3 inline-flex min-h-11 items-center gap-1 text-sm font-medium text-blue-300 underline-offset-4 hover:underline"
+          >
+            Read the setup guide{" "}
+            <ArrowUpRight className="size-4" aria-hidden="true" />
+          </a>
+        </div>
+        <div className="divide-y border-y">
+          {questions.map(({ question, answer }) => (
+            <details className="group" key={question}>
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-4 py-5 text-base font-medium leading-snug text-slate-100 hover:text-blue-300 sm:text-lg [&::-webkit-details-marker]:hidden">
+                {question}
+                <Plus
+                  aria-hidden="true"
+                  className="size-5 shrink-0 text-blue-300 group-open:rotate-45 motion-safe:transition-transform"
+                />
+              </summary>
+              <p className="max-w-prose pb-6 text-base leading-relaxed text-slate-300 sm:pr-7">
+                {answer}
+              </p>
+            </details>
+          ))}
         </div>
       </div>
     </section>
   );
-};
-
-export default HowItWorks;
+}

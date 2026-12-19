@@ -4,8 +4,6 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Agent Maestro Design System - Elegant Dark Theme */
-
 @layer base {
   :root {
     --background: 222 47% 6%;
@@ -38,12 +36,6 @@
 
     --radius: 0.75rem;
 
-    /* Custom tokens */
-    --glow-primary: 217 91% 60%;
-    --glow-accent: 263 70% 58%;
-    --gradient-start: 217 91% 60%;
-    --gradient-end: 263 70% 58%;
-
     /* Surface variants */
     --surface-elevated: 222 47% 10%;
     --surface-glass: 222 47% 12%;
@@ -64,6 +56,16 @@
     @apply bg-background text-foreground antialiased;
   }
 
+  html {
+    color-scheme: dark;
+    scroll-padding-top: 4.5rem;
+  }
+
+  :focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: 4px;
+  }
+
   @media (prefers-reduced-motion: no-preference) {
     html {
       scroll-behavior: smooth;
@@ -72,175 +74,128 @@
 }
 
 @layer components {
-  /* Gradient text */
-  .text-gradient {
-    @apply bg-clip-text text-transparent;
-    background-image: linear-gradient(
-      135deg,
-      hsl(var(--gradient-start)) 0%,
-      hsl(var(--gradient-end)) 100%
-    );
+  .page-width,
+  .page-section {
+    @apply mx-auto w-full max-w-[1200px] px-5 sm:px-10;
   }
 
-  /* Glow effects */
-  .glow-primary {
-    box-shadow: 0 0 40px -10px hsl(var(--glow-primary) / 0.5);
+  .page-section {
+    @apply py-16 sm:py-20 lg:py-24;
   }
 
-  .glow-accent {
-    box-shadow: 0 0 40px -10px hsl(var(--glow-accent) / 0.5);
+  .section-heading {
+    @apply text-balance font-semibold leading-[1.12] tracking-[-0.035em];
+    font-size: clamp(2rem, 3.55vw, 3rem);
   }
 
-  /* Glass morphism card */
-  .glass-card {
-    @apply backdrop-blur-xl border border-border/50;
-    background: linear-gradient(
-      135deg,
-      hsl(var(--surface-glass) / 0.6) 0%,
-      hsl(var(--surface-glass) / 0.3) 100%
-    );
+  .section-copy {
+    @apply text-base leading-relaxed text-slate-300 lg:text-lg lg:leading-relaxed;
   }
 
-  /* Elevated surface */
-  .surface-elevated {
-    background: hsl(var(--surface-elevated));
+  .hero,
+  .install {
+    position: relative;
+    isolation: isolate;
   }
 
-  /* Hero gradient background */
-  .hero-gradient {
+  .hero {
     background:
+      linear-gradient(#080f1f 4.5rem, transparent 32%),
       radial-gradient(
-        ellipse 80% 50% at 50% -20%,
-        hsl(var(--glow-primary) / 0.15) 0%,
-        transparent 50%
+        ellipse 57% 67% at 81% 53%,
+        #234c7e,
+        #142f54 43%,
+        #0c1a31 76%,
+        transparent
       ),
-      radial-gradient(
-        ellipse 60% 40% at 80% 0%,
-        hsl(var(--glow-accent) / 0.1) 0%,
-        transparent 50%
-      );
+      linear-gradient(108deg, #080f1f 8%, #0a1425 95%);
   }
 
-  /* Feature icon container */
-  .feature-icon {
-    @apply p-3 rounded-xl;
-    background: linear-gradient(
-      135deg,
-      hsl(var(--primary) / 0.15) 0%,
-      hsl(var(--accent) / 0.1) 100%
-    );
-    border: 1px solid hsl(var(--primary) / 0.2);
-  }
-
-  /* Code block styling */
-  .code-block {
-    @apply rounded-lg font-mono text-sm;
-    background: hsl(var(--background));
-    border: 1px solid hsl(var(--border));
-  }
-
-  /* Animated underline */
-  .animated-underline {
-    @apply relative;
-  }
-
-  .animated-underline::after {
+  .hero::before,
+  .install::before {
     content: "";
-    @apply absolute bottom-0 left-0 w-full h-0.5 origin-left scale-x-0 transition-transform duration-300;
-    background: linear-gradient(90deg, hsl(var(--primary)), hsl(var(--accent)));
-  }
-
-  .animated-underline:hover::after {
-    @apply scale-x-100;
-  }
-
-  /* Demo frame */
-  .demo-frame {
-    @apply rounded-xl overflow-hidden;
-    background: linear-gradient(
-      135deg,
-      hsl(var(--primary) / 0.1) 0%,
-      hsl(var(--accent) / 0.05) 100%
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background: url("/staff.svg") center / 100% 100% no-repeat;
+    mask-image: linear-gradient(
+      to right,
+      black 25%,
+      #0004 40%,
+      #0009 52%,
+      black 68%
     );
-    border: 1px solid hsl(var(--border));
-    box-shadow:
-      0 0 0 1px hsl(var(--border)),
-      0 25px 50px -12px hsl(var(--background) / 0.8);
-  }
-}
-
-@layer utilities {
-  /* Fade in animation */
-  .animate-fade-in {
-    animation: fadeIn 0.6s ease-out forwards;
   }
 
-  .animate-fade-in-up {
-    animation: fadeInUp 0.6s ease-out forwards;
+  .hero-layout {
+    min-height: min(100svh, 62rem);
+    padding-block: clamp(6rem, 12.5svh, 8.875rem)
+      clamp(2.25rem, 6.5svh, 5.125rem);
   }
 
-  .animate-fade-in-delay-1 {
-    animation: fadeInUp 0.6s ease-out 0.1s forwards;
-    opacity: 0;
-  }
-
-  .animate-fade-in-delay-2 {
-    animation: fadeInUp 0.6s ease-out 0.2s forwards;
-    opacity: 0;
-  }
-
-  .animate-fade-in-delay-3 {
-    animation: fadeInUp 0.6s ease-out 0.3s forwards;
-    opacity: 0;
-  }
-
-  @keyframes fadeIn {
-    from {
-      opacity: 0;
+  @media (max-width: 63.999rem) {
+    .hero {
+      background:
+        radial-gradient(
+          ellipse 100% 55% at 74% 67%,
+          #224779,
+          #102441 54%,
+          transparent
+        ),
+        #090f1d;
     }
-    to {
-      opacity: 1;
+    .hero::before {
+      inset: 32% 0 8%;
+      mask-image: none;
+    }
+    .hero-layout {
+      min-height: auto;
+      padding-block: 6rem 3.5rem;
     }
   }
 
-  @keyframes fadeInUp {
-    from {
-      opacity: 0;
-      transform: translateY(20px);
+  .install {
+    background:
+      radial-gradient(ellipse 70% 100% at 15% 110%, #163662, transparent),
+      #080f1f;
+  }
+
+  .install::before {
+    opacity: 0.55;
+    mask-image: linear-gradient(
+      to right,
+      black,
+      transparent 42%,
+      transparent 75%,
+      black
+    );
+  }
+
+  @screen md {
+    .demo-step::before {
+      content: "";
+      position: absolute;
+      width: 1px;
+      left: 1rem;
+      inset-block: 0;
+      @apply bg-slate-700;
     }
-    to {
-      opacity: 1;
-      transform: translateY(0);
+
+    .demo-step:first-child::before {
+      top: 1.75rem;
+    }
+
+    .demo-step:last-child::before {
+      height: 1.75rem;
     }
   }
 
-  /* Floating animation */
-  .animate-float {
-    animation: float 6s ease-in-out infinite;
-  }
-
-  @keyframes float {
-    0%,
-    100% {
-      transform: translateY(0);
-    }
-    50% {
-      transform: translateY(-10px);
-    }
-  }
-
-  /* Pulse glow */
-  .animate-pulse-glow {
-    animation: pulseGlow 3s ease-in-out infinite;
-  }
-
-  @keyframes pulseGlow {
-    0%,
-    100% {
-      box-shadow: 0 0 20px -5px hsl(var(--primary) / 0.3);
-    }
-    50% {
-      box-shadow: 0 0 40px -5px hsl(var(--primary) / 0.5);
-    }
+  .demo-light {
+    position: absolute;
+    z-index: -1;
+    inset: -8% 0;
+    background: radial-gradient(ellipse, #244c82 0%, transparent 70%);
+    pointer-events: none;
   }
 }

@@ -1,4 +1,6 @@
 import * as assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import * as path from "node:path";
 import { mock } from "node:test";
 import * as vscode from "vscode";
 
@@ -24,6 +26,10 @@ suite("Podium setup", () => {
     await extension.activate();
   });
 
+  const fonts = {
+    href: "https://file+.vscode-resource.vscode-cdn.net/extension/dist/web/assets/setup-fonts.css",
+    cspSource: "https://*.vscode-cdn.net",
+  };
   const port = 33489;
   const origin = "https://example-33489.usw2.devtunnels.ms";
   const expected = origin + "/podium";
@@ -87,7 +93,11 @@ suite("Podium setup", () => {
   test("reflects the running server and applied Admin status while the guide stays visible", async () => {
     const commands = new Map<string, (...args: unknown[]) => Promise<void>>();
     const closed = new vscode.EventEmitter<void>();
-    const webview = { html: "" };
+    const webview = {
+      html: "",
+      cspSource: fonts.cspSource,
+      asWebviewUri: () => vscode.Uri.parse(fonts.href),
+    };
     let locked = true;
     let configured = true;
     const context = {
@@ -127,15 +137,24 @@ suite("Podium setup", () => {
           });
         }
       }) as typeof execute;
-      vscode.window.createWebviewPanel = () =>
-        ({
+      vscode.window.createWebviewPanel = (_type, _title, _column, options) => {
+        assert.equal(options?.enableScripts, false);
+        assert.deepEqual(options?.localResourceRoots, [
+          vscode.Uri.joinPath(context.extensionUri, "dist", "web", "assets"),
+        ]);
+        assert.deepEqual(
+          options?.enableCommandUris,
+          Object.values(guideCommands),
+        );
+        return {
           active: true,
           webview,
           reveal() {},
           onDidChangeViewState() {},
           onDidDispose: closed.event,
           dispose: () => closed.fire(),
-        }) as unknown as vscode.WebviewPanel;
+        } as unknown as vscode.WebviewPanel;
+      };
       registerPodiumSetupCommands(proxy, context, {
         async writeText() {
           assert.fail("Unexpected clipboard write");
@@ -232,7 +251,11 @@ suite("Podium setup", () => {
       subscriptions: [],
       extensionUri: vscode.Uri.file(process.cwd()),
     } as unknown as vscode.ExtensionContext;
-    const webview = { html: "" };
+    const webview = {
+      html: "",
+      cspSource: fonts.cspSource,
+      asWebviewUri: () => vscode.Uri.parse(fonts.href),
+    };
     let active: boolean;
     let contents: string;
     let replacement: string | undefined;
@@ -651,7 +674,7 @@ suite("Podium setup", () => {
       [true, "unset", "Set Admin API Key"],
       [true, "locked", "Unlock VS Code"],
     ] as const) {
-      const html = podiumSetupHtml(port, running, status, expected);
+      const html = podiumSetupHtml(fonts, port, running, status, expected);
       assert.equal(html.match(/<li\b/g)?.length, 4);
       assert.match(html, /aria-current="step">\s*<span>1<\/span>/);
       assert.ok(html.includes(help));
@@ -665,11 +688,11 @@ suite("Podium setup", () => {
 
   test("keeps descriptions and actions inside the current step only", () => {
     for (const [html, step] of [
-      [podiumSetupHtml(port, true, "unset"), 1],
-      [podiumSetupHtml(port, true, "set"), 2],
-      [podiumSetupHtml(port, true, "set", undefined, "checking"), 3],
-      [podiumSetupHtml(port, true, "set", undefined, "manual"), 3],
-      [podiumSetupHtml(port, true, "set", expected), 4],
+      [podiumSetupHtml(fonts, port, true, "unset"), 1],
+      [podiumSetupHtml(fonts, port, true, "set"), 2],
+      [podiumSetupHtml(fonts, port, true, "set", undefined, "checking"), 3],
+      [podiumSetupHtml(fonts, port, true, "set", undefined, "manual"), 3],
+      [podiumSetupHtml(fonts, port, true, "set", expected), 4],
     ] as const) {
       const items = html.match(/<li\b[^>]*>[\s\S]*?<\/li>/g)!;
       assert.equal(items.length, 4);
@@ -684,7 +707,7 @@ suite("Podium setup", () => {
   });
 
   test("shows port setup first and allows manual QR generation as a separate step", () => {
-    const page = podiumSetupHtml(port, true, "set");
+    const page = podiumSetupHtml(fonts, port, true, "set");
     const items = page.match(/<li\b[^>]*>[\s\S]*?<\/li>/g)!;
     assert.equal(items.length, 4);
     assert.match(items[1], /Forward port <bdi>33489<\/bdi>/);
@@ -704,7 +727,14 @@ suite("Podium setup", () => {
       Array.from(page.matchAll(/href="command:([^"]+)"/g), (match) => match[1]),
       [guideCommands.forward, guideCommands.manual],
     );
-    const options = podiumSetupHtml(port, true, "set", undefined, "manual");
+    const options = podiumSetupHtml(
+      fonts,
+      port,
+      true,
+      "set",
+      undefined,
+      "manual",
+    );
     assert.match(options, /Copy Address and Show QR Code/);
     assert.match(options, /phone icon/);
     assert.match(options, /choose Show Podium QR Code from the menu/);
@@ -718,8 +748,41 @@ suite("Podium setup", () => {
     );
   });
 
+  test("the setup stylesheet uses the fonts from the Podium build", async () => {
+    const extension = vscode.extensions.getExtension("Joouis.agent-maestro")!;
+    const assets = path.join(extension.extensionPath, "dist/web/assets");
+    const css = await readFile(path.join(assets, "setup-fonts.css"), "utf8");
+    const urls = Array.from(
+      css.matchAll(/url\("\.\/([^"]+\.woff2)"\)/g),
+      ([, name]) => name,
+    );
+    assert.equal(urls.length, 3);
+    for (const file of urls) {
+      const font = await readFile(path.join(assets, file));
+      assert.equal(font.toString("ascii", 0, 4), "wOF2");
+    }
+  });
+
+  test("loads the shared fonts locally and keeps reload help available without scripts", () => {
+    for (const page of [
+      podiumSetupHtml(fonts, port, false, "unset"),
+      podiumSetupHtml(fonts, port, true, "set"),
+      podiumSetupHtml(fonts, port, true, "set", expected),
+    ]) {
+      assert.ok(page.includes(`href="${fonts.href}"`));
+      assert.ok(page.includes(`font-src ${fonts.cspSource}`));
+      assert.doesNotMatch(page, /<script|script-src|https?:\/\/fonts\./);
+      assert.match(page, /<summary>.*reloading VS Code.*<\/summary>/);
+      assert.match(
+        page,
+        /Stop Forwarding.*Forward port <bdi>33489<\/bdi> again/,
+      );
+      assert.doesNotMatch(page, /23333/);
+    }
+  });
+
   test("embeds the QR locally and displays the destination for verification", () => {
-    const html = podiumSetupHtml(port, true, "set", expected);
+    const html = podiumSetupHtml(fonts, port, true, "set", expected);
     assert.equal(html.match(/<li\b/g)?.length, 4);
     assert.match(html, /aria-current="step">\s*<span>4<\/span>/);
     assert.ok(!html.includes(guideCommands.copy));

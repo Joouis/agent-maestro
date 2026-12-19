@@ -377,6 +377,39 @@ describe("SessionSidebar", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Show SDK & Exec" }));
     expect(screen.getByText("Claude SDK")).toBeTruthy();
   });
+  it("keeps running status accessible in each view and labels requests that need attention", () => {
+    vi.spyOn(api, "fetchSessionProjects").mockResolvedValue([]);
+    renderSidebar({
+      sessions: [
+        makeSession({
+          id: "codex:run",
+          title: "Test login",
+          status: "running",
+        }),
+        makeSession({
+          id: "codex:ask",
+          title: "Choose theme",
+          status: "waiting_question",
+        }),
+        makeSession({
+          id: "codex:approve",
+          title: "Update docs",
+          status: "waiting_approval",
+        }),
+      ],
+    });
+    for (const view of ["Activity", "By project", "All"]) {
+      fireEvent.click(screen.getByRole("button", { name: view + " view" }));
+      const row = screen.getByRole("button", { name: /Test login.*Running/ });
+      const status = within(row).getByTitle("Running");
+      expect(
+        within(status).getByText("Running").classList.contains("sr-only"),
+      ).toBe(true);
+      expect(screen.getByText("Question")).toBeTruthy();
+      expect(screen.getByText("Approval")).toBeTruthy();
+    }
+  });
+
   it("shows background results in priority order, then marks them read on selection", () => {
     const ask = makeSession({
       id: "codex:ask",
@@ -912,6 +945,26 @@ describe("SessionSidebar", () => {
       target: { value: "" },
     });
     expect(screen.queryByLabelText("Session title")).toBeNull();
+  });
+
+  it("restores focus to the row if the pencil becomes hidden during rename", () => {
+    const { container } = renderSidebar({ sessions: [makeSession({})] });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Refactor proxy" }),
+    );
+    // happy-dom does not apply the responsive rules that make focus() a no-op.
+    const focus = HTMLButtonElement.prototype.focus;
+    vi.spyOn(HTMLButtonElement.prototype, "focus").mockImplementation(function (
+      this: HTMLButtonElement,
+    ) {
+      if (!this.hasAttribute("data-rename-trigger")) focus.call(this);
+    });
+    fireEvent.keyDown(screen.getByLabelText("Session title"), {
+      key: "Escape",
+    });
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-session-row="codex:1"]'),
+    );
   });
 
   it("keeps inline rename error visible when a 409 refresh flips capabilities.renameSession to false", async () => {

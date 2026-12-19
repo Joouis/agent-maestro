@@ -22,6 +22,12 @@ For a model setup, success means getting a response in the chosen client. For a 
 
 ## Positioning
 
+**Your coding agents, in concert.** Agent Maestro is a VS Code extension for developers who already have a favorite coding client. It gives them a choice of Copilot models at their desk and a way to follow their agents when they step away.
+
+Lead with the job the reader came to do. A Claude Code user should find the exact setup command and see where settings will change. Someone with a running session should be able to open Podium immediately and keep their current provider. The [client selector](website/src/components/landing/Features.tsx) answers these questions separately for each tool.
+
+Use the login redirect example across the [website](website/src/components/landing/Demo.tsx), [README](README.md) and store listings. Claude needs permission to run a regression test. The developer checks the change, allows one run and asks about expired sessions. That sequence shows who runs the command, which decision is being made and where the reply lands.
+
 The [API bridge](README.md#quick-start) translates OpenAI, Anthropic and Gemini requests through the VS Code Language Model API. Model availability and usage limits follow the connected account. Client tools run in the client.
 
 Podium reads native session history and uses each agent's supported controls. Agents can keep their existing model providers. Reading a session leaves the original client in control. Closing Podium leaves the agent running. The serving VS Code window must stay available for remote access.
@@ -50,7 +56,7 @@ Podium reads native session history and uses each agent's supported controls. Ag
 
 ## Evidence on Hand
 
-The [setup recording](assets/configure-claude-code-demo.gif) demonstrates Claude Code configuration. The [website](website/src/components/landing/Demo.tsx) uses this recording. Check the [changelog](CHANGELOG.md) for released capabilities, the [release checklist](docs/v3-release-checklist.md) for validation and the [roadmap](docs/podium/roadmap.md) for unfinished work.
+The [walkthrough](website/public/demo/handoff.gif) uses the production Podium UI with a fictional session and an illustrated alert. The [desktop view](website/public/demo/desktop.png) and [code review](website/public/demo/review.png) show the same fix. The [earlier setup recording](assets/configure-claude-code-demo.gif) covers Claude Code configuration. Check the [changelog](CHANGELOG.md) for released capabilities, the [release checklist](docs/v3-release-checklist.md) for validation and the [roadmap](docs/podium/roadmap.md) for unfinished work.
 
 ## Product Principles
 

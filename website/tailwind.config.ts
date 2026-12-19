@@ -57,10 +57,6 @@ export default {
           elevated: "hsl(var(--surface-elevated))",
           glass: "hsl(var(--surface-glass))",
         },
-        glow: {
-          primary: "hsl(var(--glow-primary))",
-          accent: "hsl(var(--glow-accent))",
-        },
       },
       borderRadius: {
         lg: "var(--radius)",

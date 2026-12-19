@@ -22,6 +22,30 @@ export default defineConfig({
     react(),
     tailwindcss(),
     {
+      name: "podium-setup-fonts",
+      apply: "build",
+      generateBundle(_, bundle) {
+        // The setup webview shares Podium's hashed fonts without loading its app CSS.
+        let css = readFileSync(
+          new URL("../assets/fonts/fonts.css", import.meta.url),
+          "utf8",
+        );
+        for (const asset of Object.values(bundle)) {
+          if (asset.type === "asset" && asset.fileName.endsWith(".woff2")) {
+            css = css.replace(
+              "./" + asset.names[0],
+              asset.fileName.replace(/^assets\//, "./"),
+            );
+          }
+        }
+        this.emitFile({
+          type: "asset",
+          fileName: "assets/setup-fonts.css",
+          source: css,
+        });
+      },
+    },
+    {
       name: "podium-build-id",
       apply: "build",
       // The emitted HTML includes the hashed JS and CSS paths, even for builds with the same version.

@@ -43,7 +43,7 @@ function CommandPalettePreview() {
           <GitBranch className="size-5" strokeWidth={1.5} />
           <Blocks className="size-5" strokeWidth={1.5} />
         </div>
-        <div className="mx-2 my-4 min-w-0 flex-1 rounded-lg bg-[#202939] p-1.5 text-[0.8125rem] font-medium leading-5 shadow-lg [container-type:inline-size] sm:m-5 sm:text-sm">
+        <div className="mx-2 my-2.5 min-w-0 flex-1 rounded-lg bg-[#202939] p-1.5 text-[0.8125rem] font-medium leading-5 shadow-lg [container-type:inline-size] sm:m-5 sm:text-sm">
           <div className="mb-1.5 flex items-center rounded border border-blue-400 bg-[#101722] px-2 py-1.5">
             <ChevronRight className="mr-1 size-4 shrink-0 text-blue-300" />
             <span>
@@ -54,7 +54,7 @@ function CommandPalettePreview() {
           {["Claude Code", "Codex", "Gemini CLI"].map((name, i) => (
             <div
               key={name}
-              className={`flex items-center gap-1 rounded px-2 py-1.5 ${i === 0 ? "bg-[#164978] text-white" : "text-slate-200"}`}
+              className={`flex items-center gap-1 rounded px-2 py-1 sm:py-1.5 ${i === 0 ? "bg-[#164978] text-white" : "text-slate-200"}`}
             >
               <span>
                 <span className="hidden font-normal opacity-80 [@container(min-width:23rem)]:inline">
@@ -86,7 +86,7 @@ function SetupPreview() {
       <CommandPalettePreview />
       <div
         aria-hidden="true"
-        className="ml-auto mt-3 w-full max-w-xs space-y-2.5 rounded-2xl border border-[#7c86ff]/30 bg-slate-900 p-4 shadow-2xl"
+        className="ml-auto mt-3 w-full max-w-xs space-y-2 rounded-2xl border border-[#7c86ff]/30 bg-slate-900 p-3 shadow-2xl sm:space-y-2.5 sm:p-4"
       >
         <div className="flex items-center gap-2 border-b border-slate-700/70 pb-3">
           <img src="/logo.svg" alt="" width="20" height="20" />
@@ -103,7 +103,7 @@ function SetupPreview() {
           <ShieldAlert className="size-3.5 text-[#a3b3ff]" strokeWidth={2.15} />
           Approval needed
         </div>
-        <code className="block break-words rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs leading-relaxed text-slate-200">
+        <code className="block break-words rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-xs leading-relaxed sm:p-3 text-slate-200">
           pnpm test login.test.ts
         </code>
         <div className="grid grid-cols-2 items-center gap-2 text-center text-xs font-medium">
@@ -120,54 +120,46 @@ function SetupPreview() {
 }
 
 const Hero = () => (
-  <section className="mx-auto grid max-w-[1320px] items-center gap-10 px-5 pb-16 pt-28 sm:px-10 lg:min-h-[95svh] lg:grid-cols-2 lg:gap-12 lg:pb-20 lg:pt-36">
-    <div className="mx-auto min-w-0 max-w-xl">
-      <h1 className="text-[clamp(1.75rem,8.5vw,3.75rem)] font-[650] leading-[1.06] tracking-[-0.038em] lg:text-[clamp(2.75rem,4.75vw,4rem)]">
-        Your coding agents,{" "}
-        <span className="font-newsreader block pt-[0.08em] text-[1.12em] leading-[1.08] tracking-[-0.03em] text-blue-300">
-          in concert.
-        </span>
-      </h1>
-      <div className="mt-6 max-w-lg space-y-3 text-base leading-relaxed text-slate-300 sm:text-lg">
-        <p>
-          Connect Claude Code, Codex and Gemini CLI to GitHub Copilot models
-          from the VS Code Command Palette.
-        </p>
-        <p>
-          Podium brings your sessions together, even across model providers.
-          Review requests and reply from your phone.
-        </p>
-      </div>
-      <div className="mt-7 flex flex-wrap items-center gap-x-4 gap-y-2">
-        <Button
-          size="lg"
-          asChild
-          className="max-w-full bg-blue-400 px-5 text-slate-950 hover:bg-blue-300"
-        >
-          <a
-            href="https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro"
-            target="_blank"
-            rel="noopener noreferrer"
+  <section className="hero">
+    <div className="hero-layout mx-auto grid max-w-[1320px] items-center justify-items-center gap-7 sm:gap-10 px-5 sm:px-10 lg:grid-cols-[1.17fr_1fr] lg:justify-items-stretch">
+      <div className="w-full min-w-0 max-w-xl lg:max-w-none">
+        <h1 className="text-[clamp(1.75rem,9.65vw,3.875rem)] font-[650] leading-[1.01] tracking-[-0.044em] lg:text-[clamp(2.8rem,5.25vw,4.625rem)]">
+          Your coding agents,{" "}
+          <span className="font-newsreader block pt-[0.08em] text-[1.12em] leading-[1.08] tracking-[-0.03em] text-blue-300">
+            in concert.
+          </span>
+        </h1>
+        <div className="mt-5 max-w-[27em] space-y-1.5 text-pretty text-[clamp(1rem,2.7vw,1.25rem)] leading-normal tracking-[-0.01em] text-[#d7e5fb] lg:mt-[clamp(1.25rem,2.4vw,2.25rem)] lg:max-w-none lg:space-y-0 lg:text-[clamp(1.0625rem,1.49vw,1.375rem)]">
+          <p>Use GitHub Copilot models in Claude Code and Codex.</p>
+          <p>Review requests and reply from your phone with Podium.</p>
+        </div>
+        <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 max-[370px]:gap-x-1 max-[370px]:[&_a]:px-2.5 lg:mt-8">
+          <Button
+            size="lg"
+            asChild
+            className="max-w-full bg-blue-400 px-5 text-slate-950 hover:bg-blue-300"
           >
-            Install for VS Code <ArrowUpRight className="size-4" />
-          </a>
-        </Button>
-        <Button variant="ghost" asChild>
-          <a
-            href="https://open-vsx.org/extension/Joouis/agent-maestro"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Open VSX <ArrowUpRight className="size-4" />
-          </a>
-        </Button>
+            <a
+              href="https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Install for VS Code <ArrowUpRight className="size-4" />
+            </a>
+          </Button>
+          <Button variant="ghost" asChild>
+            <a
+              href="https://open-vsx.org/extension/Joouis/agent-maestro"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open VSX <ArrowUpRight className="size-4" />
+            </a>
+          </Button>
+        </div>
       </div>
-      <div className="mt-7 space-y-1 text-sm text-slate-300">
-        <p className="font-semibold text-foreground">Local API proxy</p>
-        <p>Compatible with OpenAI, Anthropic and Gemini APIs.</p>
-      </div>
+      <SetupPreview />
     </div>
-    <SetupPreview />
   </section>
 );
 

@@ -397,14 +397,16 @@ export function SessionSidebar({
           typeof CSS !== "undefined" && typeof CSS.escape === "function"
             ? CSS.escape(restoreId)
             : restoreId.replace(/["\\]/g, "\\$&");
-        const target =
-          document.querySelector<HTMLElement>(
-            `[data-rename-trigger="${escaped}"]`,
-          ) ??
-          document.querySelector<HTMLElement>(
-            `[data-session-row="${escaped}"]`,
-          );
-        target?.focus();
+        const trigger = document.querySelector<HTMLElement>(
+          `[data-rename-trigger="${escaped}"]`,
+        );
+        // A narrower layout can hide the pencil while the title is being edited.
+        trigger?.focus();
+        if (!trigger || document.activeElement !== trigger) {
+          document
+            .querySelector<HTMLElement>(`[data-session-row="${escaped}"]`)
+            ?.focus();
+        }
       }
       return;
     }
@@ -793,7 +795,11 @@ export function SessionSidebar({
               aria-current={isSelected ? "true" : undefined}
               onClick={() => onSelectSession(session.id)}
               className={`relative min-h-[68px] w-full rounded-xl py-2.5 pl-3 text-left transition-colors duration-150 ${
-                showPin || canRename ? "pr-10" : "pr-3"
+                showPin
+                  ? "pr-10"
+                  : canRename
+                    ? "pr-3 md:[@media(any-hover:hover)]:pr-10 md:group-has-focus-visible:pr-10"
+                    : "pr-3"
               } ${
                 isSelected
                   ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
@@ -884,12 +890,12 @@ export function SessionSidebar({
                     {isQuestion ? "Question" : "Approval"}
                   </span>
                 ) : isRunning ? (
-                  <span
-                    title="Running"
-                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-podium-status"
-                  >
-                    <Loader2 className="size-3.5 text-[#047857] motion-safe:animate-spin dark:text-[#54e4b6]" />
-                    Running
+                  <span title="Running" className="shrink-0">
+                    <Loader2
+                      aria-hidden="true"
+                      className="size-4 text-[#047857] motion-safe:animate-spin dark:text-[#54e4b6]"
+                    />
+                    <span className="sr-only">Running</span>
                   </span>
                 ) : null}
               </div>
@@ -918,11 +924,7 @@ export function SessionSidebar({
                 onClick={() => startRename(session)}
                 aria-label={`Rename ${session.title}`}
                 title="Rename session"
-                className={`absolute bottom-0.5 right-0.5 grid size-8 place-items-center rounded-md p-1.5 text-slate-400 transition hover:bg-slate-200/80 hover:text-slate-800 focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:text-slate-500 dark:hover:bg-slate-700/80 dark:hover:text-slate-100 ${
-                  isSelected
-                    ? "opacity-75 hover:opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
-                    : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-70"
-                }`}
+                className="absolute bottom-0.5 right-0.5 hidden size-8 place-items-center rounded-md p-1.5 text-slate-400 opacity-0 transition md:grid pointer-events-none [@media(any-hover:hover)]:group-[:hover]:pointer-events-auto [@media(any-hover:hover)]:group-[:hover]:opacity-100 group-has-focus-visible:pointer-events-auto group-has-focus-visible:opacity-100 hover:bg-slate-200/80 hover:text-slate-800 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-indigo-500/30 dark:text-slate-500 dark:hover:bg-slate-700/80 dark:hover:text-slate-100"
               >
                 <Pencil className="h-3.5 w-3.5" />
               </button>
