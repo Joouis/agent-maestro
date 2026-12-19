@@ -1,0 +1,45 @@
+name: Windows client smoke
+
+on:
+  pull_request:
+    branches: [v3]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-client-smoke'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: Build the production extension and tests
+        shell: pwsh
+        run: pnpm run build:prod && pnpm run build-tests
+      - name: Stage Windows x64 clients in runner temp
+        shell: pwsh
+        run: ./.github/scripts/windows-clients.ps1
+      - name: Verify Podium discovery, launchers and WSL fallback in VS Code
+        shell: pwsh
+        env:
+          AGENT_MAESTRO_PROXY_PORT: "33333"
+          AGENT_MAESTRO_E2E_LOOPBACK: "1"
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+          DISABLE_AUTOUPDATER: "1"
+          COPILOT_OFFLINE: "true"
+        run: |
+          $env:AM_SMOKE_HOME = Join-Path $env:RUNNER_TEMP 'AM smoke home'
+          $env:USERPROFILE = $env:HOME = (New-Item -Type Directory $env:AM_SMOKE_HOME).FullName
+          $env:AM_NODE = node -p 'process.execPath'
+          foreach ($name in 'codex', 'claude', 'copilot', 'agy') {
+            $exe = (Get-Command "$name.exe").Source
+            if (!$exe.StartsWith("$env:RUNNER_TEMP\AM clients\")) { throw "Unexpected $name executable" }
+            & $exe --version | Out-Null
+            if ($LASTEXITCODE) { throw "$name failed to start" }
+          }
+          pnpm exec vscode-test --code-version 1.151.0 --skip-extension-dependencies --timeout 45000 --grep 'Windows client smoke' --fail-zero --forbid-pending
+          Get-Content $env:GITHUB_STEP_SUMMARY
