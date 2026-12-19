@@ -37,7 +37,7 @@ The running server exposes route schemas at `/openapi.json`. For provider-specif
 - **Develop** with the [contributor instructions](../AGENTS.md), [issue tracker](agents/issue-tracker.md) and [local test commands](testing.md#commands).
 - **Validate** the [Podium UI](../.agents/skills/podium-e2e/SKILL.md), [live proxy clients](../.agents/skills/proxy-e2e/SKILL.md) or [Codex collaboration](codex-multi-agent-e2e.md).
 - **Review** changes using [code review](../.agents/skills/code-review/SKILL.md) or [review council](../.agents/skills/review-council/SKILL.md).
-- **Release** using the [v3 checklist](v3-release-checklist.md) and [release procedure](../.claude/commands/release.md). The [earlier startup and size report](2026-12-11-v3-startup-size-evaluation.md) records the WSL2 comparison with v2.18.1.
+- **Release** using the [v3 checklist](v3-release-checklist.md) and [release procedure](../.claude/commands/release.md). The [performance comparison](v3-release-checklist.md#7-performance-and-optimization) covers v2.18.1, v3 and the optimized build.
 
 ## Design Records
 

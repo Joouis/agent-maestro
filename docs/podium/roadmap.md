@@ -27,6 +27,8 @@
 
 ## Exploring
 
+- [ ] **Evaluate Pele for Mermaid diagrams (P3).** After v3, compare [Pele](https://github.com/obsidianmd/pele) with the [current renderer](experience.md#diffs-and-diagrams) for VSIX size and time to the first diagram on slow connections.
+  - Replay all six supported diagram types in both themes and check readability on an iPhone. Verify that diagrams in older conversations still render, especially those with unquoted node labels like `A[login()]` or edge labels like `GET /users/{id}`.
 - [ ] **Queue and Steer.** Evaluate both actions for AM-managed Claude Code and Antigravity sessions. Verify whether each client can accept input in the current turn or must wait for a new turn. Respect the capabilities of independently owned sessions.
 - [ ] **Branch from a turn.** Evaluate starting a fork at a specific completed turn before considering a full conversation tree.
 - [ ] **Extend local previews.** Consider inline paths, hover previews, Open in VS Code, PDF and media support. Keep localhost previews and port forwarding separate. See [CodexHost](https://github.com/BytePioneer-AI/codex-host), [T3 Code](https://github.com/pingdotgg/t3code) and [Orca](https://github.com/stablyai/orca) for examples.

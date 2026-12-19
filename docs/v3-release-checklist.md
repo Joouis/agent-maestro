@@ -1,34 +1,27 @@
 # Agent Maestro v3 Pre-Release Checklist
 
-**December 18, 2026 · Ready for release preparation. Hold public release until P0 sign-off.**
+**December 19, 2026 · 49 of 49 pre-release checks passed. Release preparation awaits owner approval.**
 
-Use `agent-maestro-3.0.0-afcf008.vsix` from the v3 preview draft (Podium build `4499c49c`). The draft description still labels `50ebb5d` as latest. There was no release PR or `v3.0.0` tag at this check.
+| Area                                                | Completed |
+| --------------------------------------------------- | --------: |
+| [P0 — Required](#p0--required-before-release)       |   35 / 35 |
+| [P1 — Recommended](#p1--recommended-before-release) |     6 / 6 |
+| [Launch materials](#v3-launch-materials)            |     8 / 8 |
 
-## What to run next
+The [performance comparison](#7-performance-and-optimization) closed P0. The latest local package includes the cleanup on top of `e4e3cfb` (Podium build `2ee70103`). Its manifest still declares `2.18.1` pending the release PR. The preview draft last checked on December 19 contained `3.0.0-afcf008` (Podium build `4499c49c`). No release PR or `v3.0.0` tag existed at that check.
 
-The owner signed off on everyday phone use and basic push delivery. The [Chrome run](#chrome-regression), [remote access checks](#3-remote-access-and-permissions) and [managed client checks](#2-idle-resources-and-shutdown) passed. The [desktop browser smoke](#4-operating-systems-and-browsers) passed on the local VSIX with the idle configuration fix. Client discovery passed on macOS, Linux and Windows. The original clients received [external idle replies](#6-external-idle-replies) once each through local and paired connections. The [live proxy regression](#5-v2-upgrade-and-model-proxy) passed on the candidate build.
+The totals include checked items in the expandable evidence sections. The results span several builds. The owner confirmed everyday phone use and basic push delivery. The [Chrome regression](#chrome-regression), [remote access](#3-remote-access-and-permissions), [client lifecycle](#2-idle-resources-and-shutdown), [platform checks](#4-operating-systems-and-browsers), [external replies](#6-external-idle-replies) and [live proxy regression](#5-v2-upgrade-and-model-proxy) each identify the scope tested. The latest [P1 checks](#p1--recommended-before-release) used `e4e3cfb`.
 
-**1 P0 check remains open.** Prepare the [release PR](#release-preparation). The [store copy and launch materials](#v3-launch-materials) are ready for review. Include the new README images and user guide on the default branch before publishing. Repeat affected checks on the release commit and verify the final stable VSIX.
+After sign-off, follow [release preparation](#release-preparation). Verify the stable VSIX and repeat affected checks on the release commit before publishing.
 
 ## P0 — Required before release
 
-### 1. Build, startup and package size
+### 1. Build and packaging
 
 - [x] **Production build.** A clean Git archive of `afcf008` on macOS arm64 with Node 26.13.1 and pnpm 11.28.11 passed `pnpm install --offline --frozen-lockfile`, `pnpm build:prod`, type checks and extension lint. `pnpm test:web` passed 415 tests in 29 files.
 - [x] **Extension tests.** VS Code 1.151.0 passed all 1,203 preview tests and all 1,205 tests with the local idle configuration fix. An earlier run timed out on [parallel Claude approvals](../src/test/agents/claudeDriverHook.test.ts#L1336) and passed on retry. See [test observations](#test-observations).
 - [x] **Preview package.** The local VSIX matched the SHA-256 digest on GitHub. ZIP integrity, manifest version, pre-release flag and all eight local entry-page references passed. The archive contains 33 files, including 22 Podium files, three bundled fonts, the font and QR licenses and the Copilot connector. No source maps, tests or build metadata shipped. Only `onStartupFinished` activates the extension.
-- [x] **Startup baseline.** The [WSL2 measurement](2026-12-11-v3-startup-size-evaluation.md) recorded 537.2 ms cold on v2 and 333.4 ms on an earlier v3 build. The December 15 macOS sample used five Node processes per build, a stub VS Code API and no provider. Each served `/health` and released its port on deactivation.
-
-| macOS measurement                    |   v2.18.1 | December 15 rehearsal | December 18 preview |
-| ------------------------------------ | --------: | --------------------: | ------------------: |
-| Compressed VSIX, bytes               |   780,195 |             1,171,490 |           1,343,891 |
-| Minified `dist/extension.cjs`, bytes | 2,591,942 |             1,475,620 |           1,541,375 |
-| Median bundle load plus activation   |     99 ms |                 62 ms |          Unmeasured |
-| Median heap increase after GC        | 17.38 MiB |              8.32 MiB |          Unmeasured |
-
-The December 18 preview is 72.3% larger than the v2 archive. The extension entry bundle is 40.5% smaller. The rebuilt entry bundle matches the preview byte for byte after accounting for the embedded version (`2.18.1` in source, `3.0.0-afcf008` in the VSIX).
-
-**Preview upgrade.** VS Code 1.151.0 installed `3.0.0-6236a15` followed by `3.0.0-afcf008` in a disposable profile. With the Chrome tab open, switching between development hosts running those installed bundles triggered the Doctor arrow on reconnect. Cancelling Update preserved the draft. After clearing the test draft, explicit Update moved Podium from `7ca01100` to `4499c49c`, kept the selected conversation and cleared the arrow.
+- [x] **Preview upgrade.** VS Code 1.151.0 installed `3.0.0-6236a15` followed by `3.0.0-afcf008` in a disposable profile. With the Chrome tab open, switching between development hosts running those installed bundles triggered the Doctor arrow on reconnect. Cancelling Update preserved the draft. After clearing the test draft, explicit Update moved Podium from `7ca01100` to `4499c49c`, kept the selected conversation and cleared the arrow.
 
 ### 2. Idle resources and shutdown
 
@@ -98,7 +91,6 @@ On the fresh host, AM received the forwarded HTTPS host, a loopback Origin and `
 ### 5. v2 upgrade and model proxy
 
 - [x] **Marketplace listing.** On December 18, both local package previews showed the model proxy and Podium, with AI and Chat as the only categories. The [launch materials](#v3-launch-materials) include the new walkthrough and upgrade copy. The earlier preview VSIX and live listings still have their previous descriptions.
-- [ ] **Release PR.** The [release procedure](../.claude/commands/release.md) starts from `main`. Confirm it includes the reviewed v3 work before generating version files. Review migration notes, history and CI on the actual release branch using [release preparation](#release-preparation).
 - [x] **Live proxy regression.** On December 18, all five clients completed a [live tool round trip](testing.md#pre-release-live-cli-regression) at `972d468`. Hosted and standalone search worked, all 32 image cases passed, and Grok edited a disposable copy with an explicit file permission. The run used VS Code Insiders on macOS arm64. Repeat affected checks on the release commit.
 
 <details>
@@ -161,10 +153,89 @@ Environment Doctor installed and repaired the connector in an isolated CLI home.
 
 </details>
 
+### 7. Performance and optimization
+
+- [x] **December 19 comparison.** The final local VSIX is 1,271,208 bytes, down 61,279 bytes (4.6%) from `e4e3cfb`. The extension entry is 1,275,606 bytes, down 17.4%. The initial Zod change and the subsequent packaging cleanup are measured separately below.
+
+**Final package.** The [Mermaid loader](../web/src/utils/mermaidLoader.ts) now caches only the SVG renderer. Named imports let the extension use three manifest fields without embedding the entire manifest. Together they saved 22,435 VSIX bytes. Updating the README image paths added three compressed bytes. The two local store packagers produced 34 matching files, including identical fonts. The final entry SHA-256 starts with `0ab4b94b82b7`.
+
+Chrome loaded 376,592 encoded bytes of Podium assets before opening the first conversation. The first diagram added 463,852 JS bytes, down from 483,962. All six example diagrams produced identical SVGs in both themes. The final build passed type checks, lint, 1,207 extension tests and 417 web tests. All 23 Podium web files matched the packaged bytes over HTTP, including the install icons and service worker. Podium Setup reuses the three hashed fonts through `setup-fonts.css` and generates its QR code locally. Website and store screenshots stay out of the VSIX.
+
+**Renderer decision.** V3 keeps `beautiful-mermaid`. In a separate 42-case comparison, three inputs that rendered in the current build fell back to source in the Pele prototype. One input worked only in Pele. The [P3 follow-up](podium/roadmap.md#exploring) covers compatibility and first use on slow connections after v3.
+
+**Startup benchmark.** The following timings compare the original builds with the [Zod optimization](../esbuild.js) alone. Both v3 builds reached `/health` in about 68 ms from module load. End-to-end startup showed no clear improvement. The later cleanup was checked for size and behavior only.
+
+| Production build                           |   v2.18.1 | v3 `e4e3cfb` | v3 with Zod filter |
+| ------------------------------------------ | --------: | -----------: | -----------------: |
+| VSIX, bytes                                |   780,195 |    1,332,487 |          1,293,640 |
+| Unpacked, bytes                            | 2,670,636 |    4,312,009 |          4,050,654 |
+| `dist/extension.cjs`, bytes                | 2,591,942 |    1,545,110 |          1,283,755 |
+| Entry compressed in VSIX, bytes            |   747,052 |      403,251 |            364,404 |
+| Podium compressed in VSIX, bytes           |         — |      891,474 |            891,474 |
+| Module load, ms                            |     68.33 |        36.69 |              33.85 |
+| From load start to valid `/health`, ms     |     96.40 |        67.65 |              67.79 |
+| From load start through `/api/v1/info`, ms |     99.06 |        71.28 |              71.40 |
+
+Times are medians from 12 fresh VS Code profiles per build. In the Zod-only benchmark, the extension entry is 50.5% smaller than v2.18.1. Its VSIX is 65.8% larger because it now includes Podium, its fonts and offline diagram rendering. The browser loads Mermaid on demand.
+
+<details>
+<summary>Build inputs, acceptance criteria and behavior checks</summary>
+
+The comparison used clean Git archives of `v2.18.1` (`d545a78`) and `e4e3cfb`. The third build adds only the Zod locale filter in `esbuild.js` to `e4e3cfb`. All three source manifests still declare `2.18.1`. All builds ran on an M4 Pro on AC power with macOS 27.3, pnpm 11.28.11, Node 26.13.1 and each revision’s frozen lockfile. The same `@vscode/vsce` 4.1.1 packaged each production build with `--no-dependencies`. The entry SHA-256 prefixes in table order were `691036b9aa47`, `4c5a9e367ea6` and `c931c8356ce0`. Recheck the stable package after versioning.
+
+For this comparison, a v3 optimization qualified if it saved at least 10% and 100,000 raw bytes in a production asset or cut a repeatable critical path by more than 10% and 50 ms. Disqualifiers included behavior changes, new idle agent work, package growth or a confirmed slowdown over both 10% and 5 ms for a host phase (50 ms for a page). Use v2 as historical context. It includes the old MCP server, activates earlier and has no Podium.
+
+Enabling esbuild metadata reproduced the shipped JS byte for byte. OpenAPI retains the Zod namespace, pulling 63 locale modules into v3. Agent Maestro uses English only for Zod validation. Keeping just English reduced the locale contribution from 263,831 to 2,717 bytes. Recheck the registry path and English-only assumption when upgrading Zod 4.6.7 or adding translated errors. The [package allowlist](../.vscodeignore) still excludes build artifacts. The Google SDK stays out of the runtime bundle.
+
+The Zod-only build passed type checks, lint, 1,207 extension tests and 417 web tests. Rebuilding it reproduced all 34 packaged files. Only the extension entry changed from `e4e3cfb`. Both v3 packages excluded source maps and build metadata. OpenAPI matched across 55 paths and 50 schemas. Four proxy probes returned the same responses, including a Gemini model lookup that returned 404. Three invalid Podium requests returned identical HTTP 400 responses with English messages.
+
+</details>
+
+<details>
+<summary>VS Code startup, first requests and idle resources</summary>
+
+VS Code 1.151.1 (Node 24.22.3) started 54 times with isolated homes, an empty window and loopback ports. Each unpacked VSIX used the same external timing wrapper around the original bundle. The host logs showed natural activation via `onLanguage` for v2 and `onStartupFinished` for v3. Each of the six build orders ran twice with new profiles, then once more in new processes reusing the first six profiles per build. OS caches stayed intact. Pilot runs were separate.
+
+| Median time, ms                                              | v2.18.1 | v3 `e4e3cfb` | v3 with Zod filter |
+| ------------------------------------------------------------ | ------: | -----------: | -----------------: |
+| Fresh profile, `activate()` alone                            |   10.18 |        12.24 |              14.22 |
+| Load start to activation complete, including host scheduling |   84.73 |        54.41 |              54.33 |
+| First `/openapi.json` request                                |   14.57 |        15.29 |              15.93 |
+| Load through `/api/v1/info` plus first OpenAPI request       |  113.34 |        86.50 |              88.06 |
+| Reused profile, load start to `/health`                      |   97.25 |        62.72 |              63.05 |
+| VS Code launch to `/health`, fresh profile                   |   1,455 |        1,506 |              1,493 |
+| VS Code launch to `/health`, reused profile                  |     994 |          968 |              1,011 |
+
+Fresh-profile v3 readiness had interquartile ranges of 62.53–69.01 and 64.02–68.90 ms. Paired changes are medians of the within-block differences (optimized minus baseline). Paired 95% bootstrap intervals use 6,000 resamples with seed 2181. Module loading improved by 2.64 ms (1.91–3.66), while `activate()` took 2.08 ms longer (0.20–3.17). The paired change through `/health` was +1.42 ms (−2.14 to +3.37). With reused profiles, the full editor launch took 43 ms longer (14–74) across six pairs, about 4.5%. The interval starting at module load changed by −1.28 ms (−2.44 to +3.78). Editor launch includes work before the extension loads.
+
+Each build also ran once for 60.5 seconds with Podium closed. No extension-attributed watcher creation, child launches or agent history directory scans were observed. Whole-host CPU time was 470 / 336 / 331 ms and final RSS was 193 / 182 / 179 MiB in table order. These single samples include other host work. Every timed run deactivated and released its ports. Separately, 12 fresh Node 26 processes per build with a stub VS Code API measured 17.81 / 8.82 / 8.70 MiB of retained heap after loading the module and running GC, before activation.
+
+</details>
+
+<details>
+<summary>Podium first use and browser cache</summary>
+
+Chrome 159 on loopback opened the unmodified v3 packages with 12 synthetic Claude sessions of five turns each. After one warm-up per host, 12 pairs of clean browser contexts at 1280 × 820 alternated build order. Each context repeated the navigation with the browser cache populated. Both hosts had already listed the fixtures. No phone, remote tunnel or model provider participated in these timings.
+
+| Median time, ms                          | Clean `e4e3cfb` | Clean with Zod filter | Cached `e4e3cfb` | Cached with Zod filter |
+| ---------------------------------------- | --------------: | --------------------: | ---------------: | ---------------------: |
+| Navigation to usable row and ready fonts |          105.95 |                105.80 |            73.05 |                  72.95 |
+| Click to formatted Markdown              |           49.90 |                 49.35 |            50.10 |                  50.05 |
+| Click to decoded Mermaid image           |          150.25 |                141.60 |            83.20 |                  83.05 |
+| Navigation to diagram                    |          254.60 |                250.00 |           156.40 |                 156.30 |
+
+Each rendering measurement includes two animation frames. Text and diagram rendering overlap. The paired change from navigation to diagram was −13.05 ms (95% interval −18.10 to +3.70) in clean contexts. An earlier pilot took 1,063 ms to show the optimized list. Six additional pairs with a new host and browser each time, without a prior session listing, had list medians of 141 and 132 ms and maxima of 154 and 135 ms. The pilot delay remains unexplained.
+
+Both builds loaded 376,590 encoded body bytes for the initial Podium assets, including 223,699 bytes of JS (755,629 decoded). Browser-reported transfer size fell from 380,190 to 7,253 bytes on the cached visit. Rendering the first diagram added 483,962 encoded JS bytes. API traffic is excluded. The browser recorded no long tasks in the 48 main navigations. One additional baseline run with a fresh host recorded a long task.
+
+</details>
+
 ## Release preparation
 
-1. Fetch `origin/main` before every rehearsal and release PR. Merge any missing commits into the release branch and confirm `git merge-base --is-ancestor origin/main HEAD` succeeds. On December 18, `origin/v3` matched `972d468` and included `origin/main` at `d545a78`.
-2. The `pnpm changeset status --since=origin/main` plan for `972d468` targets `3.0.0` with 95 changesets (2 major, 19 minor, 74 patch). The working tree adds four patches for the listing, Podium sidebar, Podium Setup and review fixes, bringing the local total to 99 changesets. Lead with the [removed task APIs and MCP server](../README.md#migrating-from-roo-cline-or-mcp-task-orchestration) and [authentication changes](../README.md#access-and-authentication). Review four older phase labels and the duplicate list prefix produced when the [formatter](../.changeset/changelog.js) processes `podium-dark-mode-toggle.md`.
+The [release procedure](../.claude/commands/release.md) starts from `main`. Before generating version files, confirm that `main` includes the reviewed v3 work, the [user guide](user-guide.md) and all README media in [assets/demo](../assets/demo) and [website/public/demo](../website/public/demo). The release PR and publication each require separate approval.
+
+1. Fetch `origin/main` before every rehearsal and release PR. Merge any missing commits into the release branch and confirm `git merge-base --is-ancestor origin/main HEAD` succeeds. On December 19, `origin/v3` matched `e4e3cfb` and included `origin/main` at `d545a78`.
+2. The `pnpm changeset status --since=origin/main` plan for `e4e3cfb` targets `3.0.0` with 99 committed changesets (2 major, 19 minor, 78 patch). The Zod and bundle cleanup patches bring the local total to 101. Once the v3 work is on an up-to-date local `main`, run `pnpm changeset status` before versioning. Omit `--since` to include pending changesets already on `origin/main`. Lead with the [removed task APIs and MCP server](../README.md#migrating-from-roo-cline-or-mcp-task-orchestration) and [authentication changes](../README.md#access-and-authentication). Review four older phase labels and the duplicate list prefix produced when the [formatter](../.changeset/changelog.js) processes `podium-dark-mode-toggle.md`.
 3. When a release is authorized, generate and review the version files in the dedicated release PR. Confirm `3.0.0 → 2.18.1 → 2.18.0`, prior history, [Gated Build](../.github/workflows/gated-build.yml) and affected checks. Review the final stable VSIX and rerun the web tests separately from the PR workflow.
 4. Keep publication separate. The [publish workflow](../.github/workflows/publish.yml) publishes to both stores on manual dispatch or a `v*` tag push. Pushing a matching tag also creates a GitHub release with automatically generated notes. Add the [reviewed introduction](#draft-release-introduction) to that release and verify that the upgrade warning appears above the generated notes. [Website deployment](../.github/workflows/deploy-website.yml) is a separate manual action.
 
@@ -199,8 +270,25 @@ The untrusted Claude workspace returned 403 and kept the draft. The same test fo
 
 ## P1 — Recommended before release
 
-- [ ] **Recovery.** Repeat lock, truncation and crash recovery for Claude Code, Copilot and Antigravity. The earlier tailer recovered from malformed JSONL. After a managed Codex child exited mid-turn a follow-up started a new child and returned to idle.
-- [ ] **Onboarding.** Exercise the VS Code **Configure** commands in a disposable profile. The earlier empty-home check showed Doctor guidance and disabled New Chat. Adding only Codex and choosing Re-check enabled a new session (HTTP 201) with a read-only fixture reply.
+- [x] **Recovery.** Claude Code, Copilot CLI and Antigravity CLI each recovered from an external writer lock, a truncated transcript and a managed child crash. All nine cases ended with one follow-up and one reply in the original session. Reloading Podium did not replay any messages.
+- [x] **Onboarding.** All six client setup commands wrote the expected local endpoints in disposable VS Code profiles. Claude Code and Gemini CLI passed at both user and project scope. The separate Copilot Prompt Cache command handled both an unavailable setting and a test setting declaration.
+
+<details>
+<summary>December 19 recovery and onboarding evidence</summary>
+
+The macOS arm64 run used `pnpm build:prod` at `e4e3cfb` (extension bundle SHA-256 prefix `4c5a9e367ea6`). VS Code Insiders 1.152.0 hosted Podium on loopback. Playwright CLI 0.1.26 drove Chrome 159.0.8154.59. Claude Code 2.1.322, Copilot CLI 1.0.129-5 and Antigravity CLI 1.6.1 used temporary homes and scripted local model replies. Each check used a session created for this run.
+
+| Fault               | Observed result for all three clients                                                                                                                                                                                                                            |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| External writer     | Live PID records for Claude and Copilot and an OS file lock for Antigravity blocked writes with `409 session_busy`. Retry kept the composer disabled while locked. After release, Retry enabled sending and the follow-up returned `200`.                        |
+| Truncated history   | After the client exited, the last reply was removed from the test transcript. Both the API and the open conversation dropped it. Appending half the record kept it hidden. Restoring the remaining bytes brought it back once, with the original history intact. |
+| Managed child crash | The test stopped the managed process during an active request while the fixture held the reply. Podium showed an error. Sending again started a different process in the same session and returned to idle.                                                      |
+
+VS Code 1.151.1 ran the registered Configure commands with scripted picker choices and a test model catalog. The four model pickers also handled an empty catalog without writing client settings. The checks covered cancelling setup, declining an overwrite, updating existing files and checking the generated JSON, TOML and environment files. A separate run used the native Claude Code pickers to select Project Settings, choose a test model and skip the optional classifier. Only the project received the client settings file.
+
+The Antigravity check wrote and removed a temporary shell block and LaunchAgent file. A stub recorded `launchctl` actions to avoid changing the macOS login environment. The Copilot setting was absent in the clean profile. With its boolean declaration supplied by a test extension, the command applied explicit mode, switched back to implicit and cleared a workspace override. These checks covered configuration output. They did not launch Claude Desktop, exercise a real macOS login item or call a paid provider.
+
+</details>
 
 <details>
 <summary>December 15 scale, port and caching evidence</summary>
@@ -217,9 +305,12 @@ The untrusted Claude workspace returned 403 and kept the draft. The same test fo
 - [x] **Positioning.** The [product brief](../PRODUCT.md) and [homepage](../website/src/pages/Index.tsx) present two independent paths. Use Copilot models in a coding client or follow sessions from a phone with the current provider. The [README](../README.md) leads to either path and the [user guide](user-guide.md) retains detailed setup, access and troubleshooting instructions.
 - [x] **Store copy.** Verified the package description, the AI and Chat categories, 25 keywords, icon and README in local Marketplace and Open VSX packages. Both contain 34 files, including the setup stylesheet. Local desktop and narrow layout previews used the packaged Markdown and local images. Recheck each registry after publication. README images and guide links resolve against GitHub’s default branch. Merge the assets and guide into `main` before publishing. Verify the [interactive demo](https://agent-maestro.joouis.dev/#demo) after deploying the site.
 - [x] **Podium Setup.** The unpacked Marketplace VSIX opened the guide in an isolated VS Code 1.151.1 window. The reload help expanded and showed the active port. Both local packages reuse the three Podium fonts. Chromium rendered eight states across four themes and ten viewport sizes. Sample QR codes decoded to the expected link in dark, narrow light and high-contrast layouts. The extension suite passed all 1,207 tests using a physical macOS temporary directory.
-- [x] **Demo images.** The [README illustration](../website/public/demo/overview.png) pairs the VS Code setup command with a Podium approval. The [desktop and phone overview](../website/public/demo/handoff.png), [file preview](../website/public/demo/desktop.png) and [diff and diagram](../website/public/demo/review.png) show the production Podium UI with a fictional login fix. The website walkthrough uses [Activity](../website/public/demo/activity.webp), [source](../website/public/demo/inspect.webp), [approval](../website/public/demo/approve.webp) and [reply](../website/public/demo/reply.webp) captures. All sessions belong to one sample host.
+- [x] **Demo images.** The [README illustration](../assets/demo/overview.png) pairs the VS Code setup command with a Podium approval. The [desktop and phone overview](../assets/demo/handoff.png), [file preview](../website/public/demo/desktop.png) and [diff and diagram](../assets/demo/review.png) show the production Podium UI with a fictional login fix. The website walkthrough uses [Activity](../website/public/demo/activity.webp), [source](../website/public/demo/inspect.webp), [approval](../website/public/demo/approve.webp) and [reply](../website/public/demo/reply.webp) captures. All sessions belong to one sample host.
 - [x] **Demo and sharing.** The [12-second GIF](../website/public/demo/handoff.gif) combines an illustrated notification with four Podium captures. The [social card](../website/public/demo/social.png) is 1200 × 630. The website uses a manual walkthrough so visitors can read at their own pace. The GIF plays only when opened separately.
-- [x] **Website verification.** On December 18 the production build, both TypeScript projects, all seven tests and full website lint passed with seven existing Fast Refresh warnings. Chrome checked the walkthrough, all seven client choices, FAQ and page width at 320, 390, 768, 820, 1024, 1280, 1440 and 1920 px. The first headline line stayed intact through 2560 px. On December 19 all eight site tests passed. Fresh Chrome visits to the README’s `/#demo` link reached the walkthrough at 320, 390, 768 and 1440 px. Deploy the site separately after the v3 release is available.
+- [x] **Website verification.** The final cleanup removed 43 unused direct dependencies. The production JS and CSS shrank from 410,947 to 244,170 bytes. On December 19 Chrome produced identical full-page screenshots before and after cleanup at 320, 390, 768, 1024, 1440 and 1920 px. The walkthrough, download links, social preview, client picker, FAQ, deep link and 404 return link passed. Both TypeScript projects, lint and eight tests passed. The three screenshots used only by the README and guides now live in [assets/demo](../assets/demo).
+
+**Earlier website checks.** On December 18 the production build, both TypeScript projects, all seven tests and full website lint passed with seven existing Fast Refresh warnings. Chrome checked the walkthrough, all seven client choices, FAQ and page width at 320, 390, 768, 820, 1024, 1280, 1440 and 1920 px. The first headline line stayed intact through 2560 px. On December 19 all eight site tests passed. Fresh Chrome visits to the README’s `/#demo` link reached the walkthrough at 320, 390, 768 and 1440 px. Deploy the site separately after the v3 release is available.
+
 - [x] **Podium sidebar.** The December 19 review build based on `972d468` passed 417 web tests. Chrome loaded production Podium with sample sessions. The list pencil stayed hidden at 320 and 390 px. On wide touch layouts it stayed invisible and ignored taps until keyboard focus entered the row. Tab reached the pencil at 768 and 1024 px under touch emulation. Mouse hover and keyboard access worked at 1200 px. After resizing from 1200 to 650 px during a rename, saving returned focus to the row. Each save issued one request to a simulated endpoint. Running rows retained an accessible label. The spinner stayed still with reduced motion enabled. The [Activity screenshot](../website/public/demo/activity.webp) and other launch images use the updated list.
 - [x] **GitHub release copy.** Use the draft below alongside the generated changelog. Check it again on the release PR.
 
