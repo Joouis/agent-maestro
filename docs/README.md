@@ -4,6 +4,8 @@ Start with the [project README](../README.md) to install Agent Maestro and conne
 
 ## Current Guides
 
+The [user guide](user-guide.md) covers client settings, Podium controls, remote access and troubleshooting.
+
 For work across the website, VS Code and Podium, start with the [product brief](../PRODUCT.md) and the [current design system](../DESIGN.md). These shared Impeccable files record product priorities and the styles each surface uses today. Keep their [component examples](../.impeccable/design.json) in sync when the documented controls change.
 
 ### Podium and v3
