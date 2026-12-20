@@ -2,7 +2,7 @@
   "name": "agent-maestro",
   "displayName": "Agent Maestro",
   "description": "Use GitHub Copilot models in Claude Code, Codex, Gemini CLI and more via local APIs. With Podium, review changes, approve commands and reply from your phone.",
-  "version": "2.18.1",
+  "version": "3.0.0",
   "icon": "assets/icons/icon.png",
   "publisher": "Joouis",
   "homepage": "https://agent-maestro.joouis.dev/",
