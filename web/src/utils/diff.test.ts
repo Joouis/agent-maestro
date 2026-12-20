@@ -24,6 +24,33 @@ describe("diff utilities", () => {
     expect(splitDiffLines("\n")).toEqual([""]);
   });
 
+  it("computeLineDiff preserves trailing-newline additions and removals", () => {
+    const addedNl = computeLineDiff("return x;", "return x;\n");
+    expect(addedNl.additions).toBe(1);
+    expect(addedNl.deletions).toBe(0);
+    expect(addedNl.lines).toEqual([
+      { kind: "context", text: "return x;" },
+      { kind: "add", text: "" },
+    ]);
+
+    const removedNl = computeLineDiff("return x;\n", "return x;");
+    expect(removedNl.additions).toBe(0);
+    expect(removedNl.deletions).toBe(1);
+    expect(removedNl.lines).toEqual([
+      { kind: "context", text: "return x;" },
+      { kind: "del", text: "" },
+    ]);
+
+    // When both sides end with a single newline, avoid spurious trailing empty context lines.
+    const unchanged = computeLineDiff("return x;\n", "return x;\n");
+    expect(unchanged.lines).toEqual([]);
+
+    // Pure insertion/deletion of a newline-terminated line counts as one line, not two.
+    const insertedLine = computeLineDiff("", "return x;\n");
+    expect(insertedLine.additions).toBe(1);
+    expect(insertedLine.lines).toEqual([{ kind: "add", text: "return x;" }]);
+  });
+
   it("parses multi-file unified diffs with accurate line numbers, rename/add/delete statuses, and hunk-count verification", () => {
     const patch = [
       "diff --git a/src/a.ts b/src/a.ts",

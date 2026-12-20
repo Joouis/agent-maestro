@@ -801,7 +801,7 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     const font = await app.request("/podium/assets/text.woff2");
     assert.strictEqual(font.status, 200);
     assert.strictEqual(font.headers.get("content-type"), "font/woff2");
-    assert.match(spaCsp, /font-src 'self'/);
+    assert.match(spaCsp, /font-src 'self' data:/);
 
     const missingAsset = await app.request("/podium/assets/missing.js");
     assert.strictEqual(missingAsset.status, 404);

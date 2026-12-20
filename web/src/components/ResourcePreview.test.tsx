@@ -514,7 +514,10 @@ it("zooms a local image and surfaces file errors without leaving the session", a
   );
 });
 
-it("does not dismiss the preview on Escape while a modal dialog is open", async () => {
+it("does not dismiss the preview on Escape while a native dialog is open, but still dismisses in narrow covering mode", async () => {
+  const media = window.matchMedia("(width < 64rem)");
+  vi.spyOn(media, "matches", "get").mockReturnValue(true);
+  vi.spyOn(window, "matchMedia").mockReturnValue(media);
   vi.spyOn(api, "fetchPreview").mockResolvedValue({
     kind: "markdown",
     path: "/doc.md",
@@ -523,6 +526,9 @@ it("does not dismiss the preview on Escape while a modal dialog is open", async 
   render(<Demo />);
   fireEvent.click(screen.getByText("Doc"));
   await screen.findByRole("heading", { name: "Preview content" });
+  expect(screen.getByLabelText("Resource preview").getAttribute("role")).toBe(
+    "dialog",
+  );
 
   const dialog = document.createElement("dialog");
   dialog.setAttribute("open", "");

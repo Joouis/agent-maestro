@@ -498,9 +498,7 @@ export function ResourcePreview({
         event.key === "Escape" &&
         !event.defaultPrevented &&
         !document.getElementById("root")?.inert &&
-        !document.querySelector(
-          'dialog[open], [role="dialog"][aria-modal="true"]',
-        )
+        !document.querySelector("dialog[open]")
       ) {
         event.preventDefault();
         preview.back();

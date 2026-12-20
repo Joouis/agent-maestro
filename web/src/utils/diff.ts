@@ -892,8 +892,16 @@ export function computeLineDiff(
     cellsRemaining: MAX_TOTAL_LCS_CELLS,
   },
 ): { lines: DiffLine[]; additions: number; deletions: number; exact: boolean } {
-  const oldLines = splitDiffLines(oldText);
-  const newLines = splitDiffLines(newText);
+  const keepTrailingNl =
+    oldText.length > 0 &&
+    newText.length > 0 &&
+    /[\r\n]$/.test(oldText) !== /[\r\n]$/.test(newText);
+  const oldLines = keepTrailingNl
+    ? oldText.replace(/\r\n?/g, "\n").split("\n")
+    : splitDiffLines(oldText);
+  const newLines = keepTrailingNl
+    ? newText.replace(/\r\n?/g, "\n").split("\n")
+    : splitDiffLines(newText);
 
   if (oldLines.length === 0 && newLines.length === 0) {
     return { lines: [], additions: 0, deletions: 0, exact: true };
