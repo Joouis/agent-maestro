@@ -2,7 +2,9 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   CircleArrowUp,
+  CircleHelp,
   Eye,
   FolderOpen,
   RefreshCw,
@@ -11,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { version as podiumVersion } from "../../../package.json";
 import {
@@ -26,6 +29,7 @@ import type {
   EndpointPublicView,
   PodiumSettings,
 } from "../types";
+import { acquireAppRootInert } from "./modalRootInert";
 import { podiumBuild } from "./usePodiumUpdate";
 
 interface DoctorModalProps {
@@ -42,7 +46,7 @@ interface DoctorModalProps {
 }
 
 const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'summary, button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const AGENT_ORDER_INDEX = new Map(AGENT_ORDER.map((id, idx) => [id, idx]));
 
@@ -183,6 +187,8 @@ export function DoctorModal({
         ? document.activeElement
         : null;
 
+    const releaseInert = acquireAppRootInert();
+
     const focusTarget = closeButtonRef.current ?? dialogRef.current;
     focusTarget?.focus();
 
@@ -235,6 +241,7 @@ export function DoctorModal({
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      releaseInert();
       // `skipFocusRestoreRef` is required when handing off to another modal
       // (e.g. Configure -> RemoteApprovalModal) because React runs this cleanup
       // before the sibling modal's effect mounts its dialog into the DOM.
@@ -359,7 +366,7 @@ export function DoctorModal({
     window.location.reload();
   };
 
-  return (
+  const modalContent = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-2 backdrop-blur-xs sm:p-4"
       onClick={(e) => {
@@ -383,12 +390,12 @@ export function DoctorModal({
           <div className="min-w-0 flex-1">
             <h2
               id="doctor-modal-title"
-              className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+              className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100"
             >
               Environment Doctor
             </h2>
             {installedAgents.length > 0 && (
-              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] font-medium leading-4 text-slate-500 dark:text-slate-400">
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs font-medium leading-4 text-slate-500 dark:text-slate-400">
                 <span className="whitespace-nowrap">
                   {installedAgents.length}{" "}
                   {installedAgents.length === 1 ? "agent" : "agents"}
@@ -411,7 +418,7 @@ export function DoctorModal({
             onClick={() => void handleRefresh()}
             title="Re-run environment checks"
             aria-label="Re-run environment checks"
-            className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <RefreshCw
               aria-hidden="true"
@@ -423,7 +430,7 @@ export function DoctorModal({
             type="button"
             onClick={onClose}
             aria-label="Close environment doctor"
-            className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="size-4" />
           </button>
@@ -474,7 +481,7 @@ export function DoctorModal({
           </div>
         )}
 
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 text-xs text-slate-600 dark:text-slate-300">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-1 text-xs text-slate-600 dark:text-slate-300">
           {refreshError && (
             <div
               role="alert"
@@ -498,7 +505,7 @@ export function DoctorModal({
               </p>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="divide-y divide-slate-200/90 dark:divide-slate-700/75">
               {installedAgents.map((agent) => {
                 const mode = capabilitySummary(agent);
                 const pills = capabilityPills(agent);
@@ -514,108 +521,104 @@ export function DoctorModal({
                   <section
                     key={agent.id}
                     aria-label={agent.displayName}
-                    className="rounded-xl border border-slate-200/90 bg-slate-50/75 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+                    className="py-2"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
-                          {agent.displayName}
-                        </span>
-                        {agent.cliVersion ? (
-                          <span className="rounded-md bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                            v{agent.cliVersion}
+                    <details className="group/agent">
+                      <summary className="flex cursor-pointer list-none items-center gap-3 rounded-lg py-2 outline-offset-4 [&::-webkit-details-marker]:hidden">
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-2.5">
+                            <span
+                              aria-hidden="true"
+                              className={`size-2 shrink-0 rounded-full ${agent.warnings.length || !agent.storageReadable || agent.cliAvailable === false ? "bg-amber-500" : "bg-emerald-500"}`}
+                            />
+                            <span className="text-[15px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+                              {agent.displayName}
+                            </span>
                           </span>
-                        ) : agent.cliAvailable === false ? (
-                          <span className="rounded-md bg-amber-100/80 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:bg-amber-950/70 dark:text-amber-300">
+                          <span className="mt-1 ml-[18px] flex flex-wrap items-center gap-x-1.5 text-xs text-slate-600 dark:text-slate-300">
+                            {mode.interactive ? null : (
+                              <Eye className="size-3.5" />
+                            )}
+                            <span>{mode.label}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {agent.storageReadable
+                                ? formatSessionCount(
+                                    agent.sessionCount,
+                                    agent.sessionCountCapped,
+                                  )
+                                : "Storage unreadable"}
+                            </span>
+                          </span>
+                        </span>
+                        {agent.cliAvailable === false ? (
+                          <span className="text-xs text-amber-700 dark:text-amber-400">
                             CLI not on PATH
                           </span>
-                        ) : null}
-                      </div>
-
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-                          mode.interactive
-                            ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300"
-                            : "border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
-                        }`}
-                      >
-                        {mode.interactive ? (
-                          <CheckCircle2 className="h-3 w-3" />
                         ) : (
-                          <Eye className="h-3 w-3" />
+                          agent.cliVersion && (
+                            <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                              v{agent.cliVersion}
+                            </span>
+                          )
                         )}
-                        {mode.label}
-                      </span>
-                    </div>
-
-                    <div className="mt-2 space-y-1.5 text-[11px]">
-                      {agent.storagePath && (
-                        <div className="flex items-start gap-1.5">
-                          <FolderOpen className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-medium text-slate-700 dark:text-slate-300">
-                                Storage:
-                              </span>
-                              <span
-                                className={
-                                  agent.storageReadable
-                                    ? "font-medium text-emerald-700 dark:text-emerald-400"
-                                    : "font-medium text-amber-700 dark:text-amber-400"
-                                }
-                              >
-                                {agent.storageReadable
-                                  ? `Readable · ${formatSessionCount(agent.sessionCount, agent.sessionCountCapped)}`
-                                  : "Not readable"}
-                              </span>
+                        <ChevronDown
+                          aria-hidden="true"
+                          className="size-4 shrink-0 text-slate-500 group-open/agent:rotate-180 dark:text-slate-300"
+                        />
+                      </summary>
+                      <div className="ml-[18px] mt-1 mb-2 space-y-3 rounded-lg bg-slate-50 p-3 text-xs leading-5 dark:bg-slate-950/60">
+                        {agent.storagePath && (
+                          <div>
+                            <div className="flex items-center gap-1.5 font-medium text-slate-900 dark:text-white">
+                              <FolderOpen className="size-3.5" /> Session
+                              storage
                             </div>
-                            <code className="mt-0.5 block break-all font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                            <code className="mt-0.5 block break-all">
                               {agent.storagePath}
                             </code>
                           </div>
-                        </div>
-                      )}
-
-                      {pills.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                          {pills.map((pill) => (
-                            <span
-                              key={pill}
-                              className="rounded-md border border-slate-200/80 bg-white px-1.5 py-0.5 text-[10.5px] font-medium text-slate-600 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300"
-                            >
-                              {pill}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
+                        )}
+                        {pills.length > 0 && (
+                          <div>
+                            <p className="mb-1 font-medium text-slate-900 dark:text-white">
+                              Available controls
+                            </p>
+                            <ul className="grid grid-cols-2 gap-x-2 gap-y-1">
+                              {pills.map((pill) => (
+                                <li
+                                  key={pill}
+                                  className="flex items-center gap-1.5"
+                                >
+                                  <CheckCircle2 className="size-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+                                  {pill}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    </details>
+                    <div className="ml-[18px] space-y-2 text-xs">
                       {claudeHook && hookBadge && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-900/70">
-                          <div className="flex items-center gap-1.5">
-                            <Shield className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
-                            <span className="font-medium text-slate-700 dark:text-slate-300">
-                              Remote approval hook:
-                            </span>
-                            <span
-                              className={
-                                hookBadge.tone === "ok"
-                                  ? "font-medium text-emerald-700 dark:text-emerald-400"
-                                  : hookBadge.tone === "warn"
-                                    ? "font-medium text-amber-700 dark:text-amber-400"
-                                    : "text-slate-500 dark:text-slate-400"
-                              }
-                            >
+                        <div className="mb-1 mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-xl bg-indigo-50/80 py-2 pr-2 pl-3 dark:bg-indigo-400/10">
+                          <div>
+                            <div className="flex items-center gap-1.5 font-medium text-slate-900 dark:text-indigo-100">
+                              <Shield className="size-3.5" />
+                              Remote approvals
+                            </div>
+                            <p className="mt-0.5 text-slate-600 dark:text-slate-300">
                               {hookBadge.label}
-                            </span>
+                            </p>
                           </div>
                           <button
                             type="button"
+                            className="min-h-10 rounded-lg border border-indigo-200 bg-white px-3 font-semibold text-indigo-700 shadow-xs hover:bg-indigo-50 dark:border-indigo-400/40 dark:bg-indigo-400/10 dark:text-indigo-200"
                             onClick={() => {
                               skipFocusRestoreRef.current = true;
                               onClose();
                               onOpenRemoteApprovalModal();
                             }}
-                            className="font-medium text-indigo-600 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-800 dark:text-indigo-400 dark:decoration-indigo-500/60 dark:hover:text-indigo-200"
                           >
                             Configure
                           </button>
@@ -715,22 +718,32 @@ export function DoctorModal({
           )}
         </div>
 
-        <footer className="flex shrink-0 items-center gap-1 border-t border-slate-200/80 bg-slate-50/60 px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3 dark:border-slate-800 dark:bg-slate-950/20">
+        <footer className="flex shrink-0 items-center gap-1.5 border-t border-slate-200/80 bg-slate-50/60 px-3 py-2.5 sm:gap-2 sm:px-4 sm:py-3 dark:border-slate-800 dark:bg-slate-950/20">
           <div className="min-w-0 flex-1">
-            <div className="text-[11px] font-medium text-slate-700 wrap-anywhere dark:text-slate-200">
+            <div className="text-xs font-medium text-slate-700 wrap-anywhere dark:text-slate-200">
               <span className="font-newsreader">Podium</span>{" "}
               <span>v{podiumVersion}</span>
             </div>
-            <div className="mt-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+            <div className="mt-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
               {build ? `Build ${build}` : "Development"}
             </div>
           </div>
+          <a
+            href="https://github.com/Joouis/agent-maestro/blob/main/docs/user-guide.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="User guide"
+            title="User guide"
+            className="grid size-10 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+          >
+            <CircleHelp className="size-4" aria-hidden="true" />
+          </a>
           {updateAvailable && (
             <button
               type="button"
               onClick={reload}
               title="Reload Podium from this host"
-              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-medium text-white transition hover:bg-blue-700"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white transition hover:bg-indigo-700"
             >
               <CircleArrowUp className="size-4" aria-hidden="true" />
               Update
@@ -740,4 +753,8 @@ export function DoctorModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalContent, document.body)
+    : modalContent;
 }

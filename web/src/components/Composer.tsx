@@ -177,6 +177,46 @@ export function Composer({
   const focusTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"], dialog[open], [role="listbox"], [role="menu"]',
+        )
+      ) {
+        return;
+      }
+      const target =
+        event.target instanceof Element ? (event.target as HTMLElement) : null;
+      const inInteractive = Boolean(
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable ||
+          target.closest(
+            '[role="menu"], [role="listbox"], [role="combobox"], [aria-expanded="true"]',
+          )),
+      );
+      if (
+        event.key === "/" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !inInteractive
+      ) {
+        const el = textareaRef.current;
+        if (el && !el.disabled && !el.closest("[inert]")) {
+          event.preventDefault();
+          el.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, []);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -482,7 +522,7 @@ export function Composer({
 
   if (compactRequest) {
     return (
-      <div className="pointer-events-auto order-first mx-auto w-full max-w-3xl shrink-0 px-4 text-xs text-slate-600 md:px-6 dark:text-slate-300">
+      <div className="pointer-events-auto order-first mx-auto mb-1.5 w-full max-w-3xl shrink-0 px-4 text-xs text-slate-600 md:px-6 dark:text-slate-300">
         <div className="flex min-h-10 items-center justify-between gap-3">
           <span className="truncate">
             {formatAgentSourceBadge(session.agentId, session.source)}
@@ -493,7 +533,7 @@ export function Composer({
               type="button"
               onClick={handleInterrupt}
               disabled={interrupting}
-              className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg px-1 hover:text-slate-950 disabled:opacity-50 dark:hover:text-white"
+              className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 hover:text-slate-950 disabled:opacity-50 dark:hover:text-white"
             >
               <Square className="size-3" />
               Stop turn

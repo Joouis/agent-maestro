@@ -556,6 +556,39 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function codexTurnError(error: unknown): string | undefined {
+  const message = asString(asRecord(error)?.message)
+    ?.replace(/\s+/g, " ")
+    .trim();
+  if (!message) {
+    return;
+  }
+
+  // Desktop wraps the provider JSON in a stream error. The CLI includes the request URL.
+  const text = message.replace(/, url: https?:\/\/.*$/i, "");
+  const match = text.match(
+    /^(?:stream disconnected before completion: )?(?:Request Failed: |unexpected status )(\d{3})\b(.*)$/i,
+  );
+  if (!match) {
+    return text;
+  }
+  const [, code, detail] = match;
+  const body = detail.trim().replace(/^[a-z ]+:\s*/i, "");
+  if (body.startsWith("{")) {
+    try {
+      const reason = asString(asRecord(JSON.parse(body)?.error)?.message)
+        ?.replace(/\s+/g, " ")
+        .trim();
+      if (reason) {
+        return code + " " + reason;
+      }
+    } catch {
+      // A provider can return plain text that starts with a brace.
+    }
+  }
+  return (code + " " + body).trim();
+}
+
 function truncateTitle(text: string): string {
   const cleaned = text.replace(/\s+/g, " ").trim();
   if (cleaned.length <= TITLE_MAX_LENGTH) {
@@ -1271,6 +1304,10 @@ export class CodexRolloutNormalizer {
     }
 
     if (terminal) {
+      const error =
+        eventType === "task_complete"
+          ? codexTurnError(payload.error)
+          : undefined;
       if (!delayed) {
         this.questionId = undefined;
         this.lastTurnSignal = "idle";
@@ -1282,6 +1319,7 @@ export class CodexRolloutNormalizer {
           ...(turnId ? { turnId } : {}),
           type: "turn_status",
           status: "idle",
+          ...(error ? { error } : {}),
         },
       ];
     }
@@ -5635,8 +5673,7 @@ export class CodexDriver implements AgentDriver {
       case "turn/completed": {
         const turn = asRecord(rec.turn);
         const turnStatus = asString(turn?.status);
-        const errRec = asRecord(turn?.error);
-        const turnErrorMsg = asString(errRec?.message);
+        const turnErrorMsg = codexTurnError(turn?.error);
         runtime.activeTurnId = undefined;
         runtime.status = turnStatus === "failed" ? "error" : "idle";
         if (turnStatus === "failed") {

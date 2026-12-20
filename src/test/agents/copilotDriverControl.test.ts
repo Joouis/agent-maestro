@@ -298,6 +298,56 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         ),
       );
 
+      // Emit a permission request offering only allow_once and reject_always (no reject_once):
+      // Decline must NOT be offered because Decline is documented to deny just the request.
+      t.emit({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "session/request_permission",
+        params: {
+          sessionId: sessId,
+          toolCall: {
+            toolCallId: "tc-reject-always",
+            kind: "execute",
+            title: "Run shell command",
+            rawInput: { command: "rm -rf /tmp/demo", cwd: workspaceDir },
+          },
+          options: [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            {
+              optionId: "reject_always",
+              name: "Reject always",
+              kind: "reject_always",
+            },
+          ],
+        },
+      });
+      const rejectAlwaysPending = driver.getPendingInteractions(sessId);
+      assert.strictEqual(rejectAlwaysPending.length, 1);
+      assert.deepStrictEqual(rejectAlwaysPending[0].actions, [
+        "accept",
+        "cancel",
+      ]);
+      // Direct API decline without reject_once must reject as unsupported and keep request pending.
+      await assert.rejects(
+        driver.respondInteraction(sessId, rejectAlwaysPending[0].requestId, {
+          kind: "approval",
+          decision: "decline",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(driver.getPendingInteractions(sessId).length, 1);
+      await driver.respondInteraction(
+        sessId,
+        rejectAlwaysPending[0].requestId,
+        {
+          kind: "approval",
+          decision: "cancel",
+        },
+      );
+      assert.strictEqual(driver.getPendingInteractions(sessId).length, 0);
+
       // Emit a second permission request and interruptTurn while waiting_approval.
       t.emit({
         jsonrpc: "2.0",

@@ -3,15 +3,13 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Ellipsis,
   FilePenLine,
   Loader2,
   MessageCircleQuestion,
   ShieldAlert,
   Terminal,
-  X,
 } from "lucide-react";
-import { type ReactNode, useId, useRef, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { createPortal } from "react-dom";
 
 import type {
@@ -38,6 +36,7 @@ export interface InlineApproval {
 }
 
 interface InteractionCardProps {
+  hasComposerStop?: boolean;
   inline?: InlineApproval | null;
   drafts: ReplyDrafts;
   interaction: PendingInteraction;
@@ -93,7 +92,7 @@ const APPROVAL_META: Record<
       "bg-emerald-700 text-white hover:bg-emerald-800 dark:bg-emerald-400 dark:text-emerald-950 dark:hover:bg-emerald-300",
   },
   accept_session: {
-    label: "Accept for session",
+    label: "Allow for session",
     title: "Allow matching requests for the rest of this session.",
     className:
       "border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60",
@@ -105,7 +104,7 @@ const APPROVAL_META: Record<
       "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800",
   },
   cancel: {
-    label: "Cancel turn",
+    label: "Stop turn",
     title: "Deny this tool call and stop the current turn",
     className:
       "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300 dark:hover:bg-red-900/50",
@@ -114,6 +113,7 @@ const APPROVAL_META: Record<
 
 function ApprovalCard({
   interaction,
+  hasComposerStop,
   onRespond,
   inline,
   drafts,
@@ -122,18 +122,12 @@ function ApprovalCard({
 }: RequestCardProps) {
   const approvalHost = inline?.host;
   const bodyId = useId();
-  const sheet = useRef<HTMLDialogElement>(null);
+
   const submitting = draft?.decision ?? null;
   const disabled = !!draft?.phase || !!draft?.uncertain;
   const [scopeExpanded, setScopeExpanded] = useState(false);
 
-  const actions: ApprovalAction[] =
-    interaction.actions && interaction.actions.length > 0
-      ? interaction.actions
-      : ["accept", "accept_session", "decline", "cancel"];
-
   const handleDecision = async (decision: ApprovalAction, focus: boolean) => {
-    sheet.current?.close();
     // Scroll and observer callbacks may arrive in different frames.
     if (inline && !inline.isVisible()) return inline.reveal(focus);
     await drafts.submitRequest(
@@ -150,12 +144,20 @@ function ApprovalCard({
   const scopeDescription = agentDefinesScope
     ? "The agent decides how long this permission lasts."
     : APPROVAL_META.accept_session.title;
-  const secondary: ApprovalAction[] =
-    actions.length > 3
-      ? actions.filter(
-          (action) => action === "accept_session" || action === "cancel",
-        )
-      : [];
+  const order: ApprovalAction[] = [
+    "accept_session",
+    "accept",
+    "decline",
+    "cancel",
+  ];
+  const actions = order.filter(
+    (action) =>
+      interaction.actions?.includes(action) &&
+      !(action === "cancel" && hasComposerStop),
+  );
+  const primary = actions.find(
+    (action) => action === "accept_session" || action === "accept",
+  );
   const isCommand = interaction.kind === "command_approval";
   const Icon = isCommand ? Terminal : FilePenLine;
   const scopeRules = interaction.sessionScopeRules ?? [];
@@ -165,7 +167,7 @@ function ApprovalCard({
       interaction.sessionScopeSummary !== undefined &&
       scopeRules[0] !== interaction.sessionScopeSummary);
 
-  const actionButton = (action: ApprovalAction, inSheet = false) => {
+  const actionButton = (action: ApprovalAction) => {
     const meta = APPROVAL_META[action];
     const label =
       action === "accept_session" && agentDefinesScope
@@ -179,14 +181,11 @@ function ApprovalCard({
         title={title}
         disabled={disabled}
         onClick={(event) => void handleDecision(action, event.detail === 0)}
-        className={`inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-xl px-1.5 py-1.5 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-60 lg:min-h-8 lg:px-3 ${meta.className} ${inSheet ? "w-full" : secondary.includes(action) ? "max-lg:hidden" : "max-lg:flex-1"}`}
+        className={`inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-60 max-[360px]:px-1 max-lg:grow lg:px-4 lg:text-sm ${action === primary ? APPROVAL_META.accept.className : action === "accept" ? APPROVAL_META.accept_session.className : meta.className}`}
       >
         {submitting === action && <Loader2 className="size-3 animate-spin" />}
-        {action === "accept" && submitting !== action && (
-          <Check
-            aria-hidden="true"
-            className="hidden size-4 min-[360px]:block"
-          />
+        {action === primary && submitting !== action && (
+          <Check aria-hidden="true" className="hidden size-4 lg:block" />
         )}
         {label}
       </button>
@@ -256,16 +255,17 @@ function ApprovalCard({
             </div>
           ),
       )}
+      {agentDefinesScope && actions.includes("accept_session") && (
+        <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+          {scopeDescription}
+        </p>
+      )}
       {(interaction.sessionScopeSummary || scopeRules.length > 0) &&
         actions.includes("accept_session") && (
-          <div
-            className={`mt-2 text-xs text-slate-700 dark:text-slate-300 ${secondary.includes("accept_session") ? "max-lg:hidden" : ""}`}
-          >
+          <div className="mt-2 text-xs text-slate-700 dark:text-slate-300">
             <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
               <span className="font-medium">
-                {agentDefinesScope
-                  ? "Allow and remember"
-                  : "Accept for session"}
+                {agentDefinesScope ? "Allow and remember" : "Allow for session"}
                 :
               </span>
               {!(hasExpandableScope && scopeExpanded) && (
@@ -331,7 +331,11 @@ function ApprovalCard({
           )
         }
       />
-      {inline && !inline.visible ? (
+      {!interaction.actions?.length ? (
+        <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+          Review this request in the original client.
+        </p>
+      ) : inline && !inline.visible ? (
         <button
           type="button"
           onClick={(event) => inline.reveal(event.detail === 0)}
@@ -341,73 +345,11 @@ function ApprovalCard({
           Review request
         </button>
       ) : (
-        <div>
-          <div
-            data-approval-actions=""
-            className="flex items-stretch gap-2 lg:mt-2.5 lg:flex-wrap"
-          >
-            {actions.map((action) => actionButton(action))}
-            {secondary.length > 0 && (
-              <button
-                type="button"
-                aria-haspopup="dialog"
-                aria-label="More approval options"
-                title="More approval options"
-                disabled={disabled}
-                onClick={() => sheet.current?.showModal()}
-                className="grid size-11 shrink-0 place-items-center rounded-xl border border-slate-300 text-slate-800 hover:bg-slate-100 disabled:opacity-50 lg:hidden dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                {submitting && secondary.includes(submitting) ? (
-                  <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Ellipsis className="size-5" aria-hidden="true" />
-                )}
-              </button>
-            )}
-          </div>
-          {secondary.length > 0 && (
-            <dialog
-              ref={sheet}
-              aria-label="More approval options"
-              onClick={(event) => {
-                if (event.target === event.currentTarget)
-                  event.currentTarget.close();
-              }}
-              className="fixed inset-x-0 top-auto bottom-0 mx-auto mb-0 max-h-[85dvh] w-full max-w-md overflow-y-auto overscroll-y-contain rounded-t-2xl bg-white p-0 text-slate-900 shadow-xl backdrop:bg-slate-950/35 dark:bg-slate-900 dark:text-slate-100"
-            >
-              <div className="px-4 pt-1 pb-[max(1rem,env(safe-area-inset-bottom))]">
-                <div className="flex items-center justify-between gap-2 text-sm font-semibold">
-                  <span className="wrap-anywhere">{interaction.title}</span>
-                  <button
-                    type="button"
-                    aria-label="Close"
-                    className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-                    onClick={() => sheet.current?.close()}
-                  >
-                    <X className="size-4" />
-                  </button>
-                </div>
-                <div className="space-y-2">
-                  {secondary.includes("accept_session") && (
-                    <div className="space-y-1 wrap-anywhere text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                      <p>{scopeDescription}</p>
-                      {(scopeRules.length > 0
-                        ? scopeRules
-                        : interaction.sessionScopeSummary
-                          ? [interaction.sessionScopeSummary]
-                          : []
-                      ).map((rule, i) => (
-                        <code className="block font-mono" key={i}>
-                          {rule}
-                        </code>
-                      ))}
-                    </div>
-                  )}
-                  {secondary.map((action) => actionButton(action, true))}
-                </div>
-              </div>
-            </dialog>
-          )}
+        <div
+          data-approval-actions=""
+          className="mt-3 flex flex-wrap items-stretch gap-2.5 max-[360px]:gap-1.5 lg:gap-3"
+        >
+          {actions.map(actionButton)}
         </div>
       )}
     </div>
@@ -501,6 +443,7 @@ function QuestionBlock({
 
 function UserInputCard({
   interaction,
+  hasComposerStop,
   onRespond,
   drafts,
   signature,
@@ -528,7 +471,8 @@ function UserInputCard({
   };
   const isBusy = !!draft?.phase;
   const blocked = isBusy || !!draft?.uncertain;
-  const allowCancel = Boolean(interaction.actions?.includes("cancel"));
+  const allowCancel =
+    !hasComposerStop && interaction.actions?.includes("cancel");
 
   const canSubmit =
     questions.length > 0 &&
@@ -652,7 +596,7 @@ function UserInputCard({
             {draft?.phase === "cancelling" && (
               <Loader2 className="h-3 w-3 animate-spin" />
             )}
-            Cancel turn
+            Stop turn
           </button>
         )}
         <button

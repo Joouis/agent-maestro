@@ -54,6 +54,10 @@ Start a fresh session in the configured project. Try asking “What could cause 
 
 Open **Activity** to find a session from **Claude Code, Codex, GitHub Copilot or Antigravity CLI**. Approvals and questions appear under **Needs you**. To start a conversation from Podium, choose **New chat**, then select an agent and workspace.
 
+Expand an agent in **Environment Doctor** to see its session directory and available controls. Open **Podium options** (`…`) to change the theme or sign out (and toggle Claude Away Mode on narrow screens).
+
+Approval choices depend on the agent. **Allow once** applies to one request. Review the scope shown for **Allow for session** or **Allow and remember** before choosing it. **Decline** denies just the request. **Stop turn** ends the current turn.
+
 ### From desk to phone
 
 You start a Claude Code chat in Podium to fix a login redirect loop. By the time you step away, Claude has a patch ready and needs permission to test it.
@@ -84,6 +88,8 @@ Reading a conversation leaves the original client in control. If you started a s
 | Claude Code                   | Review pending requests with the [optional approval hook](#opt-in-claude-code-remote-approvals--away-mode). |
 | Copilot CLI or Desktop        | Reply after the [connector](#copilot-external-replies) reports an idle session.                             |
 | Antigravity CLI               | Watch the session. Handle approvals in the original client.                                                 |
+
+When a Codex request fails, Podium shows the error in the conversation. You can send a new message once Codex is idle and its queue is empty.
 
 Look for **Work with** and the agent name before sending. Podium checks for a missing reply receipt when you reconnect. A queued reply is waiting for the original client. Sending again could duplicate it. [Session controls](docs/podium/drivers.md#capability-matrix) · [Starting and forking chats](docs/user-guide.md#start-or-fork-a-chat)
 

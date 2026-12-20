@@ -4,6 +4,7 @@ import Header from "@/components/landing/Header";
 import Hero from "@/components/landing/Hero";
 import Installation from "@/components/landing/Installation";
 import Index from "@/pages/Index";
+import NotFound from "@/pages/NotFound";
 import {
   cleanup,
   fireEvent,
@@ -13,6 +14,7 @@ import {
 } from "@testing-library/react";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 
 const siteRoot = join(import.meta.dirname, "../..");
@@ -183,15 +185,47 @@ it("opens the demo from a direct link after the landing sections mount", () => {
   }
 });
 
+it("walks through phone setup in order and keeps the host reminder visible", () => {
+  render(<Index />);
+  const summary = screen.getByText("How do I connect my phone?");
+  fireEvent.click(summary);
+  const answer = within(summary.closest("details")!);
+  const steps = answer.getAllByRole("listitem");
+  expect(steps).toHaveLength(4);
+  expect(steps[0]).toHaveTextContent("Agent Maestro: Set Up Podium Anywhere");
+  expect(steps[1]).toHaveTextContent(/Admin API Key.*Private/);
+  expect(steps[2]).toHaveTextContent(/QR code.*same GitHub account/);
+  expect(steps[3]).toHaveTextContent("Enter your Admin API Key in Podium");
+  expect(answer.getByText(/Keep your computer awake/)).toBeVisible();
+});
+
 it("links to each landing section and explains what a v2 upgrade changes", () => {
   render(<Index />);
   const navigation = screen.getByRole("navigation", { name: "Main" });
   for (const link of within(navigation).getAllByRole("link")) {
-    expect(
-      document.querySelector(link.getAttribute("href")!),
-    ).toHaveAccessibleName();
+    const href = link.getAttribute("href")!;
+    expect(href).toMatch(/^\/#/);
+    expect(document.querySelector(href.slice(1))).toHaveAccessibleName();
   }
   fireEvent.click(screen.getByText(/What changes when I upgrade/));
   expect(screen.getByText(/retires the Roo and Cline task APIs/)).toBeVisible();
   expect(screen.getByText(/separate LLM key/)).toHaveTextContent(/Admin key/);
+});
+
+it("renders the 404 page with root-relative header links and a home link", () => {
+  render(
+    <MemoryRouter initialEntries={["/missing"]}>
+      <NotFound />
+    </MemoryRouter>,
+  );
+  expect(
+    screen.getByRole("heading", { level: 1, name: "Page not found" }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("link", { name: "Back to Agent Maestro" }),
+  ).toHaveAttribute("href", "/");
+  const navigation = screen.getByRole("navigation", { name: "Main" });
+  for (const link of within(navigation).getAllByRole("link")) {
+    expect(link.getAttribute("href")).toMatch(/^\/#/);
+  }
 });

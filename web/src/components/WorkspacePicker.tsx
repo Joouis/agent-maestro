@@ -286,7 +286,7 @@ export function WorkspacePicker({
           type="button"
           onClick={closePicker}
           aria-label="Close workspace picker"
-          className="rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 md:hidden dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          className="-mr-1 grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-700 md:hidden dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
         >
           <X className="h-4 w-4" />
         </button>

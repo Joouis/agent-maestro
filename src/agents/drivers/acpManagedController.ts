@@ -1031,14 +1031,16 @@ export class AcpManagedSessionController {
       });
       outcome = "accepted";
     } else if (decision === "decline") {
-      if (entry.rejectOnceOptionId) {
-        runtime.client.respondPermission(entry.rpcId, {
-          outcome: "selected",
-          optionId: entry.rejectOnceOptionId,
-        });
-      } else {
-        runtime.client.respondPermission(entry.rpcId, { outcome: "cancelled" });
+      if (!entry.rejectOnceOptionId) {
+        throw new AgentControlError(
+          "unsupported",
+          "Decline option is not available for this request",
+        );
       }
+      runtime.client.respondPermission(entry.rpcId, {
+        outcome: "selected",
+        optionId: entry.rejectOnceOptionId,
+      });
       outcome = "declined";
     } else {
       runtime.interruptRequested = true;
@@ -1315,10 +1317,7 @@ export class AcpManagedSessionController {
 
     const allowOnce = pickPermissionOption(req.options, ["allow_once"]);
     const allowAlways = pickPermissionOption(req.options, ["allow_always"]);
-    const rejectOnce = pickPermissionOption(req.options, [
-      "reject_once",
-      "reject_always",
-    ]);
+    const rejectOnce = pickPermissionOption(req.options, ["reject_once"]);
 
     const actions: ApprovalAction[] = [];
     if (allowOnce) {

@@ -1647,11 +1647,12 @@ export class EndpointManager {
     }
     this.consumeProbeToken();
 
-    // Snapshot record, URL, and generation atomically BEFORE any async await so
-    // a concurrent PATCH cannot pair an old secret with a new URL or publish
-    // stale probe status onto a mutated endpoint.
+    // Snapshot record, URL, generation, and live SSE syncVersion atomically
+    // BEFORE any async await so a concurrent PATCH or upstream SSE recovery
+    // cannot be clobbered by a stale probe failure.
     const snapshotRecord: StoredEndpointRecord = { ...state.record };
     const startGen = state.generation;
+    const startSyncVersion = state.syncVersion;
     const isStillCurrent = () =>
       this.endpoints.get(endpointId) === state &&
       state.generation === startGen &&
@@ -1800,7 +1801,13 @@ export class EndpointManager {
     } catch (err) {
       if (err instanceof EndpointOperationError) {
         const mappedStatus = this.errorCodeToStatus(err.code);
-        if (isStillCurrent() && state.record.enabled) {
+        const recoveredDuringProbe =
+          state.sseConnected && state.syncVersion > startSyncVersion;
+        if (
+          isStillCurrent() &&
+          state.record.enabled &&
+          !(mappedStatus === "unreachable" && recoveredDuringProbe)
+        ) {
           this.setEndpointStatus(state, mappedStatus, {
             lastError: err.message,
             lastErrorCode: err.code,

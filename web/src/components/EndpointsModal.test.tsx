@@ -300,6 +300,10 @@ describe("EndpointsModal", () => {
     fireEvent.click(
       screen.getByTestId(`remove-endpoint-${REMOTE_ENDPOINT.id}`),
     );
+    expect(onDeleteEndpoint).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByTestId(`confirm-remove-endpoint-${REMOTE_ENDPOINT.id}`),
+    );
     await waitFor(() => {
       expect(onDeleteEndpoint).toHaveBeenCalledWith(REMOTE_ENDPOINT.id);
     });

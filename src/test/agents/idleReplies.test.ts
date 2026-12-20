@@ -31,7 +31,7 @@ suite("External reply transports", () => {
       "Codex hasn't reported this turn as finished. Podium will check again automatically.",
   };
 
-  test("native queue requires completed turn, no pending work and a valid submission receipt", async () => {
+  test("native queue requires a finished turn, no pending work and a valid submission receipt", async () => {
     const methods: string[] = [];
     let status = "interrupted",
       queued = true;
@@ -59,11 +59,20 @@ suite("External reply transports", () => {
       await completedThreadState(client, "abc", "cli", "last"),
       undefined,
     );
-    status = "completed";
+    status = "failed";
+    assert.equal(
+      await completedThreadState(client, "abc", "desktop:1", "other"),
+      undefined,
+    );
     const pending = await completedThreadState(client, "abc", "cli", "last");
     assert.ok(typeof pending === "object");
     assert.match(pending.blockedReason, /queued message/i);
     queued = false;
+    assert.equal(
+      typeof (await completedThreadState(client, "abc", "desktop:1", "last")),
+      "string",
+    );
+    status = "completed";
     assert.ok(await completedThreadState(client, "abc", "cli", "last"));
     assert.equal(
       await submitCodexReply(client, "abc", "hello", "request-1"),
@@ -228,6 +237,19 @@ suite("External reply transports", () => {
     await fs.writeFile(
       file,
       starts + record("turn_aborted", "b") + record("task_complete", "a"),
+    );
+    assert.strictEqual(await probeRolloutCompletion(file), undefined);
+    // An older turn's delayed abort must not block a later turn that completed.
+    await fs.writeFile(
+      file,
+      starts + record("turn_aborted", "a") + record("task_complete", "b"),
+    );
+    assert.strictEqual(await probeRolloutCompletion(file), "b");
+    // In a truncated tail without task_started, a turn with both task_complete
+    // and turn_aborted for the same ID must still be rejected.
+    await fs.writeFile(
+      file,
+      record("task_complete", "solo") + record("turn_aborted", "solo"),
     );
     assert.strictEqual(await probeRolloutCompletion(file), undefined);
   });
@@ -546,8 +568,15 @@ suite("External reply transports", () => {
         quiet.externalReplyBlockedReason ?? "",
         /check again automatically/i,
       );
-      await fs.appendFile(file, event("task_complete", "new"));
-      turn.id = "new";
+      await fs.appendFile(
+        file,
+        record("event_msg", {
+          type: "task_complete",
+          turn_id: "new",
+          error: { message: "Request Failed: 413 failed to parse request" },
+        }),
+      );
+      turn = { id: "new", status: "failed" };
       const token = (await detail()).externalReplyToken;
       assert.ok(token);
       await fs.appendFile(file, cleanup);

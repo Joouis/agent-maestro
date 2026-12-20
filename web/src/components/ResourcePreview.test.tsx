@@ -244,6 +244,23 @@ it("positions an in-document heading relative to the scrolled preview body", asy
   expect(body.scrollTop).toBe(320);
 });
 
+it("retries loading a failed preview when clicking Try again", async () => {
+  const load = vi
+    .spyOn(api, "fetchPreview")
+    .mockRejectedValueOnce(new Error("boom"))
+    .mockResolvedValueOnce({
+      kind: "markdown",
+      path: "/doc.md",
+      content: "# Loaded after retry",
+    });
+  render(<Demo />);
+  fireEvent.click(screen.getByText("Doc"));
+  await screen.findByText("Could not load this file.");
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await screen.findByRole("heading", { name: "Loaded after retry" });
+  expect(load).toHaveBeenCalledTimes(2);
+});
+
 it("shows only a local server notice and cancels a pending file on owner change", async () => {
   const load = vi
     .spyOn(api, "fetchPreview")

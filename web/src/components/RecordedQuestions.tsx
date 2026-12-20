@@ -189,7 +189,7 @@ export function RecordedQuestions({
             type="button"
             disabled={draft?.uncertain || values.some((v) => !v)}
             onClick={() => void submit()}
-            className="shrink-0 rounded-full bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white disabled:opacity-40"
+            className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-indigo-500 dark:hover:bg-indigo-400"
           >
             {action.queued ? "Queue answer" : "Send answer"}
           </button>

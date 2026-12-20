@@ -44,6 +44,7 @@ import {
   writeLastSyncedEndpoint,
   writeStoredPushSubscriptionId,
 } from "../utils/notifications";
+import { acquireAppRootInert } from "./modalRootInert";
 
 export interface NotificationsModalProps {
   open: boolean;
@@ -61,7 +62,7 @@ export interface NotificationsModalProps {
 }
 
 const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 const TRIGGER_PREFERENCE_ITEMS = [
   { key: "approval", label: "Approvals & questions" },
@@ -215,6 +216,10 @@ export function NotificationsModal({
     inferDefaultDeviceLabel(),
   );
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmingRemove, setConfirmingRemove] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(fallbackEnabled);
+  const fallbackEnabledRef = useRef(fallbackEnabled);
+  fallbackEnabledRef.current = fallbackEnabled;
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<
@@ -353,20 +358,18 @@ export function NotificationsModal({
       setNotice(null);
       setTestResults({});
       setBusyAction(null);
+      setConfirmingRemove(null);
+      setAdvancedOpen(fallbackEnabledRef.current);
       return;
     }
 
+    setAdvancedOpen(fallbackEnabledRef.current);
     previouslyFocusedRef.current =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
 
-    const appRoot = document.getElementById("root") as
-      (HTMLElement & { inert?: boolean }) | null;
-    const prevInert = appRoot?.inert;
-    if (appRoot) {
-      appRoot.inert = true;
-    }
+    const releaseInert = acquireAppRootInert();
 
     const focusTarget = closeButtonRef.current ?? dialogRef.current;
     focusTarget?.focus();
@@ -388,7 +391,14 @@ export function NotificationsModal({
       }
       const focusables = Array.from(
         container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      );
+      ).filter((el) => {
+        const closedDetails = el.closest("details:not([open])");
+        if (!closedDetails) return true;
+        return (
+          el.closest("summary") ===
+          closedDetails.querySelector(":scope > summary")
+        );
+      });
       if (focusables.length === 0) {
         event.preventDefault();
         container.focus();
@@ -419,9 +429,7 @@ export function NotificationsModal({
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      if (appRoot) {
-        appRoot.inert = Boolean(prevInert);
-      }
+      releaseInert();
       const prev = previouslyFocusedRef.current;
       if (
         prev &&
@@ -467,6 +475,7 @@ export function NotificationsModal({
   // 5. POST /subscriptions + persist local ID & endpoint
   const handleEnablePush = async () => {
     setBusyAction("enable");
+    setConfirmingRemove(null);
     setError(null);
     setNotice(null);
     try {
@@ -587,6 +596,7 @@ export function NotificationsModal({
       return;
     }
     setBusyAction(`delete:${currentSub.id}`);
+    setConfirmingRemove(null);
     setError(null);
     setNotice(null);
     try {
@@ -627,6 +637,7 @@ export function NotificationsModal({
       return;
     }
     setBusyAction(`pref:${sub.id}:${key}`);
+    setConfirmingRemove(null);
     setError(null);
     try {
       const nextVal = !sub.preferences[key];
@@ -672,6 +683,7 @@ export function NotificationsModal({
       return;
     }
     setBusyAction("label");
+    setConfirmingRemove(null);
     setError(null);
     try {
       const updated = await updatePushSubscription(currentSub.id, {
@@ -708,6 +720,7 @@ export function NotificationsModal({
 
   const handleTestSubscription = async (subId: string) => {
     setBusyAction(`test:${subId}`);
+    setConfirmingRemove(null);
     setError(null);
     setNotice(null);
     try {
@@ -750,6 +763,7 @@ export function NotificationsModal({
 
   const handleRevokeAll = async () => {
     setBusyAction("revoke-all");
+    setConfirmingRemove(null);
     setError(null);
     setNotice(null);
     try {
@@ -783,6 +797,7 @@ export function NotificationsModal({
   };
 
   const handleToggleFallback = async () => {
+    setConfirmingRemove(null);
     if (!fallbackEnabled) {
       if (!caps.supportsNotificationApi) {
         setError("Browser Notification API is not supported on this device.");
@@ -817,6 +832,7 @@ export function NotificationsModal({
     if (key !== "muted" && fallbackPrefs.muted) {
       return;
     }
+    setConfirmingRemove(null);
     const nextPrefs: NotificationPreferences = {
       ...fallbackPrefs,
       [key]: !fallbackPrefs[key],
@@ -858,7 +874,7 @@ export function NotificationsModal({
             disabled={busyAction !== null}
             onClick={onClose}
             aria-label="Close notifications settings"
-            className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="-mr-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-4 w-4" />
           </button>
@@ -1202,69 +1218,84 @@ export function NotificationsModal({
                 )}
               </section>
 
-              {/* Foreground Browser Fallback */}
-              {caps.supportsNotificationApi && (
-                <section className="space-y-2.5 rounded-xl border border-slate-200/90 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900/70">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">
-                        Foreground Browser Fallback
+              {/* Advanced fallback & privacy details */}
+              <details
+                open={advancedOpen}
+                onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+                className="group rounded-xl border border-slate-200/90 bg-slate-50/80 dark:border-slate-800 dark:bg-slate-950/50"
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-slate-700 select-none hover:text-slate-950 dark:text-slate-300 dark:hover:text-white [&::-webkit-details-marker]:hidden">
+                  <span>Advanced &amp; privacy details</span>
+                  <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                    {fallbackEnabled
+                      ? "Browser fallback on"
+                      : "Lock-screen privacy · browser fallback"}
+                  </span>
+                </summary>
+                <div className="space-y-3 border-t border-slate-200/80 px-3.5 py-3 dark:border-slate-800">
+                  {caps.supportsNotificationApi && (
+                    <section className="space-y-2.5 rounded-xl border border-slate-200/90 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/70">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">
+                            Foreground Browser Fallback
+                          </div>
+                          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                            Uses browser notifications while a Podium tab is
+                            open if push delivery is unavailable. Suppressed
+                            while Web Push is healthy.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={fallbackEnabled}
+                          data-testid="fallback-notifications-toggle"
+                          onClick={() => void handleToggleFallback()}
+                          className={`inline-flex shrink-0 items-center rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                            fallbackEnabled
+                              ? "border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+                              : "border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          }`}
+                        >
+                          {fallbackEnabled ? "On" : "Off"}
+                        </button>
                       </div>
-                      <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                        Uses the browser Notification API while a Podium tab is
-                        open (handy if Google FCM is unreachable). Automatically
-                        suppressed while Web Push is healthy on this device.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={fallbackEnabled}
-                      data-testid="fallback-notifications-toggle"
-                      onClick={() => void handleToggleFallback()}
-                      className={`inline-flex shrink-0 items-center rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                        fallbackEnabled
-                          ? "border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
-                          : "border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                      }`}
-                    >
-                      {fallbackEnabled ? "On" : "Off"}
-                    </button>
+
+                      {fallbackEnabled && pushHealthyAndActive && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Standby: Web Push is active on this device so
+                          duplicate foreground popups are suppressed.
+                        </p>
+                      )}
+
+                      {fallbackEnabled && !currentSub && (
+                        <NotificationPreferenceControls
+                          preferences={fallbackPrefs}
+                          disabled={false}
+                          testIdPrefix="fallback-pref"
+                          pausedHintTestId="fallback-muted-paused-hint"
+                          pausedHintId="fallback-muted-paused-hint"
+                          surfaceClass="border-slate-200/80 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60"
+                          headerLabel="Alert triggers for this tab"
+                          onToggle={handleToggleFallbackPref}
+                        />
+                      )}
+                    </section>
+                  )}
+
+                  <div className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                    <strong className="text-slate-800 dark:text-slate-200">
+                      Lock-screen privacy &amp; background relay:
+                    </strong>{" "}
+                    Notifications show only the agent and status (never shell
+                    commands, paths, or prompts). While any device is subscribed
+                    and unmuted, this host stays connected to enabled remote
+                    endpoints to push alerts; when all devices are removed or
+                    muted, background watchers stop automatically.
                   </div>
-
-                  {fallbackEnabled && pushHealthyAndActive && (
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Standby: Web Push is active on this device so duplicate
-                      foreground popups are suppressed.
-                    </p>
-                  )}
-
-                  {fallbackEnabled && !currentSub && (
-                    <NotificationPreferenceControls
-                      preferences={fallbackPrefs}
-                      disabled={false}
-                      testIdPrefix="fallback-pref"
-                      pausedHintTestId="fallback-muted-paused-hint"
-                      pausedHintId="fallback-muted-paused-hint"
-                      surfaceClass="border-slate-200/80 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60"
-                      headerLabel="Alert triggers for this tab"
-                      onToggle={handleToggleFallbackPref}
-                    />
-                  )}
-                </section>
-              )}
-
-              {/* Privacy & Portal Info Strip */}
-              <div className="rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2.5 text-[11px] leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
-                <strong className="text-slate-800 dark:text-slate-200">
-                  Lock-screen privacy &amp; Portal mode:
-                </strong>{" "}
-                Notifications show only the agent and status (never shell
-                commands, paths, or prompts). While any device is subscribed and
-                unmuted, this host stays connected to enabled remote endpoints
-                to push alerts for your fleet; when all devices are removed or
-                muted, background watchers stop automatically.
-              </div>
+                </div>
+              </details>
 
               {/* Enrolled Devices List */}
               <section className="space-y-2">
@@ -1272,17 +1303,38 @@ export function NotificationsModal({
                   <h3 className="font-semibold text-slate-900 dark:text-slate-100">
                     Enrolled Devices ({subscriptions.length})
                   </h3>
-                  {subscriptions.length > 0 && (
-                    <button
-                      type="button"
-                      data-testid="revoke-all-push-button"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleRevokeAll()}
-                      className="text-[11px] font-medium text-red-600 transition hover:underline disabled:opacity-50 dark:text-red-400"
-                    >
-                      Revoke all devices
-                    </button>
-                  )}
+                  {subscriptions.length > 0 &&
+                    (confirmingRemove === "all" ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="confirm-revoke-all-push-button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleRevokeAll()}
+                          className="min-h-10 rounded-lg bg-red-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-red-700 disabled:opacity-50 sm:min-h-0"
+                        >
+                          Confirm revoke all
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => setConfirmingRemove(null)}
+                          className="min-h-10 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 sm:min-h-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="revoke-all-push-button"
+                        disabled={busyAction !== null}
+                        onClick={() => setConfirmingRemove("all")}
+                        className="text-xs font-medium text-red-600 transition hover:underline disabled:opacity-50 dark:text-red-400"
+                      >
+                        Revoke all devices
+                      </button>
+                    ))}
                 </div>
 
                 {subscriptions.length === 0 ? (
@@ -1359,36 +1411,60 @@ export function NotificationsModal({
                             </div>
 
                             <div className="flex shrink-0 items-center gap-1">
-                              {!isThisDevice && !sub.reauthRequired && (
-                                <button
-                                  type="button"
-                                  disabled={busyAction !== null}
-                                  onClick={() =>
-                                    void handleTestSubscription(sub.id)
-                                  }
-                                  title="Send test notification"
-                                  aria-label={`Send test notification to ${sub.label}`}
-                                  className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                                >
-                                  {busyAction === `test:${sub.id}` ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <Send className="h-3.5 w-3.5" />
+                              {confirmingRemove === sub.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => {
+                                      setConfirmingRemove(null);
+                                      void handleDeleteSubscription(sub.id);
+                                    }}
+                                    className="min-h-10 rounded-lg bg-red-600 px-2 py-1 text-xs font-medium text-white transition hover:bg-red-700 disabled:opacity-50 sm:min-h-0"
+                                  >
+                                    Remove
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => setConfirmingRemove(null)}
+                                    className="min-h-10 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 sm:min-h-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  {!isThisDevice && !sub.reauthRequired && (
+                                    <button
+                                      type="button"
+                                      disabled={busyAction !== null}
+                                      onClick={() =>
+                                        void handleTestSubscription(sub.id)
+                                      }
+                                      title="Send test notification"
+                                      aria-label={`Send test notification to ${sub.label}`}
+                                      className="grid size-9 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                                    >
+                                      {busyAction === `test:${sub.id}` ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      ) : (
+                                        <Send className="h-3.5 w-3.5" />
+                                      )}
+                                    </button>
                                   )}
-                                </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => setConfirmingRemove(sub.id)}
+                                    title="Remove device"
+                                    aria-label={`Remove ${sub.label}`}
+                                    className="grid size-9 place-items-center rounded-lg text-slate-500 transition hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
                               )}
-                              <button
-                                type="button"
-                                disabled={busyAction !== null}
-                                onClick={() =>
-                                  void handleDeleteSubscription(sub.id)
-                                }
-                                title="Remove device"
-                                aria-label={`Remove ${sub.label}`}
-                                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/50 dark:hover:text-red-400"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
                             </div>
                           </div>
 

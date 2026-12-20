@@ -1179,6 +1179,58 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       assert.strictEqual(streams, 2);
       assert.strictEqual(manager.activeUpstreamSseCount, 0);
     });
+
+    test("a stale probe timeout does not overwrite an endpoint that recovered via upstream SSE", async function () {
+      this.timeout(6000);
+      const status = () => manager.listPublicEndpoints()[0];
+      const request = transport.safePeerJsonRequest;
+      let releaseTimeout: (() => void) | undefined;
+      const probeWait = new Promise<void>((resolve) => {
+        releaseTimeout = resolve;
+      });
+      let json: ReturnType<typeof mock.method> | undefined;
+      const unsubscribe = manager.subscribeFederatedEvents((frame) => {
+        if (frame.event === "endpoint_sessions_sync") {
+          synced++;
+        }
+      });
+      try {
+        // Wait until the first upstream SSE attempt has connected to /api/v1/events
+        // (past its handshake) and is waiting for headers.
+        await waitForCondition(() => streams === 1, 1500);
+        // Intercept only the manual Retry probe's /api/v1/podium/node request so it stalls.
+        json = mock.method(
+          transport,
+          "safePeerJsonRequest",
+          async (
+            input: transport.PeerJsonRequestInput,
+            options?: Parameters<typeof request>[1],
+          ) => {
+            if (input.path === "/api/v1/podium/node") {
+              await probeWait;
+              throw new PeerTransportError("timeout", "Probe timed out");
+            }
+            return request(input, options);
+          },
+        );
+        const probePromise = manager.testSavedEndpoint(id);
+        // Upstream SSE recovers and transitions the endpoint to connected before the probe settles.
+        open();
+        await waitForCondition(
+          () => status().status === "connected" && synced === 1,
+          1500,
+        );
+        releaseTimeout?.();
+        const result = await probePromise;
+        assert.strictEqual(result.ok, false);
+        assert.strictEqual(status().status, "connected");
+        assert.strictEqual(status().lastError, undefined);
+      } finally {
+        releaseTimeout?.();
+        json?.mock.restore();
+        unsubscribe();
+      }
+    });
   });
 
   suite("URL Safety, IPv6/IPv4 SSRF, & Composite ID Codec", () => {

@@ -10,8 +10,10 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import type { ClaudeHookState, PodiumSettings } from "../types";
+import { acquireAppRootInert } from "./modalRootInert";
 
 interface RemoteApprovalModalProps {
   open: boolean;
@@ -123,6 +125,8 @@ export function RemoteApprovalModal({
         ? document.activeElement
         : null;
 
+    const releaseInert = acquireAppRootInert();
+
     const focusTarget = closeButtonRef.current ?? dialogRef.current;
     focusTarget?.focus();
 
@@ -177,6 +181,7 @@ export function RemoteApprovalModal({
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      releaseInert();
       const prev = previouslyFocusedRef.current;
       if (
         prev &&
@@ -269,7 +274,7 @@ export function RemoteApprovalModal({
     }
   };
 
-  return (
+  const modalContent = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
       onClick={(e) => {
@@ -302,7 +307,7 @@ export function RemoteApprovalModal({
             disabled={busyAction !== null}
             onClick={onClose}
             aria-label="Close remote approvals settings"
-            className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="-mr-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-4 w-4" />
           </button>
@@ -476,4 +481,8 @@ export function RemoteApprovalModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalContent, document.body)
+    : modalContent;
 }

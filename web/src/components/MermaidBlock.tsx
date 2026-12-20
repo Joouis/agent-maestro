@@ -23,6 +23,7 @@ import {
   cancelMermaidRender,
   scheduleMermaidRender,
 } from "../utils/mermaidLoader";
+import { acquireAppRootInert } from "./modalRootInert";
 
 const STREAMING_DEBOUNCE_MS = 250;
 const STREAMING_ERROR_SETTLE_MS = 1_500;
@@ -72,12 +73,7 @@ function MermaidLightbox({
     }
     setZoom(1);
 
-    const rootEl = document.getElementById("root") as
-      (HTMLElement & { inert?: boolean }) | null;
-    const prevInert = rootEl?.inert ?? false;
-    if (rootEl) {
-      rootEl.inert = true;
-    }
+    const releaseInert = acquireAppRootInert();
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
@@ -127,9 +123,7 @@ function MermaidLightbox({
     window.addEventListener("keydown", handleKeyDown, true);
     return () => {
       window.removeEventListener("keydown", handleKeyDown, true);
-      if (rootEl) {
-        rootEl.inert = prevInert;
-      }
+      releaseInert();
       document.body.style.overflow = prevOverflow;
 
       const trigger = returnFocusRef.current;

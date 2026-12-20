@@ -409,7 +409,7 @@ export function ConfigMenu({
         disabled={busyAny}
         onClick={() => onOpenChange(!open)}
         onKeyDown={handleTriggerKeyDown}
-        className={`inline-flex h-8 max-w-[min(175px,100%)] items-center gap-1 rounded-full px-2 text-[11.5px] font-medium transition-colors outline-none hover:bg-slate-200/70 aria-expanded:bg-slate-200/70 disabled:cursor-not-allowed disabled:opacity-60 @max-[340px]:px-1 dark:hover:bg-slate-800/80 dark:aria-expanded:bg-slate-800/80 ${triggerColor}`}
+        className={`inline-flex h-8 max-w-[min(175px,100%)] items-center gap-1 rounded-full px-2 text-[11.5px] font-medium transition-colors hover:bg-slate-200/70 aria-expanded:bg-slate-200/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:cursor-not-allowed disabled:opacity-60 @max-[340px]:px-1 dark:hover:bg-slate-800/80 dark:aria-expanded:bg-slate-800/80 dark:focus-visible:outline-indigo-400 ${triggerColor}`}
       >
         <span
           className={

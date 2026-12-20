@@ -651,7 +651,7 @@ export function NewChatPane({
           data-modal-focus-fallback=""
           onClick={onBackMobile}
           aria-label="Back to sessions"
-          className="rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+          className="-ml-1.5 grid size-11 shrink-0 place-items-center rounded-xl text-slate-600 transition hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
         >
           <ArrowLeft className="h-5 w-5" />
         </button>

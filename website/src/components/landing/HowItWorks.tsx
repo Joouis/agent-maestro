@@ -18,8 +18,31 @@ const questions = [
   },
   {
     question: "How do I connect my phone?",
-    answer:
-      "Run Agent Maestro: Set Up Podium Anywhere in VS Code. Save your Admin API Key, forward the port privately and scan the QR code. Sign in to the tunnel with the same GitHub account, then enter the Admin key in Podium. Keep the computer awake and VS Code open.",
+    answer: (
+      <>
+        <ol className="list-decimal space-y-2 pl-5 marker:font-semibold marker:text-blue-300">
+          <li>
+            In VS Code, run{" "}
+            <strong className="font-medium text-slate-100">
+              Agent Maestro: Set Up Podium Anywhere
+            </strong>
+            .
+          </li>
+          <li>
+            Save your Admin API Key and forward the port as{" "}
+            <strong className="font-medium text-slate-100">Private</strong>.
+          </li>
+          <li>
+            Scan the QR code on your phone and sign in with the same GitHub
+            account you use in VS Code.
+          </li>
+          <li>Enter your Admin API Key in Podium.</li>
+        </ol>
+        <p className="mt-4 text-sm text-slate-400">
+          Keep your computer awake and VS Code open.
+        </p>
+      </>
+    ),
   },
   {
     question: "Can I reply to a session I started in a terminal?",
@@ -64,9 +87,9 @@ export default function HowItWorks() {
                   className="size-5 shrink-0 text-blue-300 group-open:rotate-45 motion-safe:transition-transform"
                 />
               </summary>
-              <p className="max-w-prose pb-6 text-base leading-relaxed text-slate-300 sm:pr-7">
+              <div className="max-w-prose pb-6 text-base leading-relaxed text-slate-300 sm:pr-7">
                 {answer}
-              </p>
+              </div>
             </details>
           ))}
         </div>

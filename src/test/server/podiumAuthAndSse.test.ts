@@ -911,7 +911,12 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
           output: "ok",
           isError: false,
         });
-        events.push({ ...base(), type: "turn_status", status: "idle" });
+        events.push({
+          ...base(),
+          type: "turn_status",
+          status: "idle",
+          ...(index === 3 ? { error: "413 request too large" } : {}),
+        });
       }
     }
     const { hub } = createTestHub(events);
@@ -942,6 +947,10 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       );
       assert.deepEqual(
         await get("turnLimit=5&includeSeq=80&anchorKey=result%3At3"),
+        [...older, ...latest],
+      );
+      assert.deepEqual(
+        await get("turnLimit=5&includeSeq=80&anchorKey=error%3At3"),
         [...older, ...latest],
       );
       assert.deepEqual(

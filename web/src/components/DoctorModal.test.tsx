@@ -193,16 +193,28 @@ describe("DoctorModal", () => {
     expect(screen.queryByText("GitHub Copilot")).toBeNull();
     expect(screen.queryByText("Should not appear when uninstalled")).toBeNull();
 
+    const [codex, claude, agy] = sections.map((region) =>
+      region.querySelector("details")!,
+    );
+    expect(codex.open).toBe(false);
+    expect(codex.querySelector("summary")?.textContent).toContain(
+      "50+ sessions",
+    );
+    expect(claude.querySelector("summary")?.textContent).toContain("1 session");
+    expect(agy.querySelector("summary")?.textContent).toContain(
+      "Storage unreadable",
+    );
     expect(screen.getByText("v0.175.0")).toBeTruthy();
     expect(screen.getAllByText("CLI not on PATH")).toHaveLength(1);
     expect(screen.getByText("Interactive · steer")).toBeTruthy();
     expect(screen.getByText("Watch only")).toBeTruthy();
     expect(screen.getByText("Interactive")).toBeTruthy();
+    fireEvent.click(screen.getByText("Codex"));
+    expect(codex.open).toBe(true);
+    expect(claude.open).toBe(false);
+    expect(screen.getByText(codexInstalled.storagePath!)).toBeTruthy();
     expect(screen.getAllByText("Rename")).toHaveLength(1);
     expect(screen.getAllByText("Model / Mode")).toHaveLength(2);
-    expect(screen.getByText("Readable · 50+ sessions")).toBeTruthy();
-    expect(screen.getByText("Readable · 1 session")).toBeTruthy();
-    expect(screen.getByText("Not readable")).toBeTruthy();
     expect(
       screen.getByText("Claude CLI not found on PATH — live watch only"),
     ).toBeTruthy();
@@ -323,7 +335,7 @@ describe("DoctorModal", () => {
     const onClose = vi.fn();
     const onRefresh = vi.fn().mockRejectedValueOnce(new Error("Probe failed"));
 
-    const { container } = render(
+    render(
       <DoctorModal
         open={true}
         agents={[makeAgent({ id: "codex" })]}
@@ -337,25 +349,21 @@ describe("DoctorModal", () => {
     const recheckBtn = screen.getByRole("button", {
       name: "Re-run environment checks",
     });
-    const closeBtn = screen.getByRole("button", {
-      name: "Close environment doctor",
-    });
-
-    // Tab wraps from last focusable button back to first; Shift+Tab wraps reverse.
-    closeBtn.focus();
+    const guideLink = screen.getByRole("link", { name: "User guide" });
+    guideLink.focus();
     fireEvent.keyDown(window, { key: "Tab" });
     expect(document.activeElement).toBe(recheckBtn);
 
     fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(closeBtn);
+    expect(document.activeElement).toBe(guideLink);
 
     fireEvent.click(recheckBtn);
     await waitFor(() => {
       expect(screen.getByRole("alert").textContent).toContain("Probe failed");
     });
 
-    // Clicking backdrop closes modal.
-    const backdrop = container.firstElementChild as HTMLElement;
+    // Clicking backdrop closes modal (portal renders directly into document.body).
+    const backdrop = screen.getByRole("dialog").parentElement as HTMLElement;
     fireEvent.click(backdrop);
     expect(onClose).toHaveBeenCalledTimes(1);
 
@@ -518,10 +526,12 @@ describe("DoctorModal", () => {
     );
 
     expect(screen.getByTestId("doctor-machine-tabs")).toBeTruthy();
-    expect(screen.getByText(/Remote approval hook:/i)).toBeTruthy();
+    expect(screen.getByText("Remote approvals")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Configure" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("tab", { name: "Win Desktop" }));
-    expect(screen.queryByText(/Remote approval hook:/i)).toBeNull();
+    expect(screen.queryByText("Remote approvals")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Configure" })).toBeNull();
     expect(screen.getByText("C:\\Users\\dev\\.claude\\projects")).toBeTruthy();
 
     fireEvent.click(
@@ -574,5 +584,106 @@ describe("DoctorModal", () => {
     await Promise.resolve();
 
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps #root inert across Doctor -> RemoteApprovalModal handoff and clears it on final close", async () => {
+    const root = document.createElement("div");
+    root.id = "root";
+    document.body.appendChild(root);
+    try {
+      const { RemoteApprovalModal } = await import("./RemoteApprovalModal");
+      const settings = makeSettings("not_installed");
+      const { rerender } = render(
+        <>
+          <DoctorModal
+            open={true}
+            agents={[makeAgent({ id: "claude", displayName: "Claude Code" })]}
+            podiumSettings={settings}
+            onClose={vi.fn()}
+            onRefresh={vi.fn().mockResolvedValue(undefined)}
+            onOpenRemoteApprovalModal={vi.fn()}
+          />
+          <RemoteApprovalModal
+            open={false}
+            settings={settings}
+            onClose={vi.fn()}
+            onInstallHook={vi.fn().mockResolvedValue(undefined)}
+            onUninstallHook={vi.fn().mockResolvedValue(undefined)}
+            onToggleAwayMode={vi.fn().mockResolvedValue(undefined)}
+          />
+        </>,
+      );
+      expect((root as HTMLElement & { inert?: boolean }).inert).toBe(true);
+
+      // Overlap both modals open during handoff, then close Doctor first.
+      rerender(
+        <>
+          <DoctorModal
+            open={true}
+            agents={[makeAgent({ id: "claude", displayName: "Claude Code" })]}
+            podiumSettings={settings}
+            onClose={vi.fn()}
+            onRefresh={vi.fn().mockResolvedValue(undefined)}
+            onOpenRemoteApprovalModal={vi.fn()}
+          />
+          <RemoteApprovalModal
+            open={true}
+            settings={settings}
+            onClose={vi.fn()}
+            onInstallHook={vi.fn().mockResolvedValue(undefined)}
+            onUninstallHook={vi.fn().mockResolvedValue(undefined)}
+            onToggleAwayMode={vi.fn().mockResolvedValue(undefined)}
+          />
+        </>,
+      );
+      expect((root as HTMLElement & { inert?: boolean }).inert).toBe(true);
+
+      rerender(
+        <>
+          <DoctorModal
+            open={false}
+            agents={[makeAgent({ id: "claude", displayName: "Claude Code" })]}
+            podiumSettings={settings}
+            onClose={vi.fn()}
+            onRefresh={vi.fn().mockResolvedValue(undefined)}
+            onOpenRemoteApprovalModal={vi.fn()}
+          />
+          <RemoteApprovalModal
+            open={true}
+            settings={settings}
+            onClose={vi.fn()}
+            onInstallHook={vi.fn().mockResolvedValue(undefined)}
+            onUninstallHook={vi.fn().mockResolvedValue(undefined)}
+            onToggleAwayMode={vi.fn().mockResolvedValue(undefined)}
+          />
+        </>,
+      );
+      expect((root as HTMLElement & { inert?: boolean }).inert).toBe(true);
+
+      // Closing the second modal must restore #root.inert to false.
+      rerender(
+        <>
+          <DoctorModal
+            open={false}
+            agents={[makeAgent({ id: "claude", displayName: "Claude Code" })]}
+            podiumSettings={settings}
+            onClose={vi.fn()}
+            onRefresh={vi.fn().mockResolvedValue(undefined)}
+            onOpenRemoteApprovalModal={vi.fn()}
+          />
+          <RemoteApprovalModal
+            open={false}
+            settings={settings}
+            onClose={vi.fn()}
+            onInstallHook={vi.fn().mockResolvedValue(undefined)}
+            onUninstallHook={vi.fn().mockResolvedValue(undefined)}
+            onToggleAwayMode={vi.fn().mockResolvedValue(undefined)}
+          />
+        </>,
+      );
+      expect((root as HTMLElement & { inert?: boolean }).inert).toBe(false);
+    } finally {
+      root.remove();
+    }
   });
 });

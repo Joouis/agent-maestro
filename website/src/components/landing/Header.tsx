@@ -17,25 +17,25 @@ const Header = () => {
           className="hidden md:flex items-center gap-5 lg:gap-8"
         >
           <a
-            href="#demo"
+            href="/#demo"
             className="text-slate-300 hover:text-white transition-colors text-sm"
           >
             Podium
           </a>
           <a
-            href="#features"
+            href="/#features"
             className="text-slate-300 hover:text-white transition-colors text-sm"
           >
             Clients
           </a>
           <a
-            href="#questions"
+            href="/#questions"
             className="text-slate-300 hover:text-white transition-colors text-sm"
           >
             FAQ
           </a>
           <a
-            href="#installation"
+            href="/#installation"
             className="text-slate-300 hover:text-white transition-colors text-sm"
           >
             Installation

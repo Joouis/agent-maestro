@@ -80,12 +80,15 @@ export function getComposerState({
       !session.capabilities.steerTurn ||
       !!session.activeTurnId);
   const ready = routeVerified && streamConnected;
+  const pausedForSessionReconnect =
+    routeVerified && !streamConnected && !sending && !awaitingEcho;
   const idleLookup = needsExternalReplyProbe(session);
   // Bind the draft as soon as the destination is known. Only dispatch needs
   // the final sequence number to distinguish the echo from an older prompt.
   const waitingForHistory =
     external && session.agentId === "codex" && !replayComplete;
-  const checkingReply = (idleLookup && !ready) || waitingForHistory;
+  const checkingReply =
+    !pausedForSessionReconnect && ((idleLookup && !ready) || waitingForHistory);
   const editRoute = checkingReply && !replyToken ? CHECKING_IDLE_ROUTE : route;
   // Before the first lookup, the list row cannot tell us who will receive
   // the reply. Never overwrite a route already confirmed for this draft.
@@ -179,7 +182,8 @@ export function getComposerState({
     checkingReply ||
     waitingForTurn;
   const showSteer = isRunning && canSubmitNow && hasDraftText;
-  const canDispatch = ready && canSubmitNow && !sendBusy && !configUpdating;
+  const canDispatch =
+    ready && canSubmitNow && !sendBusy && !waitingForHistory && !configUpdating;
   const composerReady = canDispatch && !staleDraft;
   const placeholder =
     session.status === "idle" && composerReady
@@ -202,6 +206,8 @@ export function getComposerState({
     sendTitle = sending
       ? "Sending to Codex…"
       : "Waiting for the message to appear in Codex…";
+  } else if (pausedForSessionReconnect) {
+    sendTitle = "Sending is paused while this session reconnects.";
   } else if (waitingForHistory) {
     sendTitle = "Loading recent messages…";
   } else if (checkingReply) {
@@ -246,6 +252,7 @@ export function getComposerState({
       !probeFailed &&
       !waitingForUpdate &&
       !ready &&
+      !pausedForSessionReconnect &&
       (hasDraftText || (!ownerReady && !checkingReply)) &&
       !sending,
     showReview: staleDraft && !sending,

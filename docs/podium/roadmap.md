@@ -27,6 +27,8 @@
 
 ## Exploring
 
+- [ ] **First sign-in on a phone.** Explore one-time pairing from Podium Setup. After private tunnel sign-in, show a matching code on the phone and in VS Code. Require approval on the computer before signing in that browser. Expire unused requests quickly, keep the Admin API Key out of the QR code and retain manual sign-in. Treat remembering a device across restarts as a separate decision. This flow is distinct from [adding a remote endpoint](#multiple-endpoints).
+- [ ] **One entry point in VS Code.** Explore an `Agent Maestro: Open` command that shows the current server state and offers common actions such as opening Podium, connecting a phone and configuring a client. Group less frequent maintenance actions separately. Keep existing commands, shortcuts and confirmations. Check whether first-time users can find the right action without reading the command list.
 - [ ] **Evaluate Pele for Mermaid diagrams (P3).** After v3, compare [Pele](https://github.com/obsidianmd/pele) with the [current renderer](experience.md#diffs-and-diagrams) for VSIX size and time to the first diagram on slow connections.
   - Replay all six supported diagram types in both themes and check readability on an iPhone. Verify that diagrams in older conversations still render, especially those with unquoted node labels like `A[login()]` or edge labels like `GET /users/{id}`.
 - [ ] **Queue and Steer.** Evaluate both actions for AM-managed Claude Code and Antigravity sessions. Verify whether each client can accept input in the current turn or must wait for a new turn. Respect the capabilities of independently owned sessions.

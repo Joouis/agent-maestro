@@ -150,6 +150,7 @@ function latestCompletion(
   lines: string[],
 ): { id: string; index: number } | "unfinished" | undefined {
   const completions = new Map<string, number>();
+  const aborted = new Set<string>();
   for (const [index, line] of lines.entries()) {
     if (!/"(?:task_started|task_complete|turn_aborted)"/.test(line)) {
       continue;
@@ -159,15 +160,22 @@ function latestCompletion(
       continue;
     }
     const event = record.payload;
-    if (event?.type === "turn_aborted") {
-      return;
-    }
     const id = event?.turn_id;
+    if (event?.type === "turn_aborted") {
+      if (typeof id !== "string" || !id || id !== id.trim()) {
+        return;
+      }
+      aborted.add(id);
+      continue;
+    }
     if (event?.type === "task_started" || event?.type === "task_complete") {
       if (typeof id !== "string" || !id || id !== id.trim()) {
         return;
       }
       if (event.type === "task_started") {
+        if (aborted.has(id)) {
+          return;
+        }
         const end = completions.get(id);
         if (end !== undefined) {
           return { id, index: end };
@@ -188,6 +196,9 @@ function latestCompletion(
   // A long turn may have started before the bounded tail.
   if (completions.size === 1) {
     const [[id, index]] = completions;
+    if (aborted.has(id)) {
+      return;
+    }
     return { id, index };
   }
   return;
@@ -373,7 +384,7 @@ export async function completedThreadState(
     (questionId
       ? !writer.startsWith("desktop:") ||
         !["interrupted", "inProgress"].includes(turn.status)
-      : turn.status !== "completed")
+      : turn.status !== "completed" && turn.status !== "failed")
   ) {
     return;
   }

@@ -8,6 +8,7 @@ import type { PendingTarget } from "./sessionViews";
 
 export function InteractionTray({
   interactions,
+  hasComposerStop,
   inlineApproval,
   drafts,
   target,
@@ -15,6 +16,7 @@ export function InteractionTray({
   onRespond,
 }: {
   interactions: PendingInteraction[];
+  hasComposerStop?: boolean;
   inlineApproval?: InlineApproval | null;
   drafts?: ReplyDrafts;
   target?: PendingTarget;
@@ -97,6 +99,7 @@ export function InteractionTray({
           >
             <InteractionCard
               interaction={interaction}
+              hasComposerStop={hasComposerStop}
               inline={i === index ? inline : undefined}
               drafts={drafts ?? fallbackDrafts}
               onRespond={onRespond}

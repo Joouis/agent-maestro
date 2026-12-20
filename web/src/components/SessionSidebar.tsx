@@ -7,6 +7,7 @@ import {
   BellOff,
   Check,
   ChevronRight,
+  Ellipsis,
   Filter,
   FolderClosed,
   History,
@@ -68,6 +69,7 @@ import {
   useUnreadResults,
   waiting,
 } from "./sessionViews";
+import { useNarrowLayout } from "./useNarrowLayout";
 import { type SessionPins, sidebarEligible } from "./useSessionPins";
 
 interface SessionSidebarProps {
@@ -329,6 +331,10 @@ export function SessionSidebar({
   }, [allSessions]);
   const [view, setView] = useState<SessionView>("activity");
   const [searchOpen, setSearchOpen] = useState(false);
+  const narrow = useNarrowLayout();
+  const canStartChat = agents.some((agent) => agent.capabilities.createSession);
+  const userMenu = useRef<HTMLDialogElement>(null);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
   const searchButton = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -910,7 +916,7 @@ export function SessionSidebar({
                 aria-pressed={!!isPinned}
                 disabled={pins.saving}
                 onClick={() => pins.toggle(session)}
-                className={`absolute right-0.5 top-0.5 grid size-8 place-items-center rounded-lg hover:bg-indigo-100 focus-visible:opacity-100 disabled:opacity-50 dark:hover:bg-indigo-950 ${isPinned ? "text-indigo-600 dark:text-indigo-300" : "text-slate-400 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}
+                className={`absolute right-0.5 top-0.5 grid size-8 place-items-center rounded-lg hover:bg-indigo-100 hover:text-indigo-700 focus-visible:opacity-100 disabled:opacity-50 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 ${isPinned ? "text-indigo-600 dark:text-indigo-300" : "text-slate-500 dark:text-slate-400 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}
               >
                 <Pin
                   className={`size-3.5 rotate-35 ${isPinned ? "fill-current" : ""}`}
@@ -937,14 +943,14 @@ export function SessionSidebar({
 
   return (
     <aside className="flex h-full w-full flex-col border-slate-200/80 bg-white md:w-80 md:shrink-0 md:border-r dark:border-slate-800/80 dark:bg-slate-900">
-      <header className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-1 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <header className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-1 px-3 py-2 md:pt-3.5 md:pb-2.5">
+        <div className="flex min-w-24 flex-1 items-center gap-2.5">
           <BrandIcon className="h-7 w-7 shrink-0" />
           <div className="min-w-0">
             <h1 className="font-newsreader truncate text-lg leading-tight tracking-tight text-slate-900 dark:text-slate-100">
               Podium
             </h1>
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
               <span
                 aria-hidden="true"
                 className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
@@ -959,9 +965,17 @@ export function SessionSidebar({
                 {connectionState === "connected"
                   ? "Live"
                   : connectionState === "reconnecting"
-                    ? "Reconnecting..."
+                    ? "Reconnecting…"
                     : "Offline"}
               </span>
+              {narrow &&
+                podiumSettings?.awayMode &&
+                claudeInstalled &&
+                podiumSettings.claudeHook.state === "installed" && (
+                  <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                    Away
+                  </span>
+                )}
             </div>
           </div>
         </div>
@@ -970,47 +984,51 @@ export function SessionSidebar({
           {podiumSettings &&
             claudeInstalled &&
             (podiumSettings.claudeHook.state === "installed" ? (
-              <>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={podiumSettings.awayMode}
-                  disabled={awayToggling}
-                  onClick={() =>
-                    void handleToggleAway(!podiumSettings.awayMode)
-                  }
-                  title={
-                    podiumSettings.awayMode
-                      ? "Away Mode ON — click to turn off remote interception"
-                      : "Away Mode OFF — click to forward external Claude prompts here"
-                  }
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium whitespace-nowrap transition disabled:opacity-50 ${
-                    podiumSettings.awayMode
-                      ? "border-amber-400/50 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:border-amber-500/35 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30"
-                      : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800"
-                  }`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      podiumSettings.awayMode ? "bg-amber-500" : "bg-slate-400"
+              !narrow && (
+                <>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={podiumSettings.awayMode}
+                    disabled={awayToggling}
+                    onClick={() =>
+                      void handleToggleAway(!podiumSettings.awayMode)
+                    }
+                    title={
+                      podiumSettings.awayMode
+                        ? "Away Mode ON — click to turn off remote interception"
+                        : "Away Mode OFF — click to forward external Claude prompts here"
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium whitespace-nowrap transition disabled:opacity-50 ${
+                      podiumSettings.awayMode
+                        ? "border-amber-400/50 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:border-amber-500/35 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30"
+                        : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800"
                     }`}
-                  />
-                  <span>
-                    {podiumSettings.awayMode ? "Away: On" : "Away: Off"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  data-remote-approval-trigger=""
-                  onClick={onOpenRemoteApprovalModal}
-                  title="Remote approval hook settings"
-                  aria-label="Remote approval hook settings"
-                  className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                >
-                  <Settings2 className="h-3.5 w-3.5" />
-                </button>
-              </>
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        podiumSettings.awayMode
+                          ? "bg-amber-500"
+                          : "bg-slate-400"
+                      }`}
+                    />
+                    <span>
+                      {podiumSettings.awayMode ? "Away: On" : "Away: Off"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-remote-approval-trigger=""
+                    onClick={onOpenRemoteApprovalModal}
+                    title="Remote approval hook settings"
+                    aria-label="Remote approval hook settings"
+                    className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )
             ) : podiumSettings.claudeHook.state === "not_installed" ? null : (
               <button
                 type="button"
@@ -1020,9 +1038,9 @@ export function SessionSidebar({
                   podiumSettings.claudeHook.warning ??
                   "Remote approval hook needs attention"
                 }
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-amber-800 transition hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60"
+                className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-amber-800 transition hover:bg-amber-100 lg:min-h-0 lg:px-2 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60"
               >
-                <AlertTriangle className="h-3 w-3" />
+                <AlertTriangle aria-hidden="true" className="h-3 w-3" />
                 <span>Hook</span>
               </button>
             ))}
@@ -1030,25 +1048,162 @@ export function SessionSidebar({
           <button
             type="button"
             data-modal-focus-fallback=""
-            onClick={onCycleTheme}
-            title={`Theme: ${themeMeta.label} — click to switch to ${themeMeta.nextLabel}`}
-            aria-label={`Theme: ${themeMeta.label}. Switch to ${themeMeta.nextLabel}`}
-            className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            aria-haspopup="dialog"
+            aria-label="Podium options"
+            title="Podium options"
+            className="grid size-11 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 md:size-9 dark:text-slate-300 dark:hover:bg-slate-800"
+            onClick={() => {
+              setConfirmSignOut(false);
+              userMenu.current?.showModal();
+            }}
           >
-            <ThemeIcon className="h-3.5 w-3.5" />
+            <Ellipsis className="size-5 md:size-4" />
           </button>
-
-          {canLogout && (
+          <dialog
+            ref={userMenu}
+            onClose={() => {
+              setConfirmSignOut(false);
+              setAwayError(null);
+            }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) userMenu.current?.close();
+            }}
+            aria-label="Podium options"
+            className="fixed inset-x-0 top-auto bottom-0 mx-auto mb-0 w-full max-w-sm rounded-t-2xl bg-white px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] pt-2 text-slate-900 shadow-xl backdrop:bg-slate-950/45 md:inset-y-0 md:my-auto md:rounded-2xl md:pb-5 dark:border dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-base font-semibold">Podium options</span>
+              <button
+                type="button"
+                aria-label="Close"
+                className="grid size-11 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                onClick={() => userMenu.current?.close()}
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            {narrow &&
+              podiumSettings &&
+              claudeInstalled &&
+              podiumSettings.claudeHook.state === "installed" && (
+                <div className="border-b border-slate-200 dark:border-slate-700">
+                  <div className="flex min-h-12 items-center gap-2">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={podiumSettings.awayMode}
+                      disabled={awayToggling}
+                      onClick={() =>
+                        void handleToggleAway(!podiumSettings.awayMode)
+                      }
+                      className="flex min-h-12 flex-1 items-center gap-3 text-left text-sm disabled:opacity-50"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          podiumSettings.awayMode
+                            ? "bg-amber-500"
+                            : "bg-slate-400"
+                        }`}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block">Away Mode</span>
+                        <span className="mt-0.5 block text-xs font-normal text-slate-500 dark:text-slate-400">
+                          Approve Claude requests here
+                        </span>
+                      </span>
+                      <span className="ml-auto shrink-0 text-xs font-medium text-slate-600 dark:text-slate-300">
+                        {podiumSettings.awayMode ? "On" : "Off"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-remote-approval-trigger=""
+                      aria-label="Remote approval hook settings"
+                      onClick={() => {
+                        userMenu.current?.close();
+                        onOpenRemoteApprovalModal();
+                      }}
+                      className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                    >
+                      <Settings2 className="size-4" />
+                    </button>
+                  </div>
+                  {awayError && (
+                    <div
+                      role="alert"
+                      className="mb-2 flex items-center gap-1.5 rounded-lg border border-red-200/80 bg-red-50/90 px-2.5 py-1.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+                    >
+                      <AlertCircle
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0"
+                      />
+                      <span className="min-w-0 flex-1">{awayError}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             <button
               type="button"
-              onClick={onLogout}
-              title="Sign out"
-              aria-label="Sign out"
-              className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              onClick={onCycleTheme}
+              aria-label={`Theme: ${themeMeta.label}. Switch to ${themeMeta.nextLabel}`}
+              className={`flex min-h-12 w-full items-center gap-3 text-sm ${
+                canLogout
+                  ? "border-b border-slate-200 dark:border-slate-700"
+                  : ""
+              }`}
             >
-              <LogOut className="h-3.5 w-3.5" />
+              <ThemeIcon className="size-4" />
+              Theme
+              <span className="ml-auto text-slate-600 dark:text-slate-300">
+                {themeMeta.label}
+              </span>
+              <ChevronRight className="size-4" />
             </button>
-          )}
+            {canLogout &&
+              (confirmSignOut ? (
+                <div className="pt-3 pb-1">
+                  <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                    Sign out? This clears your drafts and turns off
+                    notifications on this device.
+                  </p>
+                  <div className="mt-2.5 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmSignOut(false)}
+                      className="min-h-9 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmSignOut(false);
+                        userMenu.current?.close();
+                        onLogout();
+                      }}
+                      className="min-h-9 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-red-700"
+                    >
+                      Confirm sign out
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmSignOut(true)}
+                  className="flex w-full items-center gap-3 pt-3 pb-1 text-left text-red-700 dark:text-red-300"
+                >
+                  <LogOut className="size-4 shrink-0" />
+                  <span className="text-sm font-medium">
+                    Sign out
+                    <span className="mt-0.5 block text-xs font-normal text-slate-600 dark:text-slate-300">
+                      Clears drafts and turns off notifications on this device.
+                    </span>
+                  </span>
+                </button>
+              ))}
+          </dialog>
           <button
             type="button"
             ref={searchButton}
@@ -1059,7 +1214,7 @@ export function SessionSidebar({
               if (query) searchRef.current?.focus();
               else setSearchOpen(!searchOpen);
             }}
-            className="grid size-10 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 aria-expanded:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:text-indigo-300"
+            className="grid size-11 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 aria-expanded:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:text-indigo-300"
           >
             <Search className="size-[18px]" />
           </button>
@@ -1070,7 +1225,7 @@ export function SessionSidebar({
               title="New chat"
               onClick={onStartNewChat}
               aria-pressed={isCreatingChat}
-              className="grid size-10 shrink-0 place-items-center rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 aria-pressed:ring-2 aria-pressed:ring-indigo-400 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25"
+              className="grid size-11 shrink-0 place-items-center rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 aria-pressed:ring-2 aria-pressed:ring-indigo-400 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25"
             >
               <SquarePen className="size-[18px]" />
               <span className="sr-only">New chat</span>
@@ -1079,12 +1234,12 @@ export function SessionSidebar({
         </div>
       </header>
 
-      {awayError && (
+      {awayError && !narrow && (
         <div
           role="alert"
           className="flex items-center gap-1.5 border-b border-red-200/80 bg-red-50/90 px-3 py-1.5 text-[11px] text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
         >
-          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+          <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1">{awayError}</span>
         </div>
       )}
@@ -1151,7 +1306,7 @@ export function SessionSidebar({
               setSearchOpen(false);
               searchButton.current?.focus();
             }}
-            className="grid size-10 place-items-center rounded-xl text-slate-600 dark:text-slate-300"
+            className="grid size-11 place-items-center rounded-xl text-slate-600 dark:text-slate-300"
           >
             <X className="size-4" />
           </button>
@@ -1228,7 +1383,7 @@ export function SessionSidebar({
                 type="button"
                 aria-pressed={selectedEndpointFilter === "all"}
                 onClick={() => setSelectedEndpointFilter("all")}
-                className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium transition ${
                   selectedEndpointFilter === "all"
                     ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
                     : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
@@ -1240,7 +1395,7 @@ export function SessionSidebar({
                 type="button"
                 aria-pressed={selectedEndpointFilter === "local"}
                 onClick={() => setSelectedEndpointFilter("local")}
-                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition ${
                   selectedEndpointFilter === "local"
                     ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
                     : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
@@ -1270,7 +1425,7 @@ export function SessionSidebar({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setSelectedEndpointFilter(ep.id)}
-                    className={`inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                    className={`inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition ${
                       active
                         ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
                         : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
@@ -1297,7 +1452,7 @@ export function SessionSidebar({
                 type="button"
                 aria-pressed={selectedAgent === "all"}
                 onClick={() => setSelectedAgent("all")}
-                className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium transition ${
                   selectedAgent === "all"
                     ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
                     : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
@@ -1313,7 +1468,7 @@ export function SessionSidebar({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setSelectedAgent(agentId)}
-                    className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                    className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium transition ${
                       active
                         ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
                         : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
@@ -1326,7 +1481,10 @@ export function SessionSidebar({
             </div>
           )}
           {(hasProgrammatic || showProgrammatic) && (
-            <label className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md text-slate-600 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300">
+            <label
+              title="Show background CLI exec and SDK sessions"
+              className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md text-slate-600 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300"
+            >
               <input
                 className="size-3.5 accent-indigo-600"
                 type="checkbox"
@@ -1433,8 +1591,8 @@ export function SessionSidebar({
           )}
         {filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-4 py-12 text-center text-xs text-slate-500 dark:text-slate-400">
-            <Terminal className="mb-2 h-6 w-6 opacity-40" />
-            <p className="font-medium text-slate-700 dark:text-slate-300">
+            <Terminal className="mb-3 size-8 text-indigo-500 dark:text-indigo-300" />
+            <p className="text-base font-semibold text-slate-900 dark:text-slate-100">
               {loading
                 ? hasRemoteEndpoints
                   ? "Scanning sessions..."
@@ -1449,17 +1607,41 @@ export function SessionSidebar({
                       selectedAgent !== "all" ||
                       selectedEndpointFilter !== "all"
                     ? "No matching sessions"
-                    : "No sessions discovered yet"}
+                    : "No sessions yet"}
             </p>
             {!loading &&
               sessions.length === 0 &&
               !query.trim() &&
               selectedAgent === "all" &&
               selectedEndpointFilter === "all" && (
-                <p className="mt-1 leading-relaxed">
-                  Start a conversation in Codex, Claude Code, Copilot, or
-                  Antigravity — it will appear here automatically.
-                </p>
+                <>
+                  <p className="mt-2 max-w-64 text-sm leading-5 text-slate-500 dark:text-slate-400">
+                    {canStartChat
+                      ? "Start a chat here or open a session on your computer."
+                      : "Check which agents are available on your computer."}
+                  </p>
+                  {canStartChat && onStartNewChat ? (
+                    <button
+                      type="button"
+                      onClick={onStartNewChat}
+                      className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white md:hidden dark:bg-indigo-400 dark:text-slate-950"
+                    >
+                      <SquarePen className="size-4" />
+                      New chat
+                    </button>
+                  ) : (
+                    !canStartChat && (
+                      <button
+                        type="button"
+                        onClick={onOpenDoctorModal}
+                        className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-300 px-4 text-sm font-medium dark:border-slate-600"
+                      >
+                        <Activity className="size-4" />
+                        Open Environment Doctor
+                      </button>
+                    )
+                  )}
+                </>
               )}
           </div>
         ) : (
@@ -1542,7 +1724,7 @@ export function SessionSidebar({
           ))}
         </nav>
       )}
-      <footer className="flex shrink-0 items-center justify-between gap-1 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800/80">
+      <footer className="flex shrink-0 items-center justify-between gap-1 border-t border-slate-200/80 px-2 py-1 dark:border-slate-800/80">
         <button
           type="button"
           data-doctor-trigger=""
@@ -1557,7 +1739,7 @@ export function SessionSidebar({
               ? `Environment Doctor (${doctorLabel})`
               : "Environment Doctor"
           }
-          className="inline-flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+          className="inline-flex min-h-11 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
         >
           <span className="flex min-w-0 items-center gap-1.5">
             <span className="relative shrink-0" aria-hidden="true">
@@ -1565,13 +1747,13 @@ export function SessionSidebar({
               {updateAvailable && (
                 <ArrowUp
                   strokeWidth={3}
-                  className="absolute -top-1.5 -right-1 size-3 rounded-full bg-blue-600 p-px text-white ring-1 ring-white dark:ring-slate-900"
+                  className="absolute -top-1.5 -right-1 size-3 rounded-full bg-indigo-600 p-px text-white ring-1 ring-white dark:ring-slate-900"
                 />
               )}
             </span>
             <span className="truncate">Environment Doctor</span>
           </span>
-          <span className="flex shrink-0 items-center gap-1 text-[10.5px]">
+          <span className="flex shrink-0 items-center gap-1 text-xs">
             {doctorHasWarnings ? (
               <>
                 <span
@@ -1598,9 +1780,9 @@ export function SessionSidebar({
             onClick={onOpenEndpointsModal}
             title="Manage remote Agent Maestro endpoints"
             aria-label="Manage remote Agent Maestro endpoints"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+            className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
           >
-            <Server className="h-3.5 w-3.5 shrink-0" />
+            <Server className="size-4 shrink-0" />
             <span>Endpoints</span>
             {degradedEndpoints.length > 0 ? (
               <span
@@ -1638,12 +1820,12 @@ export function SessionSidebar({
                     ? "Remote Notifications (Needs attention)"
                     : "Remote Notifications"
             }
-            className="relative inline-flex shrink-0 items-center justify-center rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+            className="relative inline-flex size-11 shrink-0 items-center justify-center rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
           >
             {notificationBellStatus === "muted" ? (
-              <BellOff className="h-3.5 w-3.5 shrink-0" />
+              <BellOff className="size-4 shrink-0" />
             ) : (
-              <Bell className="h-3.5 w-3.5 shrink-0" />
+              <Bell className="size-4 shrink-0" />
             )}
             {notificationBellStatus === "active" && (
               <span

@@ -244,9 +244,7 @@ it("sends only the chosen decision on the visible request and keeps failures act
   );
   fireEvent.click(screen.getByRole("button", { name: "Next request" }));
   const panel = within(screen.getByRole("region", { name: "Review file" }));
-  expect(
-    panel.queryByRole("button", { name: "Accept for session" }),
-  ).toBeNull();
+  expect(panel.queryByRole("button", { name: "Allow for session" })).toBeNull();
   expect(
     panel.queryByRole("button", { name: "More approval options" }),
   ).toBeNull();
@@ -263,13 +261,29 @@ it("sends only the chosen decision on the visible request and keeps failures act
   ).toBe(false);
 });
 
+it.each([undefined, []])(
+  "does not infer permissions when actions are %j",
+  (actions) => {
+    render(
+      <InteractionTray
+        interactions={[{ ...approval, actions }]}
+        onRespond={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /^Allow/ })).toBeNull();
+    expect(
+      screen.getByText("Review this request in the original client."),
+    ).toBeTruthy();
+  },
+);
+
 it.each([
-  ["codex:a", "Accept for session"],
-  ["claude:b", "Accept for session"],
+  ["codex:a", "Allow for session"],
+  ["claude:b", "Allow for session"],
   ["ep:peer1234:copilot:c", "Allow and remember"],
   ["antigravity:d", "Allow and remember"],
 ])(
-  "discloses the actual permission scope for %s without submitting on open or close",
+  "discloses the actual permission scope for %s before a decision is made",
   async (sessionId, label) => {
     const item: PendingInteraction = {
       ...approval,
@@ -280,18 +294,28 @@ it.each([
     };
     const respond = vi.fn().mockResolvedValue(undefined);
     render(<InteractionTray interactions={[item]} onRespond={respond} />);
-    const more = screen.getByRole("button", { name: "More approval options" });
-    fireEvent.click(more);
-    const sheet = within(screen.getByRole("dialog"));
-    expect(sheet.getByText("Allow project test commands")).toBeTruthy();
-    expect(sheet.getByRole("button", { name: "Cancel turn" })).toBeTruthy();
-    fireEvent.click(sheet.getByRole("button", { name: "Close" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    const sessionButton = screen.getByRole("button", { name: label });
+    expect(
+      screen.queryByText(
+        "The agent decides how long this permission lasts.",
+      ) !== null,
+    ).toBe(label === "Allow and remember");
+    const choices = sessionButton.closest("[data-approval-actions]")!;
+    expect(
+      Array.from(
+        choices.querySelectorAll("button"),
+        (button) =>
+          button.getAttribute("aria-label") ?? button.textContent?.trim(),
+      ),
+    ).toEqual([label, "Allow once", "Decline", "Stop turn"]);
+    expect(
+      screen.getAllByText("Allow project test commands").length,
+    ).toBeGreaterThan(0);
+    expect(
+      screen.queryByRole("button", { name: "More approval options" }),
+    ).toBeNull();
     expect(respond).not.toHaveBeenCalled();
-    fireEvent.click(more);
-    fireEvent.click(
-      within(screen.getByRole("dialog")).getByRole("button", { name: label }),
-    );
+    fireEvent.click(sessionButton);
     expect(respond).toHaveBeenCalledExactlyOnceWith("first", {
       kind: "approval",
       decision: "accept_session",
@@ -380,7 +404,9 @@ it.each([false, true])(
       );
     const view = open();
     fireEvent.click(screen.getByText("Second"));
-    fireEvent.click(screen.getByText(cancel ? "Cancel turn" : "Submit"));
+    fireEvent.click(
+      screen.getByRole("button", { name: cancel ? "Stop turn" : "Submit" }),
+    );
     view.unmount();
     open();
     await act(async () => finish());

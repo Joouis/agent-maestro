@@ -637,6 +637,45 @@ suite("CodexDriver Test Suite", () => {
       );
     });
 
+    test("keeps Desktop and CLI request errors on their finished turns without locking the session", () => {
+      const now = Date.now();
+      const n = new CodexRolloutNormalizer(
+        "thread",
+        new Date(now).toISOString(),
+      );
+      const feed = (payload: object) =>
+        n.feedLine(JSON.stringify({ type: "event_msg", payload }));
+      const cases = [
+        [
+          'stream disconnected before completion: Request Failed: 413 {"error":{"message":"failed to parse request","code":""}}\n',
+          "413 failed to parse request",
+        ],
+        [
+          "unexpected status 413 Payload Too Large: failed to parse request, url: http://localhost/v1/responses",
+          "413 failed to parse request",
+        ],
+        ["Request Failed: 429 please try again", "429 please try again"],
+        ["Model unavailable\ntry again", "Model unavailable try again"],
+      ];
+      for (const [i, [message, expected]] of cases.entries()) {
+        const turn_id = "t" + i;
+        feed({ type: "task_started", turn_id });
+        const [end] = feed({
+          type: "task_complete",
+          turn_id,
+          error: { message },
+        });
+        assert.ok(end.type === "turn_status");
+        assert.equal(end.status, "idle");
+        assert.equal(end.turnId, turn_id);
+        assert.equal(end.error, expected);
+        assert.equal(n.buildSession(now, now).status, "idle");
+      }
+      feed({ type: "task_started", turn_id: "retry" });
+      const [ok] = feed({ type: "task_complete", turn_id: "retry" });
+      assert.ok(ok.type === "turn_status" && !ok.error);
+    });
+
     test("keeps the latest Codex turn active after a delayed completion", () => {
       const now = Date.now();
       const normalizer = new CodexRolloutNormalizer(

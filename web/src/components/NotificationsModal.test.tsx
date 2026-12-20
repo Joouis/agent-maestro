@@ -368,9 +368,11 @@ describe("NotificationsModal", () => {
       ).toBeGreaterThan(callsBeforeTest);
     });
 
-    // Revoke all devices button
+    // Revoke all devices button requires inline confirmation
     const revokeBtn = screen.getByTestId("revoke-all-push-button");
     fireEvent.click(revokeBtn);
+    expect(mockApi.clearAllPushSubscriptions).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("confirm-revoke-all-push-button"));
     await waitFor(() => {
       expect(mockApi.clearAllPushSubscriptions).toHaveBeenCalledTimes(1);
     });
@@ -673,5 +675,115 @@ describe("NotificationsModal", () => {
       (screen.getByTestId("fallback-pref-turnComplete") as HTMLInputElement)
         .checked,
     ).toBe(true);
+  });
+
+  it("keeps Advanced & privacy details open across re-renders and resets inline remove confirmation on close", async () => {
+    stubServiceWorker({});
+    mockApi.fetchNotificationsConfig.mockResolvedValue(
+      makeConfig({
+        subscriptions: [
+          {
+            id: "sub-other",
+            label: "Phone",
+            endpointHost: "fcm.googleapis.com",
+            registeredOrigin: window.location.origin,
+            preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+            createdAt: "2026-12-10T00:00:00.000Z",
+            updatedAt: "2026-12-10T00:00:00.000Z",
+            consecutiveFailures: 0,
+            reauthRequired: false,
+            watcherEligible: true,
+          },
+        ],
+      }),
+    );
+
+    const { rerender } = render(
+      <NotificationsModal
+        open={true}
+        onClose={vi.fn()}
+        fallbackEnabled={false}
+        fallbackPrefs={DEFAULT_NOTIFICATION_PREFERENCES}
+        onUpdateFallback={vi.fn()}
+        onSyncComplete={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+
+    const details = (
+      await screen.findByText("Advanced & privacy details")
+    ).closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    expect(details.open).toBe(true);
+
+    // Triggering state changes inside the modal must not snap <details> shut.
+    fireEvent.click(screen.getByTitle("Remove device"));
+    expect(screen.getByRole("button", { name: "Remove" })).toBeTruthy();
+    expect(details.open).toBe(true);
+
+    // Closing and reopening clears stale confirmingRemove state.
+    rerender(
+      <NotificationsModal
+        open={false}
+        onClose={vi.fn()}
+        fallbackEnabled={false}
+        fallbackPrefs={DEFAULT_NOTIFICATION_PREFERENCES}
+        onUpdateFallback={vi.fn()}
+        onSyncComplete={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+    rerender(
+      <NotificationsModal
+        open={true}
+        onClose={vi.fn()}
+        fallbackEnabled={false}
+        fallbackPrefs={DEFAULT_NOTIFICATION_PREFERENCES}
+        onUpdateFallback={vi.fn()}
+        onSyncComplete={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTitle("Remove device")).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+  });
+
+  it("excludes controls inside collapsed Advanced details from Tab and Shift+Tab focus trapping with zero devices", async () => {
+    stubServiceWorker({});
+    mockApi.fetchNotificationsConfig.mockResolvedValue(
+      makeConfig({ subscriptions: [] }),
+    );
+
+    render(
+      <NotificationsModal
+        open={true}
+        onClose={vi.fn()}
+        fallbackEnabled={false}
+        fallbackPrefs={DEFAULT_NOTIFICATION_PREFERENCES}
+        onUpdateFallback={vi.fn()}
+        onSyncComplete={vi.fn()}
+        onAuthError={vi.fn()}
+      />,
+    );
+
+    const summary = (
+      await screen.findByText("Advanced & privacy details")
+    ).closest("summary") as HTMLElement;
+    const closeBtn = screen.getByRole("button", {
+      name: /Close notifications settings/i,
+    });
+
+    // Shift+Tab from Close (first focusable) must wrap to <summary>, not the hidden fallback switch.
+    closeBtn.focus();
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(summary);
+
+    // Tab from <summary> (last visible focusable) must wrap back to Close.
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(document.activeElement).toBe(closeBtn);
   });
 });

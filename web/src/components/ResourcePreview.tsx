@@ -640,9 +640,16 @@ export function ResourcePreview({
         ) : error ? (
           <div
             role="alert"
-            className="mx-auto max-w-sm px-6 py-16 text-center text-sm wrap-anywhere"
+            className="mx-auto flex max-w-sm flex-col items-center gap-3 px-6 py-16 text-center text-sm wrap-anywhere"
           >
-            {typeof error === "string" ? error : error.message}
+            <p>{typeof error === "string" ? error : error.message}</p>
+            <button
+              type="button"
+              onClick={reload}
+              className="inline-flex min-h-10 items-center rounded-xl border border-slate-300 bg-white px-4 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Try again
+            </button>
           </div>
         ) : !file ? (
           <div

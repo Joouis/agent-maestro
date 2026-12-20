@@ -255,9 +255,11 @@ it.each(["this tab", "another tab"])(
       authenticated: false,
     });
     expect(screen.getByTestId("endpoint-filter-strip")).toBeTruthy();
-    if (source === "this tab")
-      fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-    else await act(async () => signOut.onmessage!());
+    if (source === "this tab") {
+      fireEvent.click(screen.getByRole("button", { name: "Podium options" }));
+      fireEvent.click(screen.getByRole("button", { name: /Sign out/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Confirm sign out" }));
+    } else await act(async () => signOut.onmessage!());
     const input = await screen.findByLabelText("Admin API Key");
     vi.spyOn(api, "loginWithAdminKey").mockResolvedValue({
       authenticated: true,
@@ -267,7 +269,7 @@ it.each(["this tab", "another tab"])(
     );
     fireEvent.change(input, { target: { value: "fixture" } });
     fireEvent.submit(input.closest("form")!);
-    await screen.findByRole("button", { name: "Sign out" });
+    await screen.findByRole("button", { name: "Podium options" });
     await act(async () => completeEdit?.());
     expect(manage()).toBeNull();
     expect(screen.queryByTestId("endpoint-filter-strip")).toBeNull();
@@ -1486,6 +1488,44 @@ it("leaves a selected peer on discovering it was disabled while offline", async 
   expect(screen.queryByLabelText("Message input")).toBeNull();
 });
 
+it.each([false, true])(
+  "shows each failed Codex turn inline and sends the next message through its idle owner (peer: %s)",
+  async (peer) => {
+    const { row, stream, emit } = await renderLiveConversation({
+      mode: "replaying",
+      peer,
+    });
+    const post = vi
+      .spyOn(api, "sendSessionMessage")
+      .mockResolvedValue({ action: "submitted", receiptId: "receipt" });
+    const error = "413 failed to parse request";
+    act(() => {
+      for (const turnId of ["first", "second"]) {
+        emit({ type: "user_message", id: turnId, turnId, text: turnId });
+        emit({ type: "turn_status", status: "idle", turnId, error });
+      }
+      stream.send("replay_complete", {});
+    });
+    const input = await screen.findByPlaceholderText("Work with Codex");
+    expect(screen.getAllByText(error)).toHaveLength(2);
+    expect(screen.queryByText(/Codex turn failed/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "try again" } });
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(post).toHaveBeenCalledOnce();
+    expect(post.mock.calls[0].slice(0, 4)).toEqual([
+      row.id,
+      "try again",
+      "externalReply",
+      "offer",
+    ]);
+    expect(screen.getAllByText(error)).toHaveLength(2);
+  },
+);
+
 it("rechecks an unconfirmed Codex idle state without falling back to a managed send", async () => {
   const { row, replace } = await renderLiveConversation({ mode: "idle" });
   await screen.findByPlaceholderText("Work with Codex");
@@ -2355,4 +2395,148 @@ it("reloads missing machine data on re-enable without losing the New Chat prompt
     "disabled",
     false,
   );
+});
+
+it("shows the neutral reconnecting notice on peer stream_dropped and probes degraded endpoints on Retry", async () => {
+  const view = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+  });
+  const { machine, global, stream } = view;
+
+  // 1. Transient peer stream_dropped while endpoint is healthy -> neutral Reconnecting bar, no Retry button.
+  vi.useFakeTimers();
+  try {
+    act(() =>
+      stream.send("peer_error", {
+        code: "stream_dropped",
+        message: "Peer stream dropped",
+      }),
+    );
+    expect(screen.getByTestId("session-reconnecting-banner").textContent).toBe(
+      "Reconnecting…",
+    );
+    expect(screen.queryByTestId("peer-stream-error-banner")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+
+  // 2. Endpoint becomes degraded -> offline banner appears; failed Retry shows probe message, successful Retry recovers stream.
+  const localNode = {
+    nodeId: "first",
+    hostname: "local-mac",
+    version: "3.0.0",
+    platform: "darwin",
+    pathSeparator: "/" as const,
+    protocolVersion: 1 as const,
+    authRequired: true,
+  };
+  const testEndpointSpy = vi
+    .spyOn(api, "testSavedEndpoint")
+    .mockResolvedValueOnce({
+      ok: false,
+      code: "auth_error",
+      message: "Admin key rejected by peer",
+      latencyMs: 8,
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      node: { ...localNode, nodeId: machine.nodeId, hostname: "remote-mac" },
+      latencyMs: 12,
+    });
+  vi.spyOn(api, "fetchEndpoints")
+    .mockResolvedValueOnce({
+      local: localNode,
+      endpoints: [
+        {
+          ...machine,
+          status: "auth_error",
+          lastError: "Admin key rejected by peer",
+          createdAt: "2026-12-10T10:00:00.000Z",
+          updatedAt: "2026-12-10T10:00:00.000Z",
+        },
+      ],
+      federationAllowed: true,
+    })
+    .mockResolvedValueOnce({
+      local: localNode,
+      endpoints: [
+        {
+          ...machine,
+          status: "connected",
+          createdAt: "2026-12-10T10:00:00.000Z",
+          updatedAt: "2026-12-10T10:00:00.000Z",
+        },
+      ],
+      federationAllowed: true,
+    });
+
+  act(() => {
+    global.send("endpoint_status", {
+      endpointId: machine.id,
+      status: "unreachable",
+      lastError: "Connection lost",
+      node: { nodeId: machine.nodeId },
+    });
+  });
+
+  const retryButton = await screen.findByRole("button", { name: "Retry" });
+  await act(async () => {
+    fireEvent.click(retryButton);
+  });
+  expect(testEndpointSpy).toHaveBeenCalledTimes(1);
+  expect(screen.getByTestId("peer-stream-error-banner").textContent).toContain(
+    "Admin key rejected by peer",
+  );
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  });
+  expect(testEndpointSpy).toHaveBeenCalledTimes(2);
+  expect(screen.queryByTestId("peer-stream-error-banner")).toBeNull();
+  act(() => {
+    view.currentStream().onopen?.();
+  });
+  expect(screen.queryByTestId("session-offline-banner")).toBeNull();
+
+  // 3. A stale in-flight Retry rejection must not overwrite a stream that recovered first.
+  let resolveStaleProbe!: (
+    value: Awaited<ReturnType<typeof api.testSavedEndpoint>>,
+  ) => void;
+  testEndpointSpy.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveStaleProbe = resolve;
+      }),
+  );
+  act(() => {
+    global.send("endpoint_status", {
+      endpointId: machine.id,
+      status: "unreachable",
+      lastError: "Brief blip",
+      node: { nodeId: machine.nodeId },
+    });
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  // Endpoint recovers and stream opens BEFORE the earlier Retry probe settles.
+  act(() => {
+    global.send("endpoint_status", {
+      endpointId: machine.id,
+      status: "connected",
+      node: { nodeId: machine.nodeId },
+    });
+  });
+  act(() => {
+    view.currentStream().onopen?.();
+  });
+  await act(async () => {
+    resolveStaleProbe({
+      ok: false,
+      code: "unreachable",
+      message: "Stale probe timeout",
+      latencyMs: 50,
+    });
+  });
+  expect(screen.queryByTestId("peer-stream-error-banner")).toBeNull();
 });

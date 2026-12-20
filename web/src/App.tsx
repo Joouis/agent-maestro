@@ -1457,6 +1457,7 @@ export function App() {
 
       source.onopen = () => {
         if (!closed) {
+          streamOpenEpochRef.current += 1;
           if (!isRemote) {
             dropRetryAttempt = 0;
             errorRetryAttempt = 0;
@@ -1501,12 +1502,8 @@ export function App() {
               15_000,
               2_000 * Math.pow(2, dropRetryAttempt++),
             );
+            setPeerStreamError(null);
             setSessionConn("reconnecting");
-            setPeerStreamError({
-              sessionId: selectedSessionId,
-              code: payload.code,
-              message: `${payload.message} — reconnecting...`,
-            });
             reconnectTimer = window.setTimeout(() => {
               openStream(highestSeqRef.current);
             }, delay);
@@ -3289,6 +3286,9 @@ export function App() {
     [purgeEndpointState],
   );
 
+  const endpointProbeInFlightRef = useRef<Set<string>>(new Set());
+  const streamOpenEpochRef = useRef(0);
+
   const handleTestSavedEndpoint = useCallback(async (endpointId: string) => {
     const scope = endpointScope.current;
     const result = await testSavedEndpoint(endpointId);
@@ -3553,6 +3553,62 @@ export function App() {
                 hasRemoteEndpoints={endpoints.length > 0}
                 streamError={streamError}
                 onRetryStream={() => {
+                  if (selectedEndpointDegraded && selectedPeer) {
+                    const epId = selectedPeer.id;
+                    const sessionId = selectedSessionId;
+                    const openEpoch = streamOpenEpochRef.current;
+                    if (endpointProbeInFlightRef.current.has(epId)) {
+                      return;
+                    }
+                    endpointProbeInFlightRef.current.add(epId);
+                    void handleTestSavedEndpoint(epId)
+                      .then((result) => {
+                        if (
+                          selectedSessionIdRef.current !== sessionId ||
+                          streamOpenEpochRef.current !== openEpoch
+                        ) {
+                          return;
+                        }
+                        if (result.ok) {
+                          setPeerStreamError(null);
+                        } else if (sessionId) {
+                          setPeerStreamError({
+                            sessionId,
+                            code: result.code,
+                            message: result.message,
+                          });
+                        }
+                      })
+                      .catch((err) => {
+                        if (
+                          selectedSessionIdRef.current !== sessionId ||
+                          streamOpenEpochRef.current !== openEpoch
+                        ) {
+                          return;
+                        }
+                        if (isAuthOrOriginError(err)) {
+                          void checkAuth();
+                          return;
+                        }
+                        if (sessionId) {
+                          setPeerStreamError({
+                            sessionId,
+                            code:
+                              err instanceof ApiError && err.code
+                                ? err.code
+                                : "endpoint_unreachable",
+                            message:
+                              err instanceof Error
+                                ? err.message
+                                : "Failed to reach remote host.",
+                          });
+                        }
+                      })
+                      .finally(() => {
+                        endpointProbeInFlightRef.current.delete(epId);
+                      });
+                    return;
+                  }
                   setPeerStreamError(null);
                   if (!selectedRow || startup.phase === "stalled")
                     return startup.retry();

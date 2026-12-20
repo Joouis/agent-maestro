@@ -26,6 +26,7 @@ import type {
   PodiumNodeInfo,
   UpdateEndpointInput,
 } from "../types";
+import { acquireAppRootInert } from "./modalRootInert";
 
 export interface EndpointsModalProps {
   open: boolean;
@@ -49,7 +50,7 @@ export interface EndpointsModalProps {
 }
 
 const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 function endpointStatusBadge(status: EndpointStatus): {
   label: string;
@@ -163,6 +164,7 @@ export function EndpointsModal({
   const [listNotice, setListNotice] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [busyEndpointId, setBusyEndpointId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -191,6 +193,7 @@ export function EndpointsModal({
       setListNotice(null);
       setListError(null);
       setBusyEndpointId(null);
+      setConfirmDeleteId(null);
       return;
     }
 
@@ -199,14 +202,7 @@ export function EndpointsModal({
         ? document.activeElement
         : null;
 
-    // Make #root inert while this portal modal is open so assistive technologies
-    // and keyboard focus remain strictly inside the dialog.
-    const appRoot = document.getElementById("root") as
-      (HTMLElement & { inert?: boolean }) | null;
-    const prevInert = appRoot?.inert;
-    if (appRoot) {
-      appRoot.inert = true;
-    }
+    const releaseInert = acquireAppRootInert();
 
     const focusTarget = closeButtonRef.current ?? dialogRef.current;
     focusTarget?.focus();
@@ -257,9 +253,7 @@ export function EndpointsModal({
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      if (appRoot) {
-        appRoot.inert = Boolean(prevInert);
-      }
+      releaseInert();
       const prev = previouslyFocusedRef.current;
       if (
         prev &&
@@ -475,6 +469,7 @@ export function EndpointsModal({
       return;
     }
     setBusyEndpointId(ep.id);
+    setConfirmDeleteId(null);
     setListError(null);
     setListNotice(null);
     try {
@@ -500,6 +495,7 @@ export function EndpointsModal({
       return;
     }
     setBusyEndpointId(ep.id);
+    setConfirmDeleteId(null);
     setListError(null);
     setListNotice(null);
     try {
@@ -518,6 +514,7 @@ export function EndpointsModal({
       return;
     }
     setBusyEndpointId(ep.id);
+    setConfirmDeleteId(null);
     setListError(null);
     setListNotice(null);
     try {
@@ -569,7 +566,7 @@ export function EndpointsModal({
             type="button"
             onClick={onClose}
             aria-label="Close endpoints manager"
-            className="shrink-0 rounded-lg p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="-mr-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-4 w-4" />
           </button>
@@ -612,7 +609,7 @@ export function EndpointsModal({
           {localNode && !localNode.authRequired && federationAllowed && (
             <div
               role="note"
-              className="flex items-start gap-2 rounded-xl border border-amber-200/90 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+              className="flex items-start gap-2 rounded-xl border border-amber-200/90 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
             >
               <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
@@ -634,7 +631,7 @@ export function EndpointsModal({
                 <p className="font-medium">
                   Local Admin API Key required for remote endpoints
                 </p>
-                <p className="text-[11px] opacity-90">
+                <p className="text-xs opacity-90">
                   Remote endpoint management is disabled while accessing a
                   keyless primary over a tunnel or LAN. Run{" "}
                   <code className="font-mono">
@@ -689,7 +686,7 @@ export function EndpointsModal({
                   <p className="font-medium text-slate-800 dark:text-slate-200">
                     No remote endpoints connected
                   </p>
-                  <p className="mt-1 max-w-sm text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  <p className="mt-1 max-w-sm text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                     Add another machine running Agent Maestro via a VS Code Dev
                     Tunnel, Tailscale/LAN URL, or SSH tunnel to manage all
                     agents from this Podium tab.
@@ -751,60 +748,84 @@ export function EndpointsModal({
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleTestSaved(ep)}
-                              title="Test connection"
-                              aria-label={`Test ${ep.name}`}
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                            >
-                              {busy ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <RefreshCw className="h-3 w-3" />
-                              )}
-                              <span>Test</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleToggleEnabled(ep)}
-                              title={
-                                ep.enabled
-                                  ? "Disable endpoint"
-                                  : "Enable endpoint"
-                              }
-                              aria-label={
-                                ep.enabled
-                                  ? `Disable ${ep.name}`
-                                  : `Enable ${ep.name}`
-                              }
-                              className="rounded-lg border border-slate-200 bg-slate-50 p-1.5 text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                            >
-                              <Power className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => startEdit(ep)}
-                              title="Edit endpoint"
-                              aria-label={`Edit ${ep.name}`}
-                              className="rounded-lg border border-slate-200 bg-slate-50 p-1.5 text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                            >
-                              <Edit3 className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleDelete(ep)}
-                              title="Remove endpoint"
-                              aria-label={`Remove ${ep.name}`}
-                              data-testid={`remove-endpoint-${ep.id}`}
-                              className="rounded-lg border border-red-200 bg-red-50/70 p-1.5 text-red-600 transition hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-400 dark:hover:bg-red-900/60"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            {confirmDeleteId === ep.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleDelete(ep)}
+                                  data-testid={`confirm-remove-endpoint-${ep.id}`}
+                                  className="inline-flex min-h-9 items-center rounded-lg bg-red-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-red-700 disabled:opacity-50"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="inline-flex min-h-9 items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleTestSaved(ep)}
+                                  title="Test connection"
+                                  aria-label={`Test ${ep.name}`}
+                                  className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  {busy ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <RefreshCw className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>Test</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleToggleEnabled(ep)}
+                                  title={
+                                    ep.enabled
+                                      ? "Disable endpoint"
+                                      : "Enable endpoint"
+                                  }
+                                  aria-label={
+                                    ep.enabled
+                                      ? `Disable ${ep.name}`
+                                      : `Enable ${ep.name}`
+                                  }
+                                  className="grid size-9 place-items-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                                >
+                                  <Power className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => startEdit(ep)}
+                                  title="Edit endpoint"
+                                  aria-label={`Edit ${ep.name}`}
+                                  className="grid size-9 place-items-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setConfirmDeleteId(ep.id)}
+                                  title="Remove endpoint"
+                                  aria-label={`Remove ${ep.name}`}
+                                  data-testid={`remove-endpoint-${ep.id}`}
+                                  className="grid size-9 place-items-center rounded-lg border border-red-200 bg-red-50/70 text-red-600 transition hover:bg-red-100 disabled:opacity-50 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-400 dark:hover:bg-red-900/60"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
 

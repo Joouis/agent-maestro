@@ -1,4 +1,4 @@
-import { ShieldAlert } from "lucide-react";
+import { Eye, EyeOff, ShieldAlert } from "lucide-react";
 import { type FormEvent, useState } from "react";
 
 import { ApiError, loginWithAdminKey } from "../api";
@@ -18,6 +18,8 @@ export function LoginScreen({
   onCycleTheme,
   onCheckAccess,
 }: LoginScreenProps) {
+  const [shown, setShown] = useState(false);
+  const [invalid, setInvalid] = useState(false);
   const [apiKey, setApiKey] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -32,6 +34,8 @@ export function LoginScreen({
       return;
     }
 
+    setInvalid(false);
+    setShown(false);
     setSubmitting(true);
     setError(null);
     try {
@@ -40,6 +44,7 @@ export function LoginScreen({
       onCheckAccess();
     } catch (err) {
       if (err instanceof ApiError) {
+        setInvalid(err.status === 401);
         setError(err.message);
       } else {
         setError("Unable to reach Agent Maestro server.");
@@ -117,32 +122,70 @@ export function LoginScreen({
               >
                 Admin API Key
               </label>
-              <input
-                id="admin-api-key"
-                type="password"
-                autoComplete="current-password"
-                autoFocus
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="am_..."
-                disabled={submitting}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-400 dark:focus:border-indigo-400 dark:focus:ring-indigo-400/20"
-              />
+              <div className="relative">
+                <input
+                  id="admin-api-key"
+                  aria-invalid={invalid || undefined}
+                  aria-describedby={error ? "key-error" : undefined}
+                  type={shown ? "text" : "password"}
+                  autoComplete="current-password"
+                  autoFocus
+                  value={apiKey}
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    setInvalid(false);
+                    setError(null);
+                  }}
+                  placeholder="am_..."
+                  disabled={submitting}
+                  className="w-full rounded-xl border border-slate-300 bg-white pl-3 pr-12 min-h-12 text-base text-slate-900 outline-none transition placeholder:text-slate-600 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-400 dark:focus:border-indigo-400 dark:focus:ring-indigo-400/20"
+                />
+                <button
+                  type="button"
+                  aria-label={shown ? "Hide key" : "Show key"}
+                  disabled={submitting}
+                  onClick={() => setShown(!shown)}
+                  className="absolute inset-y-0 right-0 grid w-11 place-items-center text-slate-600 dark:text-slate-300"
+                >
+                  {shown ? (
+                    <EyeOff aria-hidden="true" className="size-[18px]" />
+                  ) : (
+                    <Eye aria-hidden="true" className="size-[18px]" />
+                  )}
+                </button>
+              </div>
             </div>
 
             {error && (
               <p
+                id="key-error"
                 role="alert"
                 className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/50 dark:text-red-300"
               >
-                {error}
+                {invalid ? (
+                  <>
+                    <strong className="block text-sm font-semibold">
+                      That key didn’t match.
+                    </strong>
+                    <span className="mt-1 block text-[13px] leading-5">
+                      Check that you entered the Admin API Key. To set a new
+                      one, run{" "}
+                      <b className="font-semibold">
+                        Agent Maestro: Set Admin API Key
+                      </b>{" "}
+                      in VS Code.
+                    </span>
+                  </>
+                ) : (
+                  error
+                )}
               </p>
             )}
 
             <button
               type="submit"
               disabled={submitting}
-              className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-600 dark:hover:bg-indigo-500"
+              className="w-full min-h-11 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-600 dark:hover:bg-indigo-500"
             >
               {submitting ? "Signing in..." : "Continue to Podium"}
             </button>

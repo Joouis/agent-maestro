@@ -1251,6 +1251,38 @@ describe("External client idle replies", () => {
     expect(props.onSendMessage).not.toHaveBeenCalled();
     expect(screen.queryByText("Use current session")).toBeNull();
   });
+  it("focuses the message input when pressing '/' outside editable fields", () => {
+    renderComposer(makeSession());
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(document.activeElement).not.toBe(input);
+    fireEvent.keyDown(window, { key: "/" });
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("disables send silently without a spinner when only the session stream is reconnecting", () => {
+    const externalSession = makeSession({
+      agentId: "codex",
+      controlMode: "discovered",
+      externalReplyToken: "tok",
+      externalReplyContext: "ctx",
+      capabilities: {
+        ...makeSession().capabilities,
+        sendMessage: false,
+        replyToExternalSession: true,
+      },
+    });
+    const { rerenderWith } = renderComposer(externalSession);
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "keep editing" } });
+    rerenderWith(externalSession, { streamConnected: false });
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe("keep editing");
+    const sendButton = screen.getByRole("button", { name: "Send message" });
+    expect(sendButton).toHaveProperty("disabled", true);
+    expect(sendButton.getAttribute("aria-busy")).toBeNull();
+    expect(screen.queryByText(/Checking the session/)).toBeNull();
+  });
+
   it("never silently converts an external draft into ordinary Send on disconnect", async () => {
     const { props, rerenderWith } = renderComposer(session);
     const input = screen.getByRole("textbox") as HTMLTextAreaElement;
@@ -1617,5 +1649,67 @@ describe("External client idle replies", () => {
     expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
     expect(text.value).toBe("keep this draft");
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("focuses the composer on '/' unless a modal, listbox, editable control, or disabled composer blocks it", () => {
+    const { rerenderWith } = renderComposer(makeSession());
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    input.blur();
+
+    // Normal keypress focuses composer.
+    fireEvent.keyDown(window, { key: "/" });
+    expect(document.activeElement).toBe(input);
+    input.blur();
+
+    // Open modal dialog blocks '/'.
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    try {
+      fireEvent.keyDown(window, { key: "/" });
+      expect(document.activeElement).not.toBe(input);
+    } finally {
+      modal.remove();
+    }
+
+    // Open listbox popover blocks '/'.
+    const listbox = document.createElement("div");
+    listbox.setAttribute("role", "listbox");
+    document.body.appendChild(listbox);
+    try {
+      fireEvent.keyDown(window, { key: "/" });
+      expect(document.activeElement).not.toBe(input);
+    } finally {
+      listbox.remove();
+    }
+
+    // Disabled composer does not steal focus.
+    rerenderWith(makeSession(), { ownerReady: false });
+    expect(input.disabled).toBe(true);
+    fireEvent.keyDown(window, { key: "/" });
+    expect(document.activeElement).not.toBe(input);
+  });
+
+  it("does not spin the send button while a Codex external session is reconnecting with incomplete replay", () => {
+    const externalCodex = makeSession({
+      id: "codex:ext-reconn",
+      agentId: "codex",
+      controlMode: "discovered",
+      externalReplyToken: "tok-1",
+      externalReplyContext: "ctx-1",
+      capabilities: {
+        ...makeSession().capabilities,
+        sendMessage: false,
+        replyToExternalSession: true,
+      },
+    });
+    renderComposer(externalCodex, {
+      streamConnected: false,
+      replayComplete: false,
+    });
+    const sendButton = screen.getByRole("button", { name: "Send message" });
+    expect((sendButton as HTMLButtonElement).disabled).toBe(true);
+    expect(sendButton.querySelector(".animate-spin")).toBeNull();
   });
 });

@@ -19,6 +19,10 @@ function readingKey(event: UnifiedEvent): string | undefined {
       return "tool:" + event.callId;
     case "tool_result":
       return "result:" + event.callId;
+    case "turn_status":
+      return event.status === "idle" && event.error
+        ? "error:" + (event.turnId ?? String(event.seq))
+        : undefined;
     default:
       return undefined;
   }

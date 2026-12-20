@@ -101,6 +101,14 @@ export type TranscriptBlock =
   | (UserBubbleBlock & { kind: "user_message" })
   | (UserBubbleBlock & { kind: "question_answer"; readingKey: string })
   | {
+      kind: "turn_error";
+      seq: number;
+      ts: string;
+      id: string;
+      turnId?: string;
+      text: string;
+    }
+  | {
       kind: "assistant_final";
       prompt?: RecordedPrompt;
       approval?: boolean;
@@ -197,6 +205,7 @@ export function buildTranscriptBlocks(
   const closeWorkLog = () => {
     currentWorkLog = null;
   };
+  let latestTurnId: string | undefined;
 
   // Pre-scan to detect untagged assistant_text that precedes another tool_call
   // in the same turn (before the next user_message or turn completion).
@@ -366,13 +375,42 @@ export function buildTranscriptBlocks(
     }
     switch (event.type) {
       case "turn_status": {
-        if (event.status === "idle") {
-          closeWorkLog();
+        if (event.status === "running") {
+          latestTurnId = event.turnId;
+        } else if (event.status === "idle") {
+          const isStaleTurn = Boolean(
+            event.turnId && latestTurnId && event.turnId !== latestTurnId,
+          );
+          if (!isStaleTurn) {
+            closeWorkLog();
+          }
+          if (agentId === "codex" && event.error) {
+            const errorBlock: TranscriptBlock = {
+              kind: "turn_error",
+              seq: event.seq,
+              ts: event.ts,
+              id: event.turnId ?? String(event.seq),
+              turnId: event.turnId,
+              text: event.error,
+            };
+            const activeLogIdx =
+              isStaleTurn && currentWorkLog
+                ? blocks.indexOf(currentWorkLog)
+                : -1;
+            if (activeLogIdx !== -1) {
+              blocks.splice(activeLogIdx, 0, errorBlock);
+            } else {
+              blocks.push(errorBlock);
+            }
+          }
         }
         break;
       }
 
       case "user_message": {
+        if (event.turnId) {
+          latestTurnId = event.turnId;
+        }
         closeWorkLog();
         const currentMs = Date.parse(event.ts);
         let showTimeDivider = false;
@@ -1296,6 +1334,27 @@ export function TranscriptBlockView({
   isStreaming?: boolean;
 }) {
   switch (block.kind) {
+    case "turn_error":
+      return (
+        <div
+          data-reading-key={"error:" + block.id}
+          data-reading-seq={block.seq}
+          className="group px-1 py-0.5"
+        >
+          <p className="flex items-start gap-1.5 text-sm leading-relaxed wrap-anywhere text-red-700 dark:text-red-300">
+            <AlertCircle
+              aria-hidden="true"
+              className="mt-1 size-3.5 shrink-0 text-red-600 dark:text-red-400"
+            />
+            <span className="min-w-0">
+              <span className="sr-only">Error: </span>
+              {block.text}
+            </span>
+          </p>
+          <MessageActionBar text={block.text} ts={block.ts} align="left" />
+          {footer}
+        </div>
+      );
     case "question_answer":
     case "user_message": {
       const parsedDate = block.showTimeDivider

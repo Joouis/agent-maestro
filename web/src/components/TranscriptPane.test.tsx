@@ -84,6 +84,7 @@ function pane(
     ownerReady?: boolean;
     connectionState?: ConnectionState;
     streamError?: { code: string; message: string };
+    onRetryStream?: () => void;
     loading?: boolean;
     session?: UnifiedSession;
     replyDrafts?: ReplyDrafts;
@@ -115,6 +116,7 @@ function pane(
       loading={options.loading ?? false}
       connectionState={options.connectionState ?? "connected"}
       streamError={options.streamError}
+      onRetryStream={options.onRetryStream}
       globalConnectionState="connected"
       podiumSettings={null}
       onBackMobile={vi.fn()}
@@ -133,6 +135,279 @@ function renderPane(...args: Parameters<typeof pane>) {
   return render(pane(...args));
 }
 
+it("shows a Codex error once outside the collapsed work log and keeps it after recovery", () => {
+  const ts = "2026-12-15T12:00:00Z";
+  const error = "413 failed to parse request";
+  const events: UnifiedEvent[] = [
+    { type: "user_message", seq: 1, ts, id: "first", text: "First prompt" },
+    {
+      type: "tool_call",
+      seq: 2,
+      ts,
+      callId: "c",
+      name: "Shell",
+      kind: "command",
+      status: "done",
+    },
+    { type: "turn_status", seq: 3, ts, turnId: "one", status: "idle", error },
+  ];
+  const { rerender } = renderPane(events, {
+    session: makeSession({
+      status: "error",
+      controlMode: "managed",
+      lastError: "Codex turn failed",
+    }),
+  });
+  const errorText = screen.getByText(error);
+  const errorBlock = errorText.closest("[data-reading-key='error:one']")!;
+  expect(errorText.closest("details")).toBeNull();
+  expect(errorText.closest("[role='status']")).toBeNull();
+  expect(errorBlock.textContent).toContain("Error:");
+  expect(errorBlock.querySelector("time")?.getAttribute("datetime")).toBe(ts);
+  expect(
+    errorBlock.querySelector("button[aria-label='Copy message']"),
+  ).toBeTruthy();
+  expect(screen.queryByTestId("session-last-error-banner")).toBeNull();
+  // A different session.lastError (e.g. process crash) is not masked by an earlier turn_error.
+  rerender(
+    pane(events, {
+      session: makeSession({
+        status: "error",
+        controlMode: "managed",
+        lastError: "Codex app-server exited unexpectedly",
+      }),
+    }),
+  );
+  expect(screen.getByTestId("session-last-error-banner").textContent).toContain(
+    "Codex app-server exited unexpectedly",
+  );
+  // A generic "Codex turn failed" on a newer turn with no visible blocks is not masked by turn one's error
+  // (including when the prior inline error had no turnId).
+  rerender(
+    pane(
+      [
+        { type: "user_message", seq: 1, ts, id: "first", text: "First prompt" },
+        { type: "turn_status", seq: 3, ts, status: "idle", error },
+        { type: "turn_status", seq: 4, ts, turnId: "two", status: "running" },
+      ],
+      {
+        session: makeSession({
+          status: "error",
+          controlMode: "managed",
+          lastError: "Codex turn failed",
+        }),
+      },
+    ),
+  );
+  expect(screen.getByTestId("session-last-error-banner").textContent).toContain(
+    "Codex turn failed",
+  );
+  rerender(
+    pane([
+      ...events,
+      { type: "user_message", seq: 4, ts, id: "second", text: "Next prompt" },
+      { type: "turn_status", seq: 5, ts, turnId: "two", status: "idle" },
+    ]),
+  );
+  expect(
+    screen
+      .getByText(error)
+      .compareDocumentPosition(screen.getByText("Next prompt")) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+});
+
+it("announces only newly arriving Codex turn_error blocks after replay completes", () => {
+  const ts = "2026-12-15T12:00:00Z";
+  const initialEvents: UnifiedEvent[] = [
+    { type: "user_message", seq: 1, ts, id: "u1", text: "Old prompt" },
+    {
+      type: "turn_status",
+      seq: 2,
+      ts,
+      turnId: "t1",
+      status: "idle",
+      error: "413 old failure",
+    },
+  ];
+  const { rerender } = renderPane(initialEvents, { replayComplete: false });
+  const announcer = screen.getByTestId("live-turn-error-announcer");
+  expect(announcer.textContent).toBe("");
+
+  // Completing replay with historical error stays silent.
+  rerender(pane(initialEvents, { replayComplete: true }));
+  expect(announcer.textContent).toBe("");
+
+  // A new live error arriving after replay completes is announced.
+  const firstLive = [
+    ...initialEvents,
+    {
+      type: "user_message" as const,
+      seq: 3,
+      ts,
+      id: "u2",
+      text: "Live prompt",
+    },
+    {
+      type: "turn_status" as const,
+      seq: 4,
+      ts,
+      turnId: "t2",
+      status: "idle" as const,
+      error: "429 rate limited",
+    },
+  ];
+  rerender(pane(firstLive, { replayComplete: true }));
+  expect(announcer.textContent).toBe("Error: 429 rate limited");
+  const firstSpan = announcer.querySelector("span");
+
+  // A second live failure with identical text remounts the span so screen readers re-announce it,
+  // and a delayed earlier-turn error inserted before a newer prompt is also announced.
+  rerender(
+    pane(
+      [
+        ...firstLive,
+        { type: "turn_status", seq: 5, ts, turnId: "t3", status: "running" },
+        { type: "user_message", seq: 6, ts, id: "u3", text: "Third prompt" },
+        {
+          type: "turn_status",
+          seq: 7,
+          ts,
+          turnId: "t2",
+          status: "idle",
+          error: "429 rate limited",
+        },
+      ],
+      { replayComplete: true },
+    ),
+  );
+  expect(announcer.textContent).toBe("Error: 429 rate limited");
+  expect(announcer.querySelector("span")).not.toBe(firstSpan);
+});
+
+it("does not announce historical errors loaded via earlier turns after an error-free opening window", () => {
+  const ts = "2026-12-15T12:00:00Z";
+  const openingEvents: UnifiedEvent[] = [
+    { type: "user_message", seq: 20, ts, id: "u2", text: "Recent prompt" },
+    { type: "assistant_text", seq: 21, ts, id: "a2", text: "Recent reply" },
+  ];
+  const { rerender } = renderPane(openingEvents, { replayComplete: false });
+  const announcer = screen.getByTestId("live-turn-error-announcer");
+  rerender(pane(openingEvents, { replayComplete: true }));
+  expect(announcer.textContent).toBe("");
+
+  // Prepending an older page containing a historical turn_error (seq < 21) stays quiet.
+  const withEarlierHistory: UnifiedEvent[] = [
+    { type: "user_message", seq: 1, ts, id: "u1", text: "Old prompt" },
+    {
+      type: "turn_status",
+      seq: 2,
+      ts,
+      turnId: "t1",
+      status: "idle",
+      error: "413 old historical error",
+    },
+    ...openingEvents,
+  ];
+  rerender(pane(withEarlierHistory, { replayComplete: true }));
+  expect(announcer.textContent).toBe("");
+
+  // Appending a genuinely new live error (seq > 21) is announced.
+  rerender(
+    pane(
+      [
+        ...withEarlierHistory,
+        { type: "user_message", seq: 22, ts, id: "u3", text: "New prompt" },
+        {
+          type: "turn_status",
+          seq: 23,
+          ts,
+          turnId: "t3",
+          status: "idle",
+          error: "503 live error",
+        },
+      ],
+      { replayComplete: true },
+    ),
+  );
+  expect(announcer.textContent).toBe("Error: 503 live error");
+});
+
+it("keeps the active turn work log intact when a delayed earlier Codex turn fails", () => {
+  const ts = "2026-12-15T12:00:00Z";
+  const events: UnifiedEvent[] = [
+    { type: "turn_status", seq: 1, ts, turnId: "turn-a", status: "running" },
+    {
+      type: "user_message",
+      seq: 2,
+      ts,
+      id: "u1",
+      text: "First prompt",
+    },
+    { type: "turn_status", seq: 3, ts, turnId: "turn-b", status: "running" },
+    {
+      type: "user_message",
+      seq: 4,
+      ts,
+      id: "u2",
+      text: "Second prompt",
+    },
+    {
+      type: "tool_call",
+      seq: 5,
+      ts,
+      turnId: "turn-b",
+      callId: "c1",
+      name: "Shell",
+      kind: "command",
+      status: "running",
+    },
+    {
+      type: "turn_status",
+      seq: 6,
+      ts,
+      turnId: "turn-a",
+      status: "idle",
+      error: "413 Turn A failed",
+    },
+    {
+      type: "tool_call",
+      seq: 7,
+      ts,
+      turnId: "turn-b",
+      callId: "c2",
+      name: "Shell",
+      kind: "command",
+      status: "running",
+    },
+  ];
+  const { container } = renderPane(events, {
+    session: makeSession({ status: "running", activeTurnId: "turn-b" }),
+  });
+  expect(screen.getByText("413 Turn A failed")).toBeTruthy();
+  // Both tool calls from turn-b remain grouped in a single active work log.
+  expect(container.querySelectorAll("[data-reading-group]")).toHaveLength(1);
+});
+
+it("does not render inline turn_error blocks for non-Codex agents", () => {
+  const ts = "2026-12-15T12:00:00Z";
+  const events: UnifiedEvent[] = [
+    { type: "user_message", seq: 1, ts, id: "u1", text: "Hello" },
+    {
+      type: "turn_status",
+      seq: 2,
+      ts,
+      turnId: "t1",
+      status: "idle",
+      error: "Claude error text",
+    },
+  ];
+  renderPane(events, {
+    session: makeSession({ id: "claude:1", agentId: "claude" }),
+  });
+  expect(screen.queryByText("Claude error text")).toBeNull();
+});
+
 it("keeps healthy session headers focused on the agent and folder", () => {
   const { container, rerender } = renderPane([]);
   const header = container.querySelector("header")!;
@@ -146,30 +421,39 @@ it("keeps healthy session headers focused on the agent and folder", () => {
 });
 
 it("shows a single interruption notice and clears it on recovery", () => {
+  const onRetryStream = vi.fn();
   const { rerender } = renderPane([], {
     connectionState: "reconnecting",
     loading: true,
+    onRetryStream,
   });
   expect(screen.queryByText(/Reconnecting/)).toBeNull();
-  rerender(pane([], { connectionState: "reconnecting" }));
-  expect(screen.getByText(/Reconnecting/)).toBeTruthy();
-  rerender(pane([], { connectionState: "offline" }));
-  expect(screen.getByText(/Live updates paused/)).toBeTruthy();
+  rerender(pane([], { connectionState: "reconnecting", onRetryStream }));
+  const reconnecting = screen.getByTestId("session-reconnecting-banner");
+  expect(reconnecting.textContent).toBe("Reconnecting…");
+  expect(reconnecting.className).toContain("bg-slate-100");
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  rerender(pane([], { connectionState: "offline", onRetryStream }));
+  const offline = screen.getByTestId("session-offline-banner");
+  expect(offline.textContent).toContain("Session offline");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(onRetryStream).toHaveBeenCalledTimes(1);
   rerender(
     pane([], {
       connectionState: "offline",
+      onRetryStream,
       streamError: {
         code: "endpoint_unreachable",
         message: "The remote host is unavailable.",
       },
     }),
   );
-  expect(screen.queryByText(/Live updates paused/)).toBeNull();
+  expect(screen.queryByText("Session offline")).toBeNull();
   expect(screen.getByText("The remote host is unavailable.")).toBeTruthy();
-  rerender(pane([]));
+  rerender(pane([], { onRetryStream }));
   expect(
     screen.queryByText(
-      /Live updates paused|Reconnecting|remote host is unavailable/,
+      /Session offline|Reconnecting|remote host is unavailable/,
     ),
   ).toBeNull();
 });
@@ -1297,6 +1581,62 @@ describe("Codex external reply preview", () => {
   );
 });
 
+it.each(["command_approval", "user_input"] as const)(
+  "keeps one Stop turn for %s with and without a composer stop button",
+  async (kind) => {
+    const session = makeSession({
+      id: "claude:s1",
+      agentId: "claude",
+      controlMode: "managed",
+      status: kind === "user_input" ? "waiting_question" : "waiting_approval",
+      pendingInteractions: [
+        {
+          requestId: "ask",
+          sessionId: "claude:s1",
+          ts: "2026-12-15T12:00:00Z",
+          kind,
+          title: "Review request",
+          actions:
+            kind === "user_input"
+              ? ["cancel"]
+              : ["accept", "decline", "cancel"],
+          questions:
+            kind === "user_input"
+              ? [
+                  {
+                    id: "q",
+                    header: "Folder",
+                    question: "Which folder?",
+                    options: [],
+                  },
+                ]
+              : undefined,
+        },
+      ],
+    });
+    const onRespondInteraction = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = renderPane([], { session, onRespondInteraction });
+    const stop = () => screen.getByRole("button", { name: "Stop turn" });
+    expect(stop().closest("[data-pending-request]")).toBeNull();
+
+    const attached = {
+      ...session,
+      controlMode: "attached" as const,
+      capabilities: { ...session.capabilities, interruptTurn: false },
+    };
+    rerender(pane([], { session: attached, onRespondInteraction }));
+    expect(stop().closest("[data-pending-request]")).toBeTruthy();
+    fireEvent.click(stop());
+    expect(onRespondInteraction).toHaveBeenCalledExactlyOnceWith(
+      "ask",
+      kind === "user_input"
+        ? { kind: "cancel" }
+        : { kind: "approval", decision: "cancel" },
+    );
+    expect(await screen.findByText("Cancellation sent.")).toBeTruthy();
+  },
+);
+
 it("keeps mobile approval details in the conversation, and actions and stop in the dock", () => {
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
     function (this: HTMLElement) {
@@ -1321,7 +1661,7 @@ it("keeps mobile approval details in the conversation, and actions and stop in t
         kind: "command_approval",
         title: "Run format check",
         command: "pnpm lint",
-        actions: ["accept", "decline"],
+        actions: ["accept", "decline", "cancel"],
       },
     ],
   });
@@ -2737,7 +3077,15 @@ describe("TranscriptPane", () => {
     const actions = region?.querySelector("[data-approval-actions]");
     expect(body?.textContent).toContain("/home/john/very/long/workspace/path");
     expect(body?.contains(actions!)).toBe(false);
-    expect(actions?.querySelectorAll("button")).toHaveLength(3);
+    expect(
+      Array.from(
+        actions!.querySelectorAll("button"),
+        (button) => button.getAttribute("aria-label") ?? button.textContent,
+      ),
+    ).toEqual(["Allow once", "Decline"]);
+    expect(
+      actions?.contains(screen.getByRole("button", { name: "Stop turn" })),
+    ).toBe(false);
     expect(body?.textContent).toContain(longCmd);
 
     const preBlocks = Array.from(region?.querySelectorAll("pre") ?? []);

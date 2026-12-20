@@ -22,7 +22,15 @@ import {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
+
+function mockMobileViewport() {
+  const media = window.matchMedia("(width < 48rem)");
+  const matches = vi.spyOn(media, "matches", "get").mockReturnValue(true);
+  vi.spyOn(window, "matchMedia").mockReturnValue(media);
+  return matches;
+}
 
 function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
   return {
@@ -144,15 +152,51 @@ function renderSidebar(overrides: Partial<SidebarProps> = {}) {
 }
 
 describe("SessionSidebar", () => {
+  it("offers diagnostics when none of the agents can create a chat", () => {
+    const onOpenDoctorModal = vi.fn();
+    renderSidebar({
+      sessions: [],
+      agents: [],
+      onStartNewChat: vi.fn(),
+      onOpenDoctorModal,
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open Environment Doctor" }),
+    );
+    expect(onOpenDoctorModal).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers New chat in the mobile empty state when an agent can create a session", () => {
+    mockMobileViewport();
+    const onStartNewChat = vi.fn();
+    renderSidebar({ agents: [makeAgent({})], onStartNewChat });
+    const list = within(screen.getByRole("region", { name: "Session list" }));
+    fireEvent.click(list.getByRole("button", { name: "New chat" }));
+    expect(onStartNewChat).toHaveBeenCalledOnce();
+  });
+
+  it("confirms sign-out inline and preserves the session when canceled", () => {
+    mockMobileViewport();
+    const onLogout = vi.fn();
+    renderSidebar({ canLogout: true, onLogout });
+    fireEvent.click(screen.getByRole("button", { name: "Podium options" }));
+    const menu = within(screen.getByRole("dialog", { name: "Podium options" }));
+    fireEvent.click(menu.getByRole("button", { name: /Sign out/ }));
+    expect(onLogout).not.toHaveBeenCalled();
+    fireEvent.click(menu.getByRole("button", { name: "Cancel" }));
+    expect(onLogout).not.toHaveBeenCalled();
+    fireEvent.click(menu.getByRole("button", { name: /Sign out/ }));
+    fireEvent.click(menu.getByRole("button", { name: "Confirm sign out" }));
+    expect(onLogout).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { cancelable: false, releaseY: 110 },
     { cancelable: true, releaseY: 85 },
   ])(
     "skips a native or withdrawn pull ($cancelable, $releaseY)",
     ({ cancelable, releaseY }) => {
-      vi.spyOn(window, "matchMedia").mockReturnValue({
-        matches: true,
-      } as MediaQueryList);
+      mockMobileViewport();
       const { props } = renderSidebar();
       const list = screen.getByRole("region", { name: "Session list" });
       const point = (clientY: number) => ({ clientX: 70, clientY });
@@ -167,9 +211,7 @@ describe("SessionSidebar", () => {
   );
 
   it("refreshes once on release of a deliberate mobile pull at the top", () => {
-    const media = vi
-      .spyOn(window, "matchMedia")
-      .mockReturnValue({ matches: true } as MediaQueryList);
+    const matches = mockMobileViewport();
     const { props, rerenderWith } = renderSidebar({
       sessions: [makeSession({})],
     });
@@ -235,7 +277,7 @@ describe("SessionSidebar", () => {
     rerenderWith({ loading: false });
     expect(screen.queryByText("Refreshing sessions")).toBeNull();
     expect(offset()).toBe(0);
-    media.mockReturnValue({ matches: false } as MediaQueryList);
+    matches.mockReturnValue(false);
     pull();
     expect(props.onRefresh).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "Refresh sessions" }));
@@ -1165,5 +1207,49 @@ describe("SessionSidebar", () => {
     expect(bellBtn).toBeTruthy();
     fireEvent.click(bellBtn!);
     expect(onOpenNotificationsModal).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps degraded Claude hook button visible and renders Away Mode errors inside Podium options on narrow viewports", async () => {
+    mockMobileViewport();
+    const onOpenRemoteApprovalModal = vi.fn();
+    const onToggleAwayMode = vi
+      .fn()
+      .mockRejectedValue(new Error("Away toggle failed"));
+    const { rerender } = renderSidebar({
+      agents: [makeAgent({ id: "claude", displayName: "Claude Code" })],
+      podiumSettings: makeSettings("port_mismatch", false),
+      onOpenRemoteApprovalModal,
+      onToggleAwayMode,
+    });
+
+    const hookButton = screen.getByRole("button", { name: "Hook" });
+    fireEvent.click(hookButton);
+    expect(onOpenRemoteApprovalModal).toHaveBeenCalledTimes(1);
+
+    // Switch to installed hook and verify Away Mode error appears inside the dialog.
+    rerender(
+      <SessionSidebar
+        {...buildSidebarProps({
+          agents: [makeAgent({ id: "claude", displayName: "Claude Code" })],
+          podiumSettings: makeSettings("installed", false),
+          onOpenRemoteApprovalModal,
+          onToggleAwayMode,
+        })}
+      />,
+    );
+    const dialog = document.querySelector("dialog") as HTMLDialogElement;
+    dialog.showModal = vi.fn(() => dialog.setAttribute("open", ""));
+    dialog.close = vi.fn(() => dialog.removeAttribute("open"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Podium options" }));
+    const awaySwitch = within(dialog).getByRole("switch", {
+      name: /Away Mode/i,
+    });
+    fireEvent.click(awaySwitch);
+    await waitFor(() => {
+      expect(within(dialog).getByRole("alert").textContent).toContain(
+        "Away toggle failed",
+      );
+    });
   });
 });
