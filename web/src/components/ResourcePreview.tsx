@@ -497,7 +497,10 @@ export function ResourcePreview({
       if (
         event.key === "Escape" &&
         !event.defaultPrevented &&
-        !document.getElementById("root")?.inert
+        !document.getElementById("root")?.inert &&
+        !document.querySelector(
+          'dialog[open], [role="dialog"][aria-modal="true"]',
+        )
       ) {
         event.preventDefault();
         preview.back();

@@ -513,3 +513,27 @@ it("zooms a local image and surfaces file errors without leaving the session", a
     "Outside workspace",
   );
 });
+
+it("does not dismiss the preview on Escape while a modal dialog is open", async () => {
+  vi.spyOn(api, "fetchPreview").mockResolvedValue({
+    kind: "markdown",
+    path: "/doc.md",
+    content: "# Preview content",
+  });
+  render(<Demo />);
+  fireEvent.click(screen.getByText("Doc"));
+  await screen.findByRole("heading", { name: "Preview content" });
+
+  const dialog = document.createElement("dialog");
+  dialog.setAttribute("open", "");
+  document.body.appendChild(dialog);
+  try {
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByLabelText("Resource preview")).toBeTruthy();
+  } finally {
+    dialog.remove();
+  }
+
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.queryByLabelText("Resource preview")).toBeNull();
+});
