@@ -559,6 +559,7 @@ export function registerAnthropicRoutes(
           model: client.id,
           container: null,
           content,
+          diagnostics: null,
           stop_details: null,
           stop_reason:
             stopReason === "max_tokens"
@@ -574,8 +575,10 @@ export function registerAnthropicRoutes(
             inference_geo: null,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            output_tokens_details: null,
             server_tool_use: null,
             service_tier: null,
+            speed: null,
           },
           // container: null,
         };
@@ -614,6 +617,7 @@ export function registerAnthropicRoutes(
               model: client.id,
               container: null,
               content: [],
+              diagnostics: null,
               stop_details: null,
               stop_reason: null,
               stop_sequence: null,
@@ -621,11 +625,13 @@ export function registerAnthropicRoutes(
                 cache_creation: null,
                 input_tokens: 1,
                 output_tokens: 1,
+                output_tokens_details: null,
                 cache_creation_input_tokens: 0,
                 cache_read_input_tokens: 0,
                 inference_geo: null,
                 server_tool_use: null,
                 service_tier: "standard",
+                speed: null,
               },
             },
           });
@@ -771,6 +777,7 @@ export function registerAnthropicRoutes(
             usage: {
               input_tokens: usage.input_tokens,
               output_tokens: usage.output_tokens,
+              output_tokens_details: null,
               cache_creation_input_tokens: usage.cache_creation_input_tokens,
               cache_read_input_tokens: usage.cache_read_input_tokens,
               server_tool_use: null,

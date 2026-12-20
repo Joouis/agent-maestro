@@ -40,7 +40,7 @@ export const LanguageModelToolSchema = z.object({
     ),
   inputSchema: z
     .record(z.string(), z.any())
-    .nullable()
+    .nullish()
     .describe("A JSON schema for the input this tool accepts"),
   tags: z
     .array(z.string())

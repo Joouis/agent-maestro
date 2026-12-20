@@ -1,17 +1,23 @@
-# Exclude everything
+# Exclude everything by default, then whitelist only production deliverables.
+# Note: in vsce's minimatch/gitignore order, negation rules after `**` must not
+# re-include dev-only artifacts (`*.map`, `meta.json`), so list explicit paths.
 **
 
 # Include README.md, CHANGELOG.md and LICENSE
 !README.md
 !CHANGELOG.md
 !LICENSE
+!assets/fonts/OFL.txt
+!assets/licenses/uqr.txt
 
 # Include package.json
 !package.json
 !package.nls.*
 
-# Include the built extension
-!dist
+# Include the built extension (without dev-only *.map or meta.json)
+!dist/extension.cjs
+!dist/web/**
 
 # Include icons and images
 !assets/icons/icon.png
+!assets/copilot/extension.mjs

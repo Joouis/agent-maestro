@@ -188,15 +188,8 @@ async function chooseApiKey(proxy: ProxyServer): Promise<string | undefined> {
     );
   }
   if (llm.status === "unset") {
-    if (admin.status === "unset") {
-      return PLACEHOLDER_API_KEY;
-    }
-    // The Admin key also opens LLM routes, but it guards control routes too
-    // and must not be copied into the user environment.
-    return stop(
-      "Agent Maestro requires an LLM API Key for Antigravity CLI.",
-      setLlmKey,
-    );
+    // The configurator always targets loopback. Never write an Admin key to the environment.
+    return PLACEHOLDER_API_KEY;
   }
   if (admin.status === "set" && admin.value === llm.value) {
     return stop(

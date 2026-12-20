@@ -6,9 +6,10 @@ Guidance for AI coding agents working in this repository. Human contributors sho
 
 Agent Maestro is a VS Code extension that:
 
-- Orchestrates third-party AI coding extensions (Cline, Roo Code, Kilo Code, etc.) via internal adapters.
 - Exposes a local proxy server (default port `23333`) presenting OpenAI-, Anthropic-, and Gemini-compatible APIs backed by the VS Code Language Model API (GitHub Copilot models), used by clients such as Claude Code, Codex, and Gemini.
-- Runs an MCP server (default port `23334`) for Model Context Protocol clients.
+- Configures those clients, and serves a small control API for files, workspace, and model discovery. See the [v3 access matrix](README.md#access-and-authentication) for direct local and remote requirements.
+
+Task orchestration of third-party extensions (Roo Code, Cline, Kilo Code) and the MCP task server were removed in v3; do not reintroduce them.
 
 Primary language: **TypeScript** (ESM). Runtime and package-manager requirements are defined in `package.json` (`engines` and `packageManager`).
 
@@ -16,14 +17,15 @@ Primary language: **TypeScript** (ESM). Runtime and package-manager requirements
 
 - `src/extension.ts` — extension entry point.
 - `src/commands/` — VS Code command handlers registered in `package.json`.
-- `src/core/` — adapters for third-party extensions (`ClineAdapter`, `RooCodeAdapter`, etc.) and the central `controller`.
-- `src/server/` — proxy + MCP servers.
+- `src/server/` — the proxy server.
   - `routes/anthropicRoutes.ts`, `routes/openai/` — API-compatible endpoints.
   - `schemas/` — Zod request/response schemas (also drive OpenAPI).
   - `utils/` — request conversion helpers between Anthropic/OpenAI and the VS Code LM API.
+- `src/agents/` — multi-agent Podium session hub, `JsonlTailer`, shared ACP client/controller (`drivers/acpClient.ts`, `drivers/acpManagedController.ts`), and agent drivers (`codexDriver.ts`, `claudeDriver.ts`, `copilotDriver.ts`, `agyDriver.ts`).
 - `src/utils/` — shared utilities (logger, config, chat-model resolution, Claude Code helpers).
 - `src/test/` — Mocha tests run via `@vscode/test-electron`.
-- `.agents/skills/` — repo skills (`code-review`, `review-council`, `proxy-e2e`).
+- `web/` — bundled Podium SPA (React + Vite + Tailwind v4, pnpm workspace member built into `dist/web/`).
+- `.agents/skills/` — repo skills (`code-review`, `review-council`, `proxy-e2e`, `podium-e2e`).
 - `docs/README.md` — index of current guides, runbooks, and historical designs; `website/` contains the landing page.
 - `.changeset/` — pending release notes (Changesets).
 
@@ -44,7 +46,8 @@ Run via pnpm. Do not use npm or yarn.
 | Lint                | `pnpm lint`        |
 | Build (dev)         | `pnpm build`       |
 | Build (prod)        | `pnpm build:prod`  |
-| Run tests           | `pnpm test`        |
+| Run tests (ext)     | `pnpm test`        |
+| Run tests (web)     | `pnpm test:web`    |
 | Watch (build + tsc) | `pnpm watch`       |
 | Add a changeset     | `pnpm changeset`   |
 
@@ -54,7 +57,8 @@ Default validation checklist before opening a PR:
 
 - `pnpm check-types`
 - `pnpm lint`
-- `pnpm test` (when behavior changes)
+- `pnpm test:web` (when `web/` changes)
+- `pnpm test` (when extension behavior changes)
 
 Pre-commit runs ESLint and Prettier via Husky + lint-staged. Do not bypass with `--no-verify`.
 
@@ -77,8 +81,9 @@ Pre-commit runs ESLint and Prettier via Husky + lint-staged. Do not bypass with 
 
 ## Tests
 
-- Tests live under `src/test/` and use Mocha + Node `assert`. Match the existing `suite` / `test` style.
-- Add tests for new request-conversion logic, new route behavior, and any bug fix with a reproducible case.
+- Extension tests live under `src/test/` and use Mocha + Node `assert`. Match the existing `suite` / `test` style.
+- Podium web UI tests live alongside components under `web/src/**/*.test.{ts,tsx}` and run via Vitest + `happy-dom` + `@testing-library/react` (`pnpm test:web`).
+- Add tests for new request-conversion logic, new route behavior, Podium UI logic, and any bug fix with a reproducible case.
 - UI/extension-host behavior cannot be covered by unit tests alone — if the change affects VS Code commands or UI, say so explicitly rather than claiming verification.
 
 ## Commits, changesets, and releases

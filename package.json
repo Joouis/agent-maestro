@@ -1,10 +1,11 @@
 {
   "name": "agent-maestro",
   "displayName": "Agent Maestro",
-  "description": "Turn VS Code into your compliant AI playground! With Agent Maestro, spin up Cline or Roo on demand and plug Claude Code, Codex, or Grok Build straight in through an OpenAI/Anthropic-compatible API.",
+  "description": "Use GitHub Copilot models in Claude Code, Codex, Gemini CLI and more via local APIs. With Podium, review changes, approve commands and reply from your phone.",
   "version": "2.18.1",
   "icon": "assets/icons/icon.png",
   "publisher": "Joouis",
+  "homepage": "https://agent-maestro.joouis.dev/",
   "repository": "https://github.com/Joouis/agent-maestro",
   "engines": {
     "vscode": "^1.142.0",
@@ -13,40 +14,34 @@
   "packageManager": "pnpm@11.28.11",
   "categories": [
     "AI",
-    "Chat",
-    "Data Science",
-    "Debuggers",
-    "Extension Packs",
-    "Programming Languages",
-    "Education",
-    "Snippets",
-    "Testing",
-    "Other"
+    "Chat"
   ],
   "keywords": [
-    "cline",
-    "roo-code",
-    "kilocode",
-    "vibe coding",
-    "developer",
-    "mcp",
-    "coding",
-    "agent",
-    "autonomous",
-    "ai",
     "github copilot",
-    "anthropic",
+    "copilot",
     "claude code",
     "claude",
-    "grok",
-    "grok build",
-    "openai",
     "codex",
-    "gpt",
-    "gemini",
     "gemini cli",
+    "gemini",
+    "claude desktop",
+    "grok build",
+    "grok",
+    "antigravity",
+    "copilot cli",
+    "podium",
+    "coding agents",
+    "agent",
+    "remote approvals",
+    "mobile",
+    "openai",
+    "anthropic",
+    "api proxy",
+    "llm proxy",
     "proxy",
-    "api"
+    "llm",
+    "api",
+    "vibe coding"
   ],
   "type": "module",
   "main": "./dist/extension.cjs",
@@ -55,36 +50,15 @@
       "type": "object",
       "title": "Agent Maestro Configuration",
       "properties": {
-        "agent-maestro.rooVariantIdentifiers": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [
-            "kilocode.kilo-code"
-          ],
-          "description": "List of extension identifiers that are considered Roo variants (need restart to take effect)",
-          "scope": "application"
-        },
-        "agent-maestro.defaultRooIdentifier": {
-          "type": "string",
-          "default": "rooveterinaryinc.roo-cline",
-          "description": "Default Roo extension identifier to use when multiple variants are available (need restart to take effect)"
-        },
         "agent-maestro.proxyServerPort": {
           "type": "number",
           "default": 23333,
           "description": "Port for the Agent Maestro proxy server (need restart to take effect)"
         },
-        "agent-maestro.mcpServerPort": {
-          "type": "number",
-          "default": 23334,
-          "description": "Port for the Agent Maestro MCP server (need restart to take effect)"
-        },
         "agent-maestro.allowOutsideWorkspaceAccess": {
           "type": "boolean",
           "default": false,
-          "description": "Allow the extension to access files outside of the current workspace",
+          "description": "Allow the extension to access files, browse/launch Podium New Chat directories, and update VS Code workspace folders outside currently open workspaces",
           "scope": "application"
         },
         "agent-maestro.fallbackModelId": {
@@ -102,23 +76,42 @@
           "markdownDescription": "Browser origins allowed to call the API server, as exact `scheme://host[:port]` values (e.g. `http://localhost:5173`, `https://xxxx.devtunnels.ms`). `*` allows any origin; combine it with API keys. Requests from other origins are rejected with 403. Clients that send no `Origin` header (CLIs, SDKs) are unaffected.",
           "scope": "application"
         },
-        "agent-maestro.mcpServerCorsOrigins": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [],
-          "markdownDescription": "Browser origins allowed to open MCP sessions, as exact `scheme://host[:port]` values. `*` allows any origin; combine it with an Admin API Key. Clients that send no `Origin` header are unaffected.",
+        "agent-maestro.codexHome": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the Codex home directory (defaults to CODEX_HOME environment variable or ~/.codex).",
           "scope": "application"
+        },
+        "agent-maestro.claudeHome": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the Claude Code home directory (defaults to CLAUDE_CONFIG_DIR environment variable or ~/.claude).",
+          "scope": "application"
+        },
+        "agent-maestro.copilotHome": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the GitHub Copilot CLI home directory (defaults to COPILOT_HOME environment variable or ~/.copilot).",
+          "scope": "application"
+        },
+        "agent-maestro.agyHome": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for the Antigravity CLI data directory (defaults to ~/.gemini/antigravity-cli).",
+          "scope": "application"
+        },
+        "agent-maestro.experimental.multiEndpoint": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "tags": [
+            "experimental"
+          ],
+          "description": "Manage other Agent Maestro hosts from this Podium. Enable only on the managing computer. Reload the VS Code window and refresh Podium after changing this setting."
         }
       }
     },
     "commands": [
-      {
-        "command": "agent-maestro.getStatus",
-        "title": "Get Extensions Status",
-        "category": "Agent Maestro"
-      },
       {
         "command": "agent-maestro.startProxyServer",
         "title": "Start API Server",
@@ -137,26 +130,6 @@
       {
         "command": "agent-maestro.getProxyServerStatus",
         "title": "Get API Server Status",
-        "category": "Agent Maestro"
-      },
-      {
-        "command": "agent-maestro.startMcpServer",
-        "title": "Start MCP Server",
-        "category": "Agent Maestro"
-      },
-      {
-        "command": "agent-maestro.stopMcpServer",
-        "title": "Stop MCP Server",
-        "category": "Agent Maestro"
-      },
-      {
-        "command": "agent-maestro.getMcpServerStatus",
-        "title": "Get MCP Server Status",
-        "category": "Agent Maestro"
-      },
-      {
-        "command": "agent-maestro.installMcpConfig",
-        "title": "Install MCP Configuration",
         "category": "Agent Maestro"
       },
       {
@@ -210,6 +183,27 @@
         "category": "Agent Maestro"
       },
       {
+        "command": "agent-maestro.connectPrivateDevTunnel",
+        "title": "Connect Private Dev Tunnel",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.disconnectPrivateDevTunnel",
+        "title": "Disconnect Private Dev Tunnel",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.openPodiumOnPhone",
+        "title": "Set Up Podium Anywhere",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.showPodiumQr",
+        "title": "Show Podium QR Code",
+        "category": "Agent Maestro",
+        "icon": "$(device-mobile)"
+      },
+      {
         "command": "agent-maestro.setAdminApiKey",
         "title": "Set Admin API Key",
         "category": "Agent Maestro"
@@ -218,55 +212,93 @@
         "command": "agent-maestro.setExaApiKey",
         "title": "Set Exa API Key",
         "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.regeneratePodiumNodeId",
+        "title": "Regenerate Podium Node ID",
+        "category": "Agent Maestro"
+      },
+      {
+        "command": "agent-maestro.clearPodiumPushSubscriptions",
+        "title": "Clear Podium Push Subscriptions",
+        "category": "Agent Maestro"
       }
-    ]
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "agent-maestro.connectPrivateDevTunnel",
+          "when": "config.agent-maestro.experimental.multiEndpoint"
+        },
+        {
+          "command": "agent-maestro.disconnectPrivateDevTunnel",
+          "when": "config.agent-maestro.experimental.multiEndpoint"
+        },
+        {
+          "command": "agent-maestro.showPodiumQr",
+          "when": "false"
+        }
+      ],
+      "ports/item/port/inline": [
+        {
+          "command": "agent-maestro.showPodiumQr",
+          "when": "tunnelType == Forwarded && agent-maestro.podiumSetupOpen && !remoteName",
+          "group": "navigation@1"
+        }
+      ],
+      "ports/item/context": [
+        {
+          "command": "agent-maestro.showPodiumQr",
+          "when": "tunnelType == Forwarded && !remoteName"
+        }
+      ]
+    }
   },
   "activationEvents": [
-    "onLanguage",
     "onStartupFinished"
   ],
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.96.0",
-    "@google/genai": "^1.29.1",
-    "@hono/node-server": "^1.17.1",
-    "@hono/zod-openapi": "^1.0.2",
-    "@roo-code/types": "^1.86.0",
-    "es-toolkit": "^1.39.3",
-    "fastmcp": "^3.5.0",
-    "hono": "^4.8.9",
-    "image-size": "^2.0.4",
-    "openai": "^6.46.0",
-    "smol-toml": "^1.6.0",
-    "zod": "^4.0.10"
+    "@anthropic-ai/sdk": "^1.18.0",
+    "@google/genai": "^3.8.0",
+    "@hono/node-server": "^2.1.11",
+    "@hono/zod-openapi": "^1.6.4",
+    "hono": "^4.13.24",
+    "image-size": "^2.3.0",
+    "openai": "^7.71.0",
+    "smol-toml": "^1.9.1",
+    "uqr": "0.1.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@changesets/cli": "^2.29.4",
-    "@trivago/prettier-plugin-sort-imports": "^5.2.2",
+    "@changesets/cli": "^3.1.0",
+    "@trivago/prettier-plugin-sort-imports": "^6.1.0",
     "@types/mocha": "^10.0.10",
-    "@types/node": "20.x",
+    "@types/node": "^22.20.7",
     "@types/vscode": "^1.140.0",
-    "@typescript-eslint/eslint-plugin": "^8.31.1",
-    "@typescript-eslint/parser": "^8.31.1",
-    "@vscode/test-cli": "^0.0.10",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
+    "@typescript-eslint/parser": "^8.75.0",
+    "@vscode/test-cli": "^0.0.15",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^3.7.0",
-    "esbuild": "^0.25.3",
-    "eslint": "^9.25.1",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.16.0",
     "husky": "^9.1.7",
-    "lint-staged": "^16.1.0",
+    "lint-staged": "^17.7.0",
     "npm-run-all": "^4.1.5",
-    "ovsx": "^0.10.4",
-    "prettier": "3.5.3",
-    "rimraf": "^6.0.1",
-    "typescript": "^5.8.3"
+    "ovsx": "^1.4.0",
+    "prettier": "3.10.2",
+    "rimraf": "^6.1.4",
+    "typescript": "^6.0.3"
   },
   "scripts": {
     "vscode:prepublish": "pnpm run build:prod",
     "vscode:package": "vsce package --no-dependencies",
     "publish:vs-marketplace": "vsce publish --no-dependencies",
     "publish:open-vsx": "ovsx publish --no-dependencies",
-    "build": "pnpm run check-types && pnpm run lint && node esbuild.js",
-    "build:prod": "rimraf dist && pnpm run check-types && pnpm run lint && node esbuild.js --production",
+    "build": "pnpm run check-types && pnpm run lint && node esbuild.js && pnpm --filter @agent-maestro/podium-web build",
+    "build:prod": "rimraf dist && pnpm run check-types && pnpm run lint && node esbuild.js --production && pnpm --filter @agent-maestro/podium-web build",
+    "build:web": "pnpm --filter @agent-maestro/podium-web build",
+    "dev:web": "pnpm --filter @agent-maestro/podium-web dev",
     "build-tests": "tsc -p tsconfig.test.json && node -e \"require('fs').writeFileSync('out/package.json','{\\\"type\\\":\\\"commonjs\\\"}')\"",
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",
@@ -276,12 +308,12 @@
     "check-types": "tsc --noEmit",
     "lint": "eslint src",
     "test": "vscode-test",
+    "test:web": "pnpm --filter @agent-maestro/podium-web test",
     "smoke:vision": "node --experimental-strip-types scripts/test-vision.ts --all-image-types",
     "prepare": "husky",
     "changeset": "changeset",
     "changeset:version": "pnpm changeset version && node .changeset/changelog-polish.js",
-    "changeset:tag": "changeset tag",
-    "mcp-inspector": "npx @modelcontextprotocol/inspector"
+    "changeset:tag": "changeset tag"
   },
   "lint-staged": {
     "**/*": "prettier --write --ignore-unknown"

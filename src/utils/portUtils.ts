@@ -6,11 +6,15 @@ import { logger } from "./logger";
 /**
  * Check if a port is available for use
  */
-export function isPortAvailable(port: number): Promise<boolean> {
+export function isPortAvailable(
+  port: number,
+  hostname?: string,
+): Promise<boolean> {
   return new Promise((resolve) => {
     const server = net.createServer();
 
-    server.listen(port, () => {
+    // On macOS a wildcard bind can succeed while the requested loopback address is busy.
+    server.listen({ port, host: hostname }, () => {
       server.close(() => {
         resolve(true);
       });
@@ -29,14 +33,9 @@ export function isPortAvailable(port: number): Promise<boolean> {
  */
 export async function detectAgentMaestroService(
   port: number,
-  serviceType: "proxy" | "mcp" = "proxy",
+  hostname?: string,
 ): Promise<"current" | "legacy" | undefined> {
-  const health = await probe(port, "/health");
-  if (serviceType === "mcp") {
-    return health?.body.trim() === "Agent Maestro MCP Server is running"
-      ? "current"
-      : undefined;
-  }
+  const health = await probe(port, "/health", hostname);
   if (isAgentMaestroInfo(health?.body)) {
     return "current";
   }
@@ -45,7 +44,7 @@ export async function detectAgentMaestroService(
   // looks like an unrelated app, and this window never takes the port over.
   if (
     health?.status === 404 &&
-    isAgentMaestroInfo((await probe(port, "/api/v1/info"))?.body)
+    isAgentMaestroInfo((await probe(port, "/api/v1/info", hostname))?.body)
   ) {
     return "legacy";
   }
@@ -63,19 +62,16 @@ function isAgentMaestroInfo(body: string | undefined): boolean {
 function probe(
   port: number,
   path: string,
+  hostname = "0.0.0.0",
 ): Promise<{ status?: number; body: string } | undefined> {
   return new Promise((resolve) => {
-    const req = http.get(
-      `http://0.0.0.0:${port}${path}`,
-      { timeout: 2000 },
-      (res) => {
-        let body = "";
-        res.on("data", (chunk) => {
-          body += chunk;
-        });
-        res.on("end", () => resolve({ status: res.statusCode, body }));
-      },
-    );
+    const req = http.get({ hostname, port, path, timeout: 2000 }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => {
+        body += chunk;
+      });
+      res.on("end", () => resolve({ status: res.statusCode, body }));
+    });
     req.on("error", () => resolve(undefined));
     req.on("timeout", () => {
       req.destroy();
@@ -110,7 +106,7 @@ export async function findAvailablePort(
  */
 export async function analyzePortUsage(
   port: number,
-  serviceType: "proxy" | "mcp" = "proxy",
+  hostname?: string,
 ): Promise<{
   available: boolean;
   isOurServer: boolean;
@@ -118,7 +114,7 @@ export async function analyzePortUsage(
   action: "use" | "skip" | "findAlternative";
   message: string;
 }> {
-  const available = await isPortAvailable(port);
+  const available = await isPortAvailable(port, hostname);
 
   if (available) {
     return {
@@ -130,7 +126,7 @@ export async function analyzePortUsage(
     };
   }
 
-  const instance = await detectAgentMaestroService(port, serviceType);
+  const instance = await detectAgentMaestroService(port, hostname);
 
   if (instance) {
     return {

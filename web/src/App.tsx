@@ -1,0 +1,3771 @@
+import { ShieldAlert, X } from "lucide-react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+
+import { notificationRequests } from "../../src/agents/interactionSignals";
+import {
+  ApiError,
+  createEndpoint,
+  createSession,
+  deleteEndpoint,
+  deletePushSubscription,
+  fetchAgentConfigOptions,
+  fetchAgents,
+  fetchAuthStatus,
+  fetchEndpoints,
+  fetchNotificationsConfig,
+  fetchPodiumSettings,
+  fetchPodiumWorkspaces,
+  fetchSession,
+  fetchSessionConfigOptions,
+  fetchSessions,
+  forkSession,
+  generateClientRequestId,
+  getGlobalEventsUrl,
+  getSessionEventsStreamUrl,
+  installClaudeHook,
+  interruptSessionTurn,
+  isAuthOrOriginError,
+  logoutSession,
+  lookupPushSubscription,
+  renameSession,
+  respondToInteraction,
+  sendSessionMessage,
+  testCandidateEndpoint,
+  testSavedEndpoint,
+  uninstallClaudeHook,
+  updateEndpoint,
+  updatePodiumSettings,
+  updateSessionConfig,
+  upsertPushSubscription,
+} from "./api";
+// A resumed PWA must be able to open Doctor even after an upgrade removes old chunks.
+import { DoctorModal } from "./components/DoctorModal";
+import { LoginScreen } from "./components/LoginScreen";
+import {
+  NewChatPane,
+  type RestoredDraftState,
+  purgeEndpointDraftStorage,
+} from "./components/NewChatPane";
+import {
+  ResourcePreview,
+  useResourcePreview,
+} from "./components/ResourcePreview";
+import { SessionSidebar } from "./components/SessionSidebar";
+import { TranscriptPane } from "./components/TranscriptPane";
+import { PreviewLinks } from "./components/previewLinks";
+import { ReplyDrafts } from "./components/replyDrafts";
+import {
+  excludedEndpoints,
+  mergeSessionFields,
+  mergeSessionSnapshot,
+  startSessionScan,
+  upsertSession,
+} from "./components/sessionList";
+import {
+  type PendingTarget,
+  type SessionProgress,
+  applyProgress,
+  nextPending,
+} from "./components/sessionViews";
+import { useEarlierTurns } from "./components/useEarlierTurns";
+import { useExternalReply } from "./components/useExternalReply";
+import { useModelPreferences } from "./components/useModelPreferences";
+import { usePodiumUpdate } from "./components/usePodiumUpdate";
+import {
+  readSelectedSessionFromUrl,
+  useSessionHistory,
+} from "./components/useSessionHistory";
+import { useSessionPins } from "./components/useSessionPins";
+import { useSessionStartup } from "./components/useSessionStartup";
+import type { ReadingPosition } from "./components/useTranscriptScroll";
+import { useTheme } from "./theme";
+import {
+  type AgentId,
+  type AgentInfo,
+  type AuthStatus,
+  type ConnectionState,
+  type CreateEndpointInput,
+  type CreateSessionInput,
+  type EndpointPublicView,
+  type EndpointRemovedEvent,
+  type EndpointSessionsSyncEvent,
+  type EndpointStatus,
+  type EndpointStatusEvent,
+  type EndpointsListResponse,
+  type InteractionReply,
+  type InteractionResolution,
+  type NotificationPreferences,
+  type PeerStreamErrorEvent,
+  type PendingInteraction,
+  type PodiumNodeInfo,
+  type PodiumSettings,
+  type PodiumWorkspacesResponse,
+  type PushSubscriptionPublicView,
+  type SendMessageMode,
+  type SessionConfig,
+  type SessionConfigOptions,
+  type SessionDelta,
+  type UnifiedEvent,
+  type UnifiedSession,
+  type UpdateEndpointInput,
+  type UpdateSessionConfigInput,
+  getEndpointIdFromSessionId,
+  getSessionEndpointId,
+} from "./types";
+import { mergeEndpointSnapshot } from "./utils/endpointSnapshot";
+import {
+  type PodiumAlertKind,
+  buildRedactedNotificationContent,
+  computeRedactedNotificationTag,
+  deriveNotificationBellStatus,
+  detectNotificationCapabilities,
+  extractAgentIdFromSessionId,
+  extractPushSubscriptionKeys,
+  getExistingPodiumSwRegistration,
+  getSubscriptionApplicationServerKeyB64,
+  isPushSubscriptionHealthyAndActive,
+  isSafePodiumSessionId,
+  readBrowserFallbackEnabled,
+  readBrowserFallbackPrefs,
+  readSharedLastSyncedEndpoint,
+  readStoredPushSubscriptionId,
+  writeBrowserFallbackEnabled,
+  writeBrowserFallbackPrefs,
+  writeLastSyncedEndpoint,
+  writeStoredPushSubscriptionId,
+} from "./utils/notifications";
+
+const EndpointsModal = lazy(() =>
+  import("./components/EndpointsModal").then((m) => ({
+    default: m.EndpointsModal,
+  })),
+);
+const NotificationsModal = lazy(() =>
+  import("./components/NotificationsModal").then((m) => ({
+    default: m.NotificationsModal,
+  })),
+);
+const RemoteApprovalModal = lazy(() =>
+  import("./components/RemoteApprovalModal").then((m) => ({
+    default: m.RemoteApprovalModal,
+  })),
+);
+
+const BANNER_DISMISSED_KEY = "podium.keylessBannerDismissed";
+const AGENT_CONFIG_CACHE_TTL_MS = 60_000;
+
+interface OptimisticUserMessage {
+  sessionId: string;
+  endpointId?: string;
+  text: string;
+  agentId: AgentId;
+  cwd: string;
+  config?: SessionConfig;
+}
+
+function isEndpointStatusDegraded(status: EndpointStatus | undefined): boolean {
+  return (
+    status === "disabled" ||
+    status === "auth_error" ||
+    status === "secret_locked" ||
+    status === "unreachable" ||
+    status === "node_mismatch" ||
+    status === "auth_required_unconfirmed"
+  );
+}
+
+export function App() {
+  const { theme, resolvedTheme, cycleTheme } = useTheme();
+  const [authStatus, setAuthStatus] = useState<
+    AuthStatus | "unavailable" | null
+  >(null);
+  const authEpoch = useRef(0);
+  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [agentsByEndpoint, setAgentsByEndpoint] = useState<
+    Record<string, AgentInfo[]>
+  >({});
+  const [localNode, setLocalNode] = useState<PodiumNodeInfo | null>(null);
+  const [endpoints, setEndpoints] = useState<EndpointPublicView[]>([]);
+  const [endpointAccess, setEndpointAccess] =
+    useState<
+      Pick<EndpointsListResponse, "federationAllowed" | "federationReason">
+    >();
+  const singleHost = endpointAccess?.federationReason === "disabled";
+  const showEndpoints = endpointAccess && !singleHost;
+  const [selectedEndpointFilter, setSelectedEndpointFilter] =
+    useState<string>("all");
+  const [newChatEndpointId, setNewChatEndpointId] = useState<string>("local");
+  const [remoteAgentsError, setRemoteAgentsError] = useState<string | null>(
+    null,
+  );
+  const [endpointsModalOpen, setEndpointsModalOpen] = useState(false);
+  const [peerStreamError, setPeerStreamError] = useState<{
+    sessionId: string;
+    code: string;
+    message: string;
+  } | null>(null);
+  const [streamRetryNonce, setStreamRetryNonce] = useState(0);
+  const [liveRetryNonce, setLiveRetryNonce] = useState(0);
+  const [sessions, setSessions] = useState<UnifiedSession[]>([]);
+  const [pinRevision, reloadPins] = useState(0);
+  const [pendingTargets, setPendingTargets] = useState<PendingTarget[]>([]);
+  const [pendingTarget, setPendingTarget] = useState<PendingTarget>();
+  const streamObserver = useRef<((row: UnifiedSession) => void) | null>(null);
+  const scan = useRef<ReturnType<typeof startSessionScan> | null>(null);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
+    () => readSelectedSessionFromUrl(),
+  );
+  const [newChatView, setNewChatView] = useState<"closed" | "form" | "list">(
+    "closed",
+  );
+  const isCreatingChat = newChatView === "form";
+  // A notification can hold an older select callback while the user edits New Chat.
+  const hasNewChatPrompt = useRef(false);
+  const setHasNewChatPrompt = useCallback((hasPrompt: boolean) => {
+    hasNewChatPrompt.current = hasPrompt;
+  }, []);
+  // A detour changes the navigation epoch but leaves this form and its retry ID alive.
+  const newChatGeneration = useRef(0);
+  useLayoutEffect(() => {
+    if (newChatView === "closed") {
+      newChatGeneration.current++;
+      hasNewChatPrompt.current = false;
+    }
+  }, [newChatView]);
+  const newChatVisible = useRef(isCreatingChat);
+  newChatVisible.current = isCreatingChat;
+  const [selectedSidebarAgent, setSelectedSidebarAgent] = useState<
+    AgentId | "all"
+  >("all");
+  const [workspaces, setWorkspaces] = useState<PodiumWorkspacesResponse | null>(
+    null,
+  );
+  const [workspacesLoading, setWorkspacesLoading] = useState(false);
+  const [agentConfigOptions, setAgentConfigOptions] = useState<
+    Partial<Record<AgentId, SessionConfigOptions>>
+  >({});
+  const [agentConfigLoading, setAgentConfigLoading] = useState<AgentId | null>(
+    null,
+  );
+  const [optimisticUserMessage, setOptimisticUserMessage] =
+    useState<OptimisticUserMessage | null>(null);
+  const [restoredDraft, setRestoredDraft] = useState<RestoredDraftState | null>(
+    null,
+  );
+  const [forkingSessionId, setForkingSessionId] = useState<string | null>(null);
+  const [drafts] = useState(() => new ReplyDrafts());
+  const draftIds = useSyncExternalStore(drafts.subscribe, drafts.markers);
+  const connectionVersion = useRef(0);
+  // Peer status changes can race a successful edit. Only a change of host or access retires it.
+  const endpointScope = useRef(0);
+  const [identityAttempt, refreshIdentity] = useState(0);
+  const [verifiedHosts, verifyHosts] = useState<EndpointsListResponse>();
+  const verifiedPrimary = verifiedHosts?.local.nodeId;
+  const peerKey = JSON.stringify(
+    endpoints.map((e) => [e.id, e.nodeId, e.enabled]).sort(),
+  );
+  const currentPrimary = useRef(localNode?.nodeId);
+  const signOutChannel = useRef<BroadcastChannel | null>(null);
+  useLayoutEffect(() => {
+    if (
+      currentPrimary.current &&
+      localNode &&
+      currentPrimary.current !== localNode.nodeId
+    ) {
+      connectionVersion.current++;
+      endpointScope.current++;
+      pendingForkRef.current = null;
+      readingPositions.current.clear();
+      // Session IDs and sequence numbers can overlap on a replacement host.
+      draftNavEpochRef.current++;
+      createdSessionIdsRef.current.clear();
+      setNewChatView("closed");
+      setRestoredDraft(null);
+      selectedSessionIdRef.current = null;
+      setSelectedSessionId(null);
+      setPendingTarget(undefined);
+      setOptimisticUserMessage(null);
+      setSessionConfigOptions(null);
+      if (verifiedPrimary !== localNode.nodeId) {
+        verifyHosts(undefined);
+        refreshIdentity((n) => n + 1);
+      }
+    }
+    currentPrimary.current = localNode?.nodeId;
+    drafts.reconcile(localNode?.nodeId, endpoints);
+  }, [localNode, endpoints, drafts, verifiedPrimary]);
+  const [events, setEvents] = useState<UnifiedEvent[]>([]);
+  const [transcriptReplay, setTranscriptReplay] = useState<{
+    id: string;
+    complete: boolean;
+  } | null>(null);
+  const [replayEpoch, setReplayEpoch] = useState(0);
+  const readingPositions = useRef(new Map<string, ReadingPosition>());
+  const [pendingInteractions, setPendingInteractions] = useState<
+    PendingInteraction[]
+  >([]);
+  const resolveStreamRequest = useRef<
+    ((request: PendingInteraction) => void) | null
+  >(null);
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const [sessionConfigOptions, setSessionConfigOptions] = useState<{
+    sessionId: string;
+    options: SessionConfigOptions;
+  } | null>(null);
+  const [configOptionsLoading, setConfigOptionsLoading] = useState(false);
+  const [globalConn, setGlobalConn] = useState<ConnectionState>("offline");
+  const [sessionConn, setSessionConn] = useState<ConnectionState>("offline");
+  const [podiumSettings, setPodiumSettings] = useState<PodiumSettings | null>(
+    null,
+  );
+  const [awayToggling, setAwayToggling] = useState(false);
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteModalReturnFocusSelector, setRemoteModalReturnFocusSelector] =
+    useState<string | undefined>(undefined);
+  const [doctorModalOpen, setDoctorModalOpen] = useState(false);
+  const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
+  const [currentPushSub, setCurrentPushSub] =
+    useState<PushSubscriptionPublicView | null>(null);
+  const [pushVapidMismatch, setPushVapidMismatch] = useState(false);
+  const [pushNeedsReSync, setPushNeedsReSync] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<
+    NotificationPermission | "unsupported"
+  >(() => detectNotificationCapabilities().permission);
+  const [fallbackEnabled, setFallbackEnabled] = useState<boolean>(() =>
+    readBrowserFallbackEnabled(),
+  );
+  const [fallbackPrefs, setFallbackPrefs] = useState<NotificationPreferences>(
+    () => readBrowserFallbackPrefs(),
+  );
+  const [bannerDismissed, setBannerDismissed] = useState(() => {
+    try {
+      return window.localStorage.getItem(BANNER_DISMISSED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const highestSeqRef = useRef(0);
+  const initialReplayComplete = useRef(false);
+  const startupProgress = useRef<(() => void) | null>(null);
+  const latestTurnId = useRef<string | undefined>(undefined);
+  const awaitingTurnPrompt = useRef(false);
+  const prevStreamSessionIdRef = useRef<string | null>(null);
+  const envRefreshEpochRef = useRef(0);
+  const sessionTitleVersionRef = useRef<Map<string, number>>(new Map());
+  const sessionConfigVersionRef = useRef<Map<string, number>>(new Map());
+  const inFlightTitleRenamesRef = useRef<Set<string>>(new Set());
+  const inFlightConfigUpdatesRef = useRef<Set<string>>(new Set());
+  const configFetchEpochRef = useRef(0);
+  const draftNavEpochRef = useRef(0);
+  const workspaceFetchEpochRef = useRef(0);
+  const agentConfigCacheRef = useRef<
+    Record<string, { options: SessionConfigOptions; fetchedAt: number }>
+  >({});
+  const agentConfigEpochRef = useRef<Record<string, number>>({});
+  const endpointsRef = useRef<EndpointPublicView[]>(endpoints);
+  endpointsRef.current = endpoints;
+  const newChatEndpointIdRef = useRef<string>(newChatEndpointId);
+  newChatEndpointIdRef.current = newChatEndpointId;
+  const deletedEndpointsRef = useRef<Set<string>>(new Set());
+  const endpointListMutationVersionRef = useRef(0);
+  const remoteAgentsEpochRef = useRef<Record<string, number>>({});
+  const removedSessionReasonsRef = useRef<
+    Map<string, { reason?: string; removedAt: number }>
+  >(new Map());
+  const createdSessionIdsRef = useRef<Set<string>>(new Set());
+  const forkingSessionIdRef = useRef<string | null>(null);
+  const pendingForkRef = useRef<{
+    sourceSessionId: string;
+    navEpoch: number;
+    clientRequestId: string;
+  } | null>(null);
+  const optimisticUserMessageRef = useRef<OptimisticUserMessage | null>(null);
+  optimisticUserMessageRef.current = optimisticUserMessage;
+  const restoredDraftSeqRef = useRef(1);
+  const currentPushSubRef = useRef<PushSubscriptionPublicView | null>(
+    currentPushSub,
+  );
+  currentPushSubRef.current = currentPushSub;
+  const pushVapidMismatchRef = useRef(pushVapidMismatch);
+  pushVapidMismatchRef.current = pushVapidMismatch;
+  const fallbackEnabledRef = useRef(fallbackEnabled);
+  fallbackEnabledRef.current = fallbackEnabled;
+  const fallbackPrefsRef = useRef(fallbackPrefs);
+  fallbackPrefsRef.current = fallbackPrefs;
+  const fallbackNotificationsRef = useRef<Map<string, Notification[]>>(
+    new Map(),
+  );
+  const syncedFallbackPeers = useRef(new Set<string>());
+  const fallbackNotifiedRequestsRef = useRef<Set<string>>(new Set());
+  const fallbackCooldownsRef = useRef<Map<string, number>>(new Map());
+  const lastSettingsRef = useRef<{
+    serverInstanceId: string;
+    version: number;
+  } | null>(null);
+
+  const applyPodiumSettings = useCallback((incoming: PodiumSettings) => {
+    const prev = lastSettingsRef.current;
+    if (
+      prev &&
+      prev.serverInstanceId === incoming.serverInstanceId &&
+      incoming.version < prev.version
+    ) {
+      return;
+    }
+    lastSettingsRef.current = {
+      serverInstanceId: incoming.serverInstanceId,
+      version: incoming.version,
+    };
+    setPodiumSettings(incoming);
+  }, []);
+
+  const authRetry = useRef<number | undefined>(undefined);
+  const checkAuth = useCallback(
+    async function refreshAuth(reconnecting = false) {
+      window.clearTimeout(authRetry.current);
+      const epoch = ++authEpoch.current;
+      try {
+        const status = await fetchAuthStatus();
+        if (authEpoch.current === epoch) {
+          if (!status.authenticated) {
+            pendingForkRef.current = null;
+            readingPositions.current.clear();
+            connectionVersion.current++;
+            drafts.clear();
+            verifyHosts(undefined);
+          }
+          setAuthStatus(status);
+        }
+      } catch (error) {
+        if (authEpoch.current !== epoch) return;
+        // Only a previously verified view reconnects. Preserve its unsent work
+        // through a transport or gateway outage. Auth and key-store errors lock it.
+        if (
+          reconnecting &&
+          (error instanceof TypeError ||
+            (error instanceof ApiError &&
+              (error.status === 502 || error.status === 504)))
+        )
+          return;
+        setAuthStatus("unavailable");
+        authRetry.current = window.setTimeout(refreshAuth, 5000);
+      }
+    },
+    [drafts],
+  );
+
+  useEffect(() => {
+    void checkAuth();
+    return () => {
+      authEpoch.current++;
+      window.clearTimeout(authRetry.current);
+    };
+  }, [checkAuth]);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const channel = new BroadcastChannel("podium:sign-out");
+    signOutChannel.current = channel;
+    channel.onmessage = () => {
+      setAuthStatus(null);
+      drafts.clear();
+      pendingForkRef.current = null;
+      readingPositions.current.clear();
+      connectionVersion.current++;
+      verifyHosts(undefined);
+      refreshIdentity((n) => n + 1);
+      void checkAuth();
+    };
+    return () => {
+      signOutChannel.current = null;
+      channel.close();
+    };
+  }, [checkAuth, drafts]);
+
+  const isAuthorized =
+    authStatus !== "unavailable" && authStatus?.authenticated === true;
+  const signedOut =
+    authStatus !== "unavailable" && authStatus?.authenticated === false;
+  const { updateAvailable, checkForUpdate } = usePodiumUpdate(
+    isAuthorized,
+    doctorModalOpen,
+  );
+
+  const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
+  selectedSessionIdRef.current = selectedSessionId;
+
+  const loadWorkspaces = useCallback(
+    async (endpointId = "local") => {
+      const epoch = ++workspaceFetchEpochRef.current;
+      setWorkspacesLoading(true);
+      setWorkspaces(null);
+      try {
+        const res = await fetchPodiumWorkspaces(
+          endpointId !== "local" ? { endpointId } : undefined,
+        );
+        if (workspaceFetchEpochRef.current === epoch) {
+          setWorkspaces(res);
+        }
+      } catch (err) {
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        }
+      } finally {
+        if (workspaceFetchEpochRef.current === epoch) {
+          setWorkspacesLoading(false);
+        }
+      }
+    },
+    [checkAuth],
+  );
+
+  const loadRemoteAgents = useCallback(
+    async (endpointId: string, refresh = false) => {
+      if (!endpointId || endpointId === "local") {
+        setRemoteAgentsError(null);
+        return;
+      }
+      const nextEpoch = (remoteAgentsEpochRef.current[endpointId] ?? 0) + 1;
+      remoteAgentsEpochRef.current[endpointId] = nextEpoch;
+      setRemoteAgentsError(null);
+      try {
+        const list = await fetchAgents({ endpointId, refresh });
+        if (remoteAgentsEpochRef.current[endpointId] === nextEpoch) {
+          setAgentsByEndpoint((prev) => ({ ...prev, [endpointId]: list }));
+          setRemoteAgentsError(null);
+        }
+      } catch (err) {
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        }
+        if (remoteAgentsEpochRef.current[endpointId] === nextEpoch) {
+          setRemoteAgentsError(
+            err instanceof Error
+              ? err.message
+              : "Failed to load agents from remote endpoint",
+          );
+        }
+        throw err;
+      }
+    },
+    [checkAuth],
+  );
+
+  const clearDisabledEndpointSelections = useCallback((endpointId: string) => {
+    if (!endpointId || endpointId === "local") {
+      return;
+    }
+    syncedFallbackPeers.current.delete(endpointId);
+    setSessions((prev) =>
+      prev.filter((s) => getSessionEndpointId(s) !== endpointId),
+    );
+    setSelectedEndpointFilter((prev) => (prev === endpointId ? "all" : prev));
+    // An open New Chat keeps its text and prompts for a replacement target.
+    setOptimisticUserMessage((prev) =>
+      prev &&
+      (prev.endpointId === endpointId ||
+        getEndpointIdFromSessionId(prev.sessionId) === endpointId)
+        ? null
+        : prev,
+    );
+    if (
+      getEndpointIdFromSessionId(selectedSessionIdRef.current) === endpointId
+    ) {
+      selectedSessionIdRef.current = null;
+      setSelectedSessionId(null);
+      setPeerStreamError(null);
+    }
+  }, []);
+
+  const purgeEndpointState = useCallback(
+    (endpointId: string) => {
+      if (!endpointId || endpointId === "local") {
+        return;
+      }
+      syncedFallbackPeers.current.delete(endpointId);
+      deletedEndpointsRef.current.add(endpointId);
+      drafts.dropWhere((id) => getEndpointIdFromSessionId(id) === endpointId);
+      purgeEndpointDraftStorage(endpointId);
+      for (const id of readingPositions.current.keys()) {
+        if (getEndpointIdFromSessionId(id) === endpointId)
+          readingPositions.current.delete(id);
+      }
+      for (const key of Object.keys(agentConfigCacheRef.current)) {
+        if (key.startsWith(`${endpointId}:`)) {
+          delete agentConfigCacheRef.current[key];
+        }
+      }
+      setAgentsByEndpoint((prev) => {
+        if (!(endpointId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[endpointId];
+        return next;
+      });
+      clearDisabledEndpointSelections(endpointId);
+    },
+    [clearDisabledEndpointSelections, drafts],
+  );
+
+  const handleDeadSelectedSession = useCallback(
+    (sessionId: string, reason?: string) => {
+      drafts.dropWhere((id) => id === sessionId);
+      readingPositions.current.delete(sessionId);
+      removedSessionReasonsRef.current.set(sessionId, {
+        reason,
+        removedAt: Date.now(),
+      });
+      createdSessionIdsRef.current.delete(sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+
+      if (selectedSessionIdRef.current !== sessionId) {
+        return;
+      }
+      selectedSessionIdRef.current = null;
+      setSelectedSessionId(null);
+
+      const pendingOpt = optimisticUserMessageRef.current;
+      if (pendingOpt && pendingOpt.sessionId === sessionId) {
+        const targetEp =
+          pendingOpt.endpointId ?? getEndpointIdFromSessionId(sessionId);
+        setOptimisticUserMessage(null);
+        // Never restore draft onto an endpoint that was deleted or disabled.
+        if (
+          targetEp !== "local" &&
+          !endpointsRef.current.some((ep) => ep.id === targetEp && ep.enabled)
+        ) {
+          return;
+        }
+        draftNavEpochRef.current += 1;
+        setNewChatEndpointId(targetEp);
+        setNewChatView("form");
+        setRestoredDraft({
+          id: restoredDraftSeqRef.current++,
+          endpointId: targetEp,
+          agentId: pendingOpt.agentId,
+          cwd: pendingOpt.cwd,
+          text: pendingOpt.text,
+          config: pendingOpt.config,
+          error: reason || "Session failed to start before writing history",
+        });
+        void loadWorkspaces(targetEp);
+      }
+    },
+    [loadWorkspaces, drafts],
+  );
+
+  const requestAgentConfigOptions = useCallback(
+    (agentId: AgentId, endpointId = "local") => {
+      const cacheKey = `${endpointId}:${agentId}`;
+      const cached = agentConfigCacheRef.current[cacheKey];
+      if (cached && Date.now() - cached.fetchedAt < AGENT_CONFIG_CACHE_TTL_MS) {
+        if (newChatEndpointIdRef.current === endpointId) {
+          setAgentConfigOptions((prev) =>
+            prev[agentId] === cached.options
+              ? prev
+              : { ...prev, [agentId]: cached.options },
+          );
+        }
+        return;
+      }
+      const nextEpoch = (agentConfigEpochRef.current[cacheKey] ?? 0) + 1;
+      agentConfigEpochRef.current[cacheKey] = nextEpoch;
+      if (cached && newChatEndpointIdRef.current === endpointId) {
+        setAgentConfigOptions((prev) => {
+          if (!(agentId in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[agentId];
+          return next;
+        });
+      }
+      if (newChatEndpointIdRef.current === endpointId) {
+        setAgentConfigLoading(agentId);
+      }
+      void fetchAgentConfigOptions(
+        agentId,
+        endpointId !== "local" ? { endpointId } : undefined,
+      )
+        .then((opts) => {
+          if (agentConfigEpochRef.current[cacheKey] !== nextEpoch) {
+            return;
+          }
+          agentConfigCacheRef.current[cacheKey] = {
+            options: opts,
+            fetchedAt: Date.now(),
+          };
+          if (newChatEndpointIdRef.current === endpointId) {
+            setAgentConfigOptions((prev) => ({ ...prev, [agentId]: opts }));
+          }
+        })
+        .catch((err) => {
+          if (isAuthOrOriginError(err)) {
+            void checkAuth();
+          }
+        })
+        .finally(() => {
+          if (
+            agentConfigEpochRef.current[cacheKey] === nextEpoch &&
+            newChatEndpointIdRef.current === endpointId
+          ) {
+            setAgentConfigLoading((prev) => (prev === agentId ? null : prev));
+          }
+        });
+    },
+    [checkAuth],
+  );
+
+  const loadInitialData = useCallback(async () => {
+    const changes = startSessionScan();
+    scan.current = changes;
+    const epoch = ++envRefreshEpochRef.current;
+    const originalEndpoints = new Map(
+      endpointsRef.current.map((ep) => [ep.id, ep]),
+    );
+    setSessionsLoading(true);
+    try {
+      const [agentList, sessionList, settings, endpointsResp] =
+        await Promise.all([
+          fetchAgents(),
+          fetchSessions(50),
+          fetchPodiumSettings().catch(() => null),
+          fetchEndpoints().catch(() => null),
+        ]);
+      if (envRefreshEpochRef.current !== epoch) {
+        return;
+      }
+      setAgents(agentList);
+      if (settings) {
+        applyPodiumSettings(settings);
+      }
+
+      let machines = endpointsRef.current;
+      if (endpointsResp) {
+        setLocalNode(endpointsResp.local);
+        setEndpointAccess(endpointsResp);
+        const reconcile = (live: EndpointPublicView[]) =>
+          mergeEndpointSnapshot(
+            originalEndpoints,
+            live,
+            endpointsResp.endpoints,
+            deletedEndpointsRef.current,
+          );
+        machines = reconcile(machines);
+        setEndpoints(reconcile);
+      }
+      const excluded = excludedEndpoints(machines, deletedEndpointsRef.current);
+      const changedHost =
+        !!currentPrimary.current &&
+        !!endpointsResp &&
+        endpointsResp.local.nodeId !== currentPrimary.current;
+      setSessions((prev) =>
+        mergeSessionSnapshot(prev, sessionList, {
+          selected: changedHost ? null : selectedSessionIdRef.current,
+          created: changedHost ? new Set() : createdSessionIdsRef.current,
+          removed: removedSessionReasonsRef.current,
+          excluded,
+          changes,
+        }),
+      );
+      const currentSelected = selectedSessionIdRef.current;
+      if (
+        currentSelected &&
+        !changedHost &&
+        !excluded.has(getEndpointIdFromSessionId(currentSelected)) &&
+        !sessionList.some((s) => s.id === currentSelected)
+      ) {
+        try {
+          const fetched = await fetchSession(currentSelected);
+          if (envRefreshEpochRef.current !== epoch) {
+            return;
+          }
+          if (
+            selectedSessionIdRef.current === currentSelected &&
+            !excludedEndpoints(
+              endpointsRef.current,
+              deletedEndpointsRef.current,
+            ).has(getEndpointIdFromSessionId(currentSelected)) &&
+            !removedSessionReasonsRef.current.has(fetched.id)
+          ) {
+            setSessions((prev) => {
+              const live = prev.find((s) => s.id === currentSelected);
+              if (
+                fetched.id !== currentSelected ||
+                changes.updated.has(currentSelected)
+              )
+                return prev;
+              return upsertSession(
+                prev,
+                mergeSessionFields(fetched, live, changes),
+              );
+            });
+          }
+        } catch (err) {
+          if (envRefreshEpochRef.current !== epoch) {
+            return;
+          }
+          if (isAuthOrOriginError(err)) {
+            void checkAuth();
+          } else if (
+            err instanceof ApiError &&
+            err.status === 404 &&
+            selectedSessionIdRef.current === currentSelected &&
+            !changes.updated.has(currentSelected)
+          ) {
+            handleDeadSelectedSession(currentSelected);
+          }
+        }
+      }
+    } catch (err) {
+      if (isAuthOrOriginError(err)) {
+        void checkAuth();
+      }
+    } finally {
+      if (scan.current === changes) {
+        scan.current = null;
+        setSessionsLoading(false);
+      }
+    }
+  }, [checkAuth, applyPodiumSettings, handleDeadSelectedSession]);
+
+  // A suspended tab can miss a terminal event without EventSource reporting an error.
+  // Recreate both subscriptions, keeping the transcript cursor and draft receipts.
+  const refreshLiveSession = useCallback(() => {
+    connectionVersion.current++;
+    verifyHosts(undefined);
+    setGlobalConn("reconnecting");
+    setLiveRetryNonce((n) => n + 1);
+  }, []);
+
+  // Initial fetch + global SSE stream for session list updates.
+  useEffect(() => {
+    if (!isAuthorized) {
+      envRefreshEpochRef.current++;
+      setEndpointAccess(undefined);
+      setLiveRetryNonce(0);
+      setNewChatView("closed");
+      setRestoredDraft(null);
+      verifyHosts(undefined);
+      setGlobalConn("offline");
+      lastSettingsRef.current = null;
+      setPodiumSettings(null);
+      return;
+    }
+
+    // On deliberate recovery, subscribe before scanning to avoid missing local deltas.
+    if (liveRetryNonce === 0) void loadInitialData();
+
+    let closed = false;
+    let source: EventSource | null = null;
+    let reconnectTimer: number | undefined;
+    let hasConnectedOnce = false;
+
+    const connect = () => {
+      if (closed) {
+        return;
+      }
+      source = new EventSource(getGlobalEventsUrl(), {
+        withCredentials: true,
+      });
+
+      source.onopen = () => {
+        if (!closed) {
+          connectionVersion.current++;
+          verifyHosts(undefined);
+          refreshIdentity((n) => n + 1);
+          setGlobalConn("connected");
+          reloadPins((n) => n + 1);
+          if (hasConnectedOnce || liveRetryNonce > 0) void loadInitialData();
+          void checkForUpdate();
+          hasConnectedOnce = true;
+        }
+      };
+
+      const handleDelta = (raw: MessageEvent) => {
+        try {
+          const delta = JSON.parse(raw.data) as SessionDelta;
+          if (delta.type === "session_upsert" && delta.session) {
+            const incoming = delta.session;
+            const epId = getSessionEndpointId(incoming);
+            if (epId !== "local" && deletedEndpointsRef.current.has(epId)) {
+              return;
+            }
+            scan.current?.updated.add(incoming.id);
+            streamObserver.current?.(incoming);
+            removedSessionReasonsRef.current.delete(incoming.id);
+            const prevSession = sessionsRef.current.find(
+              (s) => s.id === incoming.id,
+            );
+            if (!prevSession || prevSession.title !== incoming.title) {
+              sessionTitleVersionRef.current.set(
+                incoming.id,
+                (sessionTitleVersionRef.current.get(incoming.id) ?? 0) + 1,
+              );
+            }
+            if (
+              !prevSession ||
+              prevSession.config?.model !== incoming.config?.model ||
+              prevSession.config?.effort !== incoming.config?.effort ||
+              prevSession.config?.permissionMode !==
+                incoming.config?.permissionMode
+            ) {
+              sessionConfigVersionRef.current.set(
+                incoming.id,
+                (sessionConfigVersionRef.current.get(incoming.id) ?? 0) + 1,
+              );
+            }
+            setSessions((prev) => upsertSession(prev, incoming));
+            maybeShowForegroundFallbackAlertRef.current(prevSession, incoming);
+          } else if (delta.type === "session_removed") {
+            sessionTitleVersionRef.current.set(
+              delta.sessionId,
+              (sessionTitleVersionRef.current.get(delta.sessionId) ?? 0) + 1,
+            );
+            sessionConfigVersionRef.current.set(
+              delta.sessionId,
+              (sessionConfigVersionRef.current.get(delta.sessionId) ?? 0) + 1,
+            );
+            if (delta.reason) {
+              const prevRemoved = sessionsRef.current.find(
+                (s) => s.id === delta.sessionId,
+              );
+              maybeShowForegroundFallbackRemovedErrorRef.current(
+                delta.sessionId,
+                prevRemoved,
+              );
+            }
+            handleDeadSelectedSession(delta.sessionId, delta.reason);
+          }
+        } catch {
+          // Ignore malformed SSE payload.
+        }
+      };
+
+      const handlePodiumState = (raw: MessageEvent) => {
+        try {
+          const nextSettings = JSON.parse(raw.data) as PodiumSettings;
+          applyPodiumSettings(nextSettings);
+        } catch {
+          // Ignore malformed podium_state payload.
+        }
+      };
+
+      const handleEndpointStatus = (raw: MessageEvent) => {
+        try {
+          const ev = JSON.parse(raw.data) as EndpointStatusEvent;
+          if (ev.endpointId === "*" && ev.status === "federation_unavailable") {
+            setEndpointAccess({
+              federationAllowed: false,
+              federationReason: "admin_key_required",
+            });
+            return;
+          }
+          if (deletedEndpointsRef.current.has(ev.endpointId)) {
+            return;
+          }
+          const known = endpointsRef.current.some(
+            (ep) => ep.id === ev.endpointId,
+          );
+          if (!known) {
+            // Endpoint was added or replaced in another tab — fetch and merge
+            // ONLY the missing endpoint so concurrent status updates for other
+            // endpoints are never rolled back.
+            const hydrateEpoch = envRefreshEpochRef.current;
+            const targetId = ev.endpointId;
+            void fetchEndpoints()
+              .then((resp) => {
+                if (
+                  closed ||
+                  envRefreshEpochRef.current !== hydrateEpoch ||
+                  deletedEndpointsRef.current.has(targetId)
+                ) {
+                  return;
+                }
+                const missing = resp.endpoints.find((ep) => ep.id === targetId);
+                if (!missing) {
+                  return;
+                }
+                endpointListMutationVersionRef.current += 1;
+                setLocalNode(resp.local);
+                setEndpointAccess(resp);
+                setEndpoints((prev) =>
+                  prev.some((ep) => ep.id === targetId)
+                    ? prev
+                    : [...prev, missing],
+                );
+              })
+              .catch(() => undefined);
+            return;
+          }
+          endpointListMutationVersionRef.current += 1;
+          setEndpoints((prev) =>
+            prev.map((ep) =>
+              ep.id === ev.endpointId
+                ? {
+                    ...ep,
+                    enabled: ev.status !== "disabled",
+                    ...(ev.privateTunnel !== undefined
+                      ? { privateTunnel: ev.privateTunnel }
+                      : {}),
+                    status: ev.status,
+                    lastError: ev.lastError,
+                    lastErrorCode: ev.lastErrorCode,
+                    ...(ev.latencyMs !== undefined
+                      ? { latencyMs: ev.latencyMs }
+                      : {}),
+                    ...(ev.node?.hostname
+                      ? { hostname: ev.node.hostname }
+                      : {}),
+                    ...(ev.node?.version ? { version: ev.node.version } : {}),
+                    ...(ev.node?.platform
+                      ? { platform: ev.node.platform }
+                      : {}),
+                    ...(ev.node?.pathSeparator
+                      ? { pathSeparator: ev.node.pathSeparator }
+                      : {}),
+                    ...(ev.node?.nodeId ? { nodeId: ev.node.nodeId } : {}),
+                  }
+                : ep,
+            ),
+          );
+          if (ev.status === "disabled") {
+            clearDisabledEndpointSelections(ev.endpointId);
+          }
+        } catch {
+          // Ignore malformed endpoint_status payload.
+        }
+      };
+
+      const handleEndpointSessionsSync = (raw: MessageEvent) => {
+        try {
+          const ev = JSON.parse(raw.data) as EndpointSessionsSyncEvent;
+          const excluded = excludedEndpoints(
+            endpointsRef.current,
+            deletedEndpointsRef.current,
+          );
+          if (excluded.has(ev.endpointId)) return;
+          // Only a current peer snapshot establishes a baseline. A cached offline replay cannot.
+          const reconnect = syncedFallbackPeers.current.has(ev.endpointId);
+          if (!ev.stale) syncedFallbackPeers.current.add(ev.endpointId);
+          if (!ev.stale && (reconnect || ev.liveRequestKeys?.length)) {
+            const live = reconnect ? "reconnect" : new Set(ev.liveRequestKeys);
+            const previous = new Map(sessionsRef.current.map((s) => [s.id, s]));
+            for (const row of ev.sessions) {
+              maybeShowForegroundFallbackAlertRef.current(
+                previous.get(row.id),
+                row,
+                live,
+              );
+            }
+          }
+          if (scan.current) {
+            scan.current.synced.add(ev.endpointId);
+            // A peer may confirm the selected session while its detail lookup is still in flight.
+            for (const row of ev.sessions) scan.current.updated.add(row.id);
+          }
+          const keepTitles = new Set(inFlightTitleRenamesRef.current);
+          const keepConfigs = new Set(inFlightConfigUpdatesRef.current);
+          setSessions((prev) =>
+            mergeSessionSnapshot(prev, ev.sessions, {
+              endpointId: ev.endpointId,
+              selected: selectedSessionIdRef.current,
+              created: createdSessionIdsRef.current,
+              removed: removedSessionReasonsRef.current,
+              excluded,
+              titles: keepTitles,
+              configs: keepConfigs,
+            }),
+          );
+        } catch {
+          // Ignore malformed endpoint_sessions_sync payload.
+        }
+      };
+
+      const handleEndpointRemoved = (raw: MessageEvent) => {
+        try {
+          const ev = JSON.parse(raw.data) as EndpointRemovedEvent;
+          endpointListMutationVersionRef.current += 1;
+          setEndpoints((prev) => prev.filter((ep) => ep.id !== ev.endpointId));
+          purgeEndpointState(ev.endpointId);
+        } catch {
+          // Ignore malformed endpoint_removed payload.
+        }
+      };
+
+      source.addEventListener("pins_changed", () => {
+        if (!closed) reloadPins((n) => n + 1);
+      });
+      source.addEventListener("session_upsert", handleDelta as EventListener);
+      source.addEventListener("session_removed", handleDelta as EventListener);
+      source.addEventListener(
+        "podium_state",
+        handlePodiumState as EventListener,
+      );
+      source.addEventListener(
+        "endpoint_status",
+        handleEndpointStatus as EventListener,
+      );
+      source.addEventListener(
+        "endpoint_sessions_sync",
+        handleEndpointSessionsSync as EventListener,
+      );
+      source.addEventListener(
+        "endpoint_removed",
+        handleEndpointRemoved as EventListener,
+      );
+
+      source.onerror = () => {
+        if (closed) {
+          return;
+        }
+        // Do not release drafts to a new connection until its own node is known.
+        envRefreshEpochRef.current++;
+        verifyHosts(undefined);
+        connectionVersion.current++;
+        hasConnectedOnce = true;
+        setGlobalConn("reconnecting");
+        // Reset settings version cursor before reconnect so a replacement
+        // server instance with a lower version is never discarded.
+        lastSettingsRef.current = null;
+        source?.close();
+        source = null;
+        reconnectTimer = window.setTimeout(() => {
+          void checkAuth(true);
+          connect();
+        }, 2500);
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+      }
+      source?.close();
+    };
+  }, [
+    isAuthorized,
+    liveRetryNonce,
+    loadInitialData,
+    checkForUpdate,
+    checkAuth,
+    applyPodiumSettings,
+    handleDeadSelectedSession,
+    purgeEndpointState,
+    clearDisabledEndpointSelections,
+  ]);
+
+  // Only this stream's own identity probe may unlock a reply. Manual list
+  // refreshes can complete while the browser is still between connections.
+  useEffect(() => {
+    if (!isAuthorized || globalConn !== "connected") return;
+    const version = connectionVersion.current;
+    const ctrl = new AbortController();
+    let retry: number | undefined;
+    const valid = () =>
+      !ctrl.signal.aborted && version === connectionVersion.current;
+    const probe = async () => {
+      try {
+        const hosts = await fetchEndpoints(ctrl.signal);
+        if (valid()) {
+          setLocalNode(hosts.local);
+          setEndpointAccess(hosts);
+          verifyHosts(hosts);
+        }
+      } catch (err) {
+        if (!valid()) return;
+        if (isAuthOrOriginError(err)) void checkAuth();
+        retry = window.setTimeout(probe, 3000);
+      }
+    };
+    void probe();
+    return () => {
+      ctrl.abort();
+      window.clearTimeout(retry);
+    };
+  }, [isAuthorized, globalConn, identityAttempt, peerKey, checkAuth]);
+
+  const sessionsRef = useRef<UnifiedSession[]>(sessions);
+  sessionsRef.current = sessions;
+  // A positive sync can replace the same ID while a detail request is pending.
+  const readSessionRow = useCallback(
+    (id: string) => sessionsRef.current.find((row) => row.id === id),
+    [],
+  );
+
+  // Hydrate deep-linked sessions that fall outside the initial top-50 sidebar list.
+  useEffect(() => {
+    if (!isAuthorized || !selectedSessionId) {
+      return;
+    }
+    if (sessionsRef.current.some((s) => s.id === selectedSessionId)) {
+      return;
+    }
+    const controller = new AbortController();
+    void fetchSession(selectedSessionId, false, controller.signal)
+      .then((session) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        if (removedSessionReasonsRef.current.has(session.id)) return;
+        setSessions((prev) =>
+          prev.some((s) => s.id === session.id)
+            ? prev
+            : upsertSession(prev, session),
+        );
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        } else if (
+          err instanceof ApiError &&
+          err.status === 404 &&
+          selectedSessionIdRef.current === selectedSessionId &&
+          !sessionsRef.current.some((row) => row.id === selectedSessionId) &&
+          !scan.current?.updated.has(selectedSessionId)
+        ) {
+          handleDeadSelectedSession(selectedSessionId);
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    liveRetryNonce,
+    checkAuth,
+    handleDeadSelectedSession,
+  ]);
+
+  const selectedSessionEndpointId =
+    getEndpointIdFromSessionId(selectedSessionId);
+  const selectedPeer = endpoints.find(
+    (ep) => ep.id === selectedSessionEndpointId,
+  );
+  const ownerReady =
+    !!verifiedPrimary &&
+    verifiedPrimary === localNode?.nodeId &&
+    (selectedSessionEndpointId === "local" ||
+      (!!selectedPeer?.enabled &&
+        !!selectedPeer.nodeId &&
+        selectedPeer.status === "connected" &&
+        !!verifiedHosts?.endpoints.some(
+          (ep) =>
+            ep.id === selectedPeer.id &&
+            ep.enabled &&
+            ep.nodeId === selectedPeer.nodeId,
+        )));
+  // After sign-out or opt-out, wait for fresh discovery before showing any peer controls.
+  useLayoutEffect(() => {
+    if (!singleHost && !signedOut) return;
+    endpointScope.current++;
+    endpointListMutationVersionRef.current++;
+    remoteAgentsEpochRef.current = {};
+    setEndpointsModalOpen(false);
+    setEndpoints([]);
+    setAgentsByEndpoint({});
+    setSessions((rows) =>
+      rows.filter((row) => getSessionEndpointId(row) === "local"),
+    );
+    setSelectedEndpointFilter("all");
+  }, [singleHost, signedOut]);
+  useLayoutEffect(() => {
+    if (singleHost || (selectedPeer && !selectedPeer.enabled))
+      clearDisabledEndpointSelections(selectedSessionEndpointId);
+  }, [
+    singleHost,
+    selectedSessionEndpointId,
+    selectedPeer,
+    clearDisabledEndpointSelections,
+  ]);
+  const selectedEndpointDegraded = isEndpointStatusDegraded(
+    selectedPeer?.status,
+  );
+  const handleControlError = useCallback(
+    (err: unknown) => {
+      if (isAuthOrOriginError(err)) {
+        void checkAuth();
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        void loadInitialData();
+      }
+    },
+    [checkAuth, loadInitialData],
+  );
+
+  const handleSessionError = useCallback(
+    (sessionId: string, error: unknown) => {
+      if (sessionId !== selectedSessionIdRef.current) return;
+      if (error instanceof ApiError && error.status === 404)
+        handleDeadSelectedSession(sessionId, error.message);
+      else handleControlError(error);
+    },
+    [handleControlError, handleDeadSelectedSession],
+  );
+  const selectedRow = sessions.find((s) => s.id === selectedSessionId) ?? null;
+  const {
+    session: selectedSession,
+    ready: replyReady,
+    refresh: refreshReply,
+    retry: retryReply,
+  } = useExternalReply(selectedRow, {
+    enabled:
+      isAuthorized &&
+      ownerReady &&
+      globalConn === "connected" &&
+      !selectedEndpointDegraded,
+    connection: identityAttempt,
+    primary: verifiedPrimary,
+    peer: selectedPeer?.nodeId,
+    onError: handleSessionError,
+    readSessionRow,
+  });
+  const selectedEndpointDegradedRef = useRef(selectedEndpointDegraded);
+  selectedEndpointDegradedRef.current = selectedEndpointDegraded;
+
+  // Per-session SSE stream with automatic reconnect from highest received seq.
+  useEffect(() => {
+    if (!isAuthorized || !selectedSessionId) {
+      prevStreamSessionIdRef.current = null;
+      if (!isAuthorized) {
+        readingPositions.current.clear();
+        setPendingTarget(undefined);
+        setPendingTargets([]);
+      }
+      setTranscriptReplay(null);
+      setEvents([]);
+      setPendingInteractions([]);
+      setPeerStreamError(null);
+      highestSeqRef.current = 0;
+      setSessionConn("offline");
+      return;
+    }
+
+    const sessionChanged = prevStreamSessionIdRef.current !== selectedSessionId;
+    if (selectedEndpointDegraded) {
+      if (sessionChanged) {
+        setTranscriptReplay({ id: selectedSessionId, complete: false });
+        prevStreamSessionIdRef.current = selectedSessionId;
+        setEvents([]);
+        setPendingInteractions([]);
+        highestSeqRef.current = 0;
+      }
+      setSessionConn("offline");
+      setEventsLoading(false);
+      return;
+    }
+
+    let closed = false;
+    let source: EventSource | null = null;
+    let reconnectTimer: number | undefined;
+    let dropRetryAttempt = 0;
+    let errorRetryAttempt = 0;
+    const isRemote = selectedSessionId.startsWith("ep:");
+
+    if (sessionChanged) {
+      prevStreamSessionIdRef.current = selectedSessionId;
+      setEvents([]);
+      const initialSnapshot = sessionsRef.current.find(
+        (s) => s.id === selectedSessionId,
+      );
+      setPendingInteractions(initialSnapshot?.pendingInteractions ?? []);
+      highestSeqRef.current = 0;
+      setEventsLoading(true);
+    }
+    setPeerStreamError(null);
+    setSessionConn("reconnecting");
+
+    // Opening history arrives as individual SSE frames. Render it together so
+    // incomplete steps don't repeatedly expand, collapse and move the viewport.
+    let batch: UnifiedEvent[] = [];
+    let batchTimer: number | undefined;
+    const flush = () => {
+      window.clearTimeout(batchTimer);
+      if (!batch.length) return;
+      const incoming = batch;
+      batch = [];
+      setEvents((prev) => prev.concat(incoming));
+      setEventsLoading(false);
+    };
+
+    const openStream = (afterSeq: number) => {
+      if (closed) {
+        return;
+      }
+      if (!afterSeq) {
+        initialReplayComplete.current = false;
+        latestTurnId.current = undefined;
+        awaitingTurnPrompt.current = false;
+      }
+      setTranscriptReplay({ id: selectedSessionId, complete: false });
+      let replayComplete = false;
+      const replayedCards = new Map<string, PendingInteraction>();
+      let terminalPeerError = false;
+      let handledPeerError = false;
+      const updateProgress = (changes: Partial<SessionProgress>) => {
+        const progress = scan.current?.progress;
+        progress?.set(selectedSessionId, {
+          ...progress.get(selectedSessionId),
+          ...changes,
+        });
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === selectedSessionId ? applyProgress(s, changes) : s,
+          ),
+        );
+      };
+      const syncCards = () => {
+        const pendingInteractions = [...replayedCards.values()];
+        setPendingInteractions(pendingInteractions);
+        updateProgress({ pendingInteractions });
+      };
+      // HTTP can confirm resolution before the stream publishes its next snapshot.
+      resolveStreamRequest.current = (request) => {
+        if (closed || replayedCards.get(request.requestId) !== request) return;
+        replayedCards.delete(request.requestId);
+        syncCards();
+      };
+      const position = readingPositions.current.get(selectedSessionId);
+      source = new EventSource(
+        getSessionEventsStreamUrl(
+          selectedSessionId,
+          afterSeq,
+          position?.seq,
+          position?.key,
+        ),
+        { withCredentials: true },
+      );
+
+      source.onopen = () => {
+        if (!closed) {
+          streamOpenEpochRef.current += 1;
+          if (!isRemote) {
+            dropRetryAttempt = 0;
+            errorRetryAttempt = 0;
+          }
+          setPeerStreamError(null);
+          setSessionConn("connected");
+        }
+      };
+
+      source.addEventListener("peer_error", (raw: MessageEvent) => {
+        if (closed) {
+          return;
+        }
+        try {
+          const payload = JSON.parse(raw.data) as PeerStreamErrorEvent;
+          handledPeerError = true;
+          flush();
+          source?.close();
+          source = null;
+
+          if (
+            payload.code === "session_not_found" ||
+            payload.code === "endpoint_not_found"
+          ) {
+            terminalPeerError = true;
+            setSessionConn("offline");
+            handleDeadSelectedSession(selectedSessionId, payload.message);
+            return;
+          }
+
+          if (payload.code === "stream_dropped") {
+            if (selectedEndpointDegradedRef.current) {
+              setSessionConn("offline");
+              setPeerStreamError({
+                sessionId: selectedSessionId,
+                code: payload.code,
+                message: payload.message,
+              });
+              return;
+            }
+            const delay = Math.min(
+              15_000,
+              2_000 * Math.pow(2, dropRetryAttempt++),
+            );
+            setPeerStreamError(null);
+            setSessionConn("reconnecting");
+            reconnectTimer = window.setTimeout(() => {
+              openStream(highestSeqRef.current);
+            }, delay);
+            return;
+          }
+
+          // Endpoint-degraded / too_many_streams: pause reconnect spin until
+          // endpoint returns to `connected` or user clicks Retry.
+          terminalPeerError = true;
+          setSessionConn("offline");
+          setEventsLoading(false);
+          setPeerStreamError({
+            sessionId: selectedSessionId,
+            code: payload.code,
+            message: payload.message,
+          });
+        } catch {
+          // Ignore malformed peer_error payload.
+        }
+      });
+
+      source.addEventListener("replay_complete", () => {
+        if (!closed) {
+          flush();
+          replayComplete = true;
+          initialReplayComplete.current = true;
+          // Replace even the first snapshot. Cards can resolve before subscribe.
+          syncCards();
+          setEventsLoading(false);
+          setTranscriptReplay({ id: selectedSessionId, complete: true });
+          dropRetryAttempt = 0;
+          errorRetryAttempt = 0;
+        }
+      });
+
+      source.addEventListener("event", (raw: MessageEvent) => {
+        if (closed) {
+          return;
+        }
+        try {
+          const ev = JSON.parse(raw.data) as UnifiedEvent;
+          if (ev.seq <= highestSeqRef.current) {
+            return;
+          }
+          highestSeqRef.current = ev.seq;
+          startupProgress.current?.();
+          if (initialReplayComplete.current) {
+            setEvents((prev) => [...prev, ev]);
+          } else {
+            batch.push(ev);
+            // A slow peer must still make visible progress before replay_complete.
+            if (batch.length === 1) batchTimer = window.setTimeout(flush, 1500);
+          }
+          // Keep delayed events in history, but don't let a previous turn's
+          // completion settle the current work log or create an unread result.
+          if (ev.type === "turn_status" && ev.status === "running") {
+            latestTurnId.current = ev.turnId;
+            awaitingTurnPrompt.current = true;
+          } else if (ev.type === "user_message") {
+            if (
+              optimisticUserMessageRef.current?.sessionId === selectedSessionId
+            ) {
+              // A removal may arrive before React paints the recorded prompt.
+              optimisticUserMessageRef.current = null;
+              setOptimisticUserMessage(null);
+              flush();
+            }
+            if (ev.turnId || !awaitingTurnPrompt.current)
+              latestTurnId.current = ev.turnId;
+            awaitingTurnPrompt.current = false;
+          } else if (ev.type === "tool_call" && !latestTurnId.current) {
+            latestTurnId.current = ev.turnId;
+          }
+          // A positive cursor can resume a partial first replay, still containing old turns.
+          if (ev.type === "turn_status" && initialReplayComplete.current) {
+            if (
+              ev.turnId &&
+              latestTurnId.current &&
+              ev.turnId !== latestTurnId.current
+            )
+              return;
+            const row = sessionsRef.current.find(
+              (s) => s.id === selectedSessionId,
+            );
+            if (row?.controlMode !== "discovered") return;
+            streamObserver.current?.({
+              ...row,
+              status: ev.status,
+              pendingInteractions: [...replayedCards.values()],
+            });
+            // Legacy peers emit turn IDs in transcripts but cannot check
+            // expectedTurnId on dispatch. Only owner rows can enable Steer.
+            updateProgress({
+              status: ev.status,
+              ...(ev.status !== "running" || ev.turnId !== row.activeTurnId
+                ? { activeTurnId: undefined }
+                : {}),
+            });
+          }
+        } catch {
+          // Ignore malformed event.
+        }
+      });
+
+      source.addEventListener("interaction_request", (raw: MessageEvent) => {
+        if (closed) {
+          return;
+        }
+        try {
+          const interaction = JSON.parse(raw.data) as PendingInteraction;
+          replayedCards.set(interaction.requestId, interaction);
+          if (replayComplete) syncCards();
+        } catch {
+          // Ignore malformed interaction payload.
+        }
+      });
+
+      source.addEventListener("interaction_resolved", (raw: MessageEvent) => {
+        if (closed) {
+          return;
+        }
+        try {
+          const resolution = JSON.parse(raw.data) as InteractionResolution;
+          replayedCards.delete(resolution.requestId);
+          if (replayComplete) syncCards();
+        } catch {
+          // Ignore malformed interaction resolution payload.
+        }
+      });
+
+      source.addEventListener("reset", () => {
+        if (closed) {
+          return;
+        }
+        // A reset starts a new sequence space. Subscribe again from the latest
+        // window instead of merging a full JSON snapshot with the retired stream.
+        closed = true;
+        window.clearTimeout(batchTimer);
+        batch = [];
+        source?.close();
+        drafts.resetPreview(selectedSessionId);
+        if (highestSeqRef.current > 0) startupProgress.current?.();
+        highestSeqRef.current = 0;
+        setTranscriptReplay({ id: selectedSessionId, complete: false });
+        setReplayEpoch((n) => n + 1);
+        setEvents([]);
+        setPendingInteractions([]);
+        setEventsLoading(true);
+        setStreamRetryNonce((n) => n + 1);
+      });
+
+      source.onerror = () => {
+        if (closed || terminalPeerError || handledPeerError) {
+          return;
+        }
+        flush();
+        if (selectedEndpointDegradedRef.current) {
+          setSessionConn("offline");
+          setEventsLoading(false);
+          source?.close();
+          source = null;
+          return;
+        }
+        source?.close();
+        source = null;
+
+        const scheduleRetry = () => {
+          if (
+            closed ||
+            terminalPeerError ||
+            selectedEndpointDegradedRef.current
+          ) {
+            return;
+          }
+          const delay = isRemote
+            ? Math.min(15_000, 2_000 * Math.pow(2, errorRetryAttempt++))
+            : 2_000;
+          setSessionConn("reconnecting");
+          reconnectTimer = window.setTimeout(() => {
+            openStream(highestSeqRef.current);
+          }, delay);
+        };
+
+        if (!isRemote) {
+          scheduleRetry();
+          return;
+        }
+
+        // Probe once via JSON GET to classify non-200 SSE rejections (404/403/502/503)
+        // that EventSource masks behind a generic onerror callback.
+        const startRow = readSessionRow(selectedSessionId);
+        void fetchSession(selectedSessionId)
+          .then(() => {
+            scheduleRetry();
+          })
+          .catch((err) => {
+            if (closed) {
+              return;
+            }
+            if (isAuthOrOriginError(err)) {
+              void checkAuth();
+              return;
+            }
+            if (err instanceof ApiError && err.status === 404) {
+              if (startRow !== readSessionRow(selectedSessionId))
+                return scheduleRetry();
+              terminalPeerError = true;
+              setSessionConn("offline");
+              setEventsLoading(false);
+              handleDeadSelectedSession(selectedSessionId, err.message);
+              return;
+            }
+            if (
+              err instanceof ApiError &&
+              (err.status === 403 || err.status === 502 || err.status === 503)
+            ) {
+              terminalPeerError = true;
+              setSessionConn("offline");
+              setEventsLoading(false);
+              setPeerStreamError({
+                sessionId: selectedSessionId,
+                code: err.code ?? "endpoint_unreachable",
+                message: err.message,
+              });
+              return;
+            }
+            scheduleRetry();
+          });
+      };
+    };
+
+    openStream(highestSeqRef.current);
+
+    return () => {
+      // A same-session retry resumes after the last accepted sequence.
+      resolveStreamRequest.current = null;
+      if (!closed && selectedSessionIdRef.current === selectedSessionId)
+        flush();
+      else window.clearTimeout(batchTimer);
+      closed = true;
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+      }
+      source?.close();
+    };
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    selectedEndpointDegraded,
+    liveRetryNonce,
+    streamRetryNonce,
+    readSessionRow,
+    drafts,
+    checkAuth,
+    handleDeadSelectedSession,
+  ]);
+
+  const handleSelectNewChatEndpoint = useCallback(
+    (endpointId: string) => {
+      setNewChatEndpointId(endpointId);
+      setAgentConfigOptions({});
+      setAgentConfigLoading(null);
+      setRemoteAgentsError(null);
+      void loadWorkspaces(endpointId);
+      if (endpointId !== "local") {
+        void loadRemoteAgents(endpointId).catch(() => undefined);
+      }
+    },
+    [loadWorkspaces, loadRemoteAgents],
+  );
+
+  const handleStartNewChat = useCallback(() => {
+    setPendingTarget(undefined);
+    // Keep the original form and request ID through a detour into another session.
+    if (newChatView !== "closed") {
+      if (selectedSessionIdRef.current) {
+        draftNavEpochRef.current++;
+        pendingForkRef.current = null;
+        selectedSessionIdRef.current = null;
+        setSelectedSessionId(null);
+        setSessionConfigOptions(null);
+        setOptimisticUserMessage(null);
+      }
+      setNewChatView("form");
+      window.requestAnimationFrame(() => {
+        document
+          .querySelector<HTMLTextAreaElement>("[data-draft-prompt]")
+          ?.focus();
+      });
+      return;
+    }
+    const defaultTarget =
+      selectedEndpointFilter !== "all" &&
+      selectedEndpointFilter !== "local" &&
+      endpointsRef.current.some(
+        (ep) => ep.id === selectedEndpointFilter && ep.enabled,
+      )
+        ? selectedEndpointFilter
+        : "local";
+    draftNavEpochRef.current += 1;
+    pendingForkRef.current = null;
+    selectedSessionIdRef.current = null;
+    setSelectedSessionId(null);
+    setSessionConfigOptions(null);
+    setOptimisticUserMessage(null);
+    setRestoredDraft(null);
+    setNewChatEndpointId(defaultTarget);
+    setAgentConfigOptions({});
+    setRemoteAgentsError(null);
+    setNewChatView("form");
+    void loadWorkspaces(defaultTarget);
+    if (defaultTarget !== "local") {
+      void loadRemoteAgents(defaultTarget).catch(() => undefined);
+    }
+  }, [newChatView, selectedEndpointFilter, loadWorkspaces, loadRemoteAgents]);
+
+  // Optional `Alt + N` shortcut when no modal is open and focus is outside text inputs.
+  useEffect(() => {
+    if (!isAuthorized) {
+      return;
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        !e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        e.key.toLowerCase() !== "n"
+      ) {
+        return;
+      }
+      if (
+        doctorModalOpen ||
+        remoteModalOpen ||
+        endpointsModalOpen ||
+        notificationsModalOpen ||
+        document.querySelector(
+          'dialog[open], [role="dialog"][aria-modal="true"]',
+        ) !== null
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleStartNewChat();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    isAuthorized,
+    doctorModalOpen,
+    remoteModalOpen,
+    endpointsModalOpen,
+    notificationsModalOpen,
+    handleStartNewChat,
+  ]);
+
+  const dismissSessionOsNotifications = useCallback(
+    (sessionId: string | null) => {
+      const mapKey = sessionId ?? "__generic__";
+      const active = fallbackNotificationsRef.current.get(mapKey);
+      if (active) {
+        for (const n of active) {
+          try {
+            n.close();
+          } catch {
+            // Ignore close errors.
+          }
+        }
+        fallbackNotificationsRef.current.delete(mapKey);
+      }
+      void getExistingPodiumSwRegistration().then(async (reg) => {
+        if (!reg || typeof reg.getNotifications !== "function") {
+          return;
+        }
+        try {
+          const list = await reg.getNotifications();
+          for (const n of list) {
+            const data = n.data as { sessionId?: string | null } | undefined;
+            if (sessionId === null) {
+              if (data?.sessionId === null || data?.sessionId === undefined) {
+                n.close();
+              }
+            } else if (data?.sessionId === sessionId) {
+              n.close();
+            }
+          }
+        } catch {
+          // Ignore browser notification query failures.
+        }
+      });
+    },
+    [],
+  );
+
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      setPendingTarget(undefined);
+      draftNavEpochRef.current += 1;
+      pendingForkRef.current = null;
+      setNewChatView(hasNewChatPrompt.current ? "list" : "closed");
+      if (!hasNewChatPrompt.current) setRestoredDraft(null);
+      if (sessionId !== selectedSessionIdRef.current) {
+        setSessionConfigOptions(null);
+        setOptimisticUserMessage((prev) =>
+          prev && prev.sessionId === sessionId ? prev : null,
+        );
+      }
+      selectedSessionIdRef.current = sessionId;
+      setSelectedSessionId(sessionId);
+      dismissSessionOsNotifications(sessionId);
+    },
+    [dismissSessionOsNotifications],
+  );
+
+  const goToPending = () => {
+    const target = nextPending(
+      pendingTargets,
+      selectedSessionId,
+      pendingTarget,
+    );
+    if (!target) return;
+    handleSelectSession(target.sessionId);
+    setPendingTarget({ ...target });
+  };
+
+  const showSessionList = useCallback(() => {
+    setPendingTarget(undefined);
+    if (newChatView === "list" && !selectedSessionIdRef.current) return;
+    if (newChatView === "form") {
+      setNewChatView("list");
+      window.requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>("[data-new-chat-trigger]")?.focus();
+      });
+      return;
+    }
+    draftNavEpochRef.current += 1;
+    pendingForkRef.current = null;
+    if (newChatView === "closed") setRestoredDraft(null);
+    setSessionConfigOptions(null);
+    setOptimisticUserMessage(null);
+    selectedSessionIdRef.current = null;
+    setSelectedSessionId(null);
+  }, [newChatView]);
+
+  const previewOwner =
+    selectedSessionEndpointId === "local" ? localNode : selectedPeer;
+  // Preserve a loaded document across transport outages only while its owner is still trusted.
+  const keepPreview =
+    selectedSessionEndpointId === "local" ||
+    (selectedPeer?.enabled &&
+      (selectedPeer.status === "connected" ||
+        selectedPeer.status === "connecting" ||
+        selectedPeer.status === "unreachable"));
+  const preview = useResourcePreview(
+    isAuthorized &&
+      keepPreview &&
+      localNode?.nodeId &&
+      selectedSession &&
+      previewOwner?.nodeId
+      ? JSON.stringify([
+          localNode?.nodeId,
+          previewOwner.nodeId,
+          selectedSession.id,
+        ])
+      : undefined,
+  );
+  const handleBackMobile = useSessionHistory(
+    selectedSessionId,
+    isCreatingChat,
+    handleSelectSession,
+    handleStartNewChat,
+    showSessionList,
+    preview,
+  );
+  const handleBackMobileRef = useRef(handleBackMobile);
+  handleBackMobileRef.current = handleBackMobile;
+
+  const emitForegroundFallbackNotification = useCallback(
+    (params: {
+      agentId: UnifiedSession["agentId"];
+      kind: PodiumAlertKind;
+      isRemote: boolean;
+      sessionId?: string;
+    }) => {
+      if (!fallbackEnabledRef.current) {
+        return;
+      }
+      if (
+        isPushSubscriptionHealthyAndActive(
+          currentPushSubRef.current,
+          pushVapidMismatchRef.current,
+        )
+      ) {
+        return;
+      }
+      const effectivePrefs =
+        currentPushSubRef.current?.preferences ?? fallbackPrefsRef.current;
+      if (effectivePrefs.muted) {
+        return;
+      }
+      const isApproval =
+        params.kind === "approval" || params.kind === "question";
+      if (isApproval && !effectivePrefs.approval) {
+        return;
+      }
+      if (params.kind === "error" && !effectivePrefs.error) {
+        return;
+      }
+      if (params.kind === "turn_complete" && !effectivePrefs.turnComplete) {
+        return;
+      }
+      if (
+        typeof window === "undefined" ||
+        !("Notification" in window) ||
+        window.Notification.permission !== "granted"
+      ) {
+        return;
+      }
+      // Suppress when this tab is both visible AND focused on the exact same session.
+      const isHidden =
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden";
+      const isFocused =
+        typeof document !== "undefined" &&
+        typeof document.hasFocus === "function"
+          ? document.hasFocus()
+          : !isHidden;
+      if (
+        !isHidden &&
+        isFocused &&
+        params.sessionId &&
+        selectedSessionIdRef.current === params.sessionId
+      ) {
+        return;
+      }
+
+      const { title, body } = buildRedactedNotificationContent(
+        params.agentId,
+        params.kind,
+        params.isRemote,
+      );
+      const tag = computeRedactedNotificationTag(params.kind, params.sessionId);
+      const targetSessionId =
+        params.sessionId && isSafePodiumSessionId(params.sessionId)
+          ? params.sessionId
+          : undefined;
+
+      try {
+        const instance = new window.Notification(title, {
+          body,
+          tag,
+          icon: "/podium/icons/icon-192.png",
+        });
+        const mapKey = targetSessionId ?? "__generic__";
+        const bucket = fallbackNotificationsRef.current.get(mapKey) ?? [];
+        bucket.push(instance);
+        fallbackNotificationsRef.current.set(mapKey, bucket);
+        instance.onclick = () => {
+          try {
+            window.focus();
+          } catch {
+            // Ignore focus restrictions.
+          }
+          setDoctorModalOpen(false);
+          setEndpointsModalOpen(false);
+          setRemoteModalOpen(false);
+          setNotificationsModalOpen(false);
+          if (targetSessionId) {
+            handleSelectSession(targetSessionId);
+          } else {
+            handleBackMobileRef.current();
+          }
+          instance.close();
+        };
+        instance.onclose = () => {
+          const list = fallbackNotificationsRef.current.get(mapKey);
+          if (!list) {
+            return;
+          }
+          const remaining = list.filter((item) => item !== instance);
+          if (remaining.length === 0) {
+            fallbackNotificationsRef.current.delete(mapKey);
+          } else {
+            fallbackNotificationsRef.current.set(mapKey, remaining);
+          }
+        };
+      } catch {
+        // Mobile Chrome throws on `new Notification()`; fall back to SW showNotification.
+        void getExistingPodiumSwRegistration().then((reg) => {
+          if (!reg || typeof reg.showNotification !== "function") {
+            return;
+          }
+          const url = targetSessionId
+            ? `/podium?session=${encodeURIComponent(targetSessionId)}`
+            : "/podium";
+          void reg.showNotification(title, {
+            body,
+            tag,
+            icon: "/podium/icons/icon-192.png",
+            data: {
+              url,
+              sessionId: targetSessionId ?? null,
+              kind: params.kind,
+            },
+          });
+        });
+      }
+    },
+    [handleSelectSession],
+  );
+
+  const maybeShowForegroundFallbackAlert = useCallback(
+    (
+      prev: UnifiedSession | undefined,
+      incoming: UnifiedSession,
+      live?: ReadonlySet<string> | "reconnect",
+    ) => {
+      // Skip all tracking allocations when foreground fallback is disabled or
+      // suppressed by a healthy Web Push subscription.
+      if (
+        !fallbackEnabledRef.current ||
+        isPushSubscriptionHealthyAndActive(
+          currentPushSubRef.current,
+          pushVapidMismatchRef.current,
+        )
+      ) {
+        return;
+      }
+
+      const recordFallbackKey = (key: string) => {
+        const set = fallbackNotifiedRequestsRef.current;
+        if (set.has(key)) {
+          set.delete(key);
+        }
+        set.add(key);
+        while (set.size > 500) {
+          const oldest = set.values().next().value;
+          if (oldest === undefined) {
+            break;
+          }
+          set.delete(oldest);
+        }
+      };
+
+      const recordCooldown = (key: string, now: number): boolean => {
+        const map = fallbackCooldownsRef.current;
+        const last = map.get(key) ?? 0;
+        if (now - last < 5_000) {
+          return false;
+        }
+        map.set(key, now);
+        if (map.size > 500) {
+          for (const [k, ts] of map) {
+            if (now - ts >= 5_000) {
+              map.delete(k);
+            }
+          }
+        }
+        return true;
+      };
+
+      const isRemote =
+        getSessionEndpointId(incoming) !== "local" ||
+        incoming.id.startsWith("ep:");
+      const pending = notificationRequests(incoming);
+      if (pending.length > 0) {
+        const prevPendingIds = new Set(
+          (prev ? notificationRequests(prev) : []).map((p) => p.requestId),
+        );
+        for (const item of pending) {
+          const reqKey = `${incoming.id}:${item.requestId}`;
+          if (
+            (!live || live === "reconnect" || live.has(reqKey)) &&
+            !prevPendingIds.has(item.requestId) &&
+            !fallbackNotifiedRequestsRef.current.has(reqKey)
+          ) {
+            recordFallbackKey(reqKey);
+            emitForegroundFallbackNotification({
+              agentId: incoming.agentId,
+              kind: item.kind === "user_input" ? "question" : "approval",
+              isRemote,
+              sessionId: incoming.id,
+            });
+          }
+        }
+      } else if (
+        !live &&
+        (incoming.status === "waiting_approval" ||
+          incoming.status === "waiting_question") &&
+        prev !== undefined &&
+        (prev.status !== incoming.status ||
+          prev.updatedAt !== incoming.updatedAt)
+      ) {
+        const key = `${incoming.id}:status:${incoming.status}:${incoming.updatedAt}`;
+        if (!fallbackNotifiedRequestsRef.current.has(key)) {
+          recordFallbackKey(key);
+          emitForegroundFallbackNotification({
+            agentId: incoming.agentId,
+            kind:
+              incoming.status === "waiting_question" ? "question" : "approval",
+            isRemote,
+            sessionId: incoming.id,
+          });
+        }
+      }
+
+      // A peer snapshot can include unrelated history alongside its buffered requests.
+      if (live) return;
+      const enteredError =
+        incoming.status === "error" && prev?.status !== "error";
+      const newLastError =
+        Boolean(incoming.lastError) && incoming.lastError !== prev?.lastError;
+      const isFreshWhenUntracked =
+        prev !== undefined ||
+        (() => {
+          const updatedMs = Date.parse(incoming.updatedAt);
+          return (
+            !Number.isFinite(updatedMs) || Date.now() - updatedMs <= 60_000
+          );
+        })();
+      if (isFreshWhenUntracked && (enteredError || newLastError)) {
+        const now = Date.now();
+        if (recordCooldown(`${incoming.id}:error`, now)) {
+          emitForegroundFallbackNotification({
+            agentId: incoming.agentId,
+            kind: "error",
+            isRemote,
+            sessionId: incoming.id,
+          });
+        }
+      }
+
+      if (
+        prev !== undefined &&
+        prev.status === "running" &&
+        incoming.status === "idle" &&
+        pending.length === 0
+      ) {
+        const now = Date.now();
+        if (recordCooldown(`${incoming.id}:turn_complete`, now)) {
+          emitForegroundFallbackNotification({
+            agentId: incoming.agentId,
+            kind: "turn_complete",
+            isRemote,
+            sessionId: incoming.id,
+          });
+        }
+      }
+    },
+    [emitForegroundFallbackNotification],
+  );
+
+  const maybeShowForegroundFallbackRemovedError = useCallback(
+    (sessionId: string, removedSession?: UnifiedSession) => {
+      const agentId =
+        removedSession?.agentId ?? extractAgentIdFromSessionId(sessionId);
+      if (!agentId) {
+        return;
+      }
+      const isRemote = removedSession
+        ? getSessionEndpointId(removedSession) !== "local" ||
+          removedSession.id.startsWith("ep:")
+        : sessionId.startsWith("ep:");
+      emitForegroundFallbackNotification({
+        agentId,
+        kind: "error",
+        isRemote,
+      });
+    },
+    [emitForegroundFallbackNotification],
+  );
+
+  const maybeShowForegroundFallbackAlertRef = useRef(
+    maybeShowForegroundFallbackAlert,
+  );
+  maybeShowForegroundFallbackAlertRef.current =
+    maybeShowForegroundFallbackAlert;
+  const maybeShowForegroundFallbackRemovedErrorRef = useRef(
+    maybeShowForegroundFallbackRemovedError,
+  );
+  maybeShowForegroundFallbackRemovedErrorRef.current =
+    maybeShowForegroundFallbackRemovedError;
+
+  // Unconditional Service Worker message listener for notificationclick deep-linking
+  // (works on both authorized view and LoginScreen by preserving ?session= in URL).
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+      return;
+    }
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | {
+            type?: string;
+            sessionId?: string | null;
+            url?: string;
+            endpoint?: string;
+          }
+        | undefined;
+      if (!msg) {
+        return;
+      }
+      if (
+        msg.type === "podium:push-endpoint-synced" &&
+        typeof msg.endpoint === "string" &&
+        msg.endpoint.length > 0
+      ) {
+        writeLastSyncedEndpoint(msg.endpoint);
+        return;
+      }
+      if (msg.type !== "podium:open-session") {
+        return;
+      }
+      setDoctorModalOpen(false);
+      setEndpointsModalOpen(false);
+      setRemoteModalOpen(false);
+      setNotificationsModalOpen(false);
+      if (typeof msg.sessionId === "string" && msg.sessionId.length > 0) {
+        if (!isSafePodiumSessionId(msg.sessionId)) {
+          return;
+        }
+        handleSelectSession(msg.sessionId);
+      } else {
+        // A generic notification opens the list, including on narrow screens.
+        handleBackMobileRef.current();
+        dismissSessionOsNotifications(null);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    };
+  }, [handleSelectSession, dismissSessionOsNotifications]);
+
+  // Dismiss OS notifications for the currently open session whenever it becomes visible/focused.
+  useEffect(() => {
+    const clearIfVisible = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        selectedSessionIdRef.current
+      ) {
+        dismissSessionOsNotifications(selectedSessionIdRef.current);
+      }
+    };
+    clearIfVisible();
+    window.addEventListener("focus", clearIfVisible);
+    document.addEventListener("visibilitychange", clearIfVisible);
+    return () => {
+      window.removeEventListener("focus", clearIfVisible);
+      document.removeEventListener("visibilitychange", clearIfVisible);
+    };
+  }, [selectedSessionId, dismissSessionOsNotifications]);
+
+  // Lightweight post-auth push reconciliation + visibility re-check: makes ZERO
+  // network calls when no local PushSubscription exists in this browser.
+  useEffect(() => {
+    if (!isAuthorized) {
+      return;
+    }
+    let cancelled = false;
+    let lastCheckedAt = 0;
+
+    const reconcileLocalPush = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastCheckedAt < 30_000) {
+        return;
+      }
+      lastCheckedAt = now;
+      const reg = await getExistingPodiumSwRegistration();
+      if (cancelled) {
+        return;
+      }
+      if (!reg?.pushManager) {
+        if (currentPushSubRef.current !== null) {
+          setCurrentPushSub(null);
+          setPushVapidMismatch(false);
+          setPushNeedsReSync(false);
+        }
+        return;
+      }
+      let localSub: PushSubscription | null = null;
+      try {
+        localSub = await reg.pushManager.getSubscription();
+      } catch {
+        return;
+      }
+      if (cancelled) {
+        return;
+      }
+      if (!localSub) {
+        if (currentPushSubRef.current !== null) {
+          setCurrentPushSub(null);
+          setPushVapidMismatch(false);
+          setPushNeedsReSync(false);
+        }
+        return;
+      }
+      try {
+        const cfg = await fetchNotificationsConfig();
+        if (cancelled || !cfg.notificationsAllowed) {
+          return;
+        }
+        const subAppKey = getSubscriptionApplicationServerKeyB64(localSub);
+        const mismatch = Boolean(
+          !cfg.vapidReady ||
+          cfg.secretCorrupt ||
+          (cfg.vapidPublicKey && subAppKey && subAppKey !== cfg.vapidPublicKey),
+        );
+        const lookup = await lookupPushSubscription(localSub.endpoint);
+        if (cancelled) {
+          return;
+        }
+        if (lookup.subscription) {
+          writeStoredPushSubscriptionId(lookup.subscription.id);
+          writeLastSyncedEndpoint(localSub.endpoint);
+          setCurrentPushSub(lookup.subscription);
+          setPushVapidMismatch(mismatch);
+          setPushNeedsReSync(false);
+          setNotifPermission(detectNotificationCapabilities().permission);
+          return;
+        }
+        // Retry conditional replacement if the SW rotated the endpoint while signed out.
+        const lastSynced = await readSharedLastSyncedEndpoint();
+        if (cancelled) {
+          return;
+        }
+        if (lastSynced && lastSynced !== localSub.endpoint) {
+          const keys = extractPushSubscriptionKeys(localSub);
+          if (keys) {
+            try {
+              const replaced = await upsertPushSubscription({
+                endpoint: localSub.endpoint,
+                previousEndpoint: lastSynced,
+                replaceOnly: true,
+                keys,
+              });
+              if (!cancelled) {
+                writeStoredPushSubscriptionId(replaced.id);
+                writeLastSyncedEndpoint(localSub.endpoint);
+                setCurrentPushSub(replaced);
+                setPushVapidMismatch(mismatch);
+                setPushNeedsReSync(false);
+              }
+              return;
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 404) {
+                // Device was deleted on the server — do not resurrect.
+                writeStoredPushSubscriptionId(null);
+                writeLastSyncedEndpoint(null);
+                if (!cancelled) {
+                  setCurrentPushSub(null);
+                  setPushNeedsReSync(false);
+                }
+                return;
+              }
+              if (err instanceof ApiError && err.status === 409) {
+                if (!cancelled) {
+                  setCurrentPushSub(null);
+                  setPushNeedsReSync(true);
+                }
+                return;
+              }
+            }
+          }
+        }
+        if (!cancelled) {
+          setCurrentPushSub(null);
+          setPushVapidMismatch(mismatch);
+          setPushNeedsReSync(Boolean(readStoredPushSubscriptionId()));
+        }
+      } catch {
+        // Non-fatal background sync failure.
+      }
+    };
+
+    void reconcileLocalPush(true);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        void reconcileLocalPush(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [isAuthorized]);
+
+  const handleCreateSession = useCallback(
+    async (input: CreateSessionInput) => {
+      const submitEpoch = newChatGeneration.current;
+      const primary = currentPrimary.current;
+      const connection = connectionVersion.current;
+      const retired = () =>
+        primary
+          ? primary !== currentPrimary.current
+          : connection !== connectionVersion.current;
+      const result = await createSession(input).catch((err: unknown) => {
+        if (retired()) return;
+        if (isAuthOrOriginError(err)) void checkAuth();
+        throw err;
+      });
+      const createdEpId = getSessionEndpointId(result?.session);
+      const peerUnavailable =
+        createdEpId !== "local" &&
+        (deletedEndpointsRef.current.has(createdEpId) ||
+          !endpointsRef.current.some(
+            (ep) => ep.id === createdEpId && ep.enabled,
+          ));
+      if (!result || retired() || peerUnavailable) {
+        // A resolved submit clears the form's request ID. Keep it for an
+        // explicit retry if the original draft is still on screen.
+        if (newChatGeneration.current === submitEpoch) {
+          throw new Error(
+            "The connection changed while starting this chat. Check the session list before retrying.",
+          );
+        }
+        return;
+      }
+      const created = result.session;
+      const alreadyRemoved = removedSessionReasonsRef.current.get(created.id);
+
+      if (alreadyRemoved) {
+        // Fast-failure `session_removed` arrived BEFORE the `201` HTTP response:
+        // never resurrect the dead row. Keep/restore Draft View with error message.
+        if (newChatGeneration.current === submitEpoch) {
+          throw new Error(alreadyRemoved.reason || "Failed to start session");
+        }
+        return;
+      }
+
+      createdSessionIdsRef.current.add(created.id);
+      // Non-destructive insert: keep any newer SSE `session_upsert` if already present.
+      setSessions((prev) => {
+        if (prev.some((s) => s.id === created.id)) {
+          return prev;
+        }
+        return upsertSession(prev, created);
+      });
+
+      if (newChatGeneration.current === submitEpoch) {
+        setNewChatView("closed");
+        setRestoredDraft(null);
+        if (!newChatVisible.current) return;
+        setSelectedSidebarAgent((prev) =>
+          prev !== "all" && prev !== created.agentId ? "all" : prev,
+        );
+        const nextOpt = {
+          sessionId: created.id,
+          endpointId: input.endpointId ?? getSessionEndpointId(created),
+          text: input.text,
+          agentId: input.agentId,
+          cwd: created.cwd || input.cwd,
+          config: input.config,
+        };
+        optimisticUserMessageRef.current = nextOpt;
+        setOptimisticUserMessage(nextOpt);
+        selectedSessionIdRef.current = created.id;
+        setSelectedSessionId(created.id);
+      }
+    },
+    [checkAuth],
+  );
+
+  const handleRestoreOptimisticToDraft = useCallback(() => {
+    const opt = optimisticUserMessageRef.current;
+    if (!opt) {
+      return;
+    }
+    const rawTargetEp = opt.endpointId ?? "local";
+    const targetEp =
+      rawTargetEp === "local" ||
+      endpointsRef.current.some((ep) => ep.id === rawTargetEp && ep.enabled)
+        ? rawTargetEp
+        : "local";
+    draftNavEpochRef.current += 1;
+    pendingForkRef.current = null;
+    selectedSessionIdRef.current = null;
+    setSelectedSessionId(null);
+    setOptimisticUserMessage(null);
+    setNewChatEndpointId(targetEp);
+    setRemoteAgentsError(null);
+    setNewChatView("form");
+    setRestoredDraft({
+      id: restoredDraftSeqRef.current++,
+      endpointId: targetEp,
+      agentId: opt.agentId,
+      cwd: targetEp === rawTargetEp ? opt.cwd : "",
+      text: opt.text,
+      config: targetEp === rawTargetEp ? opt.config : undefined,
+    });
+    void loadWorkspaces(targetEp);
+    if (targetEp !== "local") {
+      void loadRemoteAgents(targetEp).catch(() => undefined);
+    }
+  }, [loadWorkspaces, loadRemoteAgents]);
+
+  const handleLogout = async () => {
+    endpointScope.current++;
+    setPendingTarget(undefined);
+    connectionVersion.current++;
+    envRefreshEpochRef.current += 1;
+    configFetchEpochRef.current += 1;
+    draftNavEpochRef.current += 1;
+    workspaceFetchEpochRef.current += 1;
+    selectedSessionIdRef.current = null;
+    agentConfigCacheRef.current = {};
+    agentConfigEpochRef.current = {};
+    removedSessionReasonsRef.current.clear();
+    createdSessionIdsRef.current.clear();
+    deletedEndpointsRef.current.clear();
+    endpointListMutationVersionRef.current += 1;
+    scan.current = null;
+    setSessionsLoading(false);
+    remoteAgentsEpochRef.current = {};
+    forkingSessionIdRef.current = null;
+    setAuthStatus(null);
+    verifyHosts(undefined);
+    drafts.clear();
+    readingPositions.current.clear();
+    pendingForkRef.current = null;
+    // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
+    try {
+      let currentDeviceSubId =
+        currentPushSubRef.current?.id ?? readStoredPushSubscriptionId();
+      const swReg = await getExistingPodiumSwRegistration();
+      const localSub = await swReg?.pushManager
+        ?.getSubscription()
+        .catch(() => null);
+      if (!currentDeviceSubId && localSub) {
+        const lookedUp = await lookupPushSubscription(localSub.endpoint).catch(
+          () => null,
+        );
+        currentDeviceSubId = lookedUp?.subscription?.id ?? null;
+      }
+      if (currentDeviceSubId) {
+        await deletePushSubscription(currentDeviceSubId).catch(() => undefined);
+        if (localSub) {
+          await localSub.unsubscribe().catch(() => undefined);
+        }
+      }
+    } catch {
+      // Best-effort cleanup on sign-out.
+    }
+    fallbackNotifiedRequestsRef.current.clear();
+    fallbackCooldownsRef.current.clear();
+    for (const list of fallbackNotificationsRef.current.values()) {
+      for (const n of list) {
+        try {
+          n.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+    fallbackNotificationsRef.current.clear();
+    writeStoredPushSubscriptionId(null);
+    writeLastSyncedEndpoint(null);
+    writeBrowserFallbackEnabled(false);
+    setCurrentPushSub(null);
+    setPushVapidMismatch(false);
+    setPushNeedsReSync(false);
+    setFallbackEnabled(false);
+    await logoutSession().catch(() => undefined);
+    drafts.clear();
+    signOutChannel.current?.postMessage(null);
+    setForkingSessionId(null);
+
+    setDoctorModalOpen(false);
+    setRemoteModalOpen(false);
+    setEndpointsModalOpen(false);
+    setNotificationsModalOpen(false);
+    setRemoteModalReturnFocusSelector(undefined);
+    setLocalNode(null);
+    setEndpointAccess(undefined);
+    setEndpoints([]);
+    setAgentsByEndpoint({});
+    setSelectedEndpointFilter("all");
+    setNewChatEndpointId("local");
+    setRemoteAgentsError(null);
+    setPeerStreamError(null);
+    setNewChatView("closed");
+    setRestoredDraft(null);
+    setOptimisticUserMessage(null);
+    setWorkspaces(null);
+    setWorkspacesLoading(false);
+    setAgentConfigOptions({});
+    setAgentConfigLoading(null);
+    setSessionConfigOptions(null);
+    setConfigOptionsLoading(false);
+    setSelectedSessionId(null);
+    setAgents([]);
+    setSessions([]);
+    setEvents([]);
+    setPendingInteractions([]);
+    await checkAuth();
+  };
+
+  const handleRefreshSelectedSession = useCallback(
+    async (recheckOwner = false) => {
+      const targetSessionId = selectedSessionId;
+      if (!targetSessionId) {
+        return undefined;
+      }
+      const startRow = readSessionRow(targetSessionId);
+      try {
+        const fresh = await fetchSession(
+          targetSessionId,
+          recheckOwner,
+          AbortSignal.timeout(30_000),
+        );
+        if (selectedSessionIdRef.current !== targetSessionId) {
+          return undefined;
+        }
+        // External observations belong to the selected detail, never to list rows.
+        if (
+          recheckOwner &&
+          (fresh.externalReplyContext ||
+            fresh.externalReplyToken ||
+            fresh.externalReplyBlockedReason)
+        ) {
+          refreshReply();
+          return fresh;
+        }
+        setSessions((prev) => {
+          // Never re-insert a session that was already removed by an SSE delta.
+          if (!prev.some((s) => s.id === fresh.id)) {
+            return prev;
+          }
+          return upsertSession(prev, fresh);
+        });
+        // Pending interaction cards remain owned by the per-session SSE stream so a stale GET
+        // can never erase or overwrite newer interaction_request / interaction_resolved events.
+        return fresh;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          if (startRow !== readSessionRow(targetSessionId)) return;
+          handleDeadSelectedSession(targetSessionId);
+        } else {
+          handleControlError(err);
+        }
+        throw err;
+      }
+    },
+    [
+      selectedSessionId,
+      readSessionRow,
+      handleControlError,
+      handleDeadSelectedSession,
+      refreshReply,
+    ],
+  );
+
+  const handleSendMessage = useCallback(
+    async (
+      text: string,
+      mode: SendMessageMode = "auto",
+      token?: string,
+      expectedTurnId?: string,
+      clientRequestId?: string,
+    ) => {
+      if (!selectedSessionId) {
+        return;
+      }
+      try {
+        const result = await sendSessionMessage(
+          selectedSessionId,
+          text,
+          mode,
+          token,
+          expectedTurnId,
+          clientRequestId,
+        );
+        if (
+          mode === "externalReply" &&
+          (result.action !== "submitted" || !result.receiptId)
+        )
+          throw new Error("Delivery unconfirmed");
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      } finally {
+        if (
+          mode === "externalReply" &&
+          selectedSessionIdRef.current === selectedSessionId
+        )
+          refreshReply();
+      }
+    },
+    [selectedSessionId, handleControlError, refreshReply],
+  );
+
+  const handleForkSession = useCallback(
+    async (sourceSessionId: string) => {
+      const version = connectionVersion.current;
+      if (!ownerReady || forkingSessionIdRef.current) {
+        return;
+      }
+      const navEpoch = draftNavEpochRef.current;
+      let clientRequestId: string;
+      if (
+        pendingForkRef.current?.sourceSessionId === sourceSessionId &&
+        pendingForkRef.current?.navEpoch === navEpoch
+      ) {
+        clientRequestId = pendingForkRef.current.clientRequestId;
+      } else {
+        clientRequestId = generateClientRequestId();
+        pendingForkRef.current = {
+          sourceSessionId,
+          navEpoch,
+          clientRequestId,
+        };
+      }
+
+      forkingSessionIdRef.current = sourceSessionId;
+      setForkingSessionId(sourceSessionId);
+      try {
+        const result = await forkSession(sourceSessionId, { clientRequestId });
+        if (version !== connectionVersion.current)
+          throw new Error("Fork confirmation needs the original connection.");
+        const forked = result.session;
+        pendingForkRef.current = null;
+        const forkedEpId = getSessionEndpointId(forked);
+        if (
+          forkedEpId !== "local" &&
+          (deletedEndpointsRef.current.has(forkedEpId) ||
+            !endpointsRef.current.some(
+              (ep) =>
+                ep.id === forkedEpId &&
+                ep.enabled &&
+                ep.nodeId === selectedPeer?.nodeId,
+            ))
+        ) {
+          return;
+        }
+        drafts.copy(sourceSessionId, forked.id);
+        createdSessionIdsRef.current.add(forked.id);
+        setSessions((prev) => upsertSession(prev, forked));
+        if (
+          draftNavEpochRef.current === navEpoch &&
+          selectedSessionIdRef.current === sourceSessionId
+        ) {
+          setOptimisticUserMessage(null);
+          selectedSessionIdRef.current = forked.id;
+          setSelectedSessionId(forked.id);
+        }
+      } catch (err) {
+        if (version !== connectionVersion.current) {
+          // Preserve the pending request ID for an explicit idempotent retry.
+          if (pendingForkRef.current?.clientRequestId === clientRequestId)
+            throw new Error(
+              "Connection changed. Retry Fork on the original machine to recover the result.",
+            );
+          return;
+        }
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        } else if (err instanceof ApiError) {
+          if (
+            err.status === 400 ||
+            err.status === 403 ||
+            err.status === 404 ||
+            err.status === 409
+          ) {
+            pendingForkRef.current = null;
+          }
+          // When an uncertain 503 or 409 reports a child `sessionId`, refresh
+          // the session list and preserve the child ID so the user can open it
+          // directly without creating a duplicate fork.
+          if ((err.status === 503 || err.status === 409) && err.sessionId) {
+            createdSessionIdsRef.current.add(err.sessionId);
+            void loadInitialData();
+          }
+        }
+        throw err;
+      } finally {
+        forkingSessionIdRef.current = null;
+        setForkingSessionId(null);
+      }
+    },
+    [checkAuth, loadInitialData, drafts, ownerReady, selectedPeer?.nodeId],
+  );
+
+  const handleRenameSession = useCallback(
+    async (sessionId: string, title: string) => {
+      const startTitleVersion =
+        sessionTitleVersionRef.current.get(sessionId) ?? 0;
+      inFlightTitleRenamesRef.current.add(sessionId);
+      try {
+        const updated = await renameSession(sessionId, title);
+        // If an SSE title update (either from this rename or a newer external rename)
+        // or a removal arrived while PATCH was in flight, let the newer SSE state win.
+        if (
+          (sessionTitleVersionRef.current.get(sessionId) ?? 0) ===
+          startTitleVersion
+        ) {
+          scan.current?.titles.add(sessionId);
+          sessionTitleVersionRef.current.set(sessionId, startTitleVersion + 1);
+          setSessions((prev) => {
+            if (!prev.some((s) => s.id === updated.id)) {
+              return prev;
+            }
+            return prev.map((s) =>
+              s.id === updated.id ? { ...s, title: updated.title } : s,
+            );
+          });
+        }
+        return updated;
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      } finally {
+        inFlightTitleRenamesRef.current.delete(sessionId);
+      }
+    },
+    [handleControlError],
+  );
+
+  const refreshSelectedConfigOptions = useCallback(
+    async (sessionId: string) => {
+      const epoch = ++configFetchEpochRef.current;
+      setSessionConfigOptions((prev) =>
+        prev && prev.sessionId === sessionId ? prev : null,
+      );
+      setConfigOptionsLoading(true);
+      try {
+        const opts = await fetchSessionConfigOptions(sessionId);
+        if (
+          configFetchEpochRef.current === epoch &&
+          selectedSessionIdRef.current === sessionId
+        ) {
+          setSessionConfigOptions({ sessionId, options: opts });
+        }
+      } catch (err) {
+        if (isAuthOrOriginError(err)) {
+          void checkAuth();
+        }
+        if (
+          configFetchEpochRef.current === epoch &&
+          selectedSessionIdRef.current === sessionId
+        ) {
+          setSessionConfigOptions(null);
+        }
+      } finally {
+        if (configFetchEpochRef.current === epoch) {
+          setConfigOptionsLoading(false);
+        }
+      }
+    },
+    [checkAuth],
+  );
+
+  // Session-specific cards can arrive before the global list catches up.
+  const retired = useCallback(
+    (id: string) => {
+      const owner = getEndpointIdFromSessionId(id);
+      return (
+        removedSessionReasonsRef.current.has(id) ||
+        deletedEndpointsRef.current.has(owner) ||
+        (owner !== "local" &&
+          !endpoints.some((e) => e.id === owner && e.enabled))
+      );
+    },
+    [endpoints],
+  );
+  const sidebarSessions = useMemo(() => {
+    const pending = pendingInteractions.filter(
+      (p) => p.sessionId === selectedSessionId,
+    );
+    return pending.length
+      ? sessions.map((s) =>
+          s.id === selectedSessionId
+            ? { ...s, pendingInteractions: pending }
+            : s,
+        )
+      : sessions;
+  }, [sessions, pendingInteractions, selectedSessionId]);
+
+  const {
+    choices,
+    remember,
+    beginChoice,
+    error: preferenceError,
+    dismissError: dismissPreferenceError,
+  } = useModelPreferences(
+    isAuthorized && newChatView !== "closed",
+    localNode?.nodeId,
+  );
+  const pins = useSessionPins(
+    isAuthorized,
+    localNode?.nodeId,
+    endpoints,
+    sidebarSessions,
+    isCreatingChat ? null : selectedSessionId,
+    pinRevision,
+    retired,
+  );
+  const selectedSessionConfigurable = Boolean(
+    selectedRow?.capabilities.configureSession,
+  );
+  const selectedSessionModel = selectedRow?.config?.model;
+  const selectedSessionControlMode = selectedRow?.controlMode;
+
+  useEffect(() => {
+    if (!isAuthorized || !selectedSessionId) {
+      configFetchEpochRef.current += 1;
+      setSessionConfigOptions(null);
+      setConfigOptionsLoading(false);
+      return;
+    }
+    void refreshSelectedConfigOptions(selectedSessionId);
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    selectedSessionConfigurable,
+    selectedSessionModel,
+    selectedSessionControlMode,
+    refreshSelectedConfigOptions,
+  ]);
+
+  const handleUpdateSessionConfig = useCallback(
+    async (sessionId: string, patch: UpdateSessionConfigInput) => {
+      const startConfigVersion =
+        sessionConfigVersionRef.current.get(sessionId) ?? 0;
+      const confirmChoice =
+        patch.model || patch.effort ? beginChoice() : undefined;
+      inFlightConfigUpdatesRef.current.add(sessionId);
+      try {
+        const updated = await updateSessionConfig(sessionId, patch);
+        confirmChoice?.(
+          updated.agentId,
+          patch.model
+            ? {
+                model: patch.model,
+                effort: patch.effort ?? updated.config?.effort,
+              }
+            : { effort: patch.effort },
+        );
+        if (
+          (sessionConfigVersionRef.current.get(sessionId) ?? 0) ===
+          startConfigVersion
+        ) {
+          scan.current?.configs.add(sessionId);
+          sessionConfigVersionRef.current.set(
+            sessionId,
+            startConfigVersion + 1,
+          );
+          setSessions((prev) => {
+            if (!prev.some((s) => s.id === updated.id)) {
+              return prev;
+            }
+            return prev.map((s) =>
+              s.id === updated.id ? { ...s, config: updated.config } : s,
+            );
+          });
+        }
+        return updated;
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      } finally {
+        inFlightConfigUpdatesRef.current.delete(sessionId);
+      }
+    },
+    [handleControlError, beginChoice],
+  );
+
+  const handleInterruptTurn = useCallback(async () => {
+    if (!selectedSessionId) {
+      return;
+    }
+    try {
+      await interruptSessionTurn(selectedSessionId);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        handleDeadSelectedSession(selectedSessionId);
+      } else {
+        handleControlError(err);
+      }
+      throw err;
+    }
+  }, [selectedSessionId, handleControlError, handleDeadSelectedSession]);
+
+  const handleRespondInteraction = useCallback(
+    async (requestId: string, reply: InteractionReply) => {
+      const submitted = pendingInteractions.find(
+        (p) => p.sessionId === selectedSessionId && p.requestId === requestId,
+      );
+      if (
+        !selectedSessionId ||
+        selectedSessionId !== selectedSessionIdRef.current ||
+        !submitted ||
+        !ownerReady ||
+        sessionConn !== "connected" ||
+        globalConn !== "connected"
+      ) {
+        throw new ApiError(
+          409,
+          "Wait for this request to reconnect before responding.",
+        );
+      }
+      try {
+        const { resolved } = await respondToInteraction(
+          selectedSessionId,
+          requestId,
+          reply,
+        );
+        if (resolved) resolveStreamRequest.current?.(submitted);
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      }
+    },
+    [
+      selectedSessionId,
+      handleControlError,
+      pendingInteractions,
+      ownerReady,
+      sessionConn,
+      globalConn,
+    ],
+  );
+
+  const handleToggleAwayMode = useCallback(
+    async (nextAwayMode: boolean) => {
+      setAwayToggling(true);
+      try {
+        const updated = await updatePodiumSettings(nextAwayMode);
+        applyPodiumSettings(updated);
+      } catch (err) {
+        handleControlError(err);
+        throw err;
+      } finally {
+        setAwayToggling(false);
+      }
+    },
+    [applyPodiumSettings, handleControlError],
+  );
+
+  const handleInstallClaudeHook = useCallback(async () => {
+    try {
+      const updated = await installClaudeHook();
+      applyPodiumSettings(updated);
+    } catch (err) {
+      handleControlError(err);
+      throw err;
+    }
+  }, [applyPodiumSettings, handleControlError]);
+
+  const handleUninstallClaudeHook = useCallback(async () => {
+    try {
+      const updated = await uninstallClaudeHook();
+      applyPodiumSettings(updated);
+    } catch (err) {
+      handleControlError(err);
+      throw err;
+    }
+  }, [applyPodiumSettings, handleControlError]);
+
+  const handleRefreshEnvironment = useCallback(
+    async (endpointId?: string) => {
+      if (endpointId && endpointId !== "local") {
+        await loadRemoteAgents(endpointId, true);
+        return;
+      }
+      const epoch = ++envRefreshEpochRef.current;
+      const [agentsResult, settingsResult] = await Promise.allSettled([
+        fetchAgents({ refresh: true }),
+        fetchPodiumSettings(),
+      ]);
+
+      // Ignore stale responses if a newer refresh started or the user logged out.
+      if (envRefreshEpochRef.current !== epoch) {
+        return;
+      }
+
+      if (agentsResult.status === "fulfilled") {
+        setAgents(agentsResult.value);
+      }
+      if (settingsResult.status === "fulfilled") {
+        applyPodiumSettings(settingsResult.value);
+      }
+
+      const errors: unknown[] = [];
+      if (agentsResult.status === "rejected") {
+        errors.push(agentsResult.reason);
+      }
+      if (settingsResult.status === "rejected") {
+        errors.push(settingsResult.reason);
+      }
+
+      if (errors.length > 0) {
+        const authError = errors.find((err) => isAuthOrOriginError(err));
+        if (authError) {
+          void checkAuth();
+          throw authError;
+        }
+        throw errors[0];
+      }
+    },
+    [applyPodiumSettings, checkAuth, loadRemoteAgents],
+  );
+
+  const handleCreateEndpoint = useCallback(
+    async (input: CreateEndpointInput) => {
+      const scope = endpointScope.current;
+      const created = await createEndpoint(input);
+      if (scope !== endpointScope.current) return created;
+      endpointListMutationVersionRef.current += 1;
+      deletedEndpointsRef.current.delete(created.id);
+      setEndpoints((prev) => [
+        ...prev.filter((ep) => ep.id !== created.id),
+        created,
+      ]);
+      void loadInitialData();
+      return created;
+    },
+    [loadInitialData],
+  );
+
+  const handleUpdateEndpoint = useCallback(
+    async (endpointId: string, patch: UpdateEndpointInput) => {
+      const scope = endpointScope.current;
+      const updated = await updateEndpoint(endpointId, patch);
+      if (scope !== endpointScope.current) return updated;
+      endpointListMutationVersionRef.current += 1;
+      if (updated.replacedEndpointId) {
+        purgeEndpointState(updated.replacedEndpointId);
+      }
+      deletedEndpointsRef.current.delete(updated.id);
+      setEndpoints((prev) => {
+        if (!updated.replacedEndpointId) {
+          let replacedInPlace = false;
+          const mapped = prev.map((ep) => {
+            if (ep.id === updated.id) {
+              replacedInPlace = true;
+              return updated;
+            }
+            return ep;
+          });
+          return replacedInPlace ? mapped : [...mapped, updated];
+        }
+        return [
+          ...prev.filter(
+            (ep) =>
+              ep.id !== endpointId &&
+              ep.id !== updated.replacedEndpointId &&
+              ep.id !== updated.id,
+          ),
+          updated,
+        ];
+      });
+      if (!updated.enabled) {
+        clearDisabledEndpointSelections(updated.id);
+      }
+      return updated;
+    },
+    [purgeEndpointState, clearDisabledEndpointSelections],
+  );
+
+  const handleDeleteEndpoint = useCallback(
+    async (endpointId: string) => {
+      const scope = endpointScope.current;
+      const res = await deleteEndpoint(endpointId);
+      if (scope !== endpointScope.current) return res;
+      endpointListMutationVersionRef.current += 1;
+      setEndpoints((prev) => prev.filter((ep) => ep.id !== endpointId));
+      purgeEndpointState(endpointId);
+      return res;
+    },
+    [purgeEndpointState],
+  );
+
+  const endpointProbeInFlightRef = useRef<Set<string>>(new Set());
+  const streamOpenEpochRef = useRef(0);
+
+  const handleTestSavedEndpoint = useCallback(async (endpointId: string) => {
+    const scope = endpointScope.current;
+    const result = await testSavedEndpoint(endpointId);
+    if (scope !== endpointScope.current) return result;
+    const startVersion = endpointListMutationVersionRef.current;
+    const refreshed = await fetchEndpoints().catch(() => null);
+    if (
+      refreshed &&
+      scope === endpointScope.current &&
+      endpointListMutationVersionRef.current === startVersion
+    ) {
+      setLocalNode(refreshed.local);
+      setEndpoints(
+        refreshed.endpoints.filter(
+          (ep) => !deletedEndpointsRef.current.has(ep.id),
+        ),
+      );
+      setEndpointAccess(refreshed);
+    }
+    return result;
+  }, []);
+
+  const dismissBanner = () => {
+    setBannerDismissed(true);
+    try {
+      window.localStorage.setItem(BANNER_DISMISSED_KEY, "1");
+    } catch {
+      // Ignore storage failures in private browsing.
+    }
+  };
+
+  // Selection changes before the new stream replaces the previous transcript.
+  const currentHistory = transcriptReplay?.id === selectedSessionId;
+  const replayComplete = currentHistory && !!transcriptReplay?.complete;
+  const streamError =
+    peerStreamError?.sessionId === selectedSessionId
+      ? peerStreamError
+      : !selectedRow && selectedEndpointDegraded
+        ? {
+            code: selectedPeer?.status ?? "unreachable",
+            message:
+              selectedPeer?.lastError || "The remote host is unavailable.",
+          }
+        : null;
+  const startup = useSessionStartup({
+    sessionId: isAuthorized ? selectedSessionId : null,
+    replayEpoch,
+    paused: selectedEndpointDegraded || !!streamError,
+    ready:
+      replayComplete &&
+      ownerReady &&
+      sessionConn === "connected" &&
+      (replyReady || !!retryReply),
+    progress: startupProgress,
+    refresh: refreshLiveSession,
+  });
+  const earlierTurns = useEarlierTurns(
+    isAuthorized && replayComplete ? selectedSessionId : null,
+    events[0]?.seq,
+    setEvents,
+    handleSessionError,
+  );
+
+  if (!authStatus) {
+    return (
+      <div className="flex h-full items-center justify-center bg-slate-50 text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
+        Connecting to Agent Maestro...
+      </div>
+    );
+  }
+
+  if (!isAuthorized) {
+    return (
+      <LoginScreen
+        adminKeyConfigured={
+          authStatus === "unavailable"
+            ? undefined
+            : authStatus.adminKeyConfigured
+        }
+        theme={theme}
+        onCycleTheme={cycleTheme}
+        onCheckAccess={() => {
+          void checkAuth();
+        }}
+      />
+    );
+  }
+
+  const showKeylessBanner =
+    !authStatus.authRequired &&
+    !authStatus.adminKeyConfigured &&
+    !bannerDismissed;
+
+  return (
+    <div className="flex h-full flex-col">
+      {preferenceError && (
+        <div className="flex items-center justify-between gap-2 px-3 py-1 text-xs text-amber-700 dark:text-amber-300">
+          <p role="status">{preferenceError}</p>
+          <button
+            type="button"
+            aria-label="Dismiss preference warning"
+            className="shrink-0 rounded p-1"
+            onClick={dismissPreferenceError}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+      {showKeylessBanner && (
+        <div className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              Local access only. Set an Admin API Key in VS Code to use Podium
+              from another device.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissBanner}
+            aria-label="Dismiss notice"
+            className="rounded p-0.5 hover:bg-amber-200/60 dark:hover:bg-amber-900/60"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <div
+          inert={preview.covering}
+          className={`h-full w-full md:flex md:w-auto ${
+            selectedSessionId || isCreatingChat ? "hidden md:flex" : "flex"
+          }`}
+        >
+          <SessionSidebar
+            sessions={pins.sessions}
+            pins={pins}
+            draftIds={draftIds}
+            retired={retired}
+            streamObserver={streamObserver}
+            onPendingChange={setPendingTargets}
+            onNextPending={goToPending}
+            agents={agents}
+            endpoints={endpoints}
+            selectedEndpointFilter={selectedEndpointFilter}
+            onSelectEndpointFilter={setSelectedEndpointFilter}
+            selectedSessionId={selectedSessionId}
+            isCreatingChat={isCreatingChat}
+            selectedAgent={selectedSidebarAgent}
+            onSelectAgentFilter={setSelectedSidebarAgent}
+            onStartNewChat={handleStartNewChat}
+            connectionState={globalConn}
+            loading={sessionsLoading}
+            canLogout={authStatus.authRequired && authStatus.authenticated}
+            podiumSettings={podiumSettings}
+            awayToggling={awayToggling}
+            theme={theme}
+            onSelectSession={handleSelectSession}
+            onRenameSession={handleRenameSession}
+            onRefresh={() => {
+              reloadPins((n) => n + 1);
+              void loadInitialData();
+              void checkForUpdate();
+            }}
+            onLogout={() => {
+              void handleLogout();
+            }}
+            onToggleAwayMode={handleToggleAwayMode}
+            onOpenRemoteApprovalModal={() => {
+              setRemoteModalReturnFocusSelector(undefined);
+              setRemoteModalOpen(true);
+            }}
+            onOpenDoctorModal={() => setDoctorModalOpen(true)}
+            updateAvailable={updateAvailable}
+            onOpenEndpointsModal={
+              showEndpoints ? () => setEndpointsModalOpen(true) : undefined
+            }
+            onOpenNotificationsModal={() => setNotificationsModalOpen(true)}
+            notificationBellStatus={deriveNotificationBellStatus({
+              currentSub: currentPushSub,
+              vapidMismatch: pushVapidMismatch,
+              needsReSync: pushNeedsReSync,
+              fallbackEnabled,
+              fallbackPrefs,
+              permission: notifPermission,
+            })}
+            onCycleTheme={cycleTheme}
+          />
+        </div>
+
+        <div
+          inert={preview.covering}
+          className={`h-full min-w-0 flex-1 ${
+            selectedSessionId || isCreatingChat ? "flex" : "hidden md:flex"
+          }`}
+        >
+          {newChatView !== "closed" && (
+            <div
+              hidden={!!selectedSessionId}
+              className={selectedSessionId ? undefined : "contents"}
+            >
+              <NewChatPane
+                onDraftChange={setHasNewChatPrompt}
+                agents={
+                  newChatEndpointId === "local"
+                    ? agents
+                    : (agentsByEndpoint[newChatEndpointId] ?? [])
+                }
+                endpoints={endpoints}
+                targetEndpointId={newChatEndpointId}
+                remoteAgentsError={
+                  newChatEndpointId !== "local" ? remoteAgentsError : null
+                }
+                onSelectTargetEndpoint={handleSelectNewChatEndpoint}
+                selectedSidebarAgent={selectedSidebarAgent}
+                workspaces={workspaces}
+                workspacesLoading={workspacesLoading}
+                configOptionsByAgent={agentConfigOptions}
+                configLoadingAgent={agentConfigLoading}
+                modelPreferences={choices}
+                onChooseModel={remember}
+                restoredDraft={restoredDraft}
+                onRequestAgentConfig={requestAgentConfigOptions}
+                onCreateSession={handleCreateSession}
+                onBackMobile={handleBackMobile}
+                onOpenDoctorModal={() => setDoctorModalOpen(true)}
+                onAuthError={(err) => {
+                  if (isAuthOrOriginError(err)) {
+                    void checkAuth();
+                  }
+                }}
+              />
+            </div>
+          )}
+          {(newChatView === "closed" || !!selectedSessionId) && (
+            <PreviewLinks.Provider value={preview.open}>
+              <TranscriptPane
+                session={selectedSession}
+                configOptions={
+                  sessionConfigOptions?.sessionId === selectedSessionId
+                    ? sessionConfigOptions.options
+                    : null
+                }
+                configOptionsLoading={configOptionsLoading}
+                events={currentHistory ? events : []}
+                readingPositions={readingPositions.current}
+                previewCovering={preview.covering}
+                earlierTurns={earlierTurns}
+                replayComplete={replayComplete}
+                startup={startup.phase}
+                optimisticUserText={
+                  optimisticUserMessage?.sessionId === selectedSessionId
+                    ? optimisticUserMessage.text
+                    : null
+                }
+                pendingInteractions={currentHistory ? pendingInteractions : []}
+                loading={!currentHistory || eventsLoading}
+                connectionState={selectedSessionId ? sessionConn : globalConn}
+                globalConnectionState={globalConn}
+                podiumSettings={podiumSettings}
+                resolvedTheme={resolvedTheme}
+                hasRemoteEndpoints={endpoints.length > 0}
+                streamError={streamError}
+                onRetryStream={() => {
+                  if (selectedEndpointDegraded && selectedPeer) {
+                    const epId = selectedPeer.id;
+                    const sessionId = selectedSessionId;
+                    const openEpoch = streamOpenEpochRef.current;
+                    if (endpointProbeInFlightRef.current.has(epId)) {
+                      return;
+                    }
+                    endpointProbeInFlightRef.current.add(epId);
+                    void handleTestSavedEndpoint(epId)
+                      .then((result) => {
+                        if (
+                          selectedSessionIdRef.current !== sessionId ||
+                          streamOpenEpochRef.current !== openEpoch
+                        ) {
+                          return;
+                        }
+                        if (result.ok) {
+                          setPeerStreamError(null);
+                        } else if (sessionId) {
+                          setPeerStreamError({
+                            sessionId,
+                            code: result.code,
+                            message: result.message,
+                          });
+                        }
+                      })
+                      .catch((err) => {
+                        if (
+                          selectedSessionIdRef.current !== sessionId ||
+                          streamOpenEpochRef.current !== openEpoch
+                        ) {
+                          return;
+                        }
+                        if (isAuthOrOriginError(err)) {
+                          void checkAuth();
+                          return;
+                        }
+                        if (sessionId) {
+                          setPeerStreamError({
+                            sessionId,
+                            code:
+                              err instanceof ApiError && err.code
+                                ? err.code
+                                : "endpoint_unreachable",
+                            message:
+                              err instanceof Error
+                                ? err.message
+                                : "Failed to reach remote host.",
+                          });
+                        }
+                      })
+                      .finally(() => {
+                        endpointProbeInFlightRef.current.delete(epId);
+                      });
+                    return;
+                  }
+                  setPeerStreamError(null);
+                  if (!selectedRow || startup.phase === "stalled")
+                    return startup.retry();
+                  setStreamRetryNonce((n) => n + 1);
+                }}
+                onStartNewChat={handleStartNewChat}
+                onRestoreOptimisticToDraft={handleRestoreOptimisticToDraft}
+                onBackMobile={handleBackMobile}
+                pendingTarget={pendingTarget}
+                onPendingSelect={setPendingTarget}
+                onNextPending={pendingTargets.length ? goToPending : undefined}
+                forking={
+                  selectedSessionId !== null &&
+                  forkingSessionId === selectedSessionId
+                }
+                forkDisabled={forkingSessionId !== null || !ownerReady}
+                ownerReady={ownerReady}
+                onForkSession={handleForkSession}
+                replyDrafts={drafts}
+                onRetryReply={retryReply}
+                onRefreshLiveSession={
+                  startup.complete ? refreshLiveSession : undefined
+                }
+                deliveryReady={
+                  replyReady && !!selectedRow && !retired(selectedRow.id)
+                }
+                onSelectSession={handleSelectSession}
+                onRenameSession={handleRenameSession}
+                onUpdateSessionConfig={handleUpdateSessionConfig}
+                onRefreshSession={handleRefreshSelectedSession}
+                onSendMessage={handleSendMessage}
+                onInterruptTurn={handleInterruptTurn}
+                onRespondInteraction={handleRespondInteraction}
+                onToggleAwayMode={handleToggleAwayMode}
+                onOpenRemoteApprovalModal={() => {
+                  setRemoteModalReturnFocusSelector(undefined);
+                  setRemoteModalOpen(true);
+                }}
+              />
+            </PreviewLinks.Provider>
+          )}
+        </div>
+        {preview.current && selectedSession && previewOwner?.nodeId && (
+          <ResourcePreview
+            key={preview.current.id}
+            entry={preview.current}
+            preview={preview}
+            sessionId={selectedSession.id}
+            ownerNodeId={previewOwner.nodeId}
+            ownerReady={ownerReady}
+            canUpdateAccess={
+              authStatus.adminKeyConfigured &&
+              (selectedSessionEndpointId === "local" ||
+                !!selectedPeer?.hasApiKey)
+            }
+            host={
+              previewOwner.hostname ||
+              selectedSession.endpointName ||
+              "Session host"
+            }
+            theme={resolvedTheme}
+            onAuthError={handleControlError}
+          />
+        )}
+      </div>
+
+      {doctorModalOpen && (
+        <DoctorModal
+          open={doctorModalOpen}
+          updateAvailable={updateAvailable}
+          confirmReload={
+            drafts.hasUnsavedWork() ||
+            newChatView !== "closed" ||
+            pendingInteractions.length > 0
+          }
+          agents={agents}
+          endpoints={endpoints}
+          agentsByEndpoint={agentsByEndpoint}
+          podiumSettings={podiumSettings}
+          onClose={() => setDoctorModalOpen(false)}
+          onRefresh={handleRefreshEnvironment}
+          onOpenRemoteApprovalModal={() => {
+            setRemoteModalReturnFocusSelector("[data-doctor-trigger]");
+            setRemoteModalOpen(true);
+          }}
+        />
+      )}
+
+      {showEndpoints && endpointsModalOpen && (
+        <Suspense fallback={null}>
+          <EndpointsModal
+            open={endpointsModalOpen}
+            localNode={localNode}
+            endpoints={endpoints}
+            federationAllowed={endpointAccess.federationAllowed}
+            onClose={() => setEndpointsModalOpen(false)}
+            onTestCandidate={testCandidateEndpoint}
+            onTestSaved={handleTestSavedEndpoint}
+            onCreateEndpoint={handleCreateEndpoint}
+            onUpdateEndpoint={handleUpdateEndpoint}
+            onDeleteEndpoint={handleDeleteEndpoint}
+          />
+        </Suspense>
+      )}
+
+      {notificationsModalOpen && (
+        <Suspense fallback={null}>
+          <NotificationsModal
+            open={notificationsModalOpen}
+            onClose={() => setNotificationsModalOpen(false)}
+            fallbackEnabled={fallbackEnabled}
+            fallbackPrefs={fallbackPrefs}
+            onUpdateFallback={(enabled, prefs) => {
+              setFallbackEnabled(enabled);
+              setFallbackPrefs(prefs);
+              writeBrowserFallbackEnabled(enabled);
+              writeBrowserFallbackPrefs(prefs);
+            }}
+            onSyncComplete={({
+              currentSub,
+              vapidMismatch,
+              needsReSync,
+              permission,
+            }) => {
+              setCurrentPushSub(currentSub);
+              setPushVapidMismatch(vapidMismatch);
+              setPushNeedsReSync(needsReSync);
+              setNotifPermission(permission);
+            }}
+            onAuthError={(err) => {
+              if (isAuthOrOriginError(err)) {
+                void checkAuth();
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
+      {remoteModalOpen && (
+        <Suspense fallback={null}>
+          <RemoteApprovalModal
+            open={remoteModalOpen}
+            settings={podiumSettings}
+            returnFocusSelector={remoteModalReturnFocusSelector}
+            onClose={() => {
+              setRemoteModalOpen(false);
+              setRemoteModalReturnFocusSelector(undefined);
+            }}
+            onInstallHook={handleInstallClaudeHook}
+            onUninstallHook={handleUninstallClaudeHook}
+            onToggleAwayMode={handleToggleAwayMode}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+}

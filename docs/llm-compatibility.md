@@ -27,7 +27,7 @@ The running [`/openapi.json`](http://127.0.0.1:23333/openapi.json) lists routes.
 
 ## Request Examples
 
-Replace each example model with an available Copilot model. `YOUR_LLM_API_KEY` means the key set with **Agent Maestro: Set LLM API Key**; omit that header if server authentication is disabled. These requests generate model output and consume model quota.
+Replace each example model with an available Copilot model. `YOUR_LLM_API_KEY` means the key set with **Agent Maestro: Set LLM API Key**; omit the header only for direct local requests when no LLM key is set. An Admin key alone keeps local model access available. Remote inference always requires a key. These requests generate model output and consume model quota.
 
 ### Anthropic
 

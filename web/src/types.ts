@@ -1,0 +1,539 @@
+export type AgentId = "codex" | "claude" | "copilot" | "antigravity";
+
+export const MAX_SESSION_TITLE_LENGTH = 140;
+
+export function normalizeSessionTitle(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+export interface AgentCapabilities {
+  discoverSessions: boolean;
+  liveTail: boolean;
+  sendMessage: boolean;
+  replyToExternalSession?: boolean;
+  steerTurn: boolean;
+  approveInteraction: boolean;
+  interruptTurn: boolean;
+  forkSession: boolean;
+  renameSession: boolean;
+  configureSession: boolean;
+  createSession: boolean;
+}
+
+export interface SessionConfigOption {
+  value: string;
+  label: string;
+  description?: string;
+  dangerous?: boolean;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
+}
+
+export interface SessionConfig {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
+export type ModelChoice = Pick<SessionConfig, "model" | "effort">;
+export type ModelPreferences = Partial<Record<AgentId, ModelChoice>>;
+
+export interface SessionConfigOptions {
+  models: SessionConfigOption[];
+  efforts: SessionConfigOption[];
+  permissionModes: SessionConfigOption[];
+  current?: SessionConfig;
+  editable: {
+    model: boolean;
+    effort: boolean;
+    permissionMode: boolean;
+  };
+}
+
+export interface UpdateSessionConfigInput {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
+export interface AgentInfo {
+  id: AgentId;
+  displayName: string;
+  installed: boolean;
+  cliAvailable?: boolean;
+  connector?: { status: "absent" | "installed" | "repair"; connected: number };
+  cliVersion?: string;
+  storagePath?: string;
+  storageReadable: boolean;
+  sessionCount: number;
+  sessionCountCapped?: boolean;
+  capabilities: AgentCapabilities;
+  warnings: string[];
+}
+
+export type SessionControlMode = "discovered" | "attached" | "managed";
+
+export type SessionStatus =
+  "idle" | "running" | "waiting_approval" | "waiting_question" | "error";
+
+export type SessionLockState = "available" | "busy";
+
+export type InteractionKind =
+  "command_approval" | "file_change_approval" | "user_input";
+
+export type ApprovalAction = "accept" | "accept_session" | "decline" | "cancel";
+
+export interface InteractionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface InteractionQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: InteractionOption[];
+  multiSelect?: boolean;
+  allowCustomAnswer?: boolean;
+  isSecret?: boolean;
+}
+
+export interface PendingInteraction {
+  requestId: string;
+  sessionId: string;
+  turnId?: string;
+  ts: string;
+  kind: InteractionKind;
+  title: string;
+  detail?: string;
+  command?: string;
+  cwd?: string;
+  reason?: string;
+  sessionScopeSummary?: string;
+  sessionScopeRules?: string[];
+  actions?: ApprovalAction[];
+  questions?: InteractionQuestion[];
+}
+
+export type InteractionOutcome =
+  | "accepted"
+  | "declined"
+  | "cancelled"
+  | "answered"
+  | "resolved_elsewhere"
+  | "expired";
+
+export interface InteractionResolution {
+  requestId: string;
+  sessionId: string;
+  outcome: InteractionOutcome;
+}
+
+export type SendMessageMode = "auto" | "start" | "steer" | "externalReply";
+
+export interface SendMessageResult {
+  action: "started" | "steered" | "submitted";
+  receiptId?: string;
+  turnId?: string;
+}
+
+export interface CreateSessionInput {
+  agentId: AgentId;
+  cwd: string;
+  text: string;
+  config?: SessionConfig;
+  clientRequestId?: string;
+  endpointId?: string;
+}
+
+export interface CreateSessionResult {
+  session: UnifiedSession;
+  turnId?: string;
+}
+
+export interface ForkSessionInput {
+  title?: string;
+  clientRequestId?: string;
+}
+
+export interface ForkSessionResult {
+  session: UnifiedSession;
+  forkedFrom: string;
+}
+
+export interface WorkspaceSuggestion {
+  path: string;
+  name: string;
+  source: "vscode" | "recent";
+  lastUsedAt?: string;
+}
+
+export interface PodiumWorkspacesResponse {
+  vscodeWorkspaces: WorkspaceSuggestion[];
+  recentWorkspaces: WorkspaceSuggestion[];
+  homeDir: string | null;
+  allowOutsideWorkspaceAccess: boolean;
+}
+
+export interface PodiumDirectoryEntry {
+  name: string;
+  path: string;
+}
+
+export interface PodiumDirectoriesResponse {
+  path: string;
+  parent: string | null;
+  directories: PodiumDirectoryEntry[];
+  truncated?: boolean;
+}
+
+export type InteractionReply =
+  | { kind: "approval"; decision: ApprovalAction }
+  | { kind: "user_input"; answers: Record<string, string[]> }
+  | { kind: "cancel" };
+
+export interface UnifiedSession {
+  id: string;
+  agentId: AgentId;
+  nativeId: string;
+  title: string;
+  cwd: string;
+  source: string;
+  controlMode: SessionControlMode;
+  status: SessionStatus;
+  capabilities: AgentCapabilities;
+  config?: SessionConfig;
+  activeTurnId?: string;
+  /** Opaque marker for comparing the owner and turn across offer renewals. */
+  externalReplyContext?: string;
+  externalReplyToken?: string;
+  /** Selected detail only. Retry the external check without attempting a managed resume. */
+  externalReplyBlockedReason?: string;
+  lockState?: SessionLockState;
+  lockReason?: string;
+  lastError?: string;
+  forkedFrom?: string;
+  pendingInteractions?: PendingInteraction[];
+  /** Native prompt visible in a transcript. Never a control request ID. */
+  observedRequestId?: string;
+  /** Concurrent approval prompts beyond the first, for alert deduplication only. */
+  additionalApprovalIds?: string[];
+  endpointId?: string;
+  endpointName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ToolKind =
+  | "command"
+  | "file_read"
+  | "file_edit"
+  | "search"
+  | "web"
+  | "mcp"
+  | "subagent"
+  | "other";
+
+export type AssistantMessagePhase = "commentary" | "final";
+
+export type UnifiedEvent =
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "user_message";
+      clientId?: string;
+      id: string;
+      text: string;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "assistant_text";
+      id: string;
+      text: string;
+      phase?: AssistantMessagePhase;
+      delta?: boolean;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "assistant_thinking";
+      id: string;
+      text: string;
+      delta?: boolean;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "tool_call";
+      callId: string;
+      name: string;
+      kind: ToolKind;
+      summary?: string;
+      input?: unknown;
+      meta?: Record<string, unknown>;
+      status: "running" | "done" | "error";
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "tool_result";
+      callId: string;
+      output: string;
+      questionAnswers?: Record<string, string>;
+      approval?: {
+        decision: "accepted" | "declined" | "cancelled";
+        byPolicy?: boolean;
+      };
+      isError?: boolean;
+      exitCode?: number;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "turn_status";
+      status: SessionStatus;
+      error?: string;
+    };
+
+export interface SessionDelta {
+  type: "session_upsert" | "session_removed";
+  session?: UnifiedSession;
+  sessionId: string;
+  reason?: string;
+}
+
+export interface AuthStatus {
+  authRequired: boolean;
+  authenticated: boolean;
+  adminKeyConfigured: boolean;
+}
+
+export type ConnectionState = "connected" | "reconnecting" | "offline";
+
+export type ClaudeHookState =
+  | "not_installed"
+  | "installed"
+  | "port_mismatch"
+  | "secret_mismatch"
+  | "secret_locked"
+  | "invalid_settings"
+  | "unsupported";
+
+export interface ClaudeHookStatus {
+  installed: boolean;
+  state: ClaudeHookState;
+  settingsPath: string;
+  configuredUrl?: string;
+  expectedUrl: string;
+  warning?: string;
+}
+
+export interface PodiumSettings {
+  serverInstanceId: string;
+  version: number;
+  awayMode: boolean;
+  awayModeEffective: boolean;
+  activeClients: number;
+  pushResponderActive?: boolean;
+  claudeHook: ClaudeHookStatus;
+}
+
+export interface PodiumNodeInfo {
+  nodeId: string;
+  hostname: string;
+  version: string;
+  platform: string;
+  pathSeparator: "/" | "\\";
+  protocolVersion: 1;
+  authRequired: boolean;
+}
+
+export type EndpointStatus =
+  | "connecting"
+  | "connected"
+  | "unreachable"
+  | "auth_error"
+  | "secret_locked"
+  | "node_mismatch"
+  | "auth_required_unconfirmed"
+  | "disabled"
+  | "federation_unavailable";
+
+export interface EndpointPublicView {
+  privateTunnel?: boolean;
+  id: string;
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+  hasApiKey: boolean;
+  status: EndpointStatus;
+  lastError?: string;
+  lastErrorCode?: string;
+  latencyMs?: number;
+  nodeId?: string;
+  hostname?: string;
+  version?: string;
+  platform?: string;
+  pathSeparator?: "/" | "\\";
+  replacedEndpointId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EndpointsListResponse {
+  local: PodiumNodeInfo;
+  endpoints: EndpointPublicView[];
+  federationAllowed: boolean;
+  federationReason?: "admin_key_required" | "disabled";
+}
+
+export type EndpointTestResult =
+  | {
+      ok: true;
+      node: PodiumNodeInfo;
+      latencyMs: number;
+      unauthenticatedRemoteWarning?: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      latencyMs?: number;
+    };
+
+export interface NotificationPreferences {
+  approval: boolean;
+  error: boolean;
+  turnComplete: boolean;
+  muted: boolean;
+}
+
+export interface PushSubscriptionPublicView {
+  id: string;
+  label: string;
+  endpointHost: string;
+  registeredOrigin?: string;
+  preferences: NotificationPreferences;
+  reauthRequired: boolean;
+  watcherEligible?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastAcceptedAt?: string;
+  lastErrorAt?: string;
+  lastErrorCode?: string;
+  consecutiveFailures: number;
+}
+
+export interface NotificationsConfigResponse {
+  notificationsAllowed: boolean;
+  notificationsReason?: "admin_key_required";
+  vapidPublicKey: string | null;
+  vapidReady: boolean;
+  secretLocked?: boolean;
+  secretCorrupt?: boolean;
+  authRequired: boolean;
+  subscriptions: PushSubscriptionPublicView[];
+}
+
+export interface UpsertPushSubscriptionInput {
+  endpoint: string;
+  previousEndpoint?: string;
+  replaceOnly?: boolean;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  label?: string;
+  preferences?: Partial<NotificationPreferences>;
+}
+
+export type PushTestResult =
+  | {
+      ok: true;
+      status: number;
+      latencyMs: number;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      removed?: boolean;
+    };
+
+export interface CreateEndpointInput {
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+  enabled?: boolean;
+  allowUnauthenticatedRemote?: boolean;
+}
+
+export interface UpdateEndpointInput {
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  enabled?: boolean;
+  allowUnauthenticatedRemote?: boolean;
+}
+
+export interface EndpointStatusEvent {
+  privateTunnel?: boolean;
+  endpointId: string;
+  status: EndpointStatus;
+  latencyMs?: number;
+  lastError?: string;
+  lastErrorCode?: string;
+  node?: Partial<PodiumNodeInfo>;
+}
+
+export interface EndpointSessionsSyncEvent {
+  stale?: boolean;
+  liveRequestKeys?: string[];
+  endpointId: string;
+  generation: number;
+  sessions: UnifiedSession[];
+}
+
+export interface EndpointRemovedEvent {
+  endpointId: string;
+}
+
+export interface PeerStreamErrorEvent {
+  sessionId: string;
+  endpointId: string;
+  code: string;
+  message: string;
+}
+
+export function getSessionEndpointId(
+  session: Pick<UnifiedSession, "id" | "endpointId"> | null | undefined,
+): string {
+  if (!session) {
+    return "local";
+  }
+  if (session.endpointId && session.endpointId !== "local") {
+    return session.endpointId;
+  }
+  return getEndpointIdFromSessionId(session.id);
+}
+
+export function getEndpointIdFromSessionId(id: string | null): string {
+  if (!id?.startsWith("ep:")) return "local";
+  const end = id.indexOf(":", 3);
+  return end > 3 ? id.slice(3, end) : "local";
+}
+
+export function isRemoteSession(
+  session: Pick<UnifiedSession, "id" | "endpointId"> | null | undefined,
+): boolean {
+  return getSessionEndpointId(session) !== "local";
+}

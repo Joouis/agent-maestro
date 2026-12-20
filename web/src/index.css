@@ -1,0 +1,307 @@
+@import "tailwindcss";
+@import "../../assets/fonts/fonts.css";
+@source not "./**/*.test.ts";
+@source not "./**/*.test.tsx";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@utility text-podium-status {
+  color: var(--color-slate-700);
+  @variant dark {
+    color: #cbd5e1;
+  }
+}
+
+@utility podium-pending-icon {
+  color: var(--color-sky-700);
+  stroke-width: 2.15;
+  @variant dark {
+    color: var(--color-indigo-300);
+  }
+}
+
+@theme {
+  --font-sans: var(--maestro-sans);
+  --font-mono: var(--maestro-mono);
+
+  --animate-podium-breathe: podium-breathe 3s cubic-bezier(0.4, 0, 0.6, 1)
+    infinite;
+  --animate-podium-reply: podium-reply 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+
+  @keyframes podium-breathe {
+    0%,
+    100% {
+      opacity: 0.25;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  @keyframes podium-reply {
+    50% {
+      border-color: color-mix(
+        in oklab,
+        var(--color-indigo-400) 45%,
+        transparent
+      );
+    }
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  /* Apply thin subtle scrollbars to nested scroll containers (scrollbar-width does not inherit). */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
+  }
+
+  .dark * {
+    scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
+  }
+
+  [data-work-steps] {
+    scrollbar-width: none;
+  }
+
+  [data-work-steps]::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Keep the gutter stable on platforms with classic scrollbars. */
+  .podium-transcript:not([data-scrolling]) {
+    scrollbar-color: transparent transparent;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .podium-transcript:not([data-scrolling]) {
+      transition: scrollbar-color 150ms ease-out;
+    }
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior-x: none;
+  }
+
+  #root {
+    box-sizing: border-box;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+      env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="switch"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="switch"]:disabled {
+    cursor: not-allowed;
+  }
+
+  :where(button, [role="button"], [role="switch"], a, summary):focus-visible {
+    outline: 2px solid var(--color-indigo-500);
+    outline-offset: 2px;
+  }
+
+  .dark
+    :where(button, [role="button"], [role="switch"], a, summary):focus-visible {
+    outline-color: var(--color-indigo-400);
+  }
+}
+
+@media (pointer: coarse) and (display-mode: browser) {
+  /* Keep the page anchored when Safari moves its toolbars. Nested panes own scrolling. */
+  body {
+    position: fixed;
+    inset: 0;
+    height: auto;
+    overflow: clip;
+  }
+
+  /* Small form controls can leave the visual viewport zoomed after editing. */
+  :where(
+    input:not([type="checkbox"], [type="radio"]),
+    textarea,
+    select
+  ):enabled {
+    font-size: max(1rem, 16px);
+  }
+}
+
+@keyframes podium-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.podium-popover-enter {
+  animation: podium-popover-in 110ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: bottom;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .podium-popover-enter {
+    animation: none;
+  }
+}
+
+/* Lightweight markdown styling for assistant replies */
+.podium-markdown {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.podium-markdown > * + * {
+  margin-top: 0.65rem;
+}
+
+.podium-markdown h1,
+.podium-markdown h2,
+.podium-markdown h3,
+.podium-markdown h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 1rem;
+}
+
+.podium-markdown h1 {
+  font-size: 1.25rem;
+}
+
+.podium-markdown h2 {
+  font-size: 1.125rem;
+}
+
+.podium-markdown h3 {
+  font-size: 1rem;
+}
+
+.podium-markdown ul,
+.podium-markdown ol {
+  padding-left: 1.35rem;
+}
+
+.podium-markdown ul {
+  list-style-type: disc;
+}
+
+.podium-markdown ol {
+  list-style-type: decimal;
+}
+
+.podium-markdown li + li {
+  margin-top: 0.25rem;
+}
+
+.podium-markdown :not(pre) > code {
+  font-size: 0.84em;
+  padding: 0.14rem 0.38rem;
+  border-radius: 0.35rem;
+  background-color: rgba(99, 102, 241, 0.08);
+}
+
+.dark .podium-markdown :not(pre) > code {
+  background-color: rgba(129, 140, 248, 0.16);
+}
+
+.podium-markdown pre {
+  margin-top: 0.65rem;
+  padding: 0.8rem 0.95rem;
+  border-radius: 0.625rem;
+  overflow-x: auto;
+  background-color: #0f172a;
+  color: #e2e8f0;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.dark .podium-markdown pre {
+  background-color: #0f172a;
+  border: 1px solid rgba(51, 65, 85, 0.75);
+}
+
+.podium-markdown pre code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+}
+
+.podium-markdown blockquote {
+  border-left: 3px solid rgba(100, 116, 139, 0.4);
+  padding-left: 0.75rem;
+  color: inherit;
+  opacity: 0.85;
+}
+
+[data-preview-body] .podium-markdown :is(h1, h2, h3, h4, h5, h6) {
+  scroll-margin-top: 1.25rem;
+}
+[data-preview-body] .podium-markdown .contains-task-list {
+  list-style: none;
+  padding-left: 0;
+}
+[data-preview-body] .task-list-item input {
+  accent-color: var(--color-indigo-500);
+}
+
+.podium-file-link {
+  text-align: inherit;
+  overflow-wrap: anywhere;
+}
+
+.podium-markdown :is(a, .podium-file-link) {
+  color: #4f46e5;
+  text-decoration: underline;
+  text-decoration-color: rgba(79, 70, 229, 0.35);
+  text-underline-offset: 2px;
+  transition: text-decoration-color 150ms ease;
+}
+
+.podium-markdown :is(a, .podium-file-link):hover {
+  text-decoration-color: currentColor;
+}
+
+.dark .podium-markdown :is(a, .podium-file-link) {
+  color: #818cf8;
+  text-decoration-color: rgba(129, 140, 248, 0.4);
+}
+
+.podium-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  display: block;
+  overflow-x: auto;
+}
+
+.podium-markdown th,
+.podium-markdown td {
+  border: 1px solid rgba(100, 116, 139, 0.28);
+  padding: 0.35rem 0.6rem;
+  text-align: left;
+}
+
+.podium-markdown th {
+  font-weight: 600;
+  background-color: rgba(148, 163, 184, 0.08);
+}

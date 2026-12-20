@@ -39,6 +39,7 @@ Follow existing `suite` / `test` conventions with Node `assert`. Cover the obser
 Unit tests do not prove UI behavior or live provider compatibility. Record the AM revision, VS Code/client versions, model, isolated ports, expected output, and relevant AM logs for manual runs. Avoid sharing raw request/session logs without applying the [logging guidance](llm-compatibility.md#diagnostic-logs).
 
 - Use the [Codex collaboration runbook](codex-multi-agent-e2e.md) for Responses namespace/plaintext collaboration changes.
+- Run the [Podium browser E2E smoke checks](../.agents/skills/podium-e2e/SKILL.md#idle-replies-to-an-external-session) for affected Podium flows before the final review council. Record receipt and actual same-thread pickup separately. Identify real providers, local model fixtures and untested platforms.
 - Recheck [image MIME behavior](vscode-image-mime-defect.md) when changing the VS Code engine.
 - For documentation-only edits, check links, anchors, examples, and diagrams. Build the website if its source changes; model requests and a full extension-host run are unnecessary unless behavior also changes.
 
@@ -50,7 +51,7 @@ This opt-in check consumes Copilot model quota. It complements extension-host te
 
 1. Record the candidate commit, AM version, VS Code build, bundled Copilot version, all three CLI versions, and the exact model IDs. Use the intended release host; testing Insiders does not establish compatibility with stable VS Code.
 2. Build the candidate and launch its **full extension** in a dedicated VS Code development window. Use an empty window so proxy error diagnostics cannot write into the inspected repository. A route-only harness does not cover extension activation, authentication, or the full proxy server.
-3. Set unused ports through `AGENT_MAESTRO_PROXY_PORT` and `AGENT_MAESTRO_MCP_PORT`, and verify the actual listener. Leave existing AM windows and services untouched. Check `/openapi.json` and `/api/v1/lm/chatModels`, and confirm the resolved models use the intended provider.
+3. Set an unused port through `AGENT_MAESTRO_PROXY_PORT`, and verify the actual listener. Leave existing AM windows and services untouched. Check `/openapi.json` and `/api/v1/lm/chatModels`, and confirm the resolved models use the intended provider.
 4. Record the fixture repository's commit and working-tree status. Obtain any required workspace-trust approval; VS Code and the CLIs maintain separate trust state. Do not silently trust a folder or bypass tool permissions.
 5. Record the [Copilot cache mode](copilot-gpt-prompt-cache.md). Recommend implicit mode for AM's GPT requests, but never change shared User/Workspace settings without approval. If the user keeps an unset value, record the mode as unknown rather than inferring it from the visible default.
 
@@ -60,14 +61,17 @@ Use loopback URLs and per-process configuration. If AM authentication is enabled
 
 Use an available model from the appropriate family for each protocol:
 
-| Client      | AM base URL                             | Expected inference endpoint                                    |
-| ----------- | --------------------------------------- | -------------------------------------------------------------- |
-| Codex CLI   | `http://127.0.0.1:<port>/api/openai/v1` | `POST /api/openai/v1/responses`                                |
-| Claude Code | `http://127.0.0.1:<port>/api/anthropic` | `POST /api/anthropic/v1/messages`                              |
-| Gemini CLI  | `http://127.0.0.1:<port>/api/gemini`    | `POST /api/gemini/v1beta/models/<model>:streamGenerateContent` |
-| Grok Build  | `http://127.0.0.1:<port>/api/openai/v1` | `POST /api/openai/v1/chat/completions`                         |
+| Client          | AM base URL                             | Expected inference endpoint                                    |
+| --------------- | --------------------------------------- | -------------------------------------------------------------- |
+| Codex CLI       | `http://127.0.0.1:<port>/api/openai/v1` | `POST /api/openai/v1/responses`                                |
+| Claude Code     | `http://127.0.0.1:<port>/api/anthropic` | `POST /api/anthropic/v1/messages`                              |
+| Antigravity CLI | `http://127.0.0.1:<port>/api/gemini`    | `POST /api/gemini/v1beta/models/<model>:streamGenerateContent` |
+| Gemini CLI      | `http://127.0.0.1:<port>/api/gemini`    | `POST /api/gemini/v1beta/models/<model>:streamGenerateContent` |
+| Grok Build      | `http://127.0.0.1:<port>/api/openai/v1` | `POST /api/openai/v1/chat/completions`                         |
 
-For Codex, use a temporary Responses provider or `--config` overrides, `--ignore-user-config`, `--ephemeral`, `--sandbox read-only`, and `--json`. For Claude Code, set `ANTHROPIC_BASE_URL` and the test authentication variables; use read-only tools such as `Read,Grep,Glob` and streaming JSON output. Where supported, `--bare`, `--restricted`, and `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` avoid unrelated hooks, plugins, and MCP servers. Do not use approval-bypass modes.
+For Codex, use a temporary Responses provider or `--config` overrides, `--ignore-user-config`, `--ephemeral`, `--sandbox read-only` (or `--sandbox workspace-write` in the write/refactor smoke mode), and `--json`. For Claude Code, set `ANTHROPIC_BASE_URL` and the test authentication variables; point `CLAUDE_CONFIG_DIR` to an isolated temporary directory and pass `--settings '{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:<port>/api/anthropic"}}'` so user `~/.claude/settings.json` cannot redirect requests back to port `23333`. Use read-only tools such as `Read,Grep,Glob` (or add `Edit,Bash` in the write/refactor smoke mode) and streaming JSON output. Where supported, `--bare`, `--restricted`, and `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` avoid unrelated hooks, plugins, and MCP servers. Do not use approval-bypass modes unless running inside an isolated disposable fixture repo.
+
+For Antigravity CLI (`agy`), set `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:<port>/api/gemini` and `GEMINI_API_KEY`, pass `--model <model> --output-format stream-json --mode plan` (or `--mode accept-edits` in the write/refactor smoke mode), and place `-p "$PROMPT"` with the prompt directly after `-p` (since `-p` consumes the next argument as the prompt). When launching `agy` from inside an existing `agy` session, unset inherited `ANTIGRAVITY_*` environment variables so the child run does not bind to the parent session.
 
 For Grok Build, point a custom model at the OpenAI Chat Completions base URL with `api_key` set to the temporary test key, then start with `grok -m <catalog-key>`. Leave `supports_backend_search` unset so Grok Build keeps its own client web search. Use an isolated `GROK_HOME` so the run does not rewrite `~/.grok/config.toml`.
 
@@ -77,8 +81,8 @@ Give each client the **same user prompt** against the same fixture revision. Kee
 
 ```text
 Perform a bounded, read-only security inspection of this checkout.
-Follow one MCP tool-invocation flow through its input, approval/trust checks,
-and execution or resource-access endpoint. Inspect at most 10 source files.
+Follow one authenticated control-API flow through its input, access checks,
+and file or workspace endpoint. Inspect at most 10 source files.
 Use only local source reads and searches. Do not modify files or settings,
 run builds/tests/application code or exploits, install anything, start agents
 or services, use network tools, or access credentials/private user data.

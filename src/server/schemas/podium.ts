@@ -1,0 +1,917 @@
+import { z } from "@hono/zod-openapi";
+
+import {
+  AGENT_IDS,
+  MAX_SESSION_TITLE_LENGTH,
+  normalizeSessionTitle,
+} from "../../agents/types";
+
+export const AgentIdSchema = z.enum(AGENT_IDS);
+
+export const MAX_MESSAGE_TEXT_LENGTH = 65_536;
+export const MAX_CWD_PATH_LENGTH = 4_096;
+
+const PATH_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const CLIENT_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
+
+export const MAX_PREVIEW_TEXT_BYTES = 512 * 1024;
+export const MAX_PREVIEW_HTML_BYTES = 4 * 1024 * 1024;
+export const MAX_PREVIEW_IMAGE_BYTES = 4 * 1024 * 1024;
+const previewPath = z
+  .string()
+  .min(1)
+  .max(MAX_CWD_PATH_LENGTH)
+  .refine((p) => !PATH_CONTROL_CHAR_PATTERN.test(p));
+export const WorkspaceAccessSchema = z
+  .object({
+    ownerNodeId: z.string().min(1).max(128),
+    allowOutsideWorkspaceAccess: z.boolean(),
+  })
+  .strict();
+export const UpdateWorkspaceAccessSchema = WorkspaceAccessSchema.extend({
+  endpointId: z.string().min(1).max(32).optional(),
+}).strict();
+export type WorkspaceAccess = z.infer<typeof WorkspaceAccessSchema>;
+
+export const SessionPreviewRequestSchema = z
+  .object({
+    ownerNodeId: z.string().min(1).max(128),
+    path: previewPath,
+    relativeTo: previewPath.optional(),
+  })
+  .strict();
+export type SessionPreviewRequest = z.infer<typeof SessionPreviewRequestSchema>;
+const previewText = (maxBytes: number) =>
+  z
+    .string()
+    .max(maxBytes)
+    .refine((value) => Buffer.byteLength(value, "utf8") <= maxBytes);
+
+export const SessionPreviewSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.enum(["markdown", "text"]),
+    path: previewPath,
+    content: previewText(MAX_PREVIEW_TEXT_BYTES),
+  }),
+  z.object({
+    kind: z.literal("html"),
+    path: previewPath,
+    content: previewText(MAX_PREVIEW_HTML_BYTES),
+  }),
+  z.object({
+    kind: z.literal("image"),
+    path: previewPath,
+    mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]),
+    content: z.string().max(Math.ceil(MAX_PREVIEW_IMAGE_BYTES / 3) * 4),
+  }),
+]);
+export type SessionPreview = z.infer<typeof SessionPreviewSchema>;
+
+export const AgentCapabilitiesSchema = z.object({
+  discoverSessions: z.boolean(),
+  liveTail: z.boolean(),
+  sendMessage: z.boolean(),
+  replyToExternalSession: z.boolean().optional(),
+  steerTurn: z.boolean(),
+  approveInteraction: z.boolean(),
+  interruptTurn: z.boolean(),
+  forkSession: z.boolean(),
+  renameSession: z.boolean(),
+  configureSession: z.boolean(),
+  createSession: z.boolean(),
+});
+
+export const SessionConfigOptionSchema = z
+  .object({
+    value: z.string(),
+    label: z.string(),
+    description: z.string().optional(),
+    dangerous: z.boolean().optional(),
+    supportedEfforts: z.array(z.string()).optional(),
+    defaultEffort: z.string().optional(),
+  })
+  .openapi("SessionConfigOption");
+
+export const SessionConfigSchema = z
+  .object({
+    model: z.string().optional(),
+    effort: z.string().optional(),
+    permissionMode: z.string().optional(),
+  })
+  .openapi("SessionConfig");
+
+export const SessionConfigOptionsSchema = z
+  .object({
+    models: z.array(SessionConfigOptionSchema),
+    efforts: z.array(SessionConfigOptionSchema),
+    permissionModes: z.array(SessionConfigOptionSchema),
+    current: SessionConfigSchema.optional(),
+    editable: z.object({
+      model: z.boolean(),
+      effort: z.boolean(),
+      permissionMode: z.boolean(),
+    }),
+  })
+  .openapi("SessionConfigOptions");
+
+const CONFIG_VALUE_PATTERN = /^[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*$/;
+
+export const SessionConfigOverrideFieldsSchema = z.object({
+  model: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .regex(
+      CONFIG_VALUE_PATTERN,
+      "Model value cannot start with '-' or contain whitespace/control characters",
+    )
+    .optional(),
+  effort: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(
+      CONFIG_VALUE_PATTERN,
+      "Effort value cannot start with '-' or contain whitespace/control characters",
+    )
+    .optional(),
+  permissionMode: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(
+      CONFIG_VALUE_PATTERN,
+      "Permission mode cannot start with '-' or contain whitespace/control characters",
+    )
+    .optional(),
+});
+
+export const UpdateSessionConfigRequestSchema =
+  SessionConfigOverrideFieldsSchema.refine(
+    (data) =>
+      data.model !== undefined ||
+      data.effort !== undefined ||
+      data.permissionMode !== undefined,
+    {
+      message:
+        "At least one configuration field (model, effort, or permissionMode) must be provided",
+    },
+  ).openapi("UpdateSessionConfigRequest");
+
+export const AgentInfoSchema = z
+  .object({
+    id: AgentIdSchema,
+    displayName: z.string(),
+    installed: z.boolean(),
+    cliAvailable: z.boolean().optional(),
+    connector: z
+      .object({
+        status: z.enum(["absent", "installed", "repair"]),
+        connected: z.number().int().nonnegative(),
+      })
+      .optional(),
+    cliVersion: z.string().optional(),
+    storagePath: z.string().optional(),
+    storageReadable: z.boolean(),
+    sessionCount: z.number().int().nonnegative(),
+    sessionCountCapped: z.boolean().optional(),
+    capabilities: AgentCapabilitiesSchema,
+    warnings: z.array(z.string()),
+  })
+  .openapi("AgentInfo");
+
+export const SessionControlModeSchema = z.enum([
+  "discovered",
+  "attached",
+  "managed",
+]);
+
+export const SessionStatusSchema = z.enum([
+  "idle",
+  "running",
+  "waiting_approval",
+  "waiting_question",
+  "error",
+]);
+
+export const SessionLockStateSchema = z.enum(["available", "busy"]);
+
+export const InteractionKindSchema = z.enum([
+  "command_approval",
+  "file_change_approval",
+  "user_input",
+]);
+
+export const ApprovalActionSchema = z.enum([
+  "accept",
+  "accept_session",
+  "decline",
+  "cancel",
+]);
+
+export const InteractionOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().optional(),
+});
+
+export const InteractionQuestionSchema = z.object({
+  id: z.string(),
+  header: z.string(),
+  question: z.string(),
+  options: z.array(InteractionOptionSchema),
+  multiSelect: z.boolean().optional(),
+  allowCustomAnswer: z.boolean().optional(),
+  isSecret: z.boolean().optional(),
+});
+
+export const PendingInteractionSchema = z
+  .object({
+    requestId: z.string(),
+    sessionId: z.string(),
+    turnId: z.string().optional(),
+    ts: z.string(),
+    kind: InteractionKindSchema,
+    title: z.string(),
+    detail: z.string().optional(),
+    command: z.string().optional(),
+    cwd: z.string().optional(),
+    reason: z.string().optional(),
+    sessionScopeSummary: z.string().optional(),
+    sessionScopeRules: z.array(z.string()).optional(),
+    actions: z.array(ApprovalActionSchema).optional(),
+    questions: z.array(InteractionQuestionSchema).optional(),
+  })
+  .openapi("PendingInteraction");
+
+export const UnifiedSessionSchema = z
+  .object({
+    id: z.string(),
+    agentId: AgentIdSchema,
+    nativeId: z.string(),
+    title: z.string(),
+    cwd: z.string(),
+    source: z.string(),
+    controlMode: SessionControlModeSchema,
+    status: SessionStatusSchema,
+    capabilities: AgentCapabilitiesSchema,
+    config: SessionConfigSchema.optional(),
+    activeTurnId: z.string().optional(),
+    externalReplyContext: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
+    externalReplyToken: z.string().uuid().optional(),
+    externalReplyBlockedReason: z.string().max(512).optional(),
+    lockState: SessionLockStateSchema.optional(),
+    lockReason: z.string().optional(),
+    lastError: z.string().optional(),
+    forkedFrom: z.string().optional(),
+    pendingInteractions: z.array(PendingInteractionSchema).optional(),
+    observedRequestId: z.string().min(1).max(512).optional(),
+    additionalApprovalIds: z
+      .array(z.string().min(1).max(512))
+      .max(127)
+      .optional(),
+    endpointId: z.string().optional(),
+    endpointName: z.string().optional(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("UnifiedSession");
+
+export const ReplyLookupSchema = z
+  .object({
+    clientRequestId: z.string().regex(CLIENT_REQUEST_ID_PATTERN),
+    text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
+  })
+  .strict();
+
+export const ReplyStatusSchema = z.object({
+  status: z.enum([
+    "pending",
+    "submitted",
+    "queued",
+    "delivered",
+    "edited",
+    "rejected",
+    "unknown",
+  ]),
+});
+
+export const SendMessageRequestSchema = z
+  .object({
+    text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
+    mode: z.enum(["auto", "start", "steer", "externalReply"]).optional(),
+    expectedTurnId: z.string().min(1).max(512).optional(),
+    clientRequestId: z.string().regex(CLIENT_REQUEST_ID_PATTERN).optional(),
+    externalReplyToken: z.string().uuid().optional(),
+  })
+  .refine(
+    (v) =>
+      v.mode === "externalReply"
+        ? !!v.clientRequestId && !!v.externalReplyToken
+        : !v.externalReplyToken,
+    { message: "External replies require an idle token and request ID" },
+  )
+  .refine((v) => !v.expectedTurnId || v.mode === "steer", {
+    message: "Only Steer can target a specific turn",
+  })
+  .openapi("SendMessageRequest");
+
+export const CreateSessionRequestSchema = z
+  .object({
+    agentId: AgentIdSchema,
+    cwd: z
+      .string()
+      .trim()
+      .min(1, "Working directory cannot be empty")
+      .max(MAX_CWD_PATH_LENGTH)
+      .refine((value) => !PATH_CONTROL_CHAR_PATTERN.test(value), {
+        message: "Working directory cannot contain control characters",
+      }),
+    text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
+    clientRequestId: z
+      .string()
+      .trim()
+      .regex(
+        CLIENT_REQUEST_ID_PATTERN,
+        "clientRequestId must be 8-128 characters using letters, numbers, '.', '_', or '-'",
+      )
+      .optional(),
+    config: SessionConfigOverrideFieldsSchema.optional(),
+    endpointId: z.string().trim().min(1).max(32).optional(),
+  })
+  .openapi("CreateSessionRequest");
+
+export const CreateSessionResponseSchema = z
+  .object({
+    session: UnifiedSessionSchema,
+    turnId: z.string().optional(),
+  })
+  .openapi("CreateSessionResponse");
+
+export const ForkSessionRequestSchema = z
+  .object({
+    title: z
+      .string()
+      .transform(normalizeSessionTitle)
+      .refine((value) => value.length >= 1, {
+        message: "Session title cannot be empty",
+      })
+      .refine((value) => value.length <= MAX_SESSION_TITLE_LENGTH, {
+        message: `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      })
+      .optional(),
+    clientRequestId: z
+      .string()
+      .trim()
+      .regex(
+        CLIENT_REQUEST_ID_PATTERN,
+        "clientRequestId must be 8-128 characters using letters, numbers, '.', '_', or '-'",
+      )
+      .optional(),
+  })
+  .openapi("ForkSessionRequest");
+
+export const ForkSessionResponseSchema = z
+  .object({
+    session: UnifiedSessionSchema,
+    forkedFrom: z.string(),
+  })
+  .openapi("ForkSessionResponse");
+
+export const WorkspaceSuggestionSchema = z
+  .object({
+    path: z.string(),
+    name: z.string(),
+    source: z.enum(["vscode", "recent"]),
+    lastUsedAt: z.string().optional(),
+  })
+  .openapi("WorkspaceSuggestion");
+
+export const SessionProjectsSchema = z
+  .array(
+    z.object({
+      id: z.string().min(1).max(260),
+      cwd: z.string().min(1).max(32768),
+      root: z.string().min(1).max(32768),
+    }),
+  )
+  .max(50);
+
+export const PodiumWorkspacesResponseSchema = z
+  .object({
+    vscodeWorkspaces: z.array(WorkspaceSuggestionSchema),
+    recentWorkspaces: z.array(WorkspaceSuggestionSchema),
+    homeDir: z.string().nullable(),
+    allowOutsideWorkspaceAccess: z.boolean(),
+  })
+  .openapi("PodiumWorkspacesResponse");
+
+export const PodiumDirectoriesQuerySchema = z.object({
+  path: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_CWD_PATH_LENGTH)
+    .refine((value) => !PATH_CONTROL_CHAR_PATTERN.test(value), {
+      message: "Path cannot contain control characters",
+    })
+    .optional(),
+  showHidden: z
+    .enum(["0", "1", "false", "true"])
+    .optional()
+    .transform((value) => value === "1" || value === "true"),
+  endpointId: z.string().trim().min(1).max(32).optional(),
+});
+
+export const PodiumDirectoryEntrySchema = z.object({
+  name: z.string(),
+  path: z.string(),
+});
+
+export const PodiumDirectoriesResponseSchema = z
+  .object({
+    path: z.string(),
+    parent: z.string().nullable(),
+    directories: z.array(PodiumDirectoryEntrySchema),
+    truncated: z.boolean().optional(),
+  })
+  .openapi("PodiumDirectoriesResponse");
+
+export const RenameSessionRequestSchema = z
+  .object({
+    title: z
+      .string()
+      .transform(normalizeSessionTitle)
+      .refine((value) => value.length >= 1, {
+        message: "Session title cannot be empty",
+      })
+      .refine((value) => value.length <= MAX_SESSION_TITLE_LENGTH, {
+        message: `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      }),
+  })
+  .openapi("RenameSessionRequest");
+
+export const SendMessageResponseSchema = z
+  .object({
+    action: z.enum(["started", "steered", "submitted"]),
+    receiptId: z.string().min(1).optional(),
+    turnId: z.string().optional(),
+  })
+  .openapi("SendMessageResponse");
+
+export const InterruptTurnResponseSchema = z
+  .object({
+    interrupted: z.boolean(),
+  })
+  .openapi("InterruptTurnResponse");
+
+export const InteractionReplyRequestSchema = z
+  .discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("approval"),
+      decision: ApprovalActionSchema,
+    }),
+    z.object({
+      kind: z.literal("user_input"),
+      answers: z.record(z.string(), z.array(z.string())),
+    }),
+    z.object({
+      kind: z.literal("cancel"),
+    }),
+  ])
+  .openapi("InteractionReplyRequest");
+
+export const InteractionReplyResponseSchema = z
+  .object({
+    resolved: z.boolean(),
+  })
+  .openapi("InteractionReplyResponse");
+
+export const ToolKindSchema = z.enum([
+  "command",
+  "file_read",
+  "file_edit",
+  "search",
+  "web",
+  "mcp",
+  "subagent",
+  "other",
+]);
+
+export const AssistantMessagePhaseSchema = z.enum(["commentary", "final"]);
+
+export const UnifiedEventSchema = z
+  .discriminatedUnion("type", [
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("user_message"),
+      clientId: z.string().optional(),
+      id: z.string(),
+      text: z.string(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("assistant_text"),
+      id: z.string(),
+      text: z.string(),
+      phase: AssistantMessagePhaseSchema.optional(),
+      delta: z.boolean().optional(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("assistant_thinking"),
+      id: z.string(),
+      text: z.string(),
+      delta: z.boolean().optional(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("tool_call"),
+      callId: z.string(),
+      name: z.string(),
+      kind: ToolKindSchema,
+      summary: z.string().optional(),
+      input: z.unknown().optional(),
+      meta: z.record(z.string(), z.unknown()).optional(),
+      status: z.enum(["running", "done", "error"]),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("tool_result"),
+      callId: z.string(),
+      output: z.string(),
+      questionAnswers: z.record(z.string(), z.string()).optional(),
+      approval: z
+        .object({
+          decision: z.enum(["accepted", "declined", "cancelled"]),
+          byPolicy: z.boolean().optional(),
+        })
+        .optional(),
+      isError: z.boolean().optional(),
+      exitCode: z.number().int().optional(),
+    }),
+    z.object({
+      seq: z.number().int().positive(),
+      ts: z.string(),
+      turnId: z.string().optional(),
+      type: z.literal("turn_status"),
+      status: SessionStatusSchema,
+      error: z.string().optional(),
+    }),
+  ])
+  .openapi("UnifiedEvent");
+
+export const AuthStatusResponseSchema = z
+  .object({
+    authRequired: z.boolean(),
+    authenticated: z.boolean(),
+    adminKeyConfigured: z.boolean(),
+  })
+  .openapi("AuthStatusResponse");
+
+export const AuthSessionLoginRequestSchema = z
+  .object({
+    apiKey: z.string().min(1),
+  })
+  .openapi("AuthSessionLoginRequest");
+
+export const AuthSessionResponseSchema = z
+  .object({
+    authenticated: z.boolean(),
+  })
+  .openapi("AuthSessionResponse");
+
+export const ClaudeHookStateSchema = z.enum([
+  "not_installed",
+  "installed",
+  "port_mismatch",
+  "secret_mismatch",
+  "secret_locked",
+  "invalid_settings",
+  "unsupported",
+]);
+
+export const ClaudeHookStatusSchema = z
+  .object({
+    installed: z.boolean(),
+    state: ClaudeHookStateSchema,
+    settingsPath: z.string(),
+    configuredUrl: z.string().optional(),
+    expectedUrl: z.string(),
+    warning: z.string().optional(),
+  })
+  .openapi("ClaudeHookStatus");
+
+export const PodiumSettingsSchema = z
+  .object({
+    serverInstanceId: z.string(),
+    version: z.number().int().nonnegative(),
+    awayMode: z.boolean(),
+    awayModeEffective: z.boolean(),
+    activeClients: z.number().int().nonnegative(),
+    pushResponderActive: z.boolean().optional(),
+    claudeHook: ClaudeHookStatusSchema,
+  })
+  .openapi("PodiumSettings");
+
+export const UpdatePodiumSettingsRequestSchema = z
+  .object({
+    awayMode: z.boolean(),
+  })
+  .openapi("UpdatePodiumSettingsRequest");
+
+export const ClaudePermissionHookPayloadSchema = z.object({
+  session_id: z.string().min(1),
+  transcript_path: z.string().optional(),
+  cwd: z.string().optional(),
+  prompt_id: z.string().optional(),
+  permission_mode: z.string().optional(),
+  hook_event_name: z.literal("PermissionRequest"),
+  tool_name: z.string().min(1),
+  tool_input: z.record(z.string(), z.unknown()).optional(),
+  permission_suggestions: z.array(z.unknown()).optional(),
+});
+
+// ============================================================================
+// MULTI-ENDPOINT FEDERATION SCHEMAS
+// ============================================================================
+
+export const EndpointStatusSchema = z.enum([
+  "connecting",
+  "connected",
+  "unreachable",
+  "auth_error",
+  "secret_locked",
+  "node_mismatch",
+  "auth_required_unconfirmed",
+  "disabled",
+  "federation_unavailable",
+]);
+
+export const PodiumNodeInfoSchema = z
+  .object({
+    nodeId: z.string().min(1).max(128),
+    hostname: z.string().max(256),
+    version: z.string().max(64),
+    platform: z.string().max(32),
+    pathSeparator: z.enum(["/", "\\"]),
+    protocolVersion: z.literal(1),
+    authRequired: z.boolean(),
+  })
+  .openapi("PodiumNodeInfo");
+
+export const EndpointPublicViewSchema = z
+  .object({
+    privateTunnel: z.boolean().optional(),
+    id: z.string(),
+    name: z.string(),
+    baseUrl: z.string(),
+    enabled: z.boolean(),
+    hasApiKey: z.boolean(),
+    status: EndpointStatusSchema,
+    lastError: z.string().optional(),
+    lastErrorCode: z.string().optional(),
+    latencyMs: z.number().nonnegative().optional(),
+    nodeId: z.string().optional(),
+    hostname: z.string().optional(),
+    version: z.string().optional(),
+    platform: z.string().optional(),
+    pathSeparator: z.enum(["/", "\\"]).optional(),
+    replacedEndpointId: z.string().optional(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("EndpointPublicView");
+
+export const EndpointsListResponseSchema = z
+  .object({
+    local: PodiumNodeInfoSchema,
+    endpoints: z.array(EndpointPublicViewSchema),
+    federationAllowed: z.boolean(),
+    federationReason: z.enum(["admin_key_required", "disabled"]).optional(),
+  })
+  .openapi("EndpointsListResponse");
+
+export const TestEndpointRequestSchema = z
+  .object({
+    baseUrl: z.string().trim().min(1).max(2048),
+    apiKey: z.string().max(4096).optional(),
+  })
+  .openapi("TestEndpointRequest");
+
+export const EndpointTestResponseSchema = z
+  .union([
+    z.object({
+      ok: z.literal(true),
+      node: PodiumNodeInfoSchema,
+      latencyMs: z.number().nonnegative(),
+      unauthenticatedRemoteWarning: z.boolean().optional(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.string(),
+      message: z.string(),
+      latencyMs: z.number().nonnegative().optional(),
+    }),
+  ])
+  .openapi("EndpointTestResponse");
+
+const ENDPOINT_NAME_SCHEMA = z
+  .string()
+  .transform((value) => value.replace(/\s+/g, " ").trim())
+  .refine((value) => value.length >= 1, {
+    message: "Endpoint name cannot be empty",
+  })
+  .refine((value) => value.length <= 60, {
+    message: "Endpoint name must be 60 characters or fewer",
+  });
+
+export const CreateEndpointRequestSchema = z
+  .object({
+    name: ENDPOINT_NAME_SCHEMA,
+    baseUrl: z.string().trim().min(1).max(2048),
+    apiKey: z.string().max(4096).optional(),
+    enabled: z.boolean().optional(),
+    allowUnauthenticatedRemote: z.boolean().optional(),
+  })
+  .openapi("CreateEndpointRequest");
+
+export const UpdateEndpointRequestSchema = z
+  .object({
+    name: ENDPOINT_NAME_SCHEMA.optional(),
+    baseUrl: z.string().trim().min(1).max(2048).optional(),
+    apiKey: z.string().max(4096).optional(),
+    clearApiKey: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+    allowUnauthenticatedRemote: z.boolean().optional(),
+  })
+  .openapi("UpdateEndpointRequest");
+
+export const DeleteEndpointResponseSchema = z
+  .object({
+    deleted: z.literal(true),
+    warning: z.string().optional(),
+  })
+  .openapi("DeleteEndpointResponse");
+
+export const InteractionResolutionSchema = z.object({
+  requestId: z.string(),
+  sessionId: z.string(),
+  outcome: z.enum([
+    "accepted",
+    "declined",
+    "cancelled",
+    "answered",
+    "resolved_elsewhere",
+    "expired",
+  ]),
+});
+
+export const SessionDeltaSchema = z.object({
+  type: z.enum(["session_upsert", "session_removed"]),
+  session: UnifiedSessionSchema.optional(),
+  sessionId: z.string(),
+  reason: z.string().optional(),
+});
+
+// ============================================================================
+// REMOTE PUSH NOTIFICATIONS SCHEMAS
+// ============================================================================
+
+export const NotificationPreferencesSchema = z
+  .object({
+    approval: z.boolean(),
+    error: z.boolean(),
+    turnComplete: z.boolean(),
+    muted: z.boolean(),
+  })
+  .openapi("NotificationPreferences");
+
+export const NotificationPreferencesPatchSchema = z
+  .object({
+    approval: z.boolean().optional(),
+    error: z.boolean().optional(),
+    turnComplete: z.boolean().optional(),
+    muted: z.boolean().optional(),
+  })
+  .openapi("NotificationPreferencesPatch");
+
+export const PushSubscriptionPublicViewSchema = z
+  .object({
+    id: z.string(),
+    label: z.string(),
+    endpointHost: z.string(),
+    registeredOrigin: z.string().optional(),
+    preferences: NotificationPreferencesSchema,
+    reauthRequired: z.boolean(),
+    watcherEligible: z.boolean().optional(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+    lastAcceptedAt: z.string().optional(),
+    lastErrorAt: z.string().optional(),
+    lastErrorCode: z.string().optional(),
+    consecutiveFailures: z.number().int().nonnegative(),
+  })
+  .openapi("PushSubscriptionPublicView");
+
+export const NotificationsConfigResponseSchema = z
+  .object({
+    notificationsAllowed: z.boolean(),
+    notificationsReason: z.literal("admin_key_required").optional(),
+    vapidPublicKey: z.string().nullable(),
+    vapidReady: z.boolean(),
+    secretLocked: z.boolean().optional(),
+    secretCorrupt: z.boolean().optional(),
+    authRequired: z.boolean(),
+    subscriptions: z.array(PushSubscriptionPublicViewSchema),
+  })
+  .openapi("NotificationsConfigResponse");
+
+export const VapidKeyResponseSchema = z
+  .object({
+    vapidPublicKey: z.string(),
+  })
+  .openapi("VapidKeyResponse");
+
+export const UpsertPushSubscriptionRequestSchema = z
+  .object({
+    endpoint: z.string().trim().min(1).max(2048),
+    previousEndpoint: z.string().trim().min(1).max(2048).optional(),
+    replaceOnly: z.boolean().optional(),
+    keys: z.object({
+      p256dh: z.string().trim().min(1).max(128),
+      auth: z.string().trim().min(1).max(64),
+    }),
+    label: z.string().trim().min(1).max(60).optional(),
+    preferences: NotificationPreferencesPatchSchema.optional(),
+  })
+  .openapi("UpsertPushSubscriptionRequest");
+
+export const LookupPushSubscriptionRequestSchema = z
+  .object({
+    endpoint: z.string().trim().min(1).max(2048),
+  })
+  .openapi("LookupPushSubscriptionRequest");
+
+export const LookupPushSubscriptionResponseSchema = z
+  .object({
+    subscription: PushSubscriptionPublicViewSchema.nullable(),
+  })
+  .openapi("LookupPushSubscriptionResponse");
+
+export const UpdatePushSubscriptionRequestSchema = z
+  .object({
+    label: z.string().trim().min(1).max(60).optional(),
+    preferences: NotificationPreferencesPatchSchema.optional(),
+  })
+  .refine(
+    (data) => data.label !== undefined || data.preferences !== undefined,
+    { message: "At least one field (label or preferences) must be provided" },
+  )
+  .openapi("UpdatePushSubscriptionRequest");
+
+export const DeletePushSubscriptionResponseSchema = z
+  .object({
+    deleted: z.literal(true),
+    warning: z.string().optional(),
+  })
+  .openapi("DeletePushSubscriptionResponse");
+
+export const ClearPushSubscriptionsResponseSchema = z
+  .object({
+    deletedCount: z.number().int().nonnegative(),
+    warning: z.string().optional(),
+  })
+  .openapi("ClearPushSubscriptionsResponse");
+
+export const PushTestResponseSchema = z
+  .union([
+    z.object({
+      ok: z.literal(true),
+      status: z.number().int(),
+      latencyMs: z.number().nonnegative(),
+    }),
+    z.object({
+      ok: z.literal(false),
+      code: z.string(),
+      message: z.string(),
+      removed: z.boolean().optional(),
+    }),
+  ])
+  .openapi("PushTestResponse");

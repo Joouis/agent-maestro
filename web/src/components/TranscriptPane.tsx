@@ -1,0 +1,1492 @@
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowLeft,
+  Check,
+  Ellipsis,
+  GitFork,
+  ListChecks,
+  Loader2,
+  RotateCcw,
+  ShieldAlert,
+  SquarePen,
+  X,
+} from "lucide-react";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+
+import { codexQuestionReply } from "../../../src/agents/codexQuestionReply";
+import { formatAgentSourceBadge } from "../agentMeta";
+import { ApiError } from "../api";
+import type { ResolvedTheme } from "../theme";
+import {
+  type ConnectionState,
+  type InteractionReply,
+  MAX_SESSION_TITLE_LENGTH,
+  type PendingInteraction,
+  type PodiumSettings,
+  type SendMessageMode,
+  type SessionConfigOptions,
+  type UnifiedEvent,
+  type UnifiedSession,
+  type UpdateSessionConfigInput,
+  isRemoteSession,
+  normalizeSessionTitle,
+} from "../types";
+import { BrandIcon } from "./BrandIcon";
+import { Composer } from "./Composer";
+import { InteractionTray } from "./InteractionTray";
+import type { QuestionAction } from "./RecordedQuestions";
+import {
+  TranscriptBlockView,
+  UserMessageBubble,
+  buildTranscriptBlocks,
+} from "./TranscriptItem";
+import { TurnFiles } from "./TurnFiles";
+import { TurnNavigator } from "./TurnNavigator";
+import { promptIndex } from "./promptIndex";
+import { ReplyDrafts, requestSignature } from "./replyDrafts";
+import type { PendingTarget } from "./sessionViews";
+import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
+import type { EarlierTurns } from "./useEarlierTurns";
+import { useNarrowLayout } from "./useNarrowLayout";
+import type { StartupPhase } from "./useSessionStartup";
+import {
+  type ReadingPosition,
+  useTranscriptScroll,
+} from "./useTranscriptScroll";
+
+interface TranscriptPaneProps {
+  pendingTarget?: PendingTarget;
+  onPendingSelect?: (target: PendingTarget) => void;
+  onNextPending?: () => void;
+  readingPositions?: Map<string, ReadingPosition>;
+  previewCovering?: boolean;
+  earlierTurns?: EarlierTurns;
+  replayComplete?: boolean;
+  startup?: StartupPhase;
+  session: UnifiedSession | null;
+  configOptions?: SessionConfigOptions | null;
+  configOptionsLoading?: boolean;
+  events: UnifiedEvent[];
+  optimisticUserText?: string | null;
+  pendingInteractions: PendingInteraction[];
+  loading: boolean;
+  connectionState: ConnectionState;
+  globalConnectionState: ConnectionState;
+  podiumSettings: PodiumSettings | null;
+  resolvedTheme?: ResolvedTheme;
+  hasRemoteEndpoints?: boolean;
+  streamError?: { code: string; message: string } | null;
+  onRetryStream?: () => void;
+  onStartNewChat?: () => void;
+  onRestoreOptimisticToDraft?: () => void;
+  onBackMobile: () => void;
+  forking?: boolean;
+  forkDisabled?: boolean;
+  onForkSession?: (sessionId: string) => Promise<void>;
+  onSelectSession?: (sessionId: string) => void;
+  replyDrafts?: ReplyDrafts;
+  deliveryReady?: boolean;
+  onRetryReply?: () => void;
+  onRefreshLiveSession?: () => void;
+  ownerReady?: boolean;
+  onRenameSession?: (
+    sessionId: string,
+    title: string,
+  ) => Promise<UnifiedSession>;
+  onUpdateSessionConfig?: (
+    sessionId: string,
+    patch: UpdateSessionConfigInput,
+  ) => Promise<UnifiedSession>;
+  onRefreshSession: (
+    recheckOwner?: boolean,
+  ) => Promise<UnifiedSession | undefined>;
+  onSendMessage: (
+    text: string,
+    mode?: SendMessageMode,
+    token?: string,
+    expectedTurnId?: string,
+    clientRequestId?: string,
+  ) => Promise<void>;
+  onInterruptTurn: () => Promise<void>;
+  onRespondInteraction: (
+    requestId: string,
+    reply: InteractionReply,
+  ) => Promise<void>;
+  onToggleAwayMode: (awayMode: boolean) => Promise<void>;
+  onOpenRemoteApprovalModal: () => void;
+}
+
+const DEFAULT_BOTTOM_DOCK_HEIGHT_PX = 104;
+
+function sessionHint(session: UnifiedSession): string | undefined {
+  if (session.capabilities.replyToExternalSession && session.externalReplyToken)
+    return "Replies go to the original session";
+  if (session.controlMode === "attached")
+    return "Attached to an existing session";
+  if (session.lockState === "busy") return "Open in another window";
+  if (session.controlMode === "managed") return "Managed by Podium";
+  return session.capabilities.sendMessage ? undefined : "View only";
+}
+
+function shortWorkspacePath(cwd: string): string {
+  const cleaned = cwd.replace(/[/\\]+$/, "");
+  const parts = cleaned.split(/[/\\]/);
+  return parts.length >= 2
+    ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+    : cleaned;
+}
+
+export function TranscriptPane({
+  session,
+  configOptions = null,
+  configOptionsLoading = false,
+  events,
+  optimisticUserText = null,
+  pendingInteractions,
+  loading,
+  readingPositions,
+  previewCovering,
+  earlierTurns,
+  replayComplete = !loading,
+  startup,
+  connectionState,
+  globalConnectionState,
+  podiumSettings,
+  resolvedTheme = "light",
+  hasRemoteEndpoints = false,
+  streamError = null,
+  onRetryStream,
+  onStartNewChat,
+  onRestoreOptimisticToDraft,
+  onBackMobile,
+  pendingTarget,
+  onPendingSelect,
+  onNextPending,
+  forking = false,
+  forkDisabled = false,
+  onForkSession,
+  onSelectSession,
+  replyDrafts,
+  deliveryReady,
+  onRetryReply,
+  onRefreshLiveSession,
+  ownerReady,
+  onRenameSession,
+  onUpdateSessionConfig,
+  onRefreshSession,
+  onSendMessage,
+  onInterruptTurn,
+  onRespondInteraction,
+  onToggleAwayMode,
+  onOpenRemoteApprovalModal,
+}: TranscriptPaneProps) {
+  const narrow = useNarrowLayout();
+  const [expandedTools, setExpandedTools] = useState<string>();
+  const [approvalHost, setApprovalHost] = useState<HTMLDivElement | null>(null);
+  const [localDrafts] = useState(() => new ReplyDrafts());
+  const drafts = replyDrafts ?? localDrafts;
+  // Subscribe only to submissions so typing doesn't render the transcript.
+  const outgoing = useSyncExternalStore(drafts.subscribe, () => {
+    const entry = session && drafts.read(session.id);
+    return entry?.preview || entry?.lookup || entry?.queued || entry?.edited
+      ? entry
+      : undefined;
+  });
+  const preview = outgoing?.preview;
+  const sessionId = session?.id;
+  useEffect(() => {
+    if (!sessionId || !outgoing || !ownerReady) return;
+    const attempt = outgoing.queued ?? outgoing;
+    const lookup = attempt.lookup ?? outgoing.edited;
+    if (!lookup) return;
+    const { clientRequestId } = lookup;
+    // An echo can arrive after the read-only lookup returned unknown.
+    if (
+      events.some(
+        (event) =>
+          event.type === "user_message" &&
+          event.clientId === clientRequestId &&
+          event.text === attempt.text.trim(),
+      )
+    )
+      drafts.resolveDelivery(sessionId, outgoing, "delivered");
+  }, [drafts, sessionId, outgoing, ownerReady, events]);
+  // Older peers may omit the client ID. A text match alone only retires
+  // an optimistic preview, never an uncertain draft.
+  const awaitingEcho =
+    !!preview &&
+    !events.some(
+      (event) =>
+        event.seq > preview.afterSeq &&
+        event.type === "user_message" &&
+        (event.clientId
+          ? event.clientId === preview.clientRequestId
+          : event.text.trim().replace(/\r\n/g, "\n") === preview.text),
+    );
+  const bottomDockRef = useRef<HTMLDivElement | null>(null);
+  const [todayDate, setTodayDate] = useState(() => new Date());
+  const [localTimeZone, setLocalTimeZone] = useState(
+    () =>
+      `${Intl.DateTimeFormat().resolvedOptions().timeZone}:${new Date().getTimezoneOffset()}`,
+  );
+  const [bottomDockHeight, setBottomDockHeight] = useState(
+    DEFAULT_BOTTOM_DOCK_HEIGHT_PX,
+  );
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [titleSaving, setTitleSaving] = useState(false);
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const [forkError, setForkError] = useState<{
+    message: string;
+    sessionId?: string;
+  } | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const renameTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(false);
+  const renameEpochRef = useRef(0);
+  const forkEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!editingTitle) {
+      if (restoreFocusOnCloseRef.current) {
+        restoreFocusOnCloseRef.current = false;
+        renameTriggerRef.current?.focus();
+      }
+      return;
+    }
+    const input = titleInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [editingTitle]);
+
+  useEffect(() => {
+    restoreFocusOnCloseRef.current = false;
+    renameEpochRef.current += 1;
+    forkEpochRef.current += 1;
+    setEditingTitle(false);
+    setTitleSaving(false);
+    setTitleError(null);
+    setForkError(null);
+  }, [session?.id]);
+
+  useEffect(() => {
+    // Keep the inline editor open while a submission is in flight or displaying
+    // an explicit submit error (e.g. 409 session_busy SSE/refresh flipping
+    // `renameSession` to false before or after the rejection arrives).
+    if (
+      editingTitle &&
+      !session?.capabilities.renameSession &&
+      !titleSaving &&
+      !titleError
+    ) {
+      renameEpochRef.current += 1;
+      setEditingTitle(false);
+      setTitleSaving(false);
+      setTitleError(null);
+    }
+  }, [
+    editingTitle,
+    session?.capabilities.renameSession,
+    titleSaving,
+    titleError,
+  ]);
+
+  // Refresh the local calendar-day anchor at midnight and when returning to a
+  // backgrounded tab so "today" time dividers (`HH:mm`) roll over to `MM/dd/yy HH:mm`
+  // and day-crossing dividers recompute if the OS timezone changed.
+  useEffect(() => {
+    let midnightTimer: number | undefined;
+    const refreshTodayIfChanged = () => {
+      const now = new Date();
+      const nextTz = `${Intl.DateTimeFormat().resolvedOptions().timeZone}:${now.getTimezoneOffset()}`;
+      setLocalTimeZone((prev) => (prev === nextTz ? prev : nextTz));
+      setTodayDate((prev) =>
+        prev.getFullYear() === now.getFullYear() &&
+        prev.getMonth() === now.getMonth() &&
+        prev.getDate() === now.getDate() &&
+        prev.getTimezoneOffset() === now.getTimezoneOffset()
+          ? prev
+          : now,
+      );
+    };
+    const scheduleMidnightTick = () => {
+      if (midnightTimer !== undefined) {
+        window.clearTimeout(midnightTimer);
+      }
+      const now = new Date();
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        1,
+      );
+      const delay = Math.max(1000, nextMidnight.getTime() - now.getTime());
+      midnightTimer = window.setTimeout(() => {
+        refreshTodayIfChanged();
+        scheduleMidnightTick();
+      }, delay);
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshTodayIfChanged();
+        scheduleMidnightTick();
+      }
+    };
+    scheduleMidnightTick();
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      if (midnightTimer !== undefined) {
+        window.clearTimeout(midnightTimer);
+      }
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
+
+  const isSessionActive =
+    session?.status === "running" ||
+    session?.status === "waiting_approval" ||
+    session?.status === "waiting_question";
+
+  const agentId = session?.agentId;
+  const prompts = useMemo(
+    () => promptIndex(events, agentId),
+    [events, agentId],
+  );
+  const blocks = useMemo(() => {
+    void localTimeZone;
+    return buildTranscriptBlocks(
+      events,
+      isSessionActive,
+      agentId,
+      pendingInteractions,
+    );
+  }, [events, isSessionActive, localTimeZone, agentId, pendingInteractions]);
+
+  const requestsReady =
+    !!ownerReady &&
+    replayComplete &&
+    connectionState === "connected" &&
+    globalConnectionState === "connected";
+  // A consumed Desktop offer can return an idle observation without a send token.
+  const observedQuestionId =
+    session?.status === "waiting_question" ||
+    (session?.status === "idle" &&
+      session.agentId === "codex" &&
+      session.source === "desktop")
+      ? session.observedRequestId
+      : undefined;
+  useLayoutEffect(() => {
+    // An idle Desktop row may still resolve to a live question after the detail probe.
+    if (!session || !requestsReady || deliveryReady === false) return;
+    drafts.pruneRequests(session.id, (id, signature) => {
+      const request = pendingInteractions.find((item) => item.requestId === id);
+      if (request) return requestSignature(request) === signature;
+      if (id !== observedQuestionId) return false;
+      // A partial history may not include the observed Codex question yet.
+      const block = blocks.find(
+        (item) => item.kind === "assistant_final" && item.id === id,
+      );
+      return (
+        block?.kind !== "assistant_final" ||
+        !block.prompt ||
+        JSON.stringify(block.prompt.questions) === signature
+      );
+    });
+  }, [
+    drafts,
+    session,
+    observedQuestionId,
+    requestsReady,
+    deliveryReady,
+    pendingInteractions,
+    blocks,
+  ]);
+
+  // Track floating composer/interaction dock height so scroll clearance and
+  // the centered scroll-to-latest button sit cleanly right above the composer.
+  useLayoutEffect(() => {
+    const dock = bottomDockRef.current;
+    if (!dock) {
+      return;
+    }
+    const updateHeight = () => {
+      const next = Math.ceil(dock.getBoundingClientRect().height);
+      if (next > 0) {
+        setBottomDockHeight(next);
+      }
+    };
+    updateHeight();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(dock);
+    return () => {
+      observer.disconnect();
+    };
+  }, [session?.id]);
+
+  const hasPersistedUserMessage = useMemo(
+    () => events.some((e) => e.type === "user_message"),
+    [events],
+  );
+  const lastBlock = blocks.at(-1);
+  // Track the latest turn_status:running event (turnId + seq) so an earlier
+  // turn's trailing inline turn_error (tagged or untagged) cannot mask a newer
+  // turn's fallback error banner.
+  const latestRunningTurn = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.type === "turn_status" && ev.status === "running") {
+        return { turnId: ev.turnId, seq: ev.seq };
+      }
+    }
+    return undefined;
+  }, [events]);
+  const trailingErrorMatchesTurn =
+    lastBlock?.kind === "turn_error" &&
+    (!latestRunningTurn ||
+      (lastBlock.turnId && latestRunningTurn.turnId
+        ? lastBlock.turnId === latestRunningTurn.turnId
+        : lastBlock.seq > latestRunningTurn.seq));
+  // Suppress the duplicate fallback banner only when the trailing inline
+  // turn_error already represents the same failure (or the generic fallback
+  // string emitted when turn/completed omits an error message for the same turn).
+  const errorInTranscript =
+    lastBlock?.kind === "turn_error" &&
+    trailingErrorMatchesTurn &&
+    (!session?.lastError ||
+      lastBlock.text === session.lastError ||
+      session.lastError === "Codex turn failed");
+
+  // Announce newly arriving live inline turn errors after replay completes via
+  // a persistent, initially empty live region (historical errors stay quiet).
+  const [liveErrorAnnouncement, setLiveErrorAnnouncement] = useState<{
+    seq: number;
+    text: string;
+  } | null>(null);
+  const lastAnnouncedErrorSeqRef = useRef<number>(0);
+  const wasReplayCompleteRef = useRef(false);
+  useEffect(() => {
+    lastAnnouncedErrorSeqRef.current = 0;
+    wasReplayCompleteRef.current = false;
+    setLiveErrorAnnouncement(null);
+  }, [session?.id]);
+  useEffect(() => {
+    // Scan all turn_error blocks by highest seq so delayed errors inserted
+    // before a newer prompt and repeated identical error strings are announced.
+    let newestError: { seq: number; text: string } | undefined;
+    for (const block of blocks) {
+      if (
+        block.kind === "turn_error" &&
+        (!newestError || block.seq > newestError.seq)
+      ) {
+        newestError = { seq: block.seq, text: block.text };
+      }
+    }
+    if (!replayComplete) {
+      wasReplayCompleteRef.current = false;
+      return;
+    }
+    if (!wasReplayCompleteRef.current) {
+      // First render after replay completes: seed the cutoff from the highest
+      // sequence across ALL replayed events so prepending older history pages
+      // containing historical errors never triggers the live announcer.
+      wasReplayCompleteRef.current = true;
+      let highestSeq = newestError?.seq ?? 0;
+      for (const ev of events) {
+        if (ev.seq > highestSeq) {
+          highestSeq = ev.seq;
+        }
+      }
+      lastAnnouncedErrorSeqRef.current = highestSeq;
+      return;
+    }
+    if (newestError && newestError.seq > lastAnnouncedErrorSeqRef.current) {
+      lastAnnouncedErrorSeqRef.current = newestError.seq;
+      setLiveErrorAnnouncement({
+        seq: newestError.seq,
+        text: `Error: ${newestError.text}`,
+      });
+    }
+  }, [replayComplete, blocks, events]);
+  const showOptimisticUserBubble = Boolean(
+    optimisticUserText &&
+    !hasPersistedUserMessage &&
+    !(session?.status === "error" && session.lastError),
+  );
+  const emptyTranscript =
+    !blocks.length && !showOptimisticUserBubble && !awaitingEcho;
+
+  const {
+    scrollRef,
+    contentRef,
+    onScroll,
+    showJumpButton,
+    jumpToLatest,
+    rememberPosition,
+    jumpToElement,
+    jumpToPrompt,
+    currentPrompt,
+  } = useTranscriptScroll({
+    sessionId: session?.id,
+    positions: readingPositions,
+    previewCovering,
+    replayComplete,
+    onNearTop: earlierTurns?.state === "ready" ? earlierTurns.load : undefined,
+    hasHistoryButton: !!earlierTurns,
+    blocks,
+    bottomDockHeight,
+  });
+
+  // A long reason can leave the heading visible while the command is behind the dock.
+  const [approvalTarget, setApprovalTarget] = useState<HTMLElement | null>(
+    null,
+  );
+  const [approvalVisible, setApprovalVisible] = useState(false);
+  const isApprovalVisible = useCallback(() => {
+    const view = scrollRef.current;
+    const dock = bottomDockRef.current;
+    if (!approvalTarget?.isConnected || !view || !dock) return false;
+    const body = approvalTarget.getBoundingClientRect();
+    const area = view.getBoundingClientRect();
+    return (
+      body.height > 0 &&
+      body.bottom > area.top &&
+      body.top < Math.min(area.bottom, dock.getBoundingClientRect().top)
+    );
+  }, [approvalTarget, scrollRef]);
+  const revealApproval = (focus = false) => {
+    jumpToLatest();
+    if (!approvalTarget?.isConnected) return;
+    if (!isApprovalVisible())
+      approvalTarget.scrollIntoView({ block: "center" });
+    if (focus) approvalTarget.focus({ preventScroll: true });
+    setApprovalVisible(isApprovalVisible());
+  };
+  useLayoutEffect(() => {
+    const view = scrollRef.current;
+    const update = () => setApprovalVisible(isApprovalVisible());
+    update();
+    if (!approvalTarget || !view) return;
+    if (typeof IntersectionObserver === "undefined") {
+      view.addEventListener("scroll", update);
+      window.addEventListener("resize", update);
+      return () => {
+        view.removeEventListener("scroll", update);
+        window.removeEventListener("resize", update);
+      };
+    }
+    const observer = new IntersectionObserver(update, {
+      root: view,
+      rootMargin: `0px 0px -${bottomDockHeight}px 0px`,
+    });
+    observer.observe(approvalTarget);
+    return () => observer.disconnect();
+  }, [approvalTarget, scrollRef, bottomDockHeight, isApprovalVisible]);
+
+  const cache = useMemo<ChangeCache>(
+    () => new Map(),
+    [session?.id, events.length === 0],
+  );
+  const summaries = useMemo(
+    () =>
+      collectChanges(
+        events,
+        blocks,
+        prompts,
+        replayComplete &&
+          (session?.status === "idle" || session?.status === "error"),
+        cache,
+      ),
+    [events, blocks, prompts, replayComplete, session?.status, cache],
+  );
+  const [destination, setDestination] = useState<{
+    sessionId: string;
+    link: EditLink;
+  }>();
+  const reveal =
+    destination?.sessionId === session?.id ? destination?.link : undefined;
+  useLayoutEffect(() => {
+    if (!reveal) return;
+    const frame = requestAnimationFrame(() => {
+      const step = contentRef.current?.querySelector<HTMLElement>(
+        `[data-reading-step][data-reading-seq="${reveal.seq}"]`,
+      );
+      if (step) {
+        const header =
+          reveal.index === undefined
+            ? undefined
+            : step.querySelector<HTMLElement>(
+                `[data-diff-index="${reveal.index}"]`,
+              );
+        const target =
+          header ?? step.querySelector<HTMLElement>("button") ?? step;
+        target.focus({ preventScroll: true });
+        jumpToElement(target);
+      }
+      setDestination(undefined);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reveal, contentRef, jumpToElement]);
+  const timedOut = startup === "stalled";
+  const openingError = !session ? streamError : null;
+  const startupStatus =
+    timedOut || openingError ? (
+      <div
+        role={openingError ? "alert" : "status"}
+        className="flex items-center justify-center gap-3 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+      >
+        <span className="min-w-0 break-words">
+          {openingError?.message ?? "Session is taking longer than expected."}
+        </span>
+        <button
+          type="button"
+          aria-label="Retry loading session"
+          className="shrink-0 rounded-md border border-current px-3 py-1.5 font-medium"
+          onClick={onRetryStream}
+        >
+          Retry
+        </button>
+      </div>
+    ) : (
+      <div
+        role="status"
+        className="flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400"
+      >
+        <Loader2 className="h-4 w-4 animate-spin" />
+        {startup === "retrying" ? "Reconnecting…" : "Loading transcript..."}
+      </div>
+    );
+  if (!session && (startup || openingError)) {
+    return (
+      <main className="relative flex flex-1 items-center justify-center">
+        <button
+          type="button"
+          aria-label="Back to sessions"
+          onClick={onBackMobile}
+          className="absolute top-3 left-3 p-2 md:hidden"
+        >
+          <ArrowLeft className="size-4" />
+        </button>
+        {startupStatus}
+      </main>
+    );
+  }
+  if (!session) {
+    return (
+      <main className="hidden flex-1 flex-col items-center justify-center bg-slate-50/70 px-6 text-center md:flex dark:bg-slate-950">
+        <div className="mb-3.5 flex h-14 w-14 items-center justify-center rounded-2xl border border-slate-200/80 bg-white shadow-xs ring-1 ring-amber-400/20 dark:border-slate-800 dark:bg-slate-900 dark:ring-amber-300/15">
+          <BrandIcon className="h-8 w-8" />
+        </div>
+        <h2 className="text-sm font-semibold tracking-tight text-slate-800 dark:text-slate-100">
+          Select a session to watch live
+        </h2>
+        <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          Pick any Codex, Claude Code, Copilot, or Antigravity session from the
+          sidebar. Messages, reasoning, and tool executions stream
+          automatically.
+        </p>
+        {onStartNewChat && (
+          <button
+            type="button"
+            onClick={onStartNewChat}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500"
+          >
+            <SquarePen className="h-3.5 w-3.5" />
+            <span>New chat</span>
+          </button>
+        )}
+      </main>
+    );
+  }
+
+  const connectionNotice =
+    !timedOut && !loading && connectionState !== "connected"
+      ? connectionState === "reconnecting"
+        ? "Reconnecting…"
+        : "Session offline"
+      : undefined;
+  const isReconnectingNotice =
+    !streamError && !!connectionNotice && connectionState === "reconnecting";
+  const isOfflineNotice =
+    !streamError && !!connectionNotice && connectionState === "offline";
+
+  const waitingForApproval =
+    session.status === "waiting_approval" ||
+    pendingInteractions.some((p) => p.kind !== "user_input");
+  const compactRequest = narrow && pendingInteractions.length > 0;
+  const inlineApproval = compactRequest && waitingForApproval;
+  const toolsVisible = !compactRequest || expandedTools === session.id;
+  const waitingForQuestion =
+    !waitingForApproval &&
+    (session.status === "waiting_question" || pendingInteractions.length > 0);
+  let latestPrompt: (typeof blocks)[number] | undefined;
+  if (agentId === "codex") {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.kind === "user_message") {
+        break;
+      }
+      if (b.kind === "assistant_final" && b.prompt) {
+        latestPrompt = b;
+        break;
+      }
+    }
+  }
+  let questionAction: QuestionAction | undefined;
+  if (
+    latestPrompt?.kind === "assistant_final" &&
+    latestPrompt.prompt &&
+    observedQuestionId === latestPrompt.id &&
+    requestsReady &&
+    deliveryReady &&
+    !pendingInteractions.length &&
+    !awaitingEcho
+  ) {
+    const { prompt, id: callId } = latestPrompt;
+    const draft = { drafts, sessionId: session.id, requestId: callId };
+    const token =
+      session.capabilities.replyToExternalSession && session.externalReplyToken;
+    const serialize = (answers: string[]) =>
+      codexQuestionReply(callId, prompt.questions, answers);
+    if (session.status === "waiting_question" && token) {
+      questionAction = {
+        ...draft,
+        queued: true,
+        send: (answers) =>
+          onSendMessage(serialize(answers), "externalReply", token),
+      };
+    } else if (
+      session.status === "waiting_question" &&
+      session.controlMode !== "discovered" &&
+      session.capabilities.sendMessage &&
+      session.lockState !== "busy" &&
+      session.capabilities.steerTurn &&
+      session.activeTurnId &&
+      events.some(
+        (e) =>
+          e.type === "assistant_text" &&
+          e.id === callId &&
+          e.turnId === session.activeTurnId,
+      )
+    ) {
+      questionAction = {
+        ...draft,
+        queued: false,
+        send: (answers) =>
+          onSendMessage(
+            serialize(answers),
+            "steer",
+            undefined,
+            session.activeTurnId,
+          ),
+      };
+    } else {
+      const prior = drafts.readRequest(
+        session.id,
+        callId,
+        JSON.stringify(prompt.questions),
+      );
+      if (prior?.phase || prior?.uncertain || prior?.error)
+        questionAction = draft;
+    }
+  }
+  const canRename = Boolean(
+    onRenameSession && session.capabilities.renameSession,
+  );
+
+  const startHeaderRename = () => {
+    renameEpochRef.current += 1;
+    setEditingTitle(true);
+    setTitleDraft(session.title);
+    setTitleSaving(false);
+    setTitleError(null);
+  };
+
+  const cancelHeaderRename = (restoreFocus = true) => {
+    restoreFocusOnCloseRef.current = restoreFocus;
+    renameEpochRef.current += 1;
+    setEditingTitle(false);
+    setTitleSaving(false);
+    setTitleError(null);
+  };
+
+  const submitHeaderRename = async () => {
+    if (
+      titleSaving ||
+      !onRenameSession ||
+      !session.capabilities.renameSession
+    ) {
+      return;
+    }
+    const trimmed = normalizeSessionTitle(titleDraft);
+    if (!trimmed) {
+      setTitleError("Title cannot be empty");
+      return;
+    }
+    if (trimmed.length > MAX_SESSION_TITLE_LENGTH) {
+      setTitleError(
+        `Title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      );
+      return;
+    }
+    if (trimmed === session.title) {
+      cancelHeaderRename(true);
+      return;
+    }
+    const epoch = ++renameEpochRef.current;
+    setTitleSaving(true);
+    setTitleError(null);
+    try {
+      await onRenameSession(session.id, trimmed);
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        restoreFocusOnCloseRef.current = true;
+        setEditingTitle(false);
+      }
+    } catch (err) {
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        setTitleError(
+          err instanceof Error ? err.message : "Failed to rename session",
+        );
+      }
+    } finally {
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        setTitleSaving(false);
+      }
+    }
+  };
+
+  return (
+    <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
+      <header className="flex min-h-14 flex-wrap shrink-0 items-center gap-x-2.5 gap-y-1 border-b border-slate-200/80 bg-white/90 px-3 py-2 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
+        <button
+          type="button"
+          data-modal-focus-fallback=""
+          onClick={onBackMobile}
+          aria-label="Back to sessions"
+          className="-ml-1.5 grid size-11 shrink-0 place-items-center rounded-xl text-slate-600 transition hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          <ArrowLeft className="h-5 w-5" />
+        </button>
+
+        <div className="min-w-0 flex-1">
+          {editingTitle ? (
+            <div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitHeaderRename();
+                }}
+                className="flex items-center gap-1"
+              >
+                <input
+                  ref={titleInputRef}
+                  type="text"
+                  value={titleDraft}
+                  onChange={(e) => {
+                    setTitleDraft(e.target.value);
+                    if (titleError) {
+                      setTitleError(null);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelHeaderRename(true);
+                    }
+                  }}
+                  maxLength={MAX_SESSION_TITLE_LENGTH}
+                  disabled={titleSaving || !session.capabilities.renameSession}
+                  aria-label="Session title"
+                  placeholder="Session title"
+                  className="min-w-0 flex-1 rounded-md border border-indigo-300 bg-white px-2 py-0.5 text-sm font-semibold text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-indigo-500/60 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <button
+                  type="submit"
+                  disabled={titleSaving || !session.capabilities.renameSession}
+                  aria-label="Save title"
+                  title="Save title"
+                  className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+                >
+                  {titleSaving ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Check className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => cancelHeaderRename(true)}
+                  disabled={titleSaving}
+                  aria-label="Cancel rename"
+                  title="Cancel rename"
+                  className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </form>
+              {titleError && (
+                <p
+                  role="alert"
+                  className="mt-0.5 text-[11px] text-red-600 dark:text-red-400"
+                >
+                  {titleError}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="flex min-w-0 items-center gap-1.5">
+              {canRename ? (
+                <button
+                  ref={renameTriggerRef}
+                  type="button"
+                  onClick={startHeaderRename}
+                  aria-label={`Rename session: ${session.title}`}
+                  title="Rename session"
+                  className="-ml-1.5 inline-flex min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
+                >
+                  <h2
+                    className={`min-w-0 text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100 ${waitingForApproval || waitingForQuestion ? "line-clamp-2 wrap-anywhere" : "truncate"}`}
+                  >
+                    {session.title}
+                  </h2>
+                </button>
+              ) : (
+                <h2
+                  className={`min-w-0 text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100 ${waitingForApproval || waitingForQuestion ? "line-clamp-2 wrap-anywhere" : "truncate"}`}
+                >
+                  {session.title}
+                </h2>
+              )}
+            </div>
+          )}
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-xs leading-tight text-slate-500 dark:text-slate-400">
+            <span
+              title={sessionHint(session)}
+              className="max-w-32 shrink-0 truncate font-medium text-slate-600 dark:text-slate-300"
+            >
+              {formatAgentSourceBadge(session.agentId, session.source)}
+            </span>
+            {hasRemoteEndpoints && (
+              <span
+                data-testid="transcript-endpoint-badge"
+                className={`max-w-[120px] truncate rounded-md border px-1.5 py-0.2 text-[10px] font-medium ${
+                  isRemoteSession(session)
+                    ? "border-sky-200/80 bg-sky-50 text-sky-800 dark:border-sky-800/60 dark:bg-sky-950/60 dark:text-sky-300"
+                    : "border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                }`}
+              >
+                {isRemoteSession(session)
+                  ? (session.endpointName ?? "Remote")
+                  : "Local"}
+              </span>
+            )}
+            {session.cwd && (
+              <>
+                <span aria-hidden="true" className="shrink-0 opacity-40">
+                  /
+                </span>
+                <span
+                  title={session.cwd}
+                  className="min-w-0 flex-1 truncate text-left font-mono [direction:rtl]"
+                >
+                  <bdi dir="ltr">{shortWorkspacePath(session.cwd)}</bdi>
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        {compactRequest && (
+          <button
+            type="button"
+            aria-label="Session actions"
+            aria-expanded={toolsVisible}
+            aria-controls="session-actions"
+            onClick={() =>
+              setExpandedTools(toolsVisible ? undefined : session.id)
+            }
+            className="grid size-10 shrink-0 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 aria-expanded:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:bg-slate-800"
+          >
+            <Ellipsis className="size-5" />
+          </button>
+        )}
+        <div
+          id="session-actions"
+          className={`${toolsVisible ? "flex" : "hidden"} shrink-0 flex-wrap items-center gap-1.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
+        >
+          {!compactRequest && (waitingForApproval || waitingForQuestion) && (
+            <span className="mr-auto inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium leading-tight text-podium-status ring-1 ring-sky-200/80 dark:bg-indigo-400/10 dark:ring-indigo-400/30">
+              <ShieldAlert className="podium-pending-icon size-3 shrink-0" />
+              {waitingForApproval ? "Approval needed" : "Input needed"}
+            </span>
+          )}
+          <TurnNavigator
+            key={session.id}
+            prompts={prompts}
+            current={currentPrompt}
+            jump={jumpToPrompt}
+            earlier={earlierTurns}
+            remember={() => {
+              if (!readingPositions?.has(session.id)) rememberPosition();
+            }}
+          />
+          {onNextPending && (
+            <button
+              type="button"
+              onClick={onNextPending}
+              aria-label="Next pending request"
+              title="Next pending request"
+              className="grid size-11 place-items-center rounded-xl hover:bg-sky-50 sm:size-8 sm:rounded-lg dark:hover:bg-indigo-400/10"
+            >
+              <ListChecks className="podium-pending-icon size-4" />
+            </button>
+          )}
+
+          {session.capabilities.forkSession && onForkSession && (
+            <button
+              type="button"
+              disabled={forking || forkDisabled}
+              onClick={() => {
+                const startForkEpoch = forkEpochRef.current;
+                setForkError(null);
+                void onForkSession(session.id).catch((err) => {
+                  if (
+                    mountedRef.current &&
+                    forkEpochRef.current === startForkEpoch
+                  ) {
+                    setForkError({
+                      message:
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to fork session",
+                      sessionId:
+                        err instanceof ApiError ? err.sessionId : undefined,
+                    });
+                  }
+                });
+              }}
+              aria-label="Fork session"
+              title="Fork conversation into a new independent session"
+              data-testid="fork-session-button"
+              className="inline-flex size-11 shrink-0 items-center justify-center gap-1 rounded-full border border-slate-200/90 bg-white text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-700 disabled:opacity-50 sm:h-7 sm:w-auto sm:px-2.5 dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-200"
+            >
+              {forking ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <GitFork className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">Fork</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {!questionAction &&
+        !session.externalReplyContext &&
+        session.observedRequestId &&
+        !pendingInteractions.length &&
+        (waitingForQuestion || waitingForApproval) && (
+          <div
+            role="status"
+            className="px-4 py-1.5 text-center text-xs text-podium-status"
+          >
+            {waitingForQuestion
+              ? "Answer in the original client."
+              : "Review this request in the original client."}
+          </div>
+        )}
+      {timedOut && !(loading && emptyTranscript) && startupStatus}
+      {(streamError || connectionNotice) && (
+        <div
+          role={streamError ? "alert" : "status"}
+          data-testid={
+            streamError
+              ? "peer-stream-error-banner"
+              : isReconnectingNotice
+                ? "session-reconnecting-banner"
+                : "session-offline-banner"
+          }
+          className={`flex items-center justify-between gap-2 border-b px-3 py-1.5 text-xs md:px-6 ${
+            isReconnectingNotice
+              ? "border-slate-200/80 bg-slate-100/90 text-podium-status dark:border-slate-700/80 dark:bg-slate-800/75"
+              : "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-200"
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            {isReconnectingNotice ? (
+              <Loader2
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 motion-safe:animate-spin text-slate-500 dark:text-slate-400"
+              />
+            ) : (
+              <AlertCircle
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0"
+              />
+            )}
+            <span className="min-w-0 break-words">
+              {streamError?.message ?? connectionNotice}
+            </span>
+          </div>
+          {(streamError || isOfflineNotice) && onRetryStream && (
+            <button
+              type="button"
+              onClick={onRetryStream}
+              className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-xs font-medium text-amber-900 transition hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:hover:bg-amber-900/60"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      {forkError && (
+        <div
+          role="alert"
+          data-testid="fork-error-banner"
+          className="flex items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-700 md:px-6 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-300"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 break-words">{forkError.message}</span>
+            {forkError.sessionId && onSelectSession && (
+              <button
+                type="button"
+                data-testid="open-uncertain-fork-button"
+                onClick={() => {
+                  const targetId = forkError.sessionId!;
+                  setForkError(null);
+                  onSelectSession(targetId);
+                }}
+                className="ml-1 shrink-0 rounded-md border border-red-300 bg-white px-2 py-0.5 text-[11px] font-medium text-red-800 transition hover:bg-red-100 dark:border-red-700 dark:bg-red-950 dark:text-red-200 dark:hover:bg-red-900/70"
+              >
+                Open fork
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setForkError(null)}
+            aria-label="Dismiss fork error"
+            className="shrink-0 rounded p-0.5 hover:bg-red-100 dark:hover:bg-red-900/60"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          key={session.id}
+          ref={scrollRef}
+          onScroll={onScroll}
+          style={{
+            overflowAnchor: "none",
+            containerType: "size",
+            scrollPaddingBottom: bottomDockHeight + 8,
+          }}
+          onFocusCapture={(event) => {
+            const view = event.currentTarget;
+            if (
+              event.target === view ||
+              !event.target.matches(":focus-visible")
+            )
+              return;
+            const edge = view.getBoundingClientRect();
+            const focused = event.target.getBoundingClientRect();
+            const bottom = edge.bottom - bottomDockHeight - 6;
+            if (focused.bottom > bottom)
+              view.scrollTop += Math.min(
+                focused.top - edge.top - 4,
+                focused.bottom - bottom,
+              );
+          }}
+          className="podium-transcript flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
+        >
+          {earlierTurns && (
+            <div className="mb-3 flex justify-center">
+              <button
+                type="button"
+                disabled={earlierTurns.state === "loading"}
+                onClick={() => {
+                  rememberPosition();
+                  earlierTurns.load();
+                }}
+                className="min-h-11 rounded-full px-4 text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:text-slate-500 disabled:hover:bg-transparent dark:text-indigo-300 dark:hover:bg-slate-800 dark:disabled:hover:bg-transparent"
+              >
+                {earlierTurns.state === "loading"
+                  ? "Loading earlier messages…"
+                  : earlierTurns.state === "error"
+                    ? "Could not load earlier messages. Retry"
+                    : "Load earlier messages"}
+              </button>
+            </div>
+          )}
+          <div
+            ref={contentRef}
+            className="mx-auto max-w-3xl space-y-5 pb-[var(--dock-space)]"
+            style={
+              { "--dock-space": `${bottomDockHeight + 24}px` } as CSSProperties
+            }
+          >
+            {showOptimisticUserBubble && optimisticUserText && (
+              <div
+                data-testid="optimistic-user-bubble"
+                className="flex justify-end"
+              >
+                <div className="min-w-0 max-w-[88%] rounded-2xl rounded-br-sm border border-indigo-200/80 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 shadow-2xs md:max-w-[78%] dark:border-indigo-400/25 dark:bg-indigo-500/20 dark:text-slate-100">
+                  {optimisticUserText}
+                </div>
+              </div>
+            )}
+
+            {loading && emptyTranscript ? (
+              timedOut || startup === "retrying" ? (
+                <div className="py-16">{startupStatus}</div>
+              ) : (
+                <div
+                  role="status"
+                  className="py-2 motion-safe:transition-opacity motion-safe:delay-100 motion-safe:starting:opacity-0"
+                >
+                  <span className="sr-only">Loading transcript...</span>
+                  <div
+                    aria-hidden="true"
+                    className="space-y-3 motion-safe:animate-pulse"
+                  >
+                    <div className="mb-6 ml-auto h-9 w-2/5 rounded-2xl bg-indigo-100 dark:bg-indigo-950" />
+                    <div className="h-7 w-44 max-w-full rounded-xl bg-slate-200/70 dark:bg-slate-800" />
+                    <div className="h-3 w-5/6 rounded-full bg-slate-200/70 dark:bg-slate-800" />
+                    <div className="h-3 w-2/3 rounded-full bg-slate-200/70 dark:bg-slate-800" />
+                  </div>
+                </div>
+              )
+            ) : emptyTranscript && !compactRequest ? (
+              <div
+                data-testid={
+                  session.forkedFrom ? "forked-empty-banner" : undefined
+                }
+                className="py-16 text-center text-xs text-slate-500 dark:text-slate-400"
+              >
+                {session.forkedFrom
+                  ? "Forked conversation ready — prior context is preserved in memory. Send a message below to continue."
+                  : "Waiting for messages in this session..."}
+              </div>
+            ) : (
+              blocks.map((block, index) => (
+                <TranscriptBlockView
+                  key={
+                    block.kind === "work_log"
+                      ? block.key
+                      : `${session.id}-${block.kind}-${block.seq}-${block.id}`
+                  }
+                  block={block}
+                  collapseSteps={compactRequest}
+                  latestQuestion={block === latestPrompt}
+                  questionAction={
+                    block === latestPrompt ? questionAction : undefined
+                  }
+                  reveal={
+                    reveal &&
+                    block.kind === "work_log" &&
+                    block.steps.some((s) => s.seq === reveal.seq)
+                      ? reveal
+                      : undefined
+                  }
+                  footer={
+                    summaries.has(block) ? (
+                      <TurnFiles
+                        changes={summaries.get(block)!}
+                        remember={() => {
+                          if (!readingPositions?.has(session.id))
+                            rememberPosition();
+                        }}
+                        reveal={(link) =>
+                          setDestination({ sessionId: session.id, link })
+                        }
+                      />
+                    ) : undefined
+                  }
+                  now={todayDate}
+                  resolvedTheme={resolvedTheme}
+                  isStreaming={
+                    session.status === "running" &&
+                    !waitingForApproval &&
+                    !waitingForQuestion &&
+                    index === blocks.length - 1
+                  }
+                />
+              ))
+            )}
+
+            {awaitingEcho && (
+              <UserMessageBubble
+                text={preview.text}
+                sending={!!outgoing?.pending}
+              />
+            )}
+
+            {inlineApproval && (
+              <div ref={setApprovalHost} className="empty:hidden" />
+            )}
+            {session.status === "error" &&
+              session.lastError &&
+              (!errorInTranscript || optimisticUserText) && (
+                <div
+                  role="alert"
+                  data-testid="session-last-error-banner"
+                  className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50/95 px-3.5 py-2.5 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-200"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                    <span className="min-w-0 flex-1 break-words">
+                      {session.lastError}
+                    </span>
+                  </div>
+                  {optimisticUserText && onRestoreOptimisticToDraft && (
+                    <button
+                      type="button"
+                      onClick={onRestoreOptimisticToDraft}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 transition hover:bg-red-50 dark:border-red-800 dark:bg-red-950 dark:text-red-200 dark:hover:bg-red-900/60"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Restore to draft</span>
+                    </button>
+                  )}
+                </div>
+              )}
+          </div>
+        </div>
+
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="live-turn-error-announcer"
+          className="sr-only"
+        >
+          {liveErrorAnnouncement && (
+            <span key={liveErrorAnnouncement.seq}>
+              {liveErrorAnnouncement.text}
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={jumpToLatest}
+          aria-label="Scroll to latest"
+          title="Scroll to latest"
+          aria-hidden={!showJumpButton}
+          tabIndex={showJumpButton ? 0 : -1}
+          style={{ bottom: `${Math.max(bottomDockHeight - 8, 12)}px` }}
+          className={`absolute left-1/2 z-20 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-slate-300/70 bg-white/35 text-slate-700 shadow-xs backdrop-blur-[2px] transition-all duration-200 hover:bg-white/65 hover:text-slate-900 dark:border-slate-600/65 dark:bg-slate-900/35 dark:text-slate-200 dark:shadow-sm dark:shadow-black/25 dark:hover:bg-slate-800/65 dark:hover:text-white ${
+            showJumpButton
+              ? "pointer-events-auto translate-y-0 opacity-100"
+              : "pointer-events-none translate-y-1 opacity-0"
+          }`}
+        >
+          <ArrowDown className="h-4 w-4" />
+        </button>
+
+        <div
+          ref={bottomDockRef}
+          className={
+            compactRequest
+              ? "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-h-full flex-col border-t border-slate-200 bg-white pb-1 dark:border-slate-800 dark:bg-slate-900"
+              : "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-slate-50/95 via-slate-50/65 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950/95 dark:via-slate-950/65 dark:via-55% dark:to-transparent"
+          }
+        >
+          {pendingInteractions.length > 0 && !requestsReady && (
+            <p
+              role="status"
+              className="mx-auto px-3 py-2 text-xs text-podium-status"
+            >
+              Checking the pending request…
+            </p>
+          )}
+          {requestsReady && pendingInteractions.length > 0 && (
+            <InteractionTray
+              key={`requests:${session.id}`}
+              hasComposerStop={session.capabilities.interruptTurn}
+              inlineApproval={
+                inlineApproval
+                  ? approvalHost && {
+                      host: approvalHost,
+                      targetRef: setApprovalTarget,
+                      visible: approvalVisible,
+                      isVisible: isApprovalVisible,
+                      reveal: revealApproval,
+                    }
+                  : undefined
+              }
+              onSelect={onPendingSelect}
+              interactions={pendingInteractions}
+              drafts={drafts}
+              target={
+                pendingTarget?.sessionId === session.id
+                  ? pendingTarget
+                  : undefined
+              }
+              onRespond={onRespondInteraction}
+            />
+          )}
+
+          <Composer
+            key={session.id}
+            lastEventSeq={events.at(-1)?.seq ?? 0}
+            onRefreshLiveSession={onRefreshLiveSession}
+            awaitingEcho={awaitingEcho}
+            session={session}
+            configOptions={configOptions}
+            configOptionsLoading={
+              configOptionsLoading && !pendingInteractions.length
+            }
+            compactRequest={compactRequest}
+            hasPendingInteractions={pendingInteractions.length > 0}
+            podiumSettings={podiumSettings}
+            globalConnectionState={globalConnectionState}
+            replyDrafts={drafts}
+            ownerReady={ownerReady}
+            deliveryReady={deliveryReady}
+            streamConnected={connectionState === "connected"}
+            replayComplete={replayComplete}
+            onRetryReply={onRetryReply}
+            onRefreshSession={onRefreshSession}
+            onSendMessage={(text, mode, ...args) => {
+              if (mode === "externalReply" && session.agentId === "codex")
+                jumpToLatest();
+              return onSendMessage(text, mode, ...args);
+            }}
+            onUpdateSessionConfig={onUpdateSessionConfig}
+            onInterruptTurn={onInterruptTurn}
+            onToggleAwayMode={onToggleAwayMode}
+            onOpenRemoteApprovalModal={onOpenRemoteApprovalModal}
+          />
+        </div>
+      </div>
+    </main>
+  );
+}

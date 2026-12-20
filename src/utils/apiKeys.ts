@@ -21,3 +21,17 @@ export function validateAdminApiKey(key: string): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * Validates a manually entered LLM API Key. Requires at least one non-empty
+ * printable ASCII character with no whitespace so HTTP headers remain valid.
+ */
+export function validateLlmApiKey(key: string): string | undefined {
+  if (key.length === 0) {
+    return "Enter an LLM API key, or choose 'Clear the key' to remove it.";
+  }
+  if (!/^[\x21-\x7e]+$/.test(key)) {
+    return "The key must use printable ASCII characters only, with no spaces.";
+  }
+  return undefined;
+}

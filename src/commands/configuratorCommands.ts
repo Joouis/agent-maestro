@@ -4,6 +4,7 @@ import * as path from "path";
 import { parse, stringify } from "smol-toml";
 import * as vscode from "vscode";
 
+import { updateClaudeSettingsFile } from "../agents/drivers/claudeHookConfig";
 import { ProxyServer } from "../server/ProxyServer";
 import { getChatModelsQuickPickItems } from "../utils/chatModels";
 import { withClaudeCode1mSuffix } from "../utils/claude";
@@ -187,61 +188,67 @@ export function registerConfiguratorCommands(
           return;
         }
 
-        // Preserve existing auth token if it has a meaningful value
-        const currentToken = existingSettings?.env?.ANTHROPIC_AUTH_TOKEN;
-        const authToken = currentToken
-          ? currentToken
-          : "Powered by Agent Maestro";
-
         const proxyPort = proxy.getStatus().port;
-        const existingEnv = { ...existingSettings?.env };
-        // Remove the deprecated Claude Code small-fast override when rewriting settings.
-        delete existingEnv.ANTHROPIC_SMALL_FAST_MODEL;
-        delete existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL;
         const autoCompactWindow = selectedDefaultModel.maxInputTokens
           ? String(selectedDefaultModel.maxInputTokens)
           : undefined;
-
-        // Create new settings
-        const newSettings = {
-          ...existingSettings,
-          env: {
-            ...existingEnv,
-            ANTHROPIC_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/anthropic`,
-            ANTHROPIC_AUTH_TOKEN: authToken,
-            ANTHROPIC_MODEL: withClaudeCode1mSuffix(
-              selectedDefaultModel.modelId,
-              selectedDefaultModel.maxInputTokens,
-            ),
-            ...(selectedAutoModeModel.modelId
-              ? { CLAUDE_CODE_AUTO_MODE_MODEL: selectedAutoModeModel.modelId }
-              : {}),
-            // The proxy cannot forward the server-side classifier's safeguards field, so keep auto mode classifier requests on the client.
-            CLAUDE_CODE_AUTO_MODE_SERVER: "0",
-            ...(autoCompactWindow
-              ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow }
-              : {}),
-            CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:
-              existingEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? "85",
-            // Equivalent of setting `DISABLE_AUTOUPDATER`, `DISABLE_BUG_COMMAND`, `DISABLE_ERROR_REPORTING`, and `DISABLE_TELEMETRY` to true
-            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-            // Disable the x-anthropic-billing-header (CCH) which can break prompt caching on non-Anthropic LLM gateways
-            CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
-          },
-        };
-
-        // Ensure .claude directory exists
-        try {
-          await vscode.workspace.fs.createDirectory(claudeDir);
-        } catch (error) {
-          // Directory might already exist, ignore error
-        }
-
-        // Write settings file
-        await vscode.workspace.fs.writeFile(
-          settingsFile,
-          Buffer.from(JSON.stringify(newSettings, null, 2)),
+        const defaultModelValue = withClaudeCode1mSuffix(
+          selectedDefaultModel.modelId,
+          selectedDefaultModel.maxInputTokens,
         );
+
+        // Re-read and merge under the shared Claude settings lock so a hook
+        // installed/removed in Podium while the QuickPick was open is never lost.
+        const { existed } = await updateClaudeSettingsFile(
+          settingsFile.fsPath,
+          (current) => {
+            const existingEnv =
+              current.env &&
+              typeof current.env === "object" &&
+              !Array.isArray(current.env)
+                ? { ...(current.env as Record<string, unknown>) }
+                : {};
+            const currentToken =
+              typeof existingEnv.ANTHROPIC_AUTH_TOKEN === "string"
+                ? existingEnv.ANTHROPIC_AUTH_TOKEN
+                : undefined;
+            const authToken = currentToken
+              ? currentToken
+              : "Powered by Agent Maestro";
+
+            // Remove the deprecated Claude Code small-fast override when rewriting settings.
+            delete existingEnv.ANTHROPIC_SMALL_FAST_MODEL;
+            delete existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL;
+
+            return {
+              ...current,
+              env: {
+                ...existingEnv,
+                ANTHROPIC_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/anthropic`,
+                ANTHROPIC_AUTH_TOKEN: authToken,
+                ANTHROPIC_MODEL: defaultModelValue,
+                ...(selectedAutoModeModel.modelId
+                  ? {
+                      CLAUDE_CODE_AUTO_MODE_MODEL:
+                        selectedAutoModeModel.modelId,
+                    }
+                  : {}),
+                // The proxy cannot forward the server-side classifier's safeguards field, so keep auto mode classifier requests on the client.
+                CLAUDE_CODE_AUTO_MODE_SERVER: "0",
+                ...(autoCompactWindow
+                  ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow }
+                  : {}),
+                CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:
+                  existingEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? "85",
+                // Equivalent of setting `DISABLE_AUTOUPDATER`, `DISABLE_BUG_COMMAND`, `DISABLE_ERROR_REPORTING`, and `DISABLE_TELEMETRY` to true
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+                // Disable the x-anthropic-billing-header (CCH) which can break prompt caching on non-Anthropic LLM gateways
+                CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
+              },
+            };
+          },
+        );
+        fileExists = existed;
 
         // Ensure Claude config exists with primaryApiKey for seamless compatibility
         ensureClaudeConfigExists();
@@ -539,14 +546,29 @@ export function registerConfiguratorCommands(
         }
 
         const proxyPort = proxy.getStatus().port;
+        const { llm, admin } = proxy.getApiKeys();
+        if (admin.status === "locked" || llm.status === "locked") {
+          vscode.window.showErrorMessage(
+            "Could not verify the stored API keys. Check VS Code secret storage before configuring Grok Build.",
+          );
+          return;
+        }
         const updatedConfig = buildGrokBuildConfig({
           existingConfig,
           modelId: selectedModel.modelId,
           baseUrl: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1`,
           contextWindow: selectedModel.maxInputTokens ?? undefined,
-          configuredApiKey: proxy.getLlmApiKey(),
+          configuredApiKey: llm.status === "set" ? llm.value : null,
         });
 
+        const writtenApiKey =
+          updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key;
+        if (admin.status === "set" && writtenApiKey === admin.value) {
+          vscode.window.showErrorMessage(
+            "Grok Build cannot store the Admin API Key. Set a separate LLM API Key and try again.",
+          );
+          return;
+        }
         const grokDir = path.dirname(grokConfigPath);
 
         try {
@@ -555,8 +577,6 @@ export function registerConfiguratorCommands(
           // Directory might already exist, ignore error
         }
 
-        const writtenApiKey =
-          updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key;
         const restrictsConfigFile =
           typeof writtenApiKey === "string" &&
           writtenApiKey !== GROK_BUILD_PLACEHOLDER_API_KEY;

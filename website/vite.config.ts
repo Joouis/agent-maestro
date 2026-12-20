@@ -7,6 +7,7 @@ export default defineConfig(({ mode }) => ({
   server: {
     host: "::",
     port: 8080,
+    fs: { allow: [__dirname, path.resolve(__dirname, "../assets/fonts")] },
     hmr: {
       overlay: false,
     },

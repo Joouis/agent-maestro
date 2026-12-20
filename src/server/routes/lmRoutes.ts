@@ -90,7 +90,7 @@ export function registerLmRoutes(app: OpenAPIHono) {
         vscode.lm.tools || [];
 
       logger.info(`Retrieved ${tools.length} language model tools`);
-      return c.json(tools, 200);
+      return c.json(ToolsResponseSchema.parse(tools), 200);
     } catch (error) {
       logger.error("Error fetching language model tools:", error);
       const message =

@@ -1,0 +1,1255 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import * as api from "../api";
+import type { AgentInfo, PodiumSettings, UnifiedSession } from "../types";
+import { SessionSidebar } from "./SessionSidebar";
+import {
+  applyProgress,
+  nextPending,
+  observeResults,
+  pendingTargets,
+  projectGroups,
+} from "./sessionViews";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function mockMobileViewport() {
+  const media = window.matchMedia("(width < 48rem)");
+  const matches = vi.spyOn(media, "matches", "get").mockReturnValue(true);
+  vi.spyOn(window, "matchMedia").mockReturnValue(media);
+  return matches;
+}
+
+function makeAgent(overrides: Partial<AgentInfo>): AgentInfo {
+  return {
+    id: "codex",
+    displayName: "Codex",
+    installed: true,
+    storageReadable: true,
+    sessionCount: 1,
+    capabilities: {
+      discoverSessions: true,
+      liveTail: true,
+      sendMessage: true,
+      steerTurn: true,
+      approveInteraction: true,
+      interruptTurn: true,
+      forkSession: false,
+      renameSession: true,
+      configureSession: true,
+      createSession: true,
+    },
+    warnings: [],
+    ...overrides,
+  };
+}
+
+function makeSession(overrides: Partial<UnifiedSession>): UnifiedSession {
+  return {
+    id: "codex:1",
+    agentId: "codex",
+    nativeId: "1",
+    title: "Refactor proxy",
+    cwd: "/home/dev/agent-maestro",
+    source: "cli",
+    controlMode: "discovered",
+    status: "idle",
+    capabilities: {
+      discoverSessions: true,
+      liveTail: true,
+      sendMessage: true,
+      steerTurn: false,
+      approveInteraction: true,
+      interruptTurn: true,
+      forkSession: false,
+      renameSession: true,
+      configureSession: true,
+      createSession: true,
+    },
+    createdAt: "2026-12-10T10:00:00.000Z",
+    updatedAt: "2026-12-10T10:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeSettings(
+  hookState: PodiumSettings["claudeHook"]["state"],
+  awayMode = false,
+): PodiumSettings {
+  return {
+    serverInstanceId: "srv-1",
+    version: 1,
+    awayMode,
+    awayModeEffective: awayMode,
+    activeClients: 1,
+    claudeHook: {
+      installed: hookState === "installed",
+      state: hookState,
+      settingsPath: "/home/dev/.claude/settings.json",
+      expectedUrl: "http://127.0.0.1:23333/api/v1/hooks/claude/permission",
+      warning: hookState === "port_mismatch" ? "Hook port mismatch" : undefined,
+    },
+  };
+}
+
+type SidebarProps = Parameters<typeof SessionSidebar>[0];
+
+function buildSidebarProps(
+  overrides: Partial<SidebarProps> = {},
+): SidebarProps {
+  return {
+    sessions: [],
+    agents: [],
+    selectedSessionId: null,
+    connectionState: "connected",
+    loading: false,
+    canLogout: false,
+    podiumSettings: makeSettings("not_installed"),
+    awayToggling: false,
+    theme: "system",
+    onSelectSession: vi.fn(),
+    onRenameSession: vi
+      .fn()
+      .mockImplementation(async (sessionId: string, title: string) =>
+        makeSession({ id: sessionId, title }),
+      ),
+    onRefresh: vi.fn(),
+    onLogout: vi.fn(),
+    onToggleAwayMode: vi.fn().mockResolvedValue(undefined),
+    onOpenRemoteApprovalModal: vi.fn(),
+    onOpenDoctorModal: vi.fn(),
+    onCycleTheme: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderSidebar(overrides: Partial<SidebarProps> = {}) {
+  const props = buildSidebarProps(overrides);
+  const result = render(<SessionSidebar {...props} />);
+  return {
+    ...result,
+    props,
+    rerenderWith(nextOverrides: Partial<SidebarProps>) {
+      result.rerender(
+        <SessionSidebar
+          {...buildSidebarProps({ ...props, ...nextOverrides })}
+        />,
+      );
+    },
+  };
+}
+
+describe("SessionSidebar", () => {
+  it("offers diagnostics when none of the agents can create a chat", () => {
+    const onOpenDoctorModal = vi.fn();
+    renderSidebar({
+      sessions: [],
+      agents: [],
+      onStartNewChat: vi.fn(),
+      onOpenDoctorModal,
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open Environment Doctor" }),
+    );
+    expect(onOpenDoctorModal).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers New chat in the mobile empty state when an agent can create a session", () => {
+    mockMobileViewport();
+    const onStartNewChat = vi.fn();
+    renderSidebar({ agents: [makeAgent({})], onStartNewChat });
+    const list = within(screen.getByRole("region", { name: "Session list" }));
+    fireEvent.click(list.getByRole("button", { name: "New chat" }));
+    expect(onStartNewChat).toHaveBeenCalledOnce();
+  });
+
+  it("confirms sign-out inline and preserves the session when canceled", () => {
+    mockMobileViewport();
+    const onLogout = vi.fn();
+    renderSidebar({ canLogout: true, onLogout });
+    fireEvent.click(screen.getByRole("button", { name: "Podium options" }));
+    const menu = within(screen.getByRole("dialog", { name: "Podium options" }));
+    fireEvent.click(menu.getByRole("button", { name: /Sign out/ }));
+    expect(onLogout).not.toHaveBeenCalled();
+    fireEvent.click(menu.getByRole("button", { name: "Cancel" }));
+    expect(onLogout).not.toHaveBeenCalled();
+    fireEvent.click(menu.getByRole("button", { name: /Sign out/ }));
+    fireEvent.click(menu.getByRole("button", { name: "Confirm sign out" }));
+    expect(onLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { cancelable: false, releaseY: 110 },
+    { cancelable: true, releaseY: 85 },
+  ])(
+    "skips a native or withdrawn pull ($cancelable, $releaseY)",
+    ({ cancelable, releaseY }) => {
+      mockMobileViewport();
+      const { props } = renderSidebar();
+      const list = screen.getByRole("region", { name: "Session list" });
+      const point = (clientY: number) => ({ clientX: 70, clientY });
+      fireEvent.touchStart(list, { touches: [point(20)] });
+      fireEvent.touchMove(list, { touches: [point(95)], cancelable });
+      fireEvent.touchEnd(list, {
+        touches: [],
+        changedTouches: [point(releaseY)],
+      });
+      expect(props.onRefresh).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refreshes once on release of a deliberate mobile pull at the top", () => {
+    const matches = mockMobileViewport();
+    const { props, rerenderWith } = renderSidebar({
+      sessions: [makeSession({})],
+    });
+    const list = screen.getByRole("region", { name: "Session list" });
+    const at = (clientY: number, clientX = 70) => ({
+      touches: [{ clientX, clientY }],
+    });
+    const pull = (y = 110, x = 70) => {
+      fireEvent.touchStart(list, at(20));
+      fireEvent.touchMove(list, at(y, x));
+      fireEvent.touchEnd(list, {
+        touches: [],
+        changedTouches: at(y, x).touches,
+      });
+    };
+    list.scrollTop = 25;
+    pull();
+    list.scrollTop = 0;
+    pull(48);
+    pull(105, 220);
+    fireEvent.touchStart(list, at(20));
+    fireEvent.touchMove(list, at(116));
+    fireEvent.touchCancel(list);
+    fireEvent.touchStart(list, at(20));
+    fireEvent.touchMove(list, {
+      touches: [...at(103).touches, ...at(105).touches],
+    });
+    fireEvent.touchEnd(list, { touches: [] });
+    fireEvent.touchStart(list, at(20));
+    fireEvent.touchMove(list, at(114));
+    fireEvent.touchMove(list, at(38));
+    fireEvent.touchEnd(list, { touches: [] });
+    expect(props.onRefresh).not.toHaveBeenCalled();
+    list.scrollTop = -1;
+    fireEvent.touchStart(list, at(20));
+    const offset = () =>
+      Number.parseFloat(list.style.transform.slice("translateY(".length));
+    fireEvent.touchMove(list, at(56));
+    const first = offset();
+    expect(first).toBeGreaterThan(0);
+    expect(
+      screen.getByText("Pull to refresh").classList.contains("sr-only"),
+    ).toBe(true);
+    fireEvent.touchMove(list, at(92));
+    const second = offset();
+    expect(second).toBeGreaterThan(first);
+    expect(second - first).toBeLessThan(first);
+    fireEvent.touchMove(list, at(128));
+    expect(offset()).toBeGreaterThan(second);
+    expect(offset() - second).toBeLessThan(second - first);
+    const hint = screen.getByText("Release to refresh");
+    expect(hint.classList.contains("sr-only")).toBe(true);
+    expect(
+      hint.parentElement?.querySelectorAll('[aria-hidden="true"]'),
+    ).toHaveLength(3);
+    expect(props.onRefresh).not.toHaveBeenCalled();
+    fireEvent.touchEnd(list, { touches: [], changedTouches: at(128).touches });
+    expect(props.onRefresh).toHaveBeenCalledOnce();
+    rerenderWith({ loading: true });
+    expect(screen.getByText("Refreshing sessions")).toBeTruthy();
+    expect(offset()).toBeGreaterThan(0);
+    pull();
+    rerenderWith({ loading: false });
+    expect(screen.queryByText("Refreshing sessions")).toBeNull();
+    expect(offset()).toBe(0);
+    matches.mockReturnValue(false);
+    pull();
+    expect(props.onRefresh).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh sessions" }));
+    expect(props.onRefresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("distinguishes interrupted live updates from a failed machine connection", () => {
+    const peer = {
+      id: "peer",
+      name: "HP ZBook",
+      baseUrl: "https://peer.example",
+      enabled: true,
+      hasApiKey: true,
+      createdAt: "",
+      updatedAt: "",
+      lastError: "Peer SSE connect timed out after 30000ms",
+      lastErrorCode: "stream_dropped",
+    };
+    const { rerenderWith } = renderSidebar({
+      endpoints: [{ ...peer, status: "connecting" }],
+    });
+    expect(screen.queryByTestId("endpoint-degraded-banner")).toBeNull();
+    rerenderWith({ endpoints: [{ ...peer, status: "unreachable" }] });
+    const banner = screen.getByTestId("endpoint-degraded-banner");
+    expect(banner.textContent).toContain("Live updates paused for HP ZBook");
+    expect(banner.textContent).not.toContain("30000ms");
+    rerenderWith({
+      endpoints: [
+        {
+          ...peer,
+          status: "auth_error",
+          lastErrorCode: "endpoint_auth_failed",
+          lastError: "Sign in again",
+        },
+      ],
+    });
+    expect(banner.textContent).toContain("HP ZBook unavailable");
+    expect(banner.textContent).toContain("Sign in again");
+  });
+  it.each(["codex", "claude", "copilot", "antigravity"] as const)(
+    "applies the same source filter to %s, without guessing from titles",
+    (agentId) => {
+      const sessions = ["cli", "exec", "sdk", "sdk-cli"].map((source) =>
+        makeSession({
+          agentId,
+          source,
+          id: agentId + ":" + source,
+          title: "Review council",
+        }),
+      );
+      const { container } = renderSidebar({ sessions });
+      const ids = () =>
+        Array.from(container.querySelectorAll("[data-session-row]"), (row) =>
+          row.getAttribute("data-session-row"),
+        );
+      expect(ids()).toEqual([agentId + ":cli"]);
+      fireEvent.click(
+        screen.getByRole("checkbox", { name: "Show SDK & Exec" }),
+      );
+      expect(ids()).toEqual(sessions.map((s) => s.id));
+    },
+  );
+  it("hides SDK and Exec by source across views, pins, recents, counts and pending navigation", () => {
+    vi.spyOn(api, "fetchSessionProjects").mockResolvedValue([]);
+    const normal = makeSession({ title: "Review council", source: "desktop" });
+    const sdk = makeSession({
+      title: "Review council",
+      agentId: "claude",
+      id: "claude:job",
+      source: "SDK",
+      status: "running",
+    });
+    const exec = makeSession({
+      id: "ep:peer1234:codex:review",
+      endpointId: "peer1234",
+      title: "Check code",
+      source: "exec",
+      status: "waiting_approval",
+    });
+    const sessions = [normal, sdk, exec];
+    const targets = vi.fn();
+    const pins = {
+      sessions,
+      byId: new Map([[sdk.id, { sessionId: sdk.id }]]),
+      recent: [exec],
+      unavailable: [],
+      enabled: true,
+      error: "",
+      saving: false,
+      canPin: () => true,
+      toggle: vi.fn(),
+      unpin: vi.fn(),
+    };
+    const { container } = renderSidebar({
+      sessions,
+      pins,
+      onPendingChange: targets,
+    });
+    const rows = () =>
+      Array.from(container.querySelectorAll("[data-session-row]"), (r) =>
+        r.getAttribute("data-session-row"),
+      );
+    const toggle = screen.getByRole("checkbox", {
+      name: "Show SDK & Exec",
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(rows()).toEqual([normal.id]);
+    expect(screen.getByText("Codex Desktop")).toBeTruthy();
+    expect(container.querySelector("[data-recent]")).toBeNull();
+    expect(targets).toHaveBeenLastCalledWith([]);
+    expect(screen.getByText("1 of 3 loaded")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(rows()).toEqual([exec.id, sdk.id, normal.id]);
+    expect(screen.getByText("Claude SDK")).toBeTruthy();
+    expect(screen.getByText("Codex Exec")).toBeTruthy();
+    expect(
+      container.querySelector("[data-recent]")?.getAttribute("data-recent"),
+    ).toBe(exec.id);
+    expect(targets).toHaveBeenLastCalledWith([{ sessionId: exec.id }]);
+    fireEvent.click(screen.getByRole("button", { name: "Activity view" }));
+    expect(rows()).toEqual([exec.id, sdk.id, normal.id]);
+    fireEvent.click(screen.getByRole("button", { name: "By project view" }));
+    expect(rows()).toHaveLength(3);
+    fireEvent.click(toggle);
+    expect(rows()).toEqual([normal.id]);
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "Codex Desktop" },
+    });
+    expect(rows()).toEqual([normal.id]);
+  });
+  it("keeps an all-automated list recoverable without looking undiscovered", () => {
+    const { container } = renderSidebar({
+      sessions: [
+        makeSession({ id: "claude:job", agentId: "claude", source: "sdk-cli" }),
+      ],
+    });
+    expect(container.querySelector("[data-session-row]")).toBeNull();
+    expect(screen.queryByText("No sessions discovered yet")).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Show SDK & Exec" }));
+    expect(screen.getByText("Claude SDK")).toBeTruthy();
+  });
+  it("keeps running status accessible in each view and labels requests that need attention", () => {
+    vi.spyOn(api, "fetchSessionProjects").mockResolvedValue([]);
+    renderSidebar({
+      sessions: [
+        makeSession({
+          id: "codex:run",
+          title: "Test login",
+          status: "running",
+        }),
+        makeSession({
+          id: "codex:ask",
+          title: "Choose theme",
+          status: "waiting_question",
+        }),
+        makeSession({
+          id: "codex:approve",
+          title: "Update docs",
+          status: "waiting_approval",
+        }),
+      ],
+    });
+    for (const view of ["Activity", "By project", "All"]) {
+      fireEvent.click(screen.getByRole("button", { name: view + " view" }));
+      const row = screen.getByRole("button", { name: /Test login.*Running/ });
+      const status = within(row).getByTitle("Running");
+      expect(
+        within(status).getByText("Running").classList.contains("sr-only"),
+      ).toBe(true);
+      expect(screen.getByText("Question")).toBeTruthy();
+      expect(screen.getByText("Approval")).toBeTruthy();
+    }
+  });
+
+  it("shows background results in priority order, then marks them read on selection", () => {
+    const ask = makeSession({
+      id: "codex:ask",
+      status: "waiting_question",
+      title: "Approve color",
+    });
+    const done = makeSession({
+      id: "codex:done",
+      status: "running",
+      title: "Finished",
+    });
+    const run = makeSession({
+      id: "codex:run",
+      status: "running",
+      title: "In flight",
+    });
+    const { container, rerenderWith } = renderSidebar({
+      sessions: [run, done, ask],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Activity view" }));
+    const rows = () =>
+      Array.from(container.querySelectorAll("[data-session-row]"), (e) =>
+        e.getAttribute("data-session-row"),
+      );
+    const sessions = [run, { ...done, status: "idle" as const }, ask];
+    rerenderWith({ sessions });
+    expect(rows()).toEqual([ask.id, done.id, run.id]);
+    rerenderWith({ sessions, selectedSessionId: done.id });
+    expect(rows()).toEqual([ask.id, run.id, done.id]);
+    fireEvent.click(screen.getByRole("button", { name: "All view" }));
+    expect(rows()).toEqual([run.id, done.id, ask.id]);
+  });
+  it("replaces stale cards without masking an idle owner during a scan", () => {
+    const row = makeSession({
+      controlMode: "managed",
+      status: "idle",
+      pendingInteractions: [
+        {
+          requestId: "expired",
+          sessionId: "codex:1",
+          ts: "",
+          kind: "command_approval",
+          title: "Expired",
+        },
+      ],
+    });
+    expect(
+      applyProgress(row, { pendingInteractions: [], status: "running" }),
+    ).toMatchObject({ status: "idle", pendingInteractions: [] });
+    expect(
+      applyProgress(
+        { ...row, controlMode: "discovered" },
+        { status: "running" },
+      ).status,
+    ).toBe("running");
+  });
+  it("opens on Activity, moves pinned requests once and restores their pin after review", () => {
+    const a = makeSession({ status: "waiting_approval" });
+    const b = makeSession({ id: "codex:b", status: "running" });
+    const c = makeSession({ id: "codex:c" });
+    const pins = {
+      sessions: [a],
+      byId: new Map([[a.id, { sessionId: a.id }]]),
+      recent: [],
+      unavailable: [],
+      enabled: true,
+      error: "",
+      saving: false,
+      canPin: () => true,
+      toggle: vi.fn(),
+      unpin: vi.fn(),
+    };
+    const { container, rerenderWith } = renderSidebar({
+      sessions: [c, b, a],
+      pins,
+    });
+    const groups = () =>
+      Array.from(container.querySelectorAll("[data-session-group]"), (g) =>
+        g.getAttribute("data-session-group"),
+      );
+    expect(
+      screen
+        .getByRole("button", { name: "Activity view" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(groups()).toEqual(["waiting", "running", "all"]);
+    expect(container.querySelectorAll("[data-session-row]")).toHaveLength(3);
+    expect(screen.getByText("Approval")).toBeTruthy();
+    rerenderWith({
+      sessions: [c, b, { ...a, status: "idle" }],
+      selectedSessionId: a.id,
+      pins,
+    });
+    expect(groups()).toEqual(["running", "pinned", "all"]);
+    fireEvent.click(screen.getByRole("button", { name: "Search sessions" }));
+    const search = screen.getByLabelText("Filter sessions");
+    expect(document.activeElement).toBe(search);
+    fireEvent.change(search, { target: { value: "absent" } });
+    expect(groups()).toEqual([]);
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(groups()).toEqual(["running", "pinned", "all"]);
+  });
+  it("shows the loaded count without requiring a filter panel", () => {
+    renderSidebar({ sessions: [makeSession({})], agents: [makeAgent({})] });
+    expect(screen.getByRole("button", { name: "All agents" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(
+      screen.getByText("1 of 1 loaded").classList.contains("sr-only"),
+    ).toBe(false);
+  });
+  it("keeps pins unique and recent visits reachable outside the discovery window", () => {
+    const a = makeSession({}),
+      b = makeSession({ id: "codex:b", title: "Old conversation" });
+    const pins = {
+      sessions: [a],
+      byId: new Map([[a.id, { sessionId: a.id }]]),
+      recent: [b],
+      unavailable: [],
+      enabled: true,
+      error: "",
+      saving: false,
+      canPin: () => true,
+      toggle: vi.fn(),
+      unpin: vi.fn(),
+    };
+    const { container } = renderSidebar({ sessions: [a, a], pins });
+    expect(container.querySelectorAll("[data-session-row]")).toHaveLength(1);
+    expect(
+      container.querySelector('[data-session-group="pinned"]'),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /Return to Old conversation/ }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Activity view" }));
+    expect(container.querySelectorAll("[data-session-row]")).toHaveLength(1);
+  });
+  it("keeps request navigation and project grouping machine-specific", () => {
+    const a = makeSession({
+      pendingInteractions: ["a", "b"].map((requestId) => ({
+        requestId,
+        sessionId: "codex:1",
+        ts: "",
+        kind: "command_approval",
+        title: "Review",
+      })),
+    });
+    const b = makeSession({
+      id: "ep:peer1234:codex:1",
+      endpointId: "peer1234",
+      endpointName: "Mac",
+      status: "waiting_question",
+    });
+    const targets = pendingTargets([a, b]);
+    expect(targets).toHaveLength(3);
+    expect(nextPending(targets, a.id).requestId).toBe("a");
+    expect(nextPending(targets, a.id, targets[0]).requestId).toBe("b");
+    expect(nextPending(targets, a.id, targets[1]).sessionId).toBe(b.id);
+    expect(projectGroups([a, b], new Map())).toHaveLength(2);
+    const initial = observeResults(
+      { active: new Set(), unread: new Set() },
+      [a, b],
+      null,
+    );
+    const omitted = observeResults(initial, [], null);
+    expect(
+      observeResults(omitted, [makeSession({})], null).unread.has(a.id),
+    ).toBe(true);
+    expect(
+      observeResults(omitted, [], null, (id) => id === a.id).active.has(a.id),
+    ).toBe(false);
+    const clones = projectGroups(
+      [
+        makeSession({ cwd: "/one/repo/src" }),
+        makeSession({ id: "codex:two", cwd: "/two/repo" }),
+      ],
+      new Map([
+        ["codex:1", { root: "/one/repo", cwd: "/one/repo/src" }],
+        ["codex:two", { root: "wrong", cwd: "unrelated" }],
+      ]),
+    );
+    expect(clones.map((g) => g.label)).toEqual(["one/repo", "two/repo"]);
+    const next = observeResults(
+      initial,
+      [makeSession({}), { ...b, status: "idle" }],
+      a.id,
+    );
+    expect([...next.unread]).toEqual([b.id]);
+  });
+  it("does not accumulate duplicate rows when switching machines", () => {
+    const local = makeSession({});
+    const peer = makeSession({
+      id: "ep:ep123456:codex:1",
+      endpointId: "ep123456",
+      endpointName: "Laptop",
+    });
+    const { container } = renderSidebar({
+      sessions: [local, local, local, peer, peer],
+      selectedSessionId: local.id,
+      endpoints: [
+        {
+          id: "ep123456",
+          name: "Laptop",
+          baseUrl: "https://laptop.devtunnels.ms",
+          enabled: true,
+          hasApiKey: true,
+          status: "connected",
+          createdAt: peer.createdAt,
+          updatedAt: peer.updatedAt,
+        },
+      ],
+    });
+    const strip = screen.getByTestId("endpoint-filter-strip");
+    const switchTo = (machine: string) => {
+      fireEvent.click(within(strip).getByRole("button", { name: machine }));
+      return Array.from(
+        container.querySelectorAll("[data-session-row]"),
+        (el) => el.getAttribute("data-session-row"),
+      );
+    };
+    for (let i = 0; i < 3; i++) {
+      expect(switchTo("Laptop")).toEqual([peer.id]);
+      expect(switchTo("Local")).toEqual([local.id]);
+      expect(switchTo("All")).toEqual([local.id, peer.id]);
+      expect(
+        container.querySelectorAll('[data-session-row][aria-current="true"]'),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("keeps a deep-linked Codex subagent out of the list without hiding a same-title fork", () => {
+    const parent = makeSession({});
+    const child = makeSession({
+      id: "codex:child",
+      nativeId: "child",
+      source: "subagent",
+    });
+    const fork = makeSession({
+      id: "codex:fork",
+      nativeId: "fork",
+      forkedFrom: parent.id,
+    });
+    const { container } = renderSidebar({
+      sessions: [child, parent, fork],
+      selectedSessionId: child.id,
+    });
+    expect(
+      Array.from(container.querySelectorAll("[data-session-row]"), (el) =>
+        el.getAttribute("data-session-row"),
+      ),
+    ).toEqual([parent.id, fork.id]);
+  });
+
+  it("hides agent filter strip for 1 agent, filters by pill and alias for 2+, and resets stale agent filter when sessions disappear", () => {
+    const codexSession = makeSession({
+      id: "codex:1",
+      agentId: "codex",
+      title: "Fix server route",
+    });
+    const agySession = makeSession({
+      id: "antigravity:2",
+      agentId: "antigravity",
+      title: "Migrate router",
+    });
+
+    const { rerenderWith } = renderSidebar({ sessions: [codexSession] });
+    expect(screen.queryByRole("group", { name: "Filter by agent" })).toBeNull();
+
+    rerenderWith({
+      sessions: [codexSession, agySession],
+      podiumSettings: null,
+    });
+
+    expect(screen.getByRole("group", { name: "Filter by agent" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Agy" }));
+    expect(screen.getByText("Migrate router")).toBeTruthy();
+    expect(screen.queryByText("Fix server route")).toBeNull();
+
+    // If Antigravity sessions disappear while filtered to "antigravity",
+    // selection must reset to "all" so Codex remains visible.
+    rerenderWith({ sessions: [codexSession], podiumSettings: null });
+    expect(screen.getByText("Fix server route")).toBeTruthy();
+
+    // Restore both sessions and verify alias-only search ("openai" -> codex,
+    // not present in title/cwd/source/agentId/label).
+    rerenderWith({
+      sessions: [codexSession, agySession],
+      podiumSettings: null,
+    });
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "openai" },
+    });
+    expect(screen.getByText("Fix server route")).toBeTruthy();
+    expect(screen.queryByText("Migrate router")).toBeNull();
+  });
+
+  it("gates Claude remote/hook controls by installation, storage/session fallback, and hook state", () => {
+    const claudeInstalledOnly = makeAgent({
+      id: "claude",
+      installed: true,
+      storageReadable: false,
+      sessionCount: 0,
+    });
+    const claudeNotInstalled = makeAgent({
+      id: "claude",
+      installed: false,
+      storageReadable: false,
+      sessionCount: 0,
+    });
+    const claudeReadableStorageOnly = makeAgent({
+      id: "claude",
+      installed: false,
+      storageReadable: true,
+      sessionCount: 0,
+    });
+    const existingClaudeSession = makeSession({
+      id: "claude:1",
+      agentId: "claude",
+      title: "Existing Claude session",
+    });
+
+    // Not installed and no storage/sessions -> no Away/Hook controls even if hook state is degraded.
+    const { rerenderWith } = renderSidebar({
+      agents: [claudeNotInstalled],
+      podiumSettings: makeSettings("port_mismatch"),
+    });
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hook" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Remote approval hook settings" }),
+    ).toBeNull();
+
+    // Installed (with storageReadable: false) + hook not_installed -> intentionally omitted from header.
+    rerenderWith({
+      agents: [claudeInstalledOnly],
+      podiumSettings: makeSettings("not_installed"),
+    });
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hook" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Remote approval hook settings" }),
+    ).toBeNull();
+
+    // Installed (with storageReadable: false) + hook installed -> shows Away toggle & settings gear.
+    rerenderWith({
+      agents: [claudeInstalledOnly],
+      podiumSettings: makeSettings("installed", true),
+    });
+    const awaySwitch = screen.getByRole("switch");
+    expect(awaySwitch.getAttribute("aria-checked")).toBe("true");
+    expect(
+      screen.getByRole("button", { name: "Remote approval hook settings" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Hook" })).toBeNull();
+
+    // Installed (with storageReadable: false) + degraded hook -> shows exact "Hook" warning pill.
+    rerenderWith({
+      agents: [claudeInstalledOnly],
+      podiumSettings: makeSettings("port_mismatch"),
+    });
+    expect(screen.getByRole("button", { name: "Hook" })).toBeTruthy();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Remote approval hook settings" }),
+    ).toBeNull();
+
+    // Storage-readable fallback (CLI absent, no sessions) still surfaces degraded Hook pill.
+    rerenderWith({
+      sessions: [],
+      agents: [claudeReadableStorageOnly],
+      podiumSettings: makeSettings("port_mismatch"),
+    });
+    expect(screen.getByRole("button", { name: "Hook" })).toBeTruthy();
+
+    // Existing Claude session fallback (installed: false, storageReadable: false) still surfaces Hook pill.
+    rerenderWith({
+      sessions: [existingClaudeSession],
+      agents: [claudeNotInstalled],
+      podiumSettings: makeSettings("port_mismatch"),
+    });
+    expect(screen.getByRole("button", { name: "Hook" })).toBeTruthy();
+  });
+
+  it("shows Doctor trigger button with warning indicator only for installed agents and calls onOpenDoctorModal", () => {
+    const installedWithWarn = makeAgent({
+      id: "copilot",
+      installed: true,
+      warnings: ["Copilot CLI not found on PATH"],
+    });
+    const uninstalledWithWarn = makeAgent({
+      id: "claude",
+      installed: false,
+      warnings: ["Stale warning on uninstalled agent"],
+    });
+
+    const { props, rerenderWith } = renderSidebar({
+      agents: [uninstalledWithWarn],
+      podiumSettings: makeSettings("not_installed"),
+    });
+
+    // Uninstalled agent warnings must NOT trigger the Doctor warning indicator.
+    const cleanBtn = screen.getByRole("button", { name: "Environment Doctor" });
+    fireEvent.click(cleanBtn);
+    expect(props.onOpenDoctorModal).toHaveBeenCalledTimes(1);
+
+    // Installed agent with warning switches accessible label & title to warnings detected.
+    rerenderWith({
+      agents: [uninstalledWithWarn, installedWithWarn],
+      podiumSettings: makeSettings("not_installed"),
+    });
+    expect(
+      screen.getByRole("button", {
+        name: "Environment Doctor (warnings detected)",
+      }),
+    ).toBeTruthy();
+    rerenderWith({ agents: [installedWithWarn], updateAvailable: true });
+    const flagged = screen.getByRole("button", {
+      name: "Environment Doctor (warnings detected, update available)",
+    });
+    expect(flagged.textContent).toContain("Warnings");
+  });
+
+  it("gates inline rename controls by capabilities.renameSession, submits trimmed title, cancels on Escape, and surfaces errors", async () => {
+    const codexSession = makeSession({
+      id: "codex:1",
+      agentId: "codex",
+      title: "Original Codex Title",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: true,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+        renameSession: true,
+        configureSession: true,
+        createSession: true,
+      },
+    });
+    const agySession = makeSession({
+      id: "antigravity:2",
+      agentId: "antigravity",
+      title: "Antigravity Session",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+        renameSession: false,
+        configureSession: true,
+        createSession: true,
+      },
+    });
+
+    const onRenameSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Session is busy"))
+      .mockResolvedValueOnce({ ...codexSession, title: "Updated Codex Title" });
+
+    const { container } = renderSidebar({
+      sessions: [codexSession, agySession],
+      onRenameSession,
+    });
+
+    // Only Codex exposes rename button; Antigravity does not.
+    const renameBtn = screen.getByRole("button", {
+      name: "Rename Original Codex Title",
+    });
+    expect(
+      screen.queryByRole("button", { name: "Rename Antigravity Session" }),
+    ).toBeNull();
+    // Ensure rename button is NOT nested inside another <button>.
+    expect(renameBtn.parentElement?.closest("button")).toBeNull();
+    expect(container.querySelector("button button")).toBeNull();
+
+    // Open inline edit -> Escape cancels without submitting.
+    fireEvent.click(renameBtn);
+    const input = screen.getByLabelText("Session title") as HTMLInputElement;
+    expect(input.value).toBe("Original Codex Title");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByLabelText("Session title")).toBeNull();
+
+    // Re-open -> blank title shows inline validation error without API call.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Original Codex Title" }),
+    );
+    const editInput = screen.getByLabelText("Session title");
+    fireEvent.change(editInput, { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Title cannot be empty",
+    );
+    expect(onRenameSession).not.toHaveBeenCalled();
+
+    // First API attempt rejects -> error displayed and editor stays open.
+    fireEvent.change(editInput, { target: { value: "Updated Codex Title" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Session is busy",
+      );
+    });
+    expect(screen.getByLabelText("Session title")).toBeTruthy();
+
+    // Second attempt succeeds -> editor closes and focus restores to rename button.
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Session title")).toBeNull();
+    });
+    expect(onRenameSession).toHaveBeenLastCalledWith(
+      "codex:1",
+      "Updated Codex Title",
+    );
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Rename Original Codex Title" }),
+    );
+
+    // Filtering out an edited session exits edit mode cleanly so clearing the filter does not reopen it.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Original Codex Title" }),
+    );
+    expect(screen.getByLabelText("Session title")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "Antigravity" },
+    });
+    expect(screen.queryByLabelText("Session title")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "" },
+    });
+    expect(screen.queryByLabelText("Session title")).toBeNull();
+  });
+
+  it("restores focus to the row if the pencil becomes hidden during rename", () => {
+    const { container } = renderSidebar({ sessions: [makeSession({})] });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Refactor proxy" }),
+    );
+    // happy-dom does not apply the responsive rules that make focus() a no-op.
+    const focus = HTMLButtonElement.prototype.focus;
+    vi.spyOn(HTMLButtonElement.prototype, "focus").mockImplementation(function (
+      this: HTMLButtonElement,
+    ) {
+      if (!this.hasAttribute("data-rename-trigger")) focus.call(this);
+    });
+    fireEvent.keyDown(screen.getByLabelText("Session title"), {
+      key: "Escape",
+    });
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-session-row="codex:1"]'),
+    );
+  });
+
+  it("keeps inline rename error visible when a 409 refresh flips capabilities.renameSession to false", async () => {
+    const codexSession = makeSession({
+      id: "codex:busy-race",
+      agentId: "codex",
+      title: "Race Session",
+    });
+    const onRenameSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Open in another Codex window"));
+
+    const { rerenderWith } = renderSidebar({
+      sessions: [codexSession],
+      onRenameSession,
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename Race Session" }),
+    );
+    fireEvent.change(screen.getByLabelText("Session title"), {
+      target: { value: "New Name" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Open in another Codex window",
+      );
+    });
+
+    // Background 409 refresh marks the session busy (`renameSession: false`):
+    // error alert must remain visible until the user dismisses it.
+    rerenderWith({
+      sessions: [
+        {
+          ...codexSession,
+          lockState: "busy",
+          capabilities: {
+            ...codexSession.capabilities,
+            renameSession: false,
+          },
+        },
+      ],
+      onRenameSession,
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Open in another Codex window",
+    );
+    expect(
+      (screen.getByLabelText("Session title") as HTMLInputElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Save title" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel rename" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps editor mounted and shows 409 error when SSE flips renameSession false before PATCH rejects", async () => {
+    const codexSession = makeSession({
+      id: "codex:sse-first",
+      agentId: "codex",
+      title: "SSE First Session",
+    });
+    let rejectPatch!: (err: Error) => void;
+    const onRenameSession = vi.fn(
+      () =>
+        new Promise<UnifiedSession>((_, reject) => {
+          rejectPatch = reject;
+        }),
+    );
+
+    const { rerenderWith } = renderSidebar({
+      sessions: [codexSession],
+      onRenameSession,
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rename SSE First Session" }),
+    );
+    fireEvent.change(screen.getByLabelText("Session title"), {
+      target: { value: "Concurrent Rename" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save title" }));
+
+    // SSE marks session busy BEFORE PATCH settles.
+    rerenderWith({
+      sessions: [
+        {
+          ...codexSession,
+          lockState: "busy",
+          capabilities: {
+            ...codexSession.capabilities,
+            renameSession: false,
+          },
+        },
+      ],
+      onRenameSession,
+    });
+
+    // Editor must still be mounted while saving.
+    expect(screen.getByLabelText("Session title")).toBeTruthy();
+
+    // Now PATCH rejects with 409; alert must appear and stay visible with input disabled.
+    rejectPatch(new Error("Session is busy"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Session is busy",
+      );
+    });
+    expect(
+      (screen.getByLabelText("Session title") as HTMLInputElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Save title" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel rename" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("hides machine filter strip and badges when no remote endpoints exist, and renders them cleanly when endpoints exist", () => {
+    const localSession = makeSession({
+      id: "codex:local-1",
+      title: "Local Task",
+    });
+    const remoteClaude = makeSession({
+      id: "ep:ep123456:claude:remote-1",
+      agentId: "claude",
+      nativeId: "remote-1",
+      title: "Remote Claude Task",
+      endpointId: "ep123456",
+      endpointName: "MacBook Pro",
+    });
+
+    const { rerender } = renderSidebar({
+      sessions: [localSession],
+      agents: [makeAgent({ id: "codex" })],
+      endpoints: [],
+      onOpenEndpointsModal: vi.fn(),
+    });
+    expect(screen.queryByTestId("endpoint-filter-strip")).toBeNull();
+    expect(screen.queryByTestId("session-endpoint-badge")).toBeNull();
+
+    rerender(
+      <SessionSidebar
+        {...buildSidebarProps({
+          sessions: [localSession, remoteClaude],
+          agents: [makeAgent({ id: "codex" })],
+          podiumSettings: makeSettings("installed", false),
+          endpoints: [
+            {
+              id: "ep123456",
+              name: "MacBook Pro",
+              baseUrl: "https://mac.devtunnels.ms",
+              enabled: true,
+              hasApiKey: true,
+              status: "unreachable",
+              lastError: "Connection timed out",
+              createdAt: "2026-12-11T00:00:00.000Z",
+              updatedAt: "2026-12-11T00:00:00.000Z",
+            },
+          ],
+          onOpenEndpointsModal: vi.fn(),
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("endpoint-filter-strip")).toBeTruthy();
+    expect(screen.getByTestId("endpoint-degraded-banner")).toBeTruthy();
+    expect(screen.getByTestId("session-endpoint-badge").textContent).toBe(
+      "MacBook Pro",
+    );
+    // Remote-only Claude session must NOT enable local Away Mode header toggle.
+    expect(screen.queryByRole("switch")).toBeNull();
+
+    // Filtering by endpoint name in search matches remote sessions.
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "macbook" },
+    });
+    expect(screen.queryByText("Local Task")).toBeNull();
+    expect(screen.getByText("Remote Claude Task")).toBeTruthy();
+  });
+
+  it("renders footer Notifications bell button with status dot and opens modal on click", () => {
+    const onOpenNotificationsModal = vi.fn();
+    renderSidebar({
+      notificationBellStatus: "active",
+      onOpenNotificationsModal,
+    });
+
+    const bellBtn = document.querySelector<HTMLButtonElement>(
+      "[data-notifications-trigger]",
+    );
+    expect(bellBtn).toBeTruthy();
+    fireEvent.click(bellBtn!);
+    expect(onOpenNotificationsModal).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps degraded Claude hook button visible and renders Away Mode errors inside Podium options on narrow viewports", async () => {
+    mockMobileViewport();
+    const onOpenRemoteApprovalModal = vi.fn();
+    const onToggleAwayMode = vi
+      .fn()
+      .mockRejectedValue(new Error("Away toggle failed"));
+    const { rerender } = renderSidebar({
+      agents: [makeAgent({ id: "claude", displayName: "Claude Code" })],
+      podiumSettings: makeSettings("port_mismatch", false),
+      onOpenRemoteApprovalModal,
+      onToggleAwayMode,
+    });
+
+    const hookButton = screen.getByRole("button", { name: "Hook" });
+    fireEvent.click(hookButton);
+    expect(onOpenRemoteApprovalModal).toHaveBeenCalledTimes(1);
+
+    // Switch to installed hook and verify Away Mode error appears inside the dialog.
+    rerender(
+      <SessionSidebar
+        {...buildSidebarProps({
+          agents: [makeAgent({ id: "claude", displayName: "Claude Code" })],
+          podiumSettings: makeSettings("installed", false),
+          onOpenRemoteApprovalModal,
+          onToggleAwayMode,
+        })}
+      />,
+    );
+    const dialog = document.querySelector("dialog") as HTMLDialogElement;
+    dialog.showModal = vi.fn(() => dialog.setAttribute("open", ""));
+    dialog.close = vi.fn(() => dialog.removeAttribute("open"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Podium options" }));
+    const awaySwitch = within(dialog).getByRole("switch", {
+      name: /Away Mode/i,
+    });
+    fireEvent.click(awaySwitch);
+    await waitFor(() => {
+      expect(within(dialog).getByRole("alert").textContent).toContain(
+        "Away toggle failed",
+      );
+    });
+  });
+});

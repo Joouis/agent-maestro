@@ -123,8 +123,9 @@ export function registerCodexSearchRoutes(
   app.use("/v1/alpha/search", async (c, next) => {
     await next();
     if (
-      c.res.status === 400 &&
-      (await c.res.clone().text()).startsWith("Malformed JSON")
+      c.res.status === 415 ||
+      (c.res.status === 400 &&
+        (await c.res.clone().text()).startsWith("Malformed JSON"))
     ) {
       c.res = invalidRequest(c, "Request body must contain valid JSON");
     }

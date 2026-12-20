@@ -13,7 +13,7 @@ const imageBlockParamToVSCodePart = (
   param: Anthropic.Messages.ImageBlockParam,
   options: { preserveMimeType?: boolean } = {},
 ) => {
-  if (param.source.type === "url") {
+  if (param.source.type !== "base64") {
     return new vscode.LanguageModelTextPart(JSON.stringify(param));
   }
 
@@ -152,18 +152,18 @@ const createVSCodeMessage = (
   role: Anthropic.Messages.MessageParam["role"],
   contentParts: ReturnType<typeof convertContentToVSCodeParts>,
 ): vscode.LanguageModelChatMessage =>
-  role === "user"
-    ? vscode.LanguageModelChatMessage.User(
-        contentParts as Array<
-          | vscode.LanguageModelTextPart
-          | vscode.LanguageModelToolResultPart
-          | vscode.LanguageModelDataPart
-        >,
-      )
-    : vscode.LanguageModelChatMessage.Assistant(
+  role === "assistant"
+    ? vscode.LanguageModelChatMessage.Assistant(
         contentParts as Array<
           | vscode.LanguageModelTextPart
           | vscode.LanguageModelToolCallPart
+          | vscode.LanguageModelDataPart
+        >,
+      )
+    : vscode.LanguageModelChatMessage.User(
+        contentParts as Array<
+          | vscode.LanguageModelTextPart
+          | vscode.LanguageModelToolResultPart
           | vscode.LanguageModelDataPart
         >,
       );
@@ -179,9 +179,9 @@ export const convertAnthropicMessageToVSCode = (
 ): vscode.LanguageModelChatMessage => {
   // Handle string content - always returns single message
   if (typeof message.content === "string") {
-    return message.role === "user"
-      ? vscode.LanguageModelChatMessage.User(message.content)
-      : vscode.LanguageModelChatMessage.Assistant(message.content);
+    return message.role === "assistant"
+      ? vscode.LanguageModelChatMessage.Assistant(message.content)
+      : vscode.LanguageModelChatMessage.User(message.content);
   }
 
   // Handle array content
@@ -201,7 +201,8 @@ export const convertAnthropicMessagesToVSCode = (
 ): vscode.LanguageModelChatMessage[] => {
   return toolHistoryToVSCode(
     messages.map((message) => ({
-      role: message.role,
+      role: message.role === "assistant" ? "assistant" : "user",
+      ...(message.role === "system" ? { boundary: true } : {}),
       parts:
         typeof message.content === "string"
           ? [
