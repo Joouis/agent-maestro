@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AgentDriver } from "./driver";
 import {
   AgentControlError,
+  type ReplyLookup,
+  type ReplyStatus,
   type SendMessageInput,
   type SendMessageResult,
   type UnifiedSession,
@@ -16,7 +18,8 @@ interface Offer {
   pending?: boolean;
 }
 interface Attempt {
-  fingerprint: string;
+  textHash: string;
+  token: string;
   result: Promise<SendMessageResult>;
   expires: number;
 }
@@ -182,6 +185,50 @@ export class ExternalReplies {
     return !!current?.pending && current.until > this.now();
   }
 
+  async status(
+    driver: AgentDriver,
+    id: string,
+    nativeId: string,
+    input: ReplyLookup,
+  ): Promise<ReplyStatus> {
+    this.prune();
+    const entry = this.attempts.get(
+      JSON.stringify([id, input.clientRequestId]),
+    );
+    let status: ReplyStatus = "unknown";
+    if (entry) {
+      if (
+        entry.textHash !== createHash("sha256").update(input.text).digest("hex")
+      ) {
+        return "unknown";
+      }
+      if (entry.expires === Infinity) {
+        return "pending";
+      }
+      try {
+        await entry.result;
+        status = "submitted";
+      } catch (error) {
+        if (
+          error instanceof AgentControlError &&
+          error.code !== "delivery_unconfirmed"
+        ) {
+          return "rejected";
+        }
+      }
+    }
+    // Native pickup or an edit can outlive the host's receipt.
+    if (driver.getExternalReplyStatus && !this.disposed) {
+      const native = await driver
+        .getExternalReplyStatus(nativeId, input)
+        .catch(() => "unknown" as const);
+      if (native !== "unknown") {
+        return native;
+      }
+    }
+    return status;
+  }
+
   send(
     driver: AgentDriver,
     id: string,
@@ -200,12 +247,13 @@ export class ExternalReplies {
     }
     this.prune();
     const key = JSON.stringify([id, clientRequestId]);
-    const fingerprint = createHash("sha256")
-      .update(JSON.stringify([text, externalReplyToken]))
-      .digest("hex");
+    const textHash = createHash("sha256").update(text).digest("hex");
     const previous = this.attempts.get(key);
     if (previous) {
-      if (previous.fingerprint !== fingerprint) {
+      if (
+        previous.textHash !== textHash ||
+        previous.token !== externalReplyToken
+      ) {
         throw new AgentControlError(
           "idempotency_conflict",
           "Request ID already used for a different reply",
@@ -239,6 +287,7 @@ export class ExternalReplies {
           nativeId,
           offer.state,
           text,
+          clientRequestId,
           offer.questionId,
         );
         return { action: "submitted", receiptId };
@@ -254,7 +303,7 @@ export class ExternalReplies {
         }
         throw new AgentControlError(
           "delivery_unconfirmed",
-          "Delivery unconfirmed. Check the original conversation before sending again.",
+          "Delivery unconfirmed. Sending again may duplicate this message.",
         );
       })
       .finally(() => {
@@ -265,7 +314,12 @@ export class ExternalReplies {
           entry.expires = this.now() + RETENTION_MS;
         }
       });
-    this.attempts.set(key, { fingerprint, result, expires: Infinity });
+    this.attempts.set(key, {
+      textHash,
+      token: externalReplyToken,
+      result,
+      expires: Infinity,
+    });
     return result;
   }
 }

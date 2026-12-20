@@ -1697,6 +1697,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           "/api/v1/sessions",
           "/api/v1/endpoints",
           "/api/v1/sessions/codex:demo/messages",
+          "/api/v1/sessions/codex:demo/reply-status",
         ]) {
           assert.strictEqual((await request(route, {})).status, 403, route);
         }
@@ -1847,6 +1848,48 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         ownerNodeId: "11111111-1111-4111-8111-111111111111",
         allowOutsideWorkspaceAccess: true,
       };
+
+      test("reads the external reply status only at the authenticated owner", async () => {
+        const base = `http://127.0.0.1:${portA}/api/v1`;
+        const add = await fetch(base + "/endpoints", {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Host B",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.equal(add.status, 201);
+        const ep = (await add.json()) as { id: string };
+        const input = { clientRequestId: "request-1", text: "follow up" };
+        const seen: unknown[] = [];
+        driverB.driver.getExternalReplyStatus = async (id, lookup) => {
+          seen.push([id, lookup]);
+          return "queued";
+        };
+        const path = `ep:${ep.id}:codex:remote-1`;
+        const check = () =>
+          fetch(
+            base + "/sessions/" + encodeURIComponent(path) + "/reply-status",
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify(input),
+            },
+          );
+        const response = await check();
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), { status: "queued" });
+        proxyB.setAdminApiKey(null);
+        const denied = await check();
+        assert.equal(denied.status, 502);
+        assert.equal(
+          ((await denied.json()) as { code: string }).code,
+          "endpoint_admin_key_required",
+        );
+        assert.deepEqual(seen, [["remote-1", input]]);
+      });
 
       test("workspace access can match a configured LAN origin but never a different host or wildcard alone", async () => {
         const origin = "http://192.168.1.50:23333";

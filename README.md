@@ -85,7 +85,7 @@ Reading a conversation leaves the original client in control. If you started a s
 | Copilot CLI or Desktop        | Reply after the [connector](#copilot-external-replies) reports an idle session.                             |
 | Antigravity CLI               | Watch the session. Handle approvals in the original client.                                                 |
 
-Look for **Work with** and the agent name before sending. Your reply may be waiting for the client to pick it up. Check the original conversation before trying again. [Session controls](docs/podium/drivers.md#capability-matrix) · [Starting and forking chats](docs/user-guide.md#start-or-fork-a-chat)
+Look for **Work with** and the agent name before sending. Podium checks for a missing reply receipt when you reconnect. A queued reply is waiting for the original client. Sending again could duplicate it. [Session controls](docs/podium/drivers.md#capability-matrix) · [Starting and forking chats](docs/user-guide.md#start-or-fork-a-chat)
 
 ### Opt-in Claude Code remote approvals & Away Mode
 

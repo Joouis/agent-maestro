@@ -1,3 +1,4 @@
+import type { ReplyStatus } from "../../src/agents/types";
 import type {
   AgentId,
   AgentInfo,
@@ -403,6 +404,7 @@ export function sendSessionMessage(
   mode: SendMessageMode = "auto",
   externalReplyToken?: string,
   expectedTurnId?: string,
+  clientRequestId?: string,
 ): Promise<SendMessageResult> {
   const encodedId = encodeURIComponent(sessionId);
   return requestTurnAction<SendMessageResult>(
@@ -412,10 +414,31 @@ export function sendSessionMessage(
       mode,
       ...(mode === "steer" ? { expectedTurnId } : {}),
       ...(mode === "externalReply"
-        ? { externalReplyToken, clientRequestId: generateClientRequestId() }
+        ? {
+            externalReplyToken,
+            clientRequestId: clientRequestId ?? generateClientRequestId(),
+          }
         : {}),
     },
   );
+}
+
+export async function checkReplyStatus(
+  sessionId: string,
+  clientRequestId: string,
+  text: string,
+  signal: AbortSignal,
+): Promise<ReplyStatus> {
+  const result = await requestJson<{ status: ReplyStatus }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/reply-status`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientRequestId, text }),
+      signal,
+    },
+  );
+  return result.status;
 }
 
 export function interruptSessionTurn(

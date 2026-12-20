@@ -77,6 +77,8 @@ import {
   PushSubscriptionPublicViewSchema,
   PushTestResponseSchema,
   RenameSessionRequestSchema,
+  ReplyLookupSchema,
+  ReplyStatusSchema,
   SendMessageRequestSchema,
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
@@ -983,6 +985,27 @@ const globalEventsRoute = createRoute({
       },
       description: "Global SSE event stream",
     },
+  },
+});
+
+const replyStatusRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/reply-status",
+  tags: ["Podium"],
+  summary: "Check an external reply without sending a message",
+  request: {
+    params: z.object({ id: z.string().min(1) }),
+    body: {
+      content: { "application/json": { schema: ReplyLookupSchema } },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: ReplyStatusSchema } },
+      description: "External reply delivery status",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
   },
 });
 
@@ -4112,6 +4135,43 @@ export function registerPodiumRoutes(
         done();
       }
     }) as never;
+  });
+
+  app.openapi(replyStatusRoute, async (c) => {
+    if (!canUseExternalReplies(c)) {
+      return c.json(
+        {
+          message: "Remote replies require Admin authentication",
+          code: "federation_admin_key_required",
+        },
+        403,
+      );
+    }
+    const { id } = c.req.valid("param");
+    const body = c.req.valid("json");
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyGetExternalReplyStatus(
+          target.endpointId,
+          target.remoteSessionId,
+          body,
+        );
+        return c.json(result, 200);
+      }
+      const status = await resolveHub().getExternalReplyStatus(
+        target.localSessionId,
+        body,
+      );
+      return c.json({ status }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        "Failed to check external reply",
+        "Failed to check external reply",
+      );
+      return c.json(err.body, err.status);
+    }
   });
 
   app.openapi(sendMessageRoute, async (c) => {

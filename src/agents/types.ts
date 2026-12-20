@@ -181,6 +181,20 @@ export interface SendMessageInput {
   clientRequestId?: string;
 }
 
+export interface ReplyLookup {
+  clientRequestId: string;
+  text: string;
+}
+
+export type ReplyStatus =
+  | "pending"
+  | "submitted"
+  | "queued"
+  | "delivered"
+  | "edited"
+  | "rejected"
+  | "unknown";
+
 export interface SendMessageResult {
   action: "started" | "steered" | "submitted";
   receiptId?: string;
@@ -336,6 +350,7 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "user_message";
+      clientId?: string;
       id: string;
       text: string;
     }

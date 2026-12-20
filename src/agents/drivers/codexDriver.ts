@@ -28,6 +28,8 @@ import {
   type InteractionReply,
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
+  type ReplyLookup,
+  type ReplyStatus,
   type SendMessageInput,
   type SendMessageResult,
   type SessionConfig,
@@ -66,6 +68,8 @@ import {
 import {
   codexWriter,
   completedThreadState,
+  lookupCodexReply,
+  matchesCodexReply,
   pendingCodexQuestion,
   probeRolloutCompletion,
   submitCodexReply,
@@ -1313,12 +1317,16 @@ export class CodexRolloutNormalizer {
         if (!this.title) {
           this.title = truncateTitle(text);
         }
+        const clientId = matchesCodexReply(item.content, text)
+          ? asString(item.client_id)
+          : undefined;
         return [
           {
             seq: this.nextSeq++,
             ts,
             ...(turnId ? { turnId } : {}),
             type: "user_message",
+            ...(clientId ? { clientId } : {}),
             id: itemId,
             text,
           },
@@ -3909,10 +3917,48 @@ export class CodexDriver implements AgentDriver {
     );
   }
 
+  private createReplyClient(home: string) {
+    const client = this.createClientFn({
+      mode: "managed",
+      codexHome: home,
+      codexCommand: this.codexCommand,
+      experimentalApi: true,
+      requestTimeoutMs: 5000,
+    });
+    this.ephemeralClients.add(client);
+    return client;
+  }
+
+  async getExternalReplyStatus(
+    id: string,
+    input: ReplyLookup,
+  ): Promise<ReplyStatus> {
+    // The original writer may have closed or moved to a new turn. Never resume it.
+    if (
+      !isSafeNativeId(id) ||
+      this.platform !== "darwin" ||
+      (await this.isCrossOsHomeCanonical()) ||
+      !(await this.ensureCliAvailable()) ||
+      this.disposed
+    ) {
+      return "unknown";
+    }
+    const home = this.getCodexHome();
+    const client = this.createReplyClient(home);
+    try {
+      await client.connect();
+      const status = await lookupCodexReply(client, id, input);
+      return this.getCodexHome() === home ? status : "unknown";
+    } finally {
+      this.ephemeralClients.delete(client);
+      client.close();
+    }
+  }
+
   private async withExternalWriter(
     id: string,
     questionId?: string,
-    send?: { expected: string; text: string },
+    send?: { expected: string; text: string; clientRequestId: string },
   ): Promise<ExternalReplyState> {
     if (
       !isSafeNativeId(id) ||
@@ -3971,14 +4017,7 @@ export class CodexDriver implements AgentDriver {
       if (this.disposed) {
         return unconfirmed;
       }
-      client = this.createClientFn({
-        mode: "managed",
-        codexHome: home,
-        codexCommand: this.codexCommand,
-        experimentalApi: true,
-        requestTimeoutMs: 5000,
-      });
-      this.ephemeralClients.add(client);
+      client = this.createReplyClient(home);
       await client.connect();
       const observation = await completedThreadState(
         client,
@@ -4016,7 +4055,12 @@ export class CodexDriver implements AgentDriver {
       this.sendAdmissions.set(id, (this.sendAdmissions.get(id) ?? 0) + 1);
       try {
         dispatching = true;
-        return await submitCodexReply(client, id, send.text);
+        return await submitCodexReply(
+          client,
+          id,
+          send.text,
+          send.clientRequestId,
+        );
       } finally {
         const count = (this.sendAdmissions.get(id) ?? 1) - 1;
         if (count > 0) {
@@ -4068,11 +4112,13 @@ export class CodexDriver implements AgentDriver {
     id: string,
     expected: string,
     text: string,
+    clientRequestId: string,
     questionId?: string,
   ) {
     const receipt = await this.withExternalWriter(id, questionId, {
       expected,
       text,
+      clientRequestId,
     });
     if (typeof receipt !== "string" || !receipt) {
       throw new AgentControlError(

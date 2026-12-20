@@ -2,6 +2,7 @@ import * as assert from "assert";
 
 import type { AgentDriver } from "../../agents/driver";
 import { SessionHub } from "../../agents/sessionHub";
+import { AgentControlError } from "../../agents/types";
 import type {
   AgentId,
   AgentInfo,
@@ -456,6 +457,33 @@ suite("Idle external replies", () => {
         code: "session_busy",
       });
       assert.equal(calls, 1);
+    } finally {
+      hub.dispose();
+    }
+  });
+  test("checks pending and refused attempts without a second dispatch", async () => {
+    const { driver } = createFakeDriver();
+    const hub = new SessionHub([driver]);
+    const id = "codex:s1";
+    driver.externalReplyState = async () => "writer";
+    let reject!: (e: Error) => void;
+    let count = 0;
+    driver.sendExternalReply = () => {
+      count++;
+      return new Promise<string>((_, fail) => {
+        reject = fail;
+      });
+    };
+    try {
+      const input = request(
+        (await hub.getSessionDetail(id))!.externalReplyToken!,
+      );
+      const first = hub.sendMessage(id, input);
+      assert.equal(await hub.getExternalReplyStatus(id, input), "pending");
+      reject(new AgentControlError("session_busy", "Busy"));
+      await assert.rejects(first, { code: "session_busy" });
+      assert.equal(await hub.getExternalReplyStatus(id, input), "rejected");
+      assert.equal(count, 1);
     } finally {
       hub.dispose();
     }

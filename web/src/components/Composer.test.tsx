@@ -8,12 +8,14 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "../api";
 import { ApiError } from "../api";
 import type { PodiumSettings, UnifiedSession } from "../types";
 import { Composer } from "./Composer";
 import { ReplyDrafts } from "./replyDrafts";
 
 afterEach(() => {
+  vi.restoreAllMocks();
   cleanup();
 });
 
@@ -757,7 +759,7 @@ describe("Composer", () => {
     });
   });
 
-  it("restores a locked draft and omits duplicate Fork button when busy", () => {
+  it("shows the lock once, moving it to the input after the draft is discarded", () => {
     const busySession = makeSession({
       id: "codex:busy-1",
       agentId: "codex",
@@ -779,7 +781,7 @@ describe("Composer", () => {
 
     const replyDrafts = new ReplyDrafts();
     replyDrafts.edit(busySession.id, "Carry this draft");
-    renderComposer(busySession, { replyDrafts });
+    const { container, props } = renderComposer(busySession, { replyDrafts });
     const textarea = screen.getByLabelText(
       "Message input",
     ) as HTMLTextAreaElement;
@@ -787,6 +789,17 @@ describe("Composer", () => {
 
     expect(screen.queryByTestId("busy-fork-button")).toBeNull();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(container.querySelectorAll(".lucide-lock")).toHaveLength(1);
+    expect(
+      screen.getByRole("status").querySelector(".lucide-lock"),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    expect(textarea.value).toBe("");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(
+      screen.getByTestId("composer-box").querySelectorAll(".lucide-lock"),
+    ).toHaveLength(1);
+    expect(props.onSendMessage).not.toHaveBeenCalled();
   });
 
   it("renders a single-line compact read-only bar without an inert Send button when locked with no draft", () => {
@@ -952,6 +965,8 @@ describe("External client idle replies", () => {
         "run checks",
         "externalReply",
         "idle-token",
+        undefined,
+        expect.any(String),
       ),
     );
     await waitFor(() => expect(text.value).toBe(""));
@@ -1055,6 +1070,8 @@ describe("External client idle replies", () => {
       "follow up",
       "externalReply",
       "renewed",
+      undefined,
+      expect.any(String),
     );
     expect(input.placeholder).toBe("");
     rerenderWith({
@@ -1081,6 +1098,8 @@ describe("External client idle replies", () => {
       "before lookup",
       "externalReply",
       "idle-token",
+      undefined,
+      expect.any(String),
     );
   });
   it("waits for a usable Codex reply path if the initial check only reports a lock", () => {
@@ -1104,6 +1123,118 @@ describe("External client idle replies", () => {
     ).toBe(false);
     expect(props.onSendMessage).not.toHaveBeenCalled();
   });
+  it("recovers a rejected start on the first verified external reply and waits for Send", async () => {
+    const ordinary = makeSession({
+      id: "codex:recover",
+      agentId: "codex",
+      source: "desktop",
+      controlMode: "discovered",
+    });
+    const lockReason = "Open in another Codex window — live watch only";
+    const send = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(409, lockReason, "session_busy"))
+      .mockResolvedValue(undefined);
+    const { rerenderWith } = renderComposer(ordinary, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "  keep my draft  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByText(/Session busy/);
+    const locked = {
+      ...ordinary,
+      lockState: "busy" as const,
+      lockReason,
+      capabilities: { ...ordinary.capabilities, sendMessage: false },
+    };
+    rerenderWith(locked);
+    const notice = screen.getByText(lockReason);
+    expect(input.getAttribute("aria-describedby")).toBe(notice.id);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    const available = {
+      ...locked,
+      externalReplyContext: "writer:turn",
+      externalReplyToken: "new",
+      capabilities: { ...locked.capabilities, replyToExternalSession: true },
+    };
+    rerenderWith(available, { replayComplete: false });
+    expect(screen.getByRole("button", { name: "Send message" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    fireEvent.keyDown(input, { key: "Enter" });
+    rerenderWith({ ...available, externalReplyToken: "renewed" });
+    expect(input).toHaveProperty("value", "  keep my draft  ");
+    expect(input.hasAttribute("aria-describedby")).toBe(false);
+    expect(screen.queryByText(lockReason)).toBeNull();
+    expect(screen.queryByText(/Session changed/)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+    const button = screen.getByRole("button", { name: "Send message" });
+    expect(button).toHaveProperty("disabled", false);
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send).toHaveBeenLastCalledWith(
+      "keep my draft",
+      "externalReply",
+      "renewed",
+      undefined,
+      expect.any(String),
+    );
+  });
+
+  it("keeps a rejected start eligible for its first verified reply after an edit", async () => {
+    const send = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(409, "Busy", "session_busy"))
+      .mockResolvedValue(undefined);
+    const ordinary = makeSession({
+      agentId: "copilot",
+      controlMode: "discovered",
+    });
+    const { rerenderWith } = renderComposer(ordinary, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "draft" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText(/Session busy/);
+    fireEvent.change(input, { target: { value: "edited draft" } });
+    rerenderWith({ ...session, externalReplyContext: "first" });
+    expect(screen.queryByText("Use current session")).toBeNull();
+    expect(send).toHaveBeenCalledOnce();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(input).toHaveProperty("value", ""));
+    expect(send.mock.calls[1].slice(0, 3)).toEqual([
+      "edited draft",
+      "externalReply",
+      "idle-token",
+    ]);
+  });
+
+  it("keeps review when a rejected external reply gets a different turn", async () => {
+    const active = { ...session, externalReplyContext: "first" };
+    const send = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(409, "Old lock", "session_busy"));
+    const { rerenderWith } = renderComposer(active, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "do it" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText(/Session busy/);
+    rerenderWith({
+      ...active,
+      externalReplyContext: "new",
+      externalReplyToken: "new-token",
+    });
+    expect(screen.getAllByRole("status")).toHaveLength(1);
+    expect(screen.queryByText(/Session busy/)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(screen.getByText("Use current session"));
+    expect(document.activeElement).toBe(input);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("still asks when the external owner or idle turn changed", () => {
     const first = { ...session, externalReplyContext: "first" };
     const { props, rerenderWith } = renderComposer(first);
@@ -1141,6 +1272,8 @@ describe("External client idle replies", () => {
         "not a managed send",
         "externalReply",
         "next-token",
+        undefined,
+        expect.any(String),
       ),
     );
   });
@@ -1149,6 +1282,7 @@ describe("External client idle replies", () => {
       agentId: "copilot",
       controlMode: "discovered",
     });
+    vi.spyOn(api, "checkReplyStatus").mockResolvedValue("unknown");
     const send = vi.fn().mockRejectedValue(new Error("Rejected"));
     const { rerenderWith } = renderComposer(ordinary, { onSendMessage: send });
     const input = screen.getByRole("textbox");
@@ -1158,15 +1292,18 @@ describe("External client idle replies", () => {
     expect(send).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Use current session"));
     fireEvent.keyDown(input, { key: "Enter" });
-    await screen.findByText("Rejected");
+    await screen.findByText(/Delivery uncertain/);
+    expect(screen.queryByText("Rejected")).toBeNull();
     expect(send).toHaveBeenCalledWith(
       "started early",
       "externalReply",
       "idle-token",
+      undefined,
+      expect.any(String),
     );
     rerenderWith(ordinary);
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(screen.getByText(/Delivery uncertain/)).toBeTruthy();
+    expect(screen.getByText(/Sending again may duplicate/)).toBeTruthy();
     expect(send).toHaveBeenCalledTimes(1);
   });
   it("waits for identity verification and keeps the original external path during reconnect", async () => {
@@ -1193,13 +1330,288 @@ describe("External client idle replies", () => {
     rerenderWith(session, { ownerReady: true });
     expect(input.disabled).toBe(false);
   });
+  it("waits for a verified owner and checks again without resending, then accepts the host receipt", async () => {
+    const check = vi
+      .spyOn(api, "checkReplyStatus")
+      .mockResolvedValueOnce("unknown")
+      .mockResolvedValue("submitted");
+    const send = vi.fn().mockRejectedValue(new Error("offline"));
+    const { rerenderWith } = renderComposer(session, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "try this" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    rerenderWith(session, { ownerReady: false });
+    await screen.findByText(/Delivery uncertain/);
+    expect(check).not.toHaveBeenCalled();
+    expect(screen.queryByText("Send again")).toBeNull();
+    rerenderWith(session);
+    fireEvent.click(await screen.findByText("Check again"));
+    await screen.findByText(/Submitted to the original client/);
+    expect(input).toHaveProperty("value", "");
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(
+      check.mock.calls.every(
+        ([id, key]) => id === session.id && key === send.mock.calls[0][4],
+      ),
+    ).toBe(true);
+    expect(send).toHaveBeenCalledOnce();
+  });
+  it("ignores late delivery evidence after an edit and requires explicit retry with a new request ID", async () => {
+    let finish!: (result: "delivered") => void;
+    vi.spyOn(api, "checkReplyStatus").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const send = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(undefined);
+    renderComposer(session, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "old" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText("Checking delivery…");
+    expect(screen.queryByText("Send again")).toBeNull();
+    fireEvent.change(input, { target: { value: "edited" } });
+    await act(async () => finish("delivered"));
+    expect(input).toHaveProperty("value", "edited");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByText("Send again"));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1][0]).toBe("edited");
+    expect(send.mock.calls[1][4]).not.toBe(send.mock.calls[0][4]);
+  });
+  it("explains an edited reply on a new turn and hides resend while rechecking the owner", async () => {
+    const check = vi
+      .spyOn(api, "checkReplyStatus")
+      .mockResolvedValueOnce("edited")
+      .mockImplementation(() => new Promise(() => {}));
+    const codex = {
+      ...session,
+      agentId: "codex" as const,
+      externalReplyContext: "one",
+    };
+    const send = vi.fn().mockRejectedValue(new Error("offline"));
+    const { rerenderWith } = renderComposer(codex, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "original" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText(/Edited in Codex/);
+    rerenderWith({
+      ...codex,
+      externalReplyContext: "two",
+      externalReplyToken: "two",
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(
+      /Session changed.*edit/i,
+    );
+    expect(screen.getByText("Use current session")).toBeTruthy();
+    rerenderWith(codex, { ownerReady: false });
+    rerenderWith(codex);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("Checking delivery…")).toBeTruthy();
+    expect(screen.queryByText("Send again")).toBeNull();
+    expect(input).toHaveProperty("value", "original");
+    expect(send).toHaveBeenCalledOnce();
+  });
+  it("requires review when an unknown delivery is followed by a different turn", async () => {
+    vi.spyOn(api, "checkReplyStatus").mockResolvedValue("unknown");
+    const send = vi.fn().mockRejectedValue(new Error("lost response"));
+    const { rerenderWith } = renderComposer(session, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "keep" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText("Send again");
+    rerenderWith({
+      ...session,
+      externalReplyContext: "other",
+      externalReplyToken: "other",
+    });
+    expect(screen.queryByText("Send again")).toBeNull();
+    fireEvent.click(screen.getByText("Use current session"));
+    expect(input).toHaveProperty("value", "keep");
+    expect(send).toHaveBeenCalledOnce();
+  });
+  it("shows a recovered queue status after a transcript reset without restoring the old preview", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const send = vi.fn().mockRejectedValue(new Error("lost response"));
+    const check = vi
+      .spyOn(api, "checkReplyStatus")
+      .mockResolvedValueOnce("unknown")
+      .mockResolvedValue("queued");
+    const codex = {
+      ...session,
+      agentId: "codex" as const,
+      externalReplyContext: "same",
+    };
+    const { rerenderWith } = renderComposer(codex, {
+      replyDrafts,
+      lastEventSeq: 10,
+      onSendMessage: send,
+    });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "continue" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText("Check again");
+    act(() => replyDrafts.resetPreview(codex.id));
+    await screen.findByText("Queued in Codex");
+    expect(replyDrafts.read(codex.id).preview).toBeUndefined();
+    let finish!: (result: "queued") => void;
+    check.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByText("Check again"));
+    await screen.findByText("Checking delivery…");
+    const active = makeSession({
+      agentId: "codex",
+      status: "running",
+      activeTurnId: "unrelated",
+    });
+    rerenderWith({
+      ...active,
+      capabilities: { ...active.capabilities, steerTurn: true },
+    });
+    expect(input).toHaveProperty("disabled", true);
+    rerenderWith({ ...active, status: "idle", activeTurnId: undefined });
+    await act(async () => finish("queued"));
+    expect(screen.getByText("Queued in Codex")).toBeTruthy();
+    expect(screen.getByText("Check again")).toBeTruthy();
+    expect(input).toHaveProperty("disabled", true);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a verified queue visible when the writer closes and rechecks without sending", async () => {
+    const send = vi.fn().mockRejectedValue(new Error("lost response"));
+    const check = vi
+      .spyOn(api, "checkReplyStatus")
+      .mockResolvedValueOnce("queued")
+      .mockResolvedValueOnce("submitted")
+      .mockResolvedValueOnce("unknown")
+      .mockRejectedValueOnce(new Error("lookup offline"))
+      .mockResolvedValue("delivered");
+    const codex = {
+      ...session,
+      agentId: "codex" as const,
+      externalReplyContext: "same",
+    };
+    const { rerenderWith } = renderComposer(codex, {
+      lastEventSeq: 10,
+      onSendMessage: send,
+    });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "continue" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    rerenderWith(codex, { ownerReady: false });
+    await screen.findByText(/Delivery uncertain/);
+    rerenderWith(makeSession({ agentId: "codex", controlMode: "discovered" }), {
+      awaitingEcho: true,
+    });
+    await screen.findByText("Queued in Codex");
+    expect(input).toHaveProperty("disabled", true);
+    for (const count of [2, 3, 4]) {
+      await act(async () => {
+        fireEvent.click(screen.getByText("Check again"));
+      });
+      expect(check).toHaveBeenCalledTimes(count);
+      expect(screen.getByText("Queued in Codex")).toBeTruthy();
+      expect(input).toHaveProperty("value", "");
+      expect(input).toHaveProperty("disabled", true);
+      expect(screen.queryByText("Send again")).toBeNull();
+    }
+    fireEvent.click(screen.getByText("Check again"));
+    await waitFor(() => expect(check).toHaveBeenCalledTimes(5));
+    expect(screen.queryByText("Queued in Codex")).toBeNull();
+    expect(send).toHaveBeenCalledOnce();
+  });
+  it("can check a locked queue without putting the text back until a native edit is confirmed", async () => {
+    let finish!: (v: "edited") => void;
+    const check = vi
+      .spyOn(api, "checkReplyStatus")
+      .mockResolvedValueOnce("queued")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+    const send = vi.fn().mockRejectedValue(new Error("lost response"));
+    const codex = {
+      ...session,
+      agentId: "codex" as const,
+      externalReplyContext: "same",
+    };
+    const { rerenderWith } = renderComposer(codex, {
+      lastEventSeq: 5,
+      onSendMessage: send,
+    });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "  keep  " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    rerenderWith(
+      { ...codex, externalReplyToken: undefined },
+      { awaitingEcho: true },
+    );
+    await screen.findByText("Queued in Codex");
+    fireEvent.click(screen.getByText("Check again"));
+    await screen.findByText("Checking delivery…");
+    expect(screen.queryByText("Check again")).toBeNull();
+    expect(input).toHaveProperty("value", "");
+    expect(check.mock.calls[1].slice(0, 3)).toEqual(
+      check.mock.calls[0].slice(0, 3),
+    );
+    await act(async () => finish("edited"));
+    expect(screen.getByText(/Edited in Codex/)).toBeTruthy();
+    expect(input).toHaveProperty("value", "  keep  ");
+    check.mockResolvedValueOnce("delivered");
+    fireEvent.click(screen.getByText("Check again"));
+    await waitFor(() => expect(input).toHaveProperty("value", ""));
+    expect(check.mock.calls[2].slice(0, 3)).toEqual(
+      check.mock.calls[0].slice(0, 3),
+    );
+    expect(screen.queryByText(/Edited in Codex/)).toBeNull();
+    expect(send).toHaveBeenCalledOnce();
+  });
+  it("rechecks an in-flight reply once and restores a refused draft for manual Send", async () => {
+    const check = vi
+      .spyOn(api, "checkReplyStatus")
+      .mockResolvedValueOnce("pending")
+      .mockResolvedValue("rejected");
+    const send = vi.fn().mockRejectedValue(new Error("response lost"));
+    vi.useFakeTimers();
+    try {
+      renderComposer(session, { onSendMessage: send });
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: "  try  " } });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+      });
+      expect(screen.getByText("Checking delivery…")).toBeTruthy();
+      expect(screen.queryByText("Send again")).toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(3000));
+      expect(screen.getByText("Message wasn’t sent.")).toBeTruthy();
+      expect(input).toHaveProperty("value", "  try  ");
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("retains uncertain text without replay and blocks while approval is pending", async () => {
+    vi.spyOn(api, "checkReplyStatus").mockResolvedValue("unknown");
     const send = vi.fn().mockRejectedValue(new Error("Delivery unconfirmed"));
     const { rerenderWith } = renderComposer(session, { onSendMessage: send });
     const text = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(text, { target: { value: "keep this draft" } });
     fireEvent.keyDown(text, { key: "Enter" });
-    await screen.findByText("Delivery unconfirmed");
+    await screen.findByText(/Delivery uncertain/);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByText("Delivery unconfirmed")).toBeNull();
     rerenderWith(session, { hasPendingInteractions: true });
     expect(text.disabled).toBe(false);
     expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();

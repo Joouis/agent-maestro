@@ -18,6 +18,7 @@ import {
   type InteractionReply,
   type PendingInteraction,
   type PodiumNodeInfo,
+  type ReplyLookup,
   type SendMessageInput,
   type SendMessageResult,
   type SessionConfigOptions,
@@ -48,6 +49,7 @@ import {
   PodiumDirectoriesResponseSchema,
   PodiumNodeInfoSchema,
   PodiumWorkspacesResponseSchema,
+  ReplyStatusSchema,
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
   SessionDeltaSchema,
@@ -3272,6 +3274,20 @@ export class EndpointManager {
       );
     }
     return session;
+  }
+
+  async proxyGetExternalReplyStatus(
+    endpointId: string,
+    remoteSessionId: string,
+    input: ReplyLookup,
+  ) {
+    return this.requestPeerJson(this.requireEnabledEndpoint(endpointId), {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/reply-status`,
+      method: "POST",
+      body: input,
+      schema: ReplyStatusSchema,
+      requireAdmin: true,
+    });
   }
 
   async proxySendMessage(

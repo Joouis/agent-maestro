@@ -35,7 +35,6 @@ import {
   installClaudeHook,
   interruptSessionTurn,
   isAuthOrOriginError,
-  isDeliveryUncertain,
   logoutSession,
   lookupPushSubscription,
   renameSession,
@@ -2776,6 +2775,7 @@ export function App() {
       mode: SendMessageMode = "auto",
       token?: string,
       expectedTurnId?: string,
+      clientRequestId?: string,
     ) => {
       if (!selectedSessionId) {
         return;
@@ -2787,6 +2787,7 @@ export function App() {
           mode,
           token,
           expectedTurnId,
+          clientRequestId,
         );
         if (
           mode === "externalReply" &&
@@ -2795,10 +2796,6 @@ export function App() {
           throw new Error("Delivery unconfirmed");
       } catch (err) {
         handleControlError(err);
-        if (mode === "externalReply" && isDeliveryUncertain(err))
-          throw new Error(
-            "Delivery unconfirmed. Check the original conversation before sending again.",
-          );
         throw err;
       } finally {
         if (

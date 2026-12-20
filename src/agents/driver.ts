@@ -6,6 +6,8 @@ import type {
   DriverForkSessionInput,
   InteractionReply,
   PendingInteraction,
+  ReplyLookup,
+  ReplyStatus,
   SendMessageInput,
   SendMessageResult,
   SessionConfigOptions,
@@ -44,8 +46,13 @@ export interface AgentDriver {
     nativeId: string,
     state: string,
     text: string,
+    clientRequestId: string,
     questionId?: string,
   ): Promise<string>;
+  getExternalReplyStatus?(
+    nativeId: string,
+    input: ReplyLookup,
+  ): Promise<ReplyStatus>;
   sendMessage?(
     nativeId: string,
     input: SendMessageInput,

@@ -2,18 +2,19 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowUp,
+  Clock3,
   Lock,
   RotateCw,
   Shield,
   Square,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import {
   formatAgentSourceBadge,
   hasObservableExternalLock,
 } from "../agentMeta";
-import { ApiError } from "../api";
+import { ApiError, checkReplyStatus, generateClientRequestId } from "../api";
 import {
   type ConnectionState,
   type PodiumSettings,
@@ -27,7 +28,7 @@ import { submitOnEnter } from "../utils/messageInput";
 import { ComposerBox } from "./ComposerBox";
 import { SessionConfigToolbar } from "./SessionConfigToolbar";
 import { getComposerState } from "./composerState";
-import { ReplyDrafts, useReplyDraft } from "./replyDrafts";
+import { type ReplyDraft, ReplyDrafts, useReplyDraft } from "./replyDrafts";
 
 interface ComposerProps {
   replyDrafts?: ReplyDrafts;
@@ -54,6 +55,7 @@ interface ComposerProps {
     mode?: SendMessageMode,
     token?: string,
     expectedTurnId?: string,
+    clientRequestId?: string,
   ) => Promise<void>;
   onUpdateSessionConfig?: (
     sessionId: string,
@@ -65,6 +67,68 @@ interface ComposerProps {
 }
 
 const STALLED_SESSION_MS = 30_000;
+const noticeActionClass =
+  "-mr-2 min-h-11 max-w-[42%] shrink-0 rounded-lg px-2 py-1 text-balance font-semibold underline decoration-current/40 underline-offset-4 hover:decoration-current focus-visible:-outline-offset-2";
+
+function useReplyCheck(
+  drafts: ReplyDrafts,
+  id: string,
+  revision: ReplyDraft,
+  connected: boolean,
+) {
+  const [attempt, setAttempt] = useState(0);
+  const [status, setStatus] = useState<
+    "checking" | "pending" | "unknown" | "edited"
+  >("checking");
+  const enabled = !!revision.lookup && connected;
+  useEffect(() => {
+    const { lookup } = revision;
+    setStatus("checking");
+    if (!enabled || !lookup) return;
+    let closed = false;
+    const request = new AbortController();
+    let followUp: number | undefined;
+    const check = async (first: boolean) => {
+      // App may retire this draft in a layout effect before this effect runs.
+      if (drafts.read(id) !== revision) return;
+      const timeout = window.setTimeout(() => request.abort(), 20_000);
+      try {
+        const result = await checkReplyStatus(
+          id,
+          lookup.clientRequestId,
+          (revision.queued?.text ?? revision.text).trim(),
+          request.signal,
+        );
+        if (request.signal.aborted) return;
+        if (result === "pending" && first) {
+          followUp = window.setTimeout(() => void check(false), 2500);
+          return;
+        }
+        drafts.resolveDelivery(id, revision, result);
+        setStatus(
+          result === "edited" || result === "pending" ? result : "unknown",
+        );
+      } catch {
+        if (!closed) {
+          drafts.resolveDelivery(id, revision, "unknown");
+          setStatus("unknown");
+        }
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    };
+    void check(true);
+    return () => {
+      closed = true;
+      request.abort();
+      window.clearTimeout(followUp);
+    };
+  }, [drafts, id, revision, enabled, attempt]);
+  return {
+    status: enabled ? status : undefined,
+    recheck: () => setAttempt((n) => n + 1),
+  };
+}
 
 export function Composer({
   session,
@@ -93,6 +157,12 @@ export function Composer({
   const [fallback] = useState(() => new ReplyDrafts());
   const drafts = replyDrafts ?? fallback;
   const revision = useReplyDraft(drafts, session.id);
+  const delivery = useReplyCheck(
+    drafts,
+    session.id,
+    revision,
+    ownerReady && globalConnectionState === "connected" && streamConnected,
+  );
   const [configUpdating, setConfigUpdating] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [togglingAway, setTogglingAway] = useState(false);
@@ -201,9 +271,23 @@ export function Composer({
 
   const hookState = podiumSettings?.claudeHook.state;
 
-  const submitMessage = async () => {
-    if (!action.canSubmit || interrupting || recheckingLock) return;
+  const submitMessage = async (retry = false) => {
+    if (
+      !(retry ? canResend : action.canSubmit) ||
+      interrupting ||
+      recheckingLock
+    )
+      return;
     const trimmed = draft.trim();
+    const external =
+      mode === "externalReply" && observation
+        ? {
+            context: observation,
+            clientRequestId: generateClientRequestId(),
+            previewAfterSeq:
+              session.agentId === "codex" ? lastEventSeq : undefined,
+          }
+        : undefined;
 
     setError(null);
     try {
@@ -213,17 +297,18 @@ export function Composer({
         route,
         () =>
           mode === "externalReply"
-            ? onSendMessage(trimmed, "externalReply", replyToken)
+            ? onSendMessage(
+                trimmed,
+                "externalReply",
+                replyToken,
+                undefined,
+                external?.clientRequestId,
+              )
             : mode === "steer"
               ? onSendMessage(trimmed, mode, undefined, session.activeTurnId)
               : onSendMessage(trimmed, mode),
-        mode === "externalReply" && observation
-          ? {
-              context: observation,
-              previewAfterSeq:
-                session.agentId === "codex" ? lastEventSeq : undefined,
-            }
-          : undefined,
+        external,
+        retry,
       );
       if (!sent || !mountedRef.current) return;
       setRetryUnlocked(false);
@@ -305,12 +390,56 @@ export function Composer({
   };
 
   const waitingForTurnId = mode === "steer" && !session.activeTurnId;
-  const checkingInInput = state.showChecking && !draft && !waitingForTurnId;
-  const replyNotice =
-    lockNotice ??
-    (input.lockHint && !revision.failure
-      ? session.externalReplyBlockedReason
-      : undefined);
+  const noticeId = useId();
+  const { failure, uncertain } = revision;
+  const showQueued = state.queued;
+  const checkingDelivery = delivery.status === "checking";
+  const deliveryPending = delivery.status === "pending";
+  const canResend = state.canResend && !checkingDelivery && !deliveryPending;
+  const canCheck =
+    !checkingDelivery && (state.recheckReceipt || !!delivery.status);
+  const review =
+    state.showReview &&
+    (uncertain || state.canReview) &&
+    !checkingDelivery &&
+    !deliveryPending;
+  const checking = state.showChecking && !review;
+  const checkingInInput = checking && !draft && !waitingForTurnId;
+  const lockHint =
+    input.lockHint &&
+    (session.externalReplyBlockedReason ??
+      lockNotice ??
+      (state.showDiscard ? input.lockHint : undefined));
+  const noticeError = error ?? (failure?.busy ? undefined : failure?.message);
+  const changed = state.canReview && revision.route !== route;
+  let message: string | undefined;
+  if (checkingDelivery) message = "Checking delivery…";
+  else if (deliveryPending) message = "Still waiting for a receipt.";
+  else if (delivery.status === "edited" || revision.edited)
+    message = changed
+      ? "Session changed after an edit in Codex. Sending again may duplicate this message."
+      : "Edited in Codex. Sending again may duplicate this message.";
+  else if (review && uncertain)
+    message = changed
+      ? "Session changed. Sending again may duplicate this message."
+      : "Delivery uncertain. Sending again may duplicate this message.";
+  else if (review) message = "Session changed. Review your draft.";
+  else if (showQueued) message = "Queued in Codex";
+  else
+    message =
+      noticeError ??
+      lockHint ??
+      (failure?.busy ? "Session busy. Your message wasn’t sent." : undefined);
+  const neutral = checkingDelivery || deliveryPending || showQueued;
+  const NoticeIcon = neutral
+    ? Clock3
+    : review
+      ? AlertTriangle
+      : noticeError
+        ? AlertCircle
+        : Lock;
+  const showNotice = (!checking || neutral) && !!message;
+  const confirmDraft = review && changed;
 
   function getActionButton() {
     if (refreshStatus) {
@@ -342,7 +471,7 @@ export function Composer({
     return {
       label: action.label,
       title: action.title,
-      onClick: submitMessage,
+      onClick: () => submitMessage(),
       icon: <ArrowUp className="size-3.5 stroke-[2.25]" />,
       disabled: !action.canSubmit,
       busy: action.busy,
@@ -371,12 +500,12 @@ export function Composer({
             </button>
           )}
         </div>
-        {(error || revision.failure) && (
+        {(error || failure?.message) && (
           <p
             role="alert"
             className="mb-2 max-h-12 overflow-y-auto wrap-anywhere text-red-700 dark:text-red-300"
           >
-            {error ?? revision.failure}
+            {error ?? failure?.message}
           </p>
         )}
       </div>
@@ -386,24 +515,17 @@ export function Composer({
   return (
     <div className="pointer-events-none px-3 pb-3 md:px-6 md:pb-4">
       <div className="pointer-events-auto mx-auto max-w-3xl">
-        {state.announcement && (
+        {state.announcement && !showQueued && (
           <span role="status" className="sr-only">
             {state.announcement}
           </span>
         )}
-        {state.showDiscard && (
-          <button
-            type="button"
-            className="mb-2 text-xs text-amber-700 underline dark:text-amber-300"
-            onClick={() => drafts.edit(session.id, "")}
-          >
-            Discard unsent draft
-          </button>
-        )}
-        {state.showChecking && (
+        {checking && !neutral ? (
           <p
             className={
-              checkingInInput ? "sr-only" : "mb-2 text-xs text-slate-500"
+              checkingInInput
+                ? "sr-only"
+                : "mb-2 px-1 text-xs text-podium-status"
             }
             role="status"
           >
@@ -411,48 +533,79 @@ export function Composer({
               ? "Waiting for the active turn ID before steering…"
               : "Checking the session before sending…"}
           </p>
-        )}
-        {state.showReview && (
-          <p
-            role="status"
-            className="mb-2 text-xs text-amber-700 dark:text-amber-300"
-          >
-            {revision.uncertain
-              ? "Delivery uncertain. Check the conversation before retrying."
-              : "Session changed. Review your draft before sending."}{" "}
-            {state.canReview && (
-              <button
-                type="button"
-                className="underline"
-                onClick={() => drafts.review(session.id, route)}
-              >
-                {revision.uncertain
-                  ? "I checked the conversation"
-                  : "Use current session"}
-              </button>
-            )}
-          </p>
-        )}
-        {(error || revision.failure) && (
+        ) : showNotice ? (
           <div
-            role="alert"
-            className="mb-2 flex items-center gap-1.5 rounded-xl border border-red-200/90 bg-red-50/95 px-3 py-1.5 text-xs text-red-700 shadow-xs backdrop-blur-md dark:border-red-900/60 dark:bg-red-950/85 dark:text-red-300"
+            role={
+              !neutral && (uncertain || (!review && noticeError))
+                ? "alert"
+                : "status"
+            }
+            className={`mb-2 flex min-h-11 flex-wrap items-center gap-x-2 rounded-xl border px-3 text-xs leading-4 ${
+              review
+                ? "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/70 dark:text-amber-200"
+                : !neutral && noticeError
+                  ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900/70 dark:bg-red-950/75 dark:text-red-300"
+                  : "border-slate-200 bg-white text-podium-status dark:border-slate-700 dark:bg-slate-900"
+            }`}
           >
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 flex-1">{error ?? revision.failure}</span>
+            <NoticeIcon aria-hidden="true" className="size-4 shrink-0" />
+            <span
+              id={noticeId}
+              className="min-w-0 flex-1 py-2 text-balance wrap-anywhere"
+            >
+              {message}
+            </span>
+            <div
+              className={
+                canCheck && (canResend || confirmDraft || state.showDiscard)
+                  ? "ml-auto flex w-full justify-end gap-3 sm:w-auto"
+                  : "contents"
+              }
+            >
+              {canCheck && (
+                <button
+                  type="button"
+                  className={noticeActionClass}
+                  onClick={
+                    state.recheckReceipt
+                      ? () => drafts.recheckReceipt(session.id, revision)
+                      : delivery.recheck
+                  }
+                >
+                  Check again
+                </button>
+              )}
+              {canResend && (
+                <button
+                  type="button"
+                  className={noticeActionClass}
+                  onClick={() => void submitMessage(true)}
+                >
+                  Send again
+                </button>
+              )}
+              {(confirmDraft || (state.showDiscard && !neutral)) && (
+                <button
+                  key={confirmDraft ? "review" : "discard"}
+                  type="button"
+                  className={noticeActionClass}
+                  onClick={(event) => {
+                    if (!confirmDraft) {
+                      drafts.edit(session.id, "");
+                      return;
+                    }
+                    drafts.review(session.id, route);
+                    // Keep keyboard focus in the composer without opening a touch keyboard.
+                    if (event.detail === 0)
+                      textareaRef.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  {confirmDraft ? "Use current session" : "Discard draft"}
+                </button>
+              )}
+            </div>
           </div>
-        )}
-
-        {replyNotice && !error && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="mb-2 flex items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white/85 px-3 py-1.5 text-[11px] text-slate-600 shadow-xs backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/85 dark:text-slate-300"
-          >
-            <Lock className="h-3 w-3 shrink-0 text-slate-400" />
-            <span className="min-w-0 flex-1">{replyNotice}</span>
-          </div>
-        )}
+        ) : null}
 
         {showClaudeHookHint &&
           podiumSettings &&
@@ -462,7 +615,7 @@ export function Composer({
               globalConnectionState === "connected";
             return (
               <div
-                className={`mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px] shadow-xs backdrop-blur-md ${
+                className={`mb-2 flex min-h-11 items-center gap-2 rounded-xl border px-3 text-xs leading-4 ${
                   hookState === "installed" && awayArmed
                     ? "border-emerald-200/90 bg-emerald-50/90 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/75 dark:text-emerald-300"
                     : hookState !== "installed" && hookState !== "not_installed"
@@ -470,13 +623,17 @@ export function Composer({
                       : "border-indigo-200/80 bg-white/85 text-slate-700 dark:border-indigo-500/25 dark:bg-slate-900/85 dark:text-slate-300"
                 }`}
               >
-                <div className="flex items-center gap-1.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2 py-2 text-balance">
                   {hookState !== "installed" &&
                   hookState !== "not_installed" ? (
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <AlertTriangle
+                      aria-hidden="true"
+                      className="size-4 shrink-0"
+                    />
                   ) : (
                     <Shield
-                      className={`h-3.5 w-3.5 shrink-0 ${
+                      aria-hidden="true"
+                      className={`size-4 shrink-0 ${
                         hookState === "installed" && awayArmed
                           ? "text-emerald-600 dark:text-emerald-400"
                           : "text-indigo-500 dark:text-indigo-400"
@@ -500,7 +657,7 @@ export function Composer({
                   <button
                     type="button"
                     onClick={onOpenRemoteApprovalModal}
-                    className="rounded-sm font-medium text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 dark:text-indigo-300 dark:decoration-indigo-500/60 dark:hover:text-indigo-200"
+                    className={`${noticeActionClass} text-indigo-700 dark:text-indigo-300`}
                   >
                     Enable remote approvals
                   </button>
@@ -529,7 +686,7 @@ export function Composer({
                           }
                         });
                     }}
-                    className="rounded-sm font-medium text-indigo-700 underline decoration-indigo-300 underline-offset-2 transition hover:text-indigo-900 disabled:opacity-50 dark:text-indigo-300 dark:decoration-indigo-500/60 dark:hover:text-indigo-200"
+                    className={`${noticeActionClass} text-indigo-700 disabled:opacity-50 dark:text-indigo-300`}
                   >
                     Turn on Away Mode
                   </button>
@@ -539,7 +696,7 @@ export function Composer({
                   <button
                     type="button"
                     onClick={onOpenRemoteApprovalModal}
-                    className="rounded-sm font-medium underline underline-offset-2"
+                    className={noticeActionClass}
                   >
                     Inspect hook
                   </button>
@@ -574,9 +731,9 @@ export function Composer({
             />
           }
         >
-          {input.lockHint && (
+          {input.lockHint && !showNotice && (
             <span className="flex h-8 shrink-0 items-center">
-              <Lock className="h-3.5 w-3.5 text-slate-400" />
+              <Lock aria-hidden="true" className="h-3.5 w-3.5 text-slate-400" />
             </span>
           )}
 
@@ -594,6 +751,7 @@ export function Composer({
               checkingInInput ? "Checking the session…" : input.placeholder
             }
             title={input.lockHint}
+            aria-describedby={showNotice ? noticeId : undefined}
             aria-label="Message input"
             aria-busy={input.checking || undefined}
             className={

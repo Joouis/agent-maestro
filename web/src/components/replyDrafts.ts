@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 
-import { isDeliveryUncertain } from "../api";
+import type { ReplyStatus } from "../../../src/agents/types";
+import { ApiError, isDeliveryUncertain } from "../api";
 import {
   type ApprovalAction,
   type EndpointPublicView,
@@ -8,16 +9,34 @@ import {
   getSessionEndpointId,
 } from "../types";
 
+interface ExternalAttempt {
+  clientRequestId: string;
+  context: string;
+  previewAfterSeq?: number;
+}
+
 export interface ReplyDraft {
   text: string;
   route?: string;
   pending?: symbol;
   submitted?: string;
-  preview?: { text: string; afterSeq: number };
+  preview?: { text: string; afterSeq: number; clientRequestId: string };
+  lookup?: ExternalAttempt;
+  queued?: { text: string; route?: string; lookup: ExternalAttempt };
+  edited?: ExternalAttempt;
   uncertain?: boolean;
-  failure?: string;
+  failure?: { message: string; busy: boolean };
 }
 const empty: ReplyDraft = { text: "" };
+
+function previewFor(text: string, external?: ExternalAttempt) {
+  if (external?.previewAfterSeq === undefined) return;
+  return {
+    text: text.trim().replace(/\r\n/g, "\n"),
+    afterSeq: external.previewAfterSeq,
+    clientRequestId: external.clientRequestId,
+  };
+}
 
 export type QuestionAnswers = Record<
   string,
@@ -222,6 +241,7 @@ export class ReplyDrafts {
       text,
       route: text.trim() ? (prev.route ?? route) : undefined,
       uncertain: !!text.trim() && prev.uncertain,
+      failure: text.trim() && prev.failure?.busy ? prev.failure : undefined,
     });
   }
   review(id: string, route: string) {
@@ -232,7 +252,57 @@ export class ReplyDrafts {
   // without cancelling an in-flight submission or releasing its receipt.
   resetPreview(id: string): void {
     const entry = this.read(id);
-    if (entry.preview) this.put(id, { ...entry, preview: undefined });
+    if (!entry.preview && entry.lookup?.previewAfterSeq === undefined) return;
+    this.put(id, {
+      ...entry,
+      preview: undefined,
+      lookup: entry.lookup && { ...entry.lookup, previewAfterSeq: undefined },
+    });
+  }
+  recheckReceipt(id: string, revision: ReplyDraft) {
+    const lookup = revision.queued?.lookup ?? revision.edited;
+    if (!lookup || this.read(id) !== revision) return;
+    this.put(id, { ...revision, lookup });
+  }
+  resolveDelivery(id: string, revision: ReplyDraft, status: ReplyStatus) {
+    const { lookup } = revision;
+    if (
+      this.read(id) !== revision ||
+      (!lookup && !revision.queued && !revision.edited)
+    )
+      return;
+    if (status === "delivered") this.put(id, empty);
+    else if (revision.queued && status === "edited") {
+      const { text, route, lookup: original } = revision.queued;
+      this.put(id, {
+        text,
+        route,
+        uncertain: true,
+        edited: {
+          clientRequestId: original.clientRequestId,
+          context: original.context,
+        },
+      });
+    } else if (revision.queued || (revision.edited && status !== "queued")) {
+      // A host receipt alone cannot supersede stronger native evidence.
+      this.put(id, { ...revision, lookup: undefined });
+    } else if (lookup && (status === "queued" || status === "submitted")) {
+      this.put(id, {
+        text: "",
+        submitted: lookup.context,
+        queued:
+          status === "queued"
+            ? { text: revision.text, route: revision.route, lookup }
+            : undefined,
+        preview: previewFor(revision.text, lookup),
+      });
+    } else if (status === "rejected") {
+      this.put(id, {
+        text: revision.text,
+        route: revision.route,
+        failure: { message: "Message wasn’t sent.", busy: false },
+      });
+    }
   }
   clearReceipt(id: string) {
     if (this.read(id).submitted) this.put(id, empty);
@@ -242,7 +312,7 @@ export class ReplyDrafts {
     if (
       from.text &&
       !from.pending &&
-      (!from.uncertain || !from.failure) &&
+      (!from.uncertain || (!from.failure && !from.edited)) &&
       !this.entries.has(destination)
     )
       this.put(destination, { text: from.text });
@@ -257,23 +327,18 @@ export class ReplyDrafts {
     revision: ReplyDraft,
     route: string,
     send: () => Promise<void>,
-    external?: { context: string; previewAfterSeq?: number },
+    external?: ExternalAttempt,
+    retry = false,
   ) {
     if (
       !revision.text.trim() ||
       revision.pending ||
-      revision.uncertain ||
+      (revision.uncertain && !retry) ||
       this.read(id) !== revision ||
       (revision.route && revision.route !== route)
     )
       return false;
-    const preview =
-      external?.previewAfterSeq === undefined
-        ? undefined
-        : {
-            text: revision.text.trim().replace(/\r\n/g, "\n"),
-            afterSeq: external.previewAfterSeq,
-          };
+    const preview = previewFor(revision.text, external);
     const pending = Symbol();
     this.put(id, { text: revision.text, route, pending, preview });
     try {
@@ -292,11 +357,37 @@ export class ReplyDrafts {
       return true;
     } catch (err) {
       if (this.read(id).pending !== pending) return false;
+      const uncertain = isDeliveryUncertain(err);
+      // Refusing a retry tells us nothing about delivery of the first attempt.
+      if (revision.uncertain && !uncertain) {
+        const reset = preview && !this.read(id).preview;
+        this.put(
+          id,
+          reset && revision.lookup
+            ? {
+                ...revision,
+                lookup: { ...revision.lookup, previewAfterSeq: undefined },
+              }
+            : revision,
+        );
+        throw err;
+      }
       this.put(id, {
         text: revision.text,
         route,
-        uncertain: isDeliveryUncertain(err),
-        failure: err instanceof Error ? err.message : "Failed to send message",
+        uncertain,
+        lookup:
+          uncertain && external
+            ? { ...external, previewAfterSeq: this.read(id).preview?.afterSeq }
+            : undefined,
+        failure: {
+          message:
+            err instanceof Error ? err.message : "Failed to send message",
+          busy:
+            err instanceof ApiError &&
+            err.status === 409 &&
+            err.code === "session_busy",
+        },
       });
       throw err;
     }

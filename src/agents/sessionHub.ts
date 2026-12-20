@@ -13,6 +13,8 @@ import {
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type PodiumSettings,
+  type ReplyLookup,
+  type ReplyStatus,
   type SendMessageInput,
   type SendMessageResult,
   type SessionConfig,
@@ -300,6 +302,14 @@ export class SessionHub {
       return [];
     }
     return driver.getPendingInteractions(parsed.nativeId);
+  }
+
+  async getExternalReplyStatus(
+    sessionId: string,
+    input: ReplyLookup,
+  ): Promise<ReplyStatus> {
+    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+    return this.externalReplies.status(driver, sessionId, nativeId, input);
   }
 
   async sendMessage(

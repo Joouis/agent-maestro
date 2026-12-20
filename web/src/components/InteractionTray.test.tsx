@@ -441,7 +441,7 @@ it("requires review after a stalled approval, even after leaving and returning",
     await act(async () => vi.advanceTimersByTimeAsync(90_000));
     expect(screen.getByText(/Delivery unconfirmed/)).toBeTruthy();
     expect(screen.getByText("Allow once")).toHaveProperty("disabled", true);
-    fireEvent.click(screen.getByText("I checked the conversation"));
+    fireEvent.click(screen.getByText("Enable retry"));
     expect(screen.getByText("Allow once")).toHaveProperty("disabled", false);
     expect(post).toHaveBeenCalledOnce();
   } finally {
@@ -475,7 +475,7 @@ it("retains the delivery warning through clearing, editing and reopening an answ
   open();
   expect(screen.getByText(/Delivery unconfirmed/)).toBeTruthy();
   expect(screen.getByText("Submit")).toHaveProperty("disabled", true);
-  fireEvent.click(screen.getByText("I checked the conversation"));
+  fireEvent.click(screen.getByText("Enable retry"));
   expect(respond).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByText("Submit"));
   await screen.findByText("Answer sent.");

@@ -304,9 +304,13 @@ suite(
             local,
           )
         ).json()) as UnifiedSession;
-      const post = (body: unknown, headers: Record<string, string>) =>
+      const post = (
+        body: unknown,
+        headers: Record<string, string>,
+        path = "/messages",
+      ) =>
         app.request(
-          url + "/messages",
+          url + path,
           {
             method: "POST",
             headers: {
@@ -349,6 +353,16 @@ suite(
           "X-AM-Peer-Hop": "1",
         };
         assert.equal((await post(payload, {})).status, 401);
+        const lookup = {
+          clientRequestId: payload.clientRequestId,
+          text: payload.text,
+        };
+        assert.equal((await post(lookup, {}, "/reply-status")).status, 401);
+        assert.equal((await post(payload, admin, "/reply-status")).status, 400);
+        assert.deepEqual(
+          await (await post(lookup, admin, "/reply-status")).json(),
+          { status: "unknown" },
+        );
         const snapshot = await get(admin);
         assert.equal(snapshot.capabilities.replyToExternalSession, true);
         const res = await post(
@@ -360,6 +374,16 @@ suite(
           action: "submitted",
           receiptId: "receipt",
         });
+        assert.deepEqual(
+          await (await post(lookup, admin, "/reply-status")).json(),
+          { status: "submitted" },
+        );
+        assert.deepEqual(
+          await (
+            await post({ ...lookup, text: "changed" }, admin, "/reply-status")
+          ).json(),
+          { status: "unknown" },
+        );
         assert.equal(calls.sentMessages.length, 0);
         assert.equal(submitted, 1);
       } finally {

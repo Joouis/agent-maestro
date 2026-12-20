@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "../api";
 import { ApiError } from "../api";
 import type {
   ConnectionState,
@@ -386,7 +387,7 @@ describe("Recorded Codex questions", () => {
         expect(
           screen.getByRole("button", { name: "Queue answer" }),
         ).toHaveProperty("disabled", true);
-        fireEvent.click(screen.getByText("I checked the conversation"));
+        fireEvent.click(screen.getByText("Enable retry"));
         expect(
           screen.getByRole("button", { name: "Queue answer" }),
         ).toHaveProperty("disabled", false);
@@ -993,7 +994,10 @@ describe("Codex external reply preview", () => {
       replyToExternalSession: true,
     },
   });
-  const user = (seq: number, text: string): UnifiedEvent => ({
+  const user = (
+    seq: number,
+    text: string,
+  ): Extract<UnifiedEvent, { type: "user_message" }> => ({
     type: "user_message",
     seq,
     text,
@@ -1214,9 +1218,69 @@ describe("Codex external reply preview", () => {
     expect(preview()).toBeNull();
   });
 
+  it("still recognizes the original echo after a definite rejection of Send again", async () => {
+    vi.spyOn(api, "checkReplyStatus").mockResolvedValue("unknown");
+    const post = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("lost response"))
+      .mockRejectedValueOnce(new ApiError(409, "Busy", "session_busy"));
+    const options = { session, onSendMessage: post };
+    const { rerender } = renderPane([], options);
+    send("continue");
+    fireEvent.click(await screen.findByText("Send again"));
+    await screen.findByText("Check again");
+    expect(screen.getByText(/Sending again may duplicate/)).toBeTruthy();
+    const echo = { ...user(1, "continue"), clientId: post.mock.calls[0][4] };
+    rerender(pane([echo], options));
+    expect(screen.queryByDisplayValue("continue")).toBeNull();
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it("recognizes the original echo after a queue edit is reversed in Codex", async () => {
+    const check = vi
+      .spyOn(api, "checkReplyStatus")
+      .mockResolvedValueOnce("queued")
+      .mockResolvedValueOnce("edited");
+    const post = vi.fn().mockRejectedValue(new Error("lost response"));
+    const options = { session, onSendMessage: post };
+    const { rerender } = renderPane([], options);
+    send("first text");
+    await screen.findByText("Queued in Codex");
+    fireEvent.click(screen.getByText("Check again"));
+    await screen.findByText(/Edited in Codex/);
+    const clientId = post.mock.calls[0][4];
+    rerender(pane([{ ...user(1, "different"), clientId }], options));
+    expect(screen.getByDisplayValue("first text")).toBeTruthy();
+    rerender(pane([{ ...user(2, "first text"), clientId }], options));
+    expect(screen.queryByDisplayValue("first text")).toBeNull();
+    expect(screen.queryByText(/Edited in Codex/)).toBeNull();
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it("retires an uncertain reply only on a matching late client ID and text", async () => {
+    vi.spyOn(api, "checkReplyStatus").mockResolvedValue("unknown");
+    const post = vi.fn().mockRejectedValue(new Error("lost response"));
+    const options = { session, onSendMessage: post };
+    const { rerender } = renderPane([], options);
+    send("continue");
+    await screen.findByText("Check again");
+    const clientId = post.mock.calls[0][4];
+    const other = { ...user(1, "continue"), clientId: "other" };
+    const edited = { ...user(2, "edited"), clientId };
+    rerender(pane([other, edited], options));
+    expect(screen.getByDisplayValue("continue")).toBeTruthy();
+    const echo = { ...user(3, "continue"), clientId };
+    rerender(pane([other, echo], options));
+    expect(screen.queryByDisplayValue("continue")).toBeNull();
+    expect(screen.queryByText("Check again")).toBeNull();
+    expect(post).toHaveBeenCalledOnce();
+  });
+
   it.each([new ApiError(409, "busy"), new Error("unconfirmed")])(
     "restores the exact draft on %s without replay",
     async (error) => {
+      vi.spyOn(api, "checkReplyStatus").mockResolvedValue("unknown");
       const post = vi.fn().mockRejectedValue(error);
       renderPane([], { session, onSendMessage: post });
       const text = "  check this  ";

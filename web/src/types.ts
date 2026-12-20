@@ -243,6 +243,7 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "user_message";
+      clientId?: string;
       id: string;
       text: string;
     }

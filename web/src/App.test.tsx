@@ -513,6 +513,26 @@ it("retires the old transcript on primary replacement even with the same session
   expect(location.search).not.toContain("session=");
 });
 
+it("never checks an uncertain draft on a replacement primary with the same session id", async () => {
+  const { stream, replace } = await renderLiveConversation({
+    mode: "replaying",
+  });
+  act(() => stream.send("replay_complete", {}));
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  vi.spyOn(api, "sendSessionMessage").mockRejectedValue(
+    new Error("lost response"),
+  );
+  const check = vi.spyOn(api, "checkReplyStatus").mockResolvedValue("unknown");
+  fireEvent.change(input, { target: { value: "original host only" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await screen.findByText("Check again");
+  expect(check).toHaveBeenCalledOnce();
+  check.mockClear();
+  await act(async () => replace());
+  await waitFor(() => expect(stream.close).toHaveBeenCalled());
+  expect(check).not.toHaveBeenCalled();
+});
+
 async function startPendingChat(missingIdentity: boolean) {
   const { row, replace, emit, currentGlobal } = await renderLiveConversation({
     missingIdentity,
@@ -2044,6 +2064,57 @@ it("points New Chat to the session list after a timeout and preserves the exact 
   expect(submissions[1]).toEqual(submissions[0]);
 });
 
+it("checks the original external reply after a dropped response and waits for its own Codex echo", async () => {
+  const { stream, emit } = await renderLiveConversation({
+    mode: "replaying",
+    peer: true,
+  });
+  act(() => stream.send("replay_complete", {}));
+  const input = await screen.findByPlaceholderText("Work with Codex");
+  const original = window.fetch;
+  const sends: Record<string, string>[] = [],
+    checks: Record<string, string>[] = [];
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+    if (url.endsWith("/messages")) {
+      sends.push(JSON.parse(String(init?.body)));
+      throw new TypeError("lost response");
+    }
+    if (url.endsWith("/reply-status")) {
+      checks.push(JSON.parse(String(init?.body)));
+      return Response.json({ status: "queued" });
+    }
+    return original(url, init);
+  });
+  fireEvent.change(input, { target: { value: "  continue  " } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await screen.findByText("Queued in Codex");
+  expect(sends).toHaveLength(1);
+  const { clientRequestId } = sends[0];
+  expect(clientRequestId).toBeTruthy();
+  expect(checks).toEqual([{ clientRequestId, text: "continue" }]);
+  expect(input).toHaveProperty("value", "");
+  act(() =>
+    emit({
+      type: "user_message",
+      id: "unrelated",
+      text: "continue",
+      clientId: "other",
+    }),
+  );
+  expect(screen.getByTestId("pending-codex-reply")).toBeTruthy();
+  act(() =>
+    emit({
+      type: "user_message",
+      id: "echo",
+      text: "continue",
+      clientId: clientRequestId,
+    }),
+  );
+  expect(screen.queryByTestId("pending-codex-reply")).toBeNull();
+  expect(screen.queryByText("Queued in Codex")).toBeNull();
+  expect(sends).toHaveLength(1);
+});
+
 it("requires review of a draft after a send times out and never resends it automatically", async () => {
   await renderLiveConversation({ mode: "idle", managed: true });
   const input = await screen.findByPlaceholderText("Work with Codex");
@@ -2066,9 +2137,7 @@ it("requires review of a draft after a send times out and never resends it autom
     screen.queryByRole("button", { name: "Refresh session status" }),
   ).toBeNull();
   await act(async () => vi.advanceTimersByTimeAsync(55_000));
-  expect(
-    screen.getByRole("button", { name: "I checked the conversation" }),
-  ).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Send again" })).toBeTruthy();
   expect(input).toHaveProperty("value", "preserve this");
   fireEvent.keyDown(input, { key: "Enter" });
   expect(posts).toBe(1);

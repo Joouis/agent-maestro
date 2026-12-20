@@ -110,7 +110,7 @@ it("a reset while sending invalidates only the preview, preserving the receipt o
       async () => {
         if (!succeeds) throw new Error("Lost response");
       },
-      { context: "client", previewAfterSeq: 42 },
+      { context: "client", clientRequestId: "example-id", previewAfterSeq: 42 },
     );
     store.resetPreview(a);
     expect(store.read(a).pending).toBeTruthy();
@@ -124,4 +124,41 @@ it("a reset while sending invalidates only the preview, preserving the receipt o
     expect(store.read(a).preview).toBeUndefined();
     store.clear();
   }
+});
+
+it("keeps the first lookup without reviving a reset sequence after a refused retry", async () => {
+  const store = new ReplyDrafts();
+  store.edit(a, "continue", "external");
+  const first = {
+    context: "client",
+    clientRequestId: "first-reply",
+    previewAfterSeq: 9,
+  };
+  await expect(
+    store.submit(
+      a,
+      store.read(a),
+      "external",
+      async () => {
+        throw new Error("offline");
+      },
+      first,
+    ),
+  ).rejects.toThrow();
+  const retry = store.submit(
+    a,
+    store.read(a),
+    "external",
+    async () => {
+      throw new ApiError(409, "busy", "session_busy");
+    },
+    { ...first, clientRequestId: "second-reply" },
+    true,
+  );
+  store.resetPreview(a);
+  await expect(retry).rejects.toThrow();
+  const draft = store.read(a);
+  expect(draft.lookup?.clientRequestId).toBe(first.clientRequestId);
+  store.resolveDelivery(a, draft, "queued");
+  expect(store.read(a).preview).toBeUndefined();
 });

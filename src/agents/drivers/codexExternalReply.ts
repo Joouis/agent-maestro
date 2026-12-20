@@ -1,12 +1,15 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
 import type { ExternalReplyState } from "../driver";
 import { readQuestions } from "../interactionSignals";
-import { AgentControlError } from "../types";
+import {
+  AgentControlError,
+  type ReplyLookup,
+  type ReplyStatus,
+} from "../types";
 import {
   type CodexAppServerClient,
   CodexRpcError,
@@ -392,17 +395,64 @@ export async function completedThreadState(
   );
 }
 
+// A native edit preserves the client ID. Only an intact single text part can
+// confirm delivery, even when a richer message renders as the same words.
+export function matchesCodexReply(parts: unknown, text: string): boolean {
+  return (
+    Array.isArray(parts) &&
+    parts.length === 1 &&
+    parts[0]?.type === "text" &&
+    parts[0].text === text
+  );
+}
+
+export async function lookupCodexReply(
+  client: CodexAppServerClient,
+  threadId: string,
+  { clientRequestId, text }: ReplyLookup,
+): Promise<ReplyStatus> {
+  const queue = await client.request<{
+    data: { clientUserMessageId: string; input: unknown }[];
+  }>("thread/queue/list", { threadId, limit: 10 });
+  const queued = queue.data.find(
+    (item) => item.clientUserMessageId === clientRequestId,
+  );
+  if (queued) {
+    return matchesCodexReply(queued.input, text) ? "queued" : "edited";
+  }
+
+  const turns = await client.request<{
+    data: { items: { type: string; clientId?: string; content?: unknown }[] }[];
+  }>("thread/turns/list", {
+    threadId,
+    limit: 5,
+    sortDirection: "desc",
+    itemsView: "full",
+  });
+  for (const turn of turns.data) {
+    const found = turn.items?.find(
+      (item) =>
+        item.type === "userMessage" && item.clientId === clientRequestId,
+    );
+    if (found) {
+      return matchesCodexReply(found.content, text) ? "delivered" : "edited";
+    }
+  }
+  return "unknown";
+}
+
 export async function submitCodexReply(
   client: CodexAppServerClient,
   threadId: string,
   text: string,
+  clientUserMessageId: string,
 ): Promise<string> {
   try {
     const result = await client.request<{ queuedSubmission: { id: string } }>(
       "thread/queue/add",
       {
         threadId,
-        clientUserMessageId: randomUUID(),
+        clientUserMessageId,
         input: [{ type: "text", text, text_elements: [] }],
       },
     );
@@ -425,6 +475,6 @@ export async function submitCodexReply(
   }
   throw new AgentControlError(
     "delivery_unconfirmed",
-    "Check the original thread before sending again",
+    "Codex did not confirm the queued reply.",
   );
 }

@@ -17,6 +17,7 @@ import {
   completedThreadState,
   isDesktopCodexWriter,
   isInteractiveCodexCommand,
+  lookupCodexReply,
   probeRolloutCompletion,
   submitCodexReply,
 } from "../../agents/drivers/codexExternalReply";
@@ -45,6 +46,7 @@ suite("External reply transports", () => {
           return { data: queued ? [{}] : [] };
         }
         if (method === "thread/queue/add") {
+          assert.equal(params.clientUserMessageId, "request-1");
           assert.deepEqual(params.input, [
             { type: "text", text: "hello", text_elements: [] },
           ]);
@@ -63,8 +65,41 @@ suite("External reply transports", () => {
     assert.match(pending.blockedReason, /queued message/i);
     queued = false;
     assert.ok(await completedThreadState(client, "abc", "cli", "last"));
-    assert.equal(await submitCodexReply(client, "abc", "hello"), "receipt");
+    assert.equal(
+      await submitCodexReply(client, "abc", "hello", "request-1"),
+      "receipt",
+    );
     assert.equal(methods.filter((m) => m === "thread/queue/add").length, 1);
+  });
+  test("lookup follows a client ID from queue to transcript and detects edits without writing", async () => {
+    const input = { clientRequestId: randomUUID(), text: "continue" };
+    const content = [{ type: "text", text: input.text }];
+    const queued = [
+      { clientUserMessageId: input.clientRequestId, input: content },
+    ];
+    const items = [{ type: "userMessage", clientId: "earlier", content }];
+    const client = {
+      request: async (method: string, params: Record<string, unknown>) => {
+        assert.equal(params.threadId, "test");
+        if (method === "thread/queue/list") {
+          return { data: queued };
+        }
+        assert.equal(method, "thread/turns/list");
+        assert.equal(params.itemsView, "full");
+        return { data: [{ items }] };
+      },
+    } as unknown as CodexAppServerClient;
+    const check = () => lookupCodexReply(client, "test", input);
+    assert.equal(await check(), "queued");
+    content[0].text = "changed";
+    assert.equal(await check(), "edited");
+    queued.pop();
+    content[0].text = input.text;
+    assert.equal(await check(), "unknown");
+    items.push({ ...items[0], clientId: input.clientRequestId });
+    assert.equal(await check(), "delivered");
+    content[0].text = "changed";
+    assert.equal(await check(), "edited");
   });
   test("only the explicit mode accepts a token and both request parameters are required", () => {
     const msg = {
@@ -688,6 +723,7 @@ suite("External reply transports", () => {
     );
     let clock = 0,
       submissions = 0;
+    const clientRequestId = randomUUID();
     const driver = new CodexDriver({
       platform: "darwin",
       getCodexHome: () => home,
@@ -697,14 +733,25 @@ suite("External reply transports", () => {
         ({
           connect: async () => {},
           close: () => {},
-          request: async (method: string) => {
+          request: async (method: string, params: Record<string, unknown>) => {
             if (method === "thread/turns/list") {
               return { data: [{ id: "done", status: "completed" }] };
             }
             if (method === "thread/queue/list") {
-              return { data: submissions ? [{ id: "pending" }] : [] };
+              return {
+                data: submissions
+                  ? [
+                      {
+                        id: "pending",
+                        clientUserMessageId: clientRequestId,
+                        input: [{ type: "text", text: "sample" }],
+                      },
+                    ]
+                  : [],
+              };
             }
             assert.equal(method, "thread/queue/add");
+            assert.equal(params.clientUserMessageId, clientRequestId);
             submissions++;
             return { queuedSubmission: { id: "pending" } };
           },
@@ -720,7 +767,7 @@ suite("External reply transports", () => {
         mode: "externalReply",
         text: "sample",
         externalReplyToken: initial.externalReplyToken,
-        clientRequestId: randomUUID(),
+        clientRequestId,
       });
       clock = 31000;
       const held = (await hub.getSessionDetail(key))!;
@@ -730,6 +777,14 @@ suite("External reply transports", () => {
       );
       assert.strictEqual(held.externalReplyToken, undefined);
       assert.strictEqual(held.capabilities.sendMessage, false);
+      clock = 125000;
+      assert.equal(
+        await hub.getExternalReplyStatus(key, {
+          text: "sample",
+          clientRequestId,
+        }),
+        "queued",
+      );
       assert.equal(submissions, 1);
     } finally {
       hub.dispose();

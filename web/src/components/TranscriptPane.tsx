@@ -115,6 +115,7 @@ interface TranscriptPaneProps {
     mode?: SendMessageMode,
     token?: string,
     expectedTurnId?: string,
+    clientRequestId?: string,
   ) => Promise<void>;
   onInterruptTurn: () => Promise<void>;
   onRespondInteraction: (
@@ -197,18 +198,40 @@ export function TranscriptPane({
   // Subscribe only to submissions so typing doesn't render the transcript.
   const outgoing = useSyncExternalStore(drafts.subscribe, () => {
     const entry = session && drafts.read(session.id);
-    return entry?.preview ? entry : undefined;
+    return entry?.preview || entry?.lookup || entry?.queued || entry?.edited
+      ? entry
+      : undefined;
   });
   const preview = outgoing?.preview;
-  // The queue receipt and transcript use different IDs. Match only newer
-  // user messages in this session, never an older copy of the same prompt.
+  const sessionId = session?.id;
+  useEffect(() => {
+    if (!sessionId || !outgoing || !ownerReady) return;
+    const attempt = outgoing.queued ?? outgoing;
+    const lookup = attempt.lookup ?? outgoing.edited;
+    if (!lookup) return;
+    const { clientRequestId } = lookup;
+    // An echo can arrive after the read-only lookup returned unknown.
+    if (
+      events.some(
+        (event) =>
+          event.type === "user_message" &&
+          event.clientId === clientRequestId &&
+          event.text === attempt.text.trim(),
+      )
+    )
+      drafts.resolveDelivery(sessionId, outgoing, "delivered");
+  }, [drafts, sessionId, outgoing, ownerReady, events]);
+  // Older peers may omit the client ID. A text match alone only retires
+  // an optimistic preview, never an uncertain draft.
   const awaitingEcho =
     !!preview &&
     !events.some(
       (event) =>
         event.seq > preview.afterSeq &&
         event.type === "user_message" &&
-        event.text.trim().replace(/\r\n/g, "\n") === preview.text,
+        (event.clientId
+          ? event.clientId === preview.clientRequestId
+          : event.text.trim().replace(/\r\n/g, "\n") === preview.text),
     );
   const bottomDockRef = useRef<HTMLDivElement | null>(null);
   const [todayDate, setTodayDate] = useState(() => new Date());

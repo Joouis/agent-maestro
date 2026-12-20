@@ -27,6 +27,31 @@ suite("CodexDriver Test Suite", () => {
   });
 
   suite("CodexRolloutNormalizer", () => {
+    test("does not confirm an edited Codex reply from a lossy display string", () => {
+      for (const content of [
+        [{ type: "text", text: "  keep" }],
+        [
+          { type: "text", text: "keep" },
+          { type: "image", url: "local" },
+        ],
+        [
+          { type: "text", text: "ke" },
+          { type: "text", text: "ep" },
+        ],
+      ]) {
+        const n = new CodexRolloutNormalizer("demo", "2026-12-18T01:00:00Z");
+        const item = { type: "UserMessage", client_id: "original", content };
+        const [event] = n.feedLine(
+          JSON.stringify({
+            type: "event_msg",
+            payload: { type: "item_completed", item },
+          }),
+        );
+        assert.ok(event?.type === "user_message");
+        assert.equal(event.text, "keep");
+        assert.equal(event.clientId, undefined);
+      }
+    });
     test("strips internal parts before joining Codex goal content", () => {
       for (const type of ["event_msg", "response_item"]) {
         const n = new CodexRolloutNormalizer("demo", "2026-12-18T01:00:00Z");
@@ -173,6 +198,7 @@ suite("CodexDriver Test Suite", () => {
             item: {
               type: "UserMessage",
               id: "u1",
+              client_id: "podium-request",
               content: [{ type: "text", text: "Fix the failing unit test" }],
             },
           },
@@ -373,6 +399,11 @@ suite("CodexDriver Test Suite", () => {
         normalizer.feedLine(JSON.stringify(r)),
       );
       events.push(...normalizer.flushFallbackMessages());
+
+      assert.ok(
+        events[1].type === "user_message" &&
+          events[1].clientId === "podium-request",
+      );
 
       assert.deepStrictEqual(
         events.map((e) => e.type),

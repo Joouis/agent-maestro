@@ -271,6 +271,25 @@ export const UnifiedSessionSchema = z
   })
   .openapi("UnifiedSession");
 
+export const ReplyLookupSchema = z
+  .object({
+    clientRequestId: z.string().regex(CLIENT_REQUEST_ID_PATTERN),
+    text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
+  })
+  .strict();
+
+export const ReplyStatusSchema = z.object({
+  status: z.enum([
+    "pending",
+    "submitted",
+    "queued",
+    "delivered",
+    "edited",
+    "rejected",
+    "unknown",
+  ]),
+});
+
 export const SendMessageRequestSchema = z
   .object({
     text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
@@ -482,6 +501,7 @@ export const UnifiedEventSchema = z
       ts: z.string(),
       turnId: z.string().optional(),
       type: z.literal("user_message"),
+      clientId: z.string().optional(),
       id: z.string(),
       text: z.string(),
     }),

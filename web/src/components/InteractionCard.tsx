@@ -64,14 +64,14 @@ export function RequestError({
     >
       {draft.uncertain ? (
         <>
-          Delivery unconfirmed. Check the conversation before trying again.{" "}
+          Delivery unconfirmed. Retrying may duplicate this response.{" "}
           {onReview && (
             <button
               type="button"
               className="min-h-6 underline"
               onClick={onReview}
             >
-              I checked the conversation
+              Enable retry
             </button>
           )}
         </>

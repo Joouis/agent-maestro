@@ -94,15 +94,24 @@ export function getComposerState({
     (mode === "steer" &&
       !!session.activeTurnId &&
       revision.route === JSON.stringify([session.controlMode, "steer", null]));
+  // A rejected start reached no writer. The first confirmed external offer
+  // can take this draft, but a change of known writer or turn still needs review.
+  const recoveredReply =
+    external &&
+    !!session.externalReplyContext &&
+    revision.failure?.busy === true &&
+    revision.route === JSON.stringify(["discovered", "start", null]);
+  const needsBinding = !revision.route || firstLookup || recoveredReply;
   const staleDraft =
     !!revision.uncertain ||
-    (ready && !!revision.route && !firstLookup && revision.route !== route);
+    (ready && !needsBinding && revision.route !== route);
   const isBusyLocked =
     session.lockState === "busy" &&
     !external &&
     (!retryUnlocked || !!replyToken || !!session.externalReplyBlockedReason);
+  const queued = !!revision.queued;
   const canSend =
-    isBusyLocked || (submitted && !external)
+    isBusyLocked || queued || (submitted && !external)
       ? false
       : external || session.capabilities.sendMessage || retryUnlocked;
   const isWaitingInteraction =
@@ -130,7 +139,7 @@ export function getComposerState({
     routeVerified &&
     canSubmitNow &&
     hasDraftText &&
-    (!revision.route || firstLookup) &&
+    needsBinding &&
     !revision.uncertain &&
     !sending;
   const waitingForUpdate =
@@ -170,8 +179,8 @@ export function getComposerState({
     checkingReply ||
     waitingForTurn;
   const showSteer = isRunning && canSubmitNow && hasDraftText;
-  const composerReady =
-    ready && canSubmitNow && !staleDraft && !sendBusy && !configUpdating;
+  const canDispatch = ready && canSubmitNow && !sendBusy && !configUpdating;
+  const composerReady = canDispatch && !staleDraft;
   const placeholder =
     session.status === "idle" && composerReady
       ? `Work with ${AGENT_DISPLAY[session.agentId].label}`
@@ -215,11 +224,17 @@ export function getComposerState({
     editRoute,
     bindDraft,
     recheckOwner: !!submitted,
-    // Codex can report a running turn before recording its user message.
-    clearReceipt:
-      !!revision.submitted &&
-      receiptResolved &&
-      !((isRunning || isWaitingInteraction) && awaitingEcho),
+    queued,
+    recheckReceipt:
+      ready &&
+      (!!revision.edited || (queued && session.status === "idle" && !external)),
+    // A different turn can run before pickup. Only a verified fresh offer
+    // proves the queue is empty without an exact echo or a delivery check.
+    clearReceipt: queued
+      ? ready && external
+      : !!revision.submitted &&
+        receiptResolved &&
+        !((isRunning || isWaitingInteraction) && awaitingEcho),
     announcement:
       sending && revision.preview
         ? "Sending to Codex…"
@@ -234,6 +249,11 @@ export function getComposerState({
       (hasDraftText || (!ownerReady && !checkingReply)) &&
       !sending,
     showReview: staleDraft && !sending,
+    canResend:
+      !!revision.uncertain &&
+      revision.route === route &&
+      canDispatch &&
+      hasDraftText,
     canReview: canSubmitNow && ready && !sending,
     showClaudeHint: session.lockState === "busy" && !isWaitingInteraction,
     configDisabled:
