@@ -310,6 +310,7 @@ export function App() {
     id: string;
     complete: boolean;
   } | null>(null);
+  const [replayEpoch, setReplayEpoch] = useState(0);
   const readingPositions = useRef(new Map<string, ReadingPosition>());
   const [pendingInteractions, setPendingInteractions] = useState<
     PendingInteraction[]
@@ -1648,6 +1649,7 @@ export function App() {
         if (highestSeqRef.current > 0) startupProgress.current?.();
         highestSeqRef.current = 0;
         setTranscriptReplay({ id: selectedSessionId, complete: false });
+        setReplayEpoch((n) => n + 1);
         setEvents([]);
         setPendingInteractions([]);
         setEventsLoading(true);
@@ -3335,6 +3337,7 @@ export function App() {
         : null;
   const startup = useSessionStartup({
     sessionId: isAuthorized ? selectedSessionId : null,
+    replayEpoch,
     paused: selectedEndpointDegraded || !!streamError,
     ready:
       replayComplete &&

@@ -299,6 +299,28 @@ it("permits local CSS controls in static HTML, removes active content and offers
   fireEvent.click(screen.getByText("Raw"));
   expect(screen.queryByTitle("Static HTML preview")).toBeNull();
 });
+it("preserves sanitized document-level attributes and local SVG use fragment references", () => {
+  const content = [
+    '<!doctype html><html lang="en" class="dark" onclick="evil()">',
+    "<head><style>.dark body{background:#111}</style></head>",
+    '<body class="report" style="color:white" onload="bad()">',
+    '<svg><defs><symbol id="icon-check"><path d="M0 0"/></symbol></defs>',
+    '<use href="#icon-check"></use>',
+    '<use xlink:href="#icon-check"></use>',
+    '<use href="https://evil.example/sprite.svg#icon"></use>',
+    '<use xlink:href="javascript:alert(1)"></use></svg>',
+    '<a href="#section">Anchor</a>',
+    "</body></html>",
+  ].join("");
+  const page = staticPreview(content);
+  expect(page.scripts).toBe(true);
+  expect(page.srcDoc).toContain('<html lang="en" class="dark">');
+  expect(page.srcDoc).toContain('<body class="report" style="color:white">');
+  expect(page.srcDoc).toContain('href="#icon-check"');
+  expect(page.srcDoc).toContain('xlink:href="#icon-check"');
+  expect(page.srcDoc).not.toMatch(/onclick|onload|evil\.example|javascript:/i);
+  expect(page.srcDoc).not.toContain('href="#section"');
+});
 it("explains a script-only document and keeps its source available", async () => {
   vi.spyOn(api, "fetchPreview").mockResolvedValue({
     kind: "html",

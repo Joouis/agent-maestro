@@ -6,19 +6,21 @@ export type StartupPhase = "opening" | "retrying" | "stalled";
 /** A quiet turn after a successful initial replay is not a stalled opening. */
 export function useSessionStartup({
   sessionId,
+  replayEpoch = 0,
   ready,
   paused,
   progress,
   refresh,
 }: {
   sessionId: string | null;
+  replayEpoch?: number;
   ready: boolean;
   paused: boolean;
   progress: React.RefObject<(() => void) | null>;
   refresh: () => void;
 }) {
   const [phase, setPhase] = useState<StartupPhase | "ready">("opening");
-  useEffect(() => setPhase("opening"), [sessionId]);
+  useEffect(() => setPhase("opening"), [sessionId, replayEpoch]);
 
   useEffect(() => {
     if (!sessionId || paused || phase === "ready") return;

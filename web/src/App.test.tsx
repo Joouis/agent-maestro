@@ -785,7 +785,15 @@ it("keeps a verified view on a network interruption and locks it after an HTTP r
 });
 
 it("keeps a replacement seen during a delayed endpoint refresh without reviving a removed peer", () => {
-  const a = { id: "first", nodeId: "A" } as EndpointPublicView;
+  const a = {
+    id: "first",
+    name: "Old Name",
+    baseUrl: "https://old.example",
+    nodeId: "A",
+    hasApiKey: true,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  } as EndpointPublicView;
   const b = { ...a, nodeId: "B" };
   const removed = { ...a, id: "second" };
   const original = new Map([
@@ -801,6 +809,30 @@ it("keeps a replacement seen during a delayed endpoint refresh without reviving 
   expect(mergeEndpointSnapshot(original, [b], [a], new Set([a.id]))).toEqual(
     [],
   );
+  // A status event during refresh preserves newer config from the snapshot while keeping live status.
+  const renamedInSnapshot = {
+    ...a,
+    name: "New Name",
+    baseUrl: "https://new.example",
+    updatedAt: "2026-01-02T00:00:00Z",
+  };
+  expect(
+    mergeEndpointSnapshot(
+      original,
+      [{ ...a, latencyMs: 12, status: "connected" }],
+      [renamedInSnapshot],
+      new Set(),
+    ),
+  ).toEqual([{ ...renamedInSnapshot, latencyMs: 12, status: "connected" }]);
+  // An explicit config edit made locally after request start still beats a stale snapshot.
+  const editedLocally = {
+    ...a,
+    name: "Local Edit",
+    updatedAt: "2026-01-03T00:00:00Z",
+  };
+  expect(
+    mergeEndpointSnapshot(original, [editedLocally], [a], new Set()),
+  ).toEqual([editedLocally]);
 });
 
 it("retains the selected transcript when a bounded refresh omits it and detail lookup fails", async () => {
@@ -1979,6 +2011,27 @@ it("waits for the foreground to recover a stalled opening and settles on a watch
   expect(resumed.close).not.toHaveBeenCalled();
   expect(screen.queryByLabelText("Retry loading session")).toBeNull();
   expect(screen.getByText("History")).toBeTruthy();
+});
+
+it("re-arms the startup timeout when an SSE reset starts a new full replay", async () => {
+  const view = await renderLiveConversation();
+  vi.useFakeTimers();
+  // Quiet live session after initial ready must never trigger startup retry.
+  await act(async () => vi.advanceTimersByTimeAsync(31_000));
+  expect(view.stream.close).not.toHaveBeenCalled();
+
+  // A reset starts a fresh full replay; if it stalls before replay_complete,
+  // startup should retry once and then offer the manual Retry control.
+  await act(async () => {
+    view.stream.send("reset", {});
+  });
+  const resetStream = view.currentStream();
+  await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  expect(resetStream.close).toHaveBeenCalledOnce();
+  await act(async () => vi.advanceTimersByTimeAsync(15_000));
+  expect(
+    screen.getByRole("button", { name: "Retry loading session" }),
+  ).toBeTruthy();
 });
 
 it("a stalled receipt refresh keeps the pending preview and never repeats the POST", async () => {
