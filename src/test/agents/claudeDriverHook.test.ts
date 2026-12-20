@@ -1390,12 +1390,21 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
     await waitFor(() => driver.getPendingInteractions(sidOob).length === 2);
     const [oobCard1, oobCard2] = driver.getPendingInteractions(sidOob);
 
-    // Approve 2nd card (H2) first in Podium, and append tool_result for call_oob_2
-    await hub.respondInteraction(`claude:${sidOob}`, oobCard2.requestId, {
-      kind: "approval",
-      decision: "accept",
-    });
-    assert.ok(await pOob2);
+    // Track which parallel hook promise settles when the 2nd displayed card is approved,
+    // because concurrent discovery can promote pOob1 and pOob2 in either order.
+    const approved = await (async () => {
+      const winner = Promise.race([
+        pOob1.then((res) => ({ which: 1 as const, res })),
+        pOob2.then((res) => ({ which: 2 as const, res })),
+      ]);
+      await hub.respondInteraction(`claude:${sidOob}`, oobCard2.requestId, {
+        kind: "approval",
+        decision: "accept",
+      });
+      return winner;
+    })();
+    assert.ok(approved.res);
+    const remainingHook = approved.which === 1 ? pOob2 : pOob1;
 
     await appendJsonlLines(oobPath, [
       {
@@ -1441,7 +1450,7 @@ suite("ClaudeDriver external PermissionRequest hooks", () => {
       },
     ]);
     await driver.getEvents(sidOob);
-    assert.strictEqual(await pOob1, null);
+    assert.strictEqual(await remainingHook, null);
     assert.strictEqual(driver.getPendingInteractions(sidOob).length, 0);
 
     // Mid-discovery sibling settlement: Hook A is approved while identical Hook B
