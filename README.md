@@ -1,5 +1,9 @@
 # Your coding agents, in concert.
 
+[![Visual Studio Marketplace installs](https://badgen.net/vs-marketplace/i/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
+[![Visual Studio Marketplace downloads](https://badgen.net/vs-marketplace/d/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
+[![Visual Studio Marketplace rating](https://badgen.net/vs-marketplace/rating/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
+
 Agent Maestro is a VS Code extension that exposes the GitHub Copilot models available to your account through local APIs compatible with OpenAI, Anthropic and Gemini. It offers guided setup for Claude Code, Codex, Gemini CLI and more. Other compatible clients can use a custom endpoint.
 
 **[Podium](#podium-remote-companion-ui)** lets you review changes, approve commands and continue supported agent sessions in a browser on your phone or computer. Your agents can keep their existing model providers.
