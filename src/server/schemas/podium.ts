@@ -15,6 +15,7 @@ const PATH_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const CLIENT_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
 
 export const MAX_PREVIEW_TEXT_BYTES = 512 * 1024;
+export const MAX_PREVIEW_HTML_BYTES = 4 * 1024 * 1024;
 export const MAX_PREVIEW_IMAGE_BYTES = 4 * 1024 * 1024;
 const previewPath = z
   .string()
@@ -40,11 +41,22 @@ export const SessionPreviewRequestSchema = z
   })
   .strict();
 export type SessionPreviewRequest = z.infer<typeof SessionPreviewRequestSchema>;
+const previewText = (maxBytes: number) =>
+  z
+    .string()
+    .max(maxBytes)
+    .refine((value) => Buffer.byteLength(value, "utf8") <= maxBytes);
+
 export const SessionPreviewSchema = z.discriminatedUnion("kind", [
   z.object({
-    kind: z.enum(["markdown", "html", "text"]),
+    kind: z.enum(["markdown", "text"]),
     path: previewPath,
-    content: z.string().max(MAX_PREVIEW_TEXT_BYTES),
+    content: previewText(MAX_PREVIEW_TEXT_BYTES),
+  }),
+  z.object({
+    kind: z.literal("html"),
+    path: previewPath,
+    content: previewText(MAX_PREVIEW_HTML_BYTES),
   }),
   z.object({
     kind: z.literal("image"),

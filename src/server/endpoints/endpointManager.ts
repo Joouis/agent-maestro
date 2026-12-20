@@ -45,6 +45,7 @@ import {
   InteractionReplyResponseSchema,
   InteractionResolutionSchema,
   InterruptTurnResponseSchema,
+  MAX_PREVIEW_HTML_BYTES,
   PendingInteractionSchema,
   PodiumDirectoriesResponseSchema,
   PodiumNodeInfoSchema,
@@ -3117,7 +3118,8 @@ export class EndpointManager {
       schema: SessionPreviewSchema,
       signal,
       requireAdmin: true,
-      maxBodyBytes: 6 * 1024 * 1024,
+      // Allow JSON escaping of quotes, backslashes and line breaks, plus the path and envelope.
+      maxBodyBytes: 2 * MAX_PREVIEW_HTML_BYTES + 64 * 1024,
     });
     if (!this.matchesVerifiedOwner(endpointId, input.ownerNodeId)) {
       throw new EndpointOperationError(

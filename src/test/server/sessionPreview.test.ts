@@ -4,8 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import {
+  MAX_PREVIEW_HTML_BYTES,
   MAX_PREVIEW_IMAGE_BYTES,
   MAX_PREVIEW_TEXT_BYTES,
+  SessionPreviewSchema,
 } from "../../server/schemas/podium";
 import { readSessionPreview } from "../../server/utils/sessionPreview";
 
@@ -165,6 +167,41 @@ suite("Workspace file previews", () => {
       code: "workspace_forbidden",
     });
   });
+  test("allows complete HTML reports up to 4 MiB without raising other text limits", async () => {
+    const content =
+      '<img src="data:image/png;base64,' +
+      "A".repeat(MAX_PREVIEW_TEXT_BYTES) +
+      '">';
+    for (const name of ["report.html", "report.HTM"]) {
+      await fs.writeFile(path.join(cwd, name), content);
+      const preview = await open(name);
+      assert.strictEqual(preview.kind, "html");
+      assert.strictEqual(preview.content, content);
+      assert.ok(SessionPreviewSchema.safeParse(preview).success);
+      for (const kind of ["markdown", "text"]) {
+        assert.ok(
+          !SessionPreviewSchema.safeParse({ ...preview, kind }).success,
+        );
+      }
+    }
+
+    const file = path.join(cwd, "limit.html");
+    const limit = "é".repeat(MAX_PREVIEW_HTML_BYTES / 2);
+    await fs.writeFile(file, limit);
+    const preview = await open(file);
+    assert.strictEqual(preview.content, limit);
+    assert.ok(SessionPreviewSchema.safeParse(preview).success);
+    await fs.appendFile(file, "x");
+    await assert.rejects(open(file), {
+      code: "preview_unsupported",
+      message: /HTML exceeds 4 MiB/,
+    });
+    assert.ok(
+      !SessionPreviewSchema.safeParse({ ...preview, content: limit + "x" })
+        .success,
+    );
+  });
+
   test("enforces size, encoding and image limits", async () => {
     const put = (name: string, data: Buffer) =>
       fs.writeFile(path.join(cwd, name), data);

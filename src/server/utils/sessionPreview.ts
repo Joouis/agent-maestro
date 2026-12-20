@@ -17,6 +17,7 @@ import {
 } from "../../agents/drivers/pathSafety";
 import { EndpointOperationError } from "../endpoints/endpointManager";
 import {
+  MAX_PREVIEW_HTML_BYTES,
   MAX_PREVIEW_IMAGE_BYTES,
   MAX_PREVIEW_TEXT_BYTES,
   type SessionPreview,
@@ -158,7 +159,12 @@ async function previewFile(
   file: string,
 ): Promise<SessionPreview> {
   const { image, ext } = checkPreviewType(file);
-  const max = image ? MAX_PREVIEW_IMAGE_BYTES : MAX_PREVIEW_TEXT_BYTES;
+  const html = ext === "html" || ext === "htm";
+  const max = image
+    ? MAX_PREVIEW_IMAGE_BYTES
+    : html
+      ? MAX_PREVIEW_HTML_BYTES
+      : MAX_PREVIEW_TEXT_BYTES;
   try {
     const parent = path.dirname(file);
     const identity = await assertSafeDescendantDir(root, parent);
@@ -178,7 +184,11 @@ async function previewFile(
     }
     if (stat.size > max) {
       throw unsupported(
-        image ? "Image exceeds 4 MiB." : "File exceeds 512 KiB.",
+        image
+          ? "Image exceeds 4 MiB."
+          : html
+            ? "HTML exceeds 4 MiB. Reduce embedded images or fonts to preview it."
+            : "File exceeds 512 KiB.",
       );
     }
     const { fh, size } = await openSafeRegularFile(file, max);
@@ -228,7 +238,7 @@ async function previewFile(
       return {
         kind: ["md", "markdown", "mdown"].includes(ext)
           ? "markdown"
-          : ext === "html" || ext === "htm"
+          : html
             ? "html"
             : "text",
         path: file,

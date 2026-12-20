@@ -2230,6 +2230,14 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           ((await there.json()) as { content: string }).content,
           "Peer",
         );
+        // The file fits the HTML limit even though JSON escaping takes it over 6 MiB.
+        const report = "<pre>" + '"'.repeat(3 * 1024 * 1024) + "</pre>";
+        await fs.writeFile(path.join(wsB, "report.html"), report);
+        const html = await preview(remote, "report.html", peer.nodeId);
+        assert.strictEqual(html.status, 200);
+        const page = (await html.json()) as { kind: string; content: string };
+        assert.strictEqual(page.kind, "html");
+        assert.ok(page.content === report);
         await fs.unlink(path.join(wsB, "notes.md"));
         assert.strictEqual(
           (await preview(remote, "notes.md", peer.nodeId)).status,
