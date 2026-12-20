@@ -1652,10 +1652,12 @@ suite("NotificationManager & Podium Notifications API", () => {
     await new Promise((r) => setTimeout(r, 20));
     assert.strictEqual(peakInFlight, 8);
 
-    // Release slots -> handed directly without ever exceeding 8
-    while (resolvers.length > 0) {
+    // Release all 10 pushes (9 burst + 1 manual test) -> handed directly without ever exceeding 8
+    let released = 0;
+    while (released < 10) {
+      await waitFor(() => resolvers.length > 0);
       resolvers.shift()!();
-      await new Promise((r) => setTimeout(r, 5));
+      released++;
     }
     await testPromise;
     assert.strictEqual(peakInFlight, 8);
