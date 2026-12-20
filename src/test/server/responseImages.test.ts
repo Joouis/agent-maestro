@@ -37,6 +37,38 @@ suite("Copilot Responses image budget", () => {
       source.dispose();
     }
   });
+  test("skips inconsistent PNG chunks before decoding", async () => {
+    const image = new PNG({ width: 1024, height: 20 });
+    image.data.fill(255);
+    const valid = PNG.sync.write(image);
+    const duplicate = Buffer.concat([valid.subarray(0, 33), valid.subarray(8)]);
+    const incomplete = valid.subarray(0, valid.length - 1);
+    const originals = [duplicate, incomplete, valid];
+    const parts = originals.map(
+      (data) => new vscode.LanguageModelDataPart(data, "image/png"),
+    );
+    const source = new vscode.CancellationTokenSource();
+    const read = PNG.sync.read;
+    let decoded = false;
+    try {
+      PNG.sync.read = (...args) => {
+        decoded = true;
+        return read(...args);
+      };
+      await shrinkHistoryImages(
+        [vscode.LanguageModelChatMessage.User(parts)],
+        source.token,
+        1,
+      );
+      assert.strictEqual(decoded, false);
+      for (const [index, part] of parts.entries()) {
+        assert.strictEqual(part.data, originals[index]);
+      }
+    } finally {
+      PNG.sync.read = read;
+      source.dispose();
+    }
+  });
   test("keeps malformed PNGs and unsupported formats", async () => {
     const data = Buffer.from("unknown");
     const parts = ["image/png", "image/jpeg", "image/png"].map(

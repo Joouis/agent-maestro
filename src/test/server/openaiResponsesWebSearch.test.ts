@@ -260,6 +260,36 @@ const staleHandleOf = (model: vscode.LanguageModelChat) => {
 };
 
 suite("OpenAI Responses Server Web Search Test Suite", () => {
+  test("preserves 413 guidance for hosted search in JSON and SSE", async () => {
+    for (const stream of [false, true]) {
+      const app = createTestApp({
+        rounds: [{ chunks: [], error: new Error("Request Failed: 413") }],
+        provider: createProvider(async () => []),
+      });
+      const response = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-5.6-test",
+          input: "Check",
+          tools: [webSearchTool()],
+          stream,
+        }),
+      });
+      const body = await response.text();
+      assert.strictEqual(response.status, stream ? 200 : 413);
+      const events = stream ? parseSseData(body) : [];
+      if (stream) {
+        assert.strictEqual(events.at(-1)?.type, "response.failed");
+        assert.ok(!events.some((event) => event.type === "response.completed"));
+      }
+      const error = stream
+        ? events.at(-1)!.response.error
+        : JSON.parse(body).error;
+      assert.strictEqual(error.code, "request_too_large");
+      assert.match(error.message, /compact/i);
+    }
+  });
   test("reports provider reasoning conflicts when the hosted-search route returns client output", async () => {
     for (const stream of [false, true]) {
       const runtime = getThinkingRuntime()!;
