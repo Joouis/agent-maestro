@@ -433,18 +433,18 @@ export function registerAnthropicRoutes(
       );
 
       // 4. Build VS Code Language Model request options
+      // Copilot only applies Claude's reasoning effort when _enableThinking is set.
+      const thinkingType = msgCreateParams.thinking?.type;
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
         justification:
           "Anthropic-compatible /v1/messages endpoint with streaming support using VS Code Language Model API",
-        modelOptions: msgCreateParams,
+        modelOptions:
+          thinkingType && thinkingType !== "disabled"
+            ? { ...msgCreateParams, _enableThinking: true }
+            : msgCreateParams,
         tools: preparedTools.tools,
         toolMode: preparedTools.toolMode,
       };
-      // Forwarded to Copilot, which adds `output_config.effort` to Anthropic
-      // Messages requests only when thinking is enabled. Copilot decides that
-      // itself, and LM API requests do not get thinking today (also tried
-      // `modelOptions._enableThinking`), so this has no effect yet. Keep
-      // forwarding so it works once Copilot enables thinking here.
       const copilotConfiguration = getCopilotModelConfiguration({
         reasoningEffort: output_config?.effort,
       });
