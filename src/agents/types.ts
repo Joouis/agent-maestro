@@ -1,0 +1,665 @@
+export const AGENT_IDS = ["codex", "claude", "copilot", "antigravity"] as const;
+export type AgentId = (typeof AGENT_IDS)[number];
+
+export const MAX_SESSION_TITLE_LENGTH = 140;
+
+export function normalizeSessionTitle(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+export interface AgentCapabilities {
+  discoverSessions: boolean;
+  liveTail: boolean;
+  sendMessage: boolean;
+  replyToExternalSession?: boolean;
+  steerTurn: boolean;
+  approveInteraction: boolean;
+  interruptTurn: boolean;
+  forkSession: boolean;
+  renameSession: boolean;
+  configureSession: boolean;
+  createSession: boolean;
+}
+
+export interface SessionConfigOption {
+  value: string;
+  label: string;
+  description?: string;
+  /** Marks elevated-risk permission modes (e.g. bypassPermissions, Allow All, Full Access). */
+  dangerous?: boolean;
+  /** Supported effort values when this option represents a model. */
+  supportedEfforts?: string[];
+  /** Default effort value advertised for this model (if any). */
+  defaultEffort?: string;
+}
+
+export interface SessionConfig {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
+export interface SessionConfigOptions {
+  models: SessionConfigOption[];
+  efforts: SessionConfigOption[];
+  permissionModes: SessionConfigOption[];
+  /**
+   * Optional per-agent current values discovered during catalog/runtime probing
+   * (used to pre-populate selectors when disk metadata omits a field).
+   */
+  current?: SessionConfig;
+  /**
+   * Whether the driver can change each dimension right now.
+   */
+  editable: {
+    model: boolean;
+    effort: boolean;
+    permissionMode: boolean;
+  };
+}
+
+export interface UpdateSessionConfigInput {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
+export interface AgentInfo {
+  id: AgentId;
+  displayName: string;
+  installed: boolean;
+  cliAvailable?: boolean;
+  connector?: { status: "absent" | "installed" | "repair"; connected: number };
+  cliVersion?: string;
+  storagePath?: string;
+  storageReadable: boolean;
+  sessionCount: number;
+  /** True when `sessionCount` hit the driver's probe scan cap (display as `N+`). */
+  sessionCountCapped?: boolean;
+  capabilities: AgentCapabilities;
+  warnings: string[];
+}
+
+export type SessionControlMode = "discovered" | "attached" | "managed";
+
+export type SessionStatus =
+  "idle" | "running" | "waiting_approval" | "waiting_question" | "error";
+
+export type SessionLockState = "available" | "busy";
+
+export type InteractionKind =
+  "command_approval" | "file_change_approval" | "user_input";
+
+export type ApprovalAction = "accept" | "accept_session" | "decline" | "cancel";
+
+export interface InteractionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface InteractionQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: InteractionOption[];
+  multiSelect?: boolean;
+  allowCustomAnswer?: boolean;
+  isSecret?: boolean;
+}
+
+export interface PendingInteraction {
+  /** Globally unique across child processes/threads (e.g. `${nativeId}:${connSeq}:${rpcId}`). */
+  requestId: string;
+  sessionId: string;
+  turnId?: string;
+  ts: string;
+  kind: InteractionKind;
+  title: string;
+  detail?: string;
+  command?: string;
+  cwd?: string;
+  reason?: string;
+  /** Human-readable summary of the session-scoped rule applied when `accept_session` is chosen. */
+  sessionScopeSummary?: string;
+  /** Full list of human-readable session-scoped permission updates applied by `accept_session`. */
+  sessionScopeRules?: string[];
+  actions?: ApprovalAction[];
+  questions?: InteractionQuestion[];
+}
+
+export type ClaudeHookState =
+  | "not_installed"
+  | "installed"
+  | "port_mismatch"
+  | "secret_mismatch"
+  | "secret_locked"
+  | "invalid_settings"
+  | "unsupported";
+
+export interface ClaudeHookStatus {
+  installed: boolean;
+  state: ClaudeHookState;
+  settingsPath: string;
+  configuredUrl?: string;
+  expectedUrl: string;
+  warning?: string;
+}
+
+export interface PodiumSettings {
+  serverInstanceId: string;
+  version: number;
+  awayMode: boolean;
+  awayModeEffective: boolean;
+  activeClients: number;
+  pushResponderActive?: boolean;
+  claudeHook: ClaudeHookStatus;
+}
+
+export type InteractionOutcome =
+  | "accepted"
+  | "declined"
+  | "cancelled"
+  | "answered"
+  | "resolved_elsewhere"
+  | "expired";
+
+export interface InteractionResolution {
+  requestId: string;
+  sessionId: string;
+  outcome: InteractionOutcome;
+}
+
+export type SendMessageMode = "auto" | "start" | "steer" | "externalReply";
+
+export interface SendMessageInput {
+  text: string;
+  /** Default "auto": steer if a turn is currently running, otherwise start a new turn. */
+  mode?: SendMessageMode;
+  expectedTurnId?: string;
+  externalReplyToken?: string;
+  clientRequestId?: string;
+}
+
+export interface ReplyLookup {
+  clientRequestId: string;
+  text: string;
+}
+
+export type ReplyStatus =
+  | "pending"
+  | "submitted"
+  | "queued"
+  | "delivered"
+  | "edited"
+  | "rejected"
+  | "unknown";
+
+export interface SendMessageResult {
+  action: "started" | "steered" | "submitted";
+  receiptId?: string;
+  turnId?: string;
+}
+
+export interface AuthorizedCwdIdentity {
+  canonicalPath: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+export interface CreateSessionInput {
+  agentId: AgentId;
+  /** Canonical absolute path to an existing local directory (validated before driver call). */
+  cwd: string;
+  /** Optional OS filesystem identity captured at authorization time for spawn-time re-verification. */
+  cwdIdentity?: AuthorizedCwdIdentity;
+  /** Initial user prompt text (non-empty after trim). */
+  text: string;
+  /** Optional initial configuration overrides applied before turn 1 starts. */
+  config?: SessionConfig;
+  /** Optional client-generated token for idempotent retry deduplication. */
+  clientRequestId?: string;
+}
+
+export interface CreateSessionResult {
+  session: UnifiedSession;
+  turnId?: string;
+}
+
+export interface ForkSessionInput {
+  /** Optional custom title for the forked session (normalized via `normalizeSessionTitle`). */
+  title?: string;
+  /** Optional client-generated token matching `CLIENT_REQUEST_ID_PATTERN` for idempotent retry deduplication. */
+  clientRequestId?: string;
+}
+
+export interface ForkSessionResult {
+  session: UnifiedSession;
+  /** Canonical session ID of the source session (`${agentId}:${nativeId}`). */
+  forkedFrom: string;
+}
+
+export interface DriverForkSessionInput {
+  /** Normalized optional title (if omitted, driver derives `<sourceTitle> (fork)`). */
+  title?: string;
+  /** Verified canonical local working directory path from route authorization. */
+  canonicalCwd: string;
+  /** Required OS filesystem identity captured at authorization time for spawn-time re-verification. */
+  cwdIdentity: AuthorizedCwdIdentity;
+}
+
+export type InteractionReply =
+  | { kind: "approval"; decision: ApprovalAction }
+  | { kind: "user_input"; answers: Record<string, string[]> }
+  | { kind: "cancel" };
+
+export type AgentControlErrorCode =
+  | "session_not_found"
+  | "unsupported"
+  | "invalid_cwd"
+  | "workspace_forbidden"
+  | "idempotency_conflict"
+  | "session_busy"
+  | "delivery_unconfirmed"
+  | "turn_in_progress"
+  | "interaction_not_found"
+  | "turn_not_running"
+  | "runtime_unavailable";
+
+export interface AgentControlErrorOptions {
+  /**
+   * True when a post-dispatch RPC timeout or unexpected transport close leaves
+   * turn-1 execution state uncertain (used by SessionHub idempotency tracking
+   * to return 409 idempotency_conflict instead of blindly re-running turn 1).
+   */
+  uncertainDispatch?: boolean;
+  /** Known session ID (`${agentId}:${nativeId}`) when an uncertain error occurred post-init. */
+  sessionId?: string;
+}
+
+export class AgentControlError extends Error {
+  readonly code: AgentControlErrorCode;
+  readonly uncertainDispatch?: boolean;
+  readonly sessionId?: string;
+
+  constructor(
+    code: AgentControlErrorCode,
+    message: string,
+    options?: AgentControlErrorOptions,
+  ) {
+    super(message);
+    this.name = "AgentControlError";
+    this.code = code;
+    this.uncertainDispatch = options?.uncertainDispatch;
+    this.sessionId = options?.sessionId;
+  }
+}
+
+export interface UnifiedSession {
+  /** Globally unique within AM: `${agentId}:${nativeId}` */
+  id: string;
+  agentId: AgentId;
+  nativeId: string;
+  title: string;
+  cwd: string;
+  source: string;
+  controlMode: SessionControlMode;
+  status: SessionStatus;
+  capabilities: AgentCapabilities;
+  config?: SessionConfig;
+  activeTurnId?: string;
+  /** Opaque marker for comparing the owner and turn across offer renewals. */
+  externalReplyContext?: string;
+  externalReplyToken?: string;
+  /** Selected detail only. Retry the external check without attempting a managed resume. */
+  externalReplyBlockedReason?: string;
+  lockState?: SessionLockState;
+  lockReason?: string;
+  /** Most recent terminal runtime error (e.g. turn-1 prompt rejection or session_id mismatch), cleared on next turn start. */
+  lastError?: string;
+  /** Canonical session ID (`${agentId}:${nativeId}`) this session was forked from, when applicable. */
+  forkedFrom?: string;
+  pendingInteractions?: PendingInteraction[];
+  /** Native prompt visible in a transcript. Never a control request ID. */
+  observedRequestId?: string;
+  /** Concurrent approval prompts beyond the first, for alert deduplication only. */
+  additionalApprovalIds?: string[];
+  /** Owning endpoint identifier ("local" or remote endpoint ID). */
+  endpointId?: string;
+  /** Human-readable owning endpoint label (set for remote federated sessions). */
+  endpointName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ToolKind =
+  | "command"
+  | "file_read"
+  | "file_edit"
+  | "search"
+  | "web"
+  | "mcp"
+  | "subagent"
+  | "other";
+
+export type AssistantMessagePhase = "commentary" | "final";
+
+export type UnifiedEvent =
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "user_message";
+      clientId?: string;
+      id: string;
+      text: string;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "assistant_text";
+      id: string;
+      text: string;
+      phase?: AssistantMessagePhase;
+      delta?: boolean;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "assistant_thinking";
+      id: string;
+      text: string;
+      delta?: boolean;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "tool_call";
+      callId: string;
+      name: string;
+      kind: ToolKind;
+      summary?: string;
+      input?: unknown;
+      meta?: Record<string, unknown>;
+      status: "running" | "done" | "error";
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "tool_result";
+      callId: string;
+      output: string;
+      questionAnswers?: Record<string, string>;
+      approval?: {
+        decision: "accepted" | "declined" | "cancelled";
+        byPolicy?: boolean;
+      };
+      isError?: boolean;
+      exitCode?: number;
+    }
+  | {
+      seq: number;
+      ts: string;
+      turnId?: string;
+      type: "turn_status";
+      status: SessionStatus;
+      error?: string;
+    };
+
+export interface SessionDelta {
+  type: "session_upsert" | "session_removed";
+  session?: UnifiedSession;
+  sessionId: string;
+  /** Optional human-readable reason when a fileless session is removed after a terminal failure. */
+  reason?: string;
+}
+
+export type SessionStreamEvent =
+  | { kind: "event"; event: UnifiedEvent }
+  | { kind: "reset" }
+  | { kind: "interaction_request"; interaction: PendingInteraction }
+  | { kind: "interaction_resolved"; resolution: InteractionResolution };
+
+export function makeSessionId(agentId: AgentId, nativeId: string): string {
+  return `${agentId}:${nativeId}`;
+}
+
+export function parseSessionId(
+  sessionId: string,
+): { agentId: AgentId; nativeId: string } | undefined {
+  const sep = sessionId.indexOf(":");
+  if (sep <= 0 || sep === sessionId.length - 1) {
+    return undefined;
+  }
+  const agentId = sessionId.slice(0, sep);
+  const nativeId = sessionId.slice(sep + 1);
+  if (!(AGENT_IDS as readonly string[]).includes(agentId)) {
+    return undefined;
+  }
+  return { agentId: agentId as AgentId, nativeId };
+}
+
+export const ENDPOINT_ID_PATTERN = /^[a-z0-9]{8,16}$/;
+
+export function isValidEndpointId(id: string): boolean {
+  return ENDPOINT_ID_PATTERN.test(id);
+}
+
+export function makeFederatedSessionId(
+  endpointId: string,
+  remoteSessionId: string,
+): string {
+  return `ep:${endpointId}:${remoteSessionId}`;
+}
+
+export type ParsedFederatedSessionId =
+  | { scope: "local"; localSessionId: string }
+  | { scope: "remote"; endpointId: string; remoteSessionId: string };
+
+/**
+ * Parses either a local session ID (`<agentId>:<nativeId>`) or a 1-hop remote
+ * federated session ID (`ep:<endpointId>:<remoteSessionId>`). Rejects nested
+ * `ep:` IDs and malformed endpoint/session identifiers.
+ */
+export function parseFederatedSessionId(
+  raw: string,
+): ParsedFederatedSessionId | null {
+  if (!raw) {
+    return null;
+  }
+  if (!raw.startsWith("ep:")) {
+    return { scope: "local", localSessionId: raw };
+  }
+  const secondColon = raw.indexOf(":", 3);
+  if (secondColon === -1) {
+    return null;
+  }
+  const endpointId = raw.slice(3, secondColon);
+  const remoteSessionId = raw.slice(secondColon + 1);
+  if (
+    !ENDPOINT_ID_PATTERN.test(endpointId) ||
+    remoteSessionId.length === 0 ||
+    remoteSessionId.startsWith("ep:") ||
+    parseSessionId(remoteSessionId) === undefined
+  ) {
+    return null;
+  }
+  return { scope: "remote", endpointId, remoteSessionId };
+}
+
+export interface PodiumNodeInfo {
+  nodeId: string;
+  hostname: string;
+  version: string;
+  platform: NodeJS.Platform;
+  pathSeparator: "/" | "\\";
+  protocolVersion: 1;
+  authRequired: boolean;
+}
+
+export type EndpointStatus =
+  | "connecting"
+  | "connected"
+  | "unreachable"
+  | "auth_error"
+  | "secret_locked"
+  | "node_mismatch"
+  | "auth_required_unconfirmed"
+  | "disabled"
+  | "federation_unavailable";
+
+export interface StoredEndpointRecord {
+  privateTunnelId?: string;
+  id: string;
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+  hasApiKey: boolean;
+  secretRef?: string;
+  allowUnauthenticatedRemote?: boolean;
+  allowUnauthenticatedBaseUrl?: string;
+  nodeId?: string;
+  hostname?: string;
+  version?: string;
+  platform?: string;
+  pathSeparator?: "/" | "\\";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EndpointPublicView {
+  privateTunnel?: boolean;
+  id: string;
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+  hasApiKey: boolean;
+  status: EndpointStatus;
+  lastError?: string;
+  lastErrorCode?: string;
+  latencyMs?: number;
+  nodeId?: string;
+  hostname?: string;
+  version?: string;
+  platform?: string;
+  pathSeparator?: "/" | "\\";
+  replacedEndpointId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EndpointStatusEvent {
+  privateTunnel?: boolean;
+  endpointId: string;
+  status: EndpointStatus;
+  latencyMs?: number;
+  lastError?: string;
+  lastErrorCode?: string;
+  node?: Partial<PodiumNodeInfo>;
+}
+
+export interface EndpointSessionsSyncEvent {
+  endpointId: string;
+  generation: number;
+  sessions: UnifiedSession[];
+  /**
+   * Internal-only flag distinguishing a cached bootstrap replay emitted synchronously
+   * by `subscribeFederatedEvents` from a fresh live peer snapshot sync.
+   * Stripped before serializing browser SSE frames.
+   */
+  isCachedReplay?: boolean;
+  /**
+   * Internal-only flag indicating the upstream SSE connection is already live and synced
+   * (so no fresh snapshot will arrive immediately after a cached bootstrap replay).
+   * Stripped before serializing browser SSE frames.
+   */
+  upstreamActive?: boolean;
+  /**
+   * Keys (`${sessionId}:${requestId}`) received while the peer snapshot was in flight.
+   * Both notification paths use them to distinguish live requests from history.
+   */
+  liveRequestKeys?: string[];
+  /**
+   * Internal-only terminal failure `session_removed` events (with `reason`) folded
+   * from `syncBuffer` during snapshot sync so NotificationManager never loses them.
+   * Stripped before serializing browser SSE frames.
+   */
+  bufferedRemovedErrors?: Array<{ sessionId: string; reason: string }>;
+}
+
+export interface EndpointRemovedEvent {
+  endpointId: string;
+}
+
+export interface EndpointsListResponse {
+  local: PodiumNodeInfo;
+  endpoints: EndpointPublicView[];
+  federationAllowed: boolean;
+  federationReason?: "admin_key_required";
+}
+
+export type EndpointTestResult =
+  | {
+      ok: true;
+      node: PodiumNodeInfo;
+      latencyMs: number;
+      unauthenticatedRemoteWarning?: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      latencyMs?: number;
+    };
+
+export interface NotificationPreferences {
+  approval: boolean;
+  error: boolean;
+  turnComplete: boolean;
+  muted: boolean;
+}
+
+export interface PushSubscriptionPublicView {
+  id: string;
+  label: string;
+  endpointHost: string;
+  registeredOrigin?: string;
+  preferences: NotificationPreferences;
+  reauthRequired: boolean;
+  /** True when the server still considers this device eligible for active background push delivery (within 30-day freshness, unmuted, auth-matched, <5 failures). */
+  watcherEligible?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastAcceptedAt?: string;
+  lastErrorAt?: string;
+  lastErrorCode?: string;
+  consecutiveFailures: number;
+}
+
+export interface NotificationsConfigResponse {
+  notificationsAllowed: boolean;
+  notificationsReason?: "admin_key_required";
+  vapidPublicKey: string | null;
+  vapidReady: boolean;
+  secretLocked?: boolean;
+  secretCorrupt?: boolean;
+  authRequired: boolean;
+  subscriptions: PushSubscriptionPublicView[];
+}
+
+export type PushTestResult =
+  | {
+      ok: true;
+      status: number;
+      latencyMs: number;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      removed?: boolean;
+    };

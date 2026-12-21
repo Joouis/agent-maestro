@@ -1,0 +1,1849 @@
+import {
+  Activity,
+  AlertCircle,
+  AlertTriangle,
+  ArrowUp,
+  Bell,
+  BellOff,
+  Check,
+  ChevronRight,
+  Ellipsis,
+  Filter,
+  FolderClosed,
+  History,
+  ListChecks,
+  Loader2,
+  LogOut,
+  MessageCircleQuestion,
+  Pencil,
+  Pin,
+  PinOff,
+  RefreshCw,
+  Search,
+  Server,
+  Settings2,
+  ShieldCheck,
+  SquarePen,
+  Terminal,
+  X,
+} from "lucide-react";
+import {
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+
+import {
+  AGENT_DISPLAY,
+  AGENT_ORDER,
+  formatAgentSourceBadge,
+  hasDoctorWarnings,
+  isProgrammaticSource,
+} from "../agentMeta";
+import { THEME_META, type ThemePreference } from "../theme";
+import {
+  type AgentId,
+  type AgentInfo,
+  type ConnectionState,
+  type EndpointPublicView,
+  MAX_SESSION_TITLE_LENGTH,
+  type PodiumSettings,
+  type UnifiedSession,
+  getSessionEndpointId,
+  isRemoteSession,
+  normalizeSessionTitle,
+} from "../types";
+import type { NotificationBellStatus } from "../utils/notifications";
+import { BrandIcon } from "./BrandIcon";
+import {
+  type PendingTarget,
+  type SessionGroup,
+  type SessionView,
+  activityGroups,
+  pendingTargets,
+  projectGroups,
+  useProjectRoots,
+  useUnreadResults,
+  waiting,
+} from "./sessionViews";
+import { useNarrowLayout } from "./useNarrowLayout";
+import { type SessionPins, sidebarEligible } from "./useSessionPins";
+
+interface SessionSidebarProps {
+  draftIds?: ReadonlySet<string>;
+  pins?: SessionPins;
+  streamObserver?: React.MutableRefObject<
+    ((row: UnifiedSession) => void) | null
+  >;
+  retired?: (id: string) => boolean;
+  onPendingChange?: (targets: PendingTarget[]) => void;
+  onNextPending?: () => void;
+
+  sessions: UnifiedSession[];
+  agents: AgentInfo[];
+  endpoints?: EndpointPublicView[];
+  selectedEndpointFilter?: string;
+  onSelectEndpointFilter?: (endpointId: string) => void;
+  selectedSessionId: string | null;
+  isCreatingChat?: boolean;
+  selectedAgent?: AgentId | "all";
+  onSelectAgentFilter?: (agent: AgentId | "all") => void;
+  onStartNewChat?: () => void;
+  connectionState: ConnectionState;
+  loading: boolean;
+  canLogout: boolean;
+  podiumSettings: PodiumSettings | null;
+  awayToggling: boolean;
+  theme: ThemePreference;
+  onSelectSession: (sessionId: string) => void;
+  onRenameSession?: (
+    sessionId: string,
+    title: string,
+  ) => Promise<UnifiedSession>;
+  onRefresh: () => void;
+  onLogout: () => void;
+  onToggleAwayMode: (awayMode: boolean) => Promise<void>;
+  onOpenRemoteApprovalModal: () => void;
+  onOpenDoctorModal: () => void;
+  updateAvailable?: boolean;
+  onOpenEndpointsModal?: () => void;
+  onOpenNotificationsModal?: () => void;
+  notificationBellStatus?: NotificationBellStatus;
+  onCycleTheme: () => void;
+}
+
+function formatRelativeTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) {
+    return "";
+  }
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) {
+    return "just now";
+  }
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) {
+    return `${diffMin}m ago`;
+  }
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) {
+    return `${diffHr}h ago`;
+  }
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) {
+    return `${diffDay}d ago`;
+  }
+  return new Date(ts).toLocaleDateString();
+}
+
+function shortWorkspace(cwd: string): string {
+  if (!cwd) {
+    return "";
+  }
+  const cleaned = cwd.replace(/[/\\]+$/, "");
+  const parts = cleaned.split(/[/\\]/);
+  return parts.length >= 2
+    ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+    : cleaned;
+}
+
+const PULL_THRESHOLD = 72;
+
+function SessionList({
+  children,
+  loading,
+  onRefresh,
+}: {
+  children: ReactNode;
+  loading: boolean;
+  onRefresh: () => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const [pull, setPull] = useState<number | "released">(0);
+  const refresh = useEffectEvent(onRefresh);
+  useEffect(() => {
+    const el = list.current!;
+    if (loading) return;
+    setPull(0);
+    let start: Touch | undefined;
+    let distance = 0;
+    const cancel = () => {
+      el.removeEventListener("touchmove", move);
+      start = undefined;
+      distance = 0;
+      setPull(0);
+    };
+    const move = (event: TouchEvent) => {
+      if (
+        !start ||
+        !event.cancelable ||
+        event.touches.length !== 1 ||
+        el.scrollTop > 0
+      )
+        return cancel();
+      const touch = event.touches[0];
+      const dy = touch.clientY - start.clientY;
+      const dx = Math.abs(touch.clientX - start.clientX);
+      if (!distance && Math.max(Math.abs(dy), dx) < 6) return;
+      if (dy <= dx) return cancel();
+      event.preventDefault();
+      distance = dy;
+      setPull(dy);
+    };
+    const begin = (event: TouchEvent) => {
+      if (
+        event.touches.length !== 1 ||
+        el.scrollTop > 0 ||
+        !window.matchMedia("(width < 48rem)").matches ||
+        (event.target instanceof Element &&
+          event.target.closest("input,textarea,select,[contenteditable]"))
+      )
+        return cancel();
+      start = event.touches[0];
+      // Only intercept a potential pull at the top. Ordinary list scrolling stays native.
+      el.addEventListener("touchmove", move, { passive: false });
+    };
+    const end = (event: TouchEvent) => {
+      const release = event.changedTouches[0];
+      const trigger =
+        start &&
+        release &&
+        distance >= PULL_THRESHOLD &&
+        release.clientY - start.clientY >= PULL_THRESHOLD &&
+        el.scrollTop <= 0;
+      cancel();
+      if (trigger) {
+        setPull("released");
+        refresh();
+      }
+    };
+    el.addEventListener("touchstart", begin, { passive: true });
+    el.addEventListener("touchend", end);
+    el.addEventListener("touchcancel", cancel);
+    return () => {
+      el.removeEventListener("touchmove", move);
+      el.removeEventListener("touchstart", begin);
+      el.removeEventListener("touchend", end);
+      el.removeEventListener("touchcancel", cancel);
+    };
+  }, [loading]);
+
+  const refreshing = loading && pull === "released";
+  const distance = !loading && typeof pull === "number" ? pull : 0;
+  const armed = distance >= PULL_THRESHOLD;
+  // Follow the finger at first, then taper off without a hard stop at the threshold.
+  const offset = refreshing ? 36 : 112 * (1 - Math.exp(-distance / 140));
+  const settle = distance
+    ? ""
+    : "motion-safe:transition-transform motion-safe:duration-300 motion-safe:ease-out";
+  return (
+    <div className="relative min-h-0 flex-1 overflow-hidden">
+      <div
+        ref={list}
+        role="region"
+        aria-label="Session list"
+        className={`h-full overflow-x-hidden overflow-y-auto p-2 max-md:overscroll-y-none ${settle}`}
+        style={{ transform: `translateY(${offset}px)` }}
+      >
+        {children}
+      </div>
+      <div
+        role="status"
+        className={`pointer-events-none absolute inset-x-0 top-0 flex -translate-y-1/2 justify-center gap-1.5 md:hidden ${settle}`}
+        style={{ transform: `translateY(${offset / 2}px)` }}
+      >
+        <span className="sr-only">
+          {refreshing
+            ? "Refreshing sessions"
+            : armed
+              ? "Release to refresh"
+              : distance
+                ? "Pull to refresh"
+                : ""}
+        </span>
+        {[0, 1, 2].map((i) => (
+          <span
+            key={i}
+            aria-hidden="true"
+            className={`size-1.5 rounded-full transition-colors ${armed || refreshing ? "bg-indigo-500 dark:bg-indigo-400" : "bg-slate-400 dark:bg-slate-500"} ${refreshing ? "motion-safe:animate-pulse" : ""}`}
+            style={{
+              opacity: refreshing ? 1 : Math.min(1, distance / PULL_THRESHOLD),
+              animationDuration: "800ms",
+              animationDelay: `${i * 120}ms`,
+            }}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function SessionSidebar({
+  sessions: allSessions,
+  draftIds,
+  pins,
+  retired,
+  streamObserver,
+  onNextPending,
+  onPendingChange,
+  agents,
+  endpoints = [],
+  selectedEndpointFilter: controlledEndpointFilter,
+  onSelectEndpointFilter,
+  selectedSessionId,
+  isCreatingChat = false,
+  selectedAgent: controlledSelectedAgent,
+  onSelectAgentFilter,
+  onStartNewChat,
+  connectionState,
+  loading,
+  canLogout,
+  podiumSettings,
+  awayToggling,
+  theme,
+  onSelectSession,
+  onRenameSession,
+  onRefresh,
+  onLogout,
+  onToggleAwayMode,
+  onOpenRemoteApprovalModal,
+  onOpenDoctorModal,
+  updateAvailable = false,
+  onOpenEndpointsModal,
+  onOpenNotificationsModal,
+  notificationBellStatus = "off",
+  onCycleTheme,
+}: SessionSidebarProps) {
+  const sessions = useMemo(() => {
+    // Older peers can repeat IDs. Keep the first (newest) row per full ID
+    // before changing filters so React never reconciles duplicate keys.
+    const seen = new Set<string>();
+    return allSessions.filter((session) => {
+      // A direct link can load a transcript outside the discovery list.
+      if (!sidebarEligible(session)) return false;
+      if (seen.has(session.id)) return false;
+      seen.add(session.id);
+      return true;
+    });
+  }, [allSessions]);
+  const [view, setView] = useState<SessionView>("activity");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const narrow = useNarrowLayout();
+  const canStartChat = agents.some((agent) => agent.capabilities.createSession);
+  const userMenu = useRef<HTMLDialogElement>(null);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  useEffect(() => {
+    if (searchOpen) searchRef.current?.focus();
+  }, [searchOpen]);
+  const [collapsed, setCollapsed] = useState(new Set<string>());
+  const [refresh, setRefresh] = useState(0);
+  const refreshSessions = () => {
+    setRefresh((v) => v + 1);
+    onRefresh();
+  };
+  const [query, setQuery] = useState("");
+  const [showProgrammatic, setShowProgrammatic] = useState(false);
+  const hasProgrammatic =
+    sessions.some((s) => isProgrammaticSource(s.source)) ||
+    pins?.recent.some((s) => isProgrammaticSource(s.source));
+  const [uncontrolledSelectedAgent, setUncontrolledSelectedAgent] = useState<
+    AgentId | "all"
+  >("all");
+  const [uncontrolledEndpointFilter, setUncontrolledEndpointFilter] =
+    useState<string>("all");
+  const selectedAgent = controlledSelectedAgent ?? uncontrolledSelectedAgent;
+  const setSelectedAgent = (next: AgentId | "all") => {
+    if (onSelectAgentFilter) {
+      onSelectAgentFilter(next);
+    } else {
+      setUncontrolledSelectedAgent(next);
+    }
+  };
+  const selectedEndpointFilter =
+    controlledEndpointFilter ?? uncontrolledEndpointFilter;
+  const setSelectedEndpointFilter = (next: string) => {
+    if (onSelectEndpointFilter) {
+      onSelectEndpointFilter(next);
+    } else {
+      setUncontrolledEndpointFilter(next);
+    }
+  };
+  const [awayError, setAwayError] = useState<string | null>(null);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameSaving, setRenameSaving] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const awaySettingsEpochRef = useRef(0);
+  const renameEpochRef = useRef(0);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const restoreFocusSessionIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const themeMeta = THEME_META[theme];
+  const ThemeIcon = themeMeta.Icon;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!editingSessionId) {
+      const restoreId = restoreFocusSessionIdRef.current;
+      if (restoreId) {
+        restoreFocusSessionIdRef.current = null;
+        const escaped =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(restoreId)
+            : restoreId.replace(/["\\]/g, "\\$&");
+        const trigger = document.querySelector<HTMLElement>(
+          `[data-rename-trigger="${escaped}"]`,
+        );
+        // A narrower layout can hide the pencil while the title is being edited.
+        trigger?.focus();
+        if (!trigger || document.activeElement !== trigger) {
+          document
+            .querySelector<HTMLElement>(`[data-session-row="${escaped}"]`)
+            ?.focus();
+        }
+      }
+      return;
+    }
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [editingSessionId]);
+
+  // Clear stale Away Mode errors once settings update via modal, composer, or SSE.
+  useEffect(() => {
+    awaySettingsEpochRef.current += 1;
+    setAwayError(null);
+  }, [podiumSettings?.awayMode, podiumSettings?.claudeHook.state]);
+
+  const presentAgents = useMemo(() => {
+    const present = new Set<AgentId>();
+    for (const s of sessions) {
+      present.add(s.agentId);
+    }
+    return AGENT_ORDER.filter((id) => present.has(id));
+  }, [sessions]);
+
+  useEffect(() => {
+    if (selectedAgent !== "all" && !presentAgents.includes(selectedAgent)) {
+      if (onSelectAgentFilter) {
+        onSelectAgentFilter("all");
+      } else {
+        setUncontrolledSelectedAgent("all");
+      }
+    }
+  }, [presentAgents, selectedAgent, onSelectAgentFilter]);
+
+  // Inspect LOCAL agents & LOCAL sessions only so remote Claude sessions never
+  // surface local-only Away Mode / Claude Hook header controls.
+  const claudeInstalled = useMemo(() => {
+    const claudeAgent = agents.find((a) => a.id === "claude");
+    return Boolean(
+      claudeAgent?.installed ||
+      claudeAgent?.storageReadable ||
+      sessions.some((s) => !isRemoteSession(s) && s.agentId === "claude"),
+    );
+  }, [agents, sessions]);
+
+  const enabledEndpoints = useMemo(
+    () => endpoints.filter((ep) => ep.enabled),
+    [endpoints],
+  );
+  const degradedEndpoints = useMemo(
+    () =>
+      enabledEndpoints.filter(
+        (ep) => ep.status !== "connected" && ep.status !== "connecting",
+      ),
+    [enabledEndpoints],
+  );
+  const liveUpdatesPaused =
+    degradedEndpoints.length === 1 &&
+    degradedEndpoints[0].lastErrorCode === "stream_dropped";
+  const hasRemoteEndpoints = endpoints.length > 0;
+
+  useEffect(() => {
+    if (
+      selectedEndpointFilter !== "all" &&
+      selectedEndpointFilter !== "local" &&
+      !enabledEndpoints.some((ep) => ep.id === selectedEndpointFilter)
+    ) {
+      if (onSelectEndpointFilter) {
+        onSelectEndpointFilter("all");
+      } else {
+        setUncontrolledEndpointFilter("all");
+      }
+    }
+  }, [enabledEndpoints, selectedEndpointFilter, onSelectEndpointFilter]);
+
+  const matches = useMemo(() => {
+    const trimmed = query.trim().toLowerCase();
+    return (s: UnifiedSession) => {
+      if (!showProgrammatic && isProgrammaticSource(s.source)) return false;
+      if (selectedAgent !== "all" && s.agentId !== selectedAgent) {
+        return false;
+      }
+      if (selectedEndpointFilter !== "all") {
+        const epId = getSessionEndpointId(s);
+        if (epId !== selectedEndpointFilter) {
+          return false;
+        }
+      }
+      if (!trimmed) {
+        return true;
+      }
+      const meta = AGENT_DISPLAY[s.agentId];
+      return (
+        s.title.toLowerCase().includes(trimmed) ||
+        s.cwd.toLowerCase().includes(trimmed) ||
+        s.source.toLowerCase().includes(trimmed) ||
+        formatAgentSourceBadge(s.agentId, s.source)
+          .toLowerCase()
+          .includes(trimmed) ||
+        s.agentId.toLowerCase().includes(trimmed) ||
+        (s.endpointName?.toLowerCase().includes(trimmed) ?? false) ||
+        meta.label.toLowerCase().includes(trimmed) ||
+        meta.searchAliases.some((alias) => alias.includes(trimmed))
+      );
+    };
+  }, [query, selectedAgent, selectedEndpointFilter, showProgrammatic]);
+  const matched = useMemo(() => sessions.filter(matches), [sessions, matches]);
+
+  const unread = useUnreadResults(
+    sessions,
+    isCreatingChat ? null : selectedSessionId,
+    retired,
+    streamObserver,
+  );
+  const projects = useProjectRoots(
+    view === "projects",
+    sessions,
+    endpoints,
+    refresh,
+  );
+  const hasFilters =
+    presentAgents.length >= 2 ||
+    enabledEndpoints.length > 0 ||
+    hasProgrammatic ||
+    showProgrammatic;
+  const targets = useMemo(() => pendingTargets(matched), [matched]);
+  useEffect(() => onPendingChange?.(targets), [targets, onPendingChange]);
+  const activity = useMemo(
+    () => activityGroups(matched, unread),
+    [matched, unread],
+  );
+  const pinned = pins?.byId;
+  const recent = pins?.recent.filter(matches) ?? [];
+  const groups = useMemo<SessionGroup[]>(() => {
+    const priority = view === "activity" ? activity : [];
+    const shown = new Set(
+      priority.flatMap((group) => group.rows.map((s) => s.id)),
+    );
+    const remaining = shown.size
+      ? matched.filter((s) => !shown.has(s.id))
+      : matched;
+    const result = [...priority];
+    if (pinned?.size) {
+      const byId = new Map(remaining.map((s) => [s.id, s]));
+      const rows = Array.from(pinned.keys()).flatMap(
+        (id) => byId.get(id) ?? [],
+      );
+      if (rows.length) result.push({ key: "pinned", label: "Pinned", rows });
+    }
+    const rest = pinned?.size
+      ? remaining.filter((s) => !pinned.has(s.id))
+      : remaining;
+    if (view === "projects") result.push(...projectGroups(rest, projects));
+    else if (rest.length)
+      result.push({
+        key: "all",
+        label: result.length ? "Recently updated" : "",
+        rows: rest,
+      });
+    return result;
+  }, [view, matched, projects, activity, pinned]);
+  const filtered = useMemo(() => groups.flatMap((g) => g.rows), [groups]);
+  const toggleGroup = (key: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
+  useEffect(() => {
+    if (!editingSessionId) {
+      return;
+    }
+    const visibleTarget = filtered.find((s) => s.id === editingSessionId);
+    // Keep the inline editor mounted while a rename submission is in flight or
+    // displaying an explicit submit error (e.g. when a 409 session_busy SSE/refresh
+    // flips `renameSession` to false before or after the rejection arrives).
+    if (
+      !visibleTarget ||
+      (!visibleTarget.capabilities.renameSession &&
+        !renameSaving &&
+        !renameError)
+    ) {
+      renameEpochRef.current += 1;
+      setEditingSessionId(null);
+      setRenameSaving(false);
+      setRenameError(null);
+    }
+  }, [filtered, editingSessionId, renameSaving, renameError]);
+
+  const warnings = useMemo(
+    () => agents.filter((a) => a.installed).flatMap((a) => a.warnings),
+    [agents],
+  );
+  const doctorHasWarnings = useMemo(
+    () => hasDoctorWarnings(agents, podiumSettings),
+    [agents, podiumSettings],
+  );
+  const doctorLabel = [
+    doctorHasWarnings ? "warnings detected" : "",
+    updateAvailable ? "update available" : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const installedAgentCount = useMemo(
+    () => agents.filter((a) => a.installed).length,
+    [agents],
+  );
+
+  const handleToggleAway = async (nextAwayMode: boolean) => {
+    const startEpoch = awaySettingsEpochRef.current;
+    setAwayError(null);
+    try {
+      await onToggleAwayMode(nextAwayMode);
+    } catch (err) {
+      if (awaySettingsEpochRef.current !== startEpoch) {
+        return;
+      }
+      setAwayError(
+        err instanceof Error ? err.message : "Failed to update Away Mode",
+      );
+    }
+  };
+
+  const startRename = (session: UnifiedSession) => {
+    renameEpochRef.current += 1;
+    setEditingSessionId(session.id);
+    setRenameDraft(session.title);
+    setRenameSaving(false);
+    setRenameError(null);
+  };
+
+  const cancelRename = (restoreFocus = true) => {
+    if (restoreFocus && editingSessionId) {
+      restoreFocusSessionIdRef.current = editingSessionId;
+    }
+    renameEpochRef.current += 1;
+    setEditingSessionId(null);
+    setRenameSaving(false);
+    setRenameError(null);
+  };
+
+  const submitRename = async (session: UnifiedSession) => {
+    if (
+      renameSaving ||
+      !onRenameSession ||
+      !session.capabilities.renameSession
+    ) {
+      return;
+    }
+    const trimmed = normalizeSessionTitle(renameDraft);
+    if (!trimmed) {
+      setRenameError("Title cannot be empty");
+      return;
+    }
+    if (trimmed.length > MAX_SESSION_TITLE_LENGTH) {
+      setRenameError(
+        `Title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+      );
+      return;
+    }
+    if (trimmed === session.title) {
+      cancelRename(true);
+      return;
+    }
+    const epoch = ++renameEpochRef.current;
+    setRenameSaving(true);
+    setRenameError(null);
+    try {
+      await onRenameSession(session.id, trimmed);
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        restoreFocusSessionIdRef.current = session.id;
+        setEditingSessionId(null);
+      }
+    } catch (err) {
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        setRenameError(
+          err instanceof Error ? err.message : "Failed to rename session",
+        );
+      }
+    } finally {
+      if (mountedRef.current && renameEpochRef.current === epoch) {
+        setRenameSaving(false);
+      }
+    }
+  };
+
+  const renderSession = (session: UnifiedSession) => {
+    const isSelected = session.id === selectedSessionId;
+    const isPinned = pinned?.has(session.id);
+    const showPin = pins?.enabled && (isPinned || pins.canPin(session));
+    const isEditing = editingSessionId === session.id;
+    const canRename = Boolean(
+      onRenameSession && session.capabilities.renameSession,
+    );
+    const isWaiting = waiting(session);
+    const isQuestion =
+      isWaiting &&
+      (session.pendingInteractions?.length
+        ? session.pendingInteractions.every((p) => p.kind === "user_input")
+        : session.status === "waiting_question");
+    const isRunning = session.status === "running" && !isWaiting;
+    const needsYou = view === "activity" && isWaiting;
+    return (
+      <li key={session.id}>
+        {isEditing ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitRename(session);
+            }}
+            className={`relative rounded-xl px-3 py-2.5 ${
+              isSelected
+                ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
+                : "bg-slate-100/80 text-slate-800 dark:bg-slate-800/70 dark:text-slate-100"
+            }`}
+          >
+            {isSelected && (
+              <span
+                aria-hidden="true"
+                className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
+              />
+            )}
+            <div className="flex items-center gap-1">
+              <input
+                ref={renameInputRef}
+                type="text"
+                value={renameDraft}
+                onChange={(e) => {
+                  setRenameDraft(e.target.value);
+                  if (renameError) {
+                    setRenameError(null);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelRename(true);
+                  }
+                }}
+                maxLength={MAX_SESSION_TITLE_LENGTH}
+                disabled={renameSaving || !session.capabilities.renameSession}
+                aria-label="Session title"
+                placeholder="Session title"
+                className="min-w-0 flex-1 rounded-md border border-indigo-300 bg-white px-2 py-1 text-[13px] font-medium text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-indigo-500/60 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                disabled={renameSaving || !session.capabilities.renameSession}
+                aria-label="Save title"
+                title="Save title"
+                className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+              >
+                {renameSaving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => cancelRename(true)}
+                disabled={renameSaving}
+                aria-label="Cancel rename"
+                title="Cancel rename"
+                className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {renameError && (
+              <p
+                role="alert"
+                className="mt-1 text-[11px] text-red-600 dark:text-red-400"
+              >
+                {renameError}
+              </p>
+            )}
+          </form>
+        ) : (
+          <div className="group relative">
+            <button
+              type="button"
+              data-session-row={session.id}
+              aria-current={isSelected ? "true" : undefined}
+              onClick={() => onSelectSession(session.id)}
+              className={`relative min-h-[68px] w-full rounded-xl py-2.5 pl-3 text-left transition-colors duration-150 ${
+                showPin
+                  ? "pr-10"
+                  : canRename
+                    ? "pr-3 md:[@media(any-hover:hover)]:pr-10 md:group-has-focus-visible:pr-10"
+                    : "pr-3"
+              } ${
+                isSelected
+                  ? "bg-indigo-50/90 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
+                  : needsYou
+                    ? "bg-slate-100 text-slate-900 hover:bg-slate-200/80 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                    : "text-slate-700 hover:bg-slate-100/80 dark:text-slate-200 dark:hover:bg-slate-800/60"
+              }`}
+            >
+              {isSelected && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-2.5 bottom-2.5 left-0.5 w-[3px] rounded-full bg-indigo-500 dark:bg-indigo-400"
+                />
+              )}
+              <div className="flex items-start justify-between gap-2">
+                <span
+                  className={`min-w-0 flex-1 line-clamp-2 wrap-anywhere text-sm leading-snug ${
+                    needsYou || isSelected
+                      ? "font-semibold"
+                      : "font-medium text-slate-800 dark:text-slate-200"
+                  }`}
+                >
+                  {session.title}
+                </span>
+                {unread.has(session.id) && !isRunning && !isWaiting && (
+                  <span
+                    title="New result"
+                    aria-label="New result"
+                    className="mt-1.5 size-2 shrink-0 rounded-full bg-indigo-500"
+                  />
+                )}
+                <span className="shrink-0 pt-0.5 text-xs tabular-nums text-slate-600 dark:text-slate-400">
+                  {formatRelativeTime(session.updatedAt)}
+                </span>
+                {draftIds?.has(session.id) && (
+                  <span
+                    data-reply-draft=""
+                    className="shrink-0 rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-800 dark:bg-amber-900 dark:text-amber-100"
+                  >
+                    Draft
+                  </span>
+                )}
+              </div>
+
+              <div
+                className={`mt-1.5 flex items-center justify-between gap-2 text-[11px] ${
+                  isSelected
+                    ? "text-indigo-700/80 dark:text-indigo-200/75"
+                    : "text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-600 dark:text-slate-300">
+                  <span className="shrink-0">
+                    {formatAgentSourceBadge(session.agentId, session.source)}
+                  </span>
+                  {hasRemoteEndpoints &&
+                    isRemoteSession(session) &&
+                    session.endpointName && (
+                      <span
+                        data-testid="session-endpoint-badge"
+                        title={`Machine: ${session.endpointName}`}
+                        className="max-w-full truncate font-medium text-sky-800 dark:text-sky-300"
+                      >
+                        {session.endpointName}
+                      </span>
+                    )}
+                  {session.cwd && (
+                    <span
+                      title={session.cwd}
+                      className="min-w-0 flex-1 truncate text-left font-mono [direction:rtl]"
+                    >
+                      <bdi dir="ltr">{shortWorkspace(session.cwd)}</bdi>
+                    </span>
+                  )}
+                </span>
+                {isWaiting ? (
+                  <span
+                    title={
+                      isQuestion ? "Waiting for input" : "Waiting for approval"
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-podium-status"
+                  >
+                    {isQuestion ? (
+                      <MessageCircleQuestion className="podium-pending-icon size-3.5" />
+                    ) : (
+                      <ShieldCheck className="podium-pending-icon size-3.5" />
+                    )}
+                    {isQuestion ? "Question" : "Approval"}
+                  </span>
+                ) : isRunning ? (
+                  <span title="Running" className="shrink-0">
+                    <Loader2
+                      aria-hidden="true"
+                      className="size-4 text-[#047857] motion-safe:animate-spin dark:text-[#54e4b6]"
+                    />
+                    <span className="sr-only">Running</span>
+                  </span>
+                ) : null}
+              </div>
+            </button>
+
+            {showPin && pins && (
+              <button
+                type="button"
+                title={isPinned ? "Unpin session" : "Pin session"}
+                aria-label={`${isPinned ? "Unpin" : "Pin"} ${session.title}`}
+                data-pin-session={session.id}
+                aria-pressed={!!isPinned}
+                disabled={pins.saving}
+                onClick={() => pins.toggle(session)}
+                className={`absolute right-0.5 top-0.5 grid size-8 place-items-center rounded-lg hover:bg-indigo-100 hover:text-indigo-700 focus-visible:opacity-100 disabled:opacity-50 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 ${isPinned ? "text-indigo-600 dark:text-indigo-300" : "text-slate-500 dark:text-slate-400 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}
+              >
+                <Pin
+                  className={`size-3.5 rotate-35 ${isPinned ? "fill-current" : ""}`}
+                />
+              </button>
+            )}
+            {canRename && (
+              <button
+                type="button"
+                data-rename-trigger={session.id}
+                onClick={() => startRename(session)}
+                aria-label={`Rename ${session.title}`}
+                title="Rename session"
+                className="absolute bottom-0.5 right-0.5 hidden size-8 place-items-center rounded-md p-1.5 text-slate-400 opacity-0 transition md:grid pointer-events-none [@media(any-hover:hover)]:group-[:hover]:pointer-events-auto [@media(any-hover:hover)]:group-[:hover]:opacity-100 group-has-focus-visible:pointer-events-auto group-has-focus-visible:opacity-100 hover:bg-slate-200/80 hover:text-slate-800 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-indigo-500/30 dark:text-slate-500 dark:hover:bg-slate-700/80 dark:hover:text-slate-100"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+      </li>
+    );
+  };
+
+  return (
+    <aside className="flex h-full w-full flex-col border-slate-200/80 bg-white md:w-80 md:shrink-0 md:border-r dark:border-slate-800/80 dark:bg-slate-900">
+      <header className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-1 px-3 py-2 md:pt-3.5 md:pb-2.5">
+        <div className="flex min-w-24 flex-1 items-center gap-2.5">
+          <BrandIcon className="h-7 w-7 shrink-0" />
+          <div className="min-w-0">
+            <h1 className="font-newsreader truncate text-lg leading-tight tracking-tight text-slate-900 dark:text-slate-100">
+              Podium
+            </h1>
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+              <span
+                aria-hidden="true"
+                className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                  connectionState === "connected"
+                    ? "bg-emerald-500"
+                    : connectionState === "reconnecting"
+                      ? "motion-safe:animate-pulse bg-amber-500"
+                      : "bg-slate-400"
+                }`}
+              />
+              <span className="truncate">
+                {connectionState === "connected"
+                  ? "Live"
+                  : connectionState === "reconnecting"
+                    ? "Reconnecting…"
+                    : "Offline"}
+              </span>
+              {narrow &&
+                podiumSettings?.awayMode &&
+                claudeInstalled &&
+                podiumSettings.claudeHook.state === "installed" && (
+                  <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                    Away
+                  </span>
+                )}
+            </div>
+          </div>
+        </div>
+
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {podiumSettings &&
+            claudeInstalled &&
+            (podiumSettings.claudeHook.state === "installed" ? (
+              !narrow && (
+                <>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={podiumSettings.awayMode}
+                    disabled={awayToggling}
+                    onClick={() =>
+                      void handleToggleAway(!podiumSettings.awayMode)
+                    }
+                    title={
+                      podiumSettings.awayMode
+                        ? "Away Mode ON — click to turn off remote interception"
+                        : "Away Mode OFF — click to forward external Claude prompts here"
+                    }
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium whitespace-nowrap transition disabled:opacity-50 ${
+                      podiumSettings.awayMode
+                        ? "border-amber-400/50 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:border-amber-500/35 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30"
+                        : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        podiumSettings.awayMode
+                          ? "bg-amber-500"
+                          : "bg-slate-400"
+                      }`}
+                    />
+                    <span>
+                      {podiumSettings.awayMode ? "Away: On" : "Away: Off"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-remote-approval-trigger=""
+                    onClick={onOpenRemoteApprovalModal}
+                    title="Remote approval hook settings"
+                    aria-label="Remote approval hook settings"
+                    className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )
+            ) : podiumSettings.claudeHook.state === "not_installed" ? null : (
+              <button
+                type="button"
+                data-remote-approval-trigger=""
+                onClick={onOpenRemoteApprovalModal}
+                title={
+                  podiumSettings.claudeHook.warning ??
+                  "Remote approval hook needs attention"
+                }
+                className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-amber-800 transition hover:bg-amber-100 lg:min-h-0 lg:px-2 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900/60"
+              >
+                <AlertTriangle aria-hidden="true" className="h-3 w-3" />
+                <span>Hook</span>
+              </button>
+            ))}
+
+          <button
+            type="button"
+            data-modal-focus-fallback=""
+            aria-haspopup="dialog"
+            aria-label="Podium options"
+            title="Podium options"
+            className="grid size-11 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 md:size-9 dark:text-slate-300 dark:hover:bg-slate-800"
+            onClick={() => {
+              setConfirmSignOut(false);
+              userMenu.current?.showModal();
+            }}
+          >
+            <Ellipsis className="size-5 md:size-4" />
+          </button>
+          <dialog
+            ref={userMenu}
+            onClose={() => {
+              setConfirmSignOut(false);
+              setAwayError(null);
+            }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) userMenu.current?.close();
+            }}
+            aria-label="Podium options"
+            className="fixed inset-x-0 top-auto bottom-0 mx-auto mb-0 w-full max-w-sm rounded-t-2xl bg-white px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] pt-2 text-slate-900 shadow-xl backdrop:bg-slate-950/45 md:inset-y-0 md:my-auto md:rounded-2xl md:pb-5 dark:border dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-base font-semibold">Podium options</span>
+              <button
+                type="button"
+                aria-label="Close"
+                className="grid size-11 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                onClick={() => userMenu.current?.close()}
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            {narrow &&
+              podiumSettings &&
+              claudeInstalled &&
+              podiumSettings.claudeHook.state === "installed" && (
+                <div className="border-b border-slate-200 dark:border-slate-700">
+                  <div className="flex min-h-12 items-center gap-2">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={podiumSettings.awayMode}
+                      disabled={awayToggling}
+                      onClick={() =>
+                        void handleToggleAway(!podiumSettings.awayMode)
+                      }
+                      className="flex min-h-12 flex-1 items-center gap-3 text-left text-sm disabled:opacity-50"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          podiumSettings.awayMode
+                            ? "bg-amber-500"
+                            : "bg-slate-400"
+                        }`}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block">Away Mode</span>
+                        <span className="mt-0.5 block text-xs font-normal text-slate-500 dark:text-slate-400">
+                          Approve Claude requests here
+                        </span>
+                      </span>
+                      <span className="ml-auto shrink-0 text-xs font-medium text-slate-600 dark:text-slate-300">
+                        {podiumSettings.awayMode ? "On" : "Off"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-remote-approval-trigger=""
+                      aria-label="Remote approval hook settings"
+                      onClick={() => {
+                        userMenu.current?.close();
+                        onOpenRemoteApprovalModal();
+                      }}
+                      className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                    >
+                      <Settings2 className="size-4" />
+                    </button>
+                  </div>
+                  {awayError && (
+                    <div
+                      role="alert"
+                      className="mb-2 flex items-center gap-1.5 rounded-lg border border-red-200/80 bg-red-50/90 px-2.5 py-1.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+                    >
+                      <AlertCircle
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0"
+                      />
+                      <span className="min-w-0 flex-1">{awayError}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            <button
+              type="button"
+              onClick={onCycleTheme}
+              aria-label={`Theme: ${themeMeta.label}. Switch to ${themeMeta.nextLabel}`}
+              className={`flex min-h-12 w-full items-center gap-3 text-sm ${
+                canLogout
+                  ? "border-b border-slate-200 dark:border-slate-700"
+                  : ""
+              }`}
+            >
+              <ThemeIcon className="size-4" />
+              Theme
+              <span className="ml-auto text-slate-600 dark:text-slate-300">
+                {themeMeta.label}
+              </span>
+              <ChevronRight className="size-4" />
+            </button>
+            {canLogout &&
+              (confirmSignOut ? (
+                <div className="pt-3 pb-1">
+                  <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                    Sign out? This clears your drafts and turns off
+                    notifications on this device.
+                  </p>
+                  <div className="mt-2.5 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmSignOut(false)}
+                      className="min-h-9 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmSignOut(false);
+                        userMenu.current?.close();
+                        onLogout();
+                      }}
+                      className="min-h-9 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-red-700"
+                    >
+                      Confirm sign out
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmSignOut(true)}
+                  className="flex w-full items-center gap-3 pt-3 pb-1 text-left text-red-700 dark:text-red-300"
+                >
+                  <LogOut className="size-4 shrink-0" />
+                  <span className="text-sm font-medium">
+                    Sign out
+                    <span className="mt-0.5 block text-xs font-normal text-slate-600 dark:text-slate-300">
+                      Clears drafts and turns off notifications on this device.
+                    </span>
+                  </span>
+                </button>
+              ))}
+          </dialog>
+          <button
+            type="button"
+            ref={searchButton}
+            aria-label="Search sessions"
+            title="Search sessions"
+            aria-expanded={searchOpen || !!query}
+            onClick={() => {
+              if (query) searchRef.current?.focus();
+              else setSearchOpen(!searchOpen);
+            }}
+            className="grid size-11 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 aria-expanded:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:text-indigo-300"
+          >
+            <Search className="size-[18px]" />
+          </button>
+          {onStartNewChat && (
+            <button
+              type="button"
+              data-new-chat-trigger=""
+              title="New chat"
+              onClick={onStartNewChat}
+              aria-pressed={isCreatingChat}
+              className="grid size-11 shrink-0 place-items-center rounded-xl bg-indigo-50 text-indigo-700 hover:bg-indigo-100 aria-pressed:ring-2 aria-pressed:ring-indigo-400 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25"
+            >
+              <SquarePen className="size-[18px]" />
+              <span className="sr-only">New chat</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {awayError && !narrow && (
+        <div
+          role="alert"
+          className="flex items-center gap-1.5 border-b border-red-200/80 bg-red-50/90 px-3 py-1.5 text-[11px] text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300"
+        >
+          <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1">{awayError}</span>
+        </div>
+      )}
+
+      <div className="max-h-[45dvh] shrink-0 overflow-y-auto border-b border-slate-200/80 px-3 pb-1 dark:border-slate-800/80">
+        <div
+          role="group"
+          aria-label="Session view"
+          className="mb-1 flex gap-0.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-800/80"
+        >
+          {(
+            [
+              ["activity", "Activity"],
+              ["projects", "By project"],
+              ["all", "All"],
+            ] as const
+          ).map(([name, label]) => (
+            <button
+              type="button"
+              key={name}
+              data-view={name}
+              aria-pressed={view === name}
+              aria-label={label + " view"}
+              onClick={() => setView(name)}
+              className={`flex min-h-9 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs font-medium transition ${view === name ? "bg-white text-indigo-700 shadow-sm dark:bg-slate-700 dark:text-indigo-200" : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div
+          className={
+            searchOpen || query ? "flex items-center gap-1.5 py-1" : "hidden"
+          }
+        >
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              ref={searchRef}
+              type="search"
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || event.nativeEvent.isComposing)
+                  return;
+                event.preventDefault();
+                setQuery("");
+                setSearchOpen(false);
+                searchButton.current?.focus();
+              }}
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setCollapsed(new Set());
+              }}
+              placeholder="Filter sessions..."
+              aria-label="Filter sessions"
+              className="w-full rounded-lg border border-slate-200 bg-slate-50/80 py-2 pr-3 pl-8 text-base md:text-sm text-slate-800 outline-none transition placeholder:text-slate-600 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-950/70 dark:text-slate-100 dark:placeholder:text-slate-400 dark:focus:border-indigo-400/70 dark:focus:bg-slate-950 dark:focus:ring-indigo-400/20"
+            />
+          </div>
+          <button
+            type="button"
+            aria-label="Close search"
+            onClick={() => {
+              setQuery("");
+              setSearchOpen(false);
+              searchButton.current?.focus();
+            }}
+            className="grid size-11 place-items-center rounded-xl text-slate-600 dark:text-slate-300"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-1 text-xs">
+          <span
+            className={
+              filtersOpen || searchOpen || !hasFilters
+                ? "order-last w-full text-slate-600 dark:text-slate-300"
+                : "sr-only"
+            }
+          >
+            {filtered.length} of {sessions.length} loaded
+          </span>
+          <button
+            type="button"
+            disabled={!hasFilters}
+            aria-expanded={filtersOpen}
+            title="Session filters"
+            aria-controls="session-filters"
+            onClick={() => setFiltersOpen(!filtersOpen)}
+            className="flex min-h-10 min-w-0 items-center gap-1.5 rounded-lg px-1 text-slate-600 hover:bg-slate-100 aria-expanded:text-indigo-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:text-indigo-300"
+          >
+            <Filter className="size-3.5 shrink-0" />
+            <span className="truncate">
+              {selectedAgent === "all"
+                ? "All agents"
+                : AGENT_DISPLAY[selectedAgent].label}
+            </span>
+            {(selectedEndpointFilter !== "all" || showProgrammatic) && (
+              <span
+                className="size-1.5 shrink-0 rounded-full bg-indigo-500"
+                aria-label="Filters active"
+              />
+            )}
+          </button>
+          <div className="ml-auto flex shrink-0 items-center">
+            {targets.length > 0 && onNextPending && (
+              <button
+                data-next-pending=""
+                title="Next pending"
+                aria-label={`Next pending · ${targets.length}`}
+                type="button"
+                onClick={onNextPending}
+                className="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 font-medium text-podium-status hover:bg-sky-50 dark:hover:bg-indigo-400/10"
+              >
+                <ListChecks className="podium-pending-icon size-3.5" />{" "}
+                {targets.length} pending
+              </button>
+            )}
+            <button
+              type="button"
+              data-modal-focus-fallback=""
+              onClick={refreshSessions}
+              title="Refresh sessions"
+              aria-label="Refresh sessions"
+              className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? "motion-safe:animate-spin" : ""}`}
+              />
+            </button>
+          </div>
+        </div>
+        <div id="session-filters" className={filtersOpen ? "pb-1" : "hidden"}>
+          {enabledEndpoints.length > 0 && (
+            <div
+              role="group"
+              aria-label="Filter by machine"
+              data-testid="endpoint-filter-strip"
+              className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={selectedEndpointFilter === "all"}
+                onClick={() => setSelectedEndpointFilter("all")}
+                className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium transition ${
+                  selectedEndpointFilter === "all"
+                    ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                aria-pressed={selectedEndpointFilter === "local"}
+                onClick={() => setSelectedEndpointFilter("local")}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition ${
+                  selectedEndpointFilter === "local"
+                    ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+                />
+                <span>Local</span>
+              </button>
+              {enabledEndpoints.map((ep) => {
+                const active = selectedEndpointFilter === ep.id;
+                const dotClass =
+                  ep.status === "connected"
+                    ? "bg-emerald-500"
+                    : ep.status === "connecting"
+                      ? "bg-amber-500 motion-safe:animate-pulse"
+                      : ep.status === "auth_error" ||
+                          ep.status === "secret_locked" ||
+                          ep.status === "node_mismatch"
+                        ? "bg-red-500"
+                        : "bg-amber-500";
+                return (
+                  <button
+                    key={ep.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setSelectedEndpointFilter(ep.id)}
+                    className={`inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition ${
+                      active
+                        ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                        : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}
+                    />
+                    <span className="truncate">{ep.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {presentAgents.length >= 2 && (
+            <div
+              role="group"
+              aria-label="Filter by agent"
+              className="mt-2 flex items-center gap-1 overflow-x-auto pb-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={selectedAgent === "all"}
+                onClick={() => setSelectedAgent("all")}
+                className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium transition ${
+                  selectedAgent === "all"
+                    ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                All
+              </button>
+              {presentAgents.map((agentId) => {
+                const active = selectedAgent === agentId;
+                return (
+                  <button
+                    key={agentId}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setSelectedAgent(agentId)}
+                    className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-medium transition ${
+                      active
+                        ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                        : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    {AGENT_DISPLAY[agentId].label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {(hasProgrammatic || showProgrammatic) && (
+            <label
+              title="Show background CLI exec and SDK sessions"
+              className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md text-slate-600 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300"
+            >
+              <input
+                className="size-3.5 accent-indigo-600"
+                type="checkbox"
+                checked={showProgrammatic}
+                onChange={(event) => setShowProgrammatic(event.target.checked)}
+              />
+              Show SDK &amp; Exec
+            </label>
+          )}
+        </div>
+      </div>
+
+      <SessionList loading={loading} onRefresh={refreshSessions}>
+        {degradedEndpoints.length > 0 && (
+          <div
+            role="status"
+            data-testid="endpoint-degraded-banner"
+            className="mb-2 flex items-start justify-between gap-2 rounded-xl border border-amber-200/90 bg-amber-50/90 px-2.5 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200"
+          >
+            <div className="flex min-w-0 items-start gap-1.5">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="min-w-0">
+                <p className="font-medium leading-snug">
+                  {liveUpdatesPaused
+                    ? `Live updates paused for ${degradedEndpoints[0].name}`
+                    : degradedEndpoints.length === 1
+                      ? `${degradedEndpoints[0].name} unavailable`
+                      : `${degradedEndpoints.length} endpoints need attention`}
+                </p>
+                {liveUpdatesPaused ? (
+                  <p className="mt-0.5 text-[10.5px] opacity-90">
+                    Reconnecting automatically…
+                  </p>
+                ) : (
+                  degradedEndpoints[0]?.lastError && (
+                    <p className="mt-0.5 line-clamp-2 text-[10.5px] opacity-90">
+                      {degradedEndpoints[0].lastError}
+                    </p>
+                  )
+                )}
+              </div>
+            </div>
+            {onOpenEndpointsModal && (
+              <button
+                type="button"
+                onClick={onOpenEndpointsModal}
+                className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-amber-900 transition hover:bg-amber-100 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:hover:bg-amber-900/60"
+              >
+                Manage
+              </button>
+            )}
+          </div>
+        )}
+
+        {warnings.length > 0 && sessions.length === 0 && (
+          <div className="mb-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
+            {warnings.map((w, idx) => (
+              <p key={`${idx}-${w}`}>{w}</p>
+            ))}
+          </div>
+        )}
+
+        {pins?.error && (
+          <p
+            role="alert"
+            className="mx-1 mb-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200"
+          >
+            {pins.error}
+          </p>
+        )}
+        {pins &&
+          pins.unavailable.length > 0 &&
+          !query.trim() &&
+          selectedEndpointFilter === "all" &&
+          selectedAgent === "all" && (
+            <details
+              data-unavailable-pins=""
+              className="mb-2 rounded-lg border border-slate-200 p-2 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300"
+            >
+              <summary className="cursor-pointer">
+                Unavailable pins · {pins.unavailable.length}
+              </summary>
+              {pins.unavailable.map((pin) => (
+                <div
+                  key={JSON.stringify(pin)}
+                  className="mt-1 flex items-center gap-2"
+                >
+                  <span className="min-w-0 flex-1 break-all font-mono text-[10px]">
+                    {pin.nodeId ?? "Local"} / {pin.sessionId}
+                  </span>
+                  <button
+                    type="button"
+                    title="Unpin"
+                    aria-label={`Unpin ${pin.sessionId} on ${pin.nodeId ?? "Local"}`}
+                    onClick={() => pins.unpin(pin)}
+                    disabled={pins.saving}
+                    className="rounded-lg p-2 hover:text-indigo-500"
+                  >
+                    <PinOff className="size-4" />
+                  </button>
+                </div>
+              ))}
+            </details>
+          )}
+        {filtered.length === 0 ? (
+          <div className="flex flex-col items-center justify-center px-4 py-12 text-center text-xs text-slate-500 dark:text-slate-400">
+            <Terminal className="mb-3 size-8 text-indigo-500 dark:text-indigo-300" />
+            <p className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              {loading
+                ? hasRemoteEndpoints
+                  ? "Scanning sessions..."
+                  : "Scanning local sessions..."
+                : !showProgrammatic &&
+                    hasProgrammatic &&
+                    !query.trim() &&
+                    selectedAgent === "all" &&
+                    selectedEndpointFilter === "all"
+                  ? "SDK and Exec sessions are hidden"
+                  : query.trim() ||
+                      selectedAgent !== "all" ||
+                      selectedEndpointFilter !== "all"
+                    ? "No matching sessions"
+                    : "No sessions yet"}
+            </p>
+            {!loading &&
+              sessions.length === 0 &&
+              !query.trim() &&
+              selectedAgent === "all" &&
+              selectedEndpointFilter === "all" && (
+                <>
+                  <p className="mt-2 max-w-64 text-sm leading-5 text-slate-500 dark:text-slate-400">
+                    {canStartChat
+                      ? "Start a chat here or open a session on your computer."
+                      : "Check which agents are available on your computer."}
+                  </p>
+                  {canStartChat && onStartNewChat ? (
+                    <button
+                      type="button"
+                      onClick={onStartNewChat}
+                      className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white md:hidden dark:bg-indigo-400 dark:text-slate-950"
+                    >
+                      <SquarePen className="size-4" />
+                      New chat
+                    </button>
+                  ) : (
+                    !canStartChat && (
+                      <button
+                        type="button"
+                        onClick={onOpenDoctorModal}
+                        className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-300 px-4 text-sm font-medium dark:border-slate-600"
+                      >
+                        <Activity className="size-4" />
+                        Open Environment Doctor
+                      </button>
+                    )
+                  )}
+                </>
+              )}
+          </div>
+        ) : (
+          groups.map((group) => {
+            const hidden = !!group.machine && collapsed.has(group.key);
+            return (
+              <section
+                key={group.key}
+                data-session-group={group.key}
+                className="mb-2 last:mb-0"
+              >
+                {group.machine ? (
+                  <button
+                    type="button"
+                    className="flex min-h-10 w-full items-center gap-1.5 rounded-lg px-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                    title={group.path}
+                    aria-expanded={!hidden}
+                    onClick={() => toggleGroup(group.key)}
+                  >
+                    <ChevronRight
+                      className={`size-3.5 shrink-0 transition-transform ${hidden ? "" : "rotate-90"}`}
+                    />
+                    <FolderClosed className="size-4 shrink-0 text-indigo-500" />
+                    <span dir="auto" className="min-w-0 flex-1 truncate">
+                      {group.label}
+                    </span>
+                    <span className="max-w-[32%] truncate text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      {group.machine}
+                    </span>
+                    <span className="tabular-nums text-slate-500">
+                      {group.rows.length}
+                    </span>
+                  </button>
+                ) : group.label ? (
+                  <h2
+                    className={`flex items-center gap-2 px-3 pt-3 pb-2 text-xs font-semibold ${group.key === "waiting" ? "text-podium-status" : "text-slate-600 dark:text-slate-300"}`}
+                  >
+                    {group.label}
+                    <span className="tabular-nums">{group.rows.length}</span>
+                  </h2>
+                ) : null}
+                {!hidden && (
+                  <ul
+                    className={
+                      group.key === "waiting"
+                        ? "space-y-2"
+                        : "divide-y divide-slate-200/70 dark:divide-slate-800"
+                    }
+                  >
+                    {group.rows.map(renderSession)}
+                  </ul>
+                )}
+              </section>
+            );
+          })
+        )}
+      </SessionList>
+
+      {recent.length > 0 && (
+        <nav
+          aria-label="Recently visited"
+          className="flex shrink-0 items-center gap-1 border-t border-slate-200 px-2 py-1.5 text-xs dark:border-slate-800"
+        >
+          <History
+            aria-label="Recent"
+            className="mr-0.5 size-4 shrink-0 text-slate-400"
+          />
+          {recent.map((s) => (
+            <button
+              type="button"
+              key={s.id}
+              data-recent={s.id}
+              aria-label={`Return to ${s.title} on ${s.endpointName ?? "Local"}`}
+              title={s.title}
+              onClick={() => onSelectSession(s.id)}
+              className={`min-h-9 min-w-0 max-w-[55%] flex-1 truncate rounded-lg px-2 font-medium ${selectedSessionId === s.id ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-200" : "bg-slate-100 text-slate-600 hover:text-indigo-700 dark:bg-slate-800 dark:text-slate-300"}`}
+            >
+              {s.title}
+            </button>
+          ))}
+        </nav>
+      )}
+      <footer className="flex shrink-0 items-center justify-between gap-1 border-t border-slate-200/80 px-2 py-1 dark:border-slate-800/80">
+        <button
+          type="button"
+          data-doctor-trigger=""
+          onClick={onOpenDoctorModal}
+          title={
+            doctorLabel
+              ? `Environment Doctor — ${doctorLabel}`
+              : "Environment Doctor"
+          }
+          aria-label={
+            doctorLabel
+              ? `Environment Doctor (${doctorLabel})`
+              : "Environment Doctor"
+          }
+          className="inline-flex min-h-11 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="relative shrink-0" aria-hidden="true">
+              <Activity className="size-3.5" />
+              {updateAvailable && (
+                <ArrowUp
+                  strokeWidth={3}
+                  className="absolute -top-1.5 -right-1 size-3 rounded-full bg-indigo-600 p-px text-white ring-1 ring-white dark:ring-slate-900"
+                />
+              )}
+            </span>
+            <span className="truncate">Environment Doctor</span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1 text-xs">
+            {doctorHasWarnings ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                />
+                <span className="text-amber-700 dark:text-amber-400">
+                  Warnings
+                </span>
+              </>
+            ) : installedAgentCount > 0 ? (
+              <span className="text-slate-400 dark:text-slate-500">
+                {installedAgentCount}{" "}
+                {installedAgentCount === 1 ? "agent" : "agents"}
+              </span>
+            ) : null}
+          </span>
+        </button>
+
+        {onOpenEndpointsModal && (
+          <button
+            type="button"
+            data-endpoints-trigger=""
+            onClick={onOpenEndpointsModal}
+            title="Manage remote Agent Maestro endpoints"
+            aria-label="Manage remote Agent Maestro endpoints"
+            className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+          >
+            <Server className="size-4 shrink-0" />
+            <span>Endpoints</span>
+            {degradedEndpoints.length > 0 ? (
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-amber-500"
+              />
+            ) : enabledEndpoints.length > 0 ? (
+              <span className="rounded bg-slate-100 px-1 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                {enabledEndpoints.length}
+              </span>
+            ) : null}
+          </button>
+        )}
+
+        {onOpenNotificationsModal && (
+          <button
+            type="button"
+            data-notifications-trigger=""
+            onClick={onOpenNotificationsModal}
+            title={
+              notificationBellStatus === "active"
+                ? "Remote Notifications (Active)"
+                : notificationBellStatus === "muted"
+                  ? "Remote Notifications (Muted)"
+                  : notificationBellStatus === "attention"
+                    ? "Remote Notifications (Needs attention)"
+                    : "Remote Notifications & PWA"
+            }
+            aria-label={
+              notificationBellStatus === "active"
+                ? "Remote Notifications (Active)"
+                : notificationBellStatus === "muted"
+                  ? "Remote Notifications (Muted)"
+                  : notificationBellStatus === "attention"
+                    ? "Remote Notifications (Needs attention)"
+                    : "Remote Notifications"
+            }
+            className="relative inline-flex size-11 shrink-0 items-center justify-center rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100"
+          >
+            {notificationBellStatus === "muted" ? (
+              <BellOff className="size-4 shrink-0" />
+            ) : (
+              <Bell className="size-4 shrink-0" />
+            )}
+            {notificationBellStatus === "active" && (
+              <span
+                data-testid="notifications-dot-active"
+                aria-hidden="true"
+                className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-indigo-500"
+              />
+            )}
+            {notificationBellStatus === "attention" && (
+              <span
+                data-testid="notifications-dot-attention"
+                aria-hidden="true"
+                className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-500"
+              />
+            )}
+          </button>
+        )}
+      </footer>
+    </aside>
+  );
+}

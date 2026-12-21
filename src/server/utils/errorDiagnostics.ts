@@ -4,7 +4,11 @@ import { Context } from "hono";
 import * as path from "path";
 import * as vscode from "vscode";
 
-import packageJson from "../../../package.json";
+import {
+  displayName as metaDisplayName,
+  name as metaName,
+  version as metaVersion,
+} from "../../../package.json";
 import { logger } from "../../utils/logger";
 
 interface ErrorLogContext {
@@ -40,9 +44,9 @@ const LOG_FILENAME = generateLogFilename();
  */
 function getExtensionMetadata() {
   return {
-    name: packageJson.name,
-    displayName: packageJson.displayName,
-    version: packageJson.version,
+    name: metaName,
+    displayName: metaDisplayName,
+    version: metaVersion,
     vscodeVersion: vscode.version,
   };
 }

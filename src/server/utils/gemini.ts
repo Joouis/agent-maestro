@@ -1,10 +1,9 @@
-import {
-  type Content,
-  type FunctionCallingConfig,
-  FunctionCallingConfigMode,
-  type Part,
-  type Schema,
-  type Tool,
+import type {
+  Content,
+  FunctionCallingConfig,
+  Part,
+  Schema,
+  Tool,
 } from "@google/genai";
 import * as vscode from "vscode";
 
@@ -626,10 +625,10 @@ export const convertGeminiToolConfigToVSCode = (
   }
 
   switch (config.mode) {
-    case FunctionCallingConfigMode.AUTO:
-    case FunctionCallingConfigMode.VALIDATED:
+    case "AUTO":
+    case "VALIDATED":
       return vscode.LanguageModelChatToolMode.Auto;
-    case FunctionCallingConfigMode.ANY:
+    case "ANY":
       return vscode.LanguageModelChatToolMode.Required;
     default:
       return undefined;

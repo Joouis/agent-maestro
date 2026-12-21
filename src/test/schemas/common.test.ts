@@ -2,13 +2,13 @@ import * as assert from "assert";
 
 import {
   ErrorResponseSchema,
-  ExtensionInfoSchema,
   FileReadRequestSchema,
   FileReadResponseSchema,
   FileWriteRequestSchema,
   FileWriteResponseSchema,
   OSInfoSchema,
 } from "../../server/schemas/common";
+import { LanguageModelToolSchema } from "../../server/schemas/vsc";
 
 suite("Common Schemas Test Suite", () => {
   suite("ErrorResponseSchema", () => {
@@ -119,32 +119,6 @@ suite("Common Schemas Test Suite", () => {
     });
   });
 
-  suite("ExtensionInfoSchema", () => {
-    test("should validate extension info", () => {
-      assert.strictEqual(
-        ExtensionInfoSchema.safeParse({
-          isInstalled: true,
-          isActive: true,
-          version: "1.0.0",
-        }).success,
-        true,
-      );
-      assert.strictEqual(
-        ExtensionInfoSchema.safeParse({ isInstalled: false, isActive: false })
-          .success,
-        true,
-      );
-      assert.strictEqual(
-        ExtensionInfoSchema.safeParse({ isActive: true }).success,
-        false,
-      );
-      assert.strictEqual(
-        ExtensionInfoSchema.safeParse({ isInstalled: true }).success,
-        false,
-      );
-    });
-  });
-
   suite("OSInfoSchema", () => {
     test("should validate OS info for all platforms", () => {
       const platforms = [
@@ -173,6 +147,30 @@ suite("Common Schemas Test Suite", () => {
       assert.strictEqual(
         OSInfoSchema.safeParse({ platform: "darwin" }).success,
         false,
+      );
+    });
+  });
+
+  suite("LanguageModelToolSchema", () => {
+    test("should allow omitted, undefined, null, and object inputSchema", () => {
+      const base = { name: "tool_a", description: "desc", tags: [] };
+      assert.strictEqual(LanguageModelToolSchema.safeParse(base).success, true);
+      assert.strictEqual(
+        LanguageModelToolSchema.safeParse({ ...base, inputSchema: undefined })
+          .success,
+        true,
+      );
+      assert.strictEqual(
+        LanguageModelToolSchema.safeParse({ ...base, inputSchema: null })
+          .success,
+        true,
+      );
+      assert.strictEqual(
+        LanguageModelToolSchema.safeParse({
+          ...base,
+          inputSchema: { type: "object" },
+        }).success,
+        true,
       );
     });
   });

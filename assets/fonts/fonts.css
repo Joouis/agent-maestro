@@ -1,0 +1,39 @@
+@font-face {
+  font-family: "Instrument Sans";
+  src: url("./instrument-sans.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Newsreader";
+  src: url("./newsreader.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("./jetbrains-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+:root {
+  --maestro-sans:
+    "Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --maestro-mono:
+    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
+}
+
+.font-newsreader {
+  font-family: "Newsreader", Georgia, serif;
+  font-style: normal;
+  font-weight: 520;
+}
+
+:where(code, pre, kbd, samp, .font-mono) {
+  font-variant-ligatures: none;
+}

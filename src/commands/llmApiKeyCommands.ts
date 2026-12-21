@@ -1,10 +1,13 @@
 import * as vscode from "vscode";
 
 import { ProxyServer } from "../server/ProxyServer";
+import { generateApiKey, validateLlmApiKey } from "../utils/apiKeys";
 import { LLM_API_KEY_SECRET_KEY } from "../utils/constant";
 import { logger } from "../utils/logger";
 import { confirmDistinctFromOtherKey } from "./apiKeyPrompts";
 import { createCommandHandler } from "./commandHandler";
+
+type Action = "generate" | "enter" | "clear";
 
 export function registerLlmApiKeyCommands(
   proxy: ProxyServer,
@@ -14,25 +17,29 @@ export function registerLlmApiKeyCommands(
     "agent-maestro.setLlmApiKey",
     createCommandHandler(async () => {
       const hasKey = proxy.getApiKeys().llm.status !== "unset";
+      const items: (vscode.QuickPickItem & { action: Action })[] = [
+        {
+          label: "Generate a random key",
+          description: "(Recommended)",
+          action: "generate",
+        },
+        { label: "Enter a key manually", action: "enter" },
+      ];
+      if (hasKey) {
+        items.push({ label: "Clear the key", action: "clear" });
+      }
 
-      const input = await vscode.window.showInputBox({
+      const picked = await vscode.window.showQuickPick(items, {
         title: "Set LLM API Key",
-        prompt: hasKey
-          ? "Enter a new LLM API key, or leave empty to clear the LLM key"
-          : "Enter an LLM API key to enable authentication (leave empty to skip)",
-        placeHolder: "Enter your LLM API key",
-        password: true,
+        placeHolder:
+          "The LLM API Key grants only LLM routes (/api/anthropic, /api/openai, /api/gemini)",
         ignoreFocusOut: true,
       });
-
-      // User cancelled the input
-      if (input === undefined) {
+      if (!picked) {
         return;
       }
 
-      const trimmedInput = input.trim();
-
-      if (trimmedInput === "") {
+      if (picked.action === "clear") {
         // Delete from storage first: if that fails, keep enforcing the key
         // rather than leaving memory and storage out of sync.
         try {
@@ -50,7 +57,7 @@ export function registerLlmApiKeyCommands(
         // Re-read instead of forcing unset: if another window stored a new key
         // after this delete, that newer key must stay in effect.
         await proxy.refreshApiKey("llm");
-        const { llm, admin } = proxy.getApiKeys();
+        const { llm } = proxy.getApiKeys();
         if (llm.status === "locked") {
           vscode.window.showErrorMessage(
             "The LLM API key was deleted, but secure storage could not be read to confirm it. LLM routes return 503 until you set the key again.",
@@ -61,34 +68,78 @@ export function registerLlmApiKeyCommands(
           );
         } else {
           vscode.window.showInformationMessage(
-            admin.status === "unset"
-              ? "LLM API key has been cleared. LLM routes no longer require a key."
-              : "LLM API key has been cleared. LLM routes now accept only the Admin API Key.",
+            "LLM API key cleared. Direct local model requests no longer need a key. Remote requests still require authentication.",
           );
         }
+        return;
+      }
+
+      let key: string;
+      if (picked.action === "generate") {
+        key = generateApiKey();
       } else {
-        const adminKey = proxy.getApiKeys().admin;
-        if (
-          !(await confirmDistinctFromOtherKey(
-            trimmedInput,
-            adminKey.status === "set" ? adminKey.value : null,
-          ))
-        ) {
+        const input = await vscode.window.showInputBox({
+          title: "Set LLM API Key",
+          prompt:
+            "Enter an LLM API key using printable ASCII characters with no spaces.",
+          placeHolder: "Enter your LLM API key",
+          password: true,
+          ignoreFocusOut: true,
+          validateInput: validateLlmApiKey,
+        });
+        if (input === undefined) {
           return;
         }
-        proxy.setLlmApiKey(trimmedInput);
+        key = input;
+      }
+
+      const adminKey = proxy.getApiKeys().admin;
+      if (
+        !(await confirmDistinctFromOtherKey(
+          key,
+          adminKey.status === "set" ? adminKey.value : null,
+        ))
+      ) {
+        return;
+      }
+
+      if (picked.action === "generate") {
         try {
-          await context.secrets.store(LLM_API_KEY_SECRET_KEY, trimmedInput);
+          await vscode.env.clipboard.writeText(key);
         } catch (error) {
           logger.error(
-            "Failed to store LLM API key in secrets storage:",
+            "Failed to copy generated LLM API key to clipboard:",
             error,
           );
-          vscode.window.showWarningMessage(
-            "LLM API key set for this session, but failed to save to secure storage. The key will not persist after restart.",
+          vscode.window.showErrorMessage(
+            "Failed to copy the generated LLM API key to the clipboard. Your existing key was not changed.",
           );
           return;
         }
+      }
+
+      proxy.setLlmApiKey(key);
+      let persisted = true;
+      try {
+        await context.secrets.store(LLM_API_KEY_SECRET_KEY, key);
+      } catch (error) {
+        persisted = false;
+        logger.error("Failed to store LLM API key in secrets storage:", error);
+        vscode.window.showWarningMessage(
+          "LLM API key set for this session, but failed to save to secure storage. The key will not persist after restart.",
+        );
+      }
+
+      if (picked.action === "generate") {
+        const copy = "Copy Again";
+        const choice = await vscode.window.showInformationMessage(
+          "A new LLM API key was generated and copied to the clipboard. It will not be shown again; generate a new one if it is lost.",
+          copy,
+        );
+        if (choice === copy) {
+          await vscode.env.clipboard.writeText(key);
+        }
+      } else if (persisted) {
         vscode.window.showInformationMessage(
           "LLM API key has been set. All LLM API requests now require authentication.",
         );

@@ -1,45 +1,67 @@
 # Documentation Index
 
-Start with the [project README](../README.md) for installation and client setup. Current guides describe the checked-out implementation; [CHANGELOG.md](../CHANGELOG.md) records released versions, and [.changeset](../.changeset/) holds unreleased notes. A design marked implemented is not by itself a Marketplace release announcement.
+Start with the [project README](../README.md) to install Agent Maestro and connect a client. The guides describe the checked-out branch. Check the [changelog](../CHANGELOG.md) for published versions and [pending changesets](../.changeset/) for upcoming changes.
 
 ## Current Guides
 
-| Guide                                                    | Use it for                                                                             |
-| -------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| [LLM compatibility](llm-compatibility.md)                | Endpoint examples, content/history support, search differences, usage, and log privacy |
-| [OpenAI Responses](openai-responses-api-design.md)       | Responses-specific support/rejection rules and streaming semantics                     |
-| [Roo HTTP/SSE](roo-routes-events.md)                     | AM task endpoints, event payloads, and completion rules                                |
-| [Roo extension API notes](roo-code/README.md)            | Upstream API boundary and pinned type references                                       |
-| [Context-window handling](claude-code-context-window.md) | Copilot prompt budgets and Claude Code compaction                                      |
-| [SSE heartbeats](2026-08-11-sse-heartbeats.md)           | Authoritative heartbeat formats and serializer constraints                             |
-| [Image MIME workaround](vscode-image-mime-defect.md)     | Top-level resize workaround and Anthropic tool-result exception                        |
-| [GPT prompt cache](copilot-gpt-prompt-cache.md)          | Copilot explicit cache mode causing GPT cache misses, and the setting that fixes it    |
+The [user guide](user-guide.md) covers client settings, Podium controls, remote access and troubleshooting.
 
-The running `/openapi.json` supplies route schemas. It complements these guides; permissive LLM body schemas do not imply support for every upstream option.
+For work across the website, VS Code and Podium, start with the [product brief](../PRODUCT.md) and the [current design system](../DESIGN.md). These shared Impeccable files record product priorities and the styles each surface uses today. Keep their [component examples](../.impeccable/design.json) in sync when the documented controls change.
+
+### Podium and v3
+
+| I want to                                  | Start here                                                                                                                                                                                     |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Upgrade from v2                            | [Retired commands and settings](../README.md#migrating-from-roo-cline-or-mcp-task-orchestration) and [local and remote access](../README.md#access-and-authentication)                         |
+| Use Podium from a phone or another machine | [Open Podium](../README.md#podium-remote-companion-ui), [pair machines](../README.md#connect-another-machine) and [set up notifications](../README.md#install-podium-and-enable-notifications) |
+| Understand what each agent can do          | [Agent matrix](podium/drivers.md#capability-matrix) and [replies to open sessions](../README.md#reply-to-an-open-session)                                                                      |
+| Find current features and planned work     | [Product scope](podium/architecture.md#product-scope) and [Podium roadmap](podium/roadmap.md)                                                                                                  |
+| Check release readiness                    | [v3 release checklist](v3-release-checklist.md) and [testing guide](testing.md)                                                                                                                |
+| Understand a design decision               | [Podium architecture and design](#design-records)                                                                                                                                              |
+
+### Model proxy
+
+| Guide                                                | Use it for                                                                    |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------- |
+| [LLM compatibility](llm-compatibility.md)            | Endpoint examples, content and history support, search, usage and log privacy |
+| [OpenAI Responses](openai-responses-api-design.md)   | Supported options, rejection rules and streaming behavior                     |
+| [Context windows](claude-code-context-window.md)     | Copilot prompt budgets and Claude Code compaction                             |
+| [SSE heartbeats](2026-08-11-sse-heartbeats.md)       | Heartbeat formats and serializer constraints                                  |
+| [Image MIME workaround](vscode-image-mime-defect.md) | Top-level resize behavior and the Anthropic tool-result exception             |
+| [GPT prompt cache](copilot-gpt-prompt-cache.md)      | Diagnosing cache misses and choosing the Copilot cache setting                |
+
+The running server exposes route schemas at `/openapi.json`. For provider-specific options, check the compatibility guide as well as the schema.
 
 ## Runbooks and Contribution
 
-- [Testing](testing.md): local checks, suite locations, manual validation, and pre-release live CLI regression.
-- [Codex collaboration E2E](codex-multi-agent-e2e.md): authenticated manual test.
-- [Remote Roo demo](../examples/demo-site/README.md): local UI and protected remote access.
-- [Contributor instructions](../AGENTS.md), [release procedure](../.claude/commands/release.md), and [issue tracker](agents/issue-tracker.md).
-- [Code-review workflow](../.agents/skills/code-review/SKILL.md), [Review-council workflow](../.agents/skills/review-council/SKILL.md), and [LLM proxy E2E workflow](../.agents/skills/proxy-e2e/SKILL.md).
+- **Develop** with the [contributor instructions](../AGENTS.md), [issue tracker](agents/issue-tracker.md) and [local test commands](testing.md#commands).
+- **Validate** the [Podium UI](../.agents/skills/podium-e2e/SKILL.md), [live proxy clients](../.agents/skills/proxy-e2e/SKILL.md) or [Codex collaboration](codex-multi-agent-e2e.md).
+- **Review** changes using [code review](../.agents/skills/code-review/SKILL.md) or [review council](../.agents/skills/review-council/SKILL.md).
+- **Release** using the [v3 checklist](v3-release-checklist.md) and [release procedure](../.claude/commands/release.md). The [performance comparison](v3-release-checklist.md#7-performance-and-optimization) covers v2.18.1, v3 and the optimized build.
 
 ## Design Records
 
-These explain why a feature was built or deferred. Their status blocks identify the baseline and current guide; historical proposals are not instructions to restore old code.
+### Podium architecture and design
 
-| Record                                                                                             | Status                                                                            |
-| -------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| [Gemini routes, 2025-11-15](2025-11-15-gemini-routes-design.md)                                    | Historical proposal; generation shipped in v2.4.0, counting/history later changed |
-| [Native VS Code proxy survey, 2026-07-10](2026-07-10-vscode-openai-language-model-proxy-survey.md) | Dated upstream survey; proposed v2 integration, not implemented                   |
-| [Anthropic search, 2026-08-26](2026-08-26-anthropic-server-web-search-design.md)                   | Implemented; released in v2.13.0                                                  |
-| [Responses search, 2026-08-30](2026-08-30-openai-responses-web-search-design.md)                   | Implemented in #243; consult release notes for availability                       |
-| [Codex standalone search, 2026-08-31](2026-08-31-codex-standalone-web-search-design.md)            | Implemented in #247, including open/find and configuration gate                   |
-| [Tool-history normalization, 2026-09-04](2026-09-04-tool-history-normalization-design.md)          | Implemented in #252; current-checkout history rules                               |
-| [API authentication, 2026-11-15](2026-11-15-api-authentication-design.md)                          | Implemented; Admin API Key, origin policy, fastmcp upgrade TODO                   |
-| [Antigravity CLI configurator, 2026-12-03](2026-12-03-antigravity-cli-configurator-design.md)      | Implemented; cross-platform user env persistence                                  |
+Start with the [architecture overview](podium/architecture.md). The guides describe the current implementation. The [Podium roadmap](podium/roadmap.md) tracks outstanding work. The [v3 checklist](v3-release-checklist.md) covers release validation and [launch materials](v3-release-checklist.md#v3-launch-materials).
+
+| Guide                                      | Decisions it owns                                                                 | Useful entry point                                                                                                                                      |
+| ------------------------------------------ | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Architecture](podium/architecture.md)     | Components, shared state, event flow and resource ownership                       | [How does Podium decide which action to offer?](podium/architecture.md#control-decisions)                                                               |
+| [Drivers](podium/drivers.md)               | Agent capabilities, writer ownership, native protocols and versioned observations | [Why is Send unavailable?](podium/drivers.md#capability-matrix) · [Add an agent](podium/drivers.md#adding-a-driver)                                     |
+| [Sessions](podium/sessions.md)             | Discovery, workspace selection, creation, branching and recovery                  | [History paging](podium/sessions.md#history-paging) · [Retrying a creation](podium/sessions.md#retries-and-duplicate-creation)                          |
+| [Browser experience](podium/experience.md) | Views, persistence, reading position, interactions, diffs and diagrams            | [Where state lives](podium/experience.md#where-state-lives) · [Draft recovery](podium/experience.md#drafts-and-delivery)                                |
+| [Endpoints](podium/endpoints.md)           | Pairing, peer identity, routing and stream recovery                               | [What happens when a machine goes offline?](podium/endpoints.md#demand-and-recovery)                                                                    |
+| [Notifications](podium/notifications.md)   | Push enrollment, event selection, delivery, installed apps and updates            | [What keeps Away Mode active?](podium/notifications.md#presence-and-away-mode) · [Reload an installed app](podium/notifications.md#updates-and-caching) |
+
+### Proxy and client design history
+
+- **API design** includes the [Gemini proposal](2025-11-15-gemini-routes-design.md), [native VS Code proxy survey](2026-07-10-vscode-openai-language-model-proxy-survey.md) and [tool-history normalization](2026-09-04-tool-history-normalization-design.md). The native integration in the survey remains a proposal. Gemini generation shipped in v2.4.0. History handling changed in #252.
+- **Web search** has separate records for [Anthropic](2026-08-26-anthropic-server-web-search-design.md), [OpenAI Responses](2026-08-30-openai-responses-web-search-design.md) and [Codex standalone search](2026-08-31-codex-standalone-web-search-design.md). Anthropic search shipped in v2.13.0. The other two implementations landed in #243 and #247 respectively.
+- **Configuration** includes the [Antigravity CLI configurator](2026-12-03-antigravity-cli-configurator-design.md) and [historical v2 authentication design](2026-11-15-api-authentication-design.md). Use the [v3 access matrix](../README.md#access-and-authentication) when configuring a host.
 
 ## Maintaining Documentation
 
-Update the relevant current guide when behavior changes. Keep setup instructions in the project README, heartbeat frames in the heartbeat note, and full protocol rationale in the design records. Link instead of copying type inventories, test counts, or long configuration examples. Keep source diagrams and their rendered images synchronized.
+Use the main README for setup, the architecture guide for product scope and the release checklist for candidate validation. Keep only unfinished work on the Podium roadmap. When a feature ships, document its behavior in the relevant guide and remove the roadmap item.
+
+When a client changes, update its matrix entry and dated observations in the driver guide. Preserve the original client version, result and reason for a decision. Link to the responsible guide from other pages. Keep the source diagrams in sync with the implementation. Git retains the earlier development records.

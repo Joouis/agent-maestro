@@ -75,6 +75,7 @@ export async function handleAnthropicWebSearch({
       model,
       container: null,
       content: result.content,
+      diagnostics: null,
       stop_details: null,
       stop_reason: result.stopReason,
       stop_sequence: null,
@@ -85,8 +86,10 @@ export async function handleAnthropicWebSearch({
         inference_geo: null,
         input_tokens: result.usage.input_tokens,
         output_tokens: result.usage.output_tokens,
+        output_tokens_details: null,
         server_tool_use: createServerToolUsage(result.webSearchRequests),
         service_tier: null,
+        speed: null,
       },
     };
     logger.info(
@@ -119,6 +122,7 @@ export async function handleAnthropicWebSearch({
           model,
           container: null,
           content: [],
+          diagnostics: null,
           stop_details: null,
           stop_reason: null,
           stop_sequence: null,
@@ -126,11 +130,13 @@ export async function handleAnthropicWebSearch({
             cache_creation: null,
             input_tokens: 1,
             output_tokens: 1,
+            output_tokens_details: null,
             cache_creation_input_tokens: 0,
             cache_read_input_tokens: 0,
             inference_geo: null,
             server_tool_use: null,
             service_tier: "standard",
+            speed: null,
           },
         },
       });
@@ -209,6 +215,7 @@ export async function handleAnthropicWebSearch({
         usage: {
           input_tokens: result.usage.input_tokens,
           output_tokens: result.usage.output_tokens,
+          output_tokens_details: null,
           cache_creation_input_tokens: result.usage.cache_creation_input_tokens,
           cache_read_input_tokens: result.usage.cache_read_input_tokens,
           server_tool_use: createServerToolUsage(result.webSearchRequests),

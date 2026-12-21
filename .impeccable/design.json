@@ -1,0 +1,492 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-18T07:38:39Z",
+  "title": "Design System: Agent Maestro",
+  "extensions": {
+    "shadows": [
+      {
+        "name": "2xs",
+        "value": "0 1px rgb(0 0 0 / 0.05)",
+        "purpose": "User messages and New chat"
+      },
+      {
+        "name": "xs",
+        "value": "0 1px 2px 0 rgb(0 0 0 / 0.05)",
+        "purpose": "Approval request and sign-in action"
+      },
+      {
+        "name": "sm",
+        "value": "0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1)",
+        "purpose": "Composer and selected session view"
+      },
+      {
+        "name": "xl",
+        "value": "0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1)",
+        "purpose": "Modals and approval options"
+      },
+      {
+        "name": "site-primary",
+        "value": "0 0 40px -10px hsl(217 91% 60% / 0.5)",
+        "purpose": "Marketplace action on the website"
+      }
+    ],
+    "motion": [
+      {
+        "name": "working",
+        "value": "3s cubic-bezier(0.4, 0, 0.6, 1) infinite",
+        "purpose": "The working indicator moves from 25% to 100% opacity and back."
+      },
+      {
+        "name": "pending-reply",
+        "value": "3s cubic-bezier(0.4, 0, 0.6, 1) infinite",
+        "purpose": "After submission, soften the pending border at the midpoint."
+      },
+      {
+        "name": "popover",
+        "value": "110ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Reveal the popover from 4px below at 97% scale."
+      },
+      {
+        "name": "selection",
+        "value": "150ms cubic-bezier(0.4, 0, 0.2, 1)",
+        "purpose": "Session row color change."
+      },
+      {
+        "name": "guide-checking",
+        "value": "0.85s linear infinite",
+        "purpose": "Address lookup in VS Code when motion is allowed."
+      },
+      {
+        "name": "site-hero",
+        "value": "none",
+        "purpose": "The headline, five staff lines and setup examples stay still."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "sm",
+        "value": "40rem"
+      },
+      {
+        "name": "md",
+        "value": "48rem"
+      },
+      {
+        "name": "lg",
+        "value": "64rem"
+      },
+      {
+        "name": "guide-stacked-actions-max",
+        "value": "420px"
+      },
+      {
+        "name": "guide-devices-min",
+        "value": "481px"
+      },
+      {
+        "name": "guide-stacked-qr-max",
+        "value": "600px"
+      }
+    ],
+    "colorMeta": {
+      "podium-action": {
+        "role": "primary",
+        "displayName": "Podium Action",
+        "canonical": "oklch(51.1% 0.262 276.966)",
+        "tonalRamp": [
+          "oklch(25.7% 0.09 281.288)",
+          "oklch(35.9% 0.144 278.697)",
+          "oklch(39.8% 0.195 277.366)",
+          "oklch(45.7% 0.24 277.023)",
+          "oklch(51.1% 0.262 276.966)",
+          "oklch(58.5% 0.233 277.117)",
+          "oklch(78.5% 0.115 274.713)",
+          "oklch(93% 0.034 272.788)"
+        ]
+      },
+      "podium-action-hover": {
+        "role": "accent",
+        "displayName": "Podium Action Hover",
+        "canonical": "oklch(45.7% 0.24 277.023)",
+        "tonalRamp": [
+          "oklch(25.7% 0.09 281.288)",
+          "oklch(35.9% 0.144 278.697)",
+          "oklch(39.8% 0.195 277.366)",
+          "oklch(45.7% 0.24 277.023)",
+          "oklch(51.1% 0.262 276.966)",
+          "oklch(58.5% 0.233 277.117)",
+          "oklch(78.5% 0.115 274.713)",
+          "oklch(93% 0.034 272.788)"
+        ]
+      },
+      "podium-focus": {
+        "role": "accent",
+        "displayName": "Podium Focus",
+        "canonical": "oklch(58.5% 0.233 277.117)",
+        "tonalRamp": [
+          "oklch(25.7% 0.09 281.288)",
+          "oklch(35.9% 0.144 278.697)",
+          "oklch(39.8% 0.195 277.366)",
+          "oklch(45.7% 0.24 277.023)",
+          "oklch(51.1% 0.262 276.966)",
+          "oklch(58.5% 0.233 277.117)",
+          "oklch(78.5% 0.115 274.713)",
+          "oklch(93% 0.034 272.788)"
+        ]
+      },
+      "podium-paper": {
+        "role": "neutral",
+        "displayName": "Podium Paper",
+        "canonical": "#fff"
+      },
+      "podium-surface": {
+        "role": "neutral",
+        "displayName": "Podium Surface",
+        "canonical": "oklch(98.4% 0.003 247.858)",
+        "tonalRamp": [
+          "oklch(12.9% 0.042 264.695)",
+          "oklch(20.8% 0.042 265.755)",
+          "oklch(27.9% 0.041 260.031)",
+          "oklch(37.2% 0.044 257.287)",
+          "oklch(44.6% 0.043 257.281)",
+          "oklch(55.4% 0.046 257.417)",
+          "oklch(86.9% 0.022 252.894)",
+          "oklch(96.8% 0.007 247.896)"
+        ]
+      },
+      "podium-divider": {
+        "role": "neutral",
+        "displayName": "Podium Divider",
+        "canonical": "oklch(92.9% 0.013 255.508)",
+        "tonalRamp": [
+          "oklch(12.9% 0.042 264.695)",
+          "oklch(20.8% 0.042 265.755)",
+          "oklch(27.9% 0.041 260.031)",
+          "oklch(37.2% 0.044 257.287)",
+          "oklch(44.6% 0.043 257.281)",
+          "oklch(55.4% 0.046 257.417)",
+          "oklch(86.9% 0.022 252.894)",
+          "oklch(96.8% 0.007 247.896)"
+        ]
+      },
+      "podium-ink": {
+        "role": "neutral",
+        "displayName": "Podium Ink",
+        "canonical": "oklch(20.8% 0.042 265.755)",
+        "tonalRamp": [
+          "oklch(12.9% 0.042 264.695)",
+          "oklch(20.8% 0.042 265.755)",
+          "oklch(27.9% 0.041 260.031)",
+          "oklch(37.2% 0.044 257.287)",
+          "oklch(44.6% 0.043 257.281)",
+          "oklch(55.4% 0.046 257.417)",
+          "oklch(86.9% 0.022 252.894)",
+          "oklch(96.8% 0.007 247.896)"
+        ]
+      },
+      "podium-night": {
+        "role": "neutral",
+        "displayName": "Podium Night",
+        "canonical": "oklch(12.9% 0.042 264.695)",
+        "tonalRamp": [
+          "oklch(12.9% 0.042 264.695)",
+          "oklch(20.8% 0.042 265.755)",
+          "oklch(27.9% 0.041 260.031)",
+          "oklch(37.2% 0.044 257.287)",
+          "oklch(44.6% 0.043 257.281)",
+          "oklch(55.4% 0.046 257.417)",
+          "oklch(86.9% 0.022 252.894)",
+          "oklch(96.8% 0.007 247.896)"
+        ]
+      },
+      "podium-night-ink": {
+        "role": "neutral",
+        "displayName": "Podium Night Ink",
+        "canonical": "oklch(96.8% 0.007 247.896)",
+        "tonalRamp": [
+          "oklch(12.9% 0.042 264.695)",
+          "oklch(20.8% 0.042 265.755)",
+          "oklch(27.9% 0.041 260.031)",
+          "oklch(37.2% 0.044 257.287)",
+          "oklch(44.6% 0.043 257.281)",
+          "oklch(55.4% 0.046 257.417)",
+          "oklch(86.9% 0.022 252.894)",
+          "oklch(96.8% 0.007 247.896)"
+        ]
+      },
+      "podium-working": {
+        "role": "success",
+        "displayName": "Podium Working",
+        "canonical": "oklch(69.6% 0.17 162.48)",
+        "tonalRamp": [
+          "oklch(26.2% 0.051 172.552)",
+          "oklch(37.8% 0.077 168.94)",
+          "oklch(43.2% 0.095 166.913)",
+          "oklch(50.8% 0.118 165.612)",
+          "oklch(59.6% 0.145 163.225)",
+          "oklch(69.6% 0.17 162.48)",
+          "oklch(84.5% 0.143 164.978)",
+          "oklch(95% 0.052 163.051)"
+        ]
+      },
+      "podium-approve": {
+        "role": "success",
+        "displayName": "Podium Approve",
+        "canonical": "oklch(50.8% 0.118 165.612)",
+        "tonalRamp": [
+          "oklch(26.2% 0.051 172.552)",
+          "oklch(37.8% 0.077 168.94)",
+          "oklch(43.2% 0.095 166.913)",
+          "oklch(50.8% 0.118 165.612)",
+          "oklch(59.6% 0.145 163.225)",
+          "oklch(69.6% 0.17 162.48)",
+          "oklch(84.5% 0.143 164.978)",
+          "oklch(95% 0.052 163.051)"
+        ]
+      },
+      "podium-caution": {
+        "role": "warning",
+        "displayName": "Podium Caution",
+        "canonical": "oklch(55.5% 0.163 48.998)",
+        "tonalRamp": [
+          "oklch(27.9% 0.077 45.635)",
+          "oklch(41.4% 0.112 45.904)",
+          "oklch(47.3% 0.137 46.201)",
+          "oklch(55.5% 0.163 48.998)",
+          "oklch(66.6% 0.179 58.318)",
+          "oklch(76.9% 0.188 70.08)",
+          "oklch(87.9% 0.169 91.605)",
+          "oklch(96.2% 0.059 95.617)"
+        ]
+      },
+      "podium-error": {
+        "role": "error",
+        "displayName": "Podium Error",
+        "canonical": "oklch(50.5% 0.213 27.518)",
+        "tonalRamp": [
+          "oklch(25.8% 0.092 26.042)",
+          "oklch(39.6% 0.141 25.723)",
+          "oklch(44.4% 0.177 26.899)",
+          "oklch(50.5% 0.213 27.518)",
+          "oklch(57.7% 0.245 27.325)",
+          "oklch(63.7% 0.237 25.331)",
+          "oklch(80.8% 0.114 19.571)",
+          "oklch(93.6% 0.032 17.717)"
+        ]
+      },
+      "guide-action": {
+        "role": "primary",
+        "displayName": "Guide Action",
+        "canonical": "#a5b4fc"
+      },
+      "guide-on-action": {
+        "role": "neutral",
+        "displayName": "Guide On Action",
+        "canonical": "#171d42"
+      },
+      "guide-light-action": {
+        "role": "primary",
+        "displayName": "Guide Light Action",
+        "canonical": "#4f46e5"
+      },
+      "site-background": {
+        "role": "neutral",
+        "displayName": "Site Background",
+        "canonical": "hsl(222 47% 6%)"
+      },
+      "site-foreground": {
+        "role": "neutral",
+        "displayName": "Site Foreground",
+        "canonical": "hsl(210 40% 98%)"
+      },
+      "site-primary": {
+        "role": "primary",
+        "displayName": "Site Primary",
+        "canonical": "hsl(217 91% 60%)"
+      },
+      "site-accent": {
+        "role": "accent",
+        "displayName": "Site Accent",
+        "canonical": "hsl(263 70% 58%)"
+      },
+      "site-install": {
+        "role": "primary",
+        "displayName": "Website installation link",
+        "canonical": "#60a5fa"
+      },
+      "podium-pending": {
+        "role": "accent",
+        "displayName": "Pending icon",
+        "canonical": "oklch(50% 0.134 242.749)"
+      },
+      "podium-pending-dark": {
+        "role": "accent",
+        "displayName": "Pending icon in dark mode",
+        "canonical": "oklch(78.5% 0.115 274.713)"
+      },
+      "podium-status": {
+        "role": "neutral",
+        "displayName": "Status label",
+        "canonical": "oklch(37.2% 0.044 257.287)"
+      },
+      "podium-status-dark": {
+        "role": "neutral",
+        "displayName": "Status label in dark mode",
+        "canonical": "#cbd5e1"
+      }
+    },
+    "typographyMeta": {
+      "podium-wordmark": {
+        "displayName": "Podium Wordmark",
+        "purpose": "Sidebar product name. Other wordmarks retain their local text size."
+      },
+      "podium-title": {
+        "displayName": "Podium Title",
+        "purpose": "Conversation title in the header"
+      },
+      "podium-session": {
+        "displayName": "Podium Session",
+        "purpose": "Unselected session title"
+      },
+      "podium-body": {
+        "displayName": "Podium Body",
+        "purpose": "Assistant Markdown paragraphs"
+      },
+      "podium-message": {
+        "displayName": "Podium Message",
+        "purpose": "User message text"
+      },
+      "podium-label": {
+        "displayName": "Podium Label",
+        "purpose": "Session view selector"
+      },
+      "podium-source": {
+        "displayName": "Podium Source",
+        "purpose": "Numbered source lines"
+      },
+      "podium-action": {
+        "displayName": "Podium Action",
+        "purpose": "Sign-in button"
+      },
+      "guide-action": {
+        "displayName": "Guide Action",
+        "purpose": "Primary action in the VS Code webview"
+      },
+      "site-headline": {
+        "displayName": "Site Headline",
+        "purpose": "First headline line below 1024px"
+      },
+      "site-headline-lg": {
+        "displayName": "Site Headline Lg",
+        "purpose": "First headline line from 1024px"
+      },
+      "site-headline-accent": {
+        "displayName": "Site Headline Accent",
+        "purpose": "Upright Newsreader for “in concert.”"
+      },
+      "site-action": {
+        "displayName": "Site Action",
+        "purpose": "Marketplace link in the hero"
+      }
+    }
+  },
+  "components": [
+    {
+      "name": "Podium sign-in",
+      "kind": "button",
+      "refersTo": "podium-sign-in",
+      "description": "Primary action in the light sign-in form.",
+      "html": "<button type=\"button\" class=\"ds-sign-in\">Continue to Podium</button>",
+      "css": ".ds-sign-in{box-sizing:border-box;width:100%;font:500 14px/20px \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;border:0;border-radius:12px;background:oklch(51.1% 0.262 276.966);color:#fff;padding:10px 16px;box-shadow:0 1px 2px #0000000d;cursor:pointer;transition:background-color 150ms}.ds-sign-in:hover,.ds-sign-in:active{background:oklch(45.7% 0.24 277.023)}.ds-sign-in:focus-visible{outline:2px solid oklch(58.5% 0.233 277.117);outline-offset:2px}.ds-sign-in:disabled{opacity:.5;cursor:not-allowed}"
+    },
+    {
+      "name": "Session filter",
+      "kind": "input",
+      "refersTo": "podium-session-filter",
+      "description": "Search loaded sessions in the sidebar.",
+      "html": "<label class=\"ds-filter\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M14 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 1 1 11 0M12.5 12.5 17 17\"/></svg><input class=\"ds-query\" aria-label=\"Filter sessions\" placeholder=\"Filter sessions...\"></label>",
+      "css": ".ds-filter{position:relative;display:block;color:oklch(70.4% 0.04 256.788)}.ds-filter svg{position:absolute;left:10px;top:50%;transform:translateY(-50%)}.ds-query{box-sizing:border-box;width:100%;font:400 14px/20px \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;padding:8px 12px 8px 32px;background:color-mix(in oklab,oklch(98.4% 0.003 247.858) 80%,transparent);border:1px solid oklch(92.9% 0.013 255.508);border-radius:8px;color:oklch(27.9% 0.041 260.031)}.ds-query::placeholder{color:oklch(44.6% 0.043 257.281)}.ds-query:hover{cursor:text}.ds-query:focus,.ds-query:active,.ds-query:focus-visible{background:#fff;border-color:oklch(67.3% 0.182 276.935);outline:none;box-shadow:0 0 0 2px color-mix(in oklab,oklch(58.5% 0.233 277.117) 15%,transparent)}"
+    },
+    {
+      "name": "Session views",
+      "kind": "nav",
+      "refersTo": "podium-view",
+      "description": "Activity is the initial view.",
+      "html": "<div role=\"group\" aria-label=\"Session view\" class=\"ds-views\"><button class=\"ds-tab\" type=\"button\" aria-pressed=\"true\">Activity</button><button class=\"ds-tab\" type=\"button\" aria-pressed=\"false\">By project</button><button class=\"ds-tab\" type=\"button\" aria-pressed=\"false\">All</button></div>",
+      "css": ".ds-views{display:flex;gap:2px;padding:4px;background:oklch(96.8% 0.007 247.896);border-radius:12px}.ds-tab{flex:1;min-height:36px;padding:0 4px;border:0;border-radius:8px;font:500 12px/16px \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;color:oklch(44.6% 0.043 257.281);background:transparent;cursor:pointer}.ds-tab:hover,.ds-tab:active{color:oklch(20.8% 0.042 265.755)}.ds-tab[aria-pressed=true]{background:#fff;color:oklch(45.7% 0.24 277.023);box-shadow:0 1px 3px #0001,0 1px 2px -1px #0001}.ds-tab:focus-visible{outline:2px solid oklch(58.5% 0.233 277.117);outline-offset:2px}"
+    },
+    {
+      "name": "Agent and source",
+      "kind": "chip",
+      "refersTo": "podium-agent",
+      "description": "Source label on an unselected session.",
+      "html": "<span class=\"ds-agent\">Codex Desktop</span>",
+      "css": ".ds-agent{display:inline-block;font:500 11px/1.5 \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;padding:2px 6px;border-radius:6px;background:oklch(96.8% 0.007 247.896);color:oklch(44.6% 0.043 257.281)}"
+    },
+    {
+      "name": "Reply composer",
+      "kind": "input",
+      "refersTo": "podium-composer",
+      "description": "One action in the same position as content and availability change.",
+      "html": "<div class=\"ds-box\"><textarea class=\"ds-input\" rows=\"1\" placeholder=\"Work with Codex\" aria-label=\"Message input\"></textarea><div class=\"ds-controls\"><span>High</span><span>Full Access</span><button class=\"ds-send\" type=\"button\" aria-label=\"Send\" disabled><span class=\"ds-disc\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10 16V4M4 10l6-6 6 6\"/></svg></span></button></div></div>",
+      "css": ".ds-box{background:rgb(255 255 255/.95);border:1px solid oklch(92.9% 0.013 255.508);border-radius:16px;padding:8px;box-shadow:0 1px 3px #0f172a0d;backdrop-filter:blur(24px)}.ds-box:focus-within{border-color:oklch(67.3% 0.182 276.935)}.ds-input{box-sizing:border-box;display:block;width:100%;height:32px;padding:6px;border:none;resize:none;background:transparent;color:oklch(20.8% 0.042 265.755);font:400 16px/20px \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;outline:none}.ds-input::placeholder{color:oklch(70.4% 0.04 256.788)}.ds-input:hover,.ds-input:active,.ds-input:focus-visible{cursor:text}.ds-controls{display:flex;align-items:center;gap:12px;margin-top:6px;padding-left:6px;color:oklch(70.4% 0.04 256.788);font:500 11.5px/1.5 \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif}.ds-send,.ds-disc{display:grid;place-items:center;border-radius:50%}.ds-send{margin:-6px -4px -6px auto;width:44px;height:44px;border:0;background:transparent;color:white}.ds-send:disabled{opacity:.35;cursor:not-allowed}.ds-disc{width:28px;height:28px;background:oklch(51.1% 0.262 276.966)}.ds-send:enabled:hover .ds-disc,.ds-send:enabled:active .ds-disc{background:oklch(45.7% 0.24 277.023)}.ds-send:focus-visible{outline:2px solid oklch(58.5% 0.233 277.117);outline-offset:2px}"
+    },
+    {
+      "name": "Work log",
+      "kind": "custom",
+      "refersTo": "podium-work-log",
+      "description": "Collapsed running steps with reduced-motion support.",
+      "html": "<button type=\"button\" aria-expanded=\"false\" class=\"ds-log\"><svg aria-hidden=\"true\" width=\"14\" height=\"14\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M8 5l5 5-5 5\"/></svg><span role=\"img\" aria-label=\"Working\" class=\"ds-working\"></span>3 steps · 2 commands</button>",
+      "css": ".ds-log{display:flex;width:100%;align-items:center;gap:8px;padding:8px 12px;font:500 12px/16px \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;background:color-mix(in oklab,oklch(96.8% 0.007 247.896) 55%,transparent);color:oklch(37.2% 0.044 257.287);border:1px solid oklch(92.9% 0.013 255.508);border-radius:12px;cursor:pointer}.ds-log:hover,.ds-log:active{background:oklch(96.8% 0.007 247.896)}.ds-log:focus-visible{outline:2px solid oklch(58.5% 0.233 277.117);outline-offset:2px}.ds-working{margin:0 3px;width:8px;height:8px;border-radius:50%;background:oklch(69.6% 0.17 162.48);box-shadow:0 0 0 2px color-mix(in oklab,oklch(69.6% 0.17 162.48) 25%,transparent)}@keyframes ds-breathe{0%,100%{opacity:.25}50%{opacity:1}}@media(prefers-reduced-motion:no-preference){.ds-working{animation:ds-breathe 3s cubic-bezier(.4,0,.6,1) infinite}}"
+    },
+    {
+      "name": "Approval request",
+      "kind": "card",
+      "refersTo": "podium-approval",
+      "description": "A narrow pending request with a one-time decision.",
+      "html": "<section class=\"ds-request\" aria-label=\"Approval needed\"><strong><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"></path><path d=\"M12 8v4\"></path><path d=\"M12 16h.01\"></path></svg>Approval needed</strong><div class=\"ds-choices\"><button type=\"button\" class=\"ds-accept\">Allow once</button><button type=\"button\" class=\"ds-decline\">Decline</button></div></section>",
+      "css": ".ds-request{padding:14px;background:oklch(97.7% 0.013 236.62);color:oklch(37.2% 0.044 257.287);font:600 12px/16px \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;border-radius:16px;border:1px solid oklch(90.1% 0.058 230.902);box-shadow:0 1px 2px #0000000d}.ds-request strong{display:flex;align-items:center;gap:6px}.ds-request svg{stroke-width:2.15;color:oklch(50% 0.134 242.749)}.ds-choices{display:flex;margin-top:10px;gap:8px}.ds-choices button{flex:1;min-height:44px;border-radius:8px;padding:6px;font:500 12px/16px \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;cursor:pointer}.ds-accept{border:0;background:oklch(50.8% 0.118 165.612);color:white}.ds-decline{border:1px solid oklch(86.9% 0.022 252.894);background:white;color:oklch(37.2% 0.044 257.287)}.ds-accept:hover,.ds-accept:active{background:oklch(43.2% 0.095 166.913)}.ds-decline:hover,.ds-decline:active{background:oklch(96.8% 0.007 247.896)}.ds-choices button:focus-visible{outline:2px solid oklch(58.5% 0.233 277.117);outline-offset:2px}.ds-choices button:disabled{opacity:.6;cursor:not-allowed}"
+    },
+    {
+      "name": "Podium Anywhere",
+      "kind": "button",
+      "refersTo": "guide-forward",
+      "description": "VS Code dark theme, step two.",
+      "html": "<button class=\"ds-forward\" type=\"button\">Forward a Port</button>",
+      "css": ".ds-forward{border:0;background:#a5b4fc;color:#171d42;padding:8px 16px;border-radius:9px;font:600 max(14px,var(--vscode-font-size,13px))/1.55 \"Instrument Sans\",system-ui,sans-serif;cursor:pointer}.ds-forward:hover,.ds-forward:active{background:#c7d2fe}.ds-forward:focus-visible{outline:2px solid #a5b4fc;outline-offset:3px}"
+    },
+    {
+      "name": "Marketplace installation",
+      "kind": "button",
+      "refersTo": "site-install",
+      "description": "Large installation action in the landing page hero.",
+      "html": "<button type=\"button\" class=\"ds-install\">Install for VS Code<svg aria-hidden=\"true\" width=\"16\" height=\"16\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 15L15 5M5 5h10v10\"/></svg></button>",
+      "css": ".ds-install{display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap;padding:0 20px;height:44px;background:#60a5fa;color:hsl(222 47% 6%);border:0;border-radius:10px;font:500 14px/20px \"Instrument Sans\", \"Source Han Sans SC\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif;cursor:pointer}.ds-install:hover,.ds-install:active{background:#93c5fd}.ds-install:focus-visible{outline:2px solid hsl(217 91% 60%);outline-offset:2px}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Show what needs attention first and keep each decision in the context of its conversation.",
+    "overview": "Agent Maestro has three visible environments. The website introduces the extension, VS Code hosts setup and diagnostics, and Podium carries the conversation across devices. Their shared identifier is the wand with gold sparkles. The website, Podium and Podium Setup share typefaces. Native VS Code controls use the workbench fonts.\n\nThe [product brief](PRODUCT.md) prioritizes resuming work on a phone while supporting sustained desktop use. Show what needs attention first and keep each decision in the context of its conversation. The values above describe existing implementations. The [Impeccable panel data](.impeccable/design.json) includes isolated examples.",
+    "keyCharacteristics": [
+      "Podium places the conversation between session navigation and a bottom composer. It supports light, dark and system themes.",
+      "VS Code supplies native commands, pickers, prompts and notifications. Podium Anywhere has a dedicated four-step webview.",
+      "The website uses a dark landing page, a side-by-side introduction to the model proxy and Podium on wide screens, and a pair of installation links."
+    ],
+    "rules": [],
+    "dos": [
+      "**Do** keep the current conversation, draft and reading position through preview navigation and temporary reconnects to the same verified host.",
+      "**Do** keep keyboard focus visible and give icon-only actions accessible names. Check touch and keyboard behavior separately.",
+      "**Do** check the intended surface's stylesheet before reusing a color, radius or breakpoint."
+    ],
+    "donts": [
+      "**Don't** let an input method confirmation send a message. Plain Enter inserts a newline with a coarse primary pointer. Shift+Enter works across pointer types.",
+      "**Don't** present a recorded approval or question as a live control.",
+      "**Don't** encode a credential in a setup link or QR code."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "63b36959e73447a56bb2c6fa27563a2dea292b5e4678d2bb77d31bc775c45d94"
+  }
+}

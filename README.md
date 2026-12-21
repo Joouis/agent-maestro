@@ -1,261 +1,149 @@
-# Agent Maestro
+# Your coding agents, in concert.
 
 [![Visual Studio Marketplace installs](https://badgen.net/vs-marketplace/i/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
 [![Visual Studio Marketplace downloads](https://badgen.net/vs-marketplace/d/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
 [![Visual Studio Marketplace rating](https://badgen.net/vs-marketplace/rating/Joouis.agent-maestro)](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro)
 
-Use your preferred coding client with the GitHub Copilot models available in VS Code. Agent Maestro provides a local API bridge for Claude Code, Claude Desktop, Codex, Gemini CLI, Antigravity CLI, Grok Build, and other compatible clients. Model requests use VS Code's Copilot connection and remain subject to your account's model access and usage limits.
+Agent Maestro is a VS Code extension that exposes the GitHub Copilot models available to your account through local APIs compatible with OpenAI, Anthropic and Gemini. It offers guided setup for Claude Code, Codex, Gemini CLI and more. Other compatible clients can use a custom endpoint.
 
-For automation, Agent Maestro also exposes Roo Code tasks through REST and MCP: start work, follow progress, and respond to tool approvals from another application. Cline integration currently supports basic task creation.
+**[Podium](#podium-remote-companion-ui)** lets you review changes, approve commands and continue supported agent sessions in a browser on your phone or computer. Your agents can keep their existing model providers.
 
-![Claude Code setup](https://media.githubusercontent.com/media/Joouis/agent-maestro/main/assets/configure-claude-code-demo.gif)
+[Install for VS Code](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro) · [Open VSX](https://open-vsx.org/extension/Joouis/agent-maestro) · [12-second demo](website/public/demo/handoff.gif) · [User guide](docs/user-guide.md)
 
-## Features
+![In VS Code, Agent Maestro offers to configure Claude Code. In Podium, Claude asks to run the login tests.](assets/demo/overview.png)
 
-- **Choose your client and model.** Connect through Anthropic Messages, OpenAI Chat Completions/Responses, or Gemini-compatible endpoints, with setup commands for five clients and a picker of available Copilot models.
-- **Work with tools and images.** Supported tool histories and image inputs are converted to VS Code messages. On Copilot’s OpenAI Responses route, AM estimates the size of images after VS Code conversion and reserves space for text and tools. It resizes older PNG and JPEG screenshots first, keeping the newest image intact. For ordinary Responses requests, a 413 before any model output triggers one retry only if older images can be reduced further. The estimates cannot guarantee acceptance. If you see `request_too_large`, compact the conversation or start a new one with a summary. Ordinary client tools still execute in the client; AM does not run them on its behalf.
-- **Discover Codex tools on demand.** Client-executed Responses `tool_search` calls and their returned tool definitions are preserved, so deferred MCP tools do not all need to be exposed upfront. Server-executed tool search is not supported.
-- **Replay Responses reasoning on compatible hosts.** Agent Maestro detects the host's optional thinking runtime and preserves encrypted state across tool continuations without enabling proposed APIs. See [reasoning compatibility](docs/openai-responses-api-design.md#reasoning-state).
-- **Search for current information.** Exa-backed search supports declared Anthropic/Responses web-search tools and experimental Codex standalone search, with source links and protocol-specific limits.
-- **Configure longer conversations.** Claude Code, Codex, and Grok Build setup uses the selected model's advertised context window. Streaming heartbeats keep supported clients connected while a response is pending.
-- **Automate Roo tasks.** Use HTTP/SSE for task progress and interaction, or the MCP task tool for up to 20 concurrent tasks.
+## Quick start
 
-This README and the [documentation index](docs/README.md) describe this checkout. Features in pending `.changeset/` entries may not yet be available in the installed Marketplace release; check the [changelog](CHANGELOG.md) for released versions.
+Install Agent Maestro in **VS Code 1.142 or later**. Keep your project open while you work. You can use either feature independently.
 
-## Quick Start
+- **[Use Copilot models](#use-github-copilot-models)** — Sign in to Copilot in VS Code. Search the Command Palette for `Agent Maestro: Configure` and choose your client.
+- **[Open Podium](#podium-remote-companion-ui)** — Keep your current model provider. Open `http://127.0.0.1:23333/podium` on the computer running VS Code. To [connect your phone](#remote-access), run **Agent Maestro: Set Up Podium Anywhere**.
 
-### Prerequisites
+**Upgrading from v2?** Check the [new access rules](#access-and-authentication) and [retired task APIs](#migrating-from-roo-cline-or-mcp-task-orchestration) before you switch.
 
-- VS Code **1.142.0 or newer**, with GitHub Copilot signed in and eligible models available. The LLM proxy currently selects models from the `copilot` vendor.
-- Install the client you want to use: Claude Code, Claude Desktop, Codex, Gemini CLI, Antigravity CLI, or Grok Build. Installing a client alone does not provide proxy models.
-- Install Roo Code or a compatible variant such as Kilo Code only if you need task orchestration. Cline is optional and currently supports task creation only.
+## Use GitHub Copilot models
 
-For source development, use Node.js 22 or newer and the pnpm version specified in [package.json](package.json).
+Built-in setup commands are available for Claude Code, Codex, Gemini CLI, Antigravity CLI, Grok Build and Claude Desktop. For other clients that support a custom base URL, choose the [local endpoint](docs/llm-compatibility.md#endpoints) that matches the client’s API.
 
-Responses reasoning replay has been verified with VS Code **1.142.0 / Copilot 0.70.0**. Availability still depends on the host runtime and provider, so Agent Maestro checks the capability at runtime.
+### 1. Check model access
 
-### 1. Install and Start the Proxy
+Install your preferred client. In VS Code, check that the model you want is available to your Copilot account. Your usual usage limits apply.
 
-Install [Agent Maestro from VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=Joouis.agent-maestro) or [Open VSX](https://open-vsx.org/extension/Joouis/agent-maestro).
+### 2. Configure your client
 
-Open your project in VS Code and keep that window running while using the client. The API server starts when Agent Maestro activates, normally at `http://127.0.0.1:23333`.
+In the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P`), run the setup command for your client. Choose a model when prompted and review the destination before saving.
 
-Run **Agent Maestro: Get API Server Status** from the Command Palette to confirm the server and active port. If it is stopped, run **Agent Maestro: Start API Server**. You do not need the separate MCP server for LLM proxy requests.
+For example, **Agent Maestro: Configure Claude Code Settings** lets you save a model choice for this project or your user account. Keep real keys out of shared project settings. If you enabled an LLM key, follow the [Claude Code authentication steps](docs/user-guide.md#claude-code-with-authentication-enabled).
 
-### 2. Configure Your Client
+| Client          | Where settings change                                         | Start a new session     |
+| --------------- | ------------------------------------------------------------- | ----------------------- |
+| Claude Code     | User or project `.claude/settings.json`                       | `claude`                |
+| Codex           | `~/.codex/config.toml`                                        | `codex`                 |
+| Gemini CLI      | User or project `.gemini/.env` and `settings.json`            | `gemini`                |
+| Antigravity CLI | [Settings and user environment](#antigravity-cli-environment) | `agy` in a new terminal |
+| Grok Build      | `$GROK_HOME/config.toml` or `~/.grok/config.toml`             | `grok`                  |
+| Claude Desktop  | Platform-specific gateway configuration                       | Quit and reopen the app |
 
-Open the Command Palette and run the relevant command:
+#### Antigravity CLI environment
 
-| Client          | Command                                               | Configuration written                                                                                                |
-| --------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Claude Code     | **Agent Maestro: Configure Claude Code Settings**     | Choose `~/.claude/settings.json` or `<workspace>/.claude/settings.json`                                              |
-| Claude Desktop  | **Agent Maestro: Configure Claude Desktop Settings**  | Platform-specific `Claude-3p/configLibrary` gateway configuration                                                    |
-| Codex           | **Agent Maestro: Configure Codex Settings**           | `~/.codex/config.toml`                                                                                               |
-| Gemini CLI      | **Agent Maestro: Configure Gemini CLI Settings**      | Choose `~/.gemini/.env` or `<workspace>/.gemini/.env`, plus `settings.json` in the same directory                    |
-| Antigravity CLI | **Agent Maestro: Configure Antigravity CLI Settings** | `~/.gemini/antigravity-cli/settings.json`, plus user environment variables ([details](#antigravity-cli-environment)) |
-| Grok Build      | **Agent Maestro: Configure Grok Build Settings**      | `~/.grok/config.toml`, or `$GROK_HOME/config.toml` when that variable is set                                         |
+Setup replaces `GEMINI_API_KEY` and sets `GOOGLE_GEMINI_BASE_URL` for your user account. This can affect Gemini CLI and other Google clients. [Review the changes and how to undo them](docs/user-guide.md#antigravity-cli-environment) before confirming.
 
-For Claude Code, Codex, Gemini CLI, or Grok Build, choose a model from the picker. If the list is empty, check Copilot sign-in and model availability in VS Code before continuing. Claude Code and Gemini CLI also offer project settings when you want the configuration limited to this workspace. Grok Build reads custom models only from its user config, so that command always writes there.
+### 3. Verify the connection
 
-#### Antigravity CLI Environment
+Start a fresh session in the configured project. Try asking “What could cause a login page to redirect back to itself?” In VS Code, open **Output → Agent Maestro** and look for the matching request, model and completion. Your client runs the tools and handles their permissions.
 
-Antigravity CLI reads its API key and base URL only from environment variables, not from a config file. The configurator sets `modelProvider` to `gemini` in its settings, then persists `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL` for your user account. Before writing, it lists everything it will change and asks for confirmation:
+[API examples](docs/llm-compatibility.md#request-examples) · [Web search](docs/llm-compatibility.md#web-search) · [Model limits](docs/user-guide.md#models-and-context-windows)
 
-- **Windows:** user environment variables via `setx`.
-- **macOS:** a `com.agent-maestro.env` LaunchAgent, which macOS reports as a new login item, plus the shell files below.
-- **macOS and Linux shells:** an Agent Maestro section (between `# >>> agent-maestro >>>` markers) in shell files that already exist (`~/.bashrc`, the bash login file, `~/.profile`, zsh, nushell `env.nu`, PowerShell profiles), and `agent-maestro.fish` in an existing fish `conf.d`. Agent Maestro never creates shell profiles; if none exist, it shows lines to add yourself.
+## Podium (Remote Companion UI)
 
-Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. If only an Admin API Key is set, or the two keys are the same, it asks you to set a separate LLM API Key first. An existing `GEMINI_API_KEY` is replaced; the confirmation says so.
+Open **Activity** to find a session from **Claude Code, Codex, GitHub Copilot or Antigravity CLI**. Approvals and questions appear under **Needs you**. To start a conversation from Podium, choose **New chat**, then select an agent and workspace.
 
-Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation warns when a `.env` setting would be overridden. If you change the API server port, run the command again. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo. It removes the user-level variables only if Agent Maestro set them, and leaves `settings.json` unchanged. Restart VS Code and open terminals afterward, since running processes keep the old values.
+Expand an agent in **Environment Doctor** to see its session directory and available controls. Open **Podium options** (`…`) to change the theme or sign out (and toggle Claude Away Mode on narrow screens).
 
-Claude Code also offers an optional model for its client-side auto mode classifier (`CLAUDE_CODE_AUTO_MODE_MODEL`, Claude Code 2.1.301+). Choose **Skip** to let Claude Code use its default.
+Approval choices depend on the agent. **Allow once** applies to one request. Review the scope shown for **Allow for session** or **Allow and remember** before choosing it. **Decline** denies just the request. **Stop turn** ends the current turn.
 
-The configurator also sets `CLAUDE_CODE_AUTO_MODE_SERVER=0`. Agent Maestro cannot forward the server-side auto mode classifier's `anthropic-beta` header and `safeguards` field, so Claude Code keeps classifier requests on the client. Those requests are billed as usual, and the "auto mode classifier billing" notice does not appear. See [Auto mode classifier request charges](https://code.claude.com/docs/en/auto-mode-classifier-billing).
+### From desk to phone
 
-If you have enabled AM's optional LLM API key, apply the [client authentication settings](#access-and-authentication) before the first request. Otherwise, the generated placeholder credentials are sufficient for the default local setup.
+You start a Claude Code chat in Podium to fix a login redirect loop. By the time you step away, Claude has a patch ready and needs permission to test it.
 
-### 3. Get Your First Response
+On your phone, inspect `login.ts` and check the project and command. Tap **Allow once** to run `pnpm test login.test.ts`. When the tests pass, ask Claude to cover expired sessions too.
 
-Start a fresh client session so it loads the new configuration. For CLI clients, use a terminal in the configured project directory:
+![On the desktop, Claude asks to run the regression test. On the phone, the same conversation shows all four tests passing after the follow-up.](assets/demo/handoff.png)
 
-| Client          | Start after configuration                            |
-| --------------- | ---------------------------------------------------- |
-| Claude Code CLI | Run `claude`                                         |
-| Codex CLI       | Run `codex`                                          |
-| Gemini CLI      | Run `gemini`                                         |
-| Antigravity CLI | Run `agy` in a new terminal                          |
-| Grok Build      | Start a new `grok` session                           |
-| Claude Desktop  | Fully quit and reopen the app, then start a new chat |
+[Step through the demo](https://agent-maestro.joouis.dev/#demo) · [Read `login.ts` on desktop](website/public/demo/desktop.png) · [See the diff and redirect flow](assets/demo/review.png)
 
-Send this small connectivity check:
+### Remote access
 
-```text
-Reply with exactly AM_CONNECTED. Do not read files or use tools.
-```
+1. Run **Agent Maestro: Set Up Podium Anywhere** in the VS Code window serving Podium. Set and save an **Admin API Key** if prompted.
+2. Choose **Forward a Port** and enter the port shown in the guide (default `23333`). Keep visibility **Private** and protocol **HTTP**. The tunnel provides HTTPS. The guide uses the clipboard to get the forwarded address.
+3. Check the address in **Ports** and scan the QR code with your phone. Sign in to the tunnel with the same GitHub account as VS Code, then sign in to Podium with the Admin key. The QR code contains only the address.
 
-Look for the reply **and** the matching request in VS Code's **Output → Agent Maestro** channel. AM logs an incoming request with its resolved model and a completion with token usage; this confirms the client used the proxy rather than another configured provider. The prompt is a smoke check, not a guarantee of exact model output.
+Keep VS Code running. Closing the setup tab leaves the tunnel open. Use **Stop Forwarding** in **Ports** to disconnect. [Detailed setup and clipboard-free instructions](docs/user-guide.md#remote-access)
 
-Once connected, try a normal task such as explaining a function in your project. Requests consume model quota, and any tool approvals remain part of the client workflow. If the check fails, see [troubleshooting](#troubleshooting-and-diagnostics). Direct API users can use the [complete request examples](docs/llm-compatibility.md#request-examples).
+**After reloading VS Code**, port forwarding may stop working even if the port still appears in **Ports**. If Podium works locally but your phone can’t connect, stop forwarding that port and [forward it again](docs/user-guide.md#reconnect-after-a-vs-code-window-reload). Scan the new QR code if the address changes.
 
-## Web Search
+### Reply to an open session
 
-Search is available when a supported client requests it. AM does not add search to every prompt.
+Reading a conversation leaves the original client in control. If you started a session outside Podium, check which actions are available while that client stays open.
 
-| Client/API path    | How it is enabled                                                                        | What to expect                                                         |
-| ------------------ | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| Anthropic Messages | Client declares `web_search_20250305` and the model selects it                           | At most one search per request; final text with source links           |
-| OpenAI Responses   | Client declares stable `web_search` and the model selects it                             | At most one search per request; hosted-search events and URL citations |
-| Codex standalone   | **Configure Codex Settings** enables the experimental feature for supported CLI versions | Up to four search queries plus page `open` and `find` operations       |
+| Original client               | What you can do in Podium                                                                                   |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Codex CLI or Desktop on macOS | Reply when Podium confirms the client is idle and the queue is empty.                                       |
+| Claude Code                   | Review pending requests with the [optional approval hook](#opt-in-claude-code-remote-approvals--away-mode). |
+| Copilot CLI or Desktop        | Reply after the [connector](#copilot-external-replies) reports an idle session.                             |
+| Antigravity CLI               | Watch the session. Handle approvals in the original client.                                                 |
 
-After configuring a supported Codex release, try asking it to find a recent release announcement and cite its sources. An existing `web_search = "disabled"` setting is preserved; change it to `"live"` if you want to enable search.
+When a Codex request fails, Podium shows the error in the conversation. You can send a new message once Codex is idle and its queue is empty.
 
-Searches can use Exa's anonymous allowance, including domain, recency, country, and cache-only constraints on standalone search. No Exa API key is required; anonymous access remains subject to Exa's rate limits. Run **Agent Maestro: Set Exa API Key** to use your Exa account. Queries and retrieved page URLs are sent to Exa, whose usage limits and billing are separate from Copilot.
+Look for **Work with** and the agent name before sending. Podium checks for a missing reply receipt when you reconnect. A queued reply is waiting for the original client. Sending again could duplicate it. [Session controls](docs/podium/drivers.md#capability-matrix) · [Starting and forking chats](docs/user-guide.md#start-or-fork-a-chat)
 
-These paths have different contracts: Gemini has no hosted-search integration here, and not every native search option or Codex web command is supported. See [search compatibility and supported Codex versions](docs/llm-compatibility.md#web-search).
+### Opt-in Claude Code remote approvals & Away Mode
 
-## Models and Context Windows
+On the host, open a busy Claude session in Podium and choose **Enable remote approvals**. Confirm the hook installation, start a fresh Claude session, then switch **Away** on. Keep a Podium tab connected or set up a verified push device. [How it works and how to remove the hook](docs/user-guide.md#opt-in-claude-code-remote-approvals--away-mode)
 
-- **Claude Code:** Setup writes the selected model's compaction window and defaults the compaction threshold to 85% unless you already set one. For the supported 1M tier, it adds the client-side `[1m]` marker.
-- **Codex:** Setup writes `model_context_window` from the selected model's advertised `maxInputTokens`.
-- **Grok Build:** Setup writes `context_window` from the selected model's advertised `maxInputTokens`. Grok Build keeps its own client web search; the command does not point that tool at the proxy.
+### Copilot external replies
 
-AM prefers Copilot-provided usage metadata when available and estimates token counts otherwise. A local estimate can differ from provider usage; see [context-window handling](docs/claude-code-context-window.md) for the exact configuration and limits.
+In local **Environment Doctor → GitHub Copilot**, choose **Install**. Allow the extension in Copilot and reopen the session if needed. Wait for a local turn to finish. [Connector setup, repair and removal](docs/user-guide.md#copilot-external-replies)
 
-Run **Agent Maestro: Select Fallback Model** to choose a model for requests whose model ID cannot be matched. Exact and fuzzy matches take priority. Selecting `auto` leaves automatic model selection in effect; unavailable models can fall back to another available Copilot model.
+### Install Podium and enable notifications
 
-`GET /api/v1/lm/chatModels` lists models discovered by VS Code, including vendors that may not be proxy-eligible. The Output channel distinguishes eligible Copilot models.
+On iPhone or iPad with iOS or iPadOS 16.4 or later, open Podium in Safari and choose **Share → Add to Home Screen**. Sign in again from the installed app. Use the bell to enable alerts for approvals, questions and errors. Lock-screen text shows only the agent and event type. [Notifications and updates](docs/user-guide.md#install-podium-and-enable-notifications)
 
-## Configuration
+### Connect another machine
 
-Use VS Code settings for the following options. Port and default-Roo settings can be set per workspace; the other settings have application scope.
+**Experimental.** Pair another Agent Maestro host to see sessions from both computers together. Check the destination before approving a command or opening a file. Each computer applies its own permissions. [Pairing and recovery](docs/user-guide.md#connect-another-machine)
 
-| Setting                                     | Default                      | Purpose                                             |
-| ------------------------------------------- | ---------------------------- | --------------------------------------------------- |
-| `agent-maestro.proxyServerPort`             | `23333`                      | Proxy HTTP port                                     |
-| `agent-maestro.mcpServerPort`               | `23334`                      | MCP port                                            |
-| `agent-maestro.defaultRooIdentifier`        | `rooveterinaryinc.roo-cline` | Default Roo-compatible extension                    |
-| `agent-maestro.rooVariantIdentifiers`       | `["kilocode.kilo-code"]`     | Additional Roo variants to discover                 |
-| `agent-maestro.fallbackModelId`             | `""`                         | Fallback model; configure through the command above |
-| `agent-maestro.allowOutsideWorkspaceAccess` | `false`                      | Permit filesystem access outside the workspace      |
+## Access and authentication
 
-`AGENT_MAESTRO_PROXY_PORT` and `AGENT_MAESTRO_MCP_PORT` environment variables override the corresponding settings. Restart the extension host after changing ports or extension identifiers.
+Agent Maestro listens on all network interfaces. **Podium Anywhere requires the host’s Admin key** even after you sign in to a private VS Code tunnel. Use a separate **LLM key** for model clients. Keep Admin credentials out of client configuration.
 
-### Roo/Kilo and MCP Setup
+**Before using SSH local port forwarding or another transparent TCP tunnel, set both keys.** Forwarded requests can look local to Agent Maestro and follow the local columns below. [How Agent Maestro identifies local requests](docs/user-guide.md#remote-access)
 
-The MCP server normally uses port `23334` and requires the configured default Roo extension to provide a task manager. If only Kilo Code is installed, set `agent-maestro.defaultRooIdentifier` to `kilocode.kilo-code` and reload VS Code before starting MCP. HTTP task requests can also select an installed variant explicitly with `extensionId`.
+| Configured keys | Local model API  | Remote model API | Local Podium and control API | Remote Podium and control API |
+| --------------- | ---------------- | ---------------- | ---------------------------- | ----------------------------- |
+| None            | No key           | Blocked          | No key                       | Set Admin key on host         |
+| LLM only        | LLM key          | LLM key          | No key                       | Set Admin key on host         |
+| Admin only      | No key           | Admin key        | Admin login                  | Admin login                   |
+| Both            | LLM or Admin key | LLM or Admin key | Admin login                  | Admin login                   |
 
-**Install MCP Configuration** currently writes `http://localhost:23334/mcp` regardless of the configured port. If you use a custom MCP port, update that URL in the generated client configuration manually after installation.
+**Changed in v3.** An Admin key alone leaves direct local model access keyless. An LLM key alone leaves local Podium and the control API open to local processes. Set both keys to require credentials for both. [Key setup, headers and browser origins](docs/user-guide.md#access-and-authentication)
 
-### Gemini Settings and Existing Overrides
+### Migrating from Roo, Cline, or MCP task orchestration
 
-The configurator writes `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, and `GEMINI_TELEMETRY_ENABLED=false` to the chosen `.gemini/.env`, preserving an existing API key. It also sets `security.auth.selectedType` to `gemini-api-key` in the adjacent `settings.json`.
+Version 3 removes the Roo and Cline task APIs and the MCP task server. The model proxy and client setup commands remain available. Review the [access changes](#access-and-authentication) before upgrading a remote client.
 
-The configurator warns about a workspace-root `.env` that can override user settings. If Gemini still connects to an old endpoint, check that file and the launching environment as well as `.gemini/.env`.
+- Remove the **Agent Maestro** entry (`http://localhost:23334/mcp`) from Roo Code or Kilo Code if you used **Install MCP Configuration**. For scripted tasks use the client's own CLI.
+- Remove obsolete `agent-maestro.mcpServerPort`, `agent-maestro.mcpServerCorsOrigins`, `agent-maestro.rooVariantIdentifiers` and `agent-maestro.defaultRooIdentifier` entries from user and workspace settings. Remove `AGENT_MAESTRO_MCP_PORT` from your launch environment if set.
 
-## Access and Authentication
+## Troubleshooting and diagnostics
 
-Authentication is disabled by default. Two optional keys are stored in VS Code SecretStorage:
+- **Server unreachable?** The server starts automatically on port `23333` unless you change the port. Run **Agent Maestro: Get API Server Status** to check the port. If the server is stopped, run **Agent Maestro: Start API Server**.
+- **No models in the picker?** Check Copilot sign-in and model availability in the serving VS Code window.
+- **Missing a session?** Check **Environment Doctor** for the client and its history directory. Use **Show SDK & Exec** in the filters for automated sessions.
+- **Sharing a log?** Review it first. Diagnostics can include prompts, responses and file contents. [Logging details](docs/llm-compatibility.md#diagnostic-logs)
 
-- **Agent Maestro: Set LLM API Key** grants only the LLM routes. An empty value clears it.
-- **Agent Maestro: Set Admin API Key** grants every route, including `/api/v1` (tasks, files, workspace) and the MCP server. Choose **Generate a random key** (copied to the clipboard and not shown again), enter one manually (at least 16 printable ASCII characters, no spaces), or clear it.
-
-Generated placeholder client keys do not configure the server keys. Use separate values; AM warns if both keys are identical.
-
-| Configured keys | LLM routes           | `/api/v1/*`, `/openapi.json`, MCP |
-| --------------- | -------------------- | --------------------------------- |
-| None            | Allowed              | Allowed                           |
-| LLM only        | LLM key or Admin key | Rejected (403)                    |
-| Admin only      | Admin key            | Admin key                         |
-| Both            | LLM key or Admin key | Admin key                         |
-
-`GET /health` is always public. Send the key with:
-
-| Route prefix                 | Header                                              |
-| ---------------------------- | --------------------------------------------------- |
-| `/api/anthropic/*`           | `x-api-key: <key>`                                  |
-| `/api/openai/*`              | `Authorization: Bearer <key>`                       |
-| `/api/gemini/*`              | `x-goog-api-key: <key>`                             |
-| `/api/v1/*`, `/openapi.json` | `Authorization: Bearer <key>` or `x-api-key: <key>` |
-| MCP server                   | `Authorization: Bearer <key>` or `x-api-key: <key>` |
-
-If a stored key cannot be read at startup, the routes it protects return 503 until you set it again; AM never falls back to open access. Changing either key restarts the MCP server, so connected MCP clients must reconnect.
-
-See [complete request examples](docs/llm-compatibility.md#request-examples).
-
-### Claude Code with Authentication Enabled
-
-Set `ANTHROPIC_API_KEY` in the chosen settings file's `env` section and remove `ANTHROPIC_AUTH_TOKEN` there and from the launching environment. AM requires `x-api-key`; the configurator's `ANTHROPIC_AUTH_TOKEN` sends a bearer header instead. Keep `ANTHROPIC_BASE_URL` pointing to AM. Rerunning the configurator can reintroduce the token setting, so recheck these fields afterward. See Claude Code's [gateway authentication guidance](https://code.claude.com/docs/en/llm-gateway-rollout).
-
-### Remote Access
-
-Both servers listen on all interfaces. **Without keys, AM trusts anything that can reach its ports**, including LAN peers. Set an Admin API Key before exposing either port beyond your machine.
-
-To reach AM from another machine with VS Code port forwarding, forward ports `23333` and `23334` and keep the Ports-panel protocol at **HTTP**: AM serves plain HTTP and the tunnel supplies HTTPS. A **public** tunnel lets anyone reach AM, so the keys are the only protection. A **private** tunnel requires a dev tunnels sign-in that CLI clients cannot complete without extra tokens.
-
-### Browser Origins
-
-Requests that carry an `Origin` header (browsers) are rejected with 403 unless the origin is allowed. CLIs and SDKs send no `Origin` and are unaffected. To allow a web app, add its exact origin (`scheme://host[:port]`, such as `http://localhost:5173` or `https://xxxx.devtunnels.ms`) to:
-
-- `agent-maestro.proxyServerCorsOrigins` for the API server.
-- `agent-maestro.mcpServerCorsOrigins` for the MCP server.
-
-Changes apply without a restart. `*` allows any origin; combine it with keys, because AM logs a warning when `*` is used without any key. Origin checks stop drive-by web pages but are not authentication, and they do not cover DNS rebinding when no key is set. See the [remote demo requirements](examples/demo-site/README.md#remote-access).
-
-## API and Commands
-
-The default HTTP origin is `http://127.0.0.1:23333`. Inspect the running instance's [`/openapi.json`](http://127.0.0.1:23333/openapi.json) for routes and schemas; use the compatibility guides for supported protocol behavior and limits.
-
-| Interface               | Paths                                                                                                                      | Reference                                                                                                                |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Anthropic               | `/api/anthropic/v1/messages`, `/api/anthropic/v1/messages/count_tokens`, `/api/anthropic/v1/models`                        | [LLM compatibility](docs/llm-compatibility.md#endpoints)                                                                 |
-| OpenAI                  | `/api/openai/v1/models`, `/api/openai/v1/models/{model_id}`, `/api/openai/v1/chat/completions`, `/api/openai/v1/responses` | [LLM compatibility](docs/llm-compatibility.md#endpoints), [Responses compatibility](docs/openai-responses-api-design.md) |
-| Gemini                  | `/api/gemini/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`                              | [LLM compatibility](docs/llm-compatibility.md#endpoints)                                                                 |
-| Codex standalone search | `/api/openai/v1/alpha/search`                                                                                              | [Search compatibility](docs/llm-compatibility.md#web-search)                                                             |
-| Roo and Cline           | `/api/v1/roo/*`, `/api/v1/cline/task`                                                                                      | [Roo HTTP/SSE](docs/roo-routes-events.md)                                                                                |
-| Model discovery         | `/api/v1/lm/chatModels`, `/api/v1/lm/tools`                                                                                | Running OpenAPI document                                                                                                 |
-
-Use these Command Palette actions to manage the extension:
-
-- **Agent Maestro: Start API Server**, **Stop API Server**, **Restart API Server**, **Get API Server Status**.
-- **Agent Maestro: Start MCP Server**, **Stop MCP Server**, **Get MCP Server Status**, **Install MCP Configuration**.
-- **Agent Maestro: Get Extensions Status**.
-- **Agent Maestro: Set LLM API Key** and **Set Admin API Key** to configure server authentication; see [Access and Authentication](#access-and-authentication).
-- **Agent Maestro: Set Exa API Key** to configure or clear an optional search-provider key.
-- **Agent Maestro: Configure Copilot Prompt Cache** to choose **Implicit** (`false`, recommended for AM) or **Explicit** (`true`, uses prompt cache breakpoints). Startup cache warnings use a modal dialog; settings change only after confirmation. Successfully applying implicit mode resets the reminder, so a later mode change can trigger a new warning.
-
-## Troubleshooting and Diagnostics
-
-| Symptom                                       | First check                                                                                                              |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Connection refused                            | Keep the VS Code window open; check **Get API Server Status** and the client's configured port.                          |
-| No models in the setup picker                 | Check Copilot sign-in, model access, and model-discovery messages in AM Output.                                          |
-| HTTP 401                                      | Match the server key and provider-specific header; see the Claude Code authentication note above.                        |
-| HTTP 403 from a browser app                   | Add the app's exact origin to `agent-maestro.proxyServerCorsOrigins` or `mcpServerCorsOrigins`.                          |
-| HTTP 403 on `/api/v1` or MCP                  | Only the LLM key is set; run **Set Admin API Key** and send that key.                                                    |
-| Client answers but AM has no matching request | Start a new client session and inspect its active provider/base URL and project/environment overrides.                   |
-| MCP unavailable with Kilo                     | Select Kilo as the default Roo extension and reload; check the generated MCP URL for custom ports.                       |
-| GPT requests always show `cache_read: 0`      | Run **Configure Copilot Prompt Cache** and choose **Implicit** (`false`, recommended for AM); see the explanation below. |
-
-Start with the **Agent Maestro** Output channel. Supported LLM request failures also append diagnostics to a timestamped `*-debug.log` in the first workspace folder when file logging succeeds; the error response includes the path when available.
-
-**GPT-5.6 / GPT-6 cache misses:** Copilot experiments can enable explicit prompt caching even if you have never configured it. AM's LM API requests do not carry the required cache breakpoints, so supported models can repeatedly report `cache_read: 0` despite sharing a long prefix after warm-up, increasing token costs.
-
-In **the VS Code window running AM**, open the Command Palette (`Ctrl+Shift+P` on Windows/Linux, `Cmd+Shift+P` on macOS), run **Agent Maestro: Configure Copilot Prompt Cache**, and choose **Implicit** (`false`, recommended for AM), the first option. This saves User settings and clears the current Workspace override after confirmation. It also affects native Copilot Chat and other windows using those User settings; other workspaces' overrides remain unchanged. New requests use the updated mode without a reload. See [GPT prompt cache](docs/copilot-gpt-prompt-cache.md) for details and other causes of zero cache hits.
-
-**Review every log before sharing it.** Known Anthropic message fields are redacted in diagnostic files, but system prompts, tool definitions, unknown fields, and error details can remain. Raw OpenAI/Gemini request bodies are not redacted. Debug-level Output logs are a separate channel and can contain request or response content. See the [logging scope](docs/llm-compatibility.md#diagnostic-logs).
-
-## Development and Further Reading
-
-- [Documentation index](docs/README.md): current guides, runbooks, and dated design records.
-- [Testing guide](docs/testing.md) and [contributor instructions](AGENTS.md).
-- [Roo extension API notes](docs/roo-code/README.md) and [remote demo](examples/demo-site/README.md).
-- [Changelog](CHANGELOG.md), including migration details for older versions.
-
-Potential future work includes code-server deployment support, richer orchestration for Claude Code/Codex, and task scheduling. These are roadmap items, not supported interfaces.
-
-[Report a bug or request a feature](https://github.com/Joouis/agent-maestro/issues).
+[User guide](docs/user-guide.md) · [Documentation index](docs/README.md) · [Testing](docs/testing.md) · [Contributing](AGENTS.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/Joouis/agent-maestro/issues)
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). Instrument Sans, JetBrains Mono and Newsreader are distributed under the [SIL Open Font License 1.1](assets/fonts/OFL.txt).

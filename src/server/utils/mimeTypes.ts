@@ -16,6 +16,7 @@ export const MIME_TYPES: Record<string, string> = {
   ".xml": "application/xml",
   ".xhtml": "application/xhtml+xml",
   ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
 
   // JavaScript and TypeScript
   ".js": "application/javascript",
@@ -24,6 +25,7 @@ export const MIME_TYPES: Record<string, string> = {
   ".ts": "application/typescript",
   ".tsx": "text/tsx",
   ".json": "application/json",
+  ".webmanifest": "application/manifest+json",
   ".json5": "application/json5",
   ".jsonc": "application/jsonc",
 

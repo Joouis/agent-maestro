@@ -1,4 +1,4 @@
-import { FinishReason, type Part } from "@google/genai";
+import type { FinishReason, Part } from "@google/genai";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import { Context } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -680,7 +680,7 @@ export function registerGeminiRoutes(
               parts,
               role: "model",
             },
-            finishReason: FinishReason.STOP,
+            finishReason: "STOP" as FinishReason,
             index: 0,
           },
         ],
@@ -978,7 +978,7 @@ export function registerGeminiRoutes(
                           },
                         }
                       : {}),
-                  finishReason: FinishReason.STOP,
+                  finishReason: "STOP" as FinishReason,
                   index: 0,
                 },
               ],
@@ -1024,7 +1024,7 @@ export function registerGeminiRoutes(
                     ],
                     role: "model",
                   },
-                  finishReason: FinishReason.OTHER,
+                  finishReason: "OTHER" as FinishReason,
                   index: 0,
                 },
               ],

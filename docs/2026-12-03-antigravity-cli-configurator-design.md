@@ -103,8 +103,8 @@ Rules:
 ```mermaid
 flowchart TD
   A[Configure Antigravity CLI Settings] --> K{AM API keys}
-  K -->|locked, only Admin, or LLM = Admin| X[Stop with a fix-it message]
-  K -->|LLM key or none| Q[AM LLM key or placeholder<br/>see API key choice]
+  K -->|locked or LLM = Admin| X[Stop with a fix-it message]
+  K -->|distinct LLM key or no LLM key| Q[AM LLM key or placeholder<br/>see API key choice]
   Q --> P[Plan targets for this platform]
   P -->|targets found| F{Consent: list settings.json + targets}
   P -->|none| N{No shell profile: show export lines}
@@ -145,9 +145,9 @@ The key depends only on AM's own authentication state:
 
 | AM keys                          | Key written                                                  |
 | -------------------------------- | ------------------------------------------------------------ |
-| none                             | Placeholder                                                  |
+| none or only Admin key           | Placeholder                                                  |
 | LLM key set, distinct from Admin | AM LLM API Key                                               |
-| only Admin key, or LLM = Admin   | None: stop and ask the user to set a distinct LLM API Key    |
+| LLM = Admin                      | None: stop and ask the user to set a distinct LLM API Key    |
 | either key locked                | None: stop; LLM routes return 503 until the key is set again |
 
 - An existing `GEMINI_API_KEY` is never kept. The consent dialog says it will be replaced, without showing its value; no key value is ever logged. Users of AM point agy at the proxy, so a real Google key has no role there, and never keeping it means no other credential can reach the user environment.

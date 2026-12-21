@@ -34,8 +34,12 @@ function createMockContext(
   };
 
   return {
+    env: { incoming: { socket: { remoteAddress: "127.0.0.1" } } },
     req: {
-      header: (name: string) => headers[name.toLowerCase()],
+      url: "http://localhost/",
+      raw: { headers: new Headers(headers) },
+      header: (name: string) =>
+        name === "host" ? "localhost" : headers[name.toLowerCase()],
       query: (name: string) => query[name],
     },
     json: (body: any, status: number) => {

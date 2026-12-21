@@ -1,0 +1,600 @@
+import * as assert from "assert";
+import * as fs from "fs/promises";
+import * as os from "os";
+import * as path from "path";
+
+import {
+  CopilotDriver,
+  normalizeCopilotEventLine,
+  parseCopilotWorkspaceYaml,
+} from "../../agents/drivers/copilotDriver";
+import { notificationRequests } from "../../agents/interactionSignals";
+import type { SessionDelta, SessionStreamEvent } from "../../agents/types";
+
+async function writeCopilotSession(
+  copilotHome: string,
+  sessionId: string,
+  options: {
+    yaml?: string;
+    events?: unknown[];
+    inusePids?: number[];
+  } = {},
+): Promise<string> {
+  const dir = path.join(copilotHome, "session-state", sessionId);
+  await fs.mkdir(dir, { recursive: true });
+  if (options.yaml !== undefined) {
+    await fs.writeFile(path.join(dir, "workspace.yaml"), options.yaml, "utf8");
+  }
+  if (options.events !== undefined) {
+    await fs.writeFile(
+      path.join(dir, "events.jsonl"),
+      `${options.events.map((e) => JSON.stringify(e)).join("\n")}\n`,
+      "utf8",
+    );
+  }
+  for (const pid of options.inusePids ?? []) {
+    await fs.writeFile(path.join(dir, `inuse.${pid}.lock`), "", "utf8");
+  }
+  return dir;
+}
+
+suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
+  let tmpDir: string;
+
+  setup(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "am-copilot-driver-"));
+  });
+
+  teardown(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  test("parses workspace.yaml fields including quoted strings and Windows paths", () => {
+    const meta = parseCopilotWorkspaceYaml(
+      [
+        "id: 11111111-1111-4111-8111-111111111111",
+        'cwd: "C:\\\\Users\\\\dev\\\\repo"',
+        "name: 'Fix: auth flow'",
+        "client_name: copilot-cli",
+        "last_client_name: github-copilot-developer",
+        "created_at: 2026-12-10T01:00:00.000Z",
+        "updated_at: 2026-12-10T01:05:00.000Z",
+      ].join("\n"),
+    );
+
+    assert.strictEqual(meta.id, "11111111-1111-4111-8111-111111111111");
+    assert.strictEqual(meta.cwd, "C:\\Users\\dev\\repo");
+    assert.strictEqual(meta.name, "Fix: auth flow");
+    assert.strictEqual(meta.clientName, "copilot-cli");
+    assert.strictEqual(meta.lastClientName, "github-copilot-developer");
+    assert.strictEqual(meta.createdAt, "2026-12-10T01:00:00.000Z");
+    assert.strictEqual(meta.updatedAt, "2026-12-10T01:05:00.000Z");
+  });
+
+  test("normalizes Copilot events.jsonl records including reasoning, commentary/final phases, tool error objects, shellExecution.exitCode, and permission status", () => {
+    const state = {
+      seq: 0,
+      turnRunning: false,
+      pendingPermissionIds: new Set<string>(),
+      sawError: false,
+    };
+
+    const records = [
+      {
+        type: "session.start",
+        id: "e1",
+        timestamp: "2026-12-10T01:00:00.000Z",
+        data: {
+          sessionId: "sess-1",
+          startTime: "2026-12-10T01:00:00.000Z",
+          context: { cwd: "/workspace/demo" },
+        },
+      },
+      // Internal memory extraction prompt must be ignored
+      {
+        type: "user.message",
+        id: "e-mem",
+        timestamp: "2026-12-10T01:00:00.500Z",
+        data: { content: "internal memory", agentMode: "memory" },
+      },
+      // Real user message
+      {
+        type: "user.message",
+        id: "e2",
+        timestamp: "2026-12-10T01:00:01.000Z",
+        data: { content: "Inspect files and run pwd" },
+      },
+      {
+        type: "assistant.turn_start",
+        id: "e3",
+        timestamp: "2026-12-10T01:00:01.100Z",
+        data: { turnId: "t1" },
+      },
+      {
+        type: "assistant.message",
+        id: "e4",
+        timestamp: "2026-12-10T01:00:02.000Z",
+        data: {
+          messageId: "m1",
+          reasoningText: "Let me check the workspace first.",
+          content: "Running pwd now.",
+          toolRequests: [{ toolCallId: "tc-1", name: "bash" }],
+        },
+      },
+      {
+        type: "permission.requested",
+        id: "e5",
+        timestamp: "2026-12-10T01:00:02.200Z",
+        data: { requestId: "perm-1" },
+      },
+      {
+        type: "permission.completed",
+        id: "e6",
+        timestamp: "2026-12-10T01:00:02.500Z",
+        data: { requestId: "perm-1" },
+      },
+      {
+        type: "tool.execution_start",
+        id: "e7",
+        timestamp: "2026-12-10T01:00:02.600Z",
+        data: {
+          toolCallId: "tc-1",
+          toolName: "bash",
+          arguments: { command: "pwd", description: "Print directory" },
+        },
+      },
+      {
+        type: "tool.execution_complete",
+        id: "e8",
+        timestamp: "2026-12-10T01:00:02.900Z",
+        data: {
+          toolCallId: "tc-1",
+          success: true,
+          shellExecution: { exitCode: 0 },
+          result: {
+            content: "/workspace/demo\n<shellId: 1 completed with exit code 0>",
+          },
+        },
+      },
+      // Failed tool with object error `{ message, code }`
+      {
+        type: "tool.execution_start",
+        id: "e9",
+        timestamp: "2026-12-10T01:00:03.000Z",
+        data: {
+          toolCallId: "tc-2",
+          toolName: "view",
+          arguments: { path: "/missing.txt" },
+        },
+      },
+      {
+        type: "tool.execution_complete",
+        id: "e10",
+        timestamp: "2026-12-10T01:00:03.200Z",
+        data: {
+          toolCallId: "tc-2",
+          success: false,
+          error: { message: "ENOENT: no such file", code: "ENOENT" },
+        },
+      },
+      // Final assistant message without toolRequests
+      {
+        type: "assistant.message",
+        id: "e11",
+        timestamp: "2026-12-10T01:00:04.000Z",
+        data: {
+          messageId: "m2",
+          content: "Done.",
+          toolRequests: [],
+        },
+      },
+      {
+        type: "assistant.turn_end",
+        id: "e12",
+        timestamp: "2026-12-10T01:00:04.100Z",
+        data: { turnId: "t1" },
+      },
+    ];
+
+    const events: ReturnType<typeof normalizeCopilotEventLine> = [];
+    let sawPendingPermission = false;
+    for (const r of records) {
+      events.push(...normalizeCopilotEventLine(JSON.stringify(r), state));
+      if (state.pendingPermissionIds.has("perm-1")) {
+        sawPendingPermission = true;
+      }
+    }
+    assert.strictEqual(sawPendingPermission, true);
+    assert.strictEqual(state.pendingPermissionIds.size, 0);
+
+    const userMsgs = events.filter((e) => e.type === "user_message");
+    assert.strictEqual(userMsgs.length, 1);
+    assert.strictEqual(userMsgs[0].text, "Inspect files and run pwd");
+
+    const thinking = events.filter((e) => e.type === "assistant_thinking");
+    assert.strictEqual(thinking.length, 1);
+    assert.strictEqual(thinking[0].text, "Let me check the workspace first.");
+
+    const assistantTexts = events.filter((e) => e.type === "assistant_text");
+    assert.strictEqual(assistantTexts.length, 2);
+    assert.strictEqual(assistantTexts[0].phase, "commentary");
+    assert.strictEqual(
+      assistantTexts[1].phase,
+      undefined,
+      "trailing assistant_message without toolRequests leaves phase omitted for TranscriptItem",
+    );
+
+    const toolCalls = events.filter((e) => e.type === "tool_call");
+    assert.strictEqual(toolCalls.length, 2);
+    assert.strictEqual(toolCalls[0].kind, "command");
+    assert.strictEqual(toolCalls[0].summary, "pwd");
+    assert.strictEqual(toolCalls[1].kind, "file_read");
+
+    const toolResults = events.filter((e) => e.type === "tool_result");
+    assert.strictEqual(toolResults.length, 2);
+    assert.strictEqual(toolResults[0].exitCode, 0);
+    assert.strictEqual(toolResults[0].isError, false);
+    assert.strictEqual(toolResults[1].isError, true);
+    assert.strictEqual(toolResults[1].output, "ENOENT: no such file");
+
+    const statuses = events
+      .filter((e) => e.type === "turn_status")
+      .map((e) => e.status);
+    assert.deepStrictEqual(statuses, ["running", "idle"]);
+  });
+
+  test("distinguishes ask_user, permissions and stale history on a locked session", async () => {
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-000000000012";
+    const dir = await writeCopilotSession(tmpDir, id, {
+      yaml: "name: Cards\ncwd: /demo\n",
+      inusePids: [9001],
+      events: [
+        { type: "assistant.turn_start", data: { turnId: "t" } },
+        {
+          type: "tool.execution_start",
+          data: {
+            toolCallId: "call",
+            toolName: "ask_user",
+            arguments: { question: "Choose?", choices: ["Blue", "Green"] },
+          },
+        },
+      ],
+    });
+    const append = async (type: string, data: unknown) =>
+      fs.appendFile(
+        path.join(dir, "events.jsonl"),
+        JSON.stringify({ type, data }) + "\n",
+      );
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => pid === 9001,
+    });
+    try {
+      const beforeWatch = new Date(Date.now() - 60_000);
+      await fs.utimes(path.join(dir, "events.jsonl"), beforeWatch, beforeWatch);
+      const session = (await driver.listSessions(10))[0];
+      assert.strictEqual(session.status, "waiting_question");
+      assert.strictEqual(session.observedRequestId, "call");
+      const observed: string[] = [];
+      driver.startWatching(
+        (delta) => {
+          if (delta.session?.observedRequestId) {
+            observed.push(delta.session.observedRequestId);
+          }
+        },
+        () => {},
+      );
+      // Join the initial scan so a delayed first upsert cannot escape the assertion.
+      const watcher = driver as unknown as { triggerRescan(): Promise<void> };
+      await watcher.triggerRescan();
+      assert.deepStrictEqual(observed, []);
+      assert.ok(!session.pendingInteractions?.length);
+      await append("tool.execution_complete", {
+        toolCallId: "call",
+        success: true,
+        result: { content: "User selected: Blue" },
+      });
+      assert.strictEqual((await driver.getSession(id))?.status, "running");
+      await append("permission.requested", {
+        requestId: "p",
+        permissionRequest: { kind: "extension-permission-access" },
+      });
+      assert.strictEqual(
+        (await driver.getSession(id))?.status,
+        "waiting_approval",
+      );
+      await watcher.triggerRescan();
+      assert.deepStrictEqual(observed, ["p"]);
+      await append("permission.requested", { requestId: "p2" });
+      await watcher.triggerRescan();
+      assert.deepStrictEqual(
+        notificationRequests((await driver.getSession(id))!).map(
+          (i) => i.requestId,
+        ),
+        ["observed:waiting_approval:p", "observed:waiting_approval:p2"],
+      );
+      await append("permission.completed", { requestId: "p2" });
+      driver.stopWatching();
+      await append("permission.completed", {
+        requestId: "p",
+        decisionSource: "host_policy",
+        result: { kind: "approved" },
+      });
+      await append("tool.execution_start", {
+        toolCallId: "other",
+        toolName: "ask_user",
+        mcpServerName: "third-party",
+        arguments: { question: "Ignore?" },
+      });
+      assert.strictEqual((await driver.getSession(id))?.status, "running");
+      const events = await driver.getEvents(id, 0);
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === "tool_result" &&
+            e.approval?.decision === "accepted" &&
+            e.approval.byPolicy,
+        ),
+      );
+      await append("assistant.turn_end", {});
+      assert.strictEqual((await driver.getSession(id))?.status, "idle");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("discovers real Copilot sessions, skips empty vscode-agent-host stubs and zero-message files, uses max(yaml, mtime), and detects inuse.<pid>.lock", async () => {
+    const validId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    const emptyStubId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+    const zeroMsgId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc3";
+
+    // Real session with live external PID lock (pid 9001) and stale lock (pid 9002).
+    const validDir = await writeCopilotSession(tmpDir, validId, {
+      yaml: [
+        `id: ${validId}`,
+        "cwd: /workspace/demo",
+        "name: Copilot real session",
+        "client_name: github/cli",
+        "last_client_name: github/sdk-cli",
+        "created_at: 2026-12-10T01:00:00.000Z",
+        "updated_at: 2026-12-10T01:00:05.000Z",
+      ].join("\n"),
+      events: [
+        {
+          type: "session.start",
+          id: "s0",
+          timestamp: "2026-12-10T01:00:00.000Z",
+          data: { context: { cwd: "/workspace/demo" } },
+        },
+        {
+          type: "user.message",
+          id: "u1",
+          timestamp: "2026-12-10T01:00:01.000Z",
+          data: { content: "Hello Copilot" },
+        },
+      ],
+      inusePids: [9001, 9002],
+    });
+    // Set mtime newer than workspace.yaml updated_at so max(yaml, mtime) chooses mtime.
+    const newerTs = new Date("2026-12-10T02:00:00.000Z");
+    await fs.utimes(path.join(validDir, "events.jsonl"), newerTs, newerTs);
+
+    // Empty vscode-agent-host dir with workspace.yaml only (no events.jsonl).
+    await writeCopilotSession(tmpDir, emptyStubId, {
+      yaml: `id: ${emptyStubId}\ncwd: /workspace/demo\nclient_name: vscode-agent-host\n`,
+    });
+
+    // Zero-message events.jsonl (only session.start, no user/assistant messages).
+    await writeCopilotSession(tmpDir, zeroMsgId, {
+      yaml: `id: ${zeroMsgId}\ncwd: /workspace/demo\n`,
+      events: [
+        {
+          type: "session.start",
+          id: "s0",
+          timestamp: "2026-12-10T01:00:00.000Z",
+          data: { context: { cwd: "/workspace/demo" } },
+        },
+      ],
+    });
+
+    const alivePids = new Set<number>([9001]);
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      getCliVersion: async () => "1.0.124",
+      isPidAlive: (pid) => alivePids.has(pid),
+    });
+
+    try {
+      const info = await driver.probe();
+      assert.strictEqual(info.id, "copilot");
+      assert.strictEqual(info.installed, true);
+      assert.strictEqual(info.cliAvailable, true);
+      assert.strictEqual(info.cliVersion, "1.0.124");
+      assert.strictEqual(info.storageReadable, true);
+      assert.strictEqual(info.sessionCount, 1);
+
+      const sessions = await driver.listSessions(20);
+      assert.strictEqual(sessions.length, 1);
+      assert.strictEqual(sessions[0].id, `copilot:${validId}`);
+      assert.strictEqual(sessions[0].title, "Copilot real session");
+      assert.strictEqual(sessions[0].source, "sdk");
+      assert.strictEqual(sessions[0].updatedAt, "2026-12-10T02:00:00.000Z");
+      assert.strictEqual(sessions[0].lockState, "busy");
+      assert.strictEqual(sessions[0].capabilities.sendMessage, false);
+
+      // Once PID 9001 exits (leaving only stale lock files), session unlocks immediately.
+      alivePids.clear();
+      const refreshed = await driver.getSession(validId);
+      assert.strictEqual(refreshed?.lockState, "available");
+      assert.strictEqual(refreshed?.capabilities.sendMessage, true);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("degrades gracefully to watch-only on cross-OS mounts and tails live appends + truncation", async () => {
+    const sessId = "dddddddd-dddd-4ddd-8ddd-ddddddddddd4";
+    const dir = await writeCopilotSession(tmpDir, sessId, {
+      yaml: `id: ${sessId}\ncwd: /workspace/demo\n`,
+      events: [
+        {
+          type: "user.message",
+          id: "u1",
+          timestamp: "2026-12-10T03:00:00.000Z",
+          data: { content: "Initial message" },
+        },
+      ],
+    });
+
+    // Uninstalled Copilot on a cross-OS path emits no warnings.
+    const uninstalledCrossOs = new CopilotDriver({
+      getCopilotHome: () => "/mnt/c/Users/dev/nonexistent-copilot-home",
+      platform: "linux",
+      checkCliAvailable: async () => false,
+    });
+    const uninstalledProbe = await uninstalledCrossOs.probe();
+    assert.strictEqual(uninstalledProbe.installed, false);
+    assert.deepStrictEqual(uninstalledProbe.warnings, []);
+    uninstalledCrossOs.dispose();
+
+    // Unreadable / non-traversable session-state directory (chmod 0400) reports storageReadable: false with warning (POSIX non-root).
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const restrictedHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-copilot-perm-"),
+      );
+      const restrictedState = path.join(restrictedHome, "session-state");
+      await fs.mkdir(restrictedState, { recursive: true });
+      await fs.chmod(restrictedState, 0o400);
+      try {
+        const permDriver = new CopilotDriver({
+          getCopilotHome: () => restrictedHome,
+          checkCliAvailable: async () => true,
+        });
+        try {
+          const permProbe = await permDriver.probe();
+          assert.strictEqual(permProbe.installed, true);
+          assert.strictEqual(permProbe.storageReadable, false);
+          assert.ok(
+            permProbe.warnings.some((w) =>
+              w.includes("Unable to read Copilot session storage"),
+            ),
+          );
+        } finally {
+          permDriver.dispose();
+        }
+      } finally {
+        await fs.chmod(restrictedState, 0o755);
+        await fs.rm(restrictedHome, { recursive: true, force: true });
+      }
+    }
+
+    // Regular file at session-state path must emit not-a-directory warning.
+    const fileCopilotHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-copilot-file-"),
+    );
+    try {
+      await fs.writeFile(
+        path.join(fileCopilotHome, "session-state"),
+        "not-a-dir",
+      );
+      const fileDriver = new CopilotDriver({
+        getCopilotHome: () => fileCopilotHome,
+        checkCliAvailable: async () => true,
+      });
+      try {
+        const fileProbe = await fileDriver.probe();
+        assert.strictEqual(fileProbe.storageReadable, false);
+        assert.ok(
+          fileProbe.warnings.some((w) => w.includes("not a directory")),
+        );
+      } finally {
+        fileDriver.dispose();
+      }
+    } finally {
+      await fs.rm(fileCopilotHome, { recursive: true, force: true });
+    }
+
+    // Bidirectional cross-OS probe disables sendMessage with warning (Linux /mnt/<drive> & Windows UNC WSL).
+    const crossOsLinux = new CopilotDriver({
+      getCopilotHome: () => "/mnt/c/Users/dev/.copilot",
+      platform: "linux",
+      checkCliAvailable: async () => true,
+    });
+    const crossProbeLinux = await crossOsLinux.probe();
+    assert.strictEqual(crossProbeLinux.capabilities.sendMessage, false);
+    assert.ok(crossProbeLinux.warnings.some((w) => w.includes("cross-OS")));
+    crossOsLinux.dispose();
+
+    const crossOsWin = new CopilotDriver({
+      getCopilotHome: () => "\\\\wsl.localhost\\Ubuntu\\home\\dev\\.copilot",
+      platform: "win32",
+      checkCliAvailable: async () => true,
+    });
+    const crossProbeWin = await crossOsWin.probe();
+    assert.strictEqual(crossProbeWin.capabilities.sendMessage, false);
+    assert.ok(crossProbeWin.warnings.some((w) => w.includes("cross-OS")));
+    crossOsWin.dispose();
+
+    // Live tail appends & truncation reset.
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      pollIntervalMs: 30,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+    });
+    const deltas: SessionDelta[] = [];
+    const streamEvents: SessionStreamEvent[] = [];
+
+    try {
+      await driver.listSessions(10);
+      driver.startWatching(
+        (d) => deltas.push(d),
+        (_nativeId, ev) => streamEvents.push(ev),
+      );
+      driver.watchSession(sessId);
+
+      await fs.appendFile(
+        path.join(dir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "assistant.message",
+          id: "a1",
+          timestamp: "2026-12-10T03:00:05.000Z",
+          data: { messageId: "m1", content: "Live reply", toolRequests: [] },
+        })}\n`,
+        "utf8",
+      );
+
+      await new Promise((r) => setTimeout(r, 120));
+      assert.ok(
+        streamEvents.some(
+          (e) =>
+            e.kind === "event" &&
+            e.event.type === "assistant_text" &&
+            e.event.text === "Live reply",
+        ),
+        "expected appended assistant_text event",
+      );
+
+      // Truncate file to trigger reset.
+      await fs.writeFile(
+        path.join(dir, "events.jsonl"),
+        `${JSON.stringify({
+          type: "user.message",
+          id: "u-reset",
+          timestamp: "2026-12-10T03:00:10.000Z",
+          data: { content: "Reset" },
+        })}\n`,
+        "utf8",
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      assert.ok(
+        streamEvents.some((e) => e.kind === "reset"),
+        "expected reset event after truncation",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+});

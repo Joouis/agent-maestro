@@ -1,95 +1,142 @@
-import { motion } from "framer-motion";
+import { ArrowUpRight } from "lucide-react";
+import { useState } from "react";
 
-const demos = [
+const steps = [
   {
-    title: "One-Click Claude Code Setup",
-    description:
-      "Configure Claude Code to use VS Code's language models with a single command. Automatic endpoint configuration and model discovery.",
-    gif: "https://media.githubusercontent.com/media/Joouis/agent-maestro/main/assets/configure-claude-code-demo.gif",
+    label: "Activity",
+    title: "Find the session",
+    detail:
+      "Open Activity on your phone. Claude’s request appears above the running sessions.",
+    image: "activity",
+    alt: "Activity shows a Claude approval and a Copilot question above two running sessions.",
   },
   {
-    title: "Agent Maestro in Action",
-    description:
-      "See how Agent Maestro orchestrates AI agents, manages tasks, and provides real-time updates through its powerful API.",
-    gif: "https://media.githubusercontent.com/media/Joouis/agent-maestro/main/assets/agent-maestro-demo.gif",
+    label: "File",
+    title: "Read the change",
+    detail:
+      "Tap login.ts in the conversation. The redirect now waits for the session to load.",
+    image: "inspect",
+    alt: "The source preview highlights the line that waits for session.refresh() in login.ts.",
+  },
+  {
+    label: "Test",
+    title: "Approve one test run",
+    detail:
+      "Check the folder and command, then choose Allow once. The tests run on your computer.",
+    image: "approve",
+    alt: "Claude requests permission to run pnpm test login.test.ts in /studio/web. The choices include Allow once and Decline.",
+  },
+  {
+    label: "Reply",
+    title: "Send a follow-up",
+    detail:
+      "Three tests pass. Ask about expired sessions and see the fourth result in the same thread.",
+    image: "reply",
+    alt: "The developer asks about expired sessions. Claude adds the case and reports that all four tests pass.",
   },
 ];
 
-const Demo = () => {
+export default function Demo() {
+  const [selected, setSelected] = useState(0);
+  const current = steps[selected];
   return (
-    <section id="demo" className="py-24 md:py-32 relative overflow-hidden">
-      {/* Background gradient */}
-      <div className="absolute inset-0 hero-gradient opacity-50" />
-
-      <div className="container mx-auto px-6 relative z-10">
-        {/* Section header */}
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true }}
-          transition={{ duration: 0.5 }}
-          className="text-center max-w-2xl mx-auto mb-16"
-        >
-          <h2 className="text-3xl md:text-4xl font-bold mb-4">
-            See It <span className="text-gradient">In Action</span>
+    <section
+      id="demo"
+      aria-labelledby="demo-title"
+      className="border-b bg-gradient-to-b from-[#0a1425] to-background"
+    >
+      <div className="page-section grid items-center gap-x-8 gap-y-5 md:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] lg:gap-x-20">
+        <div className="md:col-start-2 md:self-end">
+          <div className="flex items-center gap-3 text-sm text-slate-400">
+            <span className="font-newsreader text-xl text-blue-300">
+              Podium
+            </span>
+            <span aria-hidden="true" className="h-px w-7 bg-slate-600" />
+            Sample session
+          </div>
+          <h2 id="demo-title" className="section-heading mt-4">
+            From desk{" "}
+            <span className="font-newsreader text-blue-300">to phone.</span>
           </h2>
-          <p className="text-muted-foreground text-lg">
-            Watch how Agent Maestro simplifies AI integration in your
-            development workflow.
+          <p className="section-copy mt-4">
+            Claude Code needs permission to test a login fix. Follow the
+            conversation in Podium while you’re away from your desk.
           </p>
-        </motion.div>
-
-        {/* Demo cards */}
-        <div className="space-y-16">
-          {demos.map((demo, index) => (
-            <motion.div
-              key={index}
-              initial={{ opacity: 0, y: 40 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true, margin: "-100px" }}
-              transition={{ duration: 0.6, delay: index * 0.2 }}
-              className={`flex flex-col ${
-                index % 2 === 1 ? "lg:flex-row-reverse" : "lg:flex-row"
-              } gap-8 lg:gap-12 items-center`}
-            >
-              {/* Demo GIF */}
-              <div className="flex-1 w-full">
-                <div className="demo-frame p-1">
-                  {/* Window chrome */}
-                  <div className="flex items-center gap-2 px-4 py-3 border-b border-border/50">
-                    <div className="flex gap-1.5">
-                      <div className="w-3 h-3 rounded-full bg-red-500/80" />
-                      <div className="w-3 h-3 rounded-full bg-yellow-500/80" />
-                      <div className="w-3 h-3 rounded-full bg-green-500/80" />
-                    </div>
-                    <div className="flex-1 text-center">
-                      <span className="text-xs text-muted-foreground font-mono">
-                        VS Code - Agent Maestro
-                      </span>
-                    </div>
-                  </div>
-                  <img
-                    src={demo.gif}
-                    alt={demo.title}
-                    className="w-full h-auto"
-                    loading="lazy"
-                  />
-                </div>
-              </div>
-
-              {/* Demo description */}
-              <div className="flex-1 lg:max-w-md">
-                <h3 className="text-2xl font-bold mb-4">{demo.title}</h3>
-                <p className="text-muted-foreground leading-relaxed">
-                  {demo.description}
-                </p>
-              </div>
-            </motion.div>
-          ))}
+          <div
+            role="group"
+            aria-label="Walk through the login fix"
+            className="mt-6 grid grid-cols-4 max-md:border-y md:grid-cols-1"
+          >
+            {steps.map((step, index) => (
+              <button
+                type="button"
+                key={step.image}
+                aria-label={step.label + " · " + step.title}
+                aria-pressed={selected === index}
+                aria-controls="podium-screen"
+                onClick={() => setSelected(index)}
+                className="demo-step group relative flex min-w-0 items-center justify-center gap-4 py-3.5 text-sm text-slate-300 transition-colors hover:text-white aria-pressed:text-blue-300 md:justify-start md:py-3 md:text-left md:text-base"
+              >
+                <span className="absolute inset-x-0 bottom-0 h-0.5 group-aria-pressed:bg-blue-300 md:hidden" />
+                <span
+                  aria-hidden="true"
+                  className="relative hidden size-8 shrink-0 self-start place-items-center rounded-full border border-slate-600 bg-[#0b1425] font-mono text-xs text-slate-300 transition-colors group-hover:border-blue-300 group-aria-pressed:border-blue-300 group-aria-pressed:bg-blue-300 group-aria-pressed:text-slate-950 md:grid"
+                >
+                  0{index + 1}
+                </span>
+                <span className="font-semibold md:hidden">{step.label}</span>
+                <span className="hidden flex-1 md:block">
+                  <span className="font-semibold">{step.title}</span>
+                  <span className="mt-1 block max-w-md text-[0.9375rem] leading-relaxed text-slate-400 group-aria-pressed:text-slate-200">
+                    {step.detail}
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+          <p
+            className="mt-4 min-h-[4.5rem] text-[0.9375rem] leading-6 text-slate-300 md:sr-only"
+            role="status"
+          >
+            {current.detail}
+          </p>
+        </div>
+        <figure
+          id="podium-screen"
+          className="relative isolate mx-auto w-full max-w-[33rem] md:col-start-1 md:row-span-2 md:row-start-1"
+        >
+          <div className="demo-light" aria-hidden="true" />
+          <div className="mx-auto w-[min(100%,17rem)] overflow-hidden rounded-[2rem] border-[6px] border-[#182942] shadow-2xl ring-1 ring-[#577598] md:w-[min(100%,19rem)] lg:w-[min(100%,20rem)]">
+            <img
+              src={"/demo/" + current.image + ".webp"}
+              alt={current.alt}
+              width="780"
+              height="1596"
+              loading="lazy"
+              className="block w-full"
+            />
+          </div>
+        </figure>
+        <div className="flex flex-wrap items-center justify-center gap-x-6 text-sm font-medium text-blue-300 md:col-start-2 md:justify-start md:self-start">
+          <a
+            className="inline-flex min-h-11 items-center gap-1 underline-offset-4 hover:underline"
+            href="/demo/desktop.png"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Desktop screenshot{" "}
+            <ArrowUpRight aria-hidden="true" className="size-4" />
+          </a>
+          <a
+            className="inline-flex min-h-11 items-center gap-1 underline-offset-4 hover:underline"
+            href="/demo/handoff.gif"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            12-second GIF <ArrowUpRight aria-hidden="true" className="size-4" />
+          </a>
         </div>
       </div>
     </section>
   );
-};
-
-export default Demo;
+}
