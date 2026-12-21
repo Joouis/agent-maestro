@@ -1,5 +1,9 @@
 # Changelog
 
+## v3.0.1 - 2026.12.21
+
+- Honor Claude Code effort settings on supported Claude models when thinking is enabled through the Anthropic Messages API.
+
 ## v3.0.0 - 2026.12.20
 
 ### Breaking Changes & Migration
