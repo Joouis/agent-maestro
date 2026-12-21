@@ -433,8 +433,10 @@ export function registerAnthropicRoutes(
       );
 
       // 4. Build VS Code Language Model request options
-      // Copilot only applies Claude's reasoning effort when _enableThinking is set.
-      const thinkingType = msgCreateParams.thinking?.type;
+      // Copilot Chat checks its private _enableThinking flag before applying Claude's effort.
+      const rawThinkingType = msgCreateParams.thinking?.type;
+      const thinkingType =
+        typeof rawThinkingType === "string" ? rawThinkingType.trim() : "";
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
         justification:
           "Anthropic-compatible /v1/messages endpoint with streaming support using VS Code Language Model API",

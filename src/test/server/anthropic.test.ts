@@ -1029,9 +1029,11 @@ suite("Anthropic thinking and effort", () => {
     },
     { thinking: { type: "between_tools" }, effort: "low", expected: true },
     { thinking: { type: "disabled" }, effort: "max", expected: undefined },
+    { thinking: { type: true }, effort: "max", expected: undefined },
+    { thinking: { type: "   " }, effort: "max", expected: undefined },
     { thinking: undefined, effort: "max", expected: undefined },
   ]) {
-    test(`forwards Copilot options when thinking is ${thinking?.type ?? "omitted"}`, async () => {
+    test(`forwards Copilot options when thinking is ${JSON.stringify(thinking?.type) ?? "omitted"}`, async () => {
       let sent:
         | (vscode.LanguageModelChatRequestOptions & {
             configuration?: CopilotModelConfiguration;
