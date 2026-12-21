@@ -16,6 +16,7 @@ import {
   findAnthropicModelById,
 } from "../../server/utils/anthropicModels";
 import { isResponseTooLongError } from "../../server/utils/languageModelErrors";
+import type { CopilotModelConfiguration } from "../../utils/chatModels";
 import { logger } from "../../utils/logger";
 import { WEBP_1024x935_BASE64 } from "../utils/imageMime.fixtures";
 
@@ -1012,6 +1013,67 @@ suite("Anthropic Conversion Utils Test Suite", () => {
       });
     });
   });
+});
+
+suite("Anthropic thinking and effort", () => {
+  for (const { thinking, effort, expected } of [
+    {
+      thinking: { type: "adaptive", display: "omitted" },
+      effort: "max",
+      expected: true,
+    },
+    {
+      thinking: { type: "enabled", budget_tokens: 1024 },
+      effort: undefined,
+      expected: true,
+    },
+    { thinking: { type: "between_tools" }, effort: "low", expected: true },
+    { thinking: { type: "disabled" }, effort: "max", expected: undefined },
+    { thinking: { type: true }, effort: "max", expected: undefined },
+    { thinking: { type: "   " }, effort: "max", expected: undefined },
+    { thinking: undefined, effort: "max", expected: undefined },
+  ]) {
+    test(`forwards Copilot options when thinking is ${JSON.stringify(thinking?.type) ?? "omitted"}`, async () => {
+      let sent:
+        | (vscode.LanguageModelChatRequestOptions & {
+            configuration?: CopilotModelConfiguration;
+          })
+        | undefined;
+      const client = createMockModel({
+        sendRequest: async (_messages, options) => {
+          sent = options;
+          return {
+            stream: (async function* () {
+              yield new vscode.LanguageModelTextPart("ok");
+            })(),
+            text: (async function* () {})(),
+          };
+        },
+      });
+      const app = new OpenAPIHono();
+      registerAnthropicRoutes(app, {
+        resolveChatModelClient: async () => ({ client }),
+      });
+      const response = await app.request("/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: client.id,
+          messages: [{ role: "user", content: "hi" }],
+          max_tokens: 4096,
+          thinking,
+          output_config: effort ? { effort } : undefined,
+        }),
+      });
+
+      assert.strictEqual(response.status, 200);
+      assert.ok(sent?.modelOptions);
+      assert.strictEqual(sent.modelOptions._enableThinking, expected);
+      assert.deepStrictEqual(sent.modelOptions.thinking, thinking);
+      assert.strictEqual(sent.modelOptions.max_tokens, 4096);
+      assert.strictEqual(sent.configuration?.reasoningEffort, effort);
+    });
+  }
 });
 
 suite("Anthropic response stop reason", () => {
