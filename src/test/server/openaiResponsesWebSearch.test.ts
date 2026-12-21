@@ -1,5 +1,6 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 import * as assert from "assert";
+import { encode } from "jpeg-js";
 import OpenAI from "openai";
 import * as vscode from "vscode";
 
@@ -260,9 +261,37 @@ const staleHandleOf = (model: vscode.LanguageModelChat) => {
 };
 
 suite("OpenAI Responses Server Web Search Test Suite", () => {
+  test("a web search validation message containing HTTP 413 stays a 400", async () => {
+    const app = createTestApp({
+      rounds: [],
+      provider: createProvider(async () => []),
+    });
+    const response = await app.request("/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-5.6-test",
+        input: "Check",
+        tools: [webSearchTool({ "HTTP 413": true })],
+      }),
+    });
+    assert.strictEqual(response.status, 400);
+    assert.match(await response.text(), /HTTP 413/);
+  });
   test("preserves 413 guidance for hosted search in JSON and SSE", async () => {
+    const data = encode(
+      { width: 800, height: 600, data: Buffer.alloc(800 * 600 * 4, 127) },
+      95,
+    ).data;
+    const image = {
+      type: "input_image",
+      image_url: "data:image/jpeg;base64," + data.toString("base64"),
+      detail: "auto",
+    };
     for (const stream of [false, true]) {
+      const requests: Parameters<typeof createRoundModel>[1] = [];
       const app = createTestApp({
+        requests,
         rounds: [{ chunks: [], error: new Error("Request Failed: 413") }],
         provider: createProvider(async () => []),
       });
@@ -271,12 +300,24 @@ suite("OpenAI Responses Server Web Search Test Suite", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "gpt-5.6-test",
-          input: "Check",
+          input: [
+            {
+              role: "user",
+              content: [image, image, { type: "input_text", text: "Check" }],
+            },
+          ],
           tools: [webSearchTool()],
           stream,
         }),
       });
       const body = await response.text();
+      assert.strictEqual(requests.length, 1);
+      assert.strictEqual(
+        requests[0].messages
+          .flatMap((m) => m.content)
+          .filter((p) => p instanceof vscode.LanguageModelDataPart).length,
+        2,
+      );
       assert.strictEqual(response.status, stream ? 200 : 413);
       const events = stream ? parseSseData(body) : [];
       if (stream) {

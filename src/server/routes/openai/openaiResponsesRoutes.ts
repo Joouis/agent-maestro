@@ -70,7 +70,7 @@ import {
   prepareOpenAIResponsesTools,
 } from "../../utils/openaiResponsesWebSearch";
 import {
-  imageBudget,
+  createImageWorkBudget,
   payloadError,
   shrinkHistoryImages,
 } from "../../utils/responseImages";
@@ -341,8 +341,10 @@ export function registerOpenaiResponsesRoutes(
       }
       let client = initialClient!;
 
-      logger.debug("/v1/responses payload:");
-      logger.debug(JSON.stringify(requestBody, null, 2));
+      if (logger.debugEnabled) {
+        logger.debug("/v1/responses payload:");
+        logger.debug(JSON.stringify(requestBody, null, 2));
+      }
       requestLifecycle = new LanguageModelRequestLifecycle(
         c.req.raw.signal,
         options.requestTimeoutMs,
@@ -360,12 +362,12 @@ export function registerOpenaiResponsesRoutes(
         client,
         convertResponsesInputToVSCode(input, instructions),
       );
+      const imageWork = createImageWorkBudget();
       if (client.vendor === "copilot") {
-        await shrinkHistoryImages(
-          vsCodeMessages,
-          cancellationToken,
-          imageBudget(requestBody),
-        );
+        await shrinkHistoryImages(vsCodeMessages, cancellationToken, {
+          tools: preparedTools.tools,
+          work: imageWork,
+        });
       }
       lmChatMessages = vsCodeMessages;
 
@@ -440,12 +442,10 @@ export function registerOpenaiResponsesRoutes(
               client.vendor !== "copilot" ||
               !payloadError(error) ||
               cancellationToken.isCancellationRequested ||
-              !(await shrinkHistoryImages(
-                vsCodeMessages,
-                cancellationToken,
-                0,
-                true,
-              ))
+              !(await shrinkHistoryImages(vsCodeMessages, cancellationToken, {
+                retry: true,
+                work: imageWork,
+              }))
             ) {
               throw error;
             }
@@ -931,15 +931,6 @@ export function registerOpenaiResponsesRoutes(
     } catch (error) {
       requestLifecycle?.dispose();
 
-      const oversized = payloadError(error);
-      if (oversized) {
-        return c.json(
-          {
-            error: { ...oversized, type: "invalid_request_error", param: null },
-          },
-          413,
-        );
-      }
       if (error instanceof ProviderReasoningError) {
         logger.error("Responses provider returned conflicting reasoning state");
         return c.json(
@@ -991,6 +982,17 @@ export function registerOpenaiResponsesRoutes(
       if (error instanceof LanguageModelClientDisconnectedError) {
         logger.info("/v1/responses | client disconnected");
         return new Response(null, { status: 499 });
+      }
+
+      const oversized = payloadError(error);
+      if (oversized) {
+        logger.warn("/v1/responses |", oversized.message);
+        return c.json(
+          {
+            error: { ...oversized, type: "invalid_request_error", param: null },
+          },
+          413,
+        );
       }
 
       logger.error("✕ /v1/responses |", error);

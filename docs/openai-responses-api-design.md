@@ -73,6 +73,7 @@ JSON `keepalive` events maintain Codex's SSE idle timer without replacing the Op
 
 - Invalid supported-contract inputs return structured HTTP 400 errors before dispatch.
 - Model resolution with no available fallback returns 404.
+- An upstream HTTP 413 returns HTTP 413 with `error.code` set to `request_too_large` for JSON. An open stream ends with `response.failed` and the same code in `response.error.code`. See [image resizing and retry limits](llm-compatibility.md#openai-responses).
 - Other failures return 500; unfinished requests time out after ten minutes, returning 504 before streaming.
 - Open streams use `response.failed` for errors/timeouts. Hosted-search output-budget exhaustion uses `response.incomplete` rather than successful completion.
 - A failed Exa attempt can yield a failed search item and a completed explanatory answer. Inspect item status as well as HTTP status.
