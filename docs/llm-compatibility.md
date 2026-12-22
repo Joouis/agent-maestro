@@ -93,7 +93,33 @@ Normalization does not execute tools, summarize result bodies, rewrite client se
 | Anthropic effort   | AM requests thinking from Copilot when `thinking.type` specifies a mode other than `disabled`, such as `adaptive` or `enabled`. Supported Claude models can then apply `output_config.effort`. Effort alone does not enable thinking. AM does not return thinking blocks.                                                                                                                                                                                                         |
 | Gemini thinking    | `generationConfig.thinkingConfig.thinkingLevel` (`MINIMAL` to `XHIGH`; `MODEL_DEFAULT` leaves the model default) enters Copilot configuration as reasoning effort. Copilot drops levels a model does not support, so AM moves Gemini efforts to the nearest supported level: `xhigh` only on Gemini 4 Neon and Hydrogen, `minimal` only on Gemini 3.6 Flash. Requests that set reasoning effort directly (OpenAI routes) are fitted the same way. `thinkingBudget` is not mapped. |
 
-Local estimates may differ from provider usage. Claude Code compaction settings and the 1M marker are documented in [context-window handling](claude-code-context-window.md). Provider behavior can change independently of AM; recheck model-specific effort handling when updating compatibility claims.
+Local estimates may differ from provider usage. Claude Code compaction settings and the 1M marker are documented in [context-window handling](claude-code-context-window.md).
+
+### Reasoning Effort and Temperature
+
+Effort controls reasoning depth. Temperature controls sampling randomness. Through the AM endpoints shown below, Copilot forwarded `low` and `high` for all 25 tested model IDs. Only the three Gemini models in this comparison retained the requested temperatures (`0`, `0.23`, `0.71`).
+
+_Verified 2026-12-21 with AM 3.0.1, VS Code 1.152.0-insider and Copilot Chat 0.80.2026121808._
+
+| Models tested                       | AM endpoint                               | Copilot request type | Outbound effort field  | Temperature |
+| ----------------------------------- | ----------------------------------------- | -------------------- | ---------------------- | ----------- |
+| Claude 5.5 and 5.6 (5)              | Anthropic Messages with adaptive thinking | `ChatMessages`       | `output_config.effort` | Omitted     |
+| Gemini 4 Carbon, Hydrogen, Neon (3) | Gemini `generateContent`                  | `ChatCompletions`    | `reasoning_effort`     | Preserved   |
+| GPT-5 and GPT-6 (12)                | OpenAI Responses                          | `ChatResponses`      | `reasoning.effort`     | Omitted     |
+| Microsoft MAI (4) and Grok 4.7 (1)  | OpenAI Responses                          | `ChatResponses`      | `reasoning.effort`     | Omitted     |
+
+- For **Claude**, use Messages with adaptive thinking. In the OpenAI Chat test with `reasoning_effort` set to `low` and `temperature` set to `0.39`, Copilot omitted effort for all five Claude IDs.
+- **Gemini** accepts `generationConfig.temperature` alongside `generationConfig.thinkingConfig.thinkingLevel`. AM maps `HIGH` to `high`.
+- **GPT-5 and GPT-6** used `ChatResponses` even through AM's Chat Completions endpoint. Copilot forwarded `reasoning.effort` set to `none` for `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-sol-fast`, `gpt-6-luna` and `gpt-6-sol`. Separate requests with `none` still omitted `temperature` and `top_p`.
+
+On `ChatResponses`, Copilot [originally deleted temperature](https://github.com/microsoft/vscode-copilot-chat/blob/947b1b0423aebf171daabd8d592cfced0fa647be/src/platform/endpoint/node/chatEndpoint.ts#L254-L255) and [now omits it during request construction](https://github.com/microsoft/vscode-copilot-chat/pull/764). In a separate test on one model per vendor, sending a nonstandard boolean `reasoning` value (`true` or `false`) had no effect on temperature forwarding.
+
+Direct API rules vary. [Anthropic](https://platform.claude.com/docs/en/build-with-claude/working-with-messages) advises omitting temperature. [OpenAI](https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra) restricts it on GPT-6 with reasoning enabled. [xAI](https://docs.grok.com/developers/model-capabilities/text/best-practices) recommends `0.7` for Grok 4.7. Copilot omitted the temperature field for Grok in our tests.
+
+**Verify forwarding** after upgrades with a distinctive prompt, effort `high` (`HIGH` for Gemini) and temperature `0.71`.
+
+1. Run **Developer: Show Chat Debug View** in the VS Code window hosting AM. Match the prompt and model, then inspect `reasoning` or `otherOptions` under **Metadata**.
+2. Right-click the same request, choose **Show Raw Request Body** and compare the JSON with what the client sent. Claude's effort appeared only here. Logs show what Copilot sent, but cannot confirm the provider's sampling behavior. [Redact sensitive content](#diagnostic-logs) before sharing.
 
 ## Streaming and Cancellation
 
