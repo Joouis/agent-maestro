@@ -1394,6 +1394,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       const blocked = {
         ...raw,
         externalReplyBlockedReason: "Checking idle status",
+        externalReplyUpdateAge: "4m ago",
       };
       const peer = { id: "ep123456", name: "MacBook" };
       assert.strictEqual(
@@ -1403,6 +1404,14 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       assert.strictEqual(
         federateSession(peer, blocked, true)?.externalReplyBlockedReason,
         blocked.externalReplyBlockedReason,
+      );
+      assert.strictEqual(
+        federateSession(peer, blocked)?.externalReplyUpdateAge,
+        undefined,
+      );
+      assert.strictEqual(
+        federateSession(peer, blocked, true)?.externalReplyUpdateAge,
+        "4m ago",
       );
       raw.externalReplyToken = "private-token";
       raw.externalReplyContext = "a".repeat(64);

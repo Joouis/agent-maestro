@@ -333,12 +333,14 @@ export function federateSession(
   if (
     !allowExternal &&
     (raw.externalReplyBlockedReason !== undefined ||
+      raw.externalReplyUpdateAge !== undefined ||
       raw.externalReplyContext !== undefined ||
       raw.externalReplyToken !== undefined ||
       raw.capabilities.replyToExternalSession !== undefined)
   ) {
     const {
       externalReplyBlockedReason: _blockedReason,
+      externalReplyUpdateAge: _updateAge,
       externalReplyContext: _context,
       externalReplyToken: _token,
       ...session
