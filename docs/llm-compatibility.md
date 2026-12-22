@@ -79,7 +79,7 @@ Complete inbound snapshots are normalized before dispatch. Calls without results
 
 For Gemini models, Agent Maestro groups a complete set of parallel results into one reply and orders them by the original calls' IDs. This preserves the association when repeated calls to the same tool finish out of order.
 
-Normalization does not execute tools, summarize result bodies, rewrite client sessions, or change newly generated response IDs. The [normalization design](2026-09-04-tool-history-normalization-design.md) specifies turn boundaries and conflict rules. Gemini Live/NON_BLOCKING incremental results are outside this finite-history contract.
+Normalization does not execute tools, summarize result bodies, rewrite client sessions, or change newly generated response IDs. The [pairing implementation](../src/server/utils/toolResultPairing.ts) defines turn boundaries and handles conflicting results. The [normalization design](records/2026-09-04-tool-history-normalization-design.md) explains the original decisions. Gemini Live/NON_BLOCKING incremental results are outside this finite-history contract.
 
 ## Usage, Context, and Reasoning
 
@@ -97,9 +97,12 @@ Local estimates may differ from provider usage. Claude Code compaction settings 
 
 ## Streaming and Cancellation
 
-The [heartbeat note](2026-08-11-sse-heartbeats.md) is authoritative for wire frames: Anthropic uses ping events, Chat uses comments, Responses uses JSON `keepalive` events, and Gemini uses blank lines. Heartbeats do not add generated content or extend request deadlines.
+The [heartbeat note](sse-heartbeats.md) is authoritative for wire frames: Anthropic uses ping events, Chat uses comments, Responses uses JSON `keepalive` events, and Gemini uses blank lines. Heartbeats do not add generated content or extend request deadlines.
 
-Anthropic Messages, both OpenAI generation endpoints, and Gemini **streaming** cancel unfinished requests after ten minutes or on client disconnect. Non-streaming timeouts on the first three return HTTP 504. Open Anthropic/OpenAI streams use their error events; Gemini sends a final ordinary SSE data frame containing error text and a candidate with `finishReason: "OTHER"`, then closes. A client disconnect closes the stream without a replacement response. Do not infer the same lifecycle guarantee for Gemini non-streaming generation or token-count endpoints.
+Anthropic Messages, OpenAI Chat Completions and Responses, and Gemini `generateContent` and `streamGenerateContent` cancel unfinished model requests after ten minutes or on client disconnect. Token-count endpoints have separate handling.
+
+- **Before response headers are sent**, timeouts return HTTP 504. Gemini returns a JSON error with `DEADLINE_EXCEEDED` for both `generateContent` and `streamGenerateContent` at this stage. Check the HTTP status before parsing events. If the client disconnects first, the handler returns an empty response with status 499 internally.
+- **After an SSE stream opens**, Anthropic and OpenAI report timeouts through stream error events. Gemini sends a final SSE data frame containing error text and a candidate with `finishReason: "OTHER"`, then closes. A client disconnect closes the stream without a replacement response.
 
 ## Web Search
 
@@ -137,7 +140,7 @@ Use the model selected by the configurator. `click`, image search, screenshots, 
 
 Direct page targets must be public HTTP(S) URLs. Local DNS/address checks are defense in depth, not a guarantee against provider-side SSRF or DNS rebinding: Exa fetches with its own resolver.
 
-Protocol rationale and exact validation rules: [Anthropic search](2026-08-26-anthropic-server-web-search-design.md), [Responses search](2026-08-30-openai-responses-web-search-design.md), [standalone search](2026-08-31-codex-standalone-web-search-design.md).
+For the exact options accepted by this checkout, see the validators for [Anthropic](../src/server/utils/anthropicWebSearch.ts), [Responses](../src/server/utils/openaiResponsesWebSearch.ts) and [Codex standalone](../src/server/webSearch/codexStandaloneWebSearch.ts). The original designs explain the trade-offs behind [Anthropic search](records/2026-08-26-anthropic-server-web-search-design.md), [Responses search](records/2026-08-30-openai-responses-web-search-design.md) and [standalone search](records/2026-08-31-codex-standalone-web-search-design.md).
 
 ### Grok Build
 

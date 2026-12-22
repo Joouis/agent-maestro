@@ -60,7 +60,7 @@ child tool's description so they remain available to the model. Custom-tool
 
 Stable search is implemented. Search produces a public `web_search_call` item, final text, and `url_citation` annotations. These are synthesized from Exa sources, not OpenAI-native ranking or claim-level citations. Other annotations remain empty. The tested model scope is GPT-5-family models; AM does not enforce this by model-name matching.
 
-The [LLM search guide](llm-compatibility.md#web-search) covers configuration and limits. The [search design](2026-08-30-openai-responses-web-search-design.md) records exact option validation, output budgeting, isolation, and success/failure event order. Codex's experimental `/alpha/search` endpoint is a distinct contract.
+The [LLM search guide](llm-compatibility.md#web-search) covers configuration and limits. See [implementation and verification](#implementation-and-verification) for current validation rules and tests. The [search design](records/2026-08-30-openai-responses-web-search-design.md) explains the original choices about output budgets, isolation and event ordering. Codex's experimental `/alpha/search` endpoint is a distinct contract.
 
 ## Streaming and Errors
 
@@ -68,7 +68,7 @@ Lifecycle events begin with `response.created` and `response.in_progress`. Outpu
 
 JSON and SSE preserve source ordering equally, whether or not reasoning is present. Text before and after a tool call remains in separate message items; non-streaming responses no longer concatenate that text ahead of the tool call. On replay, intervening assistant output does not break pending tool pairs; independent user messages and system/developer instructions still delimit tool turns. Hosted-search synthesis keeps reasoning between its original text segments, with citation offsets local to each message and any missing source links appended to the final message.
 
-JSON `keepalive` events maintain Codex's SSE idle timer without replacing the OpenAI SDK's accumulated response. See [SSE heartbeats](2026-08-11-sse-heartbeats.md) for wire format, sequence numbers, and terminal ordering.
+JSON `keepalive` events maintain Codex's SSE idle timer without replacing the OpenAI SDK's accumulated response. See [SSE heartbeats](sse-heartbeats.md) for wire format, sequence numbers, and terminal ordering.
 
 - Invalid supported-contract inputs return structured HTTP 400 errors before dispatch.
 - Model resolution with no available fallback returns 404.

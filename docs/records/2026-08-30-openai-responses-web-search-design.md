@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented in [#243](https://github.com/Joouis/agent-maestro/pull/243); documentation checked on 2026-09-05. Streaming includes the later #250 heartbeat correction. This record explains protocol decisions; [Responses compatibility](openai-responses-api-design.md) is the current support reference. Check release notes for packaged availability.
+**Implemented in [#243](https://github.com/Joouis/agent-maestro/pull/243).** Documentation checked on 2026-09-05. Streaming includes the later #250 heartbeat correction. This record explains the original protocol decisions. See [Responses compatibility](../openai-responses-api-design.md) for current support. Check release notes for packaged availability.
 
 ## Decision
 
@@ -518,7 +518,7 @@ round but starts the Responses lifecycle immediately:
 
 1. Validate the complete request before opening the SSE stream.
 2. Emit `response.created` and `response.in_progress`.
-3. Buffer the first VS Code model round using the [Responses JSON keepalive contract](2026-08-11-sse-heartbeats.md).
+3. Buffer the first VS Code model round using the [Responses JSON keepalive contract](../sse-heartbeats.md).
 4. If no search is selected, replay the buffered ordinary output events.
 5. If search is selected, emit the web search lifecycle around the actual Exa
    call.
@@ -730,7 +730,7 @@ must not contain Anthropic or OpenAI request/response types.
   tool results, or credentials to a search query.
 - Search-provider diagnostics exclude credentials, full provider responses, and
   snippets. This does not sanitize other request/response logs; see
-  [diagnostic logs](llm-compatibility.md#diagnostic-logs).
+  [diagnostic logs](../llm-compatibility.md#diagnostic-logs).
 - Allow/block filters constrain retrieval but do not make retrieved content
   trustworthy.
 
@@ -753,7 +753,7 @@ must not contain Anthropic or OpenAI request/response types.
 
 ## Acceptance Criteria
 
-The [Responses search suite](../src/test/server/openaiResponsesWebSearch.test.ts) covers the field/outcome rules above. Review changes against these invariants:
+The [Responses search suite](../../src/test/server/openaiResponsesWebSearch.test.ts) covers the field/outcome rules above. Review changes against these invariants:
 
 - Validate declarations, nullable fields, includes, and tool choices before opening the stream; never broaden unsupported policy controls.
 - Preserve the model's search decision and client-tool precedence. Expose no tools to search-result synthesis or hosted search to an immediate client-tool continuation.
@@ -761,7 +761,7 @@ The [Responses search suite](../src/test/server/openaiResponsesWebSearch.test.ts
 - Keep text deltas, final text, Sources, annotations, item status, and the terminal response consistent.
 - Respect the single-provider/two-model-round limits, shared output budget, aggregated usage, cancellation, and timeout.
 
-Official SDK stream tests cover the Responses accumulator; manual model/client checks follow the [testing guide](testing.md#manual-validation). The validation tables above remain the source for individual edge cases.
+Official SDK stream tests cover the Responses accumulator. Manual model and client checks follow the [testing guide](../testing.md#manual-validation). The tables above capture the original edge cases. See the [current validation rules and tests](../openai-responses-api-design.md#implementation-and-verification) for the behavior of this checkout.
 
 ## References
 
@@ -769,4 +769,4 @@ Official SDK stream tests cover the Responses accumulator; manual model/client c
 - [OpenAI Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
 - [VS Code Language Model API](https://code.visualstudio.com/api/extension-guides/ai/language-model)
 - [Anthropic server web search design](./2026-08-26-anthropic-server-web-search-design.md)
-- [OpenAI Responses API design](./openai-responses-api-design.md)
+- [OpenAI Responses API design](../openai-responses-api-design.md)

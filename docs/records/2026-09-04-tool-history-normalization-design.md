@@ -2,7 +2,7 @@
 
 ## Status and Scope
 
-Implemented and validated on 2026-09-05 in [#252](https://github.com/Joouis/agent-maestro/pull/252). Baseline recorded on 2026-09-04: `main` at `f041fe1`, which includes [#251](https://github.com/Joouis/agent-maestro/pull/251). This is a design record; see [LLM compatibility](llm-compatibility.md#content-tools-and-history) for the current user-facing summary.
+**Implemented in [#252](https://github.com/Joouis/agent-maestro/pull/252)** and validated on 2026-09-05. The 2026-09-04 baseline was `main` at `f041fe1`, which includes [#251](https://github.com/Joouis/agent-maestro/pull/251). See [LLM compatibility](../llm-compatibility.md#content-tools-and-history) for current behavior.
 
 Unify **inbound history normalization** across Anthropic Messages, OpenAI Chat Completions / Responses (including custom tools), and Gemini GenerateContent. The goal is to send complete tool-call/result pairs to VS Code LM while preserving useful task progress.
 

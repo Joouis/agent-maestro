@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented in [#247](https://github.com/Joouis/agent-maestro/pull/247), including direct/reference `open`, `find`, and the Phase 2 configurator gate. Documentation checked on 2026-09-05. The rollout phases below record the original plan, not outstanding work. Use [LLM compatibility](llm-compatibility.md#web-search) for current setup and check release notes for packaged availability.
+**Implemented in [#247](https://github.com/Joouis/agent-maestro/pull/247).** This included direct and reference-based `open`, `find` and the Phase 2 configurator gate. Documentation checked on 2026-09-05. The phases below document the original rollout. Use [LLM compatibility](../llm-compatibility.md#web-search) for current setup and check release notes for packaged availability.
 
 This design targets the standalone web search protocol used by Codex
 `0.151.0-alpha.7.1`. The protocol is experimental and must be treated as a
@@ -739,7 +739,7 @@ document, or diagnostic log.
 
 The original plan had two stages: manual opt-in for query search, then automatic capability configuration only after direct/reference `open`, `find`, reference eviction, and anonymous failure recovery were validated. Both stages are implemented in #247.
 
-The configurator now writes the feature/provider capability and preserves `web_search = "disabled"`. Current manual settings are documented only in [LLM compatibility](llm-compatibility.md#codex-standalone-configuration). `click` and specialized commands remain unsupported and return recoverable tool output.
+The configurator now writes the feature/provider capability and preserves `web_search = "disabled"`. Current manual settings are documented only in [LLM compatibility](../llm-compatibility.md#codex-standalone-configuration). `click` and specialized commands remain unsupported and return recoverable tool output.
 
 ## Observability
 
@@ -769,7 +769,7 @@ content, keys, provider response bodies, or Codex metadata.
 
 ## Testing
 
-[Standalone search tests](../src/test/server/codexStandaloneWebSearch.test.ts) cover the pinned Codex request fixture and these invariants:
+[Standalone search tests](../../src/test/server/codexStandaloneWebSearch.test.ts) cover the pinned Codex request fixture and these invariants:
 
 - Distinguish malformed HTTP requests, recoverable operation failures, and internal errors.
 - Honor domain intersections, recency, location, cache-only policy, output budgets, and UTF-8/reference boundaries.
@@ -778,7 +778,7 @@ content, keys, provider response bodies, or Codex metadata.
 - Prove that conversation `input`, credentials, and request metadata do not enter Exa calls or diagnostics.
 - Preserve the existing hosted-search provider behavior after transport extraction.
 
-Tests mock Exa rather than consume provider quota. A supported real Codex client must also complete the sequence `POST /responses` → `POST /alpha/search` → `POST /responses`, including a reference-based follow-up. Record the exact binary version and use the [manual validation guidance](testing.md#manual-validation).
+Tests mock Exa rather than consume provider quota. A supported real Codex client must also complete the sequence `POST /responses` → `POST /alpha/search` → `POST /responses`, including a reference-based follow-up. Record the exact binary version and use the [manual validation guidance](../testing.md#manual-validation).
 
 ## Risks
 
@@ -844,7 +844,7 @@ Mitigation:
 
 ## Implementation Sequence
 
-Completed in #247: shared Exa transport extraction, protocol validation and output packing, bounded reference state, route registration, search/open/find, client capability configuration, documentation, and a minor changeset. The current [implementation](../src/server/webSearch/codexStandaloneWebSearch.ts) and tests supersede the original task checklist.
+Completed in #247: shared Exa transport extraction, protocol validation and output packing, bounded reference state, route registration, search/open/find, client capability configuration, documentation, and a minor changeset. The current [implementation](../../src/server/webSearch/codexStandaloneWebSearch.ts) and tests supersede the original task checklist.
 
 ## References
 
