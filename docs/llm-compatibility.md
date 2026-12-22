@@ -79,7 +79,7 @@ Complete inbound snapshots are normalized before dispatch. Calls without results
 
 For Gemini models, Agent Maestro groups a complete set of parallel results into one reply and orders them by the original calls' IDs. This preserves the association when repeated calls to the same tool finish out of order.
 
-Normalization does not execute tools, summarize result bodies, rewrite client sessions, or change newly generated response IDs. The [normalization design](records/2026-09-04-tool-history-normalization-design.md) specifies turn boundaries and conflict rules. Gemini Live/NON_BLOCKING incremental results are outside this finite-history contract.
+Normalization does not execute tools, summarize result bodies, rewrite client sessions, or change newly generated response IDs. The [pairing implementation](../src/server/utils/toolResultPairing.ts) defines turn boundaries and handles conflicting results. The [normalization design](records/2026-09-04-tool-history-normalization-design.md) explains the original decisions. Gemini Live/NON_BLOCKING incremental results are outside this finite-history contract.
 
 ## Usage, Context, and Reasoning
 
@@ -137,7 +137,7 @@ Use the model selected by the configurator. `click`, image search, screenshots, 
 
 Direct page targets must be public HTTP(S) URLs. Local DNS/address checks are defense in depth, not a guarantee against provider-side SSRF or DNS rebinding: Exa fetches with its own resolver.
 
-Protocol rationale and exact validation rules: [Anthropic search](records/2026-08-26-anthropic-server-web-search-design.md), [Responses search](records/2026-08-30-openai-responses-web-search-design.md), [standalone search](records/2026-08-31-codex-standalone-web-search-design.md).
+For the exact options accepted by this checkout, see the validators for [Anthropic](../src/server/utils/anthropicWebSearch.ts), [Responses](../src/server/utils/openaiResponsesWebSearch.ts) and [Codex standalone](../src/server/webSearch/codexStandaloneWebSearch.ts). The original designs explain the trade-offs behind [Anthropic search](records/2026-08-26-anthropic-server-web-search-design.md), [Responses search](records/2026-08-30-openai-responses-web-search-design.md) and [standalone search](records/2026-08-31-codex-standalone-web-search-design.md).
 
 ### Grok Build
 

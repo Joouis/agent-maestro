@@ -2,7 +2,7 @@
 
 ## Status
 
-Original proposal dated 2025-11-15; generation endpoints shipped in v2.4.0. This condensed record was reviewed on 2026-09-05. The old pseudocode is historical and is available in [repository history](https://github.com/Joouis/agent-maestro/blob/ad8f5420533109d6282d0f4549debe0be78536d1/docs/2025-11-15-gemini-routes-design.md).
+**Implemented in v2.4.0.** The original proposal for the generation endpoints dates to 2025-11-15. This condensed record was reviewed on 2026-09-05. The old pseudocode is historical and is available in [repository history](https://github.com/Joouis/agent-maestro/blob/ad8f5420533109d6282d0f4549debe0be78536d1/docs/2025-11-15-gemini-routes-design.md).
 
 For the implemented endpoint contract and examples, use [LLM compatibility](../llm-compatibility.md). Do not copy the original counting/stream helpers into current code.
 

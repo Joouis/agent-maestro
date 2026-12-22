@@ -50,10 +50,10 @@ For **planned work and experiments**, see the [Podium roadmap](podium/roadmap.md
 
 ## Runbooks and Contribution
 
-- **Develop** with the [contributor instructions](../AGENTS.md), [issue tracker](agents/issue-tracker.md) and [local test commands](testing.md#commands).
+- **Develop** with the [contributor instructions](../AGENTS.md), [issue tracker](agents/issue-tracker.md) and [testing guide](testing.md). Start with the [local test commands](testing.md#commands).
 - **Validate** the [Podium UI](../.agents/skills/podium-e2e/SKILL.md), [live proxy clients](../.agents/skills/proxy-e2e/SKILL.md) or [Codex collaboration](codex-multi-agent-e2e.md).
 - **Review** changes using [code review](../.agents/skills/code-review/SKILL.md) or [review council](../.agents/skills/review-council/SKILL.md).
-- **Prepare a release** with the [release procedure](../.claude/commands/release.md) and [testing guide](testing.md). The [live CLI regression](testing.md#pre-release-live-cli-regression) requires explicit approval and uses Copilot quota.
+- **Prepare a release** with the [release procedure](../.claude/commands/release.md) and [release validation steps](testing.md#release-validation). The [live CLI regression](testing.md#pre-release-live-cli-regression) requires explicit approval and uses Copilot quota.
 
 For work across the website, VS Code and Podium, start with the [product brief](../PRODUCT.md) and the [design system](../DESIGN.md). Keep the [component examples](../.impeccable/design.json) in sync with documented controls.
 
@@ -61,7 +61,7 @@ For work across the website, VS Code and Podium, start with the [product brief](
 
 ### Proxy and client design history
 
-These records explain the decisions and constraints at the time. Use the current guide in the last column when configuring a client or implementing a change.
+The documents in `records/` explain the decisions and constraints at the time. Use the current guide in the last column when configuring a client or implementing a change.
 
 | Record                                                                                         | Status                                                                  | Current guide                                                                |
 | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
@@ -71,7 +71,7 @@ These records explain the decisions and constraints at the time. Use the current
 | [Anthropic web search](records/2026-08-26-anthropic-server-web-search-design.md)               | Shipped in v2.13.0                                                      | [Web search](llm-compatibility.md#web-search)                                |
 | [Responses web search](records/2026-08-30-openai-responses-web-search-design.md)               | Implemented in [#243](https://github.com/Joouis/agent-maestro/pull/243) | [Hosted web search](openai-responses-api-design.md#hosted-web-search)        |
 | [Codex standalone search](records/2026-08-31-codex-standalone-web-search-design.md)            | Implemented in [#247](https://github.com/Joouis/agent-maestro/pull/247) | [Codex configuration](llm-compatibility.md#codex-standalone-configuration)   |
-| [Antigravity CLI configurator](records/2026-12-03-antigravity-cli-configurator-design.md)      | Implemented                                                             | [Antigravity CLI environment](user-guide.md#antigravity-cli-environment)     |
+| [Antigravity CLI configurator](records/2026-12-03-antigravity-cli-configurator-design.md)      | Shipped in v2.18.0                                                      | [Antigravity CLI environment](user-guide.md#antigravity-cli-environment)     |
 | [v2 authentication and origin policy](records/2026-11-15-api-authentication-design.md)         | Superseded in v3                                                        | [Current access matrix](../README.md#access-and-authentication)              |
 
 ### v3 release snapshot
@@ -80,6 +80,9 @@ The [v3.0.0 pre-release checklist](v3-release-checklist.md) preserves the Decemb
 
 ## Maintaining Documentation
 
-Keep only unfinished work on the Podium roadmap. When a feature ships, document its behavior in the relevant guide and remove the roadmap item.
+- **Current guides** describe the checked-out code. Give new pages short, lowercase names with hyphens, such as `sse-heartbeats.md`. Keep one primary reference per behavior, link to it from related pages and update its diagrams with the implementation. Only change a verification date after checking the behavior.
+- **Design records** go in `records/YYYY-MM-DD-topic.md`. Keep the original date. Start with the status (proposed, implemented or superseded), relevant version or PR, and a link to the current guide. Preserve the original evidence and trade-offs when the status changes. Label release evidence as a dated snapshot.
+- **Podium plans** belong on the roadmap until they ship. Then update the relevant guide and remove the completed item. When a client changes, update the driver matrix and retain dated observations with the tested versions and results.
+- **Stable links** matter to installed extensions, the website and repository skills. Keep public paths and linked headings intact. The [Responses reference](openai-responses-api-design.md) retains its original filename for this reason. Check relative links in both directions when moving a page.
 
-When a client changes, update its matrix entry and dated observations in the driver guide. Preserve the original client version, result and reason for a decision. Link to the responsible guide from other pages. Keep the source diagrams in sync with the implementation. Git retains the earlier development records.
+The author of a change updates the affected guides and record status in the same PR. Reviewers check the links and examples. Git history tracks authorship.

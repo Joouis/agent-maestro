@@ -43,6 +43,17 @@ Unit tests do not prove UI behavior or live provider compatibility. Record the A
 - Recheck [image MIME behavior](vscode-image-mime-defect.md) when changing the VS Code engine.
 - For documentation-only edits, check links, anchors, examples, and diagrams. Build the website if its source changes; model requests and a full extension-host run are unnecessary unless behavior also changes.
 
+## Release validation
+
+Follow the [release procedure](../.claude/commands/release.md) for approvals, versioning and the release PR. Use this checklist for each new candidate.
+
+1. Start from an up-to-date `main`. Run `pnpm changeset status` before versioning to include pending changesets already on `main`. Check the generated version, consumed changesets and release notes against that plan. Verify that older changelog entries remain intact.
+2. Check the [Gated Build](../.github/workflows/gated-build.yml) results for the candidate commit. It runs type checks, lint, the production build and extension tests. Run `pnpm test:web` separately.
+3. Run `pnpm vscode:package` and inspect the VSIX. Check the manifest version and release channel, the extension entry point, the Podium assets referenced by `dist/web/index.html`, and the README links and images. Verify that the package excludes tests and source maps.
+4. Repeat the affected [manual checks](#manual-validation) on the release candidate. Record the commit, environment, results and any untested scenarios. Get explicit approval before running the [live CLI regression](#pre-release-live-cli-regression).
+
+The [publish workflow](../.github/workflows/publish.yml) publishes to both stores when manually dispatched or triggered by a `v*` tag. A tag also creates the GitHub release. Publication requires separate approval.
+
 ## Pre-release Live CLI Regression
 
 This opt-in check consumes Copilot model quota. It complements extension-host tests; do not add it to ordinary `pnpm test` or run it automatically without approval.

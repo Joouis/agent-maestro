@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented and released in v2.13.0; documentation checked on 2026-09-05. This record preserves the protocol decisions for the original feature. Use [LLM compatibility](../llm-compatibility.md#web-search) for current setup, release scope, and limits.
+**Implemented in v2.13.0.** Documentation checked on 2026-09-05. This record preserves the protocol decisions for the original feature. Use [LLM compatibility](../llm-compatibility.md#web-search) for current setup, release scope, and limits.
 
 ## Problem
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented in [#243](https://github.com/Joouis/agent-maestro/pull/243); documentation checked on 2026-09-05. Streaming includes the later #250 heartbeat correction. This record explains protocol decisions; [Responses compatibility](../openai-responses-api-design.md) is the current support reference. Check release notes for packaged availability.
+**Implemented in [#243](https://github.com/Joouis/agent-maestro/pull/243).** Documentation checked on 2026-09-05. Streaming includes the later #250 heartbeat correction. This record explains the original protocol decisions. See [Responses compatibility](../openai-responses-api-design.md) for current support. Check release notes for packaged availability.
 
 ## Decision
 

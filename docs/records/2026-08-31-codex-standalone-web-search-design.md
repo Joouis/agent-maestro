@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented in [#247](https://github.com/Joouis/agent-maestro/pull/247), including direct/reference `open`, `find`, and the Phase 2 configurator gate. Documentation checked on 2026-09-05. The rollout phases below record the original plan, not outstanding work. Use [LLM compatibility](../llm-compatibility.md#web-search) for current setup and check release notes for packaged availability.
+**Implemented in [#247](https://github.com/Joouis/agent-maestro/pull/247).** This included direct and reference-based `open`, `find` and the Phase 2 configurator gate. Documentation checked on 2026-09-05. The phases below document the original rollout. Use [LLM compatibility](../llm-compatibility.md#web-search) for current setup and check release notes for packaged availability.
 
 This design targets the standalone web search protocol used by Codex
 `0.151.0-alpha.7.1`. The protocol is experimental and must be treated as a
