@@ -1,6 +1,6 @@
 # Antigravity CLI Configurator, 2026-12-03
 
-> **Status:** Implemented; see [README Antigravity CLI environment](../README.md#antigravity-cli-environment). Baseline: `f66b6d9` (v2.17.1). Tested against agy 1.5.22.
+> **Status:** Implemented; see [README Antigravity CLI environment](../../README.md#antigravity-cli-environment). Baseline: `f66b6d9` (v2.17.1). Tested against agy 1.5.22.
 
 ## Problem
 

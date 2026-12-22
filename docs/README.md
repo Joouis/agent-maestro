@@ -27,7 +27,7 @@ Start with the [project README](../README.md) to install Agent Maestro. The guid
 | [LLM compatibility](llm-compatibility.md)                        | Endpoint examples, content and history support, search, usage and log privacy |
 | [OpenAI Responses API reference](openai-responses-api-design.md) | Supported options, rejection rules and streaming behavior                     |
 | [Context windows](claude-code-context-window.md)                 | Copilot prompt budgets and Claude Code compaction                             |
-| [SSE heartbeats](2026-08-11-sse-heartbeats.md)                   | Heartbeat formats and serializer constraints                                  |
+| [SSE heartbeats](sse-heartbeats.md)                              | Heartbeat formats and serializer constraints                                  |
 | [Image MIME workaround](vscode-image-mime-defect.md)             | Top-level resize behavior and the Anthropic tool-result exception             |
 | [GPT prompt cache](copilot-gpt-prompt-cache.md)                  | Diagnosing cache misses and choosing the Copilot cache setting                |
 
@@ -63,16 +63,16 @@ For work across the website, VS Code and Podium, start with the [product brief](
 
 These records explain the decisions and constraints at the time. Use the current guide in the last column when configuring a client or implementing a change.
 
-| Record                                                                                 | Status                                                                  | Current guide                                                                |
-| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| [Gemini routes](2025-11-15-gemini-routes-design.md)                                    | Shipped in v2.4.0                                                       | [Endpoints](llm-compatibility.md#endpoints)                                  |
-| [Native VS Code proxy survey](2026-07-10-vscode-openai-language-model-proxy-survey.md) | Proposed integration                                                    | [Responses API reference](openai-responses-api-design.md)                    |
-| [Tool history normalization](2026-09-04-tool-history-normalization-design.md)          | Implemented in [#252](https://github.com/Joouis/agent-maestro/pull/252) | [Content, tools and history](llm-compatibility.md#content-tools-and-history) |
-| [Anthropic web search](2026-08-26-anthropic-server-web-search-design.md)               | Shipped in v2.13.0                                                      | [Web search](llm-compatibility.md#web-search)                                |
-| [Responses web search](2026-08-30-openai-responses-web-search-design.md)               | Implemented in [#243](https://github.com/Joouis/agent-maestro/pull/243) | [Hosted web search](openai-responses-api-design.md#hosted-web-search)        |
-| [Codex standalone search](2026-08-31-codex-standalone-web-search-design.md)            | Implemented in [#247](https://github.com/Joouis/agent-maestro/pull/247) | [Codex configuration](llm-compatibility.md#codex-standalone-configuration)   |
-| [Antigravity CLI configurator](2026-12-03-antigravity-cli-configurator-design.md)      | Implemented                                                             | [Antigravity CLI environment](user-guide.md#antigravity-cli-environment)     |
-| [v2 authentication and origin policy](2026-11-15-api-authentication-design.md)         | Superseded in v3                                                        | [Current access matrix](../README.md#access-and-authentication)              |
+| Record                                                                                         | Status                                                                  | Current guide                                                                |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| [Gemini routes](records/2025-11-15-gemini-routes-design.md)                                    | Shipped in v2.4.0                                                       | [Endpoints](llm-compatibility.md#endpoints)                                  |
+| [Native VS Code proxy survey](records/2026-07-10-vscode-openai-language-model-proxy-survey.md) | Proposed integration                                                    | [Responses API reference](openai-responses-api-design.md)                    |
+| [Tool history normalization](records/2026-09-04-tool-history-normalization-design.md)          | Implemented in [#252](https://github.com/Joouis/agent-maestro/pull/252) | [Content, tools and history](llm-compatibility.md#content-tools-and-history) |
+| [Anthropic web search](records/2026-08-26-anthropic-server-web-search-design.md)               | Shipped in v2.13.0                                                      | [Web search](llm-compatibility.md#web-search)                                |
+| [Responses web search](records/2026-08-30-openai-responses-web-search-design.md)               | Implemented in [#243](https://github.com/Joouis/agent-maestro/pull/243) | [Hosted web search](openai-responses-api-design.md#hosted-web-search)        |
+| [Codex standalone search](records/2026-08-31-codex-standalone-web-search-design.md)            | Implemented in [#247](https://github.com/Joouis/agent-maestro/pull/247) | [Codex configuration](llm-compatibility.md#codex-standalone-configuration)   |
+| [Antigravity CLI configurator](records/2026-12-03-antigravity-cli-configurator-design.md)      | Implemented                                                             | [Antigravity CLI environment](user-guide.md#antigravity-cli-environment)     |
+| [v2 authentication and origin policy](records/2026-11-15-api-authentication-design.md)         | Superseded in v3                                                        | [Current access matrix](../README.md#access-and-authentication)              |
 
 ### v3 release snapshot
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-Implemented and released in v2.13.0; documentation checked on 2026-09-05. This record preserves the protocol decisions for the original feature. Use [LLM compatibility](llm-compatibility.md#web-search) for current setup, release scope, and limits.
+Implemented and released in v2.13.0; documentation checked on 2026-09-05. This record preserves the protocol decisions for the original feature. Use [LLM compatibility](../llm-compatibility.md#web-search) for current setup, release scope, and limits.
 
 ## Problem
 
@@ -386,7 +386,7 @@ Agent Maestro does not claim Anthropic's native web search pricing semantics.
   or credentials to a search query.
 - The search-provider path does not write credentials, full provider responses,
   or fetched page content to its diagnostic summaries. Other logging channels
-  have different redaction boundaries; see [diagnostic logs](llm-compatibility.md#diagnostic-logs).
+  have different redaction boundaries; see [diagnostic logs](../llm-compatibility.md#diagnostic-logs).
 
 ## Limitations
 
@@ -415,7 +415,7 @@ Agent Maestro does not claim Anthropic's native web search pricing semantics.
 
 ## Acceptance Criteria
 
-The implementation is covered by [Anthropic search tests](../src/test/server/anthropicWebSearch.test.ts). The essential invariants are:
+The implementation is covered by [Anthropic search tests](../../src/test/server/anthropicWebSearch.test.ts). The essential invariants are:
 
 - Classify declarations and resolve tool choice before dispatch; ordinary client tools keep their semantics.
 - Run at most one provider call and two model rounds; preserve client text and calls when mixed output takes precedence.
@@ -423,4 +423,4 @@ The implementation is covered by [Anthropic search tests](../src/test/server/ant
 - Preserve source visibility, cancellation, streaming heartbeats, and the shared output/usage budget on success and failure.
 - Reject unsupported options and never expose private tool calls, provider credentials, or fabricated native citation objects.
 
-Use the [testing guide](testing.md#manual-validation) to record a real client run when changing the provider boundary. Exact field and outcome rules are defined once in the sections above.
+Use the [testing guide](../testing.md#manual-validation) to record a real client run when changing the provider boundary. Exact field and outcome rules are defined once in the sections above.
