@@ -761,7 +761,7 @@ The [Responses search suite](../../src/test/server/openaiResponsesWebSearch.test
 - Keep text deltas, final text, Sources, annotations, item status, and the terminal response consistent.
 - Respect the single-provider/two-model-round limits, shared output budget, aggregated usage, cancellation, and timeout.
 
-Official SDK stream tests cover the Responses accumulator; manual model/client checks follow the [testing guide](../testing.md#manual-validation). The validation tables above remain the source for individual edge cases.
+Official SDK stream tests cover the Responses accumulator. Manual model and client checks follow the [testing guide](../testing.md#manual-validation). The tables above capture the original edge cases. See the [current validation rules and tests](../openai-responses-api-design.md#implementation-and-verification) for the behavior of this checkout.
 
 ## References
 

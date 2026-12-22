@@ -56,7 +56,7 @@ Podium reads native session history and uses each agent's supported controls. Ag
 
 ## Evidence on Hand
 
-The [walkthrough](website/public/demo/handoff.gif) uses the production Podium UI with a fictional session and an illustrated alert. The [desktop view](website/public/demo/desktop.png) and [code review](assets/demo/review.png) show the same fix. The [earlier setup recording](assets/configure-claude-code-demo.gif) covers Claude Code configuration. Check the [changelog](CHANGELOG.md) for released capabilities, the [release checklist](docs/v3-release-checklist.md) for validation and the [roadmap](docs/podium/roadmap.md) for unfinished work.
+The [walkthrough](website/public/demo/handoff.gif) uses the production Podium UI with a fictional session and an illustrated alert. The [desktop view](website/public/demo/desktop.png) and [code review](assets/demo/review.png) show the same fix. The [earlier setup recording](assets/configure-claude-code-demo.gif) covers Claude Code configuration. Check the [changelog](CHANGELOG.md) for released capabilities, the [v3 launch results](docs/v3-release-checklist.md) for historical evidence and the [roadmap](docs/podium/roadmap.md) for unfinished work. Use the [release validation checklist](docs/testing.md#release-validation) for a new candidate.
 
 ## Product Principles
 

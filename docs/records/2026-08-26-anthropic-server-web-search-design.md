@@ -423,4 +423,4 @@ The implementation is covered by [Anthropic search tests](../../src/test/server/
 - Preserve source visibility, cancellation, streaming heartbeats, and the shared output/usage budget on success and failure.
 - Reject unsupported options and never expose private tool calls, provider credentials, or fabricated native citation objects.
 
-Use the [testing guide](../testing.md#manual-validation) to record a real client run when changing the provider boundary. Exact field and outcome rules are defined once in the sections above.
+Use the [testing guide](../testing.md#manual-validation) to record a real client run when changing the provider boundary. The sections above describe the original field and outcome rules. Check the [current validator](../../src/server/utils/anthropicWebSearch.ts) for accepted options.

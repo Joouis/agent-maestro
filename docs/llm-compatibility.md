@@ -99,7 +99,10 @@ Local estimates may differ from provider usage. Claude Code compaction settings 
 
 The [heartbeat note](sse-heartbeats.md) is authoritative for wire frames: Anthropic uses ping events, Chat uses comments, Responses uses JSON `keepalive` events, and Gemini uses blank lines. Heartbeats do not add generated content or extend request deadlines.
 
-Anthropic Messages, both OpenAI generation endpoints, and Gemini **streaming** cancel unfinished requests after ten minutes or on client disconnect. Non-streaming timeouts on the first three return HTTP 504. Open Anthropic/OpenAI streams use their error events; Gemini sends a final ordinary SSE data frame containing error text and a candidate with `finishReason: "OTHER"`, then closes. A client disconnect closes the stream without a replacement response. Do not infer the same lifecycle guarantee for Gemini non-streaming generation or token-count endpoints.
+Anthropic Messages, OpenAI Chat Completions and Responses, and Gemini `generateContent` and `streamGenerateContent` cancel unfinished model requests after ten minutes or on client disconnect. Token-count endpoints have separate handling.
+
+- **Before response headers are sent**, timeouts return HTTP 504. Gemini returns a JSON error with `DEADLINE_EXCEEDED` for both `generateContent` and `streamGenerateContent` at this stage. Check the HTTP status before parsing events. If the client disconnects first, the handler returns an empty response with status 499 internally.
+- **After an SSE stream opens**, Anthropic and OpenAI report timeouts through stream error events. Gemini sends a final SSE data frame containing error text and a candidate with `finishReason: "OTHER"`, then closes. A client disconnect closes the stream without a replacement response.
 
 ## Web Search
 

@@ -13,10 +13,12 @@ Follow [AGENTS.md](../../AGENTS.md#commits-changesets-and-releases). Begin only 
 git status --short
 git switch main
 git pull --ff-only origin main
-pnpm changeset:version
+pnpm changeset status
 ```
 
-Read the resulting version from `package.json`, then create `release/v{VERSION}` using that exact version. The version command updates package metadata/changelog and consumes pending changesets; do not edit version fields independently.
+Use the [release validation checklist](../../docs/testing.md#release-validation) to check that the pending changesets and expected version match the approved release scope.
+
+Run `pnpm changeset:version` to update the package metadata and changelog and consume the changesets. Read the resulting version from `package.json`, then create `release/v{VERSION}` using that exact version. Do not edit version fields independently.
 
 ## Review
 

@@ -1,6 +1,6 @@
 # Antigravity CLI Configurator, 2026-12-03
 
-> **Implemented in v2.18.0.** See [Antigravity CLI environment](../../README.md#antigravity-cli-environment) for current setup. The original design used `f66b6d9` (v2.17.1) as its baseline and was tested against agy 1.5.22.
+> **Implemented in v2.18.0.** See the [Antigravity CLI environment guide](../user-guide.md#antigravity-cli-environment) for setup and removal, or the [README overview](../../README.md#antigravity-cli-environment) for a summary. The original design used `f66b6d9` (v2.17.1) as its baseline and was tested against agy 1.5.22.
 
 ## Problem
 
