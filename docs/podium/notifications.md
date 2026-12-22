@@ -2,7 +2,7 @@
 
 A tab can show immediate activity while it receives live events. Mobile operating systems can suspend that tab as soon as the user switches apps or locks the screen. Web Push lets AM continue watching selected activity and reach an enrolled device through its browser's push service. The host running AM must stay available.
 
-See [installation and notification setup](../../README.md#install-podium-and-enable-notifications) for user actions and the [device checklist](../v3-release-checklist.md#4-operating-systems-and-browsers) for outstanding hardware checks.
+See [installation and notification setup](../../README.md#install-podium-and-enable-notifications) for user actions. The [v3 device results](../v3-release-checklist.md#4-operating-systems-and-browsers) record the original coverage. Follow [verification](#verification) when testing changes on a device.
 
 ## Delivery paths
 

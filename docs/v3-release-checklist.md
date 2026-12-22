@@ -1,6 +1,6 @@
 # Agent Maestro v3 Pre-Release Checklist
 
-**December 19, 2026 · 49 of 49 pre-release checks passed. Release preparation awaits owner approval.**
+> **Historical snapshot · December 19, 2026.** All 49 checks passed for the v3 launch. [v3.0.0](https://github.com/Joouis/agent-maestro/releases/tag/v3.0.0) has since shipped. For a new candidate, follow the [release procedure](../.claude/commands/release.md) and [testing guide](testing.md).
 
 | Area                                                | Completed |
 | --------------------------------------------------- | --------: |
@@ -8,11 +8,11 @@
 | [P1 — Recommended](#p1--recommended-before-release) |     6 / 6 |
 | [Launch materials](#v3-launch-materials)            |     8 / 8 |
 
-The [performance comparison](#7-performance-and-optimization) closed P0. The latest local package includes the cleanup on top of `e4e3cfb` (Podium build `2ee70103`). Its manifest still declares `2.18.1` pending the release PR. The preview draft last checked on December 19 contained `3.0.0-afcf008` (Podium build `4499c49c`). No release PR or `v3.0.0` tag existed at that check.
+The [performance comparison](#7-performance-and-optimization) closed P0. The December 19 local package included the cleanup on top of `e4e3cfb` (Podium build `2ee70103`). Its manifest still declared `2.18.1` pending the release PR. The preview draft last checked on December 19 contained `3.0.0-afcf008` (Podium build `4499c49c`). No release PR or `v3.0.0` tag existed at that check.
 
 The totals include checked items in the expandable evidence sections. The results span several builds. The owner confirmed everyday phone use and basic push delivery. The [Chrome regression](#chrome-regression), [remote access](#3-remote-access-and-permissions), [client lifecycle](#2-idle-resources-and-shutdown), [platform checks](#4-operating-systems-and-browsers), [external replies](#6-external-idle-replies) and [live proxy regression](#5-v2-upgrade-and-model-proxy) each identify the scope tested. The latest [P1 checks](#p1--recommended-before-release) used `e4e3cfb`.
 
-After sign-off, follow [release preparation](#release-preparation). Verify the stable VSIX and repeat affected checks on the release commit before publishing.
+The [release preparation notes](#release-preparation) document the remaining work at sign-off. See [release PR #323](https://github.com/Joouis/agent-maestro/pull/323) for the final version change and validation.
 
 ## P0 — Required before release
 
