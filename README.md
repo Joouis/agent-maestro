@@ -74,9 +74,11 @@ On your phone, inspect `login.ts` and check the project and command. Tap **Allow
 
 ### Remote access
 
-1. Run **Agent Maestro: Set Up Podium Anywhere** in the VS Code window serving Podium. Set and save an **Admin API Key** if prompted.
+1. Run **Agent Maestro: Set Up Podium Anywhere** in the VS Code window serving Podium. If **Podium Setup** is already open, VS Code selects that tab. Set and save an **Admin API Key** if prompted.
 2. Choose **Forward a Port** and enter the port shown in the guide (default `23333`). Keep visibility **Private** and protocol **HTTP**. The tunnel provides HTTPS. The guide uses the clipboard to get the forwarded address.
 3. Check the address in **Ports** and scan the QR code with your phone. Sign in to the tunnel with the same GitHub account as VS Code, then sign in to Podium with the Admin key. The QR code contains only the address.
+
+If the extension host restarts with the setup tab open, run **Agent Maestro: Set Up Podium Anywhere** again and choose **Reopen Setup** to reconnect its controls. If you miss the prompt, close the tab and run the command again.
 
 Keep VS Code running. Closing the setup tab leaves the tunnel open. Use **Stop Forwarding** in **Ports** to disconnect. [Detailed setup and clipboard-free instructions](docs/user-guide.md#remote-access)
 

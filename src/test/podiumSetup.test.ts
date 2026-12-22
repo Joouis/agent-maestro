@@ -90,6 +90,113 @@ suite("Podium setup", () => {
     }
   });
 
+  const waitFor = async (condition: () => boolean, message: string) => {
+    const deadline = Date.now() + 3_000;
+    while (!condition() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(condition(), message);
+  };
+
+  test("selects an existing setup tab after the extension host loses its panel reference", async function () {
+    this.timeout(10_000);
+    const groups = vscode.window.tabGroups;
+    const tabs = () => groups.all.flatMap((group) => group.tabs);
+    const info = vscode.window.showInformationMessage;
+    const actions: unknown[] = [];
+    let answer: ((choice?: string) => void) | undefined;
+    const other = vscode.window.createWebviewPanel(
+      "test.unrelated",
+      "Podium Setup",
+      vscode.ViewColumn.Active,
+    );
+    const original = vscode.window.createWebviewPanel(
+      "agent-maestro.podiumSetup",
+      "Podium Setup",
+      vscode.ViewColumn.Beside,
+    );
+    let cover: vscode.WebviewPanel | undefined;
+    try {
+      vscode.window.showInformationMessage = ((_: string, action: unknown) => {
+        actions.push(action);
+        return new Promise<string | undefined>((resolve) => {
+          answer = resolve;
+        });
+      }) as typeof info;
+      await waitFor(
+        () =>
+          original.active &&
+          original.viewColumn !== undefined &&
+          groups.activeTabGroup.viewColumn === original.viewColumn,
+        "expected the original panel to open beside the unrelated webview",
+      );
+      const first = groups.activeTabGroup.activeTab;
+      assert.ok(first);
+      cover = vscode.window.createWebviewPanel(
+        "test.cover",
+        "Cover",
+        first.group.viewColumn,
+      );
+      other.reveal(other.viewColumn);
+      await waitFor(
+        () =>
+          other.active &&
+          !original.visible &&
+          !!cover?.visible &&
+          !first.group.isActive &&
+          !first.isActive,
+        "expected setup to be hidden in another group",
+      );
+      const before = tabs();
+      const open = () => vscode.commands.executeCommand(guideCommands.open);
+      await Promise.all([open(), open()]);
+      await waitFor(
+        () => original.active,
+        "expected the original setup panel to regain focus",
+      );
+      assert.equal(groups.activeTabGroup.activeTab, first);
+      await open();
+      assert.deepEqual(tabs(), before);
+      assert.deepEqual(actions, ["Reopen Setup"]);
+      assert.ok(answer);
+      answer();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(tabs(), before);
+      await open();
+      answer("Reopen Setup");
+      await waitFor(
+        () =>
+          !tabs().includes(first) &&
+          tabs().some((tab) => !before.includes(tab)),
+        "expected a fresh panel only after choosing Reopen Setup",
+      );
+      const added = tabs().filter((tab) => !before.includes(tab));
+      assert.equal(added.length, 1);
+      assert.equal(added[0].label, "Podium Setup");
+      other.reveal(other.viewColumn);
+      await waitFor(
+        () => other.active && !added[0].group.isActive,
+        "expected focus to leave the live setup group",
+      );
+      await open();
+      await waitFor(
+        () => groups.activeTabGroup.activeTab === added[0],
+        "expected the live setup tab to regain focus",
+      );
+      await groups.close(added);
+      await waitFor(
+        () => !tabs().includes(added[0]),
+        "setup tab did not close",
+      );
+    } finally {
+      answer?.();
+      vscode.window.showInformationMessage = info;
+      cover?.dispose();
+      other.dispose();
+      original.dispose();
+    }
+  });
+
   test("reflects the running server and applied Admin status while the guide stays visible", async () => {
     const commands = new Map<string, (...args: unknown[]) => Promise<void>>();
     const closed = new vscode.EventEmitter<void>();
@@ -371,6 +478,46 @@ suite("Podium setup", () => {
     suiteTeardown(() => {
       windowState.dispose();
       status.dispose();
+    });
+
+    test("dismissed setup recovery does not carry a Ports address into a new tab", async () => {
+      const retained = createPanel(
+        "agent-maestro.podiumSetup",
+        "Podium Setup",
+        vscode.ViewColumn.Active,
+      );
+      const info = vscode.window.showInformationMessage;
+      let offered = false;
+      try {
+        vscode.window.showInformationMessage = (async () => {
+          offered = true;
+          return undefined;
+        }) as typeof info;
+        const groups = vscode.window.tabGroups;
+        await waitFor(() => {
+          const input = groups.activeTabGroup.activeTab?.input;
+          return (
+            retained.active &&
+            input instanceof vscode.TabInputWebview &&
+            input.viewType.endsWith("agent-maestro.podiumSetup")
+          );
+        }, "expected a retained setup tab");
+        const tab = groups.activeTabGroup.activeTab;
+        assert.ok(tab);
+        await handlers.get(guideCommands.qr)!(row);
+        assert.ok(offered);
+        await groups.close(tab);
+        await waitFor(
+          () => groups.all.every((group) => !group.tabs.includes(tab)),
+          "retained tab did not close",
+        );
+        await open();
+        assert.doesNotMatch(webview.html, /Scan to open Podium/);
+        assert.match(webview.html, /Forward a Port/);
+      } finally {
+        vscode.window.showInformationMessage = info;
+        retained.dispose();
+      }
     });
 
     test("Copy link only writes the displayed Podium URL from the active guide", async () => {
