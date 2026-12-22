@@ -26,6 +26,25 @@ interface Attempt {
 const MAX_ENTRIES = 512;
 const RETENTION_MS = 120_000;
 
+// Use the session host's clock, including for replies through a paired endpoint.
+function lastUpdateAge(updatedAt: string, now: number): string | undefined {
+  const minutes = Math.floor((now - Date.parse(updatedAt)) / 60_000);
+  if (!Number.isFinite(minutes) || minutes < 0) {
+    return undefined;
+  }
+  if (minutes === 0) {
+    return "just now";
+  }
+  const hours = Math.floor(minutes / 60);
+  const age =
+    hours === 0
+      ? `${minutes}m`
+      : hours < 24
+        ? `${hours}h`
+        : `${Math.floor(hours / 24)}d`;
+  return `${age} ago`;
+}
+
 /** In-memory, per host. No background replay, including after an ambiguous write. */
 export class ExternalReplies {
   private readonly instanceId = randomUUID();
@@ -131,6 +150,12 @@ export class ExternalReplies {
       // still needs the blocked reason to route Retry through the owner check.
       if (s.status === "idle") {
         locked.externalReplyBlockedReason = state.blockedReason;
+        if (state.showLastUpdate) {
+          locked.externalReplyUpdateAge = lastUpdateAge(
+            s.updatedAt,
+            this.now(),
+          );
+        }
       }
       return locked;
     }

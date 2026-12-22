@@ -266,6 +266,7 @@ export const UnifiedSessionSchema = z
       .optional(),
     externalReplyToken: z.string().uuid().optional(),
     externalReplyBlockedReason: z.string().max(512).optional(),
+    externalReplyUpdateAge: z.string().max(32).optional(),
     lockState: SessionLockStateSchema.optional(),
     lockReason: z.string().optional(),
     lastError: z.string().optional(),

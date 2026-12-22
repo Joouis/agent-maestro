@@ -210,6 +210,8 @@ export interface UnifiedSession {
   externalReplyToken?: string;
   /** Selected detail only. Retry the external check without attempting a managed resume. */
   externalReplyBlockedReason?: string;
+  /** Selected detail only. Keep the host-formatted transcript age separate from the live announcement. */
+  externalReplyUpdateAge?: string;
   lockState?: SessionLockState;
   lockReason?: string;
   lastError?: string;

@@ -479,6 +479,11 @@ export function Composer({
         ? AlertCircle
         : Lock;
   const showNotice = (!checking || neutral) && !!message;
+  const showingReplyBlock =
+    !!lockHint && message === session.externalReplyBlockedReason;
+  const updateAge = showingReplyBlock
+    ? session.externalReplyUpdateAge
+    : undefined;
   const confirmDraft = review && changed;
 
   function getActionButton() {
@@ -576,11 +581,17 @@ export function Composer({
         ) : showNotice ? (
           <div
             role={
-              !neutral && (uncertain || (!review && noticeError))
-                ? "alert"
-                : "status"
+              showingReplyBlock
+                ? undefined
+                : !neutral && (uncertain || (!review && noticeError))
+                  ? "alert"
+                  : "status"
             }
             className={`mb-2 flex min-h-11 flex-wrap items-center gap-x-2 rounded-xl border px-3 text-xs leading-4 ${
+              updateAge
+                ? "max-[360px]:gap-x-1 max-[360px]:px-1.5 max-[360px]:tracking-tight"
+                : ""
+            } ${
               review
                 ? "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/70 dark:text-amber-200"
                 : !neutral && noticeError
@@ -593,7 +604,17 @@ export function Composer({
               id={noticeId}
               className="min-w-0 flex-1 py-2 text-balance wrap-anywhere"
             >
-              {message}
+              {showingReplyBlock ? (
+                <>
+                  {/* Keep minute changes readable without announcing the entire notice again. */}
+                  <span role="status">
+                    {updateAge ? message?.replace(/\.$/, "") : message}
+                  </span>
+                  {updateAge && ` (last update ${updateAge}).`}
+                </>
+              ) : (
+                message
+              )}
             </span>
             <div
               className={

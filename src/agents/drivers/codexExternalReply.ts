@@ -213,8 +213,8 @@ export async function probeRolloutCompletion(
     const end = latestCompletion(lines);
     if (end === "unfinished") {
       return {
-        blockedReason:
-          "Codex hasn't reported this turn as finished. Podium will check again automatically.",
+        blockedReason: "Codex may still be working.",
+        showLastUpdate: true,
       };
     }
     if (!end) {

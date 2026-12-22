@@ -802,6 +802,48 @@ describe("Composer", () => {
     expect(props.onSendMessage).not.toHaveBeenCalled();
   });
 
+  it("keeps transcript age updates outside the live lock announcement", () => {
+    const session = makeSession({
+      id: "codex:quiet",
+      agentId: "codex",
+      controlMode: "discovered",
+      lockState: "busy",
+      externalReplyBlockedReason: "Codex may still be working.",
+      externalReplyUpdateAge: "4m ago",
+    });
+    const { rerenderWith } = renderComposer(session);
+    const status = screen.getByRole("status");
+    const input = screen.getByLabelText("Message input");
+    const notice = document.getElementById(
+      input.getAttribute("aria-describedby")!,
+    )!;
+    expect(notice.textContent).toBe(
+      "Codex may still be working (last update 4m ago).",
+    );
+    expect(status.textContent).toBe("Codex may still be working");
+    expect(notice.closest('[role="status"]')).toBeNull();
+    rerenderWith({ ...session, externalReplyUpdateAge: "5m ago" });
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Codex may still be working");
+    expect(notice.textContent).toBe(
+      "Codex may still be working (last update 5m ago).",
+    );
+    expect(input).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+
+    rerenderWith({
+      ...session,
+      externalReplyUpdateAge: undefined,
+      externalReplyBlockedReason: "Message queued.",
+    });
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Message queued.");
+    expect(notice.textContent).toBe("Message queued.");
+    rerenderWith(session);
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Codex may still be working");
+  });
+
   it("renders a single-line compact read-only bar without an inert Send button when locked with no draft", () => {
     const busyAgy = makeSession({
       id: "antigravity:busy-1",
@@ -1432,6 +1474,18 @@ describe("External client idle replies", () => {
     fireEvent.change(input, { target: { value: "original" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await screen.findByText(/Edited in Codex/);
+    rerenderWith({
+      ...codex,
+      lockState: "busy",
+      externalReplyToken: undefined,
+      externalReplyBlockedReason: "Codex may still be working.",
+      externalReplyUpdateAge: "4m ago",
+    });
+    const notice = document.getElementById(
+      input.getAttribute("aria-describedby")!,
+    )!;
+    expect(notice.textContent).toContain("Edited in Codex");
+    expect(notice.textContent).not.toContain("last update");
     rerenderWith({
       ...codex,
       externalReplyContext: "two",
