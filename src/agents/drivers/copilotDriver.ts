@@ -752,7 +752,7 @@ export function normalizeCopilotEventLine(
       type,
       step,
       asString(record.timestamp),
-      data.delivery === "queued" || data.delivery === "steer",
+      data.delivery !== "idle" && data.delivery !== undefined,
     );
     out.push(event);
   };
@@ -997,6 +997,11 @@ export function normalizeCopilotEventLine(
       break;
     }
 
+    case "session.fusion_completed":
+    case "session.usage_checkpoint": {
+      turns.retireAnswered();
+      break;
+    }
     case "abort":
     case "assistant.turn_end":
     case "session.shutdown":
@@ -1007,7 +1012,7 @@ export function normalizeCopilotEventLine(
       state.questionId = undefined;
       if (type === "abort") {
         const aborted = turns.abort(turnId);
-        if (aborted) {
+        if (aborted && journal?.acceptsAbort(aborted.opener)) {
           journal?.interrupt(
             aborted.opener,
             aborted.last,

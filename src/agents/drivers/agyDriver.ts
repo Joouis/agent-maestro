@@ -349,6 +349,7 @@ interface AgyNormalizerState {
   unresolved?: number;
   hasPrompt?: boolean;
   finalStep?: number;
+  contentStep?: number;
   seq: number;
   pendingToolCallIds: Array<{
     callId: string;
@@ -602,6 +603,7 @@ export function normalizeAgyTranscriptLine(
         (state.unresolved ?? 0) + state.pendingToolCallIds.length;
       state.pendingToolCallIds = [];
       state.hasPrompt = true;
+      state.contentStep = undefined;
       state.finalStep = undefined;
       state.lastStepKind = "user";
       push({
@@ -637,6 +639,9 @@ export function normalizeAgyTranscriptLine(
       }
 
       if (rawContent) {
+        state.contentStep = Number.isSafeInteger(entry.step_index)
+          ? stepIndex
+          : undefined;
         // Tag `commentary` when tool calls accompany this message; leave
         // `phase` omitted otherwise so TranscriptItem promotes pre-tool prose
         // into the Work Log and keeps trailing replies as `assistant_final`.
@@ -3547,6 +3552,7 @@ export class AgyDriver implements AgentDriver {
         tail.events,
         tail.tailer.hasPartialLine,
         tail.normalizer.finalStep,
+        tail.normalizer.contentStep,
       );
     };
     tail.polling = run().finally(() => {

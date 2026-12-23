@@ -132,6 +132,38 @@ suite("Podium turn evidence", () => {
     feed("PLANNER_RESPONSE", 13, { content: "done" });
     assert.equal(outcomes[0].content?.id, "agy-assistant-13");
   });
+  test("Agy cancellation can retain a tool-bearing planner message without accepting it as final", () => {
+    const { events, outcomes, journal } = capture();
+    const state: Parameters<typeof normalizeAgyTranscriptLine>[1] = {
+      seq: 0,
+      pendingToolCallIds: [],
+    };
+    journal.begin(events, "hi");
+    for (const line of [
+      { type: "USER_INPUT", content: "hi" },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 7,
+        content: "partial",
+        tool_calls: [{ name: "read_file" }],
+      },
+      { type: "GENERIC", step_index: 8, status: "DONE", content: "ok" },
+    ]) {
+      events.push(...normalizeAgyTranscriptLine(JSON.stringify(line), state));
+    }
+    journal.message("step-7");
+    journal.finish("interrupted");
+    journal.reconcile(
+      "antigravity",
+      events,
+      false,
+      state.finalStep,
+      state.contentStep,
+    );
+    assert.equal(outcomes[0].phase, "confirmed");
+    assert.equal(outcomes[0].content?.id, "agy-assistant-7");
+    assert.equal(state.finalStep, undefined);
+  });
   test("Agy does not assign a late result across a prompt or error", () => {
     const state = { seq: 0, pendingToolCallIds: [] };
     const feed = (type: string, extra = {}) =>
@@ -222,6 +254,54 @@ suite("Podium turn evidence", () => {
         "copilot-interaction:three",
       ],
     );
+  });
+  test("Copilot early cancel before B's prompt cannot interrupt the already answered A", () => {
+    for (const managed of [true, false]) {
+      const { journal, events, outcomes } = capture();
+      const state = {
+        seq: 0,
+        turnRunning: false,
+        sawError: false,
+        pendingPermissionIds: new Set<string>(),
+      };
+      const feed = (type: string, data = {}) =>
+        events.push(
+          ...normalizeCopilotEventLine(
+            JSON.stringify({ type, data }),
+            state,
+            journal,
+          ),
+        );
+      if (managed) {
+        journal.begin(events, "A");
+      }
+      feed("user.message", {
+        interactionId: "a",
+        content: "A",
+        delivery: "idle",
+      });
+      feed("assistant.turn_start", { turnId: "0", interactionId: "a" });
+      feed("assistant.message", {
+        messageId: "reply",
+        interactionId: "a",
+        content: "answer",
+      });
+      feed("assistant.turn_end", { turnId: "0" });
+      if (managed) {
+        journal.message("reply");
+        journal.finish("completed");
+        journal.reconcile("copilot", events, false);
+        journal.begin(events, "B");
+      } else {
+        feed("session.fusion_completed");
+        feed("session.usage_checkpoint");
+      }
+      feed("abort", { reason: "user_abort" });
+      assert.deepEqual(
+        outcomes.map((o) => o.completion.outcome),
+        managed ? ["completed"] : [],
+      );
+    }
   });
   test("failure notice waits for its partial reply and a complete line", () => {
     const { events, outcomes, journal } = capture();

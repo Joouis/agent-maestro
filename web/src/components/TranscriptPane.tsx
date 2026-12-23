@@ -509,13 +509,16 @@ export function TranscriptPane({
   // turn_error already represents the same failure (or the generic fallback
   // string emitted when turn/completed omits an error message for the same turn).
   const errorInTranscript =
-    lastBlock?.kind === "turn_error" &&
-    lastBlock.confirmed &&
-    turnIndex.owners.get(lastBlock.seq) === turnIndex.current &&
-    trailingErrorMatchesTurn &&
-    (!session?.lastError ||
-      lastBlock.text === session.lastError ||
-      session.lastError === "Codex turn failed");
+    (lastBlock?.kind === "assistant_final" &&
+      lastBlock.failure &&
+      lastBlock.text.trim() === session?.lastError) ||
+    (lastBlock?.kind === "turn_error" &&
+      lastBlock.confirmed &&
+      turnIndex.owners.get(lastBlock.seq) === turnIndex.current &&
+      trailingErrorMatchesTurn &&
+      (!session?.lastError ||
+        lastBlock.text === session.lastError ||
+        session.lastError === "Codex turn failed"));
 
   // Announce newly arriving live inline turn errors after replay completes via
   // a persistent, initially empty live region (historical errors stay quiet).

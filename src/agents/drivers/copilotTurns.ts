@@ -77,11 +77,7 @@ export class CopilotTurns {
       "";
     if (event.type === "user_message") {
       if (!queued) {
-        for (const req of this.requests.values()) {
-          if (req.id !== id && req.ended && req.answered && !req.pending.size) {
-            this.close(req.id);
-          }
-        }
+        this.retireAnswered(id);
       }
       const requestId = id ?? "copilot-prompt:" + event.seq;
       if (!this.requests.has(requestId)) {
@@ -134,6 +130,15 @@ export class CopilotTurns {
         Date.parse(recordedAt ?? ""),
       );
       this.close(id);
+    }
+  }
+  // A cancel can be written before the next user.message. Accounting after
+  // the last answered step bounds ownership, but never certifies success.
+  retireAnswered(keep?: string): void {
+    for (const req of this.requests.values()) {
+      if (req.id !== keep && req.ended && req.answered && !req.pending.size) {
+        this.close(req.id);
+      }
     }
   }
   abort(id?: string) {

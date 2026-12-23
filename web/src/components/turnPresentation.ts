@@ -183,6 +183,7 @@ export function indexTurns(
       agent === "copilot" &&
       !id &&
       current?.id &&
+      !(e.type === "turn_status" && e.status === "idle") &&
       e.type !== "user_message"
     ) {
       owner = undefined;
@@ -193,7 +194,7 @@ export function indexTurns(
     previous = owner;
     if (e.type === "turn_status" && e.status !== "running") {
       boundary();
-      if (owner) {
+      if (owner && !(agent === "copilot" && !id && owner.id)) {
         if (
           e.completion &&
           !(

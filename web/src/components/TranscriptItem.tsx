@@ -107,6 +107,7 @@ export type TranscriptBlock =
       kind: "assistant_final";
       prompt?: RecordedPrompt;
       approval?: boolean;
+      failure?: boolean;
       readingKey?: string;
       seq: number;
       ts: string;
@@ -598,6 +599,16 @@ export function buildTranscriptBlocks(
           : "Stopped"
         : undefined);
     if (!text || reasons?.has(text)) continue;
+    if (
+      end.kind === "assistant_final" &&
+      !end.prompt &&
+      !end.approval &&
+      end.text.trim() === text
+    ) {
+      // Some Claude errors are mirrored as the entire assistant reply.
+      end.failure = true;
+      continue;
+    }
     notices.set(end, {
       kind: "turn_error",
       seq: t.opener.seq,
@@ -689,7 +700,10 @@ function toolTitle(step: PairedToolStep) {
     typeof target === "string" && target.trim()
       ? target
       : summarizeToolInput(step);
-  return { verb, summary: step.orphan ? step.callId : summary };
+  const title = summary.startsWith(verb + " ")
+    ? summary.slice(verb.length + 1)
+    : summary;
+  return { verb, summary: step.orphan ? step.callId : title };
 }
 
 function extractFirstNonBlankLine(text: string | undefined): string {

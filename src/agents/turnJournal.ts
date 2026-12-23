@@ -56,6 +56,13 @@ export class TurnJournal {
     return matches;
   }
 
+  acceptsAbort(opener: TurnAnchor): boolean {
+    return (
+      (!this.dispatch || opener.seq > this.dispatch.after) &&
+      this.live.get(opener.seq)?.completion.outcome !== "completed"
+    );
+  }
+
   interrupt(
     opener: TurnAnchor,
     content?: TurnAnchor,
@@ -108,7 +115,8 @@ export class TurnJournal {
     agent: AgentId,
     events: UnifiedEvent[],
     partial: boolean,
-    agyStep?: number,
+    agyFinal?: number,
+    agyContent?: number,
   ): void {
     const run = this.dispatch;
     if (!run?.result || run.ambiguous) {
@@ -134,6 +142,14 @@ export class TurnJournal {
       }
       if (e.turnId && opener.turnId && e.turnId !== opener.turnId) {
         return;
+      }
+      if (
+        e.type === "turn_status" &&
+        e.status === "idle" &&
+        !e.turnId &&
+        agent === "copilot"
+      ) {
+        continue;
       }
       if (
         agent === "copilot" &&
@@ -167,6 +183,7 @@ export class TurnJournal {
       }
     }
     const id = run.lastMessageId;
+    const agyStep = success ? agyFinal : agyContent;
     const matched =
       !!id &&
       !!content &&

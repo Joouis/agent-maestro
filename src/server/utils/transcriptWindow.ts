@@ -47,13 +47,19 @@ export function transcriptWindow(
     }
   }
   // A truncated log may still contain the saved message under a new sequence.
-  const includeSeq = page.anchorKey
-    ? events.find(
-        (e) =>
-          readingKey(e) === page.anchorKey ||
-          (e.type === "tool_result" && page.anchorKey === "tool:" + e.callId),
-      )?.seq
-    : page.includeSeq;
+  let includeSeq = page.includeSeq;
+  if (page.anchorKey) {
+    const key = page.anchorKey.replace(/^activity:/, "user:");
+    const matches = events.filter((e) => readingKey(e) === key);
+    if (!matches.length && key.startsWith("tool:")) {
+      for (const e of events) {
+        if (e.type === "tool_result" && key === "tool:" + e.callId) {
+          matches.push(e);
+        }
+      }
+    }
+    includeSeq = matches.length === 1 ? matches[0].seq : undefined;
+  }
   let start = end;
   let turns = 0;
   let newerTurn: string | undefined;
