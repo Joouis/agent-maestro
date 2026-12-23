@@ -3321,6 +3321,54 @@ describe("inline turn disclosure", () => {
       expect(screen.getByText("Process exited")).toBeTruthy();
     },
   );
+  it.each([true, false])(
+    "keeps a manual disclosure through a provisional failure, opened %s",
+    (opened) => {
+      const session = makeSession({ agentId: "claude", id: "claude:cold" });
+      const events: UnifiedEvent[] = [
+        ...start,
+        {
+          type: "user_message",
+          id: "b",
+          text: "Next request",
+          ts,
+          seq: 6,
+          turnId: "b",
+        },
+      ];
+      const { rerender } = renderPane(events, {
+        session,
+        history: { generation: "g" },
+      });
+      if (!opened)
+        fireEvent.click(screen.getByRole("button", { name: "Hide activity" }));
+      rerender(
+        pane(events, {
+          session,
+          history: {
+            generation: "g",
+            outcomes: [
+              {
+                generation: "g",
+                opener: { seq: 1, id: "u" },
+                content: { seq: 5, id: "a" },
+                phase: "reconciling",
+                completion: { outcome: "failed" },
+                reason: "Process exited",
+              },
+            ],
+          },
+        }),
+      );
+      expect(
+        screen
+          .getByRole("button", { name: "Failed" })
+          .getAttribute("aria-expanded"),
+      ).toBe(String(opened));
+      expect(!!screen.queryByText("Looking at files")).toBe(opened);
+      expect(screen.getByText("Process exited")).toBeTruthy();
+    },
+  );
   it("announces all failures delivered in the same render", () => {
     const { rerender } = renderPane(start);
     rerender(

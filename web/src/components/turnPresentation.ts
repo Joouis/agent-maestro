@@ -325,7 +325,7 @@ export interface Disclosure {
 export function activityGroups(
   blocks: TranscriptBlock[],
   index: TurnIndex,
-  displayed?: ReadonlySet<string>,
+  displayed?: ReadonlyMap<string, boolean>,
 ) {
   const groups = new Map<Turn, Disclosure>();
   const answers = new Set<Turn>();

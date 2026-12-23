@@ -25,7 +25,7 @@ interface Choices {
   generation?: string;
   open: Map<string, boolean>;
   tools: ToolChoices;
-  displayed: Set<string>;
+  displayed: Map<string, boolean>;
 }
 export type ActivityMemory = Map<string, Choices>;
 
@@ -51,7 +51,7 @@ export function useTurnActivity(
       generation,
       open: new Map(),
       tools: new Map(),
-      displayed: new Set(),
+      displayed: new Map(),
     };
   }, [sessions, sessionId, generation, replayComplete]);
   useLayoutEffect(() => {
@@ -63,7 +63,7 @@ export function useTurnActivity(
   const rangeId = (block: WorkLogBlock) =>
     prefix + "-range-" + block.steps[0].seq;
   const protectedTurns: string[] = [];
-  const displayed = new Set<string>();
+  const displayed = new Map<string, boolean>();
   for (const { turn, first, ranges } of groups.values()) {
     const chosen = choices.open.get(turn.key);
     const inspecting =
@@ -82,8 +82,11 @@ export function useTurnActivity(
     )
       continue;
     const open =
-      chosen ?? (inspecting || (!turn.completion && !turn.reconciling));
-    if (turn.completion || turn.reconciling) displayed.add(turn.key);
+      chosen ??
+      (turn.reconciling
+        ? choices.displayed.get(turn.key) === true
+        : inspecting || !turn.completion);
+    displayed.set(turn.key, open);
     const controls = ranges.map(rangeId);
     if (!open) {
       for (const b of ranges) hidden.add(b);
