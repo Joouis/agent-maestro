@@ -80,6 +80,7 @@ function pane(
     previewCovering?: boolean;
     earlierTurns?: EarlierTurns;
     replayComplete?: boolean;
+    history?: React.ComponentProps<typeof TranscriptPane>["history"];
     deliveryReady?: boolean;
     ownerReady?: boolean;
     connectionState?: ConnectionState;
@@ -106,6 +107,7 @@ function pane(
       previewCovering={options.previewCovering}
       earlierTurns={options.earlierTurns}
       replayComplete={options.replayComplete}
+      history={options.history}
       deliveryReady={options.deliveryReady}
       ownerReady={options.ownerReady ?? true}
       session={session}
@@ -1841,7 +1843,7 @@ it("removes resolved requests without disturbing a draft or a later request", ()
   expect(screen.getByDisplayValue("unfinished")).toBeTruthy();
 });
 
-it("shows progress beside the step count and reserves title badges for requests", () => {
+it("shows progress in the conversation and reserves title badges for requests", () => {
   const events: UnifiedEvent[] = [
     {
       type: "assistant_thinking",
@@ -1857,23 +1859,17 @@ it("shows progress beside the step count and reserves title badges for requests"
   const header = container.querySelector("header")!;
   expect(header.textContent).not.toContain("Running");
   expect(header.querySelector(".animate-spin")).toBeNull();
-  const summary = screen.getByRole("button", { name: /Working.*1 step/ });
-  expect(summary.textContent).toMatch(/^1 step · 1 thought/);
-  fireEvent.click(summary);
-  expect(summary.getAttribute("aria-expanded")).toBe("false");
-  expect(
-    screen
-      .getByRole("img", { name: "Working" })
-      .classList.contains("motion-safe:animate-podium-breathe"),
-  ).toBe(true);
+  expect(screen.getByText("Working…")).toBeTruthy();
+  expect(screen.getByText("Checking the changes")).toBeTruthy();
+  expect(container.querySelector("[data-work-steps]")).toBeNull();
   rerender(show("waiting_approval"));
   expect(header.textContent).toContain("Approval needed");
-  expect(screen.queryByRole("img", { name: "Working" })).toBeNull();
+  expect(screen.queryByText("Working…")).toBeNull();
   rerender(show("waiting_question"));
   expect(header.textContent).toContain("Input needed");
   rerender(show("idle"));
-  expect(screen.getByRole("button", { name: /Worked · 1 step/ })).toBeTruthy();
-  expect(screen.queryByRole("img", { name: "Working" })).toBeNull();
+  expect(screen.getByText("Checking the changes")).toBeTruthy();
+  expect(screen.queryByText("Working…")).toBeNull();
 });
 
 describe("Transcript reading position", () => {
@@ -2180,11 +2176,12 @@ describe("Transcript reading position", () => {
     ];
     const rest = [prompt(5), prompt(6), prompt(7), prompt(8)];
     a.show([...start, ...rest]);
-    a.scroll(222);
+    // A manual disclosure precedes the work for the bounded first request.
+    a.scroll(322);
     expect(positions.get("codex:s1")?.key).toBe("assistant:intro");
     a.show([...start, tool(4), ...rest]);
     expect(positions.get("codex:s1")?.key).toBe("assistant:intro");
-    expect(a.view.scrollTop).toBe(100);
+    expect(a.view.scrollTop).toBe(192);
     a.show([
       prompt(1),
       { ...tool(2), seq: 7 },
@@ -2225,12 +2222,15 @@ describe("Transcript reading position", () => {
       ts,
     }));
     a.show([...start, ...rest]);
-    fireEvent.click(screen.getByRole("button", { name: /Worked/ }));
+    expect(screen.queryByRole("button", { name: /Worked/ })).toBeNull();
     a.scroll(123);
     a.show([...start, tool(3), ...rest]);
-    expect(screen.getByText("partial reply").getBoundingClientRect().top).toBe(
-      -23,
-    );
+    expect(
+      screen
+        .getByText("partial reply")
+        .closest("[data-reading-step]")!
+        .getBoundingClientRect().top,
+    ).toBe(-23);
     expect(positions.get("codex:s1")?.key).toBe("assistant:fragment");
     // The first tool still occupies the same row after a rewrite removes the trailing tool.
     a.show([...start, ...rest]);
@@ -2289,7 +2289,7 @@ describe("Transcript reading position", () => {
     expect(a.view.scrollTop).toBe(280);
   });
 
-  it("anchors the transcript to the card when its steps scroll independently", () => {
+  it("anchors a long inline range in the transcript", () => {
     const { open, positions } = fixture();
     const page = open();
     const steps = Array.from({ length: 12 }, (_, seq): UnifiedEvent => ({
@@ -2302,19 +2302,14 @@ describe("Transcript reading position", () => {
       status: "running",
     }));
     page.show(steps);
-    const list = screen.getByRole("region", { name: "Work steps" });
-    Object.defineProperties(list, {
-      clientHeight: { value: 180 },
-      scrollHeight: { value: 540 },
-    });
+    expect(page.view.querySelectorAll("[data-reading-step]")).toHaveLength(12);
+    expect(page.view.querySelector("[data-work-steps]")).toBeNull();
     page.grow(400);
     page.scroll(85);
-    expect(positions.get("codex:s1")?.groupHeader).toBe(true);
-    list.scrollTop = 150;
-    fireEvent.scroll(list);
+    expect(positions.get("codex:s1")?.key).toBe("tool:read0");
+
     page.show([...steps]);
     expect(page.view.scrollTop).toBe(85);
-    expect(list.scrollTop).toBe(150);
   });
 
   it("anchors a later tool when output grows above it in the same log", () => {
@@ -3113,5 +3108,197 @@ describe("TranscriptPane", () => {
       expect(pre.className).toContain("overflow-y-auto");
       expect(pre.className).toContain("max-h-[8lh]");
     }
+  });
+});
+
+describe("inline turn disclosure", () => {
+  const ts = "2026-12-23T00:00:00Z";
+  const start: UnifiedEvent[] = [
+    {
+      seq: 1,
+      ts,
+      type: "user_message",
+      id: "u",
+      text: "Check files",
+      turnId: "a",
+    },
+    {
+      seq: 2,
+      ts,
+      type: "assistant_thinking",
+      id: "t",
+      text: "Looking at files",
+      turnId: "a",
+    },
+    {
+      seq: 3,
+      ts,
+      type: "tool_call",
+      kind: "command",
+      name: "Shell",
+      input: { command: "pnpm test" },
+      callId: "c",
+      status: "running",
+      turnId: "a",
+    },
+    {
+      seq: 4,
+      ts,
+      type: "tool_result",
+      callId: "c",
+      output: "42 passing",
+      turnId: "a",
+    },
+    {
+      seq: 5,
+      ts,
+      type: "assistant_text",
+      phase: "final",
+      id: "a",
+      text: "First finding",
+      turnId: "a",
+    },
+  ];
+  const end = (
+    outcome: "completed" | "failed" | "interrupted",
+  ): UnifiedEvent => ({
+    seq: 9,
+    ts,
+    type: "turn_status",
+    status: "idle",
+    turnId: "a",
+    completion: { outcome, durationMs: 154000 },
+  });
+  it.each([
+    ["completed", "Worked for"],
+    ["failed", "Failed after"],
+    ["interrupted", "Stopped after"],
+  ] as const)(
+    "folds %s once and keeps both replies on opposite sides of a steer",
+    (outcome, verb) => {
+      const { rerender } = renderPane(start, {
+        session: makeSession({ status: "running" }),
+      });
+      expect(screen.getByText("Looking at files")).toBeTruthy();
+      const before = screen.getByText("First finding");
+      const records: UnifiedEvent[] = [
+        ...start,
+        {
+          type: "user_message",
+          ts,
+          seq: 6,
+          id: "s",
+          turnId: "a",
+          text: "And tests",
+        },
+        {
+          type: "assistant_thinking",
+          seq: 7,
+          ts,
+          turnId: "a",
+          id: "more",
+          text: "More work",
+        },
+        {
+          type: "assistant_text",
+          seq: 8,
+          ts,
+          turnId: "a",
+          id: "next",
+          text: "Second finding",
+        },
+        end(outcome),
+      ];
+      rerender(pane(records));
+      const button = screen.getByRole("button", { name: verb + " 2m 34s" });
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(
+        button
+          .getAttribute("aria-controls")
+          ?.split(" ")
+          .map((id) => document.getElementById(id)?.hidden),
+      ).toEqual([true, true]);
+      expect(screen.queryByText("Looking at files")).toBeNull();
+      expect(screen.getByText("First finding")).toBe(before);
+      expect(screen.getByText("Second finding")).toBeTruthy();
+      fireEvent.click(button);
+      const steer = screen.getByText("And tests");
+      expect(
+        steer.compareDocumentPosition(screen.getByText("More work")) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: /Ran pnpm test/ }));
+      expect(screen.getByText("42 passing")).toBeTruthy();
+      fireEvent.click(button);
+      expect(screen.queryByText("42 passing")).toBeNull();
+      fireEvent.click(button);
+      expect(screen.getByText("42 passing")).toBeTruthy();
+    },
+  );
+  it("protects inspection and defers the fold through replay and outstanding requests", () => {
+    const done = [...start, end("completed")];
+    const { rerender } = renderPane(done, { replayComplete: false });
+    expect(screen.queryByText(/Worked/)).toBeNull();
+    rerender(
+      pane(done, {
+        session: makeSession({
+          pendingInteractions: [
+            {
+              ts,
+              title: "Allow",
+              requestId: "q",
+              kind: "command_approval",
+              sessionId: "codex:s1",
+              turnId: "a",
+            },
+          ],
+        }),
+      }),
+    );
+    expect(screen.queryByText(/Worked/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Ran pnpm test/ }));
+    rerender(pane(done));
+    expect(screen.getByText("42 passing")).toBeTruthy();
+    expect(
+      screen
+        .getByRole("button", { name: /Worked/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+  });
+  it("leaves cold history open and scopes a manual choice to the transcript generation", () => {
+    const records: UnifiedEvent[] = [
+      ...start,
+      { ts, seq: 6, type: "turn_status", turnId: "a", status: "idle" },
+    ];
+    const show = (generation: string) =>
+      pane(records, { history: { generation } });
+    const { rerender } = render(show("one"));
+    fireEvent.click(screen.getByRole("button", { name: "Hide activity" }));
+    rerender(show("one"));
+    expect(screen.queryByText("Looking at files")).toBeNull();
+    rerender(show("two"));
+    expect(screen.getByText("Looking at files")).toBeTruthy();
+  });
+  it("renders an exceptional reason immediately and waits for the referenced reply", () => {
+    const history = {
+      generation: "g",
+      outcomes: [
+        {
+          generation: "g",
+          opener: { seq: 1, id: "u" },
+          content: { seq: 5, id: "a" },
+          phase: "confirmed" as const,
+          completion: { outcome: "failed" as const },
+          reason: "Network failed",
+        },
+      ],
+    };
+    const { rerender } = renderPane(start.slice(0, 4), { history });
+    expect(screen.getByText("Network failed")).toBeTruthy();
+    expect(screen.getByText("Looking at files")).toBeTruthy();
+    rerender(pane(start, { history }));
+    expect(screen.getByRole("button", { name: "Failed" })).toBeTruthy();
+    expect(screen.getAllByText("Network failed")).toHaveLength(1);
+    expect(screen.queryByText("Looking at files")).toBeNull();
   });
 });

@@ -1,27 +1,15 @@
 import {
   AlertCircle,
-  Bot,
-  Brain,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
-  FilePenLine,
-  FileText,
-  Globe,
-  Loader2,
-  MessageSquareText,
-  Plug,
-  Search,
   Shield,
-  Sparkles,
-  Terminal,
-  Wrench,
 } from "lucide-react";
 import {
   type ReactNode,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -49,6 +37,7 @@ import {
   indexTurns,
   visibleProse,
 } from "./turnPresentation";
+import type { ToolChoices } from "./useTurnActivity";
 import { type QuestionReply, presentUserMessage } from "./userMessage";
 
 export interface PairedToolStep {
@@ -91,8 +80,6 @@ export interface WorkLogBlock {
   kind: "work_log";
   key: string;
   steps: WorkStep[];
-  /** True while the turn is actively executing and has not produced a final answer yet. */
-  isActive: boolean;
 }
 
 interface UserBubbleBlock {
@@ -210,7 +197,6 @@ export function buildTranscriptBlocks(
         kind: "work_log",
         key: `work-${turnId ?? seq}-${seq}`,
         steps: [],
-        isActive: false,
       };
       blocks.push(currentWorkLog);
     }
@@ -583,10 +569,6 @@ export function buildTranscriptBlocks(
       errors.set(owner, reasons);
     }
     if (block.kind !== "work_log") continue;
-    block.isActive =
-      owner?.active ??
-      (sessionRunning ||
-        block.steps.some((s) => s.kind === "tool" && s.status === "running"));
     for (const step of block.steps) {
       if (step.kind !== "tool" || step.status !== "running") continue;
       if (
@@ -669,113 +651,45 @@ function formatPrettyInput(input: unknown): string {
   }
 }
 
-const TOOL_KIND_META: Record<
-  ToolKind,
-  { label: string; plural: string; icon: typeof Terminal; badgeClass: string }
-> = {
-  command: {
-    label: "Command",
-    plural: "commands",
-    icon: Terminal,
-    badgeClass:
-      "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
-  },
-  file_read: {
-    label: "Read",
-    plural: "reads",
-    icon: FileText,
-    badgeClass: "bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300",
-  },
-  file_edit: {
-    label: "Edit",
-    plural: "edits",
-    icon: FilePenLine,
-    badgeClass:
-      "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300",
-  },
-  search: {
-    label: "Search",
-    plural: "searches",
-    icon: Search,
-    badgeClass:
-      "bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300",
-  },
-  web: {
-    label: "Web",
-    plural: "web calls",
-    icon: Globe,
-    badgeClass:
-      "bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300",
-  },
-  mcp: {
-    label: "MCP",
-    plural: "MCP calls",
-    icon: Plug,
-    badgeClass:
-      "bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300",
-  },
-  subagent: {
-    label: "Agent",
-    plural: "agent calls",
-    icon: Bot,
-    badgeClass:
-      "bg-fuchsia-50 text-fuchsia-700 dark:bg-fuchsia-950/60 dark:text-fuchsia-300",
-  },
-  other: {
-    label: "Tool",
-    plural: "tools",
-    icon: Wrench,
-    badgeClass:
-      "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
-  },
+const verbs: Record<ToolKind, [string, string]> = {
+  command: ["Running", "Ran"],
+  file_read: ["Reading", "Read"],
+  file_edit: ["Editing", "Edited"],
+  search: ["Searching", "Searched"],
+  web: ["Browsing", "Browsed"],
+  mcp: ["Calling", "Called"],
+  subagent: ["Delegating", "Delegated"],
+  other: ["Using", "Used"],
 };
-
-function summarizeWorkLog(steps: WorkStep[]): string {
-  const counts: Partial<Record<ToolKind, number>> = {};
-  let thoughts = 0;
-  let notes = 0;
-  let toolCount = 0;
-
-  for (const step of steps) {
-    if (step.kind === "tool") {
-      toolCount++;
-      counts[step.toolKind] = (counts[step.toolKind] ?? 0) + 1;
-    } else if (step.kind === "thinking") {
-      thoughts++;
-    } else {
-      notes++;
-    }
-  }
-
-  const breakdown: string[] = [];
-  const orderedKinds: ToolKind[] = [
-    "file_edit",
-    "command",
-    "search",
-    "file_read",
-    "web",
-    "mcp",
-    "subagent",
-    "other",
-  ];
-  for (const k of orderedKinds) {
-    const n = counts[k];
-    if (!n) {
-      continue;
-    }
-    const meta = TOOL_KIND_META[k];
-    breakdown.push(`${n} ${n === 1 ? meta.label.toLowerCase() : meta.plural}`);
-  }
-  if (thoughts > 0) {
-    breakdown.push(`${thoughts} ${thoughts === 1 ? "thought" : "thoughts"}`);
-  }
-  if (toolCount === 0 && thoughts === 0 && notes > 0) {
-    breakdown.push(`${notes} ${notes === 1 ? "update" : "updates"}`);
-  }
-
-  const totalSteps = toolCount + thoughts || notes;
-  const header = `${totalSteps} ${totalSteps === 1 ? "step" : "steps"}`;
-  return breakdown.length > 0 ? `${header} · ${breakdown.join(", ")}` : header;
+function toolTitle(step: PairedToolStep) {
+  const verb = step.backgrounded
+    ? "Started in background"
+    : (step.unavailable ??
+      (step.status === "error"
+        ? "Failed"
+        : step.orphan
+          ? "Result"
+          : (verbs[step.toolKind] ?? verbs.other)[
+              step.status === "running" ? 0 : 1
+            ]));
+  const data =
+    step.input && typeof step.input === "object"
+      ? (step.input as Record<string, unknown>)
+      : undefined;
+  const target =
+    step.toolKind === "command"
+      ? (data?.command ?? data?.cmd)
+      : step.toolKind === "file_read" || step.toolKind === "file_edit"
+        ? (data?.file_path ??
+          data?.path ??
+          data?.AbsolutePath ??
+          data?.TargetFile)
+        : undefined;
+  const summary =
+    typeof target === "string" && target.trim()
+      ? target
+      : summarizeToolInput(step);
+  return { verb, summary: step.orphan ? step.callId : summary };
 }
 
 function extractFirstNonBlankLine(text: string | undefined): string {
@@ -801,11 +715,19 @@ function extractFirstNonBlankLine(text: string | undefined): string {
 function ToolStepDetails({
   step,
   reveal,
+  tools,
 }: {
   step: PairedToolStep;
   reveal?: EditLink;
+  tools?: ToolChoices;
 }) {
-  const [viewMode, setViewMode] = useState<"diff" | "raw">("diff");
+  const [viewMode, changeView] = useState<"diff" | "raw">(
+    tools?.get(step.seq) ?? "diff",
+  );
+  const setViewMode = (mode: "diff" | "raw") => {
+    tools?.set(step.seq, mode);
+    changeView(mode);
+  };
   useLayoutEffect(() => {
     if (reveal) setViewMode(reveal.index === undefined ? "raw" : "diff");
   }, [reveal]);
@@ -923,278 +845,164 @@ function ToolStepDetails({
 function ToolStepRow({
   step,
   reveal,
+  tools,
 }: {
   step: PairedToolStep;
   reveal?: EditLink;
+  tools?: ToolChoices;
 }) {
+  const id = useId();
+  const [open, setOpen] = useState(() => tools?.has(step.seq) ?? false);
   useLayoutEffect(() => {
-    if (reveal) setOpen(true);
-  }, [reveal]);
-  const [open, setOpen] = useState(false);
-  const meta = TOOL_KIND_META[step.toolKind] ?? TOOL_KIND_META.other;
-  const Icon = meta.icon;
-  const summary = summarizeToolInput(step);
+    if (reveal) {
+      tools?.set(step.seq, reveal.index === undefined ? "raw" : "diff");
+      setOpen(true);
+    }
+  }, [reveal, tools, step.seq]);
+  const { verb, summary } = toolTitle(step);
   const hasDetails =
-    step.input !== undefined ||
-    (step.output !== undefined && step.output !== "");
-
-  return (
-    <div
-      data-reading-step={workStepReadingKey(step)}
-      data-reading-seq={step.seq}
-      className="min-w-0 overflow-hidden rounded-lg border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900/90"
-    >
-      <button
-        type="button"
-        disabled={!hasDetails}
-        onClick={() => hasDetails && setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition hover:bg-slate-50 disabled:cursor-default disabled:hover:bg-transparent dark:hover:bg-slate-800/60"
+    step.input !== undefined || !!step.output || step.exitCode !== undefined;
+  const Icon = open ? ChevronDown : ChevronRight;
+  const label = (
+    <>
+      {hasDetails ? (
+        <Icon
+          aria-hidden="true"
+          className="mt-0.5 size-4 shrink-0 text-slate-500 dark:text-slate-400"
+        />
+      ) : (
+        <span className="w-4 shrink-0" />
+      )}
+      <span
+        className={
+          step.status === "error"
+            ? "font-medium text-red-700 dark:text-red-300"
+            : "font-medium"
+        }
       >
-        {hasDetails ? (
-          open ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-          )
-        ) : (
-          <span className="w-3.5 shrink-0" />
-        )}
-
-        <span
-          className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
-        >
-          <Icon className="h-3 w-3" />
-          {meta.label}
-        </span>
-
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
-          {summary}
-        </span>
-
-        <span className="ml-auto flex shrink-0 items-center gap-1.5">
-          {step.exitCode !== undefined && (
-            <span
-              className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                step.exitCode === 0
-                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
-                  : "bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300"
-              }`}
-            >
-              exit {step.exitCode}
-            </span>
-          )}
-          {step.status === "running" ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
-          ) : step.status === "error" ? (
-            <AlertCircle className="h-3.5 w-3.5 text-red-500" />
-          ) : (
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-          )}
-        </span>
-      </button>
-
-      {open && hasDetails && <ToolStepDetails step={step} reveal={reveal} />}
-    </div>
+        {verb}
+      </span>
+      <bdi className="min-w-0 flex-1 font-mono text-[13px] wrap-anywhere whitespace-pre-wrap text-slate-600 dark:text-slate-400">
+        {summary}
+      </bdi>
+    </>
   );
-}
-
-function ThinkingStepRow({ step }: { step: ThinkingStep }) {
-  const { text } = step;
-  const [open, setOpen] = useState(false);
-
+  const rowClass =
+    "flex min-h-11 w-full items-start gap-2 rounded py-3 text-left text-sm pointer-fine:min-h-8 pointer-fine:py-1.5";
   return (
     <div
       data-reading-step={workStepReadingKey(step)}
       data-reading-seq={step.seq}
-      className="min-w-0 overflow-hidden rounded-lg border border-slate-200/75 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50"
+      className="min-w-0 text-slate-700 dark:text-slate-300"
     >
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-600 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
-      >
-        {open ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-        )}
-        <Brain className="h-3.5 w-3.5 shrink-0 opacity-75" />
-        <span className="font-medium">Reasoning</span>
-        {!open && (
-          <span className="min-w-0 flex-1 truncate text-[11px] text-slate-400">
-            {text.replace(/\s+/g, " ").trim()}
-          </span>
-        )}
-      </button>
-      {open && (
-        <div className="border-t border-slate-200/75 px-3 py-2 text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-600 dark:border-slate-800 dark:text-slate-300">
-          {text}
+      {hasDetails ? (
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={id}
+          className={
+            rowClass +
+            " hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:hover:bg-slate-800/60"
+          }
+          onClick={() => {
+            if (open) tools?.delete(step.seq);
+            else tools?.set(step.seq, "diff");
+            setOpen(!open);
+          }}
+        >
+          {label}
+        </button>
+      ) : (
+        <div className={rowClass}>{label}</div>
+      )}
+      {hasDetails && (
+        <div id={id} hidden={!open} className="min-w-0 overflow-hidden">
+          {open && (
+            <>
+              {step.exitCode !== undefined && (
+                <div className="px-2.5 pb-1 font-mono text-xs">
+                  exit {step.exitCode}
+                </div>
+              )}
+              <ToolStepDetails step={step} reveal={reveal} tools={tools} />
+            </>
+          )}
         </div>
       )}
     </div>
   );
 }
 
-function CommentaryStepRow({ step }: { step: CommentaryStep }) {
-  return (
-    <div className="flex items-start gap-2 px-1 py-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-      <MessageSquareText className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-60" />
-      <p
-        data-reading-step={workStepReadingKey(step)}
-        data-reading-seq={step.seq}
-        className="min-w-0 flex-1 wrap-anywhere whitespace-pre-wrap"
-      >
-        {step.text}
-      </p>
-    </div>
-  );
-}
-
 export function workStepReadingKey(step: WorkStep): string {
-  if (step.kind === "tool") return "tool:" + step.callId;
+  if (step.kind === "tool")
+    return (step.orphan ? "result:" : "tool:") + step.callId;
   return (step.kind === "thinking" ? "thinking:" : "assistant:") + step.id;
 }
 
-function WorkLogCard({
+function InlineActivity({
   block,
-  running,
-  collapseSteps,
   reveal,
   footer,
+  rangeId,
+  hidden,
+  tools,
 }: {
   block: WorkLogBlock;
-  running: boolean;
-  collapseSteps?: boolean;
   reveal?: EditLink;
   footer?: ReactNode;
+  rangeId?: string;
+  hidden?: boolean;
+  tools?: ToolChoices;
 }) {
-  useLayoutEffect(() => {
-    if (reveal) setUserToggled(true);
-  }, [reveal]);
-  const [userToggled, setUserToggled] = useState<boolean | null>(null);
-  const isOpen = userToggled ?? (block.isActive && !collapseSteps);
-  const listRef = useRef<HTMLDivElement>(null);
-  const followSteps = useRef(true);
-  const [scrollable, setScrollable] = useState(false);
-
-  useLayoutEffect(() => {
-    const list = listRef.current;
-    if (!list) {
-      followSteps.current = true;
-      return;
-    }
-    const sync = () => {
-      const end = Math.max(0, list.scrollHeight - list.clientHeight);
-      setScrollable(end > 0);
-      if (!end) followSteps.current = true;
-      if (block.isActive && followSteps.current) list.scrollTop = end;
-    };
-    sync();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(sync);
-    observer.observe(list);
-    return () => observer.disconnect();
-  }, [isOpen, block.isActive, block.steps.length]);
-
-  const summary = summarizeWorkLog(block.steps);
-  const hasErrors = block.steps.some(
-    (s) => s.kind === "tool" && s.status === "error",
-  );
-  const latestStep = block.steps[block.steps.length - 1];
-  const latestPreview =
-    latestStep?.kind === "tool"
-      ? summarizeToolInput(latestStep)
-      : latestStep?.kind === "commentary"
-        ? latestStep.text
-        : undefined;
-
+  const first = block.steps[0];
   return (
     <div
-      data-reading-key={
-        block.steps.length ? workStepReadingKey(block.steps[0]) : block.key
-      }
-      data-reading-seq={block.steps[0]?.seq}
-      data-reading-group=""
-      className="overflow-hidden rounded-xl border border-slate-200/85 bg-slate-100/55 dark:border-slate-800/90 dark:bg-slate-900/45"
+      className={hidden && !footer ? "mb-0!" : "min-w-0 px-1"}
+      data-reading-key={hidden ? undefined : workStepReadingKey(first)}
+      data-reading-seq={first.seq}
+      data-reading-group={hidden ? undefined : ""}
     >
-      <div className="flex max-h-[min(50dvh,max(6rem,100cqh_-_var(--dock-space,0px)))] flex-col">
-        <button
-          type="button"
-          onClick={() => setUserToggled(!isOpen)}
-          aria-expanded={isOpen}
-          className="flex w-full min-w-0 shrink-0 items-center gap-2 rounded-xl px-3 py-2 text-left text-xs transition hover:bg-slate-100/90 dark:hover:bg-slate-800/50"
-        >
-          {isOpen ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
-          )}
-
-          {running ? (
-            <span
-              role="img"
-              aria-label="Working"
-              title="Working"
-              className="mx-[3px] size-2 shrink-0 motion-safe:animate-podium-breathe rounded-full bg-emerald-500 ring-2 ring-emerald-500/25"
-            />
-          ) : block.isActive ? null : hasErrors ? (
-            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-          ) : (
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
-          )}
-
-          <span className="min-w-0 truncate font-medium text-slate-700 sm:max-w-[65%] sm:shrink-0 dark:text-slate-200">
-            {!block.isActive && "Worked · "}
-            {summary}
-          </span>
-
-          {!isOpen && latestPreview && (
-            <span className="hidden min-w-0 flex-1 truncate font-mono text-xs text-slate-600 sm:inline dark:text-slate-300">
-              — {latestPreview}
-            </span>
-          )}
-        </button>
-
-        {isOpen && (
-          <div
-            ref={listRef}
-            data-work-steps=""
-            role="region"
-            aria-label="Work steps"
-            tabIndex={scrollable ? 0 : undefined}
-            onScroll={({ currentTarget: list }) => {
-              followSteps.current =
-                list.scrollHeight - list.clientHeight - list.scrollTop <= 2;
-            }}
-            className="min-h-0 space-y-1.5 overflow-y-auto border-t border-slate-200/80 px-2.5 py-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-500 dark:border-slate-800"
-          >
-            {block.steps.map((step) => {
-              if (step.kind === "tool") {
-                return (
-                  <ToolStepRow
-                    key={`tool-${step.callId}-${step.seq}`}
-                    step={step}
-                    reveal={step.seq === reveal?.seq ? reveal : undefined}
-                  />
-                );
+      <div
+        id={rangeId}
+        hidden={hidden}
+        className="min-w-0 text-sm leading-[1.5] wrap-anywhere text-slate-700 dark:text-slate-300"
+      >
+        {!hidden &&
+          block.steps.map((step, i) => (
+            <div
+              key={step.seq}
+              className={
+                i === 0
+                  ? ""
+                  : step.kind === "tool" && block.steps[i - 1].kind === "tool"
+                    ? "mt-1"
+                    : "mt-3"
               }
-              if (step.kind === "thinking") {
-                return (
-                  <ThinkingStepRow
-                    key={`think-${step.id}-${step.seq}`}
-                    step={step}
-                  />
-                );
-              }
-              return (
-                <CommentaryStepRow
-                  key={`note-${step.id}-${step.seq}`}
+            >
+              {step.kind === "tool" ? (
+                <ToolStepRow
                   step={step}
+                  tools={tools}
+                  reveal={step.seq === reveal?.seq ? reveal : undefined}
                 />
-              );
-            })}
-          </div>
-        )}
+              ) : (
+                <div
+                  data-reading-step={workStepReadingKey(step)}
+                  data-reading-seq={step.seq}
+                  className={
+                    step.kind === "thinking"
+                      ? "border-l-2 border-slate-200 pl-3 text-slate-600 dark:border-slate-700 dark:text-slate-400"
+                      : undefined
+                  }
+                >
+                  {step.kind === "thinking" && (
+                    <div className="mb-1 text-xs font-medium">Reasoning</div>
+                  )}
+                  <p className="whitespace-pre-wrap">{step.text}</p>
+                </div>
+              )}
+            </div>
+          ))}
       </div>
       {footer}
     </div>
@@ -1361,10 +1169,14 @@ export function TranscriptBlockView({
   now = new Date(),
   resolvedTheme = "light",
   isStreaming,
-  collapseSteps,
+  rangeId,
+  hidden,
+  tools,
 }: {
   block: TranscriptBlock;
-  collapseSteps?: boolean;
+  rangeId?: string;
+  hidden?: boolean;
+  tools?: ToolChoices;
   questionAction?: QuestionAction;
   latestQuestion?: boolean;
   footer?: ReactNode;
@@ -1387,7 +1199,7 @@ export function TranscriptBlockView({
               className="mt-1 size-3.5 shrink-0 text-red-600 dark:text-red-400"
             />
             <span className="min-w-0">
-              <span className="sr-only">Error: </span>
+              {!block.stopped && <span className="sr-only">Error: </span>}
               {block.text}
             </span>
           </p>
@@ -1435,10 +1247,11 @@ export function TranscriptBlockView({
 
     case "work_log":
       return (
-        <WorkLogCard
+        <InlineActivity
           block={block}
-          running={isStreaming ?? block.isActive}
-          collapseSteps={collapseSteps}
+          rangeId={rangeId}
+          hidden={hidden}
+          tools={tools}
           footer={footer}
           reveal={reveal}
         />

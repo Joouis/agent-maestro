@@ -88,6 +88,7 @@ import {
 import { useSessionPins } from "./components/useSessionPins";
 import { useSessionStartup } from "./components/useSessionStartup";
 import type { ReadingPosition } from "./components/useTranscriptScroll";
+import type { ActivityMemory } from "./components/useTurnActivity";
 import { useTheme } from "./theme";
 import { type OutcomeHistory, mergeOutcomes } from "./turnOutcomes";
 import {
@@ -289,6 +290,7 @@ export function App() {
       endpointScope.current++;
       pendingForkRef.current = null;
       readingPositions.current.clear();
+      activityMemory.current.clear();
       // Session IDs and sequence numbers can overlap on a replacement host.
       draftNavEpochRef.current++;
       createdSessionIdsRef.current.clear();
@@ -327,6 +329,7 @@ export function App() {
     complete: boolean;
   } | null>(null);
   const [replayEpoch, setReplayEpoch] = useState(0);
+  const activityMemory = useRef<ActivityMemory>(new Map());
   const readingPositions = useRef(new Map<string, ReadingPosition>());
   const [pendingInteractions, setPendingInteractions] = useState<
     PendingInteraction[]
@@ -458,6 +461,7 @@ export function App() {
           if (!status.authenticated) {
             pendingForkRef.current = null;
             readingPositions.current.clear();
+            activityMemory.current.clear();
             connectionVersion.current++;
             drafts.clear();
             verifyHosts(undefined);
@@ -499,6 +503,7 @@ export function App() {
       drafts.clear();
       pendingForkRef.current = null;
       readingPositions.current.clear();
+      activityMemory.current.clear();
       connectionVersion.current++;
       verifyHosts(undefined);
       refreshIdentity((n) => n + 1);
@@ -617,6 +622,7 @@ export function App() {
       for (const id of readingPositions.current.keys()) {
         if (getEndpointIdFromSessionId(id) === endpointId)
           readingPositions.current.delete(id);
+        activityMemory.current.delete(id);
       }
       for (const key of Object.keys(agentConfigCacheRef.current)) {
         if (key.startsWith(`${endpointId}:`)) {
@@ -640,6 +646,7 @@ export function App() {
     (sessionId: string, reason?: string) => {
       drafts.dropWhere((id) => id === sessionId);
       readingPositions.current.delete(sessionId);
+      activityMemory.current.delete(sessionId);
       removedSessionReasonsRef.current.set(sessionId, {
         reason,
         removedAt: Date.now(),
@@ -1365,6 +1372,7 @@ export function App() {
       prevStreamSessionIdRef.current = null;
       if (!isAuthorized) {
         readingPositions.current.clear();
+        activityMemory.current.clear();
         setPendingTarget(undefined);
         setPendingTargets([]);
       }
@@ -1558,6 +1566,7 @@ export function App() {
         // A reset starts a new sequence space. Subscribe again from the latest
         // window instead of merging a full JSON snapshot with the retired stream.
         closed = true;
+        activityMemory.current.delete(selectedSessionId);
         subscription.current = {};
         setHistory({ outcomes: [] });
         window.clearTimeout(batchTimer);
@@ -2730,6 +2739,7 @@ export function App() {
     verifyHosts(undefined);
     drafts.clear();
     readingPositions.current.clear();
+    activityMemory.current.clear();
     pendingForkRef.current = null;
     // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
     try {
@@ -3637,6 +3647,7 @@ export function App() {
                 events={currentHistory ? events : []}
                 history={currentHistory ? history : undefined}
                 readingPositions={readingPositions.current}
+                activityMemory={activityMemory.current}
                 previewCovering={preview.covering}
                 earlierTurns={earlierTurns}
                 replayComplete={replayComplete}

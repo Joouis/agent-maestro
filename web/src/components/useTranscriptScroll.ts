@@ -32,12 +32,6 @@ function readingRect(row: Element) {
   return body?.height ? body : row.getBoundingClientRect();
 }
 
-// The transcript anchors an overflowing log by its card. Its steps scroll independently.
-function scrollingSteps(row: Element) {
-  const list = row.querySelector<HTMLElement>("[data-work-steps]");
-  return list && list.scrollHeight > list.clientHeight ? list : undefined;
-}
-
 // Only the first visible block matters, even in very long transcripts.
 function firstVisible(
   content: HTMLElement,
@@ -57,13 +51,12 @@ function firstVisible(
   if (!key) return;
   // Anchor the step crossing the reading edge, so earlier tool output can grow.
   const group = row.hasAttribute("data-reading-group");
-  const step =
-    group && !scrollingSteps(row)
-      ? Array.from(row.querySelectorAll("[data-reading-step]")).find((el) => {
-          const rect = el.getBoundingClientRect();
-          return rect.top <= top && rect.bottom > top;
-        })
-      : undefined;
+  const step = group
+    ? Array.from(row.querySelectorAll("[data-reading-step]")).find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.top <= top && rect.bottom > top;
+      })
+    : undefined;
   const target = step ?? row;
   return {
     key: step?.getAttribute("data-reading-step") ?? key,
@@ -90,12 +83,7 @@ function resolveReadingTarget(
     cached?.getAttribute("data-reading-key") === row.key &&
     matchesPrompt(cached);
   function findStep(container: Element) {
-    if (
-      groupHeader ||
-      !container.hasAttribute("data-reading-group") ||
-      scrollingSteps(container)
-    )
-      return;
+    if (groupHeader || !container.hasAttribute("data-reading-group")) return;
     return Array.from(container.querySelectorAll("[data-reading-step]")).find(
       (el) => el.getAttribute("data-reading-step") === key,
     );
@@ -119,7 +107,7 @@ function resolveReadingTarget(
       if (matches.length === 1) index = elements.indexOf(matches[0]);
     }
     if (index < 0 && rendered) {
-      // Collapsed groups have no step elements in the DOM.
+      // A prepend or reclassification may have changed the containing row.
       const group = rendered.find(
         (b) =>
           b.kind === "work_log" &&
@@ -234,13 +222,6 @@ export function useTranscriptScroll({
         row.parentElement !== content
       )
         return;
-      const list =
-        row.hasAttribute("data-reading-group") && scrollingSteps(row);
-      if (list && list.contains(target)) {
-        list.scrollTop +=
-          target.getBoundingClientRect().top - list.getBoundingClientRect().top;
-        target = row;
-      }
       const step = target.closest<HTMLElement>("[data-reading-step]");
       const element = step ?? row;
       const rect = readingRect(element);
@@ -385,7 +366,23 @@ export function useTranscriptScroll({
     return () => observer.disconnect();
   }, [align]);
 
+  const pin = (button: HTMLElement) => {
+    const view = scrollRef.current,
+      content = contentRef.current;
+    if (!sessionId || !view || !content) return;
+    const key = button.dataset.readingKey!;
+    memory.set(sessionId, {
+      key,
+      seq: Number(button.dataset.readingSeq),
+      groupHeader: false,
+      offset:
+        button.getBoundingClientRect().top - view.getBoundingClientRect().top,
+      row: { key, index: Array.from(content.children).indexOf(button) },
+    });
+  };
   return {
+    pin,
+    position: sessionId ? memory.get(sessionId) : undefined,
     scrollRef,
     contentRef,
     onScroll,

@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import {
   type CSSProperties,
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -64,6 +65,7 @@ import {
   type ReadingPosition,
   useTranscriptScroll,
 } from "./useTranscriptScroll";
+import { type ActivityMemory, useTurnActivity } from "./useTurnActivity";
 
 interface TranscriptPaneProps {
   pendingTarget?: PendingTarget;
@@ -74,6 +76,7 @@ interface TranscriptPaneProps {
   earlierTurns?: EarlierTurns;
   replayComplete?: boolean;
   history?: TurnEvidence;
+  activityMemory?: ActivityMemory;
   startup?: StartupPhase;
   session: UnifiedSession | null;
   configOptions?: SessionConfigOptions | null;
@@ -157,6 +160,7 @@ export function TranscriptPane({
   pendingInteractions,
   loading,
   readingPositions,
+  activityMemory,
   previewCovering,
   earlierTurns,
   replayComplete = !loading,
@@ -582,6 +586,8 @@ export function TranscriptPane({
     jumpToElement,
     jumpToPrompt,
     currentPrompt,
+    pin,
+    position,
   } = useTranscriptScroll({
     sessionId: session?.id,
     positions: readingPositions,
@@ -593,6 +599,15 @@ export function TranscriptPane({
     bottomDockHeight,
   });
 
+  const activity = useTurnActivity(
+    sessionId,
+    turnIndex,
+    blocks,
+    activityMemory,
+    position,
+    contentRef,
+    pin,
+  );
   // A long reason can leave the heading visible while the command is behind the dock.
   const [approvalTarget, setApprovalTarget] = useState<HTMLElement | null>(
     null,
@@ -1289,7 +1304,7 @@ export function TranscriptPane({
           )}
           <div
             ref={contentRef}
-            className="mx-auto max-w-3xl space-y-5 pb-[var(--dock-space)]"
+            className="mx-auto max-w-3xl space-y-4 pb-[var(--dock-space)]"
             style={
               { "--dock-space": `${bottomDockHeight + 24}px` } as CSSProperties
             }
@@ -1338,50 +1353,75 @@ export function TranscriptPane({
               </div>
             ) : (
               blocks.map((block, index) => (
-                <TranscriptBlockView
+                <Fragment
                   key={
                     block.kind === "work_log"
                       ? block.key
                       : `${session.id}-${block.kind}-${block.seq}-${block.id}`
                   }
-                  block={block}
-                  collapseSteps={compactRequest}
-                  latestQuestion={block === latestPrompt}
-                  questionAction={
-                    block === latestPrompt ? questionAction : undefined
-                  }
-                  reveal={
-                    reveal &&
-                    block.kind === "work_log" &&
-                    block.steps.some((s) => s.seq === reveal.seq)
-                      ? reveal
-                      : undefined
-                  }
-                  footer={
-                    summaries.has(block) ? (
-                      <TurnFiles
-                        changes={summaries.get(block)!}
-                        remember={() => {
-                          if (!readingPositions?.has(session.id))
-                            rememberPosition();
-                        }}
-                        reveal={(link) =>
-                          setDestination({ sessionId: session.id, link })
-                        }
-                      />
-                    ) : undefined
-                  }
-                  now={todayDate}
-                  resolvedTheme={resolvedTheme}
-                  isStreaming={
-                    session.status === "running" &&
-                    !waitingForApproval &&
-                    !waitingForQuestion &&
-                    index === blocks.length - 1
-                  }
-                />
+                >
+                  {activity.headers.get(block)}
+                  <TranscriptBlockView
+                    block={block}
+                    hidden={
+                      block.kind === "work_log" && activity.hidden.has(block)
+                    }
+                    rangeId={
+                      block.kind === "work_log"
+                        ? activity.rangeId(block)
+                        : undefined
+                    }
+                    tools={activity.tools}
+                    latestQuestion={block === latestPrompt}
+                    questionAction={
+                      block === latestPrompt ? questionAction : undefined
+                    }
+                    reveal={
+                      reveal &&
+                      block.kind === "work_log" &&
+                      block.steps.some((s) => s.seq === reveal.seq)
+                        ? reveal
+                        : undefined
+                    }
+                    footer={
+                      summaries.has(block) ? (
+                        <TurnFiles
+                          changes={summaries.get(block)!}
+                          remember={() => {
+                            if (!readingPositions?.has(session.id))
+                              rememberPosition();
+                          }}
+                          reveal={(link) => {
+                            activity.reveal(link.seq);
+                            setDestination({ sessionId: session.id, link });
+                          }}
+                        />
+                      ) : undefined
+                    }
+                    now={todayDate}
+                    resolvedTheme={resolvedTheme}
+                    isStreaming={
+                      session.status === "running" &&
+                      !waitingForApproval &&
+                      !waitingForQuestion &&
+                      index === blocks.length - 1
+                    }
+                  />
+                </Fragment>
               ))
             )}
+            {session.status === "running" &&
+              connected &&
+              replayComplete &&
+              !waitingForApproval &&
+              !waitingForQuestion && (
+                <div
+                  role="status"
+                  className="px-1 text-sm text-slate-600 dark:text-slate-400"
+                >
+                  Working…
+                </div>
+              )}
 
             {awaitingEcho && (
               <UserMessageBubble

@@ -23,19 +23,7 @@
   --font-sans: var(--maestro-sans);
   --font-mono: var(--maestro-mono);
 
-  --animate-podium-breathe: podium-breathe 3s cubic-bezier(0.4, 0, 0.6, 1)
-    infinite;
   --animate-podium-reply: podium-reply 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-
-  @keyframes podium-breathe {
-    0%,
-    100% {
-      opacity: 0.25;
-    }
-    50% {
-      opacity: 1;
-    }
-  }
 
   @keyframes podium-reply {
     50% {
@@ -65,14 +53,6 @@
 
   .dark * {
     scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
-  }
-
-  [data-work-steps] {
-    scrollbar-width: none;
-  }
-
-  [data-work-steps]::-webkit-scrollbar {
-    display: none;
   }
 
   /* Keep the gutter stable on platforms with classic scrollbars. */

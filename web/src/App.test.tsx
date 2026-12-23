@@ -678,7 +678,7 @@ it("retains the newly started turn through an untagged prompt", async () => {
     emit({ type: "assistant_thinking", id: "thought", text: "working" });
     emit({ type: "turn_status", status: "idle", turnId: "a" });
   });
-  expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
+  expect(screen.getByText("Working…")).toBeTruthy();
 });
 
 it("does not settle a newer edit on a delayed completion from another turn", async () => {

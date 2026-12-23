@@ -735,7 +735,9 @@ describe("TranscriptBlockView", () => {
     expect(screen.queryByTestId("diff-view")).toBeNull();
 
     // Expand tool step -> mounts DiffView + Diff/Raw toggle.
-    fireEvent.click(screen.getByRole("button", { name: /Edit src\/app\.ts/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Editing src\/app\.ts/i }),
+    );
     expect(screen.getByTestId("diff-view")).toBeTruthy();
     expect(screen.getByTestId("tool-diff-toggle")).toBeTruthy();
     expect(screen.getByTestId("diff-view").textContent).toContain(
@@ -887,60 +889,32 @@ describe("TranscriptBlockView", () => {
     revokeUrlSpy.mockRestore();
   });
 
-  it("follows new steps only while the reader stays at the bottom of the work log", () => {
-    const show = (count: number, active = true) => (
+  it("shows all reasoning and progress inline without a second scroll area", () => {
+    const { container } = render(
       <TranscriptBlockView
         block={{
           kind: "work_log",
-          key: "log",
-          isActive: active,
-          steps: Array.from({ length: count }, (_, seq) => ({
-            kind: "commentary" as const,
+          key: "w",
+          steps: Array.from({ length: 18 }, (_, seq) => ({
+            kind: "thinking",
             id: String(seq),
             seq,
-            ts: "2026-12-15T00:00:00Z",
-            text: `Step ${seq}`,
+            ts: "",
+            text: "Entry " + seq,
           })),
         }}
-      />
+      />,
     );
-    const { rerender } = render(show(8));
-    const list = screen.getByRole("region", { name: "Work steps" });
-    const toggle = screen.getByRole("button", { name: /8 steps/ });
-    expect(list.parentElement?.className).toContain("min(50dvh,");
-    expect(list.contains(toggle)).toBe(false);
-    expect(list.classList.contains("overscroll-y-contain")).toBe(false);
-    Object.defineProperties(list, {
-      clientHeight: { value: 200 },
-      scrollHeight: {
-        get: () => list.querySelectorAll("[data-reading-step]").length * 50,
-      },
-    });
-    rerender(show(9));
-    expect(list.scrollTop).toBe(250);
-    expect(list.tabIndex).toBe(0);
-    expect(list.classList.contains("overscroll-y-contain")).toBe(false);
-    list.scrollTop = 80;
-    fireEvent.scroll(list);
-    rerender(show(10));
-    expect(list.scrollTop).toBe(80);
-    list.scrollTop = 300;
-    fireEvent.scroll(list);
-    rerender(show(11));
-    expect(list.scrollTop).toBe(350);
-    rerender(show(11, false));
-    expect(screen.queryByRole("region", { name: "Work steps" })).toBeNull();
-    fireEvent.click(toggle);
-    expect(screen.getByRole("region", { name: "Work steps" }).scrollTop).toBe(
-      0,
-    );
+    expect(screen.getByText("Entry 17")).toBeTruthy();
+    expect(screen.getAllByText("Reasoning")).toHaveLength(18);
+    expect(container.querySelector("[data-work-steps],button")).toBeNull();
   });
 
-  it("keeps WorkLog summary and long unbroken user messages constrained against mobile horizontal overflow", () => {
+  it("keeps inline targets and long unbroken user messages constrained against mobile horizontal overflow", () => {
     const workBlock: TranscriptBlock = {
       kind: "work_log",
       key: "work-mobile-1",
-      isActive: false,
+
       steps: [
         {
           kind: "tool",
@@ -984,14 +958,9 @@ describe("TranscriptBlockView", () => {
     const { container: workContainer } = render(
       <TranscriptBlockView block={workBlock} />,
     );
-    const summarySpan = workContainer.querySelector("button span.truncate");
-    expect(summarySpan).toBeTruthy();
-    expect(summarySpan?.className).toContain("min-w-0");
-    expect(summarySpan?.className).toContain("truncate");
-    expect(workContainer.firstElementChild?.className).toContain(
-      "overflow-hidden",
-    );
-
+    const target = workContainer.querySelector("bdi");
+    expect(target?.className).toContain("wrap-anywhere");
+    expect(target?.className).toContain("min-w-0");
     const longToken = "https://example.com/" + "a".repeat(160);
     const { container: userContainer } = render(
       <TranscriptBlockView
