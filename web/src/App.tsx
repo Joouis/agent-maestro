@@ -89,6 +89,7 @@ import { useSessionPins } from "./components/useSessionPins";
 import { useSessionStartup } from "./components/useSessionStartup";
 import type { ReadingPosition } from "./components/useTranscriptScroll";
 import { useTheme } from "./theme";
+import { type OutcomeHistory, mergeOutcomes } from "./turnOutcomes";
 import {
   type AgentId,
   type AgentInfo,
@@ -115,6 +116,7 @@ import {
   type SessionConfig,
   type SessionConfigOptions,
   type SessionDelta,
+  type TurnOutcome,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateEndpointInput,
@@ -305,6 +307,20 @@ export function App() {
     currentPrimary.current = localNode?.nodeId;
     drafts.reconcile(localNode?.nodeId, endpoints);
   }, [localNode, endpoints, drafts, verifiedPrimary]);
+  const [history, setHistory] = useState<OutcomeHistory>({ outcomes: [] });
+  const subscription = useRef<{
+    generation?: string;
+    first?: number;
+    reset?: () => void;
+  }>({});
+  const pageArrived = useCallback((facts: TurnOutcome[], first: number) => {
+    const epoch = subscription.current;
+    epoch.first = first;
+    setHistory((h) =>
+      subscription.current === epoch ? mergeOutcomes(h, facts, first) : h,
+    );
+  }, []);
+  const retireStream = useCallback(() => subscription.current.reset?.(), []);
   const [events, setEvents] = useState<UnifiedEvent[]>([]);
   const [transcriptReplay, setTranscriptReplay] = useState<{
     id: string;
@@ -1362,6 +1378,10 @@ export function App() {
     }
 
     const sessionChanged = prevStreamSessionIdRef.current !== selectedSessionId;
+    if (sessionChanged) {
+      subscription.current = {};
+      setHistory({ outcomes: [] });
+    }
     if (selectedEndpointDegraded) {
       if (sessionChanged) {
         setTranscriptReplay({ id: selectedSessionId, complete: false });
@@ -1419,6 +1439,9 @@ export function App() {
       }
       setTranscriptReplay({ id: selectedSessionId, complete: false });
       let replayComplete = false;
+      const epoch = subscription.current;
+      const staged: MessageEvent[] = [];
+      const facts: TurnOutcome[] = [];
       const replayedCards = new Map<string, PendingInteraction>();
       let terminalPeerError = false;
       let handledPeerError = false;
@@ -1452,12 +1475,14 @@ export function App() {
           afterSeq,
           position?.seq,
           position?.key,
+          epoch.generation ? epoch.first : undefined,
         ),
         { withCredentials: true },
       );
 
+      const stream = source;
       source.onopen = () => {
-        if (!closed) {
+        if (!closed && stream === source) {
           streamOpenEpochRef.current += 1;
           if (!isRemote) {
             dropRetryAttempt = 0;
@@ -1469,7 +1494,7 @@ export function App() {
       };
 
       source.addEventListener("peer_error", (raw: MessageEvent) => {
-        if (closed) {
+        if (closed || source !== stream) {
           return;
         }
         try {
@@ -1526,10 +1551,87 @@ export function App() {
         }
       });
 
-      source.addEventListener("replay_complete", () => {
-        if (!closed) {
-          flush();
+      const reset = () => {
+        if (closed || source !== stream) {
+          return;
+        }
+        // A reset starts a new sequence space. Subscribe again from the latest
+        // window instead of merging a full JSON snapshot with the retired stream.
+        closed = true;
+        subscription.current = {};
+        setHistory({ outcomes: [] });
+        window.clearTimeout(batchTimer);
+        batch = [];
+        source?.close();
+        drafts.resetPreview(selectedSessionId);
+        if (highestSeqRef.current > 0) startupProgress.current?.();
+        highestSeqRef.current = 0;
+        setTranscriptReplay({ id: selectedSessionId, complete: false });
+        setReplayEpoch((n) => n + 1);
+        setEvents([]);
+        setPendingInteractions([]);
+        setEventsLoading(true);
+        setStreamRetryNonce((n) => n + 1);
+      };
+      epoch.reset = reset;
+      source.addEventListener("reset", reset);
+      source.addEventListener("turn_outcome", (raw: MessageEvent) => {
+        if (closed || stream !== source) return;
+        try {
+          const fact = JSON.parse(raw.data) as TurnOutcome;
+          if (!replayComplete) facts.push(fact);
+          else
+            setHistory((h) =>
+              subscription.current === epoch
+                ? mergeOutcomes(h, [fact], epoch.first)
+                : h,
+            );
+        } catch {
+          /* Ignore incomplete notifications from a peer. */
+        }
+      });
+      source.addEventListener("replay_complete", (raw: MessageEvent) => {
+        if (!closed && source === stream) {
+          let marker: {
+            sessionId?: string;
+            generation?: string;
+            outcomePages?: boolean;
+          };
+          try {
+            marker = JSON.parse(raw.data) ?? {};
+          } catch {
+            return;
+          }
+          if (marker.sessionId && marker.sessionId !== selectedSessionId)
+            return;
+          const gen =
+            (typeof marker.generation === "string" &&
+              marker.generation.length <= 128 &&
+              marker.generation) ||
+            undefined;
+          if (afterSeq && epoch.generation && gen !== epoch.generation) {
+            reset();
+            return;
+          }
+          epoch.generation = gen;
           replayComplete = true;
+          for (const item of staged) receive(item);
+          staged.length = 0;
+          setHistory((h) =>
+            subscription.current === epoch
+              ? mergeOutcomes(
+                  {
+                    generation: gen,
+                    outcomePages: !!gen && marker.outcomePages === true,
+                    outcomes:
+                      afterSeq && h.generation === gen ? h.outcomes : [],
+                  },
+                  facts,
+                  epoch.first,
+                )
+              : h,
+          );
+          flush();
           initialReplayComplete.current = true;
           // Replace even the first snapshot. Cards can resolve before subscribe.
           syncCards();
@@ -1540,8 +1642,10 @@ export function App() {
         }
       });
 
-      source.addEventListener("event", (raw: MessageEvent) => {
-        if (closed) {
+      const receive = (raw: MessageEvent) => {
+        if (closed || source !== stream) return;
+        if (afterSeq && epoch.generation && !replayComplete) {
+          staged.push(raw);
           return;
         }
         try {
@@ -1549,6 +1653,7 @@ export function App() {
           if (ev.seq <= highestSeqRef.current) {
             return;
           }
+          epoch.first ??= ev.seq;
           highestSeqRef.current = ev.seq;
           startupProgress.current?.();
           if (initialReplayComplete.current) {
@@ -1589,7 +1694,13 @@ export function App() {
             const row = sessionsRef.current.find(
               (s) => s.id === selectedSessionId,
             );
-            if (row?.controlMode !== "discovered") return;
+            if (
+              row?.controlMode !== "discovered" ||
+              (row.agentId === "copilot" &&
+                ev.status === "idle" &&
+                !ev.completion)
+            )
+              return;
             streamObserver.current?.({
               ...row,
               status: ev.status,
@@ -1607,10 +1718,10 @@ export function App() {
         } catch {
           // Ignore malformed event.
         }
-      });
-
+      };
+      source.addEventListener("event", receive);
       source.addEventListener("interaction_request", (raw: MessageEvent) => {
-        if (closed) {
+        if (closed || source !== stream) {
           return;
         }
         try {
@@ -1623,7 +1734,7 @@ export function App() {
       });
 
       source.addEventListener("interaction_resolved", (raw: MessageEvent) => {
-        if (closed) {
+        if (closed || source !== stream) {
           return;
         }
         try {
@@ -1635,29 +1746,13 @@ export function App() {
         }
       });
 
-      source.addEventListener("reset", () => {
-        if (closed) {
-          return;
-        }
-        // A reset starts a new sequence space. Subscribe again from the latest
-        // window instead of merging a full JSON snapshot with the retired stream.
-        closed = true;
-        window.clearTimeout(batchTimer);
-        batch = [];
-        source?.close();
-        drafts.resetPreview(selectedSessionId);
-        if (highestSeqRef.current > 0) startupProgress.current?.();
-        highestSeqRef.current = 0;
-        setTranscriptReplay({ id: selectedSessionId, complete: false });
-        setReplayEpoch((n) => n + 1);
-        setEvents([]);
-        setPendingInteractions([]);
-        setEventsLoading(true);
-        setStreamRetryNonce((n) => n + 1);
-      });
-
       source.onerror = () => {
-        if (closed || terminalPeerError || handledPeerError) {
+        if (
+          closed ||
+          source !== stream ||
+          terminalPeerError ||
+          handledPeerError
+        ) {
           return;
         }
         flush();
@@ -3352,6 +3447,9 @@ export function App() {
     events[0]?.seq,
     setEvents,
     handleSessionError,
+    history.outcomePages ? history.generation : undefined,
+    pageArrived,
+    retireStream,
   );
 
   if (!authStatus) {
@@ -3537,6 +3635,7 @@ export function App() {
                 }
                 configOptionsLoading={configOptionsLoading}
                 events={currentHistory ? events : []}
+                history={currentHistory ? history : undefined}
                 readingPositions={readingPositions.current}
                 previewCovering={preview.covering}
                 earlierTurns={earlierTurns}

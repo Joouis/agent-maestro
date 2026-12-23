@@ -139,7 +139,14 @@ it("shows a Codex error once outside the collapsed work log and keeps it after r
   const ts = "2026-12-15T12:00:00Z";
   const error = "413 failed to parse request";
   const events: UnifiedEvent[] = [
-    { type: "user_message", seq: 1, ts, id: "first", text: "First prompt" },
+    {
+      type: "user_message",
+      seq: 1,
+      ts,
+      id: "first",
+      turnId: "one",
+      text: "First prompt",
+    },
     {
       type: "tool_call",
       seq: 2,
@@ -149,7 +156,15 @@ it("shows a Codex error once outside the collapsed work log and keeps it after r
       kind: "command",
       status: "done",
     },
-    { type: "turn_status", seq: 3, ts, turnId: "one", status: "idle", error },
+    {
+      type: "turn_status",
+      seq: 3,
+      ts,
+      turnId: "one",
+      status: "idle",
+      error,
+      completion: { outcome: "failed" },
+    },
   ];
   const { rerender } = renderPane(events, {
     session: makeSession({
@@ -186,7 +201,14 @@ it("shows a Codex error once outside the collapsed work log and keeps it after r
   rerender(
     pane(
       [
-        { type: "user_message", seq: 1, ts, id: "first", text: "First prompt" },
+        {
+          type: "user_message",
+          seq: 1,
+          ts,
+          id: "first",
+          turnId: "one",
+          text: "First prompt",
+        },
         { type: "turn_status", seq: 3, ts, status: "idle", error },
         { type: "turn_status", seq: 4, ts, turnId: "two", status: "running" },
       ],
@@ -389,7 +411,7 @@ it("keeps the active turn work log intact when a delayed earlier Codex turn fail
   expect(container.querySelectorAll("[data-reading-group]")).toHaveLength(1);
 });
 
-it("does not render inline turn_error blocks for non-Codex agents", () => {
+it("keeps recorded errors visible across drivers", () => {
   const ts = "2026-12-15T12:00:00Z";
   const events: UnifiedEvent[] = [
     { type: "user_message", seq: 1, ts, id: "u1", text: "Hello" },
@@ -405,7 +427,7 @@ it("does not render inline turn_error blocks for non-Codex agents", () => {
   renderPane(events, {
     session: makeSession({ id: "claude:1", agentId: "claude" }),
   });
-  expect(screen.queryByText("Claude error text")).toBeNull();
+  expect(screen.getByText("Claude error text")).toBeTruthy();
 });
 
 it("keeps healthy session headers focused on the agent and folder", () => {
@@ -2219,7 +2241,7 @@ describe("Transcript reading position", () => {
     expect(a.view.scrollTop).toBe(23);
   });
 
-  it("distinguishes a work log from its first step even when they share a key", () => {
+  it("keeps leading activity without a loaded opener visible and anchored", () => {
     const { open, positions } = fixture();
     const a = open();
     const ts = new Date().toISOString();
@@ -2250,16 +2272,11 @@ describe("Transcript reading position", () => {
       })),
     ];
     a.show(events);
-    const toggle = screen.getByRole("button", { name: /Worked/ });
-    fireEvent.click(toggle);
+    expect(screen.queryByRole("button", { name: /Worked/ })).toBeNull();
     a.grow(400);
     a.scroll(90);
     expect(positions.get("codex:s1")?.key).toBe("assistant:short");
-    fireEvent.click(toggle);
-    a.grow(0);
-    expect(a.view.scrollTop).toBe(0);
-    fireEvent.click(toggle);
-    a.grow(400);
+    a.grow(520);
     expect(a.view.scrollTop).toBe(90);
 
     // Outside the short comment, the offset belongs to the whole group.

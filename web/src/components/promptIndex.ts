@@ -1,4 +1,5 @@
 import type { AgentId, UnifiedEvent } from "../types";
+import { requestId } from "./turnPresentation";
 import { presentUserMessage } from "./userMessage";
 
 export interface Prompt {
@@ -20,11 +21,12 @@ export function promptIndex(
     occurrence = 0;
   for (const event of events) {
     if (event.type !== "user_message") continue;
-    if (!event.turnId || lastTurn !== event.turnId) {
+    const id = requestId(agentId, event.turnId);
+    if (!id || lastTurn !== id) {
       turn++;
       occurrence = 0;
     }
-    lastTurn = event.turnId;
+    lastTurn = id;
     const { text } = presentUserMessage(event.text, agentId);
     prompts.push({
       seq: event.seq,

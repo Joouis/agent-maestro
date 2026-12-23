@@ -929,6 +929,39 @@ it("discards the previous session's opening batch when navigating away", async (
   expect(screen.getByText("Fresh prompt")).toBeTruthy();
 });
 
+it("stages resume records until the generation matches and retires reused cursors", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => {
+    view.emit({ type: "user_message", id: "a", text: "First prompt" });
+    view.stream.send("replay_complete", {
+      generation: "v1",
+      outcomePages: true,
+    });
+  });
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  expect(resumed.url).toContain("outcomeFrom=1");
+  act(() => {
+    resumed.onopen?.();
+    view.emit({ type: "assistant_text", id: "b", text: "Stale answer" });
+  });
+  expect(screen.queryByText("Stale answer")).toBeNull();
+  act(() => resumed.send("replay_complete", { generation: "v2" }));
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+  act(() => {
+    resumed.send("event", {
+      type: "assistant_text",
+      seq: 3,
+      text: "Stale answer",
+    });
+    view.currentStream().send("replay_complete", {});
+  });
+  expect(screen.queryByText("Stale answer")).toBeNull();
+});
+
 it("keeps a partial replay through a disconnect and resumes from its cursor", async () => {
   const view = await renderLiveConversation({ mode: "replaying" });
   vi.useFakeTimers();

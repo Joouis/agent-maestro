@@ -1,0 +1,232 @@
+import { describe, expect, it } from "vitest";
+
+import { mergeOutcomes } from "../turnOutcomes";
+import type { AgentId, TurnOutcome, UnifiedEvent } from "../types";
+import { buildTranscriptBlocks } from "./TranscriptItem";
+import { promptIndex } from "./promptIndex";
+import { activityGroups, indexTurns, outcomeLabel } from "./turnPresentation";
+
+const ts = "2026-12-23T08:00:00Z";
+const user = (seq: number, turnId?: string): UnifiedEvent => ({
+  seq,
+  id: "u" + seq,
+  ts,
+  type: "user_message",
+  text: "hi",
+  turnId,
+});
+const text = (
+  seq: number,
+  phase?: "final" | "commentary",
+  turnId?: string,
+): UnifiedEvent => ({
+  seq,
+  ts,
+  type: "assistant_text",
+  text: "answer " + seq,
+  id: "a" + seq,
+  phase,
+  turnId,
+});
+const thought = (seq: number, turnId?: string): UnifiedEvent => ({
+  seq,
+  ts,
+  type: "assistant_thinking",
+  text: "checking",
+  id: "t" + seq,
+  turnId,
+});
+const call = (seq: number, turnId?: string): UnifiedEvent => ({
+  seq,
+  ts,
+  type: "tool_call",
+  name: "Edit",
+  kind: "file_edit",
+  callId: "edit",
+  status: "running",
+  turnId,
+});
+const end = (
+  seq: number,
+  outcome?: "completed" | "failed" | "interrupted",
+  turnId?: string,
+): UnifiedEvent => ({
+  seq,
+  ts,
+  type: "turn_status",
+  status: "idle",
+  turnId,
+  completion: outcome ? { outcome } : undefined,
+});
+const fact: TurnOutcome = {
+  generation: "g",
+  opener: { id: "u1", seq: 1 },
+  content: { id: "a4", seq: 4 },
+  phase: "confirmed",
+  completion: { outcome: "completed" },
+};
+function view(
+  events: UnifiedEvent[],
+  agent: AgentId = "codex",
+  outcomes: TurnOutcome[] = [],
+  running = false,
+) {
+  const index = indexTurns(events, agent, running, [], {
+    generation: "g",
+    outcomes,
+  });
+  const blocks = buildTranscriptBlocks(events, running, agent, [], index);
+  return {
+    index,
+    blocks,
+    groups: [...activityGroups(blocks, index).values()],
+    answers: blocks
+      .filter((b) => b.kind === "assistant_final")
+      .map((b) => b.text),
+  };
+}
+describe("turn presentation", () => {
+  it.each(["claude", "antigravity", "copilot"] as const)(
+    "%s requires its exact last content anchor",
+    (agent) => {
+      const records = [user(1), thought(2), text(3), text(4, "final")];
+      for (const invalid of [
+        { ...fact, generation: "retired" },
+        { ...fact, content: { id: "a3", seq: 4 } },
+        { ...fact, opener: { id: "other", seq: 1 } },
+      ])
+        expect(
+          view(records, agent, [invalid]).index.current?.completion,
+        ).toBeUndefined();
+      expect(view(records.slice(0, 3), agent, [fact]).groups).toHaveLength(0);
+      const result = view(records, agent, [fact]);
+      expect(result.groups[0].turn.completion?.outcome).toBe("completed");
+      expect(result.answers).toEqual(["answer 3", "answer 4"]);
+      expect(view([...records, thought(5)], agent, [fact]).groups).toHaveLength(
+        0,
+      );
+      expect(view(records, agent, [fact], true).groups).toHaveLength(0);
+    },
+  );
+  it("keeps replies on either side of a steer, sharing one control", () => {
+    const r = view([
+      user(1, "a"),
+      thought(2),
+      text(3),
+      user(4, "a"),
+      thought(5),
+      text(6),
+      end(7, "completed", "a"),
+    ]);
+    expect(r.groups).toHaveLength(1);
+    expect(r.groups[0].ranges).toHaveLength(2);
+    expect(r.answers).toEqual(["answer 3", "answer 6"]);
+  });
+  it("breaks lookahead at idle and preserves the only output", () => {
+    expect(view([user(1), text(2), end(3), thought(4)]).answers).toEqual([
+      "answer 2",
+    ]);
+    expect(
+      view([user(1), text(2), thought(3), end(4, "completed")]).groups,
+    ).toHaveLength(0);
+    expect(view([user(1), call(2), end(3, "completed")]).groups).toHaveLength(
+      0,
+    );
+  });
+  it.each(["failed", "interrupted"] as const)(
+    "preserves partial text and folds unfinished work after %s",
+    (outcome) => {
+      const r = view(
+        [user(1), text(2, "commentary"), call(3), end(4, outcome)],
+        "claude",
+      );
+      expect(r.answers).toEqual(["answer 2"]);
+      expect(r.groups[0].ranges[0].steps[0]).toMatchObject({
+        unavailable: "No result recorded",
+      });
+      expect(r.groups[0].first).toBe(r.blocks[1]);
+    },
+  );
+  it("keeps failures visible until the matching partial reply arrives, even with B present", () => {
+    const failure: TurnOutcome = {
+      ...fact,
+      completion: { outcome: "failed" },
+      reason: "Oops",
+    };
+    const r = view(
+      [user(1, "a"), thought(2), user(3, "b"), text(4, undefined, "b")],
+      "claude",
+      [failure],
+    );
+    expect(r.groups).toHaveLength(0);
+    expect(r.blocks[2]).toMatchObject({ kind: "turn_error", text: "Oops" });
+    const notice = { ...failure, phase: "reconciling" as const };
+    const h = mergeOutcomes(
+      { generation: "g", outcomes: [] },
+      [notice, { ...failure, reason: undefined }, notice, fact],
+      1,
+    );
+    expect(h.outcomes).toMatchObject([
+      { phase: "confirmed", reason: "Oops", completion: { outcome: "failed" } },
+    ]);
+  });
+  it("separates legacy Copilot steps, orphan output, and backgrounds", () => {
+    expect(
+      promptIndex([user(1, "0"), user(2, "0")], "copilot").map((p) => p.turn),
+    ).toEqual([1, 2]);
+    for (const backgrounded of [true, undefined]) {
+      const r = view(
+        [
+          user(1),
+          call(2),
+          {
+            type: "tool_result",
+            seq: 3,
+            ts,
+            callId: "edit",
+            output: "ok",
+            backgrounded,
+          },
+          text(4),
+        ],
+        "antigravity",
+        [fact],
+      );
+      expect(r.groups).toHaveLength(0);
+    }
+  });
+  it("does not let a late result or stop settle the newer request", () => {
+    const r = view([
+      user(1, "a"),
+      call(2, "a"),
+      user(3, "b"),
+      thought(4),
+      text(5),
+      {
+        type: "tool_result",
+        seq: 6,
+        ts,
+        callId: "edit",
+        turnId: "a",
+        output: "ok",
+      },
+      end(7, "interrupted", "a"),
+    ]);
+    expect(r.groups).toHaveLength(1);
+    expect(r.groups[0].turn.id).toBe("a");
+    expect(r.groups[0].ranges[0].steps[0]).toMatchObject({ output: "ok" });
+  });
+  it("uses validated elapsed time only", () => {
+    expect(
+      [0, 45, 32999, 154000, 3723000].map((durationMs) =>
+        outcomeLabel({ outcome: "completed", durationMs }, false),
+      ),
+    ).toEqual([
+      "View activity",
+      "Worked for <1s",
+      "Worked for 32s",
+      "Worked for 2m 34s",
+      "Worked for 1h 02m 03s",
+    ]);
+  });
+});

@@ -40,12 +40,15 @@ import { extractToolStepDiff } from "../utils/diff";
 import { DiffView } from "./DiffView";
 import { MarkdownContent } from "./MarkdownContent";
 import { type QuestionAction, RecordedQuestions } from "./RecordedQuestions";
-import {
-  type RecordedPrompt,
-  approvalText,
-  recordedQuestions,
-} from "./recordedInteractions";
+import { type RecordedPrompt, approvalText } from "./recordedInteractions";
 import type { EditLink } from "./turnChanges";
+import {
+  type Turn,
+  type TurnIndex,
+  activityGroups,
+  indexTurns,
+  visibleProse,
+} from "./turnPresentation";
 import { type QuestionReply, presentUserMessage } from "./userMessage";
 
 export interface PairedToolStep {
@@ -61,6 +64,9 @@ export interface PairedToolStep {
   output?: string;
   exitCode?: number;
   isError?: boolean;
+  backgrounded?: boolean;
+  orphan?: boolean;
+  unavailable?: "Status unknown" | "No result recorded";
 }
 
 export interface ThinkingStep {
@@ -102,6 +108,8 @@ export type TranscriptBlock =
   | (UserBubbleBlock & { kind: "question_answer"; readingKey: string })
   | {
       kind: "turn_error";
+      confirmed?: boolean;
+      stopped?: boolean;
       seq: number;
       ts: string;
       id: string;
@@ -173,11 +181,12 @@ export function buildTranscriptBlocks(
   sessionRunning = false,
   agentId?: AgentId,
   pending: PendingInteraction[] = [],
+  index: TurnIndex = indexTurns(events, agentId, sessionRunning, pending),
 ): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
-  const questions = agentId ? recordedQuestions(events, agentId) : undefined;
-  const toolLocationByCallId = new Map<
-    string,
+  const { questions, owners, paired, commentary, exposed } = index;
+  const toolLocations = new Map<
+    number,
     { log: WorkLogBlock; stepIndex: number }
   >();
   const permissions = new Map<
@@ -190,7 +199,13 @@ export function buildTranscriptBlocks(
   let currentWorkLog: WorkLogBlock | null = null;
 
   const ensureWorkLog = (seq: number, turnId?: string): WorkLogBlock => {
-    if (!currentWorkLog) {
+    const first = currentWorkLog?.steps[0]?.seq;
+    if (
+      !currentWorkLog ||
+      (first !== undefined &&
+        (owners.get(first) !== owners.get(seq) ||
+          exposed.has(first) !== exposed.has(seq)))
+    ) {
       currentWorkLog = {
         kind: "work_log",
         key: `work-${turnId ?? seq}-${seq}`,
@@ -206,29 +221,6 @@ export function buildTranscriptBlocks(
     currentWorkLog = null;
   };
   let latestTurnId: string | undefined;
-
-  // Pre-scan to detect untagged assistant_text that precedes another tool_call
-  // in the same turn (before the next user_message or turn completion).
-  const untaggedCommentarySeqs = new Set<number>();
-  for (let i = 0; i < events.length; i++) {
-    const ev = events[i];
-    if (ev.type !== "assistant_text" || ev.phase !== undefined) {
-      continue;
-    }
-    for (let j = i + 1; j < events.length; j++) {
-      const next = events[j];
-      if (next.type === "user_message") {
-        break;
-      }
-      if (next.turnId && ev.turnId && next.turnId !== ev.turnId) {
-        break;
-      }
-      if (next.type === "tool_call" || next.type === "assistant_thinking") {
-        untaggedCommentarySeqs.add(ev.seq);
-        break;
-      }
-    }
-  }
 
   // Pre-collect `(ms, order)` of activity events, excluding `turn_status: "running"`
   // (which Codex emits right before the user message at the start of a resumed turn).
@@ -377,31 +369,29 @@ export function buildTranscriptBlocks(
       case "turn_status": {
         if (event.status === "running") {
           latestTurnId = event.turnId;
-        } else if (event.status === "idle") {
-          const isStaleTurn = Boolean(
+        } else {
+          const stale = Boolean(
             event.turnId && latestTurnId && event.turnId !== latestTurnId,
           );
-          if (!isStaleTurn) {
-            closeWorkLog();
-          }
-          if (agentId === "codex" && event.error) {
-            const errorBlock: TranscriptBlock = {
+          if (!stale) closeWorkLog();
+          const text =
+            event.error?.trim() ||
+            (event.status === "error" && !event.completion
+              ? "Failed"
+              : undefined);
+          if (text) {
+            const error: TranscriptBlock = {
               kind: "turn_error",
               seq: event.seq,
               ts: event.ts,
               id: event.turnId ?? String(event.seq),
               turnId: event.turnId,
-              text: event.error,
+              text,
+              confirmed: !!event.completion,
             };
-            const activeLogIdx =
-              isStaleTurn && currentWorkLog
-                ? blocks.indexOf(currentWorkLog)
-                : -1;
-            if (activeLogIdx !== -1) {
-              blocks.splice(activeLogIdx, 0, errorBlock);
-            } else {
-              blocks.push(errorBlock);
-            }
+            if (stale && currentWorkLog)
+              blocks.splice(blocks.indexOf(currentWorkLog), 0, error);
+            else blocks.push(error);
           }
         }
         break;
@@ -446,6 +436,7 @@ export function buildTranscriptBlocks(
       }
 
       case "assistant_thinking": {
+        if (!event.text.trim()) break;
         const log = ensureWorkLog(event.seq, event.turnId);
         log.steps.push({
           kind: "thinking",
@@ -458,7 +449,9 @@ export function buildTranscriptBlocks(
       }
 
       case "tool_call": {
-        const existingLoc = toolLocationByCallId.get(event.callId);
+        const existingLoc = toolLocations.get(
+          paired.get(event.seq) ?? event.seq,
+        );
         if (existingLoc) {
           const prev = existingLoc.log.steps[
             existingLoc.stepIndex
@@ -487,12 +480,14 @@ export function buildTranscriptBlocks(
         };
         const stepIndex = log.steps.length;
         log.steps.push(step);
-        toolLocationByCallId.set(event.callId, { log, stepIndex });
+        toolLocations.set(event.seq, { log, stepIndex });
         break;
       }
 
       case "tool_result": {
-        const existingLoc = toolLocationByCallId.get(event.callId);
+        const existingLoc = toolLocations.get(
+          paired.get(event.seq) ?? event.seq,
+        );
         if (existingLoc) {
           const prev = existingLoc.log.steps[
             existingLoc.stepIndex
@@ -502,7 +497,8 @@ export function buildTranscriptBlocks(
             output: event.output,
             exitCode: event.exitCode,
             isError: event.isError,
-            status: event.isError ? "error" : "done",
+            backgrounded: event.backgrounded,
+            status: event.isError || event.exitCode ? "error" : "done",
           };
           existingLoc.log.steps[existingLoc.stepIndex] = updated;
           if (
@@ -525,6 +521,8 @@ export function buildTranscriptBlocks(
         } else {
           const log = ensureWorkLog(event.seq, event.turnId);
           const orphan: PairedToolStep = {
+            orphan: true,
+            backgrounded: event.backgrounded,
             kind: "tool",
             seq: event.seq,
             ts: event.ts,
@@ -538,23 +536,15 @@ export function buildTranscriptBlocks(
           };
           const stepIndex = log.steps.length;
           log.steps.push(orphan);
-          toolLocationByCallId.set(event.callId, { log, stepIndex });
+          toolLocations.set(event.seq, { log, stepIndex });
         }
         break;
       }
 
       case "assistant_text": {
-        // Codex Desktop can prefix the answer with a standalone browser UI directive.
-        const text =
-          agentId === "codex"
-            ? event.text.replace(
-                /^::browser-complete\{title="[^"\r\n]+"\}[ \t]*(?:[\r\n]+|$)/,
-                "",
-              )
-            : event.text;
-        if (text !== event.text && !text.trim()) break;
-        const isCommentary =
-          event.phase === "commentary" || untaggedCommentarySeqs.has(event.seq);
+        const text = visibleProse(event.text, agentId);
+        if (!text.trim()) break;
+        const isCommentary = commentary.has(event.seq);
         if (isCommentary) {
           const log = ensureWorkLog(event.seq, event.turnId);
           log.steps.push({
@@ -580,15 +570,65 @@ export function buildTranscriptBlocks(
     }
   }
 
-  // Mark the trailing work log active if the session is still running or has a running tool call.
-  const lastBlock = blocks[blocks.length - 1];
-  if (lastBlock && lastBlock.kind === "work_log") {
-    const hasRunningStep = lastBlock.steps.some(
-      (s) => s.kind === "tool" && s.status === "running",
-    );
-    lastBlock.isActive = sessionRunning || hasRunningStep;
+  const groups = activityGroups(blocks, index);
+  const ends = new Map<Turn, TranscriptBlock>();
+  const errors = new Map<Turn, Set<string>>();
+  for (const block of blocks) {
+    const first = block.kind === "work_log" ? block.steps[0].seq : block.seq;
+    const owner = owners.get(first);
+    if (owner) ends.set(owner, block);
+    if (owner && block.kind === "turn_error") {
+      const reasons = errors.get(owner) ?? new Set();
+      reasons.add(block.text);
+      errors.set(owner, reasons);
+    }
+    if (block.kind !== "work_log") continue;
+    block.isActive =
+      owner?.active ??
+      (sessionRunning ||
+        block.steps.some((s) => s.kind === "tool" && s.status === "running"));
+    for (const step of block.steps) {
+      if (step.kind !== "tool" || step.status !== "running") continue;
+      if (
+        (owner?.completion && owner.completion.outcome !== "completed") ||
+        (owner?.bounded && !owner.active)
+      )
+        step.unavailable = "No result recorded";
+      else if (
+        index.evidence.connected === false ||
+        (!owner && !sessionRunning)
+      )
+        step.unavailable = "Status unknown";
+      else if (owner && !owner.active && owner.candidate)
+        step.unavailable = "No result recorded";
+    }
   }
-
+  const notices = new Map<TranscriptBlock, TranscriptBlock>();
+  for (const [t, end] of ends) {
+    const outcome = (t.completion ?? t.notice?.completion)?.outcome;
+    if (!outcome || outcome === "completed") continue;
+    const reasons = errors.get(t);
+    const text =
+      t.notice?.reason?.trim() ||
+      (!groups.has(t) && !reasons?.size
+        ? outcome === "failed"
+          ? "Failed"
+          : "Stopped"
+        : undefined);
+    if (!text || reasons?.has(text)) continue;
+    notices.set(end, {
+      kind: "turn_error",
+      seq: t.opener.seq,
+      ts: t.opener.ts,
+      id: "outcome-" + t.opener.seq,
+      turnId: t.id,
+      confirmed: true,
+      stopped: outcome === "interrupted",
+      text,
+    });
+  }
+  if (notices.size)
+    return blocks.flatMap((b) => (notices.has(b) ? [b, notices.get(b)!] : [b]));
   return blocks;
 }
 

@@ -56,6 +56,7 @@ import { promptIndex } from "./promptIndex";
 import { ReplyDrafts, requestSignature } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
+import { type TurnEvidence, indexTurns } from "./turnPresentation";
 import type { EarlierTurns } from "./useEarlierTurns";
 import { useNarrowLayout } from "./useNarrowLayout";
 import type { StartupPhase } from "./useSessionStartup";
@@ -72,6 +73,7 @@ interface TranscriptPaneProps {
   previewCovering?: boolean;
   earlierTurns?: EarlierTurns;
   replayComplete?: boolean;
+  history?: TurnEvidence;
   startup?: StartupPhase;
   session: UnifiedSession | null;
   configOptions?: SessionConfigOptions | null;
@@ -158,6 +160,7 @@ export function TranscriptPane({
   previewCovering,
   earlierTurns,
   replayComplete = !loading,
+  history,
   startup,
   connectionState,
   globalConnectionState,
@@ -374,6 +377,25 @@ export function TranscriptPane({
     () => promptIndex(events, agentId),
     [events, agentId],
   );
+  const connected =
+    connectionState === "connected" && globalConnectionState === "connected";
+  const turnIndex = useMemo(
+    () =>
+      indexTurns(events, agentId, isSessionActive, pendingInteractions, {
+        ...history,
+        connected,
+        replayComplete,
+      }),
+    [
+      events,
+      agentId,
+      isSessionActive,
+      pendingInteractions,
+      history,
+      connected,
+      replayComplete,
+    ],
+  );
   const blocks = useMemo(() => {
     void localTimeZone;
     return buildTranscriptBlocks(
@@ -381,8 +403,16 @@ export function TranscriptPane({
       isSessionActive,
       agentId,
       pendingInteractions,
+      turnIndex,
     );
-  }, [events, isSessionActive, localTimeZone, agentId, pendingInteractions]);
+  }, [
+    events,
+    isSessionActive,
+    localTimeZone,
+    agentId,
+    pendingInteractions,
+    turnIndex,
+  ]);
 
   const requestsReady =
     !!ownerReady &&
@@ -476,6 +506,8 @@ export function TranscriptPane({
   // string emitted when turn/completed omits an error message for the same turn).
   const errorInTranscript =
     lastBlock?.kind === "turn_error" &&
+    lastBlock.confirmed &&
+    turnIndex.owners.get(lastBlock.seq) === turnIndex.current &&
     trailingErrorMatchesTurn &&
     (!session?.lastError ||
       lastBlock.text === session.lastError ||
@@ -620,8 +652,17 @@ export function TranscriptPane({
         replayComplete &&
           (session?.status === "idle" || session?.status === "error"),
         cache,
+        turnIndex,
       ),
-    [events, blocks, prompts, replayComplete, session?.status, cache],
+    [
+      events,
+      blocks,
+      prompts,
+      replayComplete,
+      session?.status,
+      cache,
+      turnIndex,
+    ],
   );
   const [destination, setDestination] = useState<{
     sessionId: string;
