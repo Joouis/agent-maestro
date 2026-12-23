@@ -3279,6 +3279,73 @@ describe("inline turn disclosure", () => {
     rerender(show("two"));
     expect(screen.getByText("Looking at files")).toBeTruthy();
   });
+  it.each([true, false])(
+    "keeps a runtime-only disclosure through a provisional correction, opened %s",
+    (opened) => {
+      const session = makeSession({ agentId: "claude", id: "claude:managed" });
+      const record = {
+        generation: "g",
+        opener: { seq: 1, id: "u" },
+        content: { seq: 5, id: "a" },
+        phase: "confirmed" as const,
+        completion: { outcome: "completed" as const },
+      };
+      const { rerender } = renderPane(start, {
+        session,
+        history: { generation: "g", outcomes: [record] },
+      });
+      if (opened)
+        fireEvent.click(screen.getByRole("button", { name: "View activity" }));
+      rerender(
+        pane(start, {
+          session,
+          history: {
+            generation: "g",
+            outcomes: [
+              {
+                ...record,
+                phase: "reconciling",
+                completion: { outcome: "failed" },
+                reason: "Process exited",
+              },
+            ],
+          },
+        }),
+      );
+      expect(
+        screen
+          .getByRole("button", { name: "Failed" })
+          .getAttribute("aria-expanded"),
+      ).toBe(String(opened));
+      expect(screen.getByText("First finding")).toBeTruthy();
+      expect(screen.getByText("Process exited")).toBeTruthy();
+    },
+  );
+  it("announces all failures delivered in the same render", () => {
+    const { rerender } = renderPane(start);
+    rerender(
+      pane([
+        ...start,
+        {
+          type: "turn_status",
+          seq: 6,
+          ts,
+          status: "error",
+          error: "First issue",
+        },
+        {
+          type: "turn_status",
+          seq: 7,
+          ts,
+          status: "error",
+          error: "Second issue",
+        },
+      ]),
+    );
+    expect(screen.getByTestId("live-turn-error-announcer").textContent).toBe(
+      "Error: First issue\nError: Second issue",
+    );
+  });
   it("keeps existing folds across reconnect and relabels a corrected result without announcing twice", () => {
     const events = [...start, end("completed")];
     const { rerender } = renderPane(events, { history: { generation: "g" } });
@@ -3312,6 +3379,30 @@ describe("inline turn disclosure", () => {
         },
       }),
     );
+    expect(alert.querySelector("span")).toBe(announced);
+    rerender(
+      pane(
+        [
+          ...start,
+          {
+            seq: 10,
+            ts,
+            type: "turn_status",
+            turnId: "a",
+            status: "error",
+            completion: { outcome: "failed" },
+            error: "Worker exited",
+          },
+        ],
+        {
+          history: {
+            generation: "g",
+            outcomes: [{ ...fact, phase: "confirmed" }],
+          },
+        },
+      ),
+    );
+    expect(screen.getAllByText("Worker exited")).toHaveLength(1);
     expect(alert.querySelector("span")).toBe(announced);
   });
   it("renders an exceptional reason immediately and waits for the referenced reply", () => {

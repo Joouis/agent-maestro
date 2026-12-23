@@ -1012,13 +1012,12 @@ export function normalizeCopilotEventLine(
         state.pendingPermissionIds.clear();
         state.recordedPermissions?.clear();
         state.questionId = undefined;
+        state.turnRunning = false;
       }
-      state.turnRunning =
-        stepEnd && (!!state.questionId || turns.stillWorking());
       if (type === "abort") {
         const aborted = turns.abort(turnId);
         if (aborted && journal?.acceptsAbort(aborted.opener)) {
-          journal?.interrupt(
+          journal.interrupt(
             aborted.opener,
             aborted.last,
             turnCompletion(
@@ -1047,6 +1046,12 @@ export function normalizeCopilotEventLine(
             }
           : {}),
       });
+      if (stepEnd) {
+        state.turnRunning =
+          !!state.questionId ||
+          state.pendingPermissionIds.size > 0 ||
+          turns.stillWorking();
+      }
       break;
     }
 

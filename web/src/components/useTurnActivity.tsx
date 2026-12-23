@@ -25,7 +25,7 @@ interface Choices {
   generation?: string;
   open: Map<string, boolean>;
   tools: ToolChoices;
-  folded: Set<string>;
+  displayed: Set<string>;
 }
 export type ActivityMemory = Map<string, Choices>;
 
@@ -47,18 +47,23 @@ export function useTurnActivity(
     const saved = sessionId && sessions.get(sessionId);
     if (saved && (!replayComplete || saved.generation === generation))
       return saved;
-    return { generation, open: new Map(), tools: new Map(), folded: new Set() };
+    return {
+      generation,
+      open: new Map(),
+      tools: new Map(),
+      displayed: new Set(),
+    };
   }, [sessions, sessionId, generation, replayComplete]);
   useLayoutEffect(() => {
     if (sessionId && replayComplete) sessions.set(sessionId, choices);
   }, [sessionId, replayComplete, sessions, choices]);
-  const groups = useMemo(() => activityGroups(blocks, index), [blocks, index]);
+  const groups = activityGroups(blocks, index, choices.displayed);
   const headers = new Map<TranscriptBlock, React.ReactNode>();
   const hidden = new Set<WorkLogBlock>();
   const rangeId = (block: WorkLogBlock) =>
     prefix + "-range-" + block.steps[0].seq;
   const protectedTurns: string[] = [];
-  const folded = new Set<string>();
+  const displayed = new Set<string>();
   for (const { turn, first, ranges } of groups.values()) {
     const chosen = choices.open.get(turn.key);
     const inspecting =
@@ -73,13 +78,14 @@ export function useTurnActivity(
     if (
       (!connected || !replayComplete || turn.reconciling) &&
       chosen === undefined &&
-      !choices.folded.has(turn.key)
+      !choices.displayed.has(turn.key)
     )
       continue;
-    const open = chosen ?? (inspecting || !turn.completion);
+    const open =
+      chosen ?? (inspecting || (!turn.completion && !turn.reconciling));
+    if (turn.completion || turn.reconciling) displayed.add(turn.key);
     const controls = ranges.map(rangeId);
     if (!open) {
-      folded.add(turn.key);
       for (const b of ranges) hidden.add(b);
     }
     const Icon = open ? ChevronDown : ChevronRight;
@@ -112,7 +118,7 @@ export function useTurnActivity(
     );
   }
   useLayoutEffect(() => {
-    choices.folded = folded;
+    choices.displayed = displayed;
     for (const key of protectedTurns) choices.open.set(key, true);
   });
   // Capture selection and keyboard inspection before a terminal update can remove the row.

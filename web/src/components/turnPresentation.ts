@@ -322,7 +322,11 @@ export interface Disclosure {
   ranges: WorkLogBlock[];
   first: TranscriptBlock;
 }
-export function activityGroups(blocks: TranscriptBlock[], index: TurnIndex) {
+export function activityGroups(
+  blocks: TranscriptBlock[],
+  index: TurnIndex,
+  displayed?: ReadonlySet<string>,
+) {
   const groups = new Map<Turn, Disclosure>();
   const answers = new Set<Turn>();
   for (const block of blocks) {
@@ -337,7 +341,7 @@ export function activityGroups(blocks: TranscriptBlock[], index: TurnIndex) {
       !turn ||
       turn.uncertain ||
       turn.active ||
-      (turn.reconciling && !turn.completion) ||
+      (turn.reconciling && !displayed?.has(turn.key)) ||
       index.exposed.has(seq)
     )
       continue;
@@ -350,7 +354,8 @@ export function activityGroups(blocks: TranscriptBlock[], index: TurnIndex) {
     else if (block.text.trim()) answers.add(turn);
   }
   for (const [t, g] of groups) {
-    const exception = t.completion && t.completion.outcome !== "completed";
+    const exception =
+      t.reconciling || (t.completion && t.completion.outcome !== "completed");
     if (
       !g.ranges.length ||
       (!exception &&

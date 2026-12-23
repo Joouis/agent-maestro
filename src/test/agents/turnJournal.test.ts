@@ -188,6 +188,49 @@ suite("Podium turn evidence", () => {
     assert.equal(ok.callId, c.callId);
     assert.equal(ok.backgrounded, false);
   });
+  test("Agy keeps native candidates after anonymous outputs and recovers an already drained prefix", () => {
+    for (const early of [true, false]) {
+      const state: Parameters<typeof normalizeAgyTranscriptLine>[1] = {
+        seq: 0,
+        pendingToolCallIds: [],
+      };
+      let step = 0;
+      const feed = (type: string, extra = {}) =>
+        normalizeAgyTranscriptLine(
+          JSON.stringify({
+            type,
+            step_index: ++step,
+            status: "DONE",
+            ...extra,
+          }),
+          state,
+        );
+      feed("USER_INPUT", { content: "a" });
+      feed("PLANNER_RESPONSE", {
+        tool_calls: [{ name: "read_file", id: "past" }],
+      });
+      feed("USER_INPUT", { content: "b" });
+      if (early) {
+        feed("GENERIC");
+      }
+      const [x] = feed("PLANNER_RESPONSE", {
+        tool_calls: [
+          { name: "read_file", id: "X" },
+          { name: "read_file", id: "Y" },
+        ],
+      });
+      if (!early) {
+        feed("GENERIC");
+        feed("GENERIC");
+      }
+      const [match] = feed("GENERIC", early ? {} : { tool_call_id: "X" });
+      assert.ok(
+        match.type === "tool_result" &&
+          x.type === "tool_call" &&
+          match.callId === x.callId,
+      );
+    }
+  });
   test("Agy retires cancelled candidates and preserves native identity in later batches", () => {
     const state: Parameters<typeof normalizeAgyTranscriptLine>[1] = {
       seq: 0,
@@ -336,6 +379,43 @@ suite("Podium turn evidence", () => {
         managed ? ["completed"] : [],
       );
     }
+  });
+  test("a tool-only Copilot turn leaves no working cue after its last step", () => {
+    const state = {
+      seq: 0,
+      turnRunning: false,
+      sawError: false,
+      pendingPermissionIds: new Set<string>(),
+    };
+    const feed = (type: string, data = {}) =>
+      normalizeCopilotEventLine(JSON.stringify({ type, data }), state);
+    feed("user.message", {
+      interactionId: "a",
+      content: "A",
+      delivery: "idle",
+    });
+    feed("assistant.turn_start", { turnId: 0, interactionId: "a" });
+    feed("tool.execution_start", { toolCallId: "c", toolName: "view" });
+    feed("tool.execution_complete", {
+      toolCallId: "c",
+      result: { content: "ok" },
+    });
+    feed("assistant.turn_end", { turnId: 0 });
+    assert.equal(state.turnRunning, false);
+    feed("user.message", {
+      interactionId: "b",
+      content: "B",
+      delivery: "idle",
+    });
+    feed("assistant.turn_start", { turnId: 0, interactionId: "b" });
+    feed("assistant.message", {
+      turnId: 0,
+      interactionId: "b",
+      messageId: "b",
+      content: "done",
+    });
+    feed("assistant.turn_end", { turnId: 0 });
+    assert.equal(state.turnRunning, false);
   });
   test("Copilot step ends cannot settle open permissions or merge concurrent step zero", () => {
     const state = {

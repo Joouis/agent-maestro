@@ -136,7 +136,7 @@ export class CopilotTurns {
     for (const req of this.requests.values()) {
       if (
         req.id.startsWith("copilot-interaction:") &&
-        (!req.answered || req.pending.size)
+        (!req.ended || req.pending.size)
       ) {
         return true;
       }

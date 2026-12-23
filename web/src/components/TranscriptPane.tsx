@@ -541,20 +541,29 @@ export function TranscriptPane({
     }
     const previous = replayStart.current;
     replayStart.current = events[0]?.seq ?? 0;
+    const messages: string[] = [];
+    let latest = 0;
     for (const block of blocks) {
       if (block.kind === "turn_error") {
         if (block.stopped) continue;
       } else if (block.kind !== "assistant_final" || !block.failure) continue;
-      const key = JSON.stringify([block.id, block.seq, block.text]);
+      const owner = turnIndex.owners.get(block.seq);
+      const key = JSON.stringify([
+        owner && (block.kind === "assistant_final" || block.confirmed)
+          ? owner.key
+          : [block.id, block.seq],
+        block.text,
+      ]);
       if (announced.current.has(key)) continue;
       announced.current.add(key);
-      if (previous !== undefined && block.seq >= previous)
-        setLiveErrorAnnouncement({
-          seq: block.seq,
-          text: "Error: " + block.text,
-        });
+      if (previous !== undefined && block.seq >= previous) {
+        messages.push("Error: " + block.text);
+        latest = block.seq;
+      }
     }
-  }, [replayComplete, blocks, events]);
+    if (messages.length)
+      setLiveErrorAnnouncement({ seq: latest, text: messages.join("\n") });
+  }, [replayComplete, blocks, events, turnIndex]);
   const showOptimisticUserBubble = Boolean(
     optimisticUserText &&
     !hasPersistedUserMessage &&

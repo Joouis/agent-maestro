@@ -593,7 +593,7 @@ export function buildTranscriptBlocks(
     const reasons = errors.get(t);
     const text =
       t.notice?.reason?.trim() ||
-      (!groups.has(t) && !reasons?.size
+      (!t.reconciling && !groups.has(t) && !reasons?.size
         ? outcome === "failed"
           ? "Failed"
           : "Stopped"
