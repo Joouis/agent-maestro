@@ -46,6 +46,7 @@ import {
   normalizeAndValidateEndpointUrl,
 } from "../../server/endpoints/urlSafety";
 import { isSameOrigin } from "../../server/middleware/originMiddleware";
+import * as config from "../../utils/config";
 import {
   ENDPOINT_API_KEY_SECRET_PREFIX,
   PODIUM_ENDPOINTS_STATE_KEY,
@@ -2214,6 +2215,60 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         );
       });
 
+      test("keyless direct local previews can read an outside image without granting workspace access", async () => {
+        proxyA.setAdminApiKey(null);
+        const origin = `http://127.0.0.1:${portA}`;
+        const headers = { "Content-Type": "application/json", origin };
+        const image = path.join(wsB, "outside.png");
+        const png =
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        await fs.writeFile(image, png, "base64");
+        const preview = (file: string, ownerNodeId = localAccess.ownerNodeId) =>
+          fetch(origin + "/api/v1/sessions/codex:local-1/preview", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ path: file, ownerNodeId }),
+          });
+        const result = await preview(image);
+        assert.strictEqual(result.status, 200);
+        assert.deepStrictEqual(await result.json(), {
+          kind: "image",
+          mime: "image/png",
+          path: await fs.realpath(image),
+          content: png,
+        });
+        await fs.symlink(
+          wsB,
+          path.join(wsA, "alias"),
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        const linked = await preview("alias/outside.png");
+        assert.strictEqual(linked.status, 403);
+        assert.strictEqual(
+          ((await linked.json()) as { code: string }).code,
+          "workspace_forbidden",
+        );
+        assert.strictEqual((await preview(image, "other")).status, 409);
+        const protectedFile = await preview(path.join(tmpDir, ".env.local.md"));
+        assert.strictEqual(protectedFile.status, 403);
+        assert.strictEqual(
+          ((await protectedFile.json()) as { code: string }).code,
+          "workspace_forbidden",
+        );
+        assert.strictEqual(
+          (await workspaceAccess(localAccess, headers)).status,
+          403,
+        );
+        const folders = await fetch(
+          origin +
+            "/api/v1/podium/directories?path=" +
+            encodeURIComponent(tmpDir),
+          { headers },
+        );
+        assert.strictEqual(folders.status, 403);
+        assert.strictEqual(outsideA, false);
+      });
+
       test("file previews use only the authenticated session owner, including for identical paths", async function () {
         this.timeout(10000);
         const local = "11111111-1111-4111-8111-111111111111";
@@ -2249,10 +2304,37 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           ((await here.json()) as { content: string }).content,
           "Local",
         );
+        const outside = path.join(wsB, "notes.md");
+        assert.strictEqual((await preview(id, outside)).status, 200);
+        const forwarded = { ...authHeadersA(), "X-Forwarded-Proto": "https" };
+        const origin = "http://127.0.0.1:" + portB;
+        const settings = config.readConfiguration();
+        const cors = mock.method(config, "readConfiguration", () => ({
+          ...settings,
+          proxyServerCorsOrigins: [origin],
+        }));
+        try {
+          for (const headers of [
+            forwarded,
+            { ...authHeadersA(), origin },
+            { ...authHeadersA(), "X-AM-Peer-Hop": "1" },
+          ]) {
+            const denied = await preview(id, outside, local, headers);
+            assert.strictEqual(denied.status, 403);
+            assert.strictEqual(
+              ((await denied.json()) as { code: string }).code,
+              "preview_outside_workspace",
+            );
+          }
+        } finally {
+          cors.mock.restore();
+        }
+        outsideA = true;
         assert.strictEqual(
-          (await preview(id, path.join(wsB, "notes.md"))).status,
-          403,
+          (await preview(id, outside, local, forwarded)).status,
+          200,
         );
+        outsideA = false;
         assert.strictEqual(
           (await preview("codex:missing", "notes.md")).status,
           404,

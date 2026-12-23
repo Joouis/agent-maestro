@@ -42,6 +42,7 @@ import {
   MAX_UNIFIED_SESSIONS,
 } from "../endpoints/endpointManager";
 import type { PeerSseStreamControls } from "../endpoints/safePeerTransport";
+import { isDirectLocalRequest } from "../middleware/localRequest";
 import { getEffectiveBrowserOrigin } from "../middleware/originMiddleware";
 import {
   type NotificationManager,
@@ -761,7 +762,7 @@ const previewSessionRoute = createRoute({
   method: "post",
   path: "/sessions/{id}/preview",
   tags: ["Podium"],
-  summary: "Preview a current workspace file on the session owner",
+  summary: "Preview a file on the session owner",
   request: {
     params: z.object({ id: z.string().min(1) }),
     body: {
@@ -2671,6 +2672,7 @@ export function registerPodiumRoutes(
         getWorkspaceFolders(),
         {
           allowOutside: getAllowOutsideWorkspaceAccess(),
+          directLocal: isDirectLocalRequest(c),
           host: owner.hostname,
         },
       );
