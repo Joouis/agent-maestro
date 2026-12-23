@@ -3222,11 +3222,25 @@ export class EndpointManager {
         if (!page?.generation) {
           return rows;
         }
+        if (events.generation !== page.generation) {
+          throw new EndpointOperationError(
+            409,
+            "transcript_reset",
+            "Transcript changed",
+          );
+        }
+        const prompts = new Map(
+          rows
+            .filter((e) => e.type === "user_message")
+            .map((e) => [e.seq, e.id]),
+        );
         return {
           ...events,
           events: rows,
           outcomes: events.outcomes.filter(
-            (o) => o.generation === events.generation,
+            (o) =>
+              o.generation === events.generation &&
+              prompts.get(o.opener.seq) === o.opener.id,
           ),
         };
       } catch (err) {

@@ -347,6 +347,8 @@ interface HistoryEntryMeta {
 
 interface AgyNormalizerState {
   unresolved?: number;
+  overlap?: "waiting" | "batch" | "unverified";
+  batch?: number;
   hasPrompt?: boolean;
   finalStep?: number;
   contentStep?: number;
@@ -599,8 +601,11 @@ export function normalizeAgyTranscriptLine(
       if (!state.firstUserText) {
         state.firstUserText = text;
       }
-      state.unresolved =
-        (state.unresolved ?? 0) + state.pendingToolCallIds.length;
+      if (state.pendingToolCallIds.length && state.overlap !== "unverified") {
+        state.overlap = "waiting";
+        state.unresolved =
+          (state.unresolved ?? 0) + state.pendingToolCallIds.length;
+      }
       state.pendingToolCallIds = [];
       state.hasPrompt = true;
       state.contentStep = undefined;
@@ -628,6 +633,21 @@ export function normalizeAgyTranscriptLine(
       const rawContent =
         typeof entry.content === "string" ? entry.content.trim() : "";
       const rawTools = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      if (state.overlap === "batch") {
+        // A missing result makes later positional matches unprovable on this client.
+        state.overlap =
+          state.unresolved || state.pendingToolCallIds.length
+            ? "unverified"
+            : undefined;
+        state.pendingToolCallIds = [];
+        state.unresolved = undefined;
+      }
+      if (rawTools.length) {
+        state.batch = stepIndex;
+        if (state.overlap === "waiting") {
+          state.overlap = "batch";
+        }
+      }
 
       if (rawThinking) {
         push({
@@ -708,17 +728,23 @@ export function normalizeAgyTranscriptLine(
       const index = nativeId
         ? state.pendingToolCallIds.findIndex((c) => c.nativeId === nativeId)
         : 0;
-      const uncertain = !nativeId && (state.unresolved ?? 0) > 0;
+      const uncertain = !nativeId && !!state.overlap;
       const paired =
         uncertain || index < 0
           ? undefined
           : state.pendingToolCallIds.splice(index, 1)[0];
-      if (uncertain) {
-        state.unresolved =
-          (state.unresolved ?? 0) + state.pendingToolCallIds.length - 1;
-        state.pendingToolCallIds = [];
+      if (uncertain && state.overlap !== "unverified") {
+        if (state.unresolved) {
+          state.unresolved--;
+        } else if (state.pendingToolCallIds.length) {
+          state.pendingToolCallIds.shift();
+        }
       }
-      const callId = paired?.callId ?? `agy-result-${stepIndex}`;
+      const callId =
+        paired?.callId ??
+        (state.overlap === "unverified"
+          ? "agy-batch-" + state.batch + "-result-" + stepIndex
+          : "agy-result-" + stepIndex);
       const rawContent = typeof entry.content === "string" ? entry.content : "";
       const cleaned = rawContent
         .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
@@ -761,8 +787,11 @@ export function normalizeAgyTranscriptLine(
     }
 
     case "ERROR_MESSAGE": {
-      state.unresolved =
-        (state.unresolved ?? 0) + state.pendingToolCallIds.length;
+      if (state.pendingToolCallIds.length && state.overlap !== "unverified") {
+        state.overlap = "waiting";
+        state.unresolved =
+          (state.unresolved ?? 0) + state.pendingToolCallIds.length;
+      }
       state.pendingToolCallIds = [];
       state.lastStepKind = "error";
       const errText =

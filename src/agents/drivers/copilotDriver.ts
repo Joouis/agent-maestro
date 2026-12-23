@@ -734,7 +734,9 @@ export function normalizeCopilotEventLine(
     type,
     asString(data.interactionId),
     step,
-    asString(data.toolCallId),
+    type === "permission.completed"
+      ? "permission:" + asString(data.requestId)
+      : asString(data.toolCallId),
   );
 
   type UnifiedEventInput = UnifiedEvent extends infer E
@@ -828,7 +830,6 @@ export function normalizeCopilotEventLine(
     }
 
     case "assistant.turn_start": {
-      state.questionId = undefined;
       state.turnRunning = true;
       state.sawError = false;
       push({
@@ -1006,10 +1007,14 @@ export function normalizeCopilotEventLine(
     case "assistant.turn_end":
     case "session.shutdown":
     case "session.error": {
-      state.turnRunning = false;
-      state.pendingPermissionIds.clear();
-      state.recordedPermissions?.clear();
-      state.questionId = undefined;
+      const stepEnd = type === "assistant.turn_end";
+      if (!stepEnd) {
+        state.pendingPermissionIds.clear();
+        state.recordedPermissions?.clear();
+        state.questionId = undefined;
+      }
+      state.turnRunning =
+        stepEnd && (!!state.questionId || turns.stillWorking());
       if (type === "abort") {
         const aborted = turns.abort(turnId);
         if (aborted && journal?.acceptsAbort(aborted.opener)) {

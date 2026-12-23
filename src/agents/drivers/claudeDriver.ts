@@ -6301,6 +6301,8 @@ export class ClaudeDriver implements AgentDriver {
             `Claude Code process closed during active turn for session ${nativeId}: ${detail}`,
           );
           this.crashedSessions.set(nativeId, detail);
+          runtime.journal?.finish("failed", detail);
+          void this.triggerImmediateTailPoll(nativeId);
         } else {
           logger.debug(
             `Claude stream-json client closed for session ${nativeId} (${reason ?? "normal"})`,

@@ -1484,6 +1484,10 @@ export class AcpManagedSessionController {
     runtime.turnInFlight = false;
     runtime.interruptRequested = false;
     runtime.status = wasRunning ? "error" : "idle";
+    if (terminalError && runtime.journal) {
+      runtime.journal.finish("failed", terminalError);
+      void this.opts.onPollDisk(runtime.nativeId).catch(() => undefined);
+    }
     this.runtimes.delete(runtime.nativeId);
     this.resolvePendingForRuntime(runtime, "expired");
     // Let `onRuntimeClosed` own the post-close notification (`session_removed`

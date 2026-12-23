@@ -24,6 +24,7 @@ export function turnCompletion(
 
 interface Dispatch {
   after: number;
+  afterSeq: number;
   started: number;
   text: string;
   lastMessageId?: string;
@@ -58,7 +59,7 @@ export class TurnJournal {
 
   acceptsAbort(opener: TurnAnchor): boolean {
     return (
-      (!this.dispatch || opener.seq > this.dispatch.after) &&
+      (!this.dispatch || opener.seq > this.dispatch.afterSeq) &&
       this.live.get(opener.seq)?.completion.outcome !== "completed"
     );
   }
@@ -90,6 +91,7 @@ export class TurnJournal {
           !events.slice(prior.after).some((e) => e.type === "user_message")));
     this.dispatch = {
       after: events.length,
+      afterSeq: events.at(-1)?.seq ?? 0,
       started: Date.now(),
       text: text.trim(),
       ambiguous,

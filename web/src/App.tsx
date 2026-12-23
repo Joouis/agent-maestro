@@ -312,6 +312,7 @@ export function App() {
   const [history, setHistory] = useState<OutcomeHistory>({ outcomes: [] });
   const subscription = useRef<{
     generation?: string;
+    outcomePages?: boolean;
     first?: number;
     reset?: () => void;
   }>({});
@@ -622,7 +623,10 @@ export function App() {
       for (const id of readingPositions.current.keys()) {
         if (getEndpointIdFromSessionId(id) === endpointId)
           readingPositions.current.delete(id);
-        activityMemory.current.delete(id);
+      }
+      for (const id of activityMemory.current.keys()) {
+        if (getEndpointIdFromSessionId(id) === endpointId)
+          activityMemory.current.delete(id);
       }
       for (const key of Object.keys(agentConfigCacheRef.current)) {
         if (key.startsWith(`${endpointId}:`)) {
@@ -1618,11 +1622,18 @@ export function App() {
               marker.generation.length <= 128 &&
               marker.generation) ||
             undefined;
-          if (afterSeq && epoch.generation && gen !== epoch.generation) {
+          if (
+            afterSeq &&
+            epoch.generation &&
+            (gen !== epoch.generation ||
+              !epoch.first ||
+              (epoch.outcomePages && marker.outcomePages !== true))
+          ) {
             reset();
             return;
           }
           epoch.generation = gen;
+          epoch.outcomePages = marker.outcomePages === true;
           replayComplete = true;
           for (const item of staged) receive(item);
           staged.length = 0;

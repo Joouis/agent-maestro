@@ -962,6 +962,27 @@ it("stages resume records until the generation matches and retires reused cursor
   expect(screen.queryByText("Stale answer")).toBeNull();
 });
 
+it("refreshes the window if outcome-aware paging disappears during resume", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => {
+    view.emit({ type: "user_message", id: "a", text: "First prompt" });
+    view.stream.send("replay_complete", {
+      generation: "v1",
+      outcomePages: true,
+    });
+  });
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  act(() => {
+    resumed.onopen?.();
+    resumed.send("replay_complete", { generation: "v1" });
+  });
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+});
+
 it("keeps a partial replay through a disconnect and resumes from its cursor", async () => {
   const view = await renderLiveConversation({ mode: "replaying" });
   vi.useFakeTimers();

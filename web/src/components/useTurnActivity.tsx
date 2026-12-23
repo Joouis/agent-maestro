@@ -25,6 +25,7 @@ interface Choices {
   generation?: string;
   open: Map<string, boolean>;
   tools: ToolChoices;
+  folded: Set<string>;
 }
 export type ActivityMemory = Map<string, Choices>;
 
@@ -46,7 +47,7 @@ export function useTurnActivity(
     const saved = sessionId && sessions.get(sessionId);
     if (saved && (!replayComplete || saved.generation === generation))
       return saved;
-    return { generation, open: new Map(), tools: new Map() };
+    return { generation, open: new Map(), tools: new Map(), folded: new Set() };
   }, [sessions, sessionId, generation, replayComplete]);
   useLayoutEffect(() => {
     if (sessionId && replayComplete) sessions.set(sessionId, choices);
@@ -57,6 +58,7 @@ export function useTurnActivity(
   const rangeId = (block: WorkLogBlock) =>
     prefix + "-range-" + block.steps[0].seq;
   const protectedTurns: string[] = [];
+  const folded = new Set<string>();
   for (const { turn, first, ranges } of groups.values()) {
     const chosen = choices.open.get(turn.key);
     const inspecting =
@@ -68,10 +70,18 @@ export function useTurnActivity(
         ),
       );
     if (inspecting) protectedTurns.push(turn.key);
-    if ((!connected || !replayComplete) && chosen === undefined) continue;
+    if (
+      (!connected || !replayComplete || turn.reconciling) &&
+      chosen === undefined &&
+      !choices.folded.has(turn.key)
+    )
+      continue;
     const open = chosen ?? (inspecting || !turn.completion);
     const controls = ranges.map(rangeId);
-    if (!open) for (const b of ranges) hidden.add(b);
+    if (!open) {
+      folded.add(turn.key);
+      for (const b of ranges) hidden.add(b);
+    }
     const Icon = open ? ChevronDown : ChevronRight;
     headers.set(
       first,
@@ -90,7 +100,10 @@ export function useTurnActivity(
         }}
       >
         <Icon aria-hidden="true" className="size-4 shrink-0" />
-        {outcomeLabel(turn.completion, open)}
+        {outcomeLabel(
+          turn.reconciling ? turn.notice?.completion : turn.completion,
+          open,
+        )}
         <span
           aria-hidden="true"
           className="ml-1 h-px grow bg-slate-200/80 dark:bg-slate-800"
@@ -99,6 +112,7 @@ export function useTurnActivity(
     );
   }
   useLayoutEffect(() => {
+    choices.folded = folded;
     for (const key of protectedTurns) choices.open.set(key, true);
   });
   // Capture selection and keyboard inspection before a terminal update can remove the row.

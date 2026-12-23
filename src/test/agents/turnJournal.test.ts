@@ -188,6 +188,40 @@ suite("Podium turn evidence", () => {
     assert.equal(ok.callId, c.callId);
     assert.equal(ok.backgrounded, false);
   });
+  test("Agy retires cancelled candidates and preserves native identity in later batches", () => {
+    const state: Parameters<typeof normalizeAgyTranscriptLine>[1] = {
+      seq: 0,
+      pendingToolCallIds: [],
+    };
+    let step = 0;
+    const feed = (type: string, extra = {}) =>
+      normalizeAgyTranscriptLine(
+        JSON.stringify({ type, step_index: ++step, status: "DONE", ...extra }),
+        state,
+      )[0];
+    const call = () =>
+      feed("PLANNER_RESPONSE", {
+        tool_calls: [{ name: "read_file", id: "id" + step }],
+      });
+    feed("USER_INPUT", { content: "a" });
+    call();
+    feed("USER_INPUT", { content: "b" });
+    call();
+    feed("GENERIC");
+    call();
+    const unknown = feed("GENERIC");
+    assert.ok(
+      unknown.type === "tool_result" && unknown.callId.startsWith("agy-batch-"),
+    );
+    const id = "id" + step;
+    const known = call();
+    const matched = feed("GENERIC", { tool_call_id: id });
+    assert.ok(
+      known.type === "tool_call" &&
+        matched.type === "tool_result" &&
+        matched.callId === known.callId,
+    );
+  });
   test("Copilot binds steps to interactions, preserves the cursor on abort and restores its owner from a page", () => {
     const { events, outcomes, journal } = capture();
     const s = {
@@ -302,6 +336,44 @@ suite("Podium turn evidence", () => {
         managed ? ["completed"] : [],
       );
     }
+  });
+  test("Copilot step ends cannot settle open permissions or merge concurrent step zero", () => {
+    const state = {
+      seq: 0,
+      turnRunning: false,
+      sawError: false,
+      pendingPermissionIds: new Set<string>(),
+    };
+    const feed = (type: string, data = {}) =>
+      normalizeCopilotEventLine(JSON.stringify({ type, data }), state)[0];
+    feed("user.message", {
+      interactionId: "a",
+      content: "A",
+      delivery: "idle",
+    });
+    feed("assistant.turn_start", { turnId: 0, interactionId: "a" });
+    feed("permission.requested", {
+      requestId: "p",
+      permissionRequest: { kind: "read" },
+    });
+    feed("assistant.turn_end", { turnId: 0 });
+    assert.ok(state.pendingPermissionIds.has("p"));
+    assert.ok(state.turnRunning);
+    assert.equal(
+      feed("permission.completed", {
+        requestId: "p",
+        result: { kind: "approved" },
+      }).turnId,
+      "copilot-interaction:a",
+    );
+    feed("assistant.turn_start", { turnId: 0 });
+    feed("user.message", {
+      interactionId: "b",
+      content: "B",
+      delivery: "queued",
+    });
+    feed("assistant.turn_start", { turnId: 0, interactionId: "b" });
+    assert.equal(feed("assistant.turn_end", { turnId: 0 }).turnId, undefined);
   });
   test("failure notice waits for its partial reply and a complete line", () => {
     const { events, outcomes, journal } = capture();

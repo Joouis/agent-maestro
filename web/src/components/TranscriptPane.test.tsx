@@ -3279,6 +3279,41 @@ describe("inline turn disclosure", () => {
     rerender(show("two"));
     expect(screen.getByText("Looking at files")).toBeTruthy();
   });
+  it("keeps existing folds across reconnect and relabels a corrected result without announcing twice", () => {
+    const events = [...start, end("completed")];
+    const { rerender } = renderPane(events, { history: { generation: "g" } });
+    rerender(
+      pane(events, { history: { generation: "g" }, replayComplete: false }),
+    );
+    expect(screen.queryByText("Looking at files")).toBeNull();
+    rerender(pane(events, { history: { generation: "g" } }));
+    const fact = {
+      generation: "g",
+      opener: { seq: 1, id: "u" },
+      content: { seq: 5, id: "a" },
+      phase: "reconciling" as const,
+      completion: { outcome: "failed" as const },
+      reason: "Worker exited",
+    };
+    rerender(pane(events, { history: { generation: "g", outcomes: [fact] } }));
+    expect(
+      screen
+        .getByRole("button", { name: "Failed" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    const alert = screen.getByTestId("live-turn-error-announcer");
+    expect(alert.textContent).toContain("Worker exited");
+    const announced = alert.querySelector("span");
+    rerender(
+      pane(events, {
+        history: {
+          generation: "g",
+          outcomes: [{ ...fact, phase: "confirmed" }],
+        },
+      }),
+    );
+    expect(alert.querySelector("span")).toBe(announced);
+  });
   it("renders an exceptional reason immediately and waits for the referenced reply", () => {
     const history = {
       generation: "g",

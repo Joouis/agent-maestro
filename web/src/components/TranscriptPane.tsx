@@ -515,7 +515,8 @@ export function TranscriptPane({
     (lastBlock?.kind === "turn_error" &&
       lastBlock.confirmed &&
       turnIndex.owners.get(lastBlock.seq) === turnIndex.current &&
-      trailingErrorMatchesTurn &&
+      (trailingErrorMatchesTurn ||
+        lastBlock.id === "outcome-" + turnIndex.current?.opener.seq) &&
       (!session?.lastError ||
         lastBlock.text === session.lastError ||
         session.lastError === "Codex turn failed"));
@@ -526,49 +527,32 @@ export function TranscriptPane({
     seq: number;
     text: string;
   } | null>(null);
-  const lastAnnouncedErrorSeqRef = useRef<number>(0);
-  const wasReplayCompleteRef = useRef(false);
+  const announced = useRef(new Set<string>());
+  const replayStart = useRef<number | undefined>(undefined);
   useEffect(() => {
-    lastAnnouncedErrorSeqRef.current = 0;
-    wasReplayCompleteRef.current = false;
+    announced.current.clear();
+    replayStart.current = undefined;
     setLiveErrorAnnouncement(null);
-  }, [session?.id]);
+  }, [session?.id, history?.generation]);
   useEffect(() => {
-    // Scan all turn_error blocks by highest seq so delayed errors inserted
-    // before a newer prompt and repeated identical error strings are announced.
-    let newestError: { seq: number; text: string } | undefined;
-    for (const block of blocks) {
-      if (
-        block.kind === "turn_error" &&
-        (!newestError || block.seq > newestError.seq)
-      ) {
-        newestError = { seq: block.seq, text: block.text };
-      }
-    }
     if (!replayComplete) {
-      wasReplayCompleteRef.current = false;
+      replayStart.current = undefined;
       return;
     }
-    if (!wasReplayCompleteRef.current) {
-      // First render after replay completes: seed the cutoff from the highest
-      // sequence across ALL replayed events so prepending older history pages
-      // containing historical errors never triggers the live announcer.
-      wasReplayCompleteRef.current = true;
-      let highestSeq = newestError?.seq ?? 0;
-      for (const ev of events) {
-        if (ev.seq > highestSeq) {
-          highestSeq = ev.seq;
-        }
-      }
-      lastAnnouncedErrorSeqRef.current = highestSeq;
-      return;
-    }
-    if (newestError && newestError.seq > lastAnnouncedErrorSeqRef.current) {
-      lastAnnouncedErrorSeqRef.current = newestError.seq;
-      setLiveErrorAnnouncement({
-        seq: newestError.seq,
-        text: `Error: ${newestError.text}`,
-      });
+    const previous = replayStart.current;
+    replayStart.current = events[0]?.seq ?? 0;
+    for (const block of blocks) {
+      if (block.kind === "turn_error") {
+        if (block.stopped) continue;
+      } else if (block.kind !== "assistant_final" || !block.failure) continue;
+      const key = JSON.stringify([block.id, block.seq, block.text]);
+      if (announced.current.has(key)) continue;
+      announced.current.add(key);
+      if (previous !== undefined && block.seq >= previous)
+        setLiveErrorAnnouncement({
+          seq: block.seq,
+          text: "Error: " + block.text,
+        });
     }
   }, [replayComplete, blocks, events]);
   const showOptimisticUserBubble = Boolean(

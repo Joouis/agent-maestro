@@ -85,7 +85,7 @@ export function indexTurns(
       const accepted = id ?? (agent === "codex" || !agent ? start : undefined);
       start = undefined;
       boundary();
-      if (openAgy.size) overlap = true;
+      if (openAgy.size && !evidence.generation) overlap = true;
       if (!current || !accepted || accepted !== current.id) {
         if (current) current.bounded = true;
         current = {
@@ -280,9 +280,11 @@ export function indexTurns(
       continue;
     t.notice = fact;
     if (fact.phase === "confirmed" && matched) t.completion = fact.completion;
-    else if (t.completion?.outcome === "completed" && !success)
-      t.completion = fact.completion;
-    else if (!t.completion) t.reconciling = true;
+    else if (t.completion?.outcome === "completed" && !success) {
+      // A correction can relabel a disclosure that was already visible.
+      // It cannot create a new fold until all referenced rows arrive.
+      t.reconciling = true;
+    } else if (!t.completion) t.reconciling = true;
   }
   for (const p of pending) {
     const t = p.turnId && native.get(p.turnId);
@@ -297,7 +299,7 @@ export function indexTurns(
   }
   for (const t of turns) {
     t.active = !!t.waiting || (t === current && running);
-    const outcome = t.completion?.outcome ?? t.notice?.completion.outcome;
+    const outcome = t.notice?.completion.outcome ?? t.completion?.outcome;
     if (outcome && outcome !== "completed") {
       for (const seq of t.partial) commentary.delete(seq);
     }
@@ -335,7 +337,7 @@ export function activityGroups(blocks: TranscriptBlock[], index: TurnIndex) {
       !turn ||
       turn.uncertain ||
       turn.active ||
-      turn.reconciling ||
+      (turn.reconciling && !turn.completion) ||
       index.exposed.has(seq)
     )
       continue;
@@ -353,7 +355,7 @@ export function activityGroups(blocks: TranscriptBlock[], index: TurnIndex) {
       !g.ranges.length ||
       (!exception &&
         (!answers.has(t) ||
-          (t.pending.size && (!t.bounded || t.completion)) ||
+          t.pending.size > 0 ||
           (!t.completion && !t.bounded && !t.candidate)))
     )
       groups.delete(t);

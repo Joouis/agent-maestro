@@ -132,6 +132,17 @@ export class CopilotTurns {
       this.close(id);
     }
   }
+  stillWorking(): boolean {
+    for (const req of this.requests.values()) {
+      if (
+        req.id.startsWith("copilot-interaction:") &&
+        (!req.answered || req.pending.size)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
   // A cancel can be written before the next user.message. Accounting after
   // the last answered step bounds ownership, but never certifies success.
   retireAnswered(keep?: string): void {

@@ -588,7 +588,7 @@ export function buildTranscriptBlocks(
   }
   const notices = new Map<TranscriptBlock, TranscriptBlock>();
   for (const [t, end] of ends) {
-    const outcome = (t.completion ?? t.notice?.completion)?.outcome;
+    const outcome = t.notice?.completion.outcome ?? t.completion?.outcome;
     if (!outcome || outcome === "completed") continue;
     const reasons = errors.get(t);
     const text =
@@ -696,10 +696,15 @@ function toolTitle(step: PairedToolStep) {
           data?.AbsolutePath ??
           data?.TargetFile)
         : undefined;
+  const patch = typeof step.input === "string" ? step.input : data?.patch;
+  const path =
+    step.toolKind === "file_edit" && typeof patch === "string"
+      ? /^\*\*\* (?:Update|Add|Delete) File: (.+)$/m.exec(patch)?.[1]
+      : undefined;
   const summary =
     typeof target === "string" && target.trim()
       ? target
-      : summarizeToolInput(step);
+      : (path ?? summarizeToolInput(step));
   const title = summary.startsWith(verb + " ")
     ? summary.slice(verb.length + 1)
     : summary;

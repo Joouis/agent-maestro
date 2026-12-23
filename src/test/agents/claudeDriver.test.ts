@@ -680,6 +680,9 @@ suite("ClaudeDriver Discovery, Normalizer & Live Tail Test Suite", () => {
     );
 
     try {
+      // Register the same subscription as the SSE route before an initial
+      // scan or fallback poll can consume an append without a listener.
+      driver.watchSession(sessionId);
       const initial = await driver.getEvents(sessionId, 0);
       assert.strictEqual(initial.length, 1);
       assert.strictEqual(initial[0].type, "user_message");
