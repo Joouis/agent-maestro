@@ -136,9 +136,9 @@ components:
   podium-composer:
     rounded: "{rounded.2xl}"
     padding: "{spacing.2}"
-  podium-work-log:
-    rounded: "{rounded.xl}"
-    padding: "8px 12px"
+  podium-turn-activity:
+    rounded: "{rounded.md}"
+    padding: "0 4px"
   podium-approval:
     rounded: "{rounded.2xl}"
     padding: "14px"
@@ -186,7 +186,7 @@ The [product brief](PRODUCT.md) prioritizes resuming work on a phone while suppo
 | Meaning                 | Current signal                                                                                                                                                                                                                                                     |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Selection and action    | Indigo primary controls, a tinted selected row with a 3px leading bar, and an indigo unread dot. Markdown links are underlined in `#4f46e5` or `#818cf8` in dark mode.                                                                                             |
-| Running                 | A 16px green spinner in each row with a screen-reader label and tooltip. Activity keeps the Running heading. The work log shows a breathing dot and step count. The conversation title stays still.                                                                |
+| Running                 | A 16px green spinner in each row with a screen-reader label and tooltip. Activity keeps the Running heading. The conversation shows **Working…** after the latest message. The conversation title stays still.                                                     |
 | Needs attention         | Pending icons use Sky 700 in light mode and Indigo 300 in dark mode. Status labels stay neutral. Approval and question cards use a faint tint and matching border.                                                                                                 |
 | Permission mode         | An editable high-permission option uses amber text. Read-only controls share the muted treatment.                                                                                                                                                                  |
 | Accept, decline, cancel | When a session-scoped allowance is available, it takes the primary solid emerald treatment; otherwise one-time acceptance takes it. The remaining allow option uses a lighter treatment, decline a neutral one and cancellation red. The labels distinguish scope. |
@@ -223,7 +223,7 @@ The guide caps content at 672px. Five lines connect a computer and phone beside 
 
 Podium separates panes with thin borders. User messages have a small shadow. The composer uses a translucent background, blur and a soft shadow. Popovers sit above controls. [Environment Doctor](web/src/components/DoctorModal.tsx) uses a dimmed backdrop, a rounded dialog and a scrolling middle section. The setup guide connects steps with a vertical line. The website uses a blurred fixed header, flat navy sections and a subtle light behind the Podium capture.
 
-Motion also differs by surface. The work indicator cycles between 25% and 100% opacity over three seconds. The pending reply border uses the same timing. Both respect reduced motion. Podium popovers enter over 110ms. The guide's checking spinner runs only when motion is allowed. The website keeps the [hero](website/src/components/landing/Hero.tsx) static. Visitors advance the screenshot walkthrough at their own pace.
+Motion also differs by surface. The pending reply border softens over three seconds when motion is allowed. Activity opens and closes without a height animation. Podium popovers enter over 110ms. The guide's checking spinner runs only when motion is allowed. The website keeps the [hero](website/src/components/landing/Hero.tsx) static. Visitors advance the screenshot walkthrough at their own pace.
 
 ## Shapes
 
@@ -234,7 +234,7 @@ Podium uses 6px for small badges, 8px for compact controls, 12px for session row
 ### Podium
 
 - **[Session list](web/src/components/SessionSidebar.tsx).** Activity opens with pending requests, new results and running work, followed by remaining pins and recent updates. By project and All share the same filters. The active view has a raised fill. Hover tints an unselected row. The active row also changes weight. For supported sessions the pencil appears on hover or keyboard focus in the wide sidebar. In a narrow window or on a touch screen, use the conversation title to rename. Both pin states use a 35° tilt. Pulling down reveals three dots. A refresh button offers the same action.
-- **[Conversation](web/src/components/TranscriptItem.tsx).** Assistant text sits directly in the transcript. User bubbles align right and cap at 88% width, then 78% from medium width. The expanded work log occupies at most half the dynamic viewport and accounts for the dock. Scrolling can continue into the conversation at either end.
+- **[Conversation](web/src/components/TranscriptItem.tsx).** Assistant text sits directly in the transcript. User bubbles align right and cap at 88% width, then 78% from medium width. Show progress and readable reasoning inline at 14px. Give reasoning a muted label and leading rule. Each tool row pairs a verb with a wrapping 13px monospace target. Keep 4px between tools and 12px between prose groups. A single 14px disclosure with tabular digits and a trailing rule opens the work above the reply. The conversation owns scrolling.
 - **[Composer](web/src/components/ComposerBox.tsx).** New Chat and replies use a full-width text row. Model, effort and permission controls share the lower row with one 28px circular action in a 44px hit area. Send, Stop and loading occupy the same position. Disabled opacity is 35% or 70% when busy. Focus changes the container border.
 - **[Requests](web/src/components/InteractionCard.tsx).** Below 64rem, show the active approval in the transcript with fixed actions and a compact stop control when available. Session tools collapse into the header menu for both approvals and questions. Commands scroll after eight wrapped lines. Live question cards put the prompt above equal-width choices. Narrow cards stack the choices. Circles indicate single selection and checkboxes indicate multiple selection. Use an indigo outline and a light tint for chosen options. Keep Submit visible while the questions scroll. [Recorded questions](web/src/components/RecordedQuestions.tsx) show history. Only a live request with supported actions is interactive.
 - **[File access](web/src/components/ResourcePreview.tsx).** Review access opens a confirmation that names the computer and explains the scope. Enable and retry commits the setting. Manual setup exposes the setting ID. A lost connection disables new writes and retains an in-flight save.
