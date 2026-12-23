@@ -292,6 +292,13 @@ export class SessionHub {
     return driver.getEvents(parsed.nativeId, afterSeq);
   }
 
+  getTurnJournal(sessionId: string) {
+    const parsed = parseSessionId(sessionId);
+    return parsed
+      ? this.drivers.get(parsed.agentId)?.getTurnJournal?.(parsed.nativeId)
+      : undefined;
+  }
+
   getPendingInteractions(sessionId: string): PendingInteraction[] {
     const parsed = parseSessionId(sessionId);
     if (!parsed) {

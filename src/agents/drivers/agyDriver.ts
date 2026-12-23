@@ -16,6 +16,7 @@ import { logger } from "../../utils/logger";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
+import { TurnJournal } from "../turnJournal";
 import {
   type AgentCapabilities,
   AgentControlError,
@@ -345,10 +346,14 @@ interface HistoryEntryMeta {
 }
 
 interface AgyNormalizerState {
+  unresolved?: number;
+  hasPrompt?: boolean;
+  finalStep?: number;
   seq: number;
   pendingToolCallIds: Array<{
     callId: string;
     name: string;
+    nativeId?: string;
     question?: boolean;
   }>;
   firstUserText?: string;
@@ -369,6 +374,7 @@ interface AgySessionTail {
   transcriptPath: string;
   tailer: JsonlTailer;
   normalizer: AgyNormalizerState;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   lastMtimeMs: number;
   polling?: Promise<void>;
@@ -592,7 +598,11 @@ export function normalizeAgyTranscriptLine(
       if (!state.firstUserText) {
         state.firstUserText = text;
       }
+      state.unresolved =
+        (state.unresolved ?? 0) + state.pendingToolCallIds.length;
       state.pendingToolCallIds = [];
+      state.hasPrompt = true;
+      state.finalStep = undefined;
       state.lastStepKind = "user";
       push({
         ts,
@@ -604,6 +614,7 @@ export function normalizeAgyTranscriptLine(
     }
 
     case "PLANNER_RESPONSE": {
+      state.finalStep = undefined;
       const rawModel = asString(entry.model);
       if (rawModel) {
         const split = splitAgyModelAndEffort(rawModel);
@@ -662,6 +673,7 @@ export function normalizeAgyTranscriptLine(
           state.pendingToolCallIds.push({
             callId,
             name: toolName,
+            nativeId: asString(tc?.id),
             ...(readQuestions("antigravity", toolName, args)
               ? { question: true }
               : {}),
@@ -669,6 +681,9 @@ export function normalizeAgyTranscriptLine(
         }
       } else if (rawContent) {
         state.lastStepKind = "planner_final";
+        if (status === "DONE" && Number.isSafeInteger(entry.step_index)) {
+          state.finalStep = stepIndex;
+        }
         push({
           ts,
           type: "turn_status",
@@ -682,10 +697,22 @@ export function normalizeAgyTranscriptLine(
       if (source && source !== "MODEL") {
         break;
       }
-      // Always pop from FIFO queue: agy appends one permanent GENERIC line per
-      // tool call (including backgrounded `status: "RUNNING"` tasks), never
-      // updating lines in-place.
-      const paired = state.pendingToolCallIds.shift();
+      // Positional matches are unsafe after cancellation until every candidate
+      // has drained. A native match remains valid even across an overlap.
+      const nativeId = asString(entry.tool_call_id);
+      const index = nativeId
+        ? state.pendingToolCallIds.findIndex((c) => c.nativeId === nativeId)
+        : 0;
+      const uncertain = !nativeId && (state.unresolved ?? 0) > 0;
+      const paired =
+        uncertain || index < 0
+          ? undefined
+          : state.pendingToolCallIds.splice(index, 1)[0];
+      if (uncertain) {
+        state.unresolved =
+          (state.unresolved ?? 0) + state.pendingToolCallIds.length - 1;
+        state.pendingToolCallIds = [];
+      }
       const callId = paired?.callId ?? `agy-result-${stepIndex}`;
       const rawContent = typeof entry.content === "string" ? entry.content : "";
       const cleaned = rawContent
@@ -701,6 +728,7 @@ export function normalizeAgyTranscriptLine(
       const isError =
         status === "ERROR" ||
         status === "CANCELED" ||
+        status === "INVALID" ||
         (exitCode !== undefined && exitCode !== 0);
 
       state.lastStepKind = state.pendingToolCallIds.some(
@@ -717,12 +745,19 @@ export function normalizeAgyTranscriptLine(
         callId,
         output: cleaned,
         isError,
+        ...(status === "RUNNING"
+          ? { backgrounded: true }
+          : ["DONE", "CANCELED", "ERROR", "INVALID"].includes(status ?? "")
+            ? { backgrounded: false }
+            : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
       break;
     }
 
     case "ERROR_MESSAGE": {
+      state.unresolved =
+        (state.unresolved ?? 0) + state.pendingToolCallIds.length;
       state.pendingToolCallIds = [];
       state.lastStepKind = "error";
       const errText =
@@ -732,6 +767,9 @@ export function normalizeAgyTranscriptLine(
         ts,
         type: "turn_status",
         status: "error",
+        ...(state.hasPrompt
+          ? { completion: { outcome: "failed" as const } }
+          : {}),
         ...(errText ? { error: errText } : {}),
       });
       break;
@@ -1319,6 +1357,7 @@ export class AgyDriver implements AgentDriver {
       onConfigUpdate: (nativeId, update) => {
         this.applyAgyConfigUpdate(nativeId, update, true);
       },
+      beginTurn: (nativeId, text) => this.beginTurn(nativeId, text),
       onTurnStart: (nativeId) => {
         this.idleConfigs.forget(nativeId);
         this.lastErrorBySession.delete(nativeId);
@@ -1506,6 +1545,25 @@ export class AgyDriver implements AgentDriver {
       return undefined;
     }
     return this.buildSessionSnapshot(nativeId, true);
+  }
+
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.managed.getTurnJournal(nativeId)
+    );
+  }
+  private newJournal(nativeId: string): TurnJournal {
+    return new TurnJournal((outcome) =>
+      this.onEventCb?.(nativeId, { kind: "turn_outcome", outcome }),
+    );
+  }
+
+  private beginTurn(nativeId: string, text: string) {
+    const tail = this.activeTails.get(nativeId);
+    const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
+    journal.begin(tail?.events ?? [], text, tail?.tailer.hasPartialLine);
+    return journal;
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
@@ -3412,6 +3470,7 @@ export class AgyDriver implements AgentDriver {
         transcriptPath,
         tailer: new JsonlTailer(transcriptPath),
         normalizer: createAgyNormalizerState(),
+        journal: this.getTurnJournal(nativeId) ?? this.newJournal(nativeId),
         events: [],
         lastMtimeMs: 0,
         pendingEmitEvents: false,
@@ -3463,6 +3522,7 @@ export class AgyDriver implements AgentDriver {
       tail.pendingEmitEvents = false;
       if (result.truncated) {
         tail.events = [];
+        tail.journal = this.newJournal(tail.nativeId);
         tail.normalizer = createAgyNormalizerState();
         changed = true;
         if (shouldEmit) {
@@ -3482,6 +3542,12 @@ export class AgyDriver implements AgentDriver {
           }
         }
       }
+      tail.journal.reconcile(
+        this.id,
+        tail.events,
+        tail.tailer.hasPartialLine,
+        tail.normalizer.finalStep,
+      );
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;

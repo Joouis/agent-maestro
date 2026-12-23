@@ -7,6 +7,7 @@ import * as vscode from "vscode";
 
 import type { AgentDriver } from "../../agents/driver";
 import { SessionHub } from "../../agents/sessionHub";
+import { TurnJournal } from "../../agents/turnJournal";
 import type {
   SessionStreamEvent,
   UnifiedEvent,
@@ -997,6 +998,70 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       assert.equal(res.status, 200);
       assert.equal(((await res.json()) as UnifiedEvent[]).length, 3);
     } finally {
+      hub.dispose();
+    }
+  });
+
+  test("unnumbered outcomes survive a fixed cursor, snapshot buffering and negotiated history", async () => {
+    const events: UnifiedEvent[] = Array.from({ length: 55 }, (_, i) => ({
+      seq: i + 1,
+      ts: new Date().toISOString(),
+      type: "user_message",
+      id: "u" + i,
+      text: "prompt",
+    }));
+    const { hub, emitEvent } = createTestHub(events);
+    const journal = new TurnJournal((outcome) =>
+      emitEvent({ kind: "turn_outcome", outcome }),
+    );
+    hub.getTurnJournal = () => journal;
+    for (let i = 1; i < 55; i++) {
+      journal.interrupt({ seq: i, id: "u" + (i - 1) });
+    }
+    const { app } = createServer(webDir, hub);
+    const base = "/api/v1/sessions/codex:demo/events?";
+    const page = "turnLimit=2&beforeSeq=3&includeOutcomes=1&generation=";
+    const old = await localRequest(app, base + page + journal.generation);
+    assert.deepEqual(
+      await old.json(),
+      JSON.parse(
+        JSON.stringify({
+          generation: journal.generation,
+          events: events.slice(0, 2),
+          outcomes: journal.snapshot(1, 2),
+        }),
+      ),
+    );
+    assert.equal((await localRequest(app, base + page + "stale")).status, 409);
+    const original = hub.getEvents.bind(hub);
+    hub.getEvents = async (...args) => {
+      journal.interrupt({ seq: 55, id: "u54" });
+      return original(...args);
+    };
+    const ctrl = new AbortController();
+    const res = await localRequest(
+      app,
+      base + "stream=1&afterSeq=55&outcomeFrom=54",
+      { signal: ctrl.signal },
+    );
+    const reader = res.body!.getReader();
+    try {
+      const decoder = new TextDecoder();
+      let frames = "";
+      while (!frames.includes("replay_complete")) {
+        const part = await reader.read();
+        assert.ok(!part.done);
+        frames += decoder.decode(part.value);
+      }
+      assert.equal(frames.match(/event: turn_outcome/g)?.length, 2);
+      assert.ok(
+        frames.includes('"outcomePages":true') &&
+          frames.includes(journal.generation),
+      );
+      assert.doesNotMatch(frames, /^id:/m);
+    } finally {
+      ctrl.abort();
+      await reader.cancel().catch(() => {});
       hub.dispose();
     }
   });

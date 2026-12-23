@@ -5,6 +5,7 @@ export interface TranscriptWindow {
   beforeSeq?: number;
   includeSeq?: number;
   anchorKey?: string;
+  generation?: string;
 }
 
 function readingKey(event: UnifiedEvent): string | undefined {
@@ -20,7 +21,9 @@ function readingKey(event: UnifiedEvent): string | undefined {
     case "tool_result":
       return "result:" + event.callId;
     case "turn_status":
-      return event.status === "idle" && event.error
+      return event.status === "error" ||
+        event.completion?.outcome === "failed" ||
+        (event.status === "idle" && event.error)
         ? "error:" + (event.turnId ?? String(event.seq))
         : undefined;
     default:
@@ -94,6 +97,10 @@ export function appendTranscriptWindow(
     return;
   }
   query.set("turnLimit", String(page.turnLimit));
+  if (page.generation) {
+    query.set("generation", page.generation);
+    query.set("includeOutcomes", "1");
+  }
   if (page.beforeSeq !== undefined) {
     query.set("beforeSeq", String(page.beforeSeq));
   }

@@ -28,6 +28,9 @@ export type ExternalReplyState =
   string | { blockedReason: string; showLastUpdate?: boolean } | undefined;
 
 export interface AgentDriver {
+  getTurnJournal?(
+    nativeId: string,
+  ): import("./turnJournal").TurnJournal | undefined;
   readonly id: AgentId;
   probe(options?: ProbeOptions): Promise<AgentInfo>;
   listSessions(limit?: number): Promise<UnifiedSession[]>;

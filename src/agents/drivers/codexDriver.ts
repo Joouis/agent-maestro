@@ -13,6 +13,7 @@ import {
 import type { AgentDriver, ExternalReplyState, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
+import { TurnJournal } from "../turnJournal";
 import {
   type AgentCapabilities,
   AgentControlError,
@@ -535,6 +536,7 @@ interface ActiveTailState {
   nativeId: string;
   tailer: JsonlTailer;
   normalizer: CodexRolloutNormalizer;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   session: UnifiedSession;
   lastMtimeMs: number;
@@ -1018,6 +1020,8 @@ export class CodexRolloutNormalizer {
   private hasTurnContextFlag = false;
   private forkedFromId: string | undefined;
   private currentTurnId: string | undefined;
+  private readonly started = new Map<string | undefined, number>();
+  private ambiguousStart = false;
   private questionId?: string;
   private lastTurnSignal: "running" | "idle" | undefined;
   private sawItemCompletedMessages = false;
@@ -1119,7 +1123,7 @@ export class CodexRolloutNormalizer {
         return [];
       }
       case "event_msg":
-        return this.handleEventMsg(payload, ts);
+        return this.handleEventMsg(payload, ts, asString(record.timestamp));
       case "response_item":
         return this.handleResponseItem(payload, ts, asString(record.timestamp));
       default:
@@ -1242,6 +1246,7 @@ export class CodexRolloutNormalizer {
   private handleEventMsg(
     payload: Record<string, unknown>,
     ts: string,
+    recordedAt?: string,
   ): UnifiedEvent[] {
     const eventType = asString(payload.type);
     // Desktop sets an objective just before task_started. Usage and status updates are not prompts.
@@ -1275,8 +1280,9 @@ export class CodexRolloutNormalizer {
       this.lastGoalKey = key;
       return [];
     }
+    const nativeTurn = extractTurnId(payload);
     const turnId =
-      extractTurnId(payload) ??
+      nativeTurn ??
       (eventType === "task_started" ? undefined : this.currentTurnId);
     const terminal =
       eventType === "task_complete" || eventType === "turn_aborted";
@@ -1286,6 +1292,10 @@ export class CodexRolloutNormalizer {
       this.currentTurnId = turnId;
     }
     if (eventType === "task_started") {
+      if (this.started.has(turnId)) {
+        this.ambiguousStart = true;
+      }
+      this.started.set(turnId, Date.parse(recordedAt ?? ""));
       this.lastTurnSignal = "running";
       this.turnGoal = undefined;
       this.questionId = undefined;
@@ -1304,11 +1314,25 @@ export class CodexRolloutNormalizer {
     }
 
     if (terminal) {
+      // An inherited ID cannot disambiguate a delayed end from another turn.
+      const identified =
+        !!nativeTurn ||
+        (this.started.size === 1 &&
+          this.started.has(turnId) &&
+          !this.ambiguousStart);
+      const start = this.started.get(turnId);
+      if (identified) {
+        this.started.delete(turnId);
+      }
+      const duration =
+        typeof payload.duration_ms === "number" && payload.duration_ms > 0
+          ? payload.duration_ms
+          : Date.parse(recordedAt ?? "") - (start ?? NaN);
       const error =
         eventType === "task_complete"
           ? codexTurnError(payload.error)
           : undefined;
-      if (!delayed) {
+      if (!delayed && identified) {
         this.questionId = undefined;
         this.lastTurnSignal = "idle";
       }
@@ -1316,9 +1340,24 @@ export class CodexRolloutNormalizer {
         {
           seq: this.nextSeq++,
           ts,
-          ...(turnId ? { turnId } : {}),
+          ...(identified && turnId ? { turnId } : {}),
           type: "turn_status",
           status: "idle",
+          ...(identified
+            ? {
+                completion: {
+                  outcome:
+                    eventType === "turn_aborted"
+                      ? "interrupted"
+                      : error || payload.error
+                        ? "failed"
+                        : "completed",
+                  ...(Number.isSafeInteger(duration) && duration > 0
+                    ? { durationMs: duration }
+                    : {}),
+                },
+              }
+            : {}),
           ...(error ? { error } : {}),
         },
       ];
@@ -3021,6 +3060,15 @@ export class CodexDriver implements AgentDriver {
     }
     const created = this.createdSessions.get(nativeId);
     return created ? this.decorateSession(created.session) : undefined;
+  }
+
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return this.activeTails.get(nativeId)?.journal;
+  }
+  private newJournal(nativeId: string): TurnJournal {
+    return new TurnJournal((outcome) =>
+      this.onEventCb?.(nativeId, { kind: "turn_outcome", outcome }),
+    );
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
@@ -6391,6 +6439,7 @@ export class CodexDriver implements AgentDriver {
         nativeId,
         tailer,
         normalizer,
+        journal: this.getTurnJournal(nativeId) ?? this.newJournal(nativeId),
         events: [],
         session: normalizer.buildSession(0, this.now()),
         lastMtimeMs: 0,
@@ -6454,6 +6503,7 @@ export class CodexDriver implements AgentDriver {
           const nowIso = new Date(this.now()).toISOString();
           state.normalizer = new CodexRolloutNormalizer(state.nativeId, nowIso);
           state.events = [];
+          state.journal = this.newJournal(state.nativeId);
           if (shouldEmit || state.pendingEmit) {
             this.onEventCb?.(state.nativeId, { kind: "reset" });
           }

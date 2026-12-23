@@ -1,0 +1,277 @@
+import * as assert from "node:assert/strict";
+
+import { normalizeAgyTranscriptLine } from "../../agents/drivers/agyDriver";
+import { ClaudeTranscriptNormalizer } from "../../agents/drivers/claudeDriver";
+import { CodexRolloutNormalizer } from "../../agents/drivers/codexDriver";
+import { normalizeCopilotEventLine } from "../../agents/drivers/copilotDriver";
+import { TurnJournal } from "../../agents/turnJournal";
+import type { TurnOutcome, UnifiedEvent } from "../../agents/types";
+import {
+  TurnOutcomeSchema,
+  UnifiedEventSchema,
+} from "../../server/schemas/podium";
+import { transcriptWindow } from "../../server/utils/transcriptWindow";
+
+const ts = "2026-12-23T02:00:00Z";
+function capture() {
+  const events: UnifiedEvent[] = [];
+  const outcomes: TurnOutcome[] = [];
+  const journal = new TurnJournal((o) => outcomes.push(o));
+  return { events, outcomes, journal };
+}
+
+suite("Podium turn evidence", () => {
+  test("Codex trusts native duration, ignores ambiguous inherited ends and keeps old failures separate", () => {
+    const c = new CodexRolloutNormalizer("thread", ts);
+    const feed = (type: string, turn_id?: string, extra = {}) =>
+      c.feedLine(
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type, turn_id, ...extra },
+        }),
+      )[0];
+    feed("task_started", "a");
+    feed("task_started", "b");
+    const ambiguous = feed("task_complete", undefined, { error: "late" });
+    assert.ok(
+      ambiguous.type === "turn_status" &&
+        !ambiguous.turnId &&
+        !ambiguous.completion,
+    );
+    const stopped = feed("turn_aborted", "a");
+    assert.ok(stopped.type === "turn_status");
+    assert.deepEqual(stopped.completion, { outcome: "interrupted" });
+    const end = feed("task_complete", "b", { duration_ms: 62000 });
+    assert.ok(end.type === "turn_status");
+    assert.deepEqual(end.completion, {
+      outcome: "completed",
+      durationMs: 62000,
+    });
+  });
+  test("Claude result and matching disk block join in either order, without a duration record", () => {
+    for (const diskFirst of [true, false]) {
+      const { events, outcomes, journal } = capture();
+      const c = new ClaudeTranscriptNormalizer("s", ts);
+      journal.begin(events, "hi");
+      journal.message("answer");
+      const poll = () => journal.reconcile("claude", events, false);
+      const disk = () => {
+        for (const record of [
+          { type: "user", uuid: "u", message: { role: "user", content: "hi" } },
+          {
+            type: "assistant",
+            uuid: "answer",
+            message: {
+              role: "assistant",
+              stop_reason: "end_turn",
+              content: [
+                { type: "text", text: "a" },
+                { type: "text", text: "b" },
+              ],
+            },
+          },
+        ]) {
+          events.push(...c.feedLine(JSON.stringify(record)));
+        }
+        poll();
+      };
+      const result = () => {
+        journal.finish("completed");
+        poll();
+      };
+      if (diskFirst) {
+        disk();
+      } else {
+        result();
+      }
+      assert.equal(outcomes.length, 0);
+      if (diskFirst) {
+        result();
+      } else {
+        disk();
+      }
+      poll();
+      assert.equal(outcomes.length, 1);
+      assert.deepEqual(outcomes[0].content, { id: "answer_x1", seq: 3 });
+      const [stop] = c.feedLine(
+        JSON.stringify({
+          type: "user",
+          message: { role: "user", content: "[Request interrupted by user]" },
+        }),
+      );
+      assert.ok(
+        stop.type === "turn_status" &&
+          stop.completion?.outcome === "interrupted",
+      );
+    }
+  });
+  test("Agy uses the matching last planner step, rejects synthetic idle and background handoff as an edit", () => {
+    const { events, outcomes, journal } = capture();
+    const state: Parameters<typeof normalizeAgyTranscriptLine>[1] = {
+      seq: 0,
+      pendingToolCallIds: [],
+    };
+    const feed = (type: string, step_index: number, extra = {}) => {
+      events.push(
+        ...normalizeAgyTranscriptLine(
+          JSON.stringify({ type, step_index, status: "DONE", ...extra }),
+          state,
+        ),
+      );
+      journal.reconcile("antigravity", events, false, state.finalStep);
+    };
+    journal.begin(events, "hi");
+    feed("USER_INPUT", 0, { content: "hi" });
+    feed("PLANNER_RESPONSE", 1, { tool_calls: [{ name: "run_command" }] });
+    feed("GENERIC", 2, { status: "RUNNING" });
+    assert.ok(events[2].type === "tool_result" && events[2].backgrounded);
+    journal.message("step-13");
+    journal.finish("completed");
+    feed("PLANNER_RESPONSE", 11, { content: "partial" });
+    assert.equal(outcomes.length, 0);
+    feed("PLANNER_RESPONSE", 13, { content: "done" });
+    assert.equal(outcomes[0].content?.id, "agy-assistant-13");
+  });
+  test("Agy does not assign a late result across a prompt or error", () => {
+    const state = { seq: 0, pendingToolCallIds: [] };
+    const feed = (type: string, extra = {}) =>
+      normalizeAgyTranscriptLine(
+        JSON.stringify({ type, status: "DONE", ...extra }),
+        state,
+      )[0];
+    const call = () =>
+      feed("PLANNER_RESPONSE", { tool_calls: [{ name: "read_file" }] });
+    feed("USER_INPUT", { content: "a" });
+    call();
+    feed("ERROR_MESSAGE", { error: "failed" });
+    feed("USER_INPUT", { content: "b" });
+    const b = call();
+    const late = feed("GENERIC");
+    assert.ok(b.type === "tool_call" && late.type === "tool_result");
+    assert.notEqual(b.callId, late.callId);
+    feed("GENERIC");
+    const c = call(),
+      ok = feed("GENERIC");
+    assert.ok(c.type === "tool_call" && ok.type === "tool_result");
+    assert.equal(ok.callId, c.callId);
+    assert.equal(ok.backgrounded, false);
+  });
+  test("Copilot binds steps to interactions, preserves the cursor on abort and restores its owner from a page", () => {
+    const { events, outcomes, journal } = capture();
+    const s = {
+      seq: 0,
+      turnRunning: false,
+      sawError: false,
+      pendingPermissionIds: new Set<string>(),
+    };
+    const feed = (type: string, data = {}) =>
+      events.push(
+        ...normalizeCopilotEventLine(
+          JSON.stringify({ type, timestamp: ts, data }),
+          s,
+          journal,
+        ),
+      );
+    for (const interactionId of ["one", "two", "three"]) {
+      journal.begin(events, interactionId);
+      feed("user.message", {
+        messageId: interactionId,
+        interactionId,
+        content: interactionId,
+        turnId: "0",
+      });
+      for (const turnId of ["0", "1"]) {
+        feed("assistant.turn_start", { turnId, interactionId });
+        feed("assistant.message", {
+          turnId,
+          interactionId,
+          messageId: "msg-" + turnId,
+          content: "text",
+          toolRequests: turnId === "0" ? [{}] : [],
+        });
+        feed("assistant.turn_end", { turnId });
+      }
+      if (interactionId === "two") {
+        feed("abort");
+      } else {
+        journal.message("msg-1");
+        journal.finish("completed");
+        journal.reconcile("copilot", events, false);
+      }
+    }
+    assert.deepEqual(
+      outcomes.map((o) => o.completion.outcome),
+      ["completed", "interrupted", "completed"],
+    );
+    assert.equal(
+      journal
+        .snapshot(1, 7)
+        .filter((o) => o.completion.outcome === "interrupted").length,
+      0,
+    );
+    assert.deepEqual(
+      events.map((e) => e.seq),
+      Array.from({ length: 21 }, (_, i) => i + 1),
+    );
+    assert.equal(transcriptWindow(events, { turnLimit: 1 }).length, 7);
+    assert.deepEqual(
+      events.filter((e) => e.type === "user_message").map((e) => e.turnId),
+      [
+        "copilot-interaction:one",
+        "copilot-interaction:two",
+        "copilot-interaction:three",
+      ],
+    );
+  });
+  test("failure notice waits for its partial reply and a complete line", () => {
+    const { events, outcomes, journal } = capture();
+    journal.begin(events, "hi");
+    events.push({ type: "user_message", id: "u", seq: 1, text: "hi", ts });
+    journal.message("msg");
+    journal.finish("failed", "problem");
+    journal.reconcile("claude", events, true);
+    assert.equal(outcomes[0].phase, "reconciling");
+    events.push({
+      type: "assistant_text",
+      id: "msg_x0",
+      seq: 2,
+      text: "partial",
+      ts,
+    });
+    journal.reconcile("claude", events, false);
+    assert.equal(outcomes.at(-1)?.phase, "confirmed");
+    assert.equal(journal.snapshot().length, 1);
+  });
+  test("a late opener cannot absorb a later identical cancellation", () => {
+    const { events, outcomes, journal } = capture();
+    journal.begin(events, "hi");
+    journal.begin(events, "hi");
+    events.push({ type: "user_message", id: "a", seq: 1, text: "hi", ts });
+    journal.finish("interrupted");
+    journal.reconcile("claude", events, false);
+    assert.equal(outcomes.length, 0);
+  });
+  test("peer schemas keep false, reject unanchored success and discard invalid duration only", () => {
+    const tool = UnifiedEventSchema.parse({
+      type: "tool_result",
+      callId: "c",
+      output: "ok",
+      backgrounded: false,
+      seq: 1,
+      ts,
+    });
+    assert.ok(tool.type === "tool_result" && tool.backgrounded === false);
+    const value = {
+      generation: "g",
+      opener: { id: "a", seq: 1 },
+      phase: "confirmed",
+      completion: { outcome: "completed", durationMs: -42 },
+    };
+    assert.ok(!TurnOutcomeSchema.safeParse(value).success);
+    const parsed = TurnOutcomeSchema.parse({
+      ...value,
+      content: { id: "x", seq: 2 },
+    });
+    assert.equal(parsed.completion.durationMs, undefined);
+  });
+});

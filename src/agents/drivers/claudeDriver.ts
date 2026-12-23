@@ -10,6 +10,7 @@ import { logger } from "../../utils/logger";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
+import { TurnJournal } from "../turnJournal";
 import {
   type AgentCapabilities,
   AgentControlError,
@@ -401,6 +402,7 @@ interface ActiveTailState {
   nativeId: string;
   tailer: JsonlTailer;
   normalizer: ClaudeTranscriptNormalizer;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   session: UnifiedSession;
   lastTurnSignal?: "running" | "idle";
@@ -412,6 +414,7 @@ interface ActiveTailState {
 }
 
 interface ClaudeRuntimeState {
+  journal?: TurnJournal;
   nativeId: string;
   client: ClaudeStreamClient;
   connSeq: number;
@@ -1336,6 +1339,9 @@ export class ClaudeTranscriptNormalizer {
           ...(this.currentTurnId ? { turnId: this.currentTurnId } : {}),
           type: "turn_status",
           status: "idle",
+          ...(this.currentTurnId
+            ? { completion: { outcome: "interrupted" as const } }
+            : {}),
         },
       ];
     }
@@ -2734,6 +2740,25 @@ export class ClaudeDriver implements AgentDriver {
     );
   }
 
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.runtimes.get(nativeId)?.journal
+    );
+  }
+  private newJournal(nativeId: string): TurnJournal {
+    return new TurnJournal((outcome) =>
+      this.onEventCb?.(nativeId, { kind: "turn_outcome", outcome }),
+    );
+  }
+
+  private beginTurn(nativeId: string, text: string) {
+    const tail = this.activeTails.get(nativeId);
+    const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
+    journal.begin(tail?.events ?? [], text, tail?.tailer.hasPartialLine);
+    return journal;
+  }
+
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
     const existed = this.activeTails.has(nativeId);
     const active = await this.ensureActiveTail(nativeId);
@@ -3631,7 +3656,17 @@ export class ClaudeDriver implements AgentDriver {
         onControlCancel: (controlReqId) =>
           this.handleControlCancel(c, connSeq, nativeId, controlReqId),
         onResult: (res) => this.handleResult(c, nativeId, res),
-        onStreamActivity: () => this.triggerImmediateTailPoll(nativeId),
+        onStreamActivity: (type, message) => {
+          const runtime = this.runtimes.get(nativeId);
+          if (
+            type === "assistant" &&
+            !message.parent_tool_use_id &&
+            runtime?.client === c
+          ) {
+            runtime.journal?.message(asString(message.uuid));
+          }
+          void this.triggerImmediateTailPoll(nativeId);
+        },
         onSessionIdMismatch: (reportedId) => {
           const msg = `Claude Code reported mismatched session ID "${reportedId}" (expected "${nativeId}")`;
           this.crashedSessions.set(nativeId, msg);
@@ -3781,6 +3816,7 @@ export class ClaudeDriver implements AgentDriver {
       this.createdSessions.set(nativeId, initialSession);
 
       try {
+        runtime.journal = this.beginTurn(nativeId, text);
         client.sendUserMessage(text);
       } catch (error) {
         this.runtimes.delete(nativeId);
@@ -3937,6 +3973,7 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
 
+      await this.triggerImmediateTailPoll(nativeId);
       // Re-check for external writers even when reusing a live idle managed child:
       // if a user opened `claude --resume <id>` during the 60s idle window, tear
       // down AM's idle child and reject with 409 session_busy instead of writing
@@ -3972,8 +4009,7 @@ export class ClaudeDriver implements AgentDriver {
 
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
-      void this.ensureActiveTail(nativeId);
-
+      runtime.journal = this.beginTurn(nativeId, text);
       runtime.interruptRequested = false;
       runtime.status = "running";
       try {
@@ -5811,7 +5847,17 @@ export class ClaudeDriver implements AgentDriver {
         onControlCancel: (controlReqId) =>
           this.handleControlCancel(c, connSeq, nativeId, controlReqId),
         onResult: (res) => this.handleResult(c, nativeId, res),
-        onStreamActivity: () => this.triggerImmediateTailPoll(nativeId),
+        onStreamActivity: (type, message) => {
+          const runtime = this.runtimes.get(nativeId);
+          if (
+            type === "assistant" &&
+            !message.parent_tool_use_id &&
+            runtime?.client === c
+          ) {
+            runtime.journal?.message(asString(message.uuid));
+          }
+          void this.triggerImmediateTailPoll(nativeId);
+        },
         onClose: (reason) => this.handleClientClosed(c, reason),
       });
       this.connectingClients.add(c);
@@ -6148,6 +6194,23 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const wasInterrupted = runtime.interruptRequested;
+    if (
+      result.terminalReason === "aborted_tools" ||
+      result.stopReason === "aborted_tools"
+    ) {
+      runtime.journal?.finish("interrupted");
+    } else if (result.isError) {
+      runtime.journal?.finish(
+        "failed",
+        result.result?.trim() || "Claude Code turn failed",
+      );
+    } else if (
+      !wasInterrupted &&
+      result.terminalReason === "completed" &&
+      result.stopReason === "end_turn"
+    ) {
+      runtime.journal?.finish("completed");
+    }
     runtime.interruptRequested = false;
     runtime.status = result.isError && !wasInterrupted ? "error" : "idle";
     if (result.isError && !wasInterrupted) {
@@ -6713,6 +6776,7 @@ export class ClaudeDriver implements AgentDriver {
         nativeId,
         tailer,
         normalizer,
+        journal: this.getTurnJournal(nativeId) ?? this.newJournal(nativeId),
         events: [],
         session: normalizer.buildSession(0, this.now()),
         lastMtimeMs: 0,
@@ -6957,6 +7021,7 @@ export class ClaudeDriver implements AgentDriver {
             nowIso,
           );
           state.events = [];
+          state.journal = this.newJournal(state.nativeId);
           // Always broadcast `reset` when truncation occurs on an active tail so
           // SSE clients holding an older `afterSeq` cursor resync cleanly.
           if (emitBatch || this.viewedNativeIds.has(state.nativeId)) {
@@ -7014,6 +7079,11 @@ export class ClaudeDriver implements AgentDriver {
             this.onEventCb?.(state.nativeId, { kind: "event", event: ev });
           }
         }
+        state.journal.reconcile(
+          this.id,
+          state.events,
+          state.tailer.hasPartialLine,
+        );
         if (
           newEvents.length > 0 ||
           result.truncated ||

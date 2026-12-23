@@ -57,6 +57,8 @@ import {
   type SessionPreviewRequest,
   SessionPreviewSchema,
   SessionProjectsSchema,
+  TranscriptPageSchema,
+  TurnOutcomeSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
   type WorkspaceAccess,
@@ -3187,7 +3189,7 @@ export class EndpointManager {
     remoteSessionId: string,
     afterSeq: number,
     page?: TranscriptWindow,
-  ): Promise<UnifiedEvent[]> {
+  ): Promise<UnifiedEvent[] | z.infer<typeof TranscriptPageSchema>> {
     const state = this.requireEnabledEndpoint(endpointId);
     const params = new URLSearchParams();
     if (afterSeq > 0) {
@@ -3197,10 +3199,11 @@ export class EndpointManager {
     }
     let limit = page?.turnLimit ?? 0;
     const schema = z
-      .array(UnifiedEventSchema)
-      .refine((events) =>
-        events.every((event, i) => !i || event.seq > events[i - 1].seq),
-      );
+      .union([z.array(UnifiedEventSchema), TranscriptPageSchema])
+      .refine((result) => {
+        const events = Array.isArray(result) ? result : result.events;
+        return events.every((event, i) => !i || event.seq > events[i - 1].seq);
+      });
     for (;;) {
       const query = params.size ? "?" + params.toString() : "";
       try {
@@ -3212,7 +3215,20 @@ export class EndpointManager {
           maxBodyBytes: SESSION_SNAPSHOT_MAX_BYTES,
         });
         // Older peers may ignore the window and return the entire transcript.
-        return transcriptWindow(events, page);
+        if (Array.isArray(events)) {
+          return transcriptWindow(events, page);
+        }
+        const rows = transcriptWindow(events.events, page);
+        if (!page?.generation) {
+          return rows;
+        }
+        return {
+          ...events,
+          events: rows,
+          outcomes: events.outcomes.filter(
+            (o) => o.generation === events.generation,
+          ),
+        };
       } catch (err) {
         if (
           !page?.beforeSeq ||
@@ -3536,6 +3552,7 @@ export class EndpointManager {
     >;
     remoteSessionId: string;
     afterSeq: number;
+    outcomeFrom?: number;
     page?: TranscriptWindow;
     signal: AbortSignal;
     onOpen?: (controls: PeerSseStreamControls) => void;
@@ -3564,6 +3581,9 @@ export class EndpointManager {
     const params = new URLSearchParams({ stream: "1" });
     if (afterSeq > 0) {
       params.set("afterSeq", String(afterSeq));
+    }
+    if (input.outcomeFrom) {
+      params.set("outcomeFrom", String(input.outcomeFrom));
     }
     appendTranscriptWindow(params, input.page);
     const headers = this.buildPeerHeaders(
@@ -3700,8 +3720,19 @@ export class EndpointManager {
         });
         return;
       }
+      case "turn_outcome": {
+        const parsed = TurnOutcomeSchema.safeParse(parsedJson);
+        if (parsed.success) {
+          emitFrame("turn_outcome", parsed.data);
+        }
+        return;
+      }
       case "replay_complete": {
-        const obj = parsedJson as { headSeq?: unknown };
+        const obj = parsedJson as {
+          headSeq?: unknown;
+          generation?: unknown;
+          outcomePages?: unknown;
+        };
         const headSeq =
           typeof obj.headSeq === "number" &&
           Number.isInteger(obj.headSeq) &&
@@ -3711,6 +3742,14 @@ export class EndpointManager {
         emitFrame("replay_complete", {
           sessionId: federatedId,
           headSeq,
+          ...(typeof obj.generation === "string" &&
+          obj.generation.length > 0 &&
+          obj.generation.length <= 128
+            ? {
+                generation: obj.generation,
+                outcomePages: obj.outcomePages === true,
+              }
+            : {}),
         });
         return;
       }

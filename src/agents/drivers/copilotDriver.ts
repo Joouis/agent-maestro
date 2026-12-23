@@ -16,6 +16,7 @@ import type { CopilotConnector } from "../copilotConnector";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
+import { TurnJournal, turnCompletion } from "../turnJournal";
 import {
   type AgentCapabilities,
   AgentControlError,
@@ -57,6 +58,7 @@ import {
   parseAcpLoadConfigState,
 } from "./acpConfigOptions";
 import { AcpManagedSessionController } from "./acpManagedController";
+import { CopilotTurns } from "./copilotTurns";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
 import {
   FORK_SOURCE_MAX_BYTES,
@@ -242,6 +244,7 @@ interface CopilotWorkspaceMeta {
 }
 
 interface CopilotNormalizerState {
+  turns?: CopilotTurns;
   seq: number;
   turnRunning: boolean;
   pendingPermissionIds: Set<string>;
@@ -262,6 +265,7 @@ interface CopilotSessionTail {
   eventsPath: string;
   tailer: JsonlTailer;
   normalizer: CopilotNormalizerState;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   lastMtimeMs: number;
   lastSize: number;
@@ -702,6 +706,7 @@ function createCopilotNormalizerState(): CopilotNormalizerState {
 export function normalizeCopilotEventLine(
   rawLine: string,
   state: CopilotNormalizerState,
+  journal?: TurnJournal,
 ): UnifiedEvent[] {
   let parsed: unknown;
   try {
@@ -720,7 +725,17 @@ export function normalizeCopilotEventLine(
   const data = asRecord(record.data) ?? {};
   const ts = asString(record.timestamp) ?? new Date().toISOString();
   const id = asString(record.id) ?? `cop-${state.seq + 1}`;
-  const turnId = asString(data.turnId);
+  const turns = (state.turns ??= new CopilotTurns());
+  const step =
+    typeof data.turnId === "number"
+      ? String(data.turnId)
+      : asString(data.turnId);
+  const turnId = turns.owner(
+    type,
+    asString(data.interactionId),
+    step,
+    asString(data.toolCallId),
+  );
 
   type UnifiedEventInput = UnifiedEvent extends infer E
     ? E extends UnifiedEvent
@@ -731,7 +746,15 @@ export function normalizeCopilotEventLine(
   const out: UnifiedEvent[] = [];
   const push = (ev: UnifiedEventInput) => {
     state.seq += 1;
-    out.push({ ...ev, seq: state.seq } as UnifiedEvent);
+    const event = { ...ev, seq: state.seq } as UnifiedEvent;
+    turns.observe(
+      event,
+      type,
+      step,
+      asString(record.timestamp),
+      data.delivery === "queued" || data.delivery === "steer",
+    );
+    out.push(event);
   };
 
   switch (type) {
@@ -840,7 +863,9 @@ export function normalizeCopilotEventLine(
         // into the Work Log and keeps trailing replies as `assistant_final`.
         const phase: AssistantMessagePhase | undefined = hasTools
           ? "commentary"
-          : undefined;
+          : data.phase === "final_answer"
+            ? "final"
+            : undefined;
         push({
           ts,
           ...(turnId ? { turnId } : {}),
@@ -981,6 +1006,18 @@ export function normalizeCopilotEventLine(
       state.recordedPermissions?.clear();
       state.questionId = undefined;
       if (type === "abort") {
+        const aborted = turns.abort(turnId);
+        if (aborted) {
+          journal?.interrupt(
+            aborted.opener,
+            aborted.last,
+            turnCompletion(
+              "interrupted",
+              aborted.started,
+              Date.parse(asString(record.timestamp) ?? ""),
+            ).durationMs,
+          );
+        }
         break;
       }
       const failed = type === "session.error";
@@ -1461,6 +1498,7 @@ export class CopilotDriver implements AgentDriver {
       onConfigUpdate: (nativeId, update) => {
         this.applyCopilotConfigUpdate(nativeId, update, true);
       },
+      beginTurn: (nativeId, text) => this.beginTurn(nativeId, text),
       onTurnStart: (nativeId) => {
         this.lastErrorBySession.delete(nativeId);
       },
@@ -1628,6 +1666,25 @@ export class CopilotDriver implements AgentDriver {
       return undefined;
     }
     return this.buildSessionSnapshot(nativeId);
+  }
+
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.managed.getTurnJournal(nativeId)
+    );
+  }
+  private newJournal(nativeId: string): TurnJournal {
+    return new TurnJournal((outcome) =>
+      this.onEventCb?.(nativeId, { kind: "turn_outcome", outcome }),
+    );
+  }
+
+  private beginTurn(nativeId: string, text: string) {
+    const tail = this.activeTails.get(nativeId);
+    const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
+    journal.begin(tail?.events ?? [], text, tail?.tailer.hasPartialLine);
+    return journal;
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
@@ -4014,6 +4071,7 @@ export class CopilotDriver implements AgentDriver {
         eventsPath,
         tailer: new JsonlTailer(eventsPath),
         normalizer: createCopilotNormalizerState(),
+        journal: this.getTurnJournal(nativeId) ?? this.newJournal(nativeId),
         events: [],
         lastMtimeMs: 0,
         lastSize: 0,
@@ -4062,6 +4120,7 @@ export class CopilotDriver implements AgentDriver {
       tail.pendingEmitEvents = false;
       if (result.truncated) {
         tail.events = [];
+        tail.journal = this.newJournal(tail.nativeId);
         tail.normalizer = createCopilotNormalizerState();
         changed = true;
         if (shouldEmit) {
@@ -4073,7 +4132,11 @@ export class CopilotDriver implements AgentDriver {
       }
       tail.lastSize = result.size;
       for (const line of result.lines) {
-        const normalized = normalizeCopilotEventLine(line, tail.normalizer);
+        const normalized = normalizeCopilotEventLine(
+          line,
+          tail.normalizer,
+          tail.journal,
+        );
         for (const ev of normalized) {
           tail.events.push(ev);
           changed = true;
@@ -4082,6 +4145,7 @@ export class CopilotDriver implements AgentDriver {
           }
         }
       }
+      tail.journal.reconcile(this.id, tail.events, tail.tailer.hasPartialLine);
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;
