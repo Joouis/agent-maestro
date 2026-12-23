@@ -20,6 +20,8 @@
 
 ### Conversations
 
+- [ ] **Show work inline and fold it when the turn ends.** Collapse reasoning and tool calls by default on confirmed completion, failure or stop. Keep the result visible and let readers reopen the work from one status row. See the [message presentation proposal](../records/2026-12-22-podium-message-presentation-design.md).
+- [ ] **Verify folding across all four agents.** Use the [CLI observations](../records/2026-12-22-podium-message-presentation-design.md#cli-observations-on-2026-12-23-utc) to test request identity, delayed outcomes, tool ownership and recovery after reset. Cover managed sessions and passive observation separately. Without runtime evidence, apparent Claude Code, Agy and Copilot successes stay open for manual review. Keep [driver verification](../records/2026-12-22-podium-message-presentation-design.md#evidence-by-driver) open through implementation.
 - [ ] **Quote a reply (P3).** Let the user select part of an assistant reply and choose **Quote**. Prefix each selected line with the Markdown quote marker `>` and a space. Insert the quote into the editable draft, preserve existing text and leave a blank line before the response. Send the combined text only when the user submits it.
 - [ ] **Search conversations (P3).** Search message bodies across sessions, show how much history was searched and jump to the matching message.
 - [ ] **Hand off a turn (P3).** Let another agent continue from a completed turn. Prepare an editable New Chat draft showing the destination, included context and omissions. Preserve the source conversation.
