@@ -22,17 +22,29 @@ export function turnCompletion(
   };
 }
 
-interface Dispatch {
+interface DispatchCursor {
   after: number;
   afterSeq: number;
-  started: number;
   text: string;
+}
+
+interface TrackedDispatch extends DispatchCursor {
+  started: number;
+  ambiguous: boolean;
   // null means text arrived without an ID. undefined means no reply yet.
   lastMessageId?: string | null;
-  result?: TurnCompletion;
-  reason?: string;
-  ambiguous: boolean;
 }
+
+interface FinishedDispatch extends TrackedDispatch {
+  state: "finished";
+  result: TurnCompletion;
+  reason?: string;
+}
+
+type Dispatch =
+  | (DispatchCursor & { state: "unverified" })
+  | (TrackedDispatch & { state: "running" })
+  | FinishedDispatch;
 
 export function anchor({ id, seq }: TurnAnchor): TurnAnchor {
   return { id, seq };
@@ -44,6 +56,7 @@ export class TurnJournal {
   private readonly recorded = new Map<number, TurnOutcome>();
   private readonly live = new Map<number, TurnOutcome>();
   private readonly missingOpeners = new Map<string, number>();
+  private readonly unverifiedPrompts = new Set<string>();
   private dispatch?: Dispatch;
   private attached = false;
   constructor(private readonly emit: (outcome: TurnOutcome) => void) {}
@@ -99,63 +112,86 @@ export class TurnJournal {
     this.emit(outcome);
   }
 
-  begin(events: UnifiedEvent[], text: string, partial = false): void {
+  private retireDispatch(events: UnifiedEvent[]): void {
     const prior = this.dispatch;
-    if (prior) {
-      // Account for late openers only at the next cursor. One recorded
-      // prompt cannot settle two identical sends or an unrelated dispatch.
-      const missing = this.missingOpeners;
-      missing.set(prior.text, (missing.get(prior.text) ?? 0) + 1);
-      const seen = new Set<string>();
-      for (const event of events.slice(prior.after)) {
-        if (event.type !== "user_message" || seen.has(event.id)) {
-          continue;
-        }
-        seen.add(event.id);
-        const prompt = event.text.trim();
-        const count = missing.get(prompt);
-        if (count === 1) {
-          missing.delete(prompt);
-        } else if (count) {
-          missing.set(prompt, count - 1);
-        }
+    if (!prior || prior.state === "unverified") {
+      return;
+    }
+    const missing = this.missingOpeners;
+    missing.set(prior.text, (missing.get(prior.text) ?? 0) + 1);
+    const seen = new Set<string>();
+    for (const event of events.slice(prior.after)) {
+      if (event.type !== "user_message" || seen.has(event.id)) {
+        continue;
+      }
+      seen.add(event.id);
+      const prompt = event.text.trim();
+      const count = missing.get(prompt);
+      if (count === 1) {
+        missing.delete(prompt);
+      } else if (count) {
+        missing.set(prompt, count - 1);
       }
     }
-    this.dispatch = {
+  }
+
+  begin(
+    events: UnifiedEvent[],
+    text: string,
+    baseline: { verified: boolean; partial?: boolean } = { verified: true },
+  ): TurnJournal | undefined {
+    this.retireDispatch(events);
+    const cursor = {
       after: events.length,
       afterSeq: events.at(-1)?.seq ?? 0,
-      started: Date.now(),
       text: text.trim(),
-      ambiguous: partial || this.missingOpeners.size > 0,
     };
+    // Unread data can contain an older copy of this prompt. Unlike a missing
+    // opener after a verified cursor, it cannot be settled by counting rows.
+    if (!baseline.verified || baseline.partial) {
+      this.unverifiedPrompts.add(cursor.text);
+    }
+    if (!baseline.verified) {
+      this.dispatch = { ...cursor, state: "unverified" };
+      return undefined;
+    }
+    this.dispatch = {
+      ...cursor,
+      state: "running",
+      started: Date.now(),
+      ambiguous:
+        this.missingOpeners.size > 0 || this.unverifiedPrompts.has(cursor.text),
+    };
+    return this;
   }
 
   message(id: string | undefined): void {
-    if (this.dispatch && !this.dispatch.result) {
+    if (this.dispatch?.state === "running") {
       this.dispatch.lastMessageId = id ?? null;
     }
   }
 
   finish(outcome: TurnCompletion["outcome"], reason?: string): void {
     const run = this.dispatch;
-    if (!run || run.result) {
+    if (run?.state !== "running") {
       return;
     }
-    run.result = turnCompletion(outcome, run.started, Date.now());
-    run.reason = reason;
+    this.dispatch = {
+      ...run,
+      state: "finished",
+      result: turnCompletion(outcome, run.started, Date.now()),
+      reason,
+    };
   }
 
-  reconcile(
+  private matchTranscript(
+    run: FinishedDispatch,
     agent: AgentId,
     events: UnifiedEvent[],
     partial: boolean,
     agyFinal?: number,
     agyContent?: number,
-  ): void {
-    const run = this.dispatch;
-    if (!run?.result) {
-      return;
-    }
+  ): { opener: TurnAnchor; content?: TurnAnchor; ready: boolean } | undefined {
     const batch = events.slice(run.after);
     const prompts = batch.filter((e) => e.type === "user_message");
     if (prompts.length !== 1) {
@@ -240,14 +276,41 @@ export class TurnJournal {
     ) {
       return;
     }
-    if (run.ambiguous) {
-      // An independently matched final reply bounds future dispatches even
-      // when this dispatch began with an unread or incomplete transcript.
-      if (success) {
-        this.missingOpeners.clear();
-      }
+    return { opener, content, ready };
+  }
+
+  reconcile(
+    agent: AgentId,
+    events: UnifiedEvent[],
+    partial: boolean,
+    agyFinal?: number,
+    agyContent?: number,
+  ): void {
+    const run = this.dispatch;
+    if (run?.state !== "finished") {
       return;
     }
+    const match = this.matchTranscript(
+      run,
+      agent,
+      events,
+      partial,
+      agyFinal,
+      agyContent,
+    );
+    if (!match) {
+      return;
+    }
+    // The independently matched final reply bounds future dispatches even
+    // when the current dispatch began with an uncertain cursor.
+    if (run.result.outcome === "completed") {
+      this.missingOpeners.clear();
+      this.unverifiedPrompts.clear();
+    }
+    if (run.ambiguous) {
+      return;
+    }
+    const { opener, content, ready } = match;
     const outcome: TurnOutcome = {
       generation: this.generation,
       opener: anchor(opener),

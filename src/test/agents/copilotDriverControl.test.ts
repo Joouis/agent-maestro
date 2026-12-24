@@ -171,6 +171,71 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  test("Copilot cannot match an unread identical prompt after a failed refresh", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const file = path.join(
+      await seedCopilotSession(tmpDir, id, workspaceDir),
+      "events.jsonl",
+    );
+    const transport = new ScriptedAcpTransport({ pid: 5500 });
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => transport,
+    });
+    const append = (interactionId: string) =>
+      fs.appendFile(
+        file,
+        JSON.stringify({
+          type: "user.message",
+          id: interactionId,
+          data: { messageId: interactionId, interactionId, content: "same" },
+        }) + "\n",
+      );
+    try {
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      let failed = false;
+      reader.readNewLines = async () => {
+        if (!driver["managed"].hasRuntime(id) || failed) {
+          return read();
+        }
+        failed = true;
+        await append("A");
+        throw new Error("EIO");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.ok(failed);
+      assert.equal(driver["managed"].getTurnJournal(id), undefined);
+      transport.resolvePrompt();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(
+        (await driver.getEvents(id)).some(
+          (e) => e.type === "user_message" && e.id === "A",
+        ),
+      );
+      await driver.sendMessage(id, { text: "same" });
+      assert.ok(driver["managed"].getTurnJournal(id));
+      await append("B");
+      transport.resolvePrompt("cancelled");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await driver.getEvents(id);
+      const before = driver.getTurnJournal(id)?.snapshot();
+      await append("C");
+      await driver.getEvents(id);
+      assert.deepStrictEqual(
+        [before, driver.getTurnJournal(id)?.snapshot()],
+        [[], []],
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
   test("rebuilds a managed Copilot transcript under a new generation after disconnect", async () => {
     const id = "11111111-1111-4111-8111-111111111111";
     const dir = await seedCopilotSession(tmpDir, id, workspaceDir);
@@ -287,10 +352,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         }
         return true;
       },
-      beginTurn: (_id, text) => {
-        journal.begin(events, text);
-        return journal;
-      },
+      beginTurn: (_id, text, verified) =>
+        journal.begin(events, text, { verified }),
     });
     try {
       for (const text of ["first", "during error", "recovered"]) {

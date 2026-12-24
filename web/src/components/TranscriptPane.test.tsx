@@ -3279,6 +3279,75 @@ describe("inline turn disclosure", () => {
     session: makeSession({ status: "running", activeTurnId: "a" }),
   };
 
+  it.each(["failed", "interrupted"] as const)(
+    "preserves the focused tool when Claude promotes a partial reply on %s",
+    (outcome) => {
+      const session = makeSession({
+        id: "claude:s1",
+        agentId: "claude",
+        status: "running",
+      });
+      const events: UnifiedEvent[] = [start[0]];
+      if (outcome === "failed") events.push(command(2));
+      events.push({ ...start[1], seq: 3 }, command(4, "running"), result(5, 4));
+      const { rerender } = renderPane(events, {
+        session,
+        history: { generation: "g" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: /Working.*1 command/ }),
+      );
+      const copy = screen.getByRole("button", { name: "Copy output" });
+      const output = screen.getByText("result 4");
+      copy.focus();
+      rerender(
+        pane(events, {
+          session: { ...session, status: "idle" },
+          history: {
+            generation: "g",
+            outcomes: [
+              {
+                generation: "g",
+                opener: { id: "u", seq: 1 },
+                content: { id: "t", seq: 3 },
+                phase: "confirmed",
+                completion: { outcome },
+              },
+            ],
+          },
+        }),
+      );
+      expect(
+        screen.getByText("Looking at files").closest("[data-reading-step]"),
+      ).toBeNull();
+      expect(screen.getByText("result 4") === output).toBe(true);
+      expect(document.activeElement === copy).toBe(true);
+    },
+  );
+
+  it("jumps to the delayed Codex prompt when a disclosure shares its sequence", () => {
+    const positions = new Map<string, ReadingPosition>();
+    const { container } = renderPane(
+      [
+        { type: "turn_status", seq: 1, ts, turnId: "a", status: "running" },
+        command(2, "running"),
+        { ...start[0], seq: 3 },
+        result(4, 2),
+        start[4],
+        end("completed"),
+      ],
+      { readingPositions: positions },
+    );
+    expect(
+      container
+        .querySelector('[data-reading-seq="3"]')
+        ?.getAttribute("data-reading-key"),
+    ).toBe("activity:u");
+    fireEvent.click(screen.getByRole("button", { name: "Turns" }));
+    fireEvent.click(screen.getByRole("button", { name: /Check files/ }));
+    expect(positions.get("codex:s1")).toMatchObject({ key: "user:u", seq: 3 });
+  });
+
   it("keeps one live label across parallel calls, partial completion and a result-only gap", () => {
     const events = [
       start[0],

@@ -106,7 +106,9 @@ Opening a tool or group keeps its heading in place when the details grow. Queuin
 
 When a peer has agreed to identify the transcript version, each older page must carry that same version. A missing or different version restarts the replay. If the first replay disconnects before its version arrives, Podium reloads the conversation when the peer supplies a version on reconnect. Returning to an older tool, failure notice or file summary uses the original call or prompt to restore the reading position. File summaries keep their own position when the work above them folds.
 
-Before sending a managed reply, Podium checks the latest transcript so a delayed result cannot attach to an older copy of the same prompt. If the read fails, Podium still sends the reply and waits for recorded evidence before folding it.
+Before sending a managed reply, Podium checks the latest transcript. If the read fails, Podium still sends the reply. When the same text appears again, Podium waits for independent evidence of which request ended before showing a result or folding the work.
+
+For observed Copilot sessions, the session status controls the running indicator. A single request can span several model steps. A delayed step cannot restart the indicator after the session has gone idle. Selecting a prompt in **Turns** jumps to that message even when a tool appeared first. A partial reply that becomes visible after a stop or failure leaves the inspected tool in place.
 
 When the owner confirms a completion, failure or interruption, one button opens the activity in its original positions. The muted label names the outcome and ends with a chevron. Failure details remain prominent beside the reply. Keep final and partial replies, questions, approvals, error reasons and file links visible. Preserve the only output of a successful turn. Keep the work open for a reader inspecting it. The elapsed time comes from the owner. Use **View activity** when a successful turn lacks a reliable interval.
 

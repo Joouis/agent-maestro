@@ -253,7 +253,7 @@ export function useTranscriptScroll({
   );
   const jumpToPrompt = (prompt: Prompt) => {
     const element = contentRef.current?.querySelector<HTMLElement>(
-      `[data-reading-key][data-reading-seq="${prompt.seq}"]`,
+      `[data-reading-key^="user:"][data-reading-seq="${prompt.seq}"]`,
     );
     if (element?.dataset.readingKey === "user:" + prompt.id)
       jumpToElement(element);

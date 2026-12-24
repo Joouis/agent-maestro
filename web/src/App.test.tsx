@@ -27,6 +27,7 @@ afterEach(() => {
 });
 
 async function renderLiveConversation({
+  agentId = "codex",
   steerable = false,
   missingIdentity = false,
   mode = "running",
@@ -37,6 +38,7 @@ async function renderLiveConversation({
   hostPage,
   hostVersion = version,
 }: {
+  agentId?: "codex" | "copilot";
   steerable?: boolean;
   missingIdentity?: boolean;
   mode?: "running" | "idle" | "replaying";
@@ -65,11 +67,11 @@ async function renderLiveConversation({
   };
   const ts = "2026-12-15T00:00:00Z";
   const row: UnifiedSession = {
-    id: peer ? "ep:peer1234:codex:one" : "codex:one",
+    id: (peer ? "ep:peer1234:" : "") + agentId + ":one",
     nativeId: "one",
     title: "Live conversation",
-    agentId: "codex",
-    source: "desktop",
+    agentId,
+    source: agentId === "copilot" ? "cli" : "desktop",
     cwd: "/project",
     status: mode === "running" ? "running" : "idle",
     controlMode: managed ? "managed" : "discovered",
@@ -115,7 +117,7 @@ async function renderLiveConversation({
       return Response.json([
         {
           id: row.agentId,
-          displayName: "Codex",
+          displayName: agentId === "copilot" ? "Copilot" : "Codex",
           installed: true,
           cliAvailable: true,
           storageReadable: true,
@@ -668,6 +670,36 @@ it("does not authorize a steer based only on a legacy transcript's ID", async ()
     target: { value: "hold" },
   });
   expect(screen.getByText(/Waiting for the active turn ID/)).toBeTruthy();
+});
+
+it("keeps observed Copilot status in sync when a model step arrives after the session update", async () => {
+  const { global, row, emit } = await renderLiveConversation({
+    agentId: "copilot",
+  });
+  const upsert = (status: UnifiedSession["status"]) =>
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: row.id,
+        session: { ...row, status },
+      });
+    });
+  const turnId = "copilot-interaction:a";
+  const step = (status: "running" | "idle") =>
+    act(() => emit({ type: "turn_status", turnId, status }));
+  act(() => emit({ type: "user_message", id: "a", turnId, text: "Review" }));
+  step("idle");
+  expect(screen.getByText("Working…")).toBeTruthy();
+  upsert("idle");
+  step("running");
+  step("idle");
+  expect(screen.queryByText("Working…")).toBeNull();
+  expect(screen.queryByTitle("Running")).toBeNull();
+  upsert("running");
+  expect(screen.getByText("Working…")).toBeTruthy();
+  act(() => emit({ type: "turn_status", status: "idle", sessionEnded: true }));
+  expect(screen.queryByText("Working…")).toBeNull();
+  expect(screen.queryByTitle("Running")).toBeNull();
 });
 
 it("keeps the running cue if an unowned idle arrives before a named Codex prompt", async () => {

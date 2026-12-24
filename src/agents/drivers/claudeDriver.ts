@@ -2758,11 +2758,13 @@ export class ClaudeDriver implements AgentDriver {
     );
   }
 
-  private beginTurn(nativeId: string, text: string) {
+  private beginTurn(nativeId: string, text: string, verified: boolean) {
     const tail = this.activeTails.get(nativeId);
     const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
-    journal.begin(tail?.events ?? [], text, tail?.tailer.hasPartialLine);
-    return journal;
+    return journal.begin(tail?.events ?? [], text, {
+      verified,
+      partial: tail?.tailer.hasPartialLine,
+    });
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
@@ -3822,7 +3824,7 @@ export class ClaudeDriver implements AgentDriver {
       this.createdSessions.set(nativeId, initialSession);
 
       try {
-        runtime.journal = this.beginTurn(nativeId, text);
+        runtime.journal = this.beginTurn(nativeId, text, true);
         client.sendUserMessage(text);
       } catch (error) {
         this.runtimes.delete(nativeId);
@@ -4017,8 +4019,7 @@ export class ClaudeDriver implements AgentDriver {
 
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
-      const journal = this.beginTurn(nativeId, text);
-      runtime.journal = refreshed ? journal : undefined;
+      runtime.journal = this.beginTurn(nativeId, text, refreshed);
       runtime.interruptRequested = false;
       runtime.status = "running";
       try {

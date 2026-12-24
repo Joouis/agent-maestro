@@ -194,6 +194,9 @@ export function buildTranscriptBlocks(
     const first = currentWorkLog?.steps[0]?.seq;
     if (
       !currentWorkLog ||
+      (!commentary.has(seq) &&
+        currentWorkLog.steps.at(-1)?.kind === "commentary" &&
+        currentWorkLog.steps.some((step) => step.kind === "tool")) ||
       (first !== undefined &&
         (owners.get(first) !== owners.get(seq) ||
           exposed.has(first) !== exposed.has(seq)))
@@ -578,6 +581,10 @@ export function buildTranscriptBlocks(
       errors.set(owner, reasons);
     }
     if (block.kind !== "work_log") continue;
+    // A late failure can promote leading commentary into a separate reply.
+    // Keep the following calls mounted while the reader inspects a detail.
+    const firstTool = block.steps.find((step) => step.kind === "tool");
+    if (firstTool) block.key = "tools-" + firstTool.seq;
     for (const step of block.steps) {
       if (step.kind !== "tool" || step.status !== "running") continue;
       if (

@@ -1710,9 +1710,12 @@ export function App() {
                 ev.status === "idle" &&
                 !ev.turnId &&
                 !ev.completion) ||
+              // Copilot steps can overlap and arrive after a newer session
+              // snapshot. The owner reports session activity across all steps.
               (row.agentId === "copilot" &&
-                ev.status === "idle" &&
-                !ev.completion)
+                !ev.sessionEnded &&
+                !ev.completion &&
+                (ev.status === "running" || ev.status === "idle"))
             )
               return;
             streamObserver.current?.({

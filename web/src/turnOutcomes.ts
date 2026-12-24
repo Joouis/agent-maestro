@@ -5,9 +5,9 @@ export interface OutcomeHistory {
   outcomePages?: boolean;
   outcomes: TurnOutcome[];
 }
-function anchor(value: TurnAnchor) {
+function isValidAnchor(value: TurnAnchor | undefined): value is TurnAnchor {
   return (
-    value &&
+    !!value &&
     typeof value.id === "string" &&
     value.id.length > 0 &&
     Number.isSafeInteger(value.seq) &&
@@ -26,7 +26,7 @@ export function mergeOutcomes(
   for (const fact of incoming) {
     if (
       fact?.generation !== history.generation ||
-      !anchor(fact.opener) ||
+      !isValidAnchor(fact.opener) ||
       !fact.completion ||
       !["completed", "interrupted", "failed"].includes(
         fact.completion.outcome,
@@ -34,7 +34,8 @@ export function mergeOutcomes(
       !["reconciling", "confirmed"].includes(fact.phase) ||
       (fact.reason !== undefined && typeof fact.reason !== "string") ||
       (fact.content !== undefined &&
-        (!anchor(fact.content) || fact.content.seq <= fact.opener.seq)) ||
+        (!isValidAnchor(fact.content) ||
+          fact.content.seq <= fact.opener.seq)) ||
       (fact.completion.outcome === "completed" &&
         (!fact.content || fact.phase !== "confirmed"))
     )

@@ -1436,7 +1436,8 @@ export class AgyDriver implements AgentDriver {
       onConfigUpdate: (nativeId, update) => {
         this.applyAgyConfigUpdate(nativeId, update, true);
       },
-      beginTurn: (nativeId, text) => this.beginTurn(nativeId, text),
+      beginTurn: (nativeId, text, verified) =>
+        this.beginTurn(nativeId, text, verified),
       onTurnStart: (nativeId) => {
         this.idleConfigs.forget(nativeId);
         this.lastErrorBySession.delete(nativeId);
@@ -1642,11 +1643,13 @@ export class AgyDriver implements AgentDriver {
     );
   }
 
-  private beginTurn(nativeId: string, text: string) {
+  private beginTurn(nativeId: string, text: string, verified: boolean) {
     const tail = this.activeTails.get(nativeId);
     const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
-    journal.begin(tail?.events ?? [], text, tail?.tailer.hasPartialLine);
-    return journal;
+    return journal.begin(tail?.events ?? [], text, {
+      verified,
+      partial: tail?.tailer.hasPartialLine,
+    });
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {

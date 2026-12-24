@@ -853,6 +853,63 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     }
   });
 
+  test("Claude leaves a cancellation unassigned after an unread identical prompt", async () => {
+    const { id, file, driver, transport } = await managedSession();
+    const write = (uuid: string) =>
+      fs.appendFile(
+        file,
+        JSON.stringify({
+          type: "user",
+          uuid,
+          sessionId: id,
+          message: { role: "user", content: "same" },
+        }) + "\n",
+      );
+    try {
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      await write("A");
+      reader.readNewLines = async () => {
+        throw new Error("EACCES");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.equal(driver["runtimes"].get(id)?.journal, undefined);
+      transport.emitResult();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      reader.readNewLines = read;
+      const beforeC = await driver.getEvents(id);
+      assert.ok(beforeC.some((e) => e.type === "user_message" && e.id === "A"));
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.ok(driver["runtimes"].get(id)?.journal);
+      await write("B");
+      await driver.interruptTurn(id);
+      transport.emit({
+        type: "result",
+        is_error: true,
+        subtype: "error_during_execution",
+        terminal_reason: "aborted_streaming",
+        result: "Cancelled",
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await driver.getEvents(id);
+      const before = driver.getTurnJournal(id)?.snapshot();
+      await write("C");
+      await driver.getEvents(id);
+      assert.deepStrictEqual(
+        [before, driver.getTurnJournal(id)?.snapshot()],
+        [[], []],
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
   test("an untracked retry cannot inherit a missing Claude prompt's outcome", async () => {
     const { id, file, driver, transport } = await managedSession();
     try {

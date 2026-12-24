@@ -235,6 +235,57 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     }
   });
 
+  test("Agy leaves a cancellation unassigned after an unread identical prompt", async () => {
+    const { id, file, driver, transport } = await managedSession();
+    const write = (step: number) =>
+      fs.appendFile(
+        file,
+        JSON.stringify({
+          step_index: step,
+          type: "USER_INPUT",
+          content: "same",
+        }) + "\n",
+      );
+    try {
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      await write(1);
+      reader.readNewLines = async () => {
+        throw new Error("EACCES");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.equal(driver["managed"].getTurnJournal(id), undefined);
+      transport.resolvePrompt();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      reader.readNewLines = read;
+      const beforeC = await driver.getEvents(id);
+      assert.ok(
+        beforeC.some((e) => e.type === "user_message" && e.id === "agy-user-1"),
+      );
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.ok(driver["managed"].getTurnJournal(id));
+      await write(2);
+      transport.resolvePrompt("cancelled");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await driver.getEvents(id);
+      const before = driver.getTurnJournal(id)?.snapshot();
+      await write(3);
+      await driver.getEvents(id);
+      assert.deepStrictEqual(
+        [before, driver.getTurnJournal(id)?.snapshot()],
+        [[], []],
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
   test("an untracked retry cannot inherit a missing Agy prompt's outcome", async () => {
     const { id, file, driver, transport } = await managedSession();
     try {

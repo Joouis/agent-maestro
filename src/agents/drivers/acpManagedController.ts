@@ -139,7 +139,11 @@ export interface AcpManagedControllerOptions {
   ) => Promise<{ fileless: boolean }> | { fileless: boolean };
   /** Optional hook called right before a new turn starts on an existing runtime (e.g. clear prior lastError). */
   onTurnStart?: (nativeId: string) => void;
-  beginTurn?: (nativeId: string, text: string) => TurnJournal;
+  beginTurn?: (
+    nativeId: string,
+    text: string,
+    verified: boolean,
+  ) => TurnJournal | undefined;
   /** Optional predicate returning true when a vendor notification should trigger a disk poll. */
   shouldPollOnVendorNotification?: (
     nativeId: string,
@@ -700,7 +704,7 @@ export class AcpManagedSessionController {
       this.runtimes.set(nativeId, runtime);
       this.creatingSessionIds.delete(nativeId);
 
-      runtime.journal = this.opts.beginTurn?.(nativeId, text);
+      runtime.journal = this.opts.beginTurn?.(nativeId, text, true);
       let promptCompletion: Promise<AcpPromptResult>;
       try {
         const started = await runtime.client.startPrompt({
@@ -872,10 +876,7 @@ export class AcpManagedSessionController {
     runtime.turnInFlight = true;
     runtime.interruptRequested = false;
     runtime.status = "running";
-    // Advance the tail's dispatch even if this result cannot be attributed.
-    // Otherwise a delayed failure can match the retry's identical prompt.
-    const journal = this.opts.beginTurn?.(nativeId, input.text);
-    runtime.journal = refreshed ? journal : undefined;
+    runtime.journal = this.opts.beginTurn?.(nativeId, input.text, refreshed);
     this.opts.onTurnStart?.(nativeId);
     void this.opts.onSessionChanged(nativeId);
 

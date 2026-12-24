@@ -976,7 +976,7 @@ suite("Podium turn evidence", () => {
   test("a partial baseline only suppresses the affected dispatch after its opener is accounted for", () => {
     const { journal, events, outcomes } = capture();
     for (const text of ["A", "B"]) {
-      journal.begin(events, text, text === "A");
+      journal.begin(events, text, { verified: true, partial: text === "A" });
       events.push(
         {
           type: "user_message",
@@ -1002,6 +1002,61 @@ suite("Podium turn evidence", () => {
       outcomes.map((o) => o.opener.id),
       ["user-B"],
     );
+  });
+
+  test("only an independently matched reply ends ambiguity after an unverified or partial read", () => {
+    for (const baseline of [
+      { verified: false },
+      { verified: true, partial: true },
+    ]) {
+      const { events, outcomes, journal } = capture();
+      const prompt = (id: string) =>
+        events.push({
+          type: "user_message",
+          id,
+          text: "same",
+          ts,
+          seq: events.length + 1,
+        });
+      journal.begin(events, "same", baseline);
+      journal.finish("failed", "old failure");
+      prompt("unread");
+      journal.reconcile("claude", events, false);
+      for (const id of ["late", "retry"]) {
+        journal.begin(events, "same");
+        prompt(id);
+        journal.finish("interrupted");
+        journal.reconcile("claude", events, false);
+      }
+      assert.deepEqual(outcomes, []);
+
+      journal.begin(events, "same");
+      prompt("verified");
+      journal.message("reply");
+      journal.finish("completed");
+      journal.message("late-chunk");
+      journal.finish("failed");
+      events.push({
+        type: "assistant_text",
+        seq: events.length + 1,
+        ts,
+        id: "reply_x0",
+        phase: "final",
+        text: "answer",
+      });
+      journal.reconcile("claude", events, false);
+      journal.reconcile("claude", events, false);
+      assert.deepEqual(outcomes, []);
+
+      journal.begin(events, "same");
+      prompt("next");
+      journal.finish("interrupted");
+      journal.reconcile("claude", events, false);
+      assert.deepEqual(
+        journal.snapshot().map((o) => o.opener.id),
+        ["next"],
+      );
+    }
   });
 
   test("a late opener cannot absorb a later identical cancellation", () => {
