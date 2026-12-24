@@ -3,11 +3,13 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
+import type { CodexAppServerClient } from "../../agents/drivers/codexAppServerClient";
 import {
   CodexDriver,
   CodexRolloutNormalizer,
   inferSessionStatus,
 } from "../../agents/drivers/codexDriver";
+import { JsonlTailer } from "../../agents/jsonlTailer";
 
 async function writeJsonl(filePath: string, records: unknown[]): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -705,6 +707,845 @@ suite("CodexDriver Test Suite", () => {
         "idle",
       );
       assert.strictEqual(inferSessionStatus("idle", now - 1_000, now), "idle");
+    });
+  });
+
+  suite("Codex Desktop revisions", () => {
+    const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const first = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const second = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+    const file = (revision?: string) => {
+      const day = revision ? "23" : "22";
+      const time = revision === second ? "16" : "15";
+      const suffix = revision ? `_${revision}` : "";
+      return path.join(
+        tmpDir,
+        "sessions",
+        "2026",
+        "12",
+        day,
+        `rollout-2026-12-${day}T${time}-00-00-${id}${suffix}.jsonl`,
+      );
+    };
+    const encode = (records: unknown[]) =>
+      records.map((r) => JSON.stringify(r) + "\n").join("");
+    const meta = (base?: {
+      thread_id: string;
+      end_ordinal_exclusive: number;
+      end_byte_offset: number;
+    }) => ({
+      type: "session_meta",
+      payload: {
+        id,
+        source: "vscode",
+        originator: "Codex Desktop",
+        history_mode: "paginated",
+        history_base: base,
+      },
+    });
+    const message = (text: string) => ({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: {
+          type: "UserMessage",
+          id: text,
+          content: [{ type: "text", text }],
+        },
+      },
+    });
+    const signal = (type: string, turn_id: string) => ({
+      type: "event_msg",
+      payload: { type, turn_id },
+    });
+    const prefix = [
+      meta(),
+      signal("task_started", "old"),
+      message("保留这一轮"),
+      signal("task_complete", "old"),
+    ];
+    const base = {
+      thread_id: id,
+      end_ordinal_exclusive: prefix.length,
+      end_byte_offset: Buffer.byteLength(encode(prefix)),
+    };
+    const changed = [
+      meta(base),
+      signal("task_started", "new"),
+      { type: "turn_context", payload: { model: "new-model" } },
+      message("edited"),
+      signal("task_complete", "new"),
+    ];
+    const makeDriver = (onQueue?: () => Promise<void>) =>
+      new CodexDriver({
+        getCodexHome: () => tmpDir,
+        platform: "darwin",
+        now: () => new Date(2026, 11, 23, 17).getTime(),
+        checkCliAvailable: async () => true,
+        checkExternalWriter: async () => "desktop:123",
+        createAppServerClient: () =>
+          ({
+            connect: async () => {},
+            close() {},
+            request: async (method: string) => {
+              if (method === "thread/turns/list") {
+                return { data: [{ id: "new", status: "completed" }] };
+              }
+              assert.equal(method, "thread/queue/list");
+              await onQueue?.();
+              return { data: [] };
+            },
+          }) as unknown as CodexAppServerClient,
+      });
+    const messages = async (driver: CodexDriver) =>
+      (await driver.getEvents(id)).flatMap((e) =>
+        e.type === "user_message" ? [e.text] : [],
+      );
+    setup(async () => {
+      await writeJsonl(file(), [
+        ...prefix,
+        signal("task_started", "abort"),
+        message("retracted"),
+        signal("turn_aborted", "abort"),
+      ]);
+    });
+
+    test("direct lookup and discovery use the revised transcript and completion", async () => {
+      await writeJsonl(file(first), changed);
+      await fs.utimes(file(), new Date(), new Date(Date.now() + 10000));
+      for (const listFirst of [true, false]) {
+        const driver = makeDriver();
+        try {
+          if (listFirst) {
+            const listed = await driver.listSessions();
+            assert.deepEqual(
+              listed.map((s) => s.nativeId),
+              [id],
+            );
+            assert.equal(listed[0].config?.model, "new-model");
+          }
+          assert.deepStrictEqual(await messages(driver), [
+            "保留这一轮",
+            "edited",
+          ]);
+          assert.equal(typeof (await driver.externalReplyState(id)), "string");
+          assert.equal(
+            (await driver.listSessions())[0].config?.model,
+            "new-model",
+          );
+          assert.equal(await driver.getSession(first), undefined);
+        } finally {
+          driver.dispose();
+        }
+      }
+    });
+
+    test("a cached transcript catches up after a revert without a watcher", async () => {
+      const driver = makeDriver();
+      try {
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "retracted",
+        ]);
+        await writeJsonl(file(first), changed);
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+        assert.equal(driver.requiresReplayOnResume(id), true);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("another revert during the last queue check invalidates the reply", async () => {
+      await writeJsonl(file(first), changed);
+      let checks = 0;
+      const driver = makeDriver(async () => {
+        if (++checks === 2) {
+          await writeJsonl(file(second), [
+            meta(base),
+            signal("task_started", "another"),
+          ]);
+        }
+      });
+      try {
+        await driver.getEvents(id);
+        const offer = await driver.externalReplyState(id);
+        assert.ok(typeof offer === "string");
+        await assert.rejects(
+          driver.sendExternalReply(id, offer, "test", "request"),
+          { code: "session_busy" },
+        );
+        assert.equal(checks, 2);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("a selection with a partial header blocks an offer and invalidates a pending send", async function () {
+      const sqlite = process.getBuiltinModule?.("node:sqlite");
+      if (!sqlite) {
+        return this.skip();
+      }
+      const db = new sqlite.DatabaseSync(path.join(tmpDir, "state_5.sqlite"));
+      try {
+        db.exec(
+          "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+        );
+        const select = db.prepare(
+          "INSERT OR REPLACE INTO threads VALUES (?, ?)",
+        );
+        await writeJsonl(file(first), changed);
+        await fs.writeFile(file(second), '{"type":"session_meta"');
+        for (const during of [1, 2]) {
+          select.run(id, file(first));
+          let checks = 0;
+          const driver = makeDriver(async () => {
+            if (++checks === during) {
+              select.run(id, file(second));
+            }
+          });
+          try {
+            await driver.getEvents(id);
+            const offer = await driver.externalReplyState(id);
+            if (during === 1) {
+              assert.equal(typeof offer, "object");
+            } else {
+              assert.ok(typeof offer === "string");
+              await assert.rejects(
+                driver.sendExternalReply(id, offer, "test", "request"),
+                { code: "session_busy" },
+              );
+            }
+            assert.equal(checks, during);
+            assert.equal((await driver.listSessions()).length, 0);
+          } finally {
+            driver.dispose();
+          }
+        }
+      } finally {
+        db.close();
+      }
+    });
+
+    test("an offline return to the original rollout invalidates an overlapping cursor", async function () {
+      const sqlite = process.getBuiltinModule?.("node:sqlite");
+      if (!sqlite) {
+        return this.skip();
+      }
+      const db = new sqlite.DatabaseSync(path.join(tmpDir, "state_5.sqlite"));
+      const driver = makeDriver();
+      try {
+        db.exec(
+          "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+        );
+        const select = db.prepare(
+          "INSERT OR REPLACE INTO threads VALUES (?, ?)",
+        );
+        select.run(id, file());
+        await driver.getSession(id);
+        assert.equal(driver.requiresReplayOnResume(id), false);
+        await writeJsonl(file(first), changed);
+        select.run(id, file(first));
+        const edited = await driver.getEvents(id);
+        const cursor = edited.at(-1)!.seq;
+        assert.equal(driver.requiresReplayOnResume(id), true);
+
+        // The events route reads the session before subscribing to resets.
+        select.run(id, file());
+        await driver.getSession(id);
+        const original = await driver.getEvents(id, cursor - 1);
+        assert.equal(original[0]?.seq, cursor);
+        assert.equal(original[0]?.turnId, "abort");
+        assert.equal(driver.requiresReplayOnResume(id), true);
+        driver.stopWatching();
+        await driver.getSession(id);
+        assert.equal(driver.requiresReplayOnResume(id), true);
+        const cold = makeDriver();
+        try {
+          assert.deepStrictEqual(await messages(cold), [
+            "保留这一轮",
+            "retracted",
+          ]);
+          assert.equal(cold.requiresReplayOnResume(id), true);
+        } finally {
+          cold.dispose();
+        }
+      } finally {
+        db.close();
+        driver.dispose();
+      }
+    });
+
+    test("Windows index paths select original and revised rollouts on a POSIX host", async function () {
+      const sqlite = process.getBuiltinModule?.("node:sqlite");
+      if (!sqlite) {
+        return this.skip();
+      }
+      const db = new sqlite.DatabaseSync(path.join(tmpDir, "state_5.sqlite"));
+      try {
+        db.exec(
+          "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+        );
+        const select = db.prepare(
+          "INSERT OR REPLACE INTO threads VALUES (?, ?)",
+        );
+        await writeJsonl(file(first), changed);
+        await writeJsonl(file(second), [meta(base), message("other branch")]);
+        for (const [selected, expected] of [
+          [file(), "retracted"],
+          [file(first), "edited"],
+        ]) {
+          select.run(
+            id,
+            path.win32.join(
+              "C:\\Users\\someone\\.codex",
+              path.relative(tmpDir, selected),
+            ),
+          );
+          for (const listFirst of [false, true]) {
+            const driver = makeDriver();
+            try {
+              if (listFirst) {
+                assert.deepStrictEqual(
+                  (await driver.listSessions()).map((s) => s.nativeId),
+                  [id],
+                );
+              }
+              assert.deepStrictEqual(await messages(driver), [
+                "保留这一轮",
+                expected,
+              ]);
+              assert.equal(driver["idToPath"].get(id), selected);
+            } finally {
+              driver.dispose();
+            }
+          }
+        }
+      } finally {
+        db.close();
+      }
+    });
+
+    for (const entry of [
+      "list limit 1",
+      "full list",
+      "direct",
+      "day scan",
+      "cached original",
+      "cached original outside the lookup limit",
+    ] as const) {
+      test(
+        "an earlier-named same-day revision wins without SQLite via " + entry,
+        async () => {
+          const dir = path.dirname(file(first));
+          await fs.mkdir(dir, { recursive: true });
+          await fs.rename(
+            file(),
+            path.join(dir, "rollout-2026-12-23T15-30-00-" + id + ".jsonl"),
+          );
+          const driver = makeDriver();
+          try {
+            if (entry.startsWith("cached original")) {
+              assert.deepStrictEqual(await messages(driver), [
+                "保留这一轮",
+                "retracted",
+              ]);
+            }
+            if (entry === "cached original outside the lookup limit") {
+              for (let i = 0; i < 201; i++) {
+                await writeJsonl(
+                  path.join(
+                    tmpDir,
+                    "sessions",
+                    "2026",
+                    "12",
+                    "24",
+                    "rollout-newer-" + i + ".jsonl",
+                  ),
+                  [{}],
+                );
+              }
+            }
+            await writeJsonl(file(first), changed);
+            if (entry === "day scan") {
+              const models: Array<string | undefined> = [];
+              driver.startWatching(
+                (delta) => {
+                  if (delta.type === "session_upsert") {
+                    models.push(delta.session?.config?.model);
+                  }
+                },
+                () => {},
+              );
+              await driver["scanDayDirForChanges"](dir);
+              assert.deepStrictEqual(models, ["new-model"]);
+            }
+            if (entry === "list limit 1" || entry === "full list") {
+              const rows = await driver.listSessions(
+                entry === "list limit 1" ? 1 : undefined,
+              );
+              assert.deepStrictEqual(
+                rows.map((row) => row.config?.model),
+                ["new-model"],
+              );
+            }
+            assert.deepStrictEqual(await messages(driver), [
+              "保留这一轮",
+              "edited",
+            ]);
+            assert.equal(driver.requiresReplayOnResume(id), true);
+            assert.equal(
+              typeof (await driver.externalReplyState(id)),
+              "string",
+            );
+          } finally {
+            driver.dispose();
+          }
+        },
+      );
+    }
+
+    test("a same-second revision takes priority over its unsuffixed original", async () => {
+      await writeJsonl(file(first), changed);
+      await fs.rename(file(), file(first).replace("_" + first, ""));
+      const driver = makeDriver();
+      try {
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+        assert.equal(
+          (await driver.listSessions(1))[0]?.config?.model,
+          "new-model",
+        );
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("a same-second descendant wins over a higher sorting parent without SQLite", async () => {
+      const parent = file(second).replace("T16-", "T15-");
+      await writeJsonl(parent, [...changed, message("discarded")]);
+      const child = [
+        meta({
+          thread_id: second,
+          end_ordinal_exclusive: prefix.length + changed.length,
+          end_byte_offset: Buffer.byteLength(encode(changed)),
+        }),
+        { type: "turn_context", payload: { model: "child-model" } },
+        message("final edit"),
+      ];
+      const cached = makeDriver();
+      try {
+        assert.deepStrictEqual(await messages(cached), [
+          "保留这一轮",
+          "edited",
+          "discarded",
+        ]);
+        await writeJsonl(file(first), child);
+        assert.deepStrictEqual(await messages(cached), [
+          "保留这一轮",
+          "edited",
+          "final edit",
+        ]);
+      } finally {
+        cached.dispose();
+      }
+      for (const listFirst of [false, true]) {
+        const driver = makeDriver();
+        try {
+          if (listFirst) {
+            assert.equal(
+              (await driver.listSessions(1))[0]?.config?.model,
+              "child-model",
+            );
+          }
+          assert.deepStrictEqual(await messages(driver), [
+            "保留这一轮",
+            "edited",
+            "final edit",
+          ]);
+          assert.equal((await driver.listSessions()).length, 1);
+          assert.equal(driver["idToPath"].get(id), file(first));
+        } finally {
+          driver.dispose();
+        }
+      }
+    });
+
+    test("out-of-order watcher notifications follow a same-second chain only once", async () => {
+      const parent = file(second).replace("T16-", "T15-");
+      const last = file("99999999-9999-9999-9999-999999999999");
+      await writeJsonl(parent, [...changed, message("discarded")]);
+      const middle = [
+        meta({
+          thread_id: second,
+          end_ordinal_exclusive: prefix.length + changed.length,
+          end_byte_offset: Buffer.byteLength(encode(changed)),
+        }),
+        message("middle"),
+      ];
+      const final = [
+        meta({
+          thread_id: first,
+          end_ordinal_exclusive: prefix.length + changed.length + middle.length,
+          end_byte_offset: Buffer.byteLength(encode(middle)),
+        }),
+        message("latest"),
+      ];
+      const driver = makeDriver();
+      let resets = 0;
+      driver.startWatching(
+        () => {},
+        (_, event) => {
+          if (event.kind === "reset") {
+            resets++;
+          }
+        },
+      );
+      try {
+        await driver.getEvents(id);
+        driver.watchSession(id);
+        await writeJsonl(file(first), [...middle, message("discarded too")]);
+        await writeJsonl(last, final);
+        await driver["handleWatchedFileChange"](file(first));
+        await driver["handleWatchedFileChange"](last);
+        await driver["handleWatchedFileChange"](parent);
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+          "middle",
+          "latest",
+        ]);
+        assert.equal(resets, 1);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("a native selection change can follow the last write to a new rollout", async function () {
+      const sqlite = process.getBuiltinModule?.("node:sqlite");
+      if (!sqlite) {
+        return this.skip();
+      }
+      const db = new sqlite.DatabaseSync(path.join(tmpDir, "state_5.sqlite"));
+      const driver = makeDriver();
+      driver.startWatching(
+        () => {},
+        () => {},
+      );
+      try {
+        db.exec(
+          "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+        );
+        db.prepare("INSERT INTO threads VALUES (?,?)").run(id, file(first));
+        await writeJsonl(file(first), changed);
+        await writeJsonl(file(second), [meta(base), message("second")]);
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+        assert.equal((await driver.listSessions()).length, 1);
+        db.prepare("UPDATE threads SET rollout_path = ? WHERE id = ?").run(
+          file(second),
+          id,
+        );
+        await driver["runFallbackPoll"]();
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "second",
+        ]);
+        db.prepare("UPDATE threads SET rollout_path = ? WHERE id = ?").run(
+          file(first),
+          id,
+        );
+        await driver["runFallbackPoll"]();
+        assert.equal(driver["idToPath"].get(id), file(first));
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+      } finally {
+        db.close();
+        driver.dispose();
+      }
+    });
+
+    test("an unavailable or inconsistent predecessor cannot expose discarded turns", async () => {
+      for (const invalid of [
+        { ...base, end_byte_offset: base.end_byte_offset - 1 },
+        { ...base, end_ordinal_exclusive: base.end_ordinal_exclusive + 1 },
+        { ...base, thread_id: second },
+        { ...base, thread_id: first },
+      ]) {
+        await writeJsonl(file(first), [meta(invalid), message("current")]);
+        const driver = makeDriver();
+        try {
+          assert.deepStrictEqual(await messages(driver), ["current"]);
+        } finally {
+          driver.dispose();
+        }
+      }
+    });
+
+    test("the native selection survives bounded discovery and a temporarily missing rollout", async function () {
+      const sqlite = process.getBuiltinModule?.("node:sqlite");
+      if (!sqlite) {
+        return this.skip();
+      }
+      const db = new sqlite.DatabaseSync(path.join(tmpDir, "state_5.sqlite"));
+      const driver = makeDriver();
+      try {
+        db.exec(
+          "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+        );
+        const select = db.prepare(
+          "INSERT OR REPLACE INTO threads VALUES (?, ?)",
+        );
+        select.run(id, file());
+        assert.ok((await messages(driver)).includes("retracted"));
+        select.run(id, file(first));
+        assert.ok(!(await messages(driver)).includes("retracted"));
+        assert.ok(!driver["idToPath"].has(id));
+        await writeJsonl(file(first), changed);
+        for (let i = 0; i < 201; i++) {
+          await writeJsonl(
+            path.join(
+              path.dirname(file(first)),
+              "rollout-2026-12-23T20-00-00-" + i + ".jsonl",
+            ),
+            [{}],
+          );
+        }
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+        await fs.unlink(file(first));
+        await driver.getSession(id);
+        assert.ok(!(await messages(driver)).includes("retracted"));
+      } finally {
+        db.close();
+        driver.dispose();
+      }
+    });
+
+    test("a large revision header and a legacy predecessor preserve the retained messages", async () => {
+      const prior = [
+        meta(),
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "legacy" }],
+          },
+        },
+      ];
+      await writeJsonl(file(), [...prior, message("retracted")]);
+      const head = meta({
+        ...base,
+        end_byte_offset: Buffer.byteLength(encode(prior)),
+        end_ordinal_exclusive: prior.length,
+      });
+      const payload = {
+        ...head.payload,
+        base_instructions: "",
+        cwd: "/中文/目录",
+      };
+      const line = JSON.stringify({ ...head, payload });
+      // Split the first Chinese character across two 32 KiB reads.
+      const beforeCwd = Buffer.byteLength(line.slice(0, line.indexOf("中")));
+      payload.base_instructions = "a".repeat(9 * 32 * 1024 - 1 - beforeCwd);
+      await writeJsonl(file(first), [
+        { ...head, payload },
+        ...changed.slice(1),
+      ]);
+      const driver = makeDriver();
+      try {
+        assert.equal((await driver.listSessions())[0].cwd, payload.cwd);
+        assert.deepStrictEqual(await messages(driver), ["legacy", "edited"]);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("restoring a missing predecessor repairs the open transcript once", async () => {
+      await fs.unlink(file());
+      await writeJsonl(file(first), changed);
+      const driver = makeDriver();
+      let resets = 0;
+      driver.startWatching(
+        () => {},
+        (_, event) => {
+          if (event.kind === "reset") {
+            resets++;
+          }
+        },
+      );
+      try {
+        driver.watchSession(id);
+        assert.deepStrictEqual(await messages(driver), ["edited"]);
+        await writeJsonl(file(), [...prefix, message("retracted")]);
+        await driver["handleWatchedFileChange"](file());
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+        assert.equal(resets, 1);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("a revision truncated halfway through its header waits for the complete line", async () => {
+      const content = encode(changed);
+      await fs.mkdir(path.dirname(file(first)), { recursive: true });
+      await fs.writeFile(file(first), content);
+      const driver = makeDriver();
+      try {
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+        await fs.writeFile(file(first), content.slice(0, 32));
+        assert.deepStrictEqual(await messages(driver), []);
+        await fs.appendFile(file(first), content.slice(32));
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("a suffix read failure leaves recovery scheduled until the replacement is installed", async () => {
+      await fs.unlink(file());
+      await writeJsonl(file(first), changed);
+      const driver = makeDriver();
+      const read = JsonlTailer.prototype.readNewLines;
+      try {
+        assert.deepStrictEqual(await messages(driver), ["edited"]);
+        const active = driver["activeTails"].get(id)!;
+        await writeJsonl(file(), [...prefix, message("retracted")]);
+        active.historyRetry!.at = 0;
+        let failed = false;
+        JsonlTailer.prototype.readNewLines = async function () {
+          if (!failed && this.filePath === file(first) && this.offset === 0) {
+            failed = true;
+            throw new Error("temporary read failure");
+          }
+          return read.call(this);
+        };
+        assert.deepStrictEqual(await messages(driver), ["edited"]);
+        assert.ok(failed);
+        assert.ok(active.historyRetry && active.historyRetry.at > 0);
+        active.historyRetry.at = 0;
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+        assert.equal(active.historyRetry, undefined);
+      } finally {
+        JsonlTailer.prototype.readNewLines = read;
+        driver.dispose();
+      }
+    });
+
+    test("a live change resets once and keeps following the new file", async () => {
+      const driver = makeDriver();
+      const seen: string[] = [];
+      driver.startWatching(
+        () => {},
+        (_, item) => {
+          if (item.kind === "reset") {
+            seen.push("reset");
+          }
+          if (item.kind === "event" && item.event.type === "user_message") {
+            seen.push(item.event.text);
+          }
+        },
+      );
+      try {
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "retracted",
+        ]);
+        driver.watchSession(id);
+        await writeJsonl(file(first), changed);
+        await driver["runFallbackPoll"]();
+        assert.deepStrictEqual(seen, ["reset", "保留这一轮", "edited"]);
+        await fs.appendFile(file(), encode([message("stale")]));
+        await driver["handleWatchedFileChange"](file());
+        await fs.appendFile(file(first), encode([message("follow-up")]));
+        await driver["handleWatchedFileChange"](file(first));
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+          "follow-up",
+        ]);
+        assert.deepStrictEqual(seen, [
+          "reset",
+          "保留这一轮",
+          "edited",
+          "follow-up",
+        ]);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("history links take precedence over reversed parent timestamps", async () => {
+      await writeJsonl(file(first), [...changed, message("discard")]);
+      await fs.rename(
+        file(),
+        path.join(
+          path.dirname(file(first)),
+          "rollout-2026-12-23T15-30-00-" + id + ".jsonl",
+        ),
+      );
+      await writeJsonl(file(second), [
+        meta({
+          thread_id: first,
+          end_ordinal_exclusive: prefix.length + changed.length,
+          end_byte_offset: Buffer.byteLength(encode(changed)),
+        }),
+        message("last"),
+      ]);
+      const driver = makeDriver();
+      try {
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+          "last",
+        ]);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("repeated reverts use cumulative ordinals and file-local byte offsets", async () => {
+      await writeJsonl(file(first), [...changed, message("also retracted")]);
+      const next = meta({
+        thread_id: first,
+        end_ordinal_exclusive: prefix.length + changed.length,
+        end_byte_offset: Buffer.byteLength(encode(changed)),
+      });
+      await writeJsonl(file(second), [next, message("second edit")]);
+      const driver = makeDriver();
+      try {
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+          "second edit",
+        ]);
+        assert.equal((await driver.listSessions()).length, 1);
+      } finally {
+        driver.dispose();
+      }
     });
   });
 

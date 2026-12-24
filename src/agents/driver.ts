@@ -33,6 +33,8 @@ export interface AgentDriver {
   listSessions(limit?: number): Promise<UnifiedSession[]>;
   getSession(nativeId: string): Promise<UnifiedSession | undefined>;
   getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;
+  /** A numeric cursor can overlap events replaced while the client was offline. */
+  requiresReplayOnResume?(nativeId: string): boolean;
   getPendingInteractions?(nativeId: string): PendingInteraction[];
   /** Returns true while the driver holds any pending interactions that require watchers to stay active. */
   hasPendingInteractions?(): boolean;
