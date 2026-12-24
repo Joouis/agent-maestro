@@ -360,6 +360,11 @@ describe("Composer", () => {
     await screen.findByText(/Delivery uncertain/);
     rerenderWith({ ...session, controlMode: "discovered" });
     expect(screen.getByRole("alert").textContent).toMatch(/may duplicate/);
+    expect(screen.getByRole("button", { name: "Send again" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+    expect(screen.queryByText("Use current session")).toBeNull();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(send).toHaveBeenCalledOnce();
   });
