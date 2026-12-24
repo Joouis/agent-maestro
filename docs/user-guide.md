@@ -104,9 +104,11 @@ These paths have different contracts: Gemini has no hosted-search integration he
 
 ## Models and Context Windows
 
-- **Claude Code:** Setup writes the selected model's compaction window and defaults the compaction threshold to 85% unless you already set one. For the supported 1M tier, it adds the client-side `[1m]` marker.
-- **Codex:** Setup writes `model_context_window` from the selected model's advertised `maxInputTokens`.
-- **Grok Build:** Setup writes `context_window` from the selected model's advertised `maxInputTokens`. Grok Build keeps its own client web search; the command does not point that tool at the proxy.
+Client configurators leave context-window and auto-compaction thresholds to each client's built-in defaults.
+
+- **Claude Code:** For the supported 1M tier, setup still adds the client-side `[1m]` marker to `ANTHROPIC_MODEL`. Rerunning setup removes `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (regardless of who set it) and clears `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` when set to the legacy `"85"` default while preserving other custom percentages; cleanup applies only to the selected user or project settings file. Set custom `CLAUDE_CODE_AUTO_COMPACT_WINDOW` values in `.claude/settings.local.json` or your shell environment if you want them to survive reruns.
+- **Codex:** Rerunning setup removes any top-level `model_context_window` in `~/.codex/config.toml` (nested profile values are left intact). To keep a custom window across reruns, set `model_context_window` in a Codex profile or pass `-c model_context_window=...`.
+- **Grok Build:** Rerunning setup removes `context_window` from `[model."agent-maestro"]` (other custom models are left intact). Grok Build keeps its own client web search; the command does not point that tool at the proxy.
 
 AM prefers Copilot-provided usage metadata when available and estimates token counts otherwise. A local estimate can differ from provider usage; see [context-window handling](claude-code-context-window.md) for the exact configuration and limits.
 

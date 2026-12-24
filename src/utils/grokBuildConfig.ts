@@ -38,7 +38,6 @@ export interface GrokBuildModelEntry {
   base_url: string;
   name: string;
   api_key: string;
-  context_window?: number;
   [key: string]: unknown;
 }
 
@@ -61,11 +60,9 @@ export function buildGrokBuildConfig(options: {
   existingConfig: GrokBuildConfig;
   modelId: string;
   baseUrl: string;
-  contextWindow?: number;
   configuredApiKey?: string | null;
 }): GrokBuildConfig {
-  const { existingConfig, modelId, baseUrl, contextWindow, configuredApiKey } =
-    options;
+  const { existingConfig, modelId, baseUrl, configuredApiKey } = options;
   const existingModel = existingConfig.model?.[GROK_BUILD_MODEL_KEY] ?? {};
   const existingApiKey =
     typeof existingModel.api_key === "string"
@@ -86,14 +83,10 @@ export function buildGrokBuildConfig(options: {
 
   // The flag describes the previous endpoint. The proxy does not serve it.
   delete modelEntry.supports_backend_search;
+  // Leave context sizing to Grok Build's built-in defaults.
+  delete modelEntry.context_window;
   if (!isGrokBuildApiBackend(modelEntry.api_backend)) {
     delete modelEntry.api_backend;
-  }
-
-  if (contextWindow !== undefined && contextWindow > 0) {
-    modelEntry.context_window = contextWindow;
-  } else {
-    delete modelEntry.context_window;
   }
 
   return {
