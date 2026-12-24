@@ -99,7 +99,7 @@ Reading a conversation leaves the original client in control. If you started a s
 | Copilot CLI or Desktop        | Reply after the [connector](#copilot-external-replies) reports an idle session.                             |
 | Antigravity CLI               | Watch the session. Handle approvals in the original client.                                                 |
 
-When a Codex request fails, Podium shows the error in the conversation. You can send a new message once Codex is idle and its queue is empty.
+If you edit and resend a message in Codex Desktop, Podium follows the revised conversation in the same chat. When a Codex request fails, Podium shows the error in the conversation. You can send a new message once Codex is idle and its queue is empty.
 
 Look for **Work with** and the agent name before sending. Podium checks for a missing reply receipt when you reconnect. A queued reply is waiting for the original client. Sending again could duplicate it. [Session controls](docs/podium/drivers.md#capability-matrix) · [Starting and forking chats](docs/user-guide.md#start-or-fork-a-chat)
 

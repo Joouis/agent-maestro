@@ -1070,6 +1070,7 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     "cold reset",
     "buffered reset",
     "overlapping reset",
+    "offline revision",
     "normal resume",
   ]) {
     test(`SSE history window on ${mode} keeps live updates`, async () => {
@@ -1081,6 +1082,9 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
         text: "hello",
       }));
       const { hub, emitEvent } = createTestHub(events);
+      if (mode === "offline revision") {
+        hub.getDriver("codex")!.requiresReplayOnResume = (id) => id === "demo";
+      }
       const buffered =
         mode === "buffered reset" || mode === "overlapping reset";
       if (buffered) {
@@ -1114,7 +1118,9 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
           signal: ctrl.signal,
           headers: {
             "Last-Event-ID":
-              mode === "normal resume" || mode === "overlapping reset"
+              mode === "normal resume" ||
+              mode === "overlapping reset" ||
+              mode === "offline revision"
                 ? "1"
                 : "100",
           },
@@ -1169,6 +1175,129 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       }
     });
   }
+
+  test("a live Codex revision replays the requested window without flooding the SSE queue", async () => {
+    const prompt = (seq: number, text: string): UnifiedEvent => ({
+      type: "user_message",
+      ts: new Date().toISOString(),
+      seq,
+      id: "msg" + seq,
+      text,
+    });
+    const events = [prompt(1, "stopped")];
+    const { hub, emitEvent } = createTestHub(events);
+    const { app } = createServer(webDir, hub);
+    const ctrl = new AbortController();
+    const res = await localRequest(
+      app,
+      "/api/v1/sessions/codex:demo/events?stream=1&turnLimit=2",
+      { signal: ctrl.signal },
+    );
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let frames = "";
+    const readThrough = async (needle: string) => {
+      while (!frames.includes(needle)) {
+        const part = await reader.read();
+        assert.ok(!part.done);
+        frames += decoder.decode(part.value, { stream: true });
+      }
+    };
+    try {
+      await readThrough("replay_complete");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      frames = "";
+      hub.getDriver("codex")!.requiresReplayOnResume = () => true;
+      events.splice(
+        0,
+        events.length,
+        prompt(1, "x".repeat(4 * 1024 * 1024)),
+        prompt(2, "kept"),
+        prompt(3, "edited"),
+      );
+      emitEvent({ kind: "reset" });
+      for (const event of events) {
+        emitEvent({ kind: "event", event });
+      }
+      await readThrough("edited");
+      emitEvent({ kind: "event", event: prompt(4, "live append") });
+      await readThrough("live append");
+      assert.match(frames, /event: reset/);
+      assert.deepStrictEqual(
+        Array.from(frames.matchAll(/^id: (\d+)$/gm), (m) => Number(m[1])),
+        [2, 3, 4],
+      );
+      frames = "";
+      // A second reset arrives during the first snapshot. Only the final
+      // generation should remain, including the append before its fetch.
+      hub.getDriver("codex")!.requiresReplayOnResume = () => false;
+      emitEvent({ kind: "reset" });
+      for (const event of events) {
+        emitEvent({ kind: "event", event });
+      }
+      events.splice(1, 2, prompt(2, "restored"));
+      emitEvent({ kind: "reset" });
+      for (const event of events) {
+        emitEvent({ kind: "event", event });
+      }
+      events.push(prompt(3, "immediate append"));
+      emitEvent({ kind: "event", event: events[2] });
+      while (
+        frames.split("event: reset").length < 3 ||
+        !frames.split("event: reset").at(-1)?.includes("immediate append")
+      ) {
+        const part = await reader.read();
+        assert.ok(!part.done);
+        frames += decoder.decode(part.value, { stream: true });
+      }
+      emitEvent({ kind: "event", event: prompt(4, "final marker") });
+      await readThrough("final marker");
+      const latest = frames.split("event: reset").at(-1)!;
+      assert.match(latest, /restored/);
+      assert.doesNotMatch(latest, /edited/);
+      assert.equal(latest.match(/immediate append/g)?.length, 1);
+
+      // Supersede a snapshot mid-read, then delay the replacement burst as
+      // the tailer does when it needs to load a sidecar before publishing.
+      frames = "";
+      events[2] = prompt(3, "obsolete snapshot");
+      const readEvents = hub.getEvents.bind(hub);
+      let superseded = false;
+      hub.getEvents = async (...args) => {
+        const snapshot = await readEvents(...args);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (!superseded) {
+          superseded = true;
+          events[2] = prompt(3, "replacement snapshot");
+          emitEvent({ kind: "reset" });
+          return snapshot;
+        }
+        hub.getEvents = readEvents;
+        for (const event of events) {
+          emitEvent({ kind: "event", event });
+        }
+        const append = prompt(4, "during fetch");
+        events.push(append);
+        emitEvent({ kind: "event", event: append });
+        return snapshot;
+      };
+      emitEvent({ kind: "reset" });
+      await readThrough("during fetch");
+      emitEvent({ kind: "event", event: prompt(5, "end marker") });
+      await readThrough("end marker");
+      assert.equal(frames.match(/event: reset/g)?.length, 2);
+      assert.doesNotMatch(frames, /obsolete snapshot/);
+      assert.match(frames, /replacement snapshot/);
+      assert.deepStrictEqual(
+        Array.from(frames.matchAll(/^id: (\d+)$/gm), (m) => Number(m[1])),
+        [2, 3, 4, 5],
+      );
+    } finally {
+      ctrl.abort();
+      await reader.cancel().catch(() => {});
+      hub.dispose();
+    }
+  });
 
   test("SSE session stream skips compression and streams initial + live events", async () => {
     const { hub, emitEvent } = createTestHub();
