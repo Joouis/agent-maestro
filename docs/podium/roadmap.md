@@ -20,6 +20,7 @@
 
 ### Conversations
 
+- [ ] **[Send screenshots from the composer](../records/2026-12-23-podium-image-attachments-design.md) (P0).** Pick and preview images on a phone, then send them with or without text in New Chat or an idle managed session on the host serving Podium. Preserve drafts through mobile Back and upload failures. Prevent duplicate turns on retry.
 - [ ] **Quote a reply (P3).** Let the user select part of an assistant reply and choose **Quote**. Prefix each selected line with the Markdown quote marker `>` and a space. Insert the quote into the editable draft, preserve existing text and leave a blank line before the response. Send the combined text only when the user submits it.
 - [ ] **Search conversations (P3).** Search message bodies across sessions, show how much history was searched and jump to the matching message.
 - [ ] **Hand off a turn (P3).** Let another agent continue from a completed turn. Prepare an editable New Chat draft showing the destination, included context and omissions. Preserve the source conversation.
