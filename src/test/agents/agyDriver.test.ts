@@ -639,6 +639,36 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       assert.strictEqual(first.id, "antigravity:" + id);
     });
 
+    test("uses compact activity for snapshot ordering while retaining full replies", async () => {
+      const older = await seedAgySession(tmpDir, "older", {
+        transcript: [prompt],
+      });
+      await fs.writeFile(full, history("Complete"));
+      await fs.writeFile(compact, history("Short"));
+      await fs.utimes(compact, 90, 90);
+      await fs.utimes(full, 100, 100);
+      await fs.utimes(older, 200, 200);
+      assert.strictEqual(
+        (await driver.getSession(id))?.updatedAt,
+        new Date(100_000).toISOString(),
+      );
+
+      await fs.appendFile(
+        compact,
+        jsonl({ ...prompt, step_index: 2, content: "Next" }),
+      );
+      await fs.utimes(compact, 300, 300);
+      const sessions = await driver.listSessions(2);
+      assert.deepStrictEqual(
+        sessions.map((s) => s.id),
+        ["antigravity:" + id, "antigravity:older"],
+      );
+      const latest = new Date(300_000).toISOString();
+      assert.strictEqual(sessions[0].updatedAt, latest);
+      assert.strictEqual((await driver.getSession(id))?.updatedAt, latest);
+      assert.strictEqual((await replies())[0], "Complete");
+    });
+
     test("preserves the full log creation time when a header arrives before the first prompt", async () => {
       const createdAt = "2026-12-01T01:00:00.000Z";
       await fs.writeFile(

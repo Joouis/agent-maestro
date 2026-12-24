@@ -3032,6 +3032,23 @@ export class AgyDriver implements AgentDriver {
     );
   }
 
+  private async latestTranscriptMtimeMs(
+    nativeId: string,
+  ): Promise<number | undefined> {
+    // The compact log can advance first, even while full supplies the text.
+    const [full, compact] = await Promise.all([
+      this.inspectTranscript(nativeId, "full"),
+      this.inspectTranscript(nativeId, "compact"),
+    ]);
+    if (!full?.stat.size && !compact?.stat.size) {
+      return undefined;
+    }
+    return Math.max(
+      full?.stat.size ? full.stat.mtimeMs : 0,
+      compact?.stat.size ? compact.stat.mtimeMs : 0,
+    );
+  }
+
   private async discoverBrainSessions(
     throwOnError = false,
   ): Promise<Array<{ nativeId: string; mtimeMs: number }>> {
@@ -3064,19 +3081,9 @@ export class AgyDriver implements AgentDriver {
       if (knownMainIds && !knownMainIds.has(entry.name)) {
         continue;
       }
-      // The compact log may be the only one advancing while full catches up.
-      const [full, compact] = await Promise.all([
-        this.inspectTranscript(entry.name, "full"),
-        this.inspectTranscript(entry.name, "compact"),
-      ]);
-      if (full?.stat.size || compact?.stat.size) {
-        found.push({
-          nativeId: entry.name,
-          mtimeMs: Math.max(
-            full?.stat.size ? full.stat.mtimeMs : 0,
-            compact?.stat.size ? compact.stat.mtimeMs : 0,
-          ),
-        });
+      const transcriptMtimeMs = await this.latestTranscriptMtimeMs(entry.name);
+      if (transcriptMtimeMs !== undefined) {
+        found.push({ nativeId: entry.name, mtimeMs: transcriptMtimeMs });
       } else if (await this.hasForkMarkerWithDb(entry.name)) {
         // Only marked Podium forks qualify before the first transcript arrives.
         let mtimeMs = Date.now();
@@ -3750,8 +3757,10 @@ export class AgyDriver implements AgentDriver {
       !crossOs &&
       cliAvailable &&
       (homeFlags.supported || Boolean(this.createTransportFn));
+    const transcriptMtimeMs =
+      tail && (await this.latestTranscriptMtimeMs(nativeId));
     const hasPersistedHistory =
-      (tail !== undefined && (await this.hasDiskTranscript(nativeId))) ||
+      transcriptMtimeMs !== undefined ||
       (await this.hasNonEmptyConversationDb(nativeId));
     const canFork = canForkBase && hasPersistedHistory;
 
@@ -3831,7 +3840,7 @@ export class AgyDriver implements AgentDriver {
       ? Date.parse(forkMarker.createdAt)
       : NaN;
     const latestMs = Math.max(
-      tail?.lastMtimeMs ?? 0,
+      transcriptMtimeMs ?? tail?.lastMtimeMs ?? 0,
       histMeta?.timestampMs ?? 0,
       Number.isNaN(acpUpdatedMs) ? 0 : acpUpdatedMs,
       Number.isNaN(forkCreatedMs) ? 0 : forkCreatedMs,
