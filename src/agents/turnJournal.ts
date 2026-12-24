@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type {
   AgentId,
+  SessionStreamEvent,
   TurnAnchor,
   TurnCompletion,
   TurnOutcome,
@@ -48,6 +49,42 @@ type Dispatch =
 
 export function anchor({ id, seq }: TurnAnchor): TurnAnchor {
   return { id, seq };
+}
+
+type SessionListener = (nativeId: string, event: SessionStreamEvent) => void;
+
+// A managed journal can outlive the watcher that first opened the session.
+export function createJournalFactory(
+  listener: () => SessionListener | undefined,
+): (nativeId: string) => TurnJournal {
+  return (nativeId) =>
+    new TurnJournal((outcome) =>
+      listener()?.(nativeId, { kind: "turn_outcome", outcome }),
+    );
+}
+
+interface DispatchTail {
+  events: UnifiedEvent[];
+  tailer: { readonly hasPartialLine: boolean };
+}
+
+export function createTurnStarter(
+  tails: ReadonlyMap<string, DispatchTail>,
+  lookup: (nativeId: string) => TurnJournal | undefined,
+  create: (nativeId: string) => TurnJournal,
+): (
+  nativeId: string,
+  text: string,
+  verified: boolean,
+) => TurnJournal | undefined {
+  return (nativeId, text, verified) => {
+    const tail = tails.get(nativeId);
+    const journal = lookup(nativeId) ?? create(nativeId);
+    return journal.begin(tail?.events ?? [], text, {
+      verified,
+      partial: tail?.tailer.hasPartialLine,
+    });
+  };
 }
 
 /** Tied to one retained tail. Supplemental outcomes never take a JSONL cursor. */

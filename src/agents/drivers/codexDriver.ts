@@ -14,7 +14,7 @@ import {
 import type { AgentDriver, ExternalReplyState, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
-import { TurnJournal } from "../turnJournal";
+import { type TurnJournal, createJournalFactory } from "../turnJournal";
 import {
   type AgentCapabilities,
   AgentControlError,
@@ -3148,11 +3148,8 @@ export class CodexDriver implements AgentDriver {
   getTurnJournal(nativeId: string): TurnJournal | undefined {
     return this.activeTails.get(nativeId)?.journal;
   }
-  private newJournal(nativeId: string): TurnJournal {
-    return new TurnJournal((outcome) =>
-      this.onEventCb?.(nativeId, { kind: "turn_outcome", outcome }),
-    );
-  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
     const active = await this.ensureActiveTail(nativeId);

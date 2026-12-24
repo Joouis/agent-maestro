@@ -16,7 +16,12 @@ import type { CopilotConnector } from "../copilotConnector";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
-import { TurnJournal, turnCompletion } from "../turnJournal";
+import {
+  type TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+  turnCompletion,
+} from "../turnJournal";
 import {
   type AgentCapabilities,
   AgentControlError,
@@ -1559,8 +1564,11 @@ export class CopilotDriver implements AgentDriver {
       onConfigUpdate: (nativeId, update) => {
         this.applyCopilotConfigUpdate(nativeId, update, true);
       },
-      beginTurn: (nativeId, text, verified) =>
-        this.beginTurn(nativeId, text, verified),
+      beginTurn: createTurnStarter(
+        this.activeTails,
+        (nativeId) => this.getTurnJournal(nativeId),
+        this.newJournal,
+      ),
       onTurnStart: (nativeId) => {
         this.lastErrorBySession.delete(nativeId);
       },
@@ -1734,25 +1742,13 @@ export class CopilotDriver implements AgentDriver {
       this.managed.getTurnJournal(nativeId)
     );
   }
-  private newJournal(nativeId: string): TurnJournal {
-    return new TurnJournal((outcome) =>
-      this.onEventCb?.(nativeId, { kind: "turn_outcome", outcome }),
-    );
-  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
 
   private attachJournal(nativeId: string): TurnJournal {
     return this.managed.attachTurnJournal(nativeId, () =>
       this.newJournal(nativeId),
     );
-  }
-
-  private beginTurn(nativeId: string, text: string, verified: boolean) {
-    const tail = this.activeTails.get(nativeId);
-    const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
-    return journal.begin(tail?.events ?? [], text, {
-      verified,
-      partial: tail?.tailer.hasPartialLine,
-    });
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {

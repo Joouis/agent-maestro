@@ -10,7 +10,11 @@ import { logger } from "../../utils/logger";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
-import { TurnJournal } from "../turnJournal";
+import {
+  TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+} from "../turnJournal";
 import {
   type AgentCapabilities,
   AgentControlError,
@@ -2746,11 +2750,8 @@ export class ClaudeDriver implements AgentDriver {
       this.runtimes.get(nativeId)?.journal
     );
   }
-  private newJournal(nativeId: string): TurnJournal {
-    return new TurnJournal((outcome) =>
-      this.onEventCb?.(nativeId, { kind: "turn_outcome", outcome }),
-    );
-  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
 
   private attachJournal(nativeId: string): TurnJournal {
     return TurnJournal.attach(this.runtimes.get(nativeId), () =>
@@ -2758,14 +2759,11 @@ export class ClaudeDriver implements AgentDriver {
     );
   }
 
-  private beginTurn(nativeId: string, text: string, verified: boolean) {
-    const tail = this.activeTails.get(nativeId);
-    const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
-    return journal.begin(tail?.events ?? [], text, {
-      verified,
-      partial: tail?.tailer.hasPartialLine,
-    });
-  }
+  private readonly beginTurn = createTurnStarter(
+    this.activeTails,
+    (nativeId) => this.getTurnJournal(nativeId),
+    this.newJournal,
+  );
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
     const existed = this.activeTails.has(nativeId);

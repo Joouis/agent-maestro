@@ -4,8 +4,16 @@ import { normalizeAgyTranscriptLine } from "../../agents/drivers/agyDriver";
 import { ClaudeTranscriptNormalizer } from "../../agents/drivers/claudeDriver";
 import { CodexRolloutNormalizer } from "../../agents/drivers/codexDriver";
 import { normalizeCopilotEventLine } from "../../agents/drivers/copilotDriver";
-import { TurnJournal } from "../../agents/turnJournal";
-import type { TurnOutcome, UnifiedEvent } from "../../agents/types";
+import {
+  TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+} from "../../agents/turnJournal";
+import type {
+  SessionStreamEvent,
+  TurnOutcome,
+  UnifiedEvent,
+} from "../../agents/types";
 import {
   TurnOutcomeSchema,
   UnifiedEventSchema,
@@ -21,6 +29,52 @@ function capture() {
 }
 
 suite("Podium turn evidence", () => {
+  test("a retained journal publishes to the current watcher for its session", () => {
+    const received: [string, SessionStreamEvent][] = [];
+    let listener:
+      ((id: string, event: SessionStreamEvent) => void) | undefined = () =>
+      assert.fail("retired watcher received an outcome");
+    const create = createJournalFactory(() => listener);
+    const journal = create("one");
+    listener = undefined;
+    journal.interrupt({ seq: 1, id: "offline" });
+    listener = (id, event) => received.push([id, event]);
+    journal.interrupt({ seq: 2, id: "online" });
+    assert.deepEqual(received, [
+      ["one", { kind: "turn_outcome", outcome: journal.snapshot()[1] }],
+    ]);
+  });
+
+  test("dispatch reads the current tail and falls back to a new journal only when needed", () => {
+    const { journal, events } = capture();
+    const tailer = { hasPartialLine: true };
+    const tails = new Map([["one", { events, tailer }]]);
+    const begin = createTurnStarter(
+      tails,
+      (id) => (id === "one" ? journal : undefined),
+      createJournalFactory(() => undefined),
+    );
+    const fresh = begin("two", "new", true);
+    assert.ok(fresh && fresh !== journal);
+    for (const text of ["partial", "next"]) {
+      assert.equal(begin("one", text, true), journal);
+      events.push({
+        type: "user_message",
+        seq: events.length + 1,
+        ts,
+        id: text,
+        text,
+      });
+      journal.finish("interrupted");
+      journal.reconcile("claude", events, false);
+      tailer.hasPartialLine = false;
+    }
+    assert.deepEqual(
+      journal.snapshot().map((o) => o.opener.id),
+      ["next"],
+    );
+  });
+
   test("first attachment keeps a new session's pending dispatch, a rebuild retires it", () => {
     const { journal, events } = capture();
     const runtime = { journal };
