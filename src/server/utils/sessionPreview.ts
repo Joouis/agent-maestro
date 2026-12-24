@@ -76,7 +76,7 @@ export async function readSessionPreview(
   cwd: string,
   request: SessionPreviewRequest,
   workspaces: readonly { path: string }[],
-  setting?: { allowOutside: boolean; host: string },
+  access?: { allowOutside: boolean; directLocal?: boolean; host: string },
 ): Promise<SessionPreview> {
   checkPath(request.path);
   if (request.relativeTo) {
@@ -99,14 +99,8 @@ export async function readSessionPreview(
     target = path.resolve(dir, target);
   }
   checkPreviewType(target);
-  if (setting?.allowOutside === true) {
-    const parent = await resolveLocalRealpath(path.dirname(target)).catch(
-      () => undefined,
-    );
-    if (!parent) {
-      throw denied();
-    }
-    return previewFile(parent, path.join(parent, path.basename(target)));
+  if (access?.allowOutside === true) {
+    return previewFromParent(target);
   }
   for (const workspace of workspaces) {
     if (!isValidAbsoluteLocalSyntax(workspace.path)) {
@@ -127,11 +121,25 @@ export async function readSessionPreview(
     const file = mapDescendantToCanonicalRoot(workspace.path, root, target);
     return previewFile(root, file);
   }
+  // Keep workspace link checks for matching paths. Only unmatched paths get the local exception.
+  if (access?.directLocal === true) {
+    return previewFromParent(target);
+  }
   throw new EndpointOperationError(
     403,
     "preview_outside_workspace",
-    `Previews outside the workspace are disabled on ${setting?.host ?? "the session computer"}. Enable agent-maestro.allowOutsideWorkspaceAccess in VS Code on that computer, then refresh the preview.`,
+    `Previews outside the workspace are disabled on ${access?.host ?? "the session computer"}. Enable agent-maestro.allowOutsideWorkspaceAccess in VS Code on that computer, then refresh the preview.`,
   );
+}
+
+async function previewFromParent(target: string): Promise<SessionPreview> {
+  const parent = await resolveLocalRealpath(path.dirname(target)).catch(
+    () => undefined,
+  );
+  if (!parent) {
+    throw denied();
+  }
+  return previewFile(parent, path.join(parent, path.basename(target)));
 }
 
 function checkPreviewType(file: string) {

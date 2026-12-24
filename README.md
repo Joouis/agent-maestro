@@ -62,6 +62,8 @@ Expand an agent in **Environment Doctor** to see its session directory and avail
 
 Approval choices depend on the agent. **Allow once** applies to one request. Review the scope shown for **Allow for session** or **Allow and remember** before choosing it. **Decline** denies just the request. **Stop turn** ends the current turn.
 
+When you open Podium directly on the session computer via localhost, you can [preview supported files](docs/podium/experience.md#local-file-previews) outside open folders without changing any settings. Remote connections and paired sessions still follow the workspace limits on the session computer.
+
 ### From desk to phone
 
 You start a Claude Code chat in Podium to fix a login redirect loop. By the time you step away, Claude has a patch ready and needs permission to test it.
