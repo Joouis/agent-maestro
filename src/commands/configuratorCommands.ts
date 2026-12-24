@@ -30,6 +30,91 @@ import { createCommandHandler } from "./commandHandler";
 
 const LOOPBACK_HOST = "127.0.0.1";
 
+export function buildClaudeCodeSettings(options: {
+  current: Record<string, unknown>;
+  proxyPort: number;
+  defaultModelValue: string;
+  autoModeModelId?: string;
+}): Record<string, unknown> {
+  const { current, proxyPort, defaultModelValue, autoModeModelId } = options;
+  const existingEnv =
+    current.env &&
+    typeof current.env === "object" &&
+    !Array.isArray(current.env)
+      ? { ...(current.env as Record<string, unknown>) }
+      : {};
+  const currentToken =
+    typeof existingEnv.ANTHROPIC_AUTH_TOKEN === "string"
+      ? existingEnv.ANTHROPIC_AUTH_TOKEN
+      : undefined;
+  const authToken = currentToken ? currentToken : "Powered by Agent Maestro";
+
+  delete existingEnv.ANTHROPIC_SMALL_FAST_MODEL;
+  delete existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL;
+
+  return {
+    ...current,
+    env: {
+      ...existingEnv,
+      ANTHROPIC_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/anthropic`,
+      ANTHROPIC_AUTH_TOKEN: authToken,
+      ANTHROPIC_MODEL: defaultModelValue,
+      ...(autoModeModelId
+        ? {
+            CLAUDE_CODE_AUTO_MODE_MODEL: autoModeModelId,
+          }
+        : {}),
+      // The proxy cannot forward the server-side classifier's safeguards field, so keep auto mode classifier requests on the client.
+      CLAUDE_CODE_AUTO_MODE_SERVER: "0",
+      // Equivalent of setting `DISABLE_AUTOUPDATER`, `DISABLE_BUG_COMMAND`, `DISABLE_ERROR_REPORTING`, and `DISABLE_TELEMETRY` to true
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      // Disable the x-anthropic-billing-header (CCH) which can break prompt caching on non-Anthropic LLM gateways
+      CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
+    },
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export function buildCodexConfig(options: {
+  existingConfig: Record<string, unknown>;
+  modelId: string;
+  proxyPort: number;
+}): Record<string, unknown> {
+  const { existingConfig, modelId, proxyPort } = options;
+
+  const existingFeatures = asRecord(existingConfig.features);
+  const existingProviders = asRecord(existingConfig.model_providers);
+  const existingAgentMaestroProvider = asRecord(
+    existingProviders["agent-maestro"],
+  );
+
+  return {
+    ...existingConfig,
+    model: modelId,
+    model_provider: "agent-maestro",
+    web_search: existingConfig.web_search === "disabled" ? "disabled" : "live",
+    features: {
+      ...existingFeatures,
+      standalone_web_search: true,
+    },
+    model_providers: {
+      ...existingProviders,
+      "agent-maestro": {
+        ...existingAgentMaestroProvider,
+        name: "Agent Maestro",
+        base_url: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1`,
+        wire_api: "responses",
+        supports_standalone_web_search: true,
+      },
+    },
+  };
+}
+
 function writeGrokBuildConfig(
   configPath: string,
   contents: string,
@@ -189,9 +274,6 @@ export function registerConfiguratorCommands(
         }
 
         const proxyPort = proxy.getStatus().port;
-        const autoCompactWindow = selectedDefaultModel.maxInputTokens
-          ? String(selectedDefaultModel.maxInputTokens)
-          : undefined;
         const defaultModelValue = withClaudeCode1mSuffix(
           selectedDefaultModel.modelId,
           selectedDefaultModel.maxInputTokens,
@@ -201,52 +283,13 @@ export function registerConfiguratorCommands(
         // installed/removed in Podium while the QuickPick was open is never lost.
         const { existed } = await updateClaudeSettingsFile(
           settingsFile.fsPath,
-          (current) => {
-            const existingEnv =
-              current.env &&
-              typeof current.env === "object" &&
-              !Array.isArray(current.env)
-                ? { ...(current.env as Record<string, unknown>) }
-                : {};
-            const currentToken =
-              typeof existingEnv.ANTHROPIC_AUTH_TOKEN === "string"
-                ? existingEnv.ANTHROPIC_AUTH_TOKEN
-                : undefined;
-            const authToken = currentToken
-              ? currentToken
-              : "Powered by Agent Maestro";
-
-            // Remove the deprecated Claude Code small-fast override when rewriting settings.
-            delete existingEnv.ANTHROPIC_SMALL_FAST_MODEL;
-            delete existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL;
-
-            return {
-              ...current,
-              env: {
-                ...existingEnv,
-                ANTHROPIC_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/anthropic`,
-                ANTHROPIC_AUTH_TOKEN: authToken,
-                ANTHROPIC_MODEL: defaultModelValue,
-                ...(selectedAutoModeModel.modelId
-                  ? {
-                      CLAUDE_CODE_AUTO_MODE_MODEL:
-                        selectedAutoModeModel.modelId,
-                    }
-                  : {}),
-                // The proxy cannot forward the server-side classifier's safeguards field, so keep auto mode classifier requests on the client.
-                CLAUDE_CODE_AUTO_MODE_SERVER: "0",
-                ...(autoCompactWindow
-                  ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow }
-                  : {}),
-                CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:
-                  existingEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ?? "85",
-                // Equivalent of setting `DISABLE_AUTOUPDATER`, `DISABLE_BUG_COMMAND`, `DISABLE_ERROR_REPORTING`, and `DISABLE_TELEMETRY` to true
-                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-                // Disable the x-anthropic-billing-header (CCH) which can break prompt caching on non-Anthropic LLM gateways
-                CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
-              },
-            };
-          },
+          (current) =>
+            buildClaudeCodeSettings({
+              current,
+              proxyPort,
+              defaultModelValue,
+              autoModeModelId: selectedAutoModeModel.modelId,
+            }),
         );
         fileExists = existed;
 
@@ -422,33 +465,12 @@ export function registerConfiguratorCommands(
 
         const proxyPort = proxy.getStatus().port;
 
-        const modelContextWindow = selectedModel.maxInputTokens ?? undefined;
-
         // Build updated config by merging with existing config
-        const updatedConfig = {
-          ...existingConfig,
-          model: selectedModel.modelId,
-          model_provider: "agent-maestro",
-          web_search:
-            existingConfig.web_search === "disabled" ? "disabled" : "live",
-          ...(modelContextWindow !== undefined && {
-            model_context_window: modelContextWindow,
-          }),
-          features: {
-            ...existingConfig.features,
-            standalone_web_search: true,
-          },
-          model_providers: {
-            ...existingConfig.model_providers,
-            "agent-maestro": {
-              ...existingConfig.model_providers?.["agent-maestro"],
-              name: "Agent Maestro",
-              base_url: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1`,
-              wire_api: "responses",
-              supports_standalone_web_search: true,
-            },
-          },
-        };
+        const updatedConfig = buildCodexConfig({
+          existingConfig,
+          modelId: selectedModel.modelId,
+          proxyPort,
+        });
 
         // Ensure .codex directory exists
         const codexDir = path.dirname(codexConfigPath);
@@ -557,7 +579,6 @@ export function registerConfiguratorCommands(
           existingConfig,
           modelId: selectedModel.modelId,
           baseUrl: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1`,
-          contextWindow: selectedModel.maxInputTokens ?? undefined,
           configuredApiKey: llm.status === "set" ? llm.value : null,
         });
 

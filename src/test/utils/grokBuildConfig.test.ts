@@ -48,7 +48,6 @@ suite("Grok Build Config", () => {
       existingConfig: {},
       modelId: "gpt-5.5",
       baseUrl: "http://127.0.0.1:23333/api/openai/v1",
-      contextWindow: 272000,
     });
 
     assert.strictEqual(config.models?.default, GROK_BUILD_MODEL_KEY);
@@ -57,7 +56,6 @@ suite("Grok Build Config", () => {
       base_url: "http://127.0.0.1:23333/api/openai/v1",
       name: "Agent Maestro",
       api_key: GROK_BUILD_PLACEHOLDER_API_KEY,
-      context_window: 272000,
     });
   });
 
@@ -221,53 +219,16 @@ suite("Grok Build Config", () => {
     );
   });
 
-  test("omits a nonpositive context window", () => {
-    const config = buildGrokBuildConfig({
-      existingConfig: {
-        model: {
-          [GROK_BUILD_MODEL_KEY]: {
-            context_window: 128000,
-          },
-        },
-      },
-      modelId: "gpt-5.5",
-      baseUrl: "http://127.0.0.1:23333/api/openai/v1",
-      contextWindow: 0,
-    });
-
-    assert.strictEqual(
-      Object.hasOwn(
-        config.model?.[GROK_BUILD_MODEL_KEY] ?? {},
-        "context_window",
-      ),
-      false,
-    );
-  });
-
-  test("omits a NaN context window", () => {
-    const config = buildGrokBuildConfig({
-      existingConfig: {},
-      modelId: "gpt-5.5",
-      baseUrl: "http://127.0.0.1:23333/api/openai/v1",
-      contextWindow: Number.NaN,
-    });
-
-    assert.strictEqual(
-      Object.hasOwn(
-        config.model?.[GROK_BUILD_MODEL_KEY] ?? {},
-        "context_window",
-      ),
-      false,
-    );
-  });
-
-  test("drops a stale context window when the selected model has none", () => {
+  test("preserves an existing context window on the proxy model", () => {
     const config = buildGrokBuildConfig({
       existingConfig: {
         model: {
           [GROK_BUILD_MODEL_KEY]: {
             context_window: 272000,
           },
+          "other-model": {
+            context_window: 128000,
+          },
         },
       },
       modelId: "gpt-5.5",
@@ -275,15 +236,13 @@ suite("Grok Build Config", () => {
     });
 
     assert.strictEqual(
-      Object.hasOwn(
-        config.model?.[GROK_BUILD_MODEL_KEY] ?? {},
-        "context_window",
-      ),
-      false,
+      config.model?.[GROK_BUILD_MODEL_KEY]?.context_window,
+      272000,
     );
+    assert.strictEqual(config.model?.["other-model"]?.context_window, 128000);
   });
 
-  test("preserves unrelated config and omits an unknown context window", () => {
+  test("preserves unrelated config and omits context window", () => {
     const config = buildGrokBuildConfig({
       existingConfig: {
         models: {

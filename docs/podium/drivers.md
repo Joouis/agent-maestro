@@ -130,7 +130,11 @@ The optional [user extension](../../assets/copilot/extension.mjs) and [AM connec
 
 ## Antigravity CLI
 
-[AgyDriver](../../src/agents/drivers/agyDriver.ts) reads `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl`. Annotations and `history.jsonl` supply titles and working directories. When history lacks a directory, default-home ACP discovery can supply it. Conversation files and presence evidence help distinguish top-level sessions from subagent logs. This avoids a native SQLite dependency.
+[AgyDriver](../../src/agents/drivers/agyDriver.ts) prefers `<agyHome>/brain/<id>/.system_generated/logs/transcript_full.jsonl` for history and live updates. If the full log is missing, unreadable or has no displayable records yet, Podium falls back to `transcript.jsonl` in the same directory. That log can omit the middle of long replies and mark the gap with `<truncated … bytes>`. Podium uses the latest activity in either readable, nonempty log for background polling and the session’s last update time. A newer compact log alone does not replace the full text.
+
+When switching logs, Podium waits until the replacement contains the previously displayed messages and tool events. If the full log is being rewritten and the compact copy is still behind, the previous replies stay visible while the files catch up. Podium reads a recreated log from the beginning, even when it has the same size as the old file.
+
+Annotations and `history.jsonl` supply titles and working directories. When history lacks a directory, default-home ACP discovery can supply it. Conversation files and presence evidence help distinguish top-level sessions from subagent logs. This avoids a native SQLite dependency.
 
 The 1.5.28 client joined relative home flags under the OS home directory. AM supports the default `~/.gemini/antigravity-cli` and can express an eligible two-component path under the home using the native flags. A custom storage path that the CLI cannot represent must not silently launch a runtime in the default home.
 
