@@ -114,19 +114,26 @@ export function useTurnActivity(
   const headers = new Map<TranscriptBlock, React.ReactNode>();
   const hidden = new Set<WorkLogBlock>();
   const review = new Map<WorkLogBlock, GroupChoices>();
-  const current = index.current;
-  const liveGroups =
-    current?.active && !current.uncertain && !current.reconciling
-      ? (choices.review.get(current.key) ?? new Map<number, boolean>())
-      : undefined;
+  const liveGroups = new Map<string, GroupChoices>();
   let liveTool: PairedToolStep | undefined;
-  if (current && liveGroups) {
+  if (index.current?.active) {
     for (const block of blocks) {
       if (block.kind !== "work_log") continue;
       const first = block.steps[0].seq;
-      if (index.owners.get(first) !== current || index.exposed.has(first))
+      const owner = index.owners.get(first);
+      if (
+        !owner?.active ||
+        owner.uncertain ||
+        owner.reconciling ||
+        index.exposed.has(first)
+      )
         continue;
-      review.set(block, liveGroups);
+      const expanded =
+        liveGroups.get(owner.key) ??
+        choices.review.get(owner.key) ??
+        new Map<number, boolean>();
+      liveGroups.set(owner.key, expanded);
+      review.set(block, expanded);
       for (const step of block.steps) {
         if (
           step.kind !== "tool" ||
@@ -135,7 +142,7 @@ export function useTurnActivity(
           step.unavailable
         )
           continue;
-        if (step.status === "running" && current.pending.has(step.seq))
+        if (step.status === "running" && owner.pending.has(step.seq))
           liveTool = step;
       }
     }
@@ -217,7 +224,7 @@ export function useTurnActivity(
   }
   useLayoutEffect(() => {
     choices.displayed = displayed;
-    if (current && liveGroups) choices.review.set(current.key, liveGroups);
+    for (const [key, expanded] of liveGroups) choices.review.set(key, expanded);
     for (const [key, open] of displayed) {
       if (!open && !choices.review.has(key)) choices.review.set(key, new Map());
     }

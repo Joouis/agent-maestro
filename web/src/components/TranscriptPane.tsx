@@ -1327,10 +1327,11 @@ export function TranscriptPane({
           <div
             ref={contentRef}
             onClickCapture={(event) => {
-              const group =
-                event.target instanceof Element &&
-                event.target.closest<HTMLElement>("button[data-reading-step]");
-              if (group) pin(group);
+              if (!(event.target instanceof Element)) return;
+              const toggle = event.target.closest("button[aria-expanded]");
+              const step = toggle?.closest<HTMLElement>("[data-reading-step]");
+              if (step && (step === toggle || step === toggle?.parentElement))
+                pin(step);
             }}
             className="mx-auto max-w-3xl space-y-4 pb-[var(--dock-space)]"
             style={

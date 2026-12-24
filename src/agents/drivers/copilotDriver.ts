@@ -1000,7 +1000,7 @@ export function normalizeCopilotEventLine(
 
     case "session.fusion_completed":
     case "session.usage_checkpoint": {
-      turns.retireAnswered();
+      turns.retireEnded("checkpoint");
       break;
     }
     case "abort":
@@ -1013,6 +1013,11 @@ export function normalizeCopilotEventLine(
         state.recordedPermissions?.clear();
         state.questionId = undefined;
         state.turnRunning = false;
+      }
+      if (type === "session.shutdown") {
+        state.turns = undefined;
+        push({ ts, type: "turn_status", status: "idle", sessionEnded: true });
+        break;
       }
       if (type === "abort") {
         const aborted = turns.abort(turnId);

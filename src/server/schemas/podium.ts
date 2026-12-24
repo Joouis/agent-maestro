@@ -605,6 +605,7 @@ export const UnifiedEventSchema = z
       ts: z.string(),
       turnId: z.string().optional(),
       type: z.literal("turn_status"),
+      sessionEnded: z.boolean().optional(),
       completion: z.preprocess(
         (value) => TurnCompletionSchema.safeParse(value).data,
         TurnCompletionSchema.optional(),

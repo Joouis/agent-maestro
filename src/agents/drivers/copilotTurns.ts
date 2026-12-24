@@ -77,7 +77,7 @@ export class CopilotTurns {
       "";
     if (event.type === "user_message") {
       if (!queued) {
-        this.retireAnswered(id);
+        this.retireEnded("prompt", id);
       }
       const requestId = id ?? "copilot-prompt:" + event.seq;
       if (!this.requests.has(requestId)) {
@@ -143,11 +143,16 @@ export class CopilotTurns {
     }
     return false;
   }
-  // A cancel can be written before the next user.message. Accounting after
-  // the last answered step bounds ownership, but never certifies success.
-  retireAnswered(keep?: string): void {
+  // A checkpoint can fall between tool steps. Only an independent prompt
+  // bounds a tool-only predecessor. Neither boundary certifies success.
+  retireEnded(boundary: "prompt" | "checkpoint", keep?: string): void {
     for (const req of this.requests.values()) {
-      if (req.id !== keep && req.ended && req.answered && !req.pending.size) {
+      if (
+        req.id !== keep &&
+        req.ended &&
+        !req.pending.size &&
+        (boundary === "prompt" || req.answered)
+      ) {
         this.close(req.id);
       }
     }

@@ -1929,7 +1929,8 @@ describe("Transcript reading position", () => {
       )!;
       const rows = view.lastElementChild!.children;
       let top = 0,
-        extra = 0;
+        extra = 0,
+        growingRow = 0;
       Object.defineProperties(view, {
         clientHeight: { value: 200 },
         scrollHeight: { get: () => rows.length * 100 + extra },
@@ -1948,6 +1949,7 @@ describe("Transcript reading position", () => {
         HTMLElement.prototype,
         "getBoundingClientRect",
       ).mockImplementation(function (this: HTMLElement) {
+        if (this === view) return new DOMRect(0, 0, 300, view.clientHeight);
         if (this.hasAttribute("data-reading-step")) {
           const parent = this.closest("[data-reading-key]")!;
           return new DOMRect(
@@ -1962,9 +1964,9 @@ describe("Transcript reading position", () => {
           ? new DOMRect()
           : new DOMRect(
               0,
-              index * 100 + (index > 0 ? extra : 0) - view.scrollTop,
+              index * 100 + (index > growingRow ? extra : 0) - view.scrollTop,
               300,
-              index === 0 ? 100 + extra : 100,
+              index === growingRow ? 100 + extra : 100,
             );
       });
       return {
@@ -1981,8 +1983,9 @@ describe("Transcript reading position", () => {
           view.scrollTop = y;
           fireEvent.scroll(view);
         },
-        grow: (px: number) => {
+        grow: (px: number, row = 0) => {
           extra = px;
+          growingRow = row;
           // Deliver the preceding scroll after layout changed, before the resize callback.
           fireEvent.scroll(view);
           act(() => resize());
@@ -2291,6 +2294,43 @@ describe("Transcript reading position", () => {
       { seq: 7, ts, type: "user_message", id: "more", text: "more" },
     ]);
     expect(a.view.scrollTop).toBe(280);
+  });
+
+  it("pins a single tool when opening long details while following the end", () => {
+    const { open, positions } = fixture();
+    const session = makeSession({ status: "running" });
+    const page = open(session);
+    const ts = session.createdAt;
+    page.show([
+      { type: "user_message", id: "prompt", seq: 1, ts, text: "Check" },
+      {
+        type: "tool_call",
+        name: "shell",
+        kind: "command",
+        seq: 2,
+        ts,
+        callId: "a",
+        input: { command: "pnpm test" },
+        status: "done",
+      },
+      {
+        type: "tool_result",
+        seq: 3,
+        ts,
+        callId: "a",
+        output: "long output".repeat(500),
+      },
+    ]);
+    const button = screen.getByRole("button", { name: "Working… 1 command" });
+    fireEvent.click(screen.getByText("Working…"));
+    expect(positions.get(session.id)?.key).toBe("tool:a");
+    const row = button.closest("[data-reading-step]")!;
+    const top = row.getBoundingClientRect().top;
+    page.grow(500, 1);
+    expect(row.getBoundingClientRect().top).toBe(top);
+    const pinned = positions.get(session.id);
+    fireEvent.click(screen.getByText("long output".repeat(500)));
+    expect(positions.get(session.id)).toBe(pinned);
   });
 
   it("keeps a tool summary anchored across a history prepend", () => {
@@ -3439,6 +3479,44 @@ describe("inline turn disclosure", () => {
       expect(findCommand().getAttribute("aria-expanded")).toBe("false");
     },
   );
+
+  it("keeps Copilot tools live across a queued prompt and follows the latest pending call", () => {
+    const a = "copilot-interaction:a";
+    const b = "copilot-interaction:b";
+    const session = makeSession({
+      id: "copilot:queue",
+      agentId: "copilot",
+      status: "running",
+    });
+    const events: UnifiedEvent[] = [
+      { ...start[0], turnId: a },
+      { type: "turn_status", seq: 2, ts, status: "running", turnId: a },
+      { ...command(3, "running"), turnId: a },
+      { type: "user_message", id: "b", text: "Queued", seq: 4, ts, turnId: b },
+      { ...command(5, "running"), turnId: a },
+    ];
+    const { rerender, container } = renderPane(events, { session });
+    function cue(n: number) {
+      expect(screen.queryByText("No result recorded")).toBeNull();
+      const active = container.querySelectorAll(".podium-sweep");
+      expect(active).toHaveLength(1);
+      expect(active[0].textContent).toBe("Runningcheck " + n);
+    }
+    cue(5);
+    events.push(
+      { type: "turn_status", seq: 6, ts, status: "idle", turnId: a },
+      { type: "turn_status", seq: 7, ts, status: "running", turnId: b },
+      { ...command(8, "running"), turnId: b },
+    );
+    rerender(pane(events.slice(), { session }));
+    cue(8);
+    events.push({ ...result(9, 8), turnId: b });
+    rerender(pane(events.slice(), { session }));
+    cue(5);
+    events.push({ ...result(10, 5), turnId: a });
+    rerender(pane(events.slice(), { session }));
+    cue(3);
+  });
 
   it("keeps adjacent Copilot tools together across model steps and pins the toggle", () => {
     const turnId = "copilot-interaction:a";

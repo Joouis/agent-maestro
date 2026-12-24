@@ -68,6 +68,8 @@ export function indexTurns(
     Extract<UnifiedEvent, { type: "tool_call" }> | null
   >();
   const delayed = new Map<number, string>();
+  const unresolved = new Set<number>();
+  const copilotSteps = new Set<Turn>();
   const openAgy = new Set<string>();
   let overlap = false;
   let current: Turn | undefined;
@@ -82,6 +84,21 @@ export function indexTurns(
   for (const e of events) {
     const id = requestId(agent, e.turnId);
     let owner = id ? native.get(id) : current;
+    if (agent === "copilot" && e.type === "turn_status") {
+      if (e.sessionEnded) {
+        copilotSteps.clear();
+        native.clear();
+        calls.clear();
+        delayed.clear();
+        current = undefined;
+        boundary();
+        continue;
+      }
+      if (id && owner) {
+        if (e.status === "running") copilotSteps.add(owner);
+        else copilotSteps.delete(owner);
+      }
+    }
     if (e.type === "user_message") {
       const accepted = id ?? (agent === "codex" || !agent ? start : undefined);
       start = undefined;
@@ -136,8 +153,6 @@ export function indexTurns(
             original &&
             owner !== original &&
             (id || e.type === "tool_call")));
-      if (e.type === "tool_call" && id && !owner)
-        delayed.set(call?.seq ?? e.seq, id);
       if (e.type === "tool_result") {
         if (
           !call ||
@@ -150,7 +165,7 @@ export function indexTurns(
         }
         paired.set(e.seq, call.seq);
         openAgy.delete(e.callId);
-        original?.pending.delete(call.seq);
+        unresolved.delete(call.seq);
         if (original) owners.set(e.seq, original);
         if (
           e.backgrounded ||
@@ -164,12 +179,14 @@ export function indexTurns(
         call &&
         !incompatible &&
         call.name === e.name &&
-        !(e.status === "running" && original && !original.pending.has(call.seq))
+        (e.status !== "running" || unresolved.has(call.seq))
       ) {
         paired.set(e.seq, call.seq);
-        if (e.status !== "running") original?.pending.delete(call.seq);
+        if (id && !owner) delayed.set(call.seq, id);
+        if (e.status !== "running") unresolved.delete(call.seq);
         continue;
       }
+      if (id && !owner) delayed.set(e.seq, id);
       if (call !== undefined) {
         if (call) exposed.add(call.seq);
         exposed.add(e.seq);
@@ -177,7 +194,7 @@ export function indexTurns(
       } else calls.set(e.callId, e);
       if (agent === "antigravity" && e.callId.startsWith("agy-step-"))
         openAgy.add(e.callId);
-      if (e.status === "running") owner?.pending.add(e.seq);
+      if (e.status === "running") unresolved.add(e.seq);
     }
     // Bare records among identified Copilot steps can belong to either queued request.
     if (
@@ -248,10 +265,10 @@ export function indexTurns(
   for (const [seq, id] of delayed) {
     const target = native.get(id);
     if (!target || target.opener.seq < seq) continue;
-    const old = owners.get(seq);
-    if (old?.pending.delete(seq)) target.pending.add(seq);
     owners.set(seq, target);
   }
+  // A result or status update can also precede the opener.
+  for (const seq of unresolved) owners.get(seq)?.pending.add(seq);
   for (const fact of evidence.outcomes ?? []) {
     const t = owners.get(fact.opener.seq);
     if (
@@ -287,6 +304,22 @@ export function indexTurns(
       t.reconciling = true;
     } else if (!t.completion) t.reconciling = true;
   }
+  // A queued prompt moves the transcript cursor, but an earlier request can
+  // still own an active model step or a tool that outlived its step.
+  if (running && agent === "copilot") {
+    let latest: Turn | undefined;
+    for (const t of native.values()) {
+      if (
+        t.completion ||
+        t.reconciling ||
+        (!copilotSteps.has(t) && !t.pending.size)
+      )
+        continue;
+      t.active = true;
+      if (!latest || t.lastWork > latest.lastWork) latest = t;
+    }
+    current = latest ?? current;
+  }
   for (const p of pending) {
     const t = p.turnId && native.get(p.turnId);
     if (t) t.waiting = true;
@@ -307,7 +340,10 @@ export function indexTurns(
       evidence.activeTurnId !== current.id
     );
   for (const t of turns) {
-    t.active = !!t.waiting || (t === current && running && !awaitingOpener);
+    t.active =
+      !!t.active ||
+      !!t.waiting ||
+      (t === current && running && !awaitingOpener);
     const outcome = t.notice?.completion.outcome ?? t.completion?.outcome;
     if (outcome && outcome !== "completed") {
       for (const seq of t.partial) commentary.delete(seq);

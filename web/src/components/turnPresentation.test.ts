@@ -36,7 +36,10 @@ const thought = (seq: number, turnId?: string): UnifiedEvent => ({
   id: "t" + seq,
   turnId,
 });
-const call = (seq: number, turnId?: string): UnifiedEvent => ({
+const call = (
+  seq: number,
+  turnId?: string,
+): Extract<UnifiedEvent, { type: "tool_call" }> => ({
   seq,
   ts,
   type: "tool_call",
@@ -158,6 +161,52 @@ describe("turn presentation", () => {
       0,
     );
   });
+  it("keeps an unresolved Codex call open when its prompt arrives late", () => {
+    const records = [
+      call(1, "a"),
+      user(2, "a"),
+      text(3, "final", "a"),
+      end(4, "completed", "a"),
+    ];
+    const { index, groups } = view(records);
+    expect(index.current?.pending.has(1)).toBe(true);
+    expect(groups).toHaveLength(0);
+    const result: UnifiedEvent = {
+      type: "tool_result",
+      callId: "edit",
+      output: "ok",
+      seq: 5,
+      ts,
+      turnId: "a",
+    };
+    expect(view([...records, result]).groups).toHaveLength(1);
+  });
+  it.each(["tool_result", "done", "error"] as const)(
+    "resolves %s before the delayed Codex prompt",
+    (status) => {
+      const first = call(1, "a");
+      const terminal: UnifiedEvent =
+        status === "tool_result"
+          ? {
+              type: "tool_result",
+              callId: "edit",
+              output: "ok",
+              seq: 2,
+              ts,
+              turnId: "a",
+            }
+          : { ...first, seq: 2, status };
+      const { index, groups } = view([
+        first,
+        terminal,
+        user(3, "a"),
+        text(4, "final", "a"),
+        end(5, "completed", "a"),
+      ]);
+      expect(index.current?.pending.size).toBe(0);
+      expect(groups).toHaveLength(1);
+    },
+  );
   it.each(["failed", "interrupted"] as const)(
     "preserves partial text and folds unfinished work after %s",
     (outcome) => {
@@ -194,6 +243,52 @@ describe("turn presentation", () => {
     expect(h.outcomes).toMatchObject([
       { phase: "confirmed", reason: "Oops", completion: { outcome: "failed" } },
     ]);
+  });
+  it("keeps the executing Copilot step current until the queued request starts", () => {
+    const a = "copilot-interaction:a";
+    const b = "copilot-interaction:b";
+    const events: UnifiedEvent[] = [
+      user(1, a),
+      { type: "turn_status", seq: 2, ts, turnId: a, status: "running" },
+      user(3, b),
+    ];
+    const queued = indexTurns(events, "copilot", true);
+    expect(queued.current?.id).toBe(a);
+    expect(queued.turns.map((turn) => turn.active)).toEqual([true, false]);
+    const next = indexTurns(
+      [
+        ...events,
+        end(4, undefined, a),
+        { type: "turn_status", seq: 5, ts, turnId: b, status: "running" },
+      ],
+      "copilot",
+      true,
+    );
+    expect(next.current?.id).toBe(b);
+    expect(next.turns.map((turn) => turn.active)).toEqual([false, true]);
+  });
+  it("isolates unfinished calls when Copilot resumes with reused IDs", () => {
+    const id = "copilot-interaction:a";
+    const events: UnifiedEvent[] = [
+      user(1, id),
+      call(2, id),
+      { type: "turn_status", seq: 3, ts, status: "idle", sessionEnded: true },
+      user(4, id),
+      call(5, id),
+      {
+        type: "tool_result",
+        seq: 6,
+        ts,
+        turnId: id,
+        callId: "edit",
+        output: "ok",
+      },
+    ];
+    const index = indexTurns(events, "copilot", true);
+    expect(index.turns.map((t) => t.active)).toEqual([false, true]);
+    expect(index.paired.get(6)).toBe(5);
+    expect(index.owners.get(2)?.pending.has(2)).toBe(true);
+    expect(index.current?.pending.size).toBe(0);
   });
   it("separates legacy Copilot steps, orphan output, and backgrounds", () => {
     expect(

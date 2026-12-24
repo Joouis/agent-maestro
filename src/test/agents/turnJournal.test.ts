@@ -380,7 +380,76 @@ suite("Podium turn evidence", () => {
       );
     }
   });
-  test("a tool-only Copilot turn leaves no working cue after its last step", () => {
+  test("Copilot shutdown forgets unfinished steps and calls but keeps prior outcomes", () => {
+    const { journal } = capture();
+    const state = {
+      seq: 0,
+      turnRunning: false,
+      sawError: false,
+      pendingPermissionIds: new Set<string>(),
+    };
+    const feed = (type: string, data = {}) =>
+      normalizeCopilotEventLine(
+        JSON.stringify({ type, data }),
+        state,
+        journal,
+      )[0];
+    feed("user.message", { interactionId: "first", content: "first" });
+    feed("abort", { interactionId: "first" });
+    feed("user.message", { interactionId: "a", content: "A" });
+    feed("assistant.turn_start", { turnId: 0, interactionId: "a" });
+    feed("tool.execution_start", { toolCallId: "old", toolName: "view" });
+    const shutdown = feed("session.shutdown");
+    assert.equal(state.turnRunning, false);
+    feed("session.resume");
+    feed("user.message", { interactionId: "b", content: "B" });
+    assert.equal(
+      feed("tool.execution_complete", { toolCallId: "old" }).turnId,
+      undefined,
+    );
+    const b = "copilot-interaction:b";
+    assert.equal(feed("assistant.turn_start", { turnId: 0 }).turnId, b);
+    assert.equal(
+      feed("assistant.message", { turnId: 0, content: "done" }).turnId,
+      b,
+    );
+    assert.equal(feed("assistant.turn_end", { turnId: 0 }).turnId, b);
+    assert.equal(state.turnRunning, false);
+    assert.deepEqual(
+      journal.snapshot().map((o) => o.completion.outcome),
+      ["interrupted"],
+    );
+    const marker = UnifiedEventSchema.parse(shutdown);
+    assert.ok(marker.type === "turn_status" && marker.sessionEnded);
+  });
+  test("Copilot accounting and queued prompts retain an ended tool-only request", () => {
+    const state = {
+      seq: 0,
+      turnRunning: false,
+      sawError: false,
+      pendingPermissionIds: new Set<string>(),
+    };
+    const feed = (type: string, data = {}) =>
+      normalizeCopilotEventLine(JSON.stringify({ type, data }), state)[0];
+    feed("user.message", { interactionId: "a", content: "A" });
+    feed("assistant.turn_start", { turnId: 0 });
+    feed("tool.execution_start", { toolCallId: "c", toolName: "view" });
+    feed("tool.execution_complete", { toolCallId: "c" });
+    feed("assistant.turn_end", { turnId: 0 });
+    feed("session.usage_checkpoint");
+    assert.equal(
+      feed("assistant.turn_start", { turnId: 1 }).turnId,
+      "copilot-interaction:a",
+    );
+    feed("assistant.turn_end", { turnId: 1 });
+    feed("user.message", {
+      interactionId: "b",
+      content: "B",
+      delivery: "queued",
+    });
+    assert.equal(feed("assistant.turn_start", { turnId: 0 }).turnId, undefined);
+  });
+  test("a tool-only Copilot turn leaves no working cue and permits the next bare start", () => {
     const state = {
       seq: 0,
       turnRunning: false,
@@ -407,13 +476,11 @@ suite("Podium turn evidence", () => {
       content: "B",
       delivery: "idle",
     });
-    feed("assistant.turn_start", { turnId: 0, interactionId: "b" });
-    feed("assistant.message", {
-      turnId: 0,
-      interactionId: "b",
-      messageId: "b",
-      content: "done",
-    });
+    assert.equal(
+      feed("assistant.turn_start", { turnId: 0 })[0].turnId,
+      "copilot-interaction:b",
+    );
+    feed("assistant.message", { turnId: 0, messageId: "b", content: "done" });
     feed("assistant.turn_end", { turnId: 0 });
     assert.equal(state.turnRunning, false);
   });

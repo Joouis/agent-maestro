@@ -321,6 +321,7 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "turn_status";
+      sessionEnded?: boolean;
       completion?: TurnCompletion;
       status: SessionStatus;
       error?: string;
