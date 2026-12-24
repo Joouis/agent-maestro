@@ -50,6 +50,7 @@ Unclaimed offers and completed attempts have a two-minute retention window in bo
 - Desktop 0.177.4 could record `source: "vscode"` and `originator: "Codex Desktop"` together. Prefer the explicit Desktop origin while preserving subagent classification. Use the same rule in the list and the transcript.
 - Desktop can run `thread/revert` before resending an edited prompt. The thread ID stays the same and a new rollout carries a `history_base` reference. Replay the retained prefix of each predecessor up to its byte boundary, then follow the current file. A change of file resets the event stream. Only the current file supplies evidence for external replies.
 - Once Podium sees a revision, it reloads the conversation window on reconnect even if Desktop has switched back to the original file. Different versions can reuse the same event numbers.
+- Podium matches the filename in the native index using either Windows or POSIX separators. Without the index, Podium checks which revisions point to earlier ones before choosing among files created on the same day. This keeps a second edit visible even when both edits share a timestamp.
 
 In the 0.172.0 logs, lifecycle events delimited turns. Completed items supplied user and assistant content. A shell command could also appear as a lower-level function call. Correlating by call ID keeps a single visible step and avoids duplicating echoed messages.
 

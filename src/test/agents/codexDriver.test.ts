@@ -978,6 +978,174 @@ suite("CodexDriver Test Suite", () => {
       }
     });
 
+    test("Windows index paths select original and revised rollouts on a POSIX host", async function () {
+      const sqlite = process.getBuiltinModule?.("node:sqlite");
+      if (!sqlite) {
+        return this.skip();
+      }
+      const db = new sqlite.DatabaseSync(path.join(tmpDir, "state_5.sqlite"));
+      try {
+        db.exec(
+          "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+        );
+        const select = db.prepare(
+          "INSERT OR REPLACE INTO threads VALUES (?, ?)",
+        );
+        await writeJsonl(file(first), changed);
+        await writeJsonl(file(second), [meta(base), message("other branch")]);
+        for (const [selected, expected] of [
+          [file(), "retracted"],
+          [file(first), "edited"],
+        ]) {
+          select.run(
+            id,
+            path.win32.join(
+              "C:\\Users\\someone\\.codex",
+              path.relative(tmpDir, selected),
+            ),
+          );
+          for (const listFirst of [false, true]) {
+            const driver = makeDriver();
+            try {
+              if (listFirst) {
+                assert.deepStrictEqual(
+                  (await driver.listSessions()).map((s) => s.nativeId),
+                  [id],
+                );
+              }
+              assert.deepStrictEqual(await messages(driver), [
+                "保留这一轮",
+                expected,
+              ]);
+              assert.equal(driver["idToPath"].get(id), selected);
+            } finally {
+              driver.dispose();
+            }
+          }
+        }
+      } finally {
+        db.close();
+      }
+    });
+
+    test("a same-second revision takes priority over its unsuffixed original", async () => {
+      await writeJsonl(file(first), changed);
+      await fs.rename(file(), file(first).replace("_" + first, ""));
+      const driver = makeDriver();
+      try {
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+        ]);
+        assert.equal(
+          (await driver.listSessions(1))[0]?.config?.model,
+          "new-model",
+        );
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("a same-second descendant wins over a higher sorting parent without SQLite", async () => {
+      const parent = file(second).replace("T16-", "T15-");
+      await writeJsonl(parent, [...changed, message("discarded")]);
+      const child = [
+        meta({
+          thread_id: second,
+          end_ordinal_exclusive: prefix.length + changed.length,
+          end_byte_offset: Buffer.byteLength(encode(changed)),
+        }),
+        { type: "turn_context", payload: { model: "child-model" } },
+        message("final edit"),
+      ];
+      const cached = makeDriver();
+      try {
+        assert.deepStrictEqual(await messages(cached), [
+          "保留这一轮",
+          "edited",
+          "discarded",
+        ]);
+        await writeJsonl(file(first), child);
+        assert.deepStrictEqual(await messages(cached), [
+          "保留这一轮",
+          "edited",
+          "final edit",
+        ]);
+      } finally {
+        cached.dispose();
+      }
+      for (const listFirst of [false, true]) {
+        const driver = makeDriver();
+        try {
+          if (listFirst) {
+            assert.equal(
+              (await driver.listSessions(1))[0]?.config?.model,
+              "child-model",
+            );
+          }
+          assert.deepStrictEqual(await messages(driver), [
+            "保留这一轮",
+            "edited",
+            "final edit",
+          ]);
+          assert.equal((await driver.listSessions()).length, 1);
+          assert.equal(driver["idToPath"].get(id), file(first));
+        } finally {
+          driver.dispose();
+        }
+      }
+    });
+
+    test("out-of-order watcher notifications follow a same-second chain only once", async () => {
+      const parent = file(second).replace("T16-", "T15-");
+      const last = file("99999999-9999-9999-9999-999999999999");
+      await writeJsonl(parent, [...changed, message("discarded")]);
+      const middle = [
+        meta({
+          thread_id: second,
+          end_ordinal_exclusive: prefix.length + changed.length,
+          end_byte_offset: Buffer.byteLength(encode(changed)),
+        }),
+        message("middle"),
+      ];
+      const final = [
+        meta({
+          thread_id: first,
+          end_ordinal_exclusive: prefix.length + changed.length + middle.length,
+          end_byte_offset: Buffer.byteLength(encode(middle)),
+        }),
+        message("latest"),
+      ];
+      const driver = makeDriver();
+      let resets = 0;
+      driver.startWatching(
+        () => {},
+        (_, event) => {
+          if (event.kind === "reset") {
+            resets++;
+          }
+        },
+      );
+      try {
+        await driver.getEvents(id);
+        driver.watchSession(id);
+        await writeJsonl(file(first), [...middle, message("discarded too")]);
+        await writeJsonl(last, final);
+        await driver["handleWatchedFileChange"](file(first));
+        await driver["handleWatchedFileChange"](last);
+        await driver["handleWatchedFileChange"](parent);
+        assert.deepStrictEqual(await messages(driver), [
+          "保留这一轮",
+          "edited",
+          "middle",
+          "latest",
+        ]);
+        assert.equal(resets, 1);
+      } finally {
+        driver.dispose();
+      }
+    });
+
     test("a native selection change can follow the last write to a new rollout", async function () {
       const sqlite = process.getBuiltinModule?.("node:sqlite");
       if (!sqlite) {

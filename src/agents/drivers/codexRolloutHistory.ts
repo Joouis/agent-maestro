@@ -41,7 +41,8 @@ export function selectedRolloutName(
         .prepare("SELECT rollout_path FROM threads WHERE id = ?")
         .get(threadId);
       if (typeof row?.rollout_path === "string") {
-        const name = path.basename(row.rollout_path);
+        // A POSIX host can be reading a Windows Codex home through WSL.
+        const name = path.win32.basename(row.rollout_path);
         if (
           name.endsWith("-" + threadId + ".jsonl") ||
           rolloutRevision(name)?.threadId === threadId

@@ -509,6 +509,7 @@ function codexQuestionId(item: Record<string, unknown>): string | undefined {
 }
 
 interface RolloutMeta {
+  historyParentId?: string;
   observedRequestId?: string;
   nativeId: string;
   cwd: string;
@@ -524,6 +525,7 @@ interface RolloutMeta {
 
 interface IndexedFile {
   filePath: string;
+  historyParentId?: string;
   nativeId: string;
   mtimeMs: number;
   size: number;
@@ -1717,6 +1719,9 @@ async function scanRolloutMetadata(
               if (payload) {
                 headerId = asString(payload.id) ?? asString(payload.session_id);
                 meta.nativeId = headerId ?? meta.nativeId;
+                meta.historyParentId = asString(
+                  asRecord(payload.history_base)?.thread_id,
+                );
                 meta.cwd = asString(payload.cwd) ?? meta.cwd;
                 meta.source = normalizeSource(
                   payload.source,
@@ -1995,10 +2000,13 @@ async function listSortedSubdirsDesc(dirPath: string): Promise<string[]> {
 async function listRolloutFilesDesc(dirPath: string): Promise<string[]> {
   try {
     const entries = await fsPromises.readdir(dirPath, { withFileTypes: true });
+    // For identical timestamps, visit the revision suffix (_) before the
+    // original extension (.). Locale collation can reverse these two.
     return entries
       .filter((e) => e.isFile() && ROLLOUT_FILE_PATTERN.test(e.name))
       .map((e) => e.name)
-      .sort((a, b) => b.localeCompare(a));
+      .sort()
+      .reverse();
   } catch {
     return [];
   }
@@ -6214,12 +6222,16 @@ export class CodexDriver implements AgentDriver {
   ): Promise<Map<string, UnifiedSession>> {
     const sessions = new Map<string, UnifiedSession>();
     for await (const filePath of this.recentRolloutPaths(sessionsRoot)) {
+      const revision = rolloutRevision(filePath);
+      if (revision && sessions.has(revision.threadId)) {
+        continue;
+      }
       const indexed = await this.indexFileMetadata(filePath);
       if (!indexed) {
         continue;
       }
       const active = this.activeTails.get(indexed.nativeId);
-      if (active && active.filePath !== filePath) {
+      if (active && active.filePath !== indexed.filePath) {
         await this.pollActiveTail(
           active,
           this.viewedNativeIds.has(indexed.nativeId),
@@ -6246,15 +6258,46 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
+  // Several reverts can share one timestamp. UUID order says nothing about
+  // ancestry, so use the existing newest-first order only among leaf revisions.
+  private async latestRevisionInDay(file: IndexedFile): Promise<IndexedFile> {
+    const dir = path.dirname(file.filePath);
+    const candidates = new Map<string, IndexedFile>();
+    const parents = new Set<string>();
+    for (const name of await listRolloutFilesDesc(dir)) {
+      const revision = rolloutRevision(name);
+      if (revision?.threadId !== file.nativeId) {
+        continue;
+      }
+      const candidate = path.join(dir, name);
+      const indexed =
+        candidate === file.filePath
+          ? file
+          : await this.readFileMetadata(candidate);
+      if (!indexed || indexed.nativeId !== file.nativeId) {
+        continue;
+      }
+      candidates.set(revision.storageId, indexed);
+      if (indexed.historyParentId) {
+        parents.add(indexed.historyParentId);
+      }
+    }
+    for (const [storageId, candidate] of candidates) {
+      if (!parents.has(storageId)) {
+        return candidate;
+      }
+    }
+    return candidates.values().next().value ?? file;
+  }
+
   private async indexFileMetadata(
     filePath: string,
   ): Promise<IndexedFile | undefined> {
-    const indexed = await this.readFileMetadata(filePath);
+    let indexed = await this.readFileMetadata(filePath);
     if (!indexed) {
       return;
     }
     const { nativeId } = indexed;
-    const current = this.idToPath.get(nativeId);
     const revision = rolloutRevision(filePath);
     if (revision) {
       this.revisedThreads.add(nativeId);
@@ -6266,14 +6309,20 @@ export class CodexDriver implements AgentDriver {
       if (selected !== path.basename(filePath)) {
         return;
       }
-    } else if (
-      current &&
-      rolloutRevision(current) &&
-      (!revision || path.basename(current) > path.basename(filePath))
-    ) {
-      return;
+    } else {
+      const current = this.idToPath.get(nativeId);
+      if (
+        current &&
+        rolloutRevision(current) &&
+        (!revision || path.dirname(current) > path.dirname(filePath))
+      ) {
+        return;
+      }
+      if (revision) {
+        indexed = await this.latestRevisionInDay(indexed);
+      }
     }
-    this.idToPath.set(nativeId, filePath);
+    this.idToPath.set(nativeId, indexed.filePath);
     return indexed;
   }
 
@@ -6370,6 +6419,7 @@ export class CodexDriver implements AgentDriver {
       };
       const indexed: IndexedFile = {
         filePath,
+        historyParentId: meta.historyParentId,
         nativeId: meta.nativeId,
         mtimeMs: stat.mtimeMs,
         size: stat.size,
@@ -6409,7 +6459,7 @@ export class CodexDriver implements AgentDriver {
         }
         const indexed = await this.indexFileMetadata(candidate);
         if (indexed?.nativeId === nativeId) {
-          return candidate;
+          return indexed.filePath;
         }
         break;
       }
@@ -6425,14 +6475,18 @@ export class CodexDriver implements AgentDriver {
           for await (const candidate of this.recentRolloutPaths(
             this.getSessionsRoot(),
           )) {
-            if (candidate === known || ++checked > DIRECT_LOOKUP_LIMIT) {
+            const revision = rolloutRevision(candidate);
+            if (
+              (candidate === known && !revision) ||
+              ++checked > DIRECT_LOOKUP_LIMIT
+            ) {
               break;
             }
-            if (
-              rolloutRevision(candidate)?.threadId === nativeId &&
-              (await this.indexFileMetadata(candidate))
-            ) {
-              return candidate;
+            if (revision?.threadId === nativeId) {
+              const indexed = await this.indexFileMetadata(candidate);
+              if (indexed) {
+                return indexed.filePath;
+              }
             }
           }
         }
@@ -6462,8 +6516,9 @@ export class CodexDriver implements AgentDriver {
       }
       const revision = rolloutRevision(filePath);
       if (revision?.threadId === nativeId) {
-        if (await this.indexFileMetadata(filePath)) {
-          return filePath;
+        const indexed = await this.indexFileMetadata(filePath);
+        if (indexed) {
+          return indexed.filePath;
         }
       } else if (!revision && filePath.endsWith(`${nativeId}.jsonl`)) {
         this.idToPath.set(nativeId, filePath);
@@ -6477,7 +6532,7 @@ export class CodexDriver implements AgentDriver {
     for (const filePath of files) {
       const indexed = await this.indexFileMetadata(filePath);
       if (indexed?.nativeId === nativeId) {
-        return filePath;
+        return indexed.filePath;
       }
     }
     return undefined;
@@ -6747,6 +6802,8 @@ export class CodexDriver implements AgentDriver {
         if (state.lastSize > 0) {
           this.metaCache.set(state.filePath, {
             filePath: state.filePath,
+            historyParentId: this.metaCache.get(state.filePath)
+              ?.historyParentId,
             nativeId: nextSession.nativeId,
             mtimeMs: state.lastMtimeMs,
             size: state.lastSize,
@@ -7038,6 +7095,9 @@ export class CodexDriver implements AgentDriver {
 
     const active = this.activeTails.get(indexed.nativeId);
     if (active) {
+      if (active.historyRetry && active.filePath !== filePath) {
+        active.historyRetry.at = 0;
+      }
       await this.pollActiveTail(active, true);
       return;
     }
