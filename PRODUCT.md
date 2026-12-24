@@ -47,7 +47,7 @@ Podium reads native session history and uses each agent's supported controls. Ag
 - The [proxy client list](README.md#2-configure-your-client) and the [Podium agent matrix](docs/podium/drivers.md#capability-matrix) differ. Podium supports Codex, Claude Code, GitHub Copilot and Antigravity CLI. Controls depend on the client, owner and current turn. An idle conversation may still be read-only.
 - One host is the default. [Multiple endpoints](docs/podium/endpoints.md) are experimental. The owning computer resolves file paths, applies permissions and executes actions. Two sessions can have the same title.
 - Remote Podium requires an Admin API Key. Direct local model access can remain keyless when only an Admin key is configured. Follow the [access matrix](README.md#access-and-authentication) for every other combination.
-- [Outside-workspace access](docs/podium/experience.md#local-file-previews) is a persistent setting on the owner. It also affects writes, New Chat directories and workspace changes. Show the computer and scope before confirmation.
+- [Direct local previews](docs/podium/experience.md#local-file-previews) can read supported files outside open folders. Remote connections and paired sessions need the owner’s persistent setting for that access. The setting also affects writes, New Chat directories and workspace changes. Show the computer and scope before confirmation.
 - [Reading positions and drafts](docs/podium/experience.md#where-state-lives) live in the current tab. Pins and New Chat preferences live on the serving host. A reload can discard unsent work. A suspended browser may need [Web Push](docs/podium/notifications.md) to alert its user.
 
 ## Brand Commitments
