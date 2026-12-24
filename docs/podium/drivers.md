@@ -130,7 +130,9 @@ The optional [user extension](../../assets/copilot/extension.mjs) and [AM connec
 
 ## Antigravity CLI
 
-[AgyDriver](../../src/agents/drivers/agyDriver.ts) prefers `<agyHome>/brain/<id>/.system_generated/logs/transcript_full.jsonl` for history and live updates. If the full log is missing, empty or unreadable, Podium falls back to `transcript.jsonl` in the same directory. That log can omit the middle of long replies and mark the gap with `<truncated … bytes>`. When the full log becomes available, Podium replays it to restore the missing text.
+[AgyDriver](../../src/agents/drivers/agyDriver.ts) prefers `<agyHome>/brain/<id>/.system_generated/logs/transcript_full.jsonl` for history and live updates. If the full log is missing, unreadable or has no displayable records yet, Podium falls back to `transcript.jsonl` in the same directory. That log can omit the middle of long replies and mark the gap with `<truncated … bytes>`. Activity in either log counts when choosing which sessions to poll in the background.
+
+When switching logs, Podium waits until the replacement contains the previously displayed messages and tool events. If the full log is being rewritten and the compact copy is still behind, the previous replies stay visible while the files catch up. Podium reads a recreated log from the beginning, even when it has the same size as the old file.
 
 Annotations and `history.jsonl` supply titles and working directories. When history lacks a directory, default-home ACP discovery can supply it. Conversation files and presence evidence help distinguish top-level sessions from subagent logs. This avoids a native SQLite dependency.
 

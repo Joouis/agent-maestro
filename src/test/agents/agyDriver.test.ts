@@ -11,6 +11,10 @@ import {
 } from "../../agents/drivers/agyDriver";
 import type { SessionStreamEvent } from "../../agents/types";
 
+function jsonl(...records: unknown[]): string {
+  return records.map((row) => JSON.stringify(row)).join("\n") + "\n";
+}
+
 async function seedAgySession(
   agyHome: string,
   sessionId: string,
@@ -31,11 +35,7 @@ async function seedAgySession(
   await fs.mkdir(logsDir, { recursive: true });
   const transcriptPath = path.join(logsDir, "transcript.jsonl");
   if (options.transcript !== undefined) {
-    await fs.writeFile(
-      transcriptPath,
-      `${options.transcript.map((r) => JSON.stringify(r)).join("\n")}\n`,
-      "utf8",
-    );
+    await fs.writeFile(transcriptPath, jsonl(...options.transcript));
   }
   if (options.annotationTitle !== undefined) {
     const annDir = path.join(agyHome, "annotations");
@@ -342,10 +342,7 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       step_index: 1,
       content: "Before\n\n| Agent | Status |\n| --- | --- |\n| CLI | OK |",
     };
-    await fs.writeFile(
-      full,
-      [prompt, reply].map((r) => JSON.stringify(r)).join("\n") + "\n",
-    );
+    await fs.writeFile(full, jsonl(prompt, reply));
     const driver = new AgyDriver({
       getAgyHome: () => tmpDir,
       checkCliAvailable: async () => true,
@@ -361,17 +358,14 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       const [session] = await driver.listSessions();
       assert.strictEqual(session.title, prompt.content);
       assert.strictEqual(session.capabilities.forkSession, true);
-      await seedAgySession(tmpDir, id, {
-        createConversationPb: false,
-        transcript: [
-          prompt,
-          {
-            ...reply,
-            content: "Before\n<truncated 30 bytes>\n| CLI | OK |",
-            truncated_fields: ["content"],
-          },
-        ],
-      });
+      await fs.writeFile(
+        compact,
+        jsonl(prompt, {
+          ...reply,
+          content: "Before\n<truncated 30 bytes>\n| CLI | OK |",
+          truncated_fields: ["content"],
+        }),
+      );
       driver.stopWatching();
       const events = await driver.getEvents(id);
       assert.deepStrictEqual(
@@ -383,79 +377,327 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
     }
   });
 
-  test("replays once on a live transcript switch and tails only the selected log", async () => {
-    const id = "switch-logs";
+  suite("Full and compact transcripts", () => {
+    const id = "primary";
     const prompt = { type: "USER_INPUT", step_index: 0, content: "Hello" };
-    const compact = await seedAgySession(tmpDir, id, { transcript: [prompt] });
-    const full = path.join(path.dirname(compact), "transcript_full.jsonl");
-    await fs.writeFile(full, "");
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      checkCliAvailable: async () => false,
-      isPresenceLocked: async () => false,
-      pollIntervalMs: 60_000,
+    const reply = (content: string) => ({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      content,
     });
-    const received: SessionStreamEvent[] = [];
-    try {
-      assert.strictEqual((await driver.getEvents(id)).length, 1);
+    const history = (content: string) => jsonl(prompt, reply(content));
+    let compact: string;
+    let full: string;
+    let driver: AgyDriver;
+
+    setup(async () => {
+      compact = await seedAgySession(tmpDir, id);
+      full = path.join(path.dirname(compact), "transcript_full.jsonl");
+      driver = new AgyDriver({
+        getAgyHome: () => tmpDir,
+        checkCliAvailable: async () => false,
+        isPresenceLocked: async () => false,
+        fetchAcpSessionList: async () => [],
+        pollIntervalMs: 60_000,
+      });
+    });
+
+    teardown(() => driver.dispose());
+
+    async function replies(): Promise<string[]> {
+      return (await driver.getEvents(id))
+        .filter((e) => e.type === "assistant_text")
+        .map((e) => e.text);
+    }
+
+    async function watch(): Promise<SessionStreamEvent[]> {
+      const received: SessionStreamEvent[] = [];
       driver.watchSession(id);
       driver.startWatching(
         () => {},
-        (_, ev) => received.push(ev),
+        (_, event) => received.push(event),
       );
       await driver["triggerRescan"]();
-      assert.deepStrictEqual(received, []);
+      return received;
+    }
 
+    async function assertReplay(received: SessionStreamEvent[]) {
+      const events = await driver.getEvents(id);
+      assert.deepStrictEqual(received, [
+        { kind: "reset" },
+        ...events.map((event) => ({ kind: "event", event })),
+      ]);
+      assert.deepStrictEqual(
+        events.map((e) => e.seq),
+        [1, 2, 3],
+      );
+      return events;
+    }
+
+    test("opens compact history while the full log has no usable records", async () => {
+      await fs.writeFile(compact, jsonl(prompt));
+      await fs.writeFile(full, JSON.stringify(prompt));
+      assert.strictEqual((await driver.getSession(id))?.title, prompt.content);
+      await fs.writeFile(full, 'invalid\n{"type":"SYSTEM_MESSAGE"}\n');
+      assert.strictEqual((await driver.getEvents(id)).length, 1);
+      if (process.platform !== "win32") {
+        await fs.unlink(full);
+        await fs.symlink(compact, full);
+        await driver.getEvents(id);
+        assert.strictEqual(
+          driver["activeTails"].get(id)?.tailer.filePath,
+          compact,
+        );
+      }
+    });
+
+    test("recovers from a full log read error after the file passed access checks", async () => {
+      const short = jsonl({ ...prompt, content: "Short" });
+      await fs.writeFile(compact, short);
+      await fs.writeFile(full, jsonl({ ...prompt, content: "Complete" }));
+      const read = async () =>
+        (await driver.getEvents(id)).find((e) => e.type === "user_message")
+          ?.text;
+      assert.strictEqual(await read(), "Complete");
+      driver["activeTails"].get(id)!.tailer.readNewLines = async () => {
+        throw Object.assign(new Error("read failed"), { code: "EIO" });
+      };
+      await fs.unlink(compact);
+      assert.strictEqual(await read(), "Complete");
+      await fs.writeFile(compact, short);
+      assert.strictEqual(await read(), "Short");
+      assert.strictEqual(
+        driver["activeTails"].get(id)?.tailer.filePath,
+        compact,
+      );
+      assert.strictEqual(await read(), "Complete");
+      await fs.writeFile(full, "{");
+      assert.strictEqual(await read(), "Short");
+    });
+
+    test("preserves a displayed reply across a gap in the full log and retries after repair", async () => {
+      const followUp = { ...prompt, step_index: 2, content: "Continue" };
+      await fs.writeFile(compact, jsonl(prompt, reply("Short"), followUp));
+      assert.deepStrictEqual(await replies(), ["Short"]);
+      await fs.writeFile(full, jsonl(prompt) + "invalid\n" + jsonl(followUp));
+      assert.deepStrictEqual(await replies(), ["Short"]);
+      assert.deepStrictEqual(await replies(), ["Short"]);
+      await fs.writeFile(
+        full,
+        jsonl(prompt, { ...reply(""), thinking: "Planning" }, followUp),
+      );
+      assert.deepStrictEqual(await replies(), ["Short"]);
+      await fs.writeFile(full, jsonl(prompt, reply("Complete"), followUp));
+      assert.deepStrictEqual(await replies(), ["Complete"]);
+    });
+
+    for (const change of [
+      "empty",
+      "truncate during read",
+      "unlink",
+      "unlink during read",
+      "atomic replacement",
+      "split rewrite",
+    ]) {
+      test(
+        "replays a same-size full log once with a lagging compact copy after " +
+          change,
+        async () => {
+          await fs.writeFile(compact, jsonl(prompt));
+          await fs.writeFile(full, history("one"));
+          assert.deepStrictEqual(await replies(), ["one"]);
+          const received = await watch();
+          if (change === "atomic replacement") {
+            const next = full + ".next";
+            await fs.writeFile(next, history("two"));
+            await fs.rename(next, full);
+          } else {
+            if (
+              change === "truncate during read" ||
+              change === "unlink during read"
+            ) {
+              // Change the file after selection but before the reader checks its size.
+              const reader = driver["activeTails"].get(id)!.tailer;
+              const read = reader.readNewLines.bind(reader);
+              reader.readNewLines = async () => {
+                reader.readNewLines = read;
+                if (change === "unlink during read") {
+                  await fs.unlink(full);
+                  return read();
+                }
+                const { mtimeMs } = await fs.stat(full);
+                await fs.truncate(full);
+                // A coarse timestamp can stay unchanged while the size shrinks.
+                return { ...(await read()), mtimeMs };
+              };
+            } else if (change === "unlink") {
+              await fs.unlink(full);
+            } else {
+              await fs.truncate(full);
+            }
+            assert.deepStrictEqual(await replies(), ["one"]);
+            if (change === "truncate during read") {
+              assert.strictEqual(
+                driver["activeTails"].get(id)?.rejected.full,
+                undefined,
+              );
+            }
+            if (change === "split rewrite") {
+              await fs.writeFile(full, jsonl(prompt));
+              assert.deepStrictEqual(await replies(), ["one"]);
+              assert.deepStrictEqual(await replies(), ["one"]);
+              await fs.appendFile(full, jsonl(reply("two")));
+            } else {
+              await fs.writeFile(full, history("two"));
+            }
+          }
+          assert.strictEqual(received.length, 0);
+          assert.deepStrictEqual(await replies(), ["two"]);
+          await assertReplay(received);
+          await fs.truncate(compact);
+          await fs.truncate(full);
+          assert.deepStrictEqual(await replies(), []);
+        },
+      );
+    }
+
+    test("discards a replacement suffix read at the previous file's offset", async () => {
+      await fs.writeFile(compact, jsonl(prompt));
+      await fs.writeFile(full, history("one"));
+      const visible = async () =>
+        (await driver.getEvents(id)).flatMap((e) =>
+          e.type === "user_message" || e.type === "assistant_text"
+            ? [e.text]
+            : [],
+        );
+      assert.deepStrictEqual(await visible(), ["Hello", "one"]);
+      const next = full + ".next";
+      await fs.writeFile(
+        next,
+        jsonl(prompt, reply("two"), {
+          ...prompt,
+          step_index: 2,
+          content: "More",
+        }),
+      );
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      reader.readNewLines = async () => {
+        reader.readNewLines = read;
+        await fs.rename(next, full);
+        return read();
+      };
+      assert.deepStrictEqual(await visible(), ["Hello", "one"]);
+      assert.deepStrictEqual(await visible(), ["Hello", "two", "More"]);
+    });
+
+    test("keeps the displayed answer while compact inspection fails during a full rewrite", async function () {
+      if (process.platform === "win32" || process.getuid?.() === 0) {
+        this.skip();
+      }
+      await fs.writeFile(compact, history("Short"));
+      await fs.writeFile(full, history("Complete"));
+      assert.deepStrictEqual(await replies(), ["Complete"]);
+      await fs.writeFile(full, jsonl(prompt));
+      await fs.chmod(compact, 0o000);
+      try {
+        assert.deepStrictEqual(await replies(), ["Complete"]);
+      } finally {
+        await fs.chmod(compact, 0o600);
+      }
+      assert.deepStrictEqual(await replies(), ["Short"]);
+    });
+
+    test("replays a complete compact copy once and accepts a shorter history after the fallback is removed", async () => {
+      await fs.writeFile(compact, history("Short"));
+      await fs.writeFile(full, history("Complete"));
+      assert.deepStrictEqual(await replies(), ["Complete"]);
+      const received = await watch();
+      await fs.writeFile(full, jsonl(prompt));
+      assert.deepStrictEqual(await replies(), ["Short"]);
+      await assertReplay(received);
+      await fs.writeFile(full, history("Complete"));
+      assert.deepStrictEqual(await replies(), ["Complete"]);
+      await fs.writeFile(compact, jsonl(prompt));
+      await fs.writeFile(full, jsonl(prompt));
+      assert.deepStrictEqual(await replies(), ["Complete"]);
+      await fs.unlink(compact);
+      await driver["triggerRescan"]();
+      assert.deepStrictEqual(await replies(), []);
+    });
+
+    test("ranks recent compact activity ahead of an older session while full is incomplete", async () => {
+      const older = await seedAgySession(tmpDir, "older", {
+        transcript: [prompt],
+      });
+      await fs.writeFile(compact, jsonl(prompt));
+      await fs.writeFile(full, "{");
+      await fs.utimes(full, 100, 100);
+      await fs.utimes(older, 200, 200);
+      await fs.utimes(compact, 300, 300);
+      const [first] = await driver.listSessions(1);
+      assert.strictEqual(first.id, "antigravity:" + id);
+    });
+
+    test("preserves the full log creation time when a header arrives before the first prompt", async () => {
+      const createdAt = "2026-12-01T01:00:00.000Z";
+      await fs.writeFile(
+        full,
+        jsonl({ type: "SYSTEM_MESSAGE", step_index: 0, created_at: createdAt }),
+      );
+      assert.strictEqual((await driver.getEvents(id)).length, 0);
+      await fs.appendFile(
+        full,
+        jsonl({
+          ...prompt,
+          step_index: 1,
+          created_at: "2026-12-01T01:01:00.000Z",
+        }),
+      );
+      assert.strictEqual((await driver.getSession(id))?.createdAt, createdAt);
+    });
+
+    test("replays once on a live transcript switch and tails only the selected log", async () => {
+      await fs.writeFile(compact, jsonl(prompt));
+      await fs.writeFile(full, "");
+      assert.strictEqual((await driver.getEvents(id)).length, 1);
+      const received = await watch();
+      assert.strictEqual(received.length, 0);
       await fs.writeFile(
         full,
         JSON.stringify({ ...prompt, content: "Hello in full" }),
       );
       await driver["triggerRescan"]();
-      assert.deepStrictEqual(received, []);
+      assert.strictEqual(received.length, 0);
       assert.strictEqual((await driver.getEvents(id)).length, 1);
+      await fs.appendFile(compact, jsonl(reply("Short")));
+      await driver["triggerRescan"]();
+      assert.deepStrictEqual(
+        received.map((e) => e.kind),
+        ["event", "event"],
+      );
+      received.length = 0;
       await fs.appendFile(full, "\n");
       await driver["triggerRescan"]();
-      const reply = {
-        type: "PLANNER_RESPONSE",
-        step_index: 1,
-        content: "Complete",
-      };
-      await fs.appendFile(full, JSON.stringify(reply) + "\n");
-      await fs.appendFile(
-        compact,
-        JSON.stringify({ ...reply, content: "Short" }) + "\n",
-      );
+      assert.deepStrictEqual(await replies(), ["Short"]);
+      assert.strictEqual(received.length, 0);
+      await fs.appendFile(full, jsonl(reply("Complete")));
       await driver["triggerRescan"]();
-      const events = await driver.getEvents(id);
-      assert.deepStrictEqual(
-        events.map((e) => e.seq),
-        [1, 2, 3],
-      );
+      const events = await assertReplay(received);
       assert.ok(
         events[0].type === "user_message" && events[0].text === "Hello in full",
       );
       assert.ok(
         events[1].type === "assistant_text" && events[1].text === "Complete",
       );
-      assert.deepStrictEqual(received, [
-        { kind: "reset" },
-        ...events.map((event) => ({ kind: "event", event })),
-      ]);
-
       received.length = 0;
       await fs.unlink(full);
       await driver["triggerRescan"]();
-      const fallback = await driver.getEvents(id);
+      const fallback = await assertReplay(received);
       assert.ok(
         fallback[1].type === "assistant_text" && fallback[1].text === "Short",
       );
-      assert.deepStrictEqual(received, [
-        { kind: "reset" },
-        ...fallback.map((event) => ({ kind: "event", event })),
-      ]);
-    } finally {
-      driver.dispose();
-    }
+    });
   });
 
   test("discovers main conversations only (excludes subagent brain dirs), hydrates titles & cwd via ACP session/list cache, detects presence lock, and tails live appends", async () => {
