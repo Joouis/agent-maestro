@@ -929,6 +929,55 @@ suite("CodexDriver Test Suite", () => {
       }
     });
 
+    test("an offline return to the original rollout invalidates an overlapping cursor", async function () {
+      const sqlite = process.getBuiltinModule?.("node:sqlite");
+      if (!sqlite) {
+        return this.skip();
+      }
+      const db = new sqlite.DatabaseSync(path.join(tmpDir, "state_5.sqlite"));
+      const driver = makeDriver();
+      try {
+        db.exec(
+          "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)",
+        );
+        const select = db.prepare(
+          "INSERT OR REPLACE INTO threads VALUES (?, ?)",
+        );
+        select.run(id, file());
+        await driver.getSession(id);
+        assert.equal(driver.requiresReplayOnResume(id), false);
+        await writeJsonl(file(first), changed);
+        select.run(id, file(first));
+        const edited = await driver.getEvents(id);
+        const cursor = edited.at(-1)!.seq;
+        assert.equal(driver.requiresReplayOnResume(id), true);
+
+        // The events route reads the session before subscribing to resets.
+        select.run(id, file());
+        await driver.getSession(id);
+        const original = await driver.getEvents(id, cursor - 1);
+        assert.equal(original[0]?.seq, cursor);
+        assert.equal(original[0]?.turnId, "abort");
+        assert.equal(driver.requiresReplayOnResume(id), true);
+        driver.stopWatching();
+        await driver.getSession(id);
+        assert.equal(driver.requiresReplayOnResume(id), true);
+        const cold = makeDriver();
+        try {
+          assert.deepStrictEqual(await messages(cold), [
+            "保留这一轮",
+            "retracted",
+          ]);
+          assert.equal(cold.requiresReplayOnResume(id), true);
+        } finally {
+          cold.dispose();
+        }
+      } finally {
+        db.close();
+        driver.dispose();
+      }
+    });
+
     test("a native selection change can follow the last write to a new rollout", async function () {
       const sqlite = process.getBuiltinModule?.("node:sqlite");
       if (!sqlite) {

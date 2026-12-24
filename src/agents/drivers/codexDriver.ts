@@ -2141,6 +2141,9 @@ export class CodexDriver implements AgentDriver {
   private readonly metaCache = new Map<string, IndexedFile>();
   /** Fast lookup from nativeId -> filePath. */
   private readonly idToPath = new Map<string, string>();
+  // A disconnected reader can still hold a revision's cursor after Desktop
+  // returns to the original file or the last active tail is released.
+  private readonly revisedThreads = new Set<string>();
   /** Active full-file tail states keyed by nativeId. */
   private readonly activeTails = new Map<string, ActiveTailState>();
   /** Single-flight tail attachment deduplication keyed by nativeId. */
@@ -3067,8 +3070,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   requiresReplayOnResume(nativeId: string): boolean {
-    const file = this.idToPath.get(nativeId);
-    return !!file && !!rolloutRevision(file);
+    return this.revisedThreads.has(nativeId);
   }
 
   getPendingInteractions(nativeId: string): PendingInteraction[] {
@@ -4838,6 +4840,7 @@ export class CodexDriver implements AgentDriver {
     }
     this.reconcileTimers.clear();
     this.pendingActiveTails.clear();
+    this.revisedThreads.clear();
     this.runtimeTitleOverrides.clear();
     this.pendingIndexTitleBroadcasts.clear();
     this.pendingConfigOverrides.clear();
@@ -6252,6 +6255,10 @@ export class CodexDriver implements AgentDriver {
     }
     const { nativeId } = indexed;
     const current = this.idToPath.get(nativeId);
+    const revision = rolloutRevision(filePath);
+    if (revision) {
+      this.revisedThreads.add(nativeId);
+    }
     // A retired original remains readable. Native selection wins even if its
     // replacement is not yet readable. Without it, prefer the latest revision.
     const selected = selectedRolloutName(this.getCodexHome(), nativeId);
@@ -6262,8 +6269,7 @@ export class CodexDriver implements AgentDriver {
     } else if (
       current &&
       rolloutRevision(current) &&
-      (!rolloutRevision(filePath) ||
-        path.basename(current) > path.basename(filePath))
+      (!revision || path.basename(current) > path.basename(filePath))
     ) {
       return;
     }
@@ -6396,6 +6402,9 @@ export class CodexDriver implements AgentDriver {
         this.getSessionsRoot(),
       )) {
         if (path.basename(candidate) !== selected) {
+          if (rolloutRevision(candidate)?.threadId === nativeId) {
+            this.revisedThreads.add(nativeId);
+          }
           continue;
         }
         const indexed = await this.indexFileMetadata(candidate);

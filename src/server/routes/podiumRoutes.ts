@@ -3588,12 +3588,16 @@ export function registerPodiumRoutes(
       let sawReset = false;
       let highestSentSeq = afterSeq;
       let buffering = true;
-      let awaitingResetSnapshot = false;
+      // During replacement, retain the highest published sequence instead of
+      // buffering the entire history. Zero starts a new sequence space.
+      let pendingResetHead: number | undefined;
       const needsRevisionReplay = () =>
         hub
           .getDriver(session.agentId)
           ?.requiresReplayOnResume?.(session.nativeId);
       const liveBuffer: Array<{ item: SessionStreamEvent; bytes: number }> = [];
+      const hasQueuedReset = () =>
+        liveBuffer.some((entry) => entry.item.kind === "reset");
       let writeChain: Promise<void> = Promise.resolve();
       let unsubscribeSession: (() => void) | undefined;
       let unregisterClientCloser: (() => void) | undefined;
@@ -3899,7 +3903,7 @@ export function registerPodiumRoutes(
             item.kind === "reset" &&
             session.agentId === "codex"
           ) {
-            awaitingResetSnapshot = true;
+            pendingResetHead = 0;
             if (!buffering) {
               sawReset = true;
               buffering = true;
@@ -3908,7 +3912,8 @@ export function registerPodiumRoutes(
               return;
             }
           }
-          if (awaitingResetSnapshot && item.kind === "event") {
+          if (pendingResetHead !== undefined && item.kind === "event") {
+            pendingResetHead = Math.max(pendingResetHead, item.event.seq);
             return;
           }
           if (buffering) {
@@ -4084,11 +4089,7 @@ export function registerPodiumRoutes(
         // `replay_complete` so live `turn_status` transitions preserve the client's
         // post-replay boundary. If a `reset` is queued, catch-up runs from seq 0
         // right after the `reset` frame is emitted in the drain loop below.
-        if (
-          snapshotOverflowed &&
-          !closed &&
-          !liveBuffer.some((entry) => entry.item.kind === "reset")
-        ) {
+        if (snapshotOverflowed && !closed && !hasQueuedReset()) {
           const catchupEvents =
             (await hub.getEvents(localId, highestSentSeq)) ?? [];
           await replayEvents(catchupEvents);
@@ -4119,16 +4120,34 @@ export function registerPodiumRoutes(
                 break;
               }
               if (
-                (awaitingResetSnapshot || snapshotOverflowed || resetPage) &&
+                (pendingResetHead !== undefined ||
+                  snapshotOverflowed ||
+                  resetPage) &&
                 !closed &&
-                (!awaitingResetSnapshot ||
-                  !liveBuffer.some((entry) => entry.item.kind === "reset"))
+                (pendingResetHead === undefined || !hasQueuedReset())
               ) {
-                awaitingResetSnapshot = false;
                 const postResetEvents = (await hub.getEvents(localId, 0)) ?? [];
+                if (pendingResetHead !== undefined && hasQueuedReset()) {
+                  continue;
+                }
+                const suppressedThrough = pendingResetHead ?? 0;
+                pendingResetHead = undefined;
                 await replayEvents(
                   transcriptWindow(postResetEvents, resetPage),
                 );
+                // getEvents can capture a snapshot before the driver finishes
+                // publishing it. Recover any append that raced that read.
+                if (
+                  !closed &&
+                  suppressedThrough > highestSentSeq &&
+                  !hasQueuedReset()
+                ) {
+                  const appends =
+                    (await hub.getEvents(localId, highestSentSeq)) ?? [];
+                  if (!hasQueuedReset()) {
+                    await replayEvents(appends);
+                  }
+                }
                 pruneBufferedEventsUpTo(highestSentSeq);
               }
             } else if (buffered.kind === "interaction_request") {

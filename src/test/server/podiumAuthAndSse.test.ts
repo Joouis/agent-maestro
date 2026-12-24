@@ -1191,6 +1191,42 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       assert.match(latest, /restored/);
       assert.doesNotMatch(latest, /edited/);
       assert.equal(latest.match(/immediate append/g)?.length, 1);
+
+      // Supersede a snapshot mid-read, then delay the replacement burst as
+      // the tailer does when it needs to load a sidecar before publishing.
+      frames = "";
+      events[2] = prompt(3, "obsolete snapshot");
+      const readEvents = hub.getEvents.bind(hub);
+      let superseded = false;
+      hub.getEvents = async (...args) => {
+        const snapshot = await readEvents(...args);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (!superseded) {
+          superseded = true;
+          events[2] = prompt(3, "replacement snapshot");
+          emitEvent({ kind: "reset" });
+          return snapshot;
+        }
+        hub.getEvents = readEvents;
+        for (const event of events) {
+          emitEvent({ kind: "event", event });
+        }
+        const append = prompt(4, "during fetch");
+        events.push(append);
+        emitEvent({ kind: "event", event: append });
+        return snapshot;
+      };
+      emitEvent({ kind: "reset" });
+      await readThrough("during fetch");
+      emitEvent({ kind: "event", event: prompt(5, "end marker") });
+      await readThrough("end marker");
+      assert.equal(frames.match(/event: reset/g)?.length, 2);
+      assert.doesNotMatch(frames, /obsolete snapshot/);
+      assert.match(frames, /replacement snapshot/);
+      assert.deepStrictEqual(
+        Array.from(frames.matchAll(/^id: (\d+)$/gm), (m) => Number(m[1])),
+        [2, 3, 4, 5],
+      );
     } finally {
       ctrl.abort();
       await reader.cancel().catch(() => {});
