@@ -86,7 +86,7 @@ If the extension host restarts with the setup tab open, run **Agent Maestro: Set
 
 Keep VS Code running. Closing the setup tab leaves the tunnel open. Use **Stop Forwarding** in **Ports** to disconnect. [Detailed setup and clipboard-free instructions](docs/user-guide.md#remote-access)
 
-**After reloading VS Code**, port forwarding may stop working even if the port still appears in **Ports**. If Podium works locally but your phone can’t connect, stop forwarding that port and [forward it again](docs/user-guide.md#reconnect-after-a-vs-code-window-reload). Scan the new QR code if the address changes.
+**After reloading VS Code** from the Command Palette or the [control API](docs/user-guide.md#reload-the-vs-code-window), port forwarding may stop working even if the port still appears in **Ports**. If Podium works locally but your phone can’t connect, stop forwarding that port and [forward it again](docs/user-guide.md#reconnect-after-a-vs-code-window-reload). Scan the new QR code if the address changes.
 
 ### Reply to an open session
 
