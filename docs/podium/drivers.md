@@ -44,10 +44,11 @@ Unclaimed offers and completed attempts have a two-minute retention window in bo
 
 ## Codex
 
-[CodexDriver](../../src/agents/drivers/codexDriver.ts) reads rollout JSONL under `<codexHome>/sessions`, with session metadata and names from the native records and index. Two observations affect both the initial scan and live replay.
+[CodexDriver](../../src/agents/drivers/codexDriver.ts) reads rollout JSONL under `<codexHome>/sessions`, with session metadata and names from the native records and index. These observations affect both the initial scan and live replay.
 
 - A child rollout can contain its parent's `session_meta` in the copied history. The first metadata record identifies the child. Later records must never overwrite that ID or reassign the parent's file mapping. Titles alone cannot identify duplicates.
 - Desktop 0.177.4 could record `source: "vscode"` and `originator: "Codex Desktop"` together. Prefer the explicit Desktop origin while preserving subagent classification. Use the same rule in the list and the transcript.
+- Desktop can run `thread/revert` before resending an edited prompt. The thread ID stays the same and a new rollout carries a `history_base` reference. Replay the retained prefix of each predecessor up to its byte boundary, then follow the current file. A change of file resets the event stream. Only the current file supplies evidence for external replies.
 
 In the 0.172.0 logs, lifecycle events delimited turns. Completed items supplied user and assistant content. A shell command could also appear as a lower-level function call. Correlating by call ID keeps a single visible step and avoids duplicating echoed messages.
 

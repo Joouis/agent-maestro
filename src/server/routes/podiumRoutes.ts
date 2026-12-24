@@ -3588,6 +3588,11 @@ export function registerPodiumRoutes(
       let sawReset = false;
       let highestSentSeq = afterSeq;
       let buffering = true;
+      let awaitingResetSnapshot = false;
+      const needsRevisionReplay = () =>
+        hub
+          .getDriver(session.agentId)
+          ?.requiresReplayOnResume?.(session.nativeId);
       const liveBuffer: Array<{ item: SessionStreamEvent; bytes: number }> = [];
       let writeChain: Promise<void> = Promise.resolve();
       let unsubscribeSession: (() => void) | undefined;
@@ -3887,6 +3892,25 @@ export function registerPodiumRoutes(
           if (closed) {
             return;
           }
+          // A live revert can replace many MiB in one synchronous burst. Use
+          // the snapshot writer so the reset itself survives queue pressure.
+          if (
+            !snapshotPhase &&
+            item.kind === "reset" &&
+            session.agentId === "codex"
+          ) {
+            awaitingResetSnapshot = true;
+            if (!buffering) {
+              sawReset = true;
+              buffering = true;
+              liveBuffer.push({ item, bytes: 0 });
+              void drainBuffer().catch(done);
+              return;
+            }
+          }
+          if (awaitingResetSnapshot && item.kind === "event") {
+            return;
+          }
           if (buffering) {
             if (item.kind === "reset") {
               sawReset = true;
@@ -3976,7 +4000,8 @@ export function registerPodiumRoutes(
         let initialEvents =
           (await hub.getEvents(localId, Math.max(0, afterSeq - 1))) ?? [];
         const replaceSnapshot =
-          sawReset || (afterSeq > 0 && !initialEvents.length);
+          sawReset ||
+          (afterSeq > 0 && (!initialEvents.length || needsRevisionReplay()));
         if (replaceSnapshot) {
           highestSentSeq = 0;
           snapshotHeadSeq = 0;
@@ -4070,64 +4095,75 @@ export function registerPodiumRoutes(
           pruneBufferedEventsUpTo(highestSentSeq);
         }
 
-        // Keep `buffering = true` across every async drain step so newly arriving
-        // live events stay strictly ordered behind buffered events; flip to false
-        // synchronously only once `liveBuffer` is completely empty.
-        while (!closed && liveBuffer.length > 0) {
-          const entry = liveBuffer.shift()!;
-          liveBufferBytes = Math.max(0, liveBufferBytes - entry.bytes);
-          const buffered = entry.item;
-          if (
-            buffered.kind === "interaction_request" &&
-            replayedPendingIds.has(buffered.interaction.requestId)
-          ) {
-            continue;
-          }
-          if (buffered.kind === "reset") {
-            highestSentSeq = 0;
+        async function drainBuffer(): Promise<void> {
+          // Keep `buffering = true` across every async drain step so newly arriving
+          // live events stay strictly ordered behind buffered events; flip to false
+          // synchronously only once `liveBuffer` is completely empty.
+          while (!closed && liveBuffer.length > 0) {
+            const entry = liveBuffer.shift()!;
+            liveBufferBytes = Math.max(0, liveBufferBytes - entry.bytes);
+            const buffered = entry.item;
             if (
-              !(await writeChunkWithBackpressure(
-                formatSseFrame("reset", { sessionId: localId }),
-              ))
+              buffered.kind === "interaction_request" &&
+              replayedPendingIds.has(buffered.interaction.requestId)
             ) {
-              break;
-            }
-            if ((snapshotOverflowed || resetPage) && !closed) {
-              const postResetEvents = (await hub.getEvents(localId, 0)) ?? [];
-              await replayEvents(transcriptWindow(postResetEvents, resetPage));
-              pruneBufferedEventsUpTo(highestSentSeq);
-            }
-          } else if (buffered.kind === "interaction_request") {
-            if (
-              !(await writeChunkWithBackpressure(
-                formatSseFrame("interaction_request", buffered.interaction),
-              ))
-            ) {
-              break;
-            }
-          } else if (buffered.kind === "interaction_resolved") {
-            if (
-              !(await writeChunkWithBackpressure(
-                formatSseFrame("interaction_resolved", buffered.resolution),
-              ))
-            ) {
-              break;
-            }
-          } else {
-            if (buffered.event.seq <= highestSentSeq) {
               continue;
             }
-            highestSentSeq = buffered.event.seq;
-            if (
-              !(await writeChunkWithBackpressure(
-                formatSseFrame("event", buffered.event, buffered.event.seq),
-              ))
-            ) {
-              break;
+            if (buffered.kind === "reset") {
+              highestSentSeq = 0;
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("reset", { sessionId: localId }),
+                ))
+              ) {
+                break;
+              }
+              if (
+                (awaitingResetSnapshot || snapshotOverflowed || resetPage) &&
+                !closed &&
+                (!awaitingResetSnapshot ||
+                  !liveBuffer.some((entry) => entry.item.kind === "reset"))
+              ) {
+                awaitingResetSnapshot = false;
+                const postResetEvents = (await hub.getEvents(localId, 0)) ?? [];
+                await replayEvents(
+                  transcriptWindow(postResetEvents, resetPage),
+                );
+                pruneBufferedEventsUpTo(highestSentSeq);
+              }
+            } else if (buffered.kind === "interaction_request") {
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("interaction_request", buffered.interaction),
+                ))
+              ) {
+                break;
+              }
+            } else if (buffered.kind === "interaction_resolved") {
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("interaction_resolved", buffered.resolution),
+                ))
+              ) {
+                break;
+              }
+            } else {
+              if (buffered.event.seq <= highestSentSeq) {
+                continue;
+              }
+              highestSentSeq = buffered.event.seq;
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("event", buffered.event, buffered.event.seq),
+                ))
+              ) {
+                break;
+              }
             }
           }
+          buffering = false;
         }
-        buffering = false;
+        await drainBuffer();
 
         await finishPromise;
         if (!evicted && !closed) {

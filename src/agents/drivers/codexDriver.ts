@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import { createHash } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import * as os from "os";
 import * as path from "path";
 
@@ -74,6 +75,11 @@ import {
   probeRolloutCompletion,
   submitCodexReply,
 } from "./codexExternalReply";
+import {
+  retainedRolloutSegments,
+  rolloutRevision,
+  selectedRolloutName,
+} from "./codexRolloutHistory";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
 import {
   FORK_SIDECAR_MAX_BYTES,
@@ -401,6 +407,7 @@ function parseCodexModelsPage(raw: unknown): {
 }
 
 const DEFAULT_LIST_LIMIT = 50;
+const DIRECT_LOOKUP_LIMIT = 200;
 const RUNNING_RECENCY_MS = 2 * 60 * 1000;
 const WATCH_DEBOUNCE_MS = 150;
 const FALLBACK_POLL_MS = 2_000;
@@ -540,6 +547,8 @@ interface ActiveTailState {
   lastMtimeMs: number;
   lastSize: number;
   initialized: boolean;
+  awaitingRevisionHeader?: boolean;
+  historyRetry?: { header: string; at: number; delay: number };
   reading: Promise<void> | null;
   pendingRead: boolean;
   pendingEmit: boolean;
@@ -1164,6 +1173,13 @@ export class CodexRolloutNormalizer {
     return merged;
   }
 
+  // A revision can switch from legacy response items to completed messages.
+  // Keep sequence numbers and turn state, but detect mirrors per physical file.
+  beginRevision(): void {
+    this.sawItemCompletedMessages = false;
+    this.sawSessionMeta = false;
+  }
+
   buildSession(mtimeMs: number, nowMs: number): UnifiedSession {
     const status = inferSessionStatus(this.lastTurnSignal, mtimeMs, nowMs);
     const updatedIso =
@@ -1642,7 +1658,9 @@ async function scanRolloutMetadata(
   stat: { mtimeMs: number; size: number },
   nowMs: number,
 ): Promise<RolloutMeta> {
-  const fallbackId = extractNativeIdFromFilename(filePath);
+  const revision = rolloutRevision(filePath);
+  const fallbackId =
+    revision?.threadId ?? extractNativeIdFromFilename(filePath);
   const fallbackIso = new Date(stat.mtimeMs || nowMs).toISOString();
 
   const meta: RolloutMeta = {
@@ -1657,21 +1675,31 @@ async function scanRolloutMetadata(
   const handle = await fsPromises.open(filePath, "r");
   try {
     let foundMeta = false;
+    let headerId: string | undefined;
     let foundTitle = false;
     let fallbackUserTitle = "";
     let position = 0;
     let partial = "";
     const maxBytes = Math.min(stat.size, METADATA_SCAN_MAX_BYTES);
     const buf = Buffer.allocUnsafe(METADATA_CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
 
-    while (position < maxBytes && !(foundMeta && foundTitle)) {
-      const toRead = Math.min(buf.length, maxBytes - position);
+    // Match the bounded fork header reader for large Desktop instructions.
+    const headerLimit = revision ? Math.min(stat.size, 1024 * 1024) : maxBytes;
+    while (
+      position < (foundMeta ? maxBytes : headerLimit) &&
+      !(foundMeta && foundTitle)
+    ) {
+      const toRead = Math.min(
+        buf.length,
+        (foundMeta ? maxBytes : headerLimit) - position,
+      );
       const { bytesRead } = await handle.read(buf, 0, toRead, position);
       if (bytesRead <= 0) {
         break;
       }
       position += bytesRead;
-      const chunk = partial + buf.subarray(0, bytesRead).toString("utf8");
+      const chunk = partial + decoder.write(buf.subarray(0, bytesRead));
       const lines = chunk.split("\n");
       partial = lines.pop() ?? "";
 
@@ -1687,10 +1715,8 @@ async function scanRolloutMetadata(
             if (obj?.type === "session_meta") {
               const payload = asRecord(obj.payload);
               if (payload) {
-                meta.nativeId =
-                  asString(payload.id) ??
-                  asString(payload.session_id) ??
-                  meta.nativeId;
+                headerId = asString(payload.id) ?? asString(payload.session_id);
+                meta.nativeId = headerId ?? meta.nativeId;
                 meta.cwd = asString(payload.cwd) ?? meta.cwd;
                 meta.source = normalizeSource(
                   payload.source,
@@ -1792,6 +1818,10 @@ async function scanRolloutMetadata(
       }
     }
 
+    // A new revision may still be writing its first line when the watcher fires.
+    if (revision && revision.threadId !== headerId) {
+      throw new Error("Missing or inconsistent Codex revision header");
+    }
     if (!meta.title && fallbackUserTitle) {
       meta.title = fallbackUserTitle;
     }
@@ -2995,7 +3025,8 @@ export class CodexDriver implements AgentDriver {
     ]);
     const active = this.activeTails.get(nativeId);
     if (active) {
-      if (await this.isNonEmptyRegularFile(active.filePath)) {
+      const selected = this.idToPath.get(nativeId) ?? active.filePath;
+      if (await this.isNonEmptyRegularFile(selected)) {
         await this.pollActiveTail(active, this.viewedNativeIds.has(nativeId));
         if (this.activeTails.get(nativeId) === active && active.lastSize > 0) {
           return this.decorateSession(active.session);
@@ -3033,6 +3064,11 @@ export class CodexDriver implements AgentDriver {
       return active.events.slice();
     }
     return active.events.filter((event) => event.seq > afterSeq);
+  }
+
+  requiresReplayOnResume(nativeId: string): boolean {
+    const file = this.idToPath.get(nativeId);
+    return !!file && !!rolloutRevision(file);
   }
 
   getPendingInteractions(nativeId: string): PendingInteraction[] {
@@ -4070,7 +4106,10 @@ export class CodexDriver implements AgentDriver {
       if (!this.canReplyExternally(id) || this.getCodexHome() !== home) {
         return unconfirmed;
       }
-      const state = JSON.stringify([home, observation]);
+      if (!send && (await this.resolveFilePath(id)) !== rollout) {
+        return unconfirmed;
+      }
+      const state = JSON.stringify([home, rollout, observation]);
       if (!send) {
         return state;
       }
@@ -4080,7 +4119,10 @@ export class CodexDriver implements AgentDriver {
       ) {
         return;
       }
-      if ((await readTurn()) !== last) {
+      if (
+        (await this.resolveFilePath(id)) !== rollout ||
+        (await readTurn()) !== last
+      ) {
         return unconfirmed;
       }
       if (
@@ -6174,6 +6216,12 @@ export class CodexDriver implements AgentDriver {
         continue;
       }
       const active = this.activeTails.get(indexed.nativeId);
+      if (active && active.filePath !== filePath) {
+        await this.pollActiveTail(
+          active,
+          this.viewedNativeIds.has(indexed.nativeId),
+        );
+      }
       const session = active?.initialized ? active.session : indexed.session;
       if (session.source === "subagent") {
         continue;
@@ -6196,6 +6244,34 @@ export class CodexDriver implements AgentDriver {
   }
 
   private async indexFileMetadata(
+    filePath: string,
+  ): Promise<IndexedFile | undefined> {
+    const indexed = await this.readFileMetadata(filePath);
+    if (!indexed) {
+      return;
+    }
+    const { nativeId } = indexed;
+    const current = this.idToPath.get(nativeId);
+    // A retired original remains readable. Native selection wins even if its
+    // replacement is not yet readable. Without it, prefer the latest revision.
+    const selected = selectedRolloutName(this.getCodexHome(), nativeId);
+    if (selected) {
+      if (selected !== path.basename(filePath)) {
+        return;
+      }
+    } else if (
+      current &&
+      rolloutRevision(current) &&
+      (!rolloutRevision(filePath) ||
+        path.basename(current) > path.basename(filePath))
+    ) {
+      return;
+    }
+    this.idToPath.set(nativeId, filePath);
+    return indexed;
+  }
+
+  private async readFileMetadata(
     filePath: string,
   ): Promise<IndexedFile | undefined> {
     let stat;
@@ -6296,7 +6372,6 @@ export class CodexDriver implements AgentDriver {
         session,
       };
       this.metaCache.set(filePath, indexed);
-      this.idToPath.set(meta.nativeId, filePath);
       return indexed;
     } catch (error) {
       logger.debug(`Failed to index Codex rollout ${filePath}:`, error);
@@ -6304,13 +6379,59 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
+  // Never open a path supplied by the database. Match its basename against
+  // discovered files and validate the owner, even outside the normal limit.
   private async resolveFilePath(nativeId: string): Promise<string | undefined> {
     const known = this.idToPath.get(nativeId);
-    if (known) {
-      if (await this.isNonEmptyRegularFile(known)) {
+    const selected = selectedRolloutName(this.getCodexHome(), nativeId);
+    if (selected) {
+      if (
+        known &&
+        path.basename(known) === selected &&
+        (await this.isNonEmptyRegularFile(known))
+      ) {
         return known;
       }
-      this.idToPath.delete(nativeId);
+      for await (const candidate of this.recentRolloutPaths(
+        this.getSessionsRoot(),
+      )) {
+        if (path.basename(candidate) !== selected) {
+          continue;
+        }
+        const indexed = await this.indexFileMetadata(candidate);
+        if (indexed?.nativeId === nativeId) {
+          return candidate;
+        }
+        break;
+      }
+      if (this.idToPath.get(nativeId) === known) {
+        this.idToPath.delete(nativeId);
+      }
+      return;
+    }
+    if (known) {
+      if (await this.isNonEmptyRegularFile(known)) {
+        if (/^[a-f0-9-]{36}$/i.test(nativeId)) {
+          let checked = 0;
+          for await (const candidate of this.recentRolloutPaths(
+            this.getSessionsRoot(),
+          )) {
+            if (candidate === known || ++checked > DIRECT_LOOKUP_LIMIT) {
+              break;
+            }
+            if (
+              rolloutRevision(candidate)?.threadId === nativeId &&
+              (await this.indexFileMetadata(candidate))
+            ) {
+              return candidate;
+            }
+          }
+        }
+        return this.idToPath.get(nativeId);
+      }
+      if (this.idToPath.get(nativeId) === known) {
+        this.idToPath.delete(nativeId);
+      }
     }
 
     // Check expected rollout path recorded during `thread/start` without mutating
@@ -6330,12 +6451,17 @@ export class CodexDriver implements AgentDriver {
       if (!(await this.isNonEmptyRegularFile(filePath))) {
         continue;
       }
-      if (filePath.endsWith(`${nativeId}.jsonl`)) {
+      const revision = rolloutRevision(filePath);
+      if (revision?.threadId === nativeId) {
+        if (await this.indexFileMetadata(filePath)) {
+          return filePath;
+        }
+      } else if (!revision && filePath.endsWith(`${nativeId}.jsonl`)) {
         this.idToPath.set(nativeId, filePath);
         return filePath;
       }
       files.push(filePath);
-      if (files.length >= 200) {
+      if (files.length >= DIRECT_LOOKUP_LIMIT) {
         break;
       }
     }
@@ -6417,6 +6543,25 @@ export class CodexDriver implements AgentDriver {
     return task;
   }
 
+  private async restoreHistory(
+    state: ActiveTailState,
+    filePath: string,
+    header: string,
+  ): Promise<string[][] | undefined> {
+    try {
+      return await retainedRolloutSegments(
+        filePath,
+        header,
+        this.recentRolloutPaths(this.getSessionsRoot()),
+      );
+    } catch (error) {
+      logger.debug("Could not restore the retained Codex history", error);
+      const delay = Math.min(60000, (state.historyRetry?.delay ?? 1000) * 2);
+      state.historyRetry = { header, at: this.now() + delay, delay };
+      return;
+    }
+  }
+
   private async pollActiveTail(
     state: ActiveTailState,
     emitEvents: boolean,
@@ -6432,25 +6577,90 @@ export class CodexDriver implements AgentDriver {
 
     const run = async () => {
       let shouldEmit = emitEvents;
+      if (state.initialized) {
+        const selected = selectedRolloutName(
+          this.getCodexHome(),
+          state.nativeId,
+        );
+        const current = this.idToPath.get(state.nativeId) ?? state.filePath;
+        if (
+          (selected && selected !== path.basename(current)) ||
+          (!selected && !this.watching)
+        ) {
+          if (!(await this.resolveFilePath(state.nativeId)) && selected) {
+            state.events = [];
+            state.lastSize = 0;
+            if (this.activeTails.get(state.nativeId) === state) {
+              this.activeTails.delete(state.nativeId);
+            }
+            if (shouldEmit || state.pendingEmit) {
+              this.onEventCb?.(state.nativeId, { kind: "reset" });
+            }
+            return;
+          }
+        }
+      }
       do {
         state.pendingRead = false;
         if (state.pendingEmit) {
           shouldEmit = true;
           state.pendingEmit = false;
         }
+        const filePath = this.idToPath.get(state.nativeId) ?? state.filePath;
+        const switched = state.filePath !== filePath;
+        if (switched) {
+          state.historyRetry = undefined;
+        }
+        const retry =
+          !switched && state.historyRetry && this.now() >= state.historyRetry.at
+            ? state.historyRetry
+            : undefined;
+        const restored =
+          retry && (await this.restoreHistory(state, filePath, retry.header));
+        const tailer =
+          switched || restored ? new JsonlTailer(filePath) : state.tailer;
         let result;
         try {
-          result = await state.tailer.readNewLines();
+          result = await tailer.readNewLines();
         } catch (error) {
+          if (retry && restored) {
+            retry.at = this.now() + retry.delay;
+          }
           state.pendingEmit = false;
-          logger.debug(
-            `Failed to tail Codex rollout ${state.filePath}:`,
-            error,
-          );
+          logger.debug("Failed to tail Codex rollout " + filePath, error);
           return;
         }
-
-        if (result.truncated) {
+        const header = result.lines[0];
+        const restarting =
+          switched ||
+          !!restored ||
+          result.truncated ||
+          !!(state.awaitingRevisionHeader && header);
+        const needsHeader =
+          !state.initialized || restarting || state.awaitingRevisionHeader;
+        const revision = needsHeader && rolloutRevision(filePath);
+        let history: string[][] | undefined;
+        if (revision && header) {
+          history =
+            restored && header === retry?.header
+              ? restored
+              : await this.restoreHistory(state, filePath, header);
+        }
+        if (
+          (this.idToPath.get(state.nativeId) ?? state.filePath) !== filePath
+        ) {
+          state.pendingRead = true;
+          continue;
+        }
+        // A truncate can be observed before the first newline. Clear retries
+        // only when committing a successful rebuild or replacing the header.
+        state.awaitingRevisionHeader = !!revision && !header;
+        if (history || (restarting && (!revision || !header))) {
+          state.historyRetry = undefined;
+        }
+        if (restarting) {
+          state.filePath = filePath;
+          state.tailer = tailer;
           const nowIso = new Date(this.now()).toISOString();
           state.normalizer = new CodexRolloutNormalizer(state.nativeId, nowIso);
           state.events = [];
@@ -6459,16 +6669,24 @@ export class CodexDriver implements AgentDriver {
           }
         }
 
-        const batch: UnifiedEvent[] = [];
-        for (const line of result.lines) {
-          for (const event of state.normalizer.feedLine(line)) {
-            batch.push(event);
+        const firstNewEvent = state.events.length;
+        const segments = history ?? [];
+        segments.push(result.lines);
+        for (const [i, lines] of segments.entries()) {
+          if (i > 0) {
+            state.normalizer.beginRevision();
+          }
+          const batch: UnifiedEvent[] = [];
+          for (const line of lines) {
+            for (const event of state.normalizer.feedLine(line)) {
+              batch.push(event);
+            }
+          }
+          for (const event of state.normalizer.flushFallbackMessages(batch)) {
+            state.events.push(event);
           }
         }
-        const newEvents = state.normalizer.flushFallbackMessages(batch);
-        for (const event of newEvents) {
-          state.events.push(event);
-        }
+        const newEvents = state.events.slice(firstNewEvent);
 
         const wasInitialized = state.initialized;
         const prevSession = state.session;
@@ -6529,7 +6747,10 @@ export class CodexDriver implements AgentDriver {
               : {}),
             session: nextSession,
           });
-          this.idToPath.set(nextSession.nativeId, state.filePath);
+          // A watcher can select a successor while this read is in flight.
+          if (!this.idToPath.has(nextSession.nativeId)) {
+            this.idToPath.set(nextSession.nativeId, state.filePath);
+          }
           this.maybePruneCreatedSession(nextSession.nativeId, nextSession);
         } else {
           this.metaCache.delete(state.filePath);
@@ -6558,6 +6779,7 @@ export class CodexDriver implements AgentDriver {
             }
           } else if (
             newEvents.length > 0 ||
+            switched ||
             result.truncated ||
             prevSession.status !== nextSession.status ||
             prevSession.title !== nextSession.title ||
@@ -6738,8 +6960,16 @@ export class CodexDriver implements AgentDriver {
       try {
         const stat = await fsPromises.stat(filePath);
         const cached = this.metaCache.get(filePath);
+        // The native index can commit after the last write to a new rollout.
+        const selected = cached && this.idToPath.get(cached.nativeId);
+        const pendingRevision =
+          cached &&
+          selected !== filePath &&
+          (rolloutRevision(name) || (selected && rolloutRevision(selected))) &&
+          selectedRolloutName(this.getCodexHome(), cached.nativeId) === name;
         if (
           !cached ||
+          pendingRevision ||
           cached.mtimeMs !== stat.mtimeMs ||
           cached.size !== stat.size
         ) {
@@ -6758,7 +6988,11 @@ export class CodexDriver implements AgentDriver {
 
     const existingCached = this.metaCache.get(filePath);
     const knownNativeId = existingCached?.nativeId;
-    if (knownNativeId && this.activeTails.has(knownNativeId)) {
+    if (
+      knownNativeId &&
+      this.idToPath.get(knownNativeId) === filePath &&
+      this.activeTails.has(knownNativeId)
+    ) {
       await this.pollActiveTail(this.activeTails.get(knownNativeId)!, true);
       return;
     }
@@ -6769,6 +7003,9 @@ export class CodexDriver implements AgentDriver {
     } catch {
       if (existingCached) {
         this.metaCache.delete(filePath);
+        if (this.idToPath.get(existingCached.nativeId) !== filePath) {
+          return;
+        }
         this.idToPath.delete(existingCached.nativeId);
         this.activeTails.delete(existingCached.nativeId);
         this.onSessionCb?.({
@@ -6781,6 +7018,12 @@ export class CodexDriver implements AgentDriver {
 
     const indexed = await this.indexFileMetadata(filePath);
     if (!indexed) {
+      const owner = this.metaCache.get(filePath)?.nativeId;
+      const partial = owner && this.activeTails.get(owner);
+      if (partial && partial.historyRetry && partial.filePath !== filePath) {
+        partial.historyRetry.at = 0;
+        await this.pollActiveTail(partial, true);
+      }
       return;
     }
 
