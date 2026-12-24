@@ -3,12 +3,14 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import type { AcpTransport } from "../../agents/drivers/acpClient";
+import { AcpClient, type AcpTransport } from "../../agents/drivers/acpClient";
+import { AcpManagedSessionController } from "../../agents/drivers/acpManagedController";
 import {
   CopilotDriver,
   parseCopilotWorkspaceYaml,
   updateCopilotWorkspaceYamlTitle,
 } from "../../agents/drivers/copilotDriver";
+import { TurnJournal } from "../../agents/turnJournal";
 import { AgentControlError, type SessionStreamEvent } from "../../agents/types";
 
 class ScriptedAcpTransport implements AcpTransport {
@@ -163,6 +165,50 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
   teardown(async () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  test("a failed pre-send refresh skips only this dispatch's journal", async () => {
+    const transport = new ScriptedAcpTransport();
+    let unavailable = false;
+    const tracked: string[] = [];
+    const controller = new AcpManagedSessionController({
+      agentId: "copilot",
+      displayName: "Copilot",
+      busyLockReason: "busy",
+      createClient: (_id, _cwd, callbacks) =>
+        new AcpClient({ label: "test", transport, ...callbacks }),
+      assertNotExternallyLocked: async () => {},
+      onSessionChanged: async () => {},
+      onStreamEvent: () => {},
+      onPollDisk: async () => {
+        if (unavailable) {
+          throw new Error("EACCES");
+        }
+      },
+      beginTurn: (_id, text) => {
+        tracked.push(text);
+        return new TurnJournal(() => {});
+      },
+    });
+    try {
+      for (const text of ["first", "during error", "recovered"]) {
+        unavailable = text === "during error";
+        const result = await controller.sendMessage("demo", workspaceDir, {
+          text,
+        });
+        assert.equal(result.action, "started");
+        assert.equal(!!controller.getTurnJournal("demo"), !unavailable);
+        transport.resolvePrompt();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      assert.deepStrictEqual(tracked, ["first", "recovered"]);
+      assert.equal(
+        transport.sent.filter((m) => m.method === "session/prompt").length,
+        3,
+      );
+    } finally {
+      controller.dispose();
+    }
   });
 
   test("lazy spawn, non-blocking sendMessage, single-turn 409, steer 400, permissions (accept/accept_session/decline/cancel), unified interruptTurn, and idle release", async () => {

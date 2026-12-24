@@ -810,6 +810,61 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     }
   });
 
+  test("distinguishes Claude streaming cancellation from a concurrent model failure after Stop", async () => {
+    const id = "ffffffff-ffff-4fff-8fff-fffffffffff1";
+    const file = await writeClaudeSession(tmpDir, id, { cwd: workspaceDir });
+    const transport = new ScriptedClaudeTransport({ pid: 6300 });
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createStreamClient: (opts) =>
+        new ClaudeStreamClient({ ...opts, transport }),
+    });
+    driver.startWatching(
+      () => {},
+      () => {},
+    );
+    try {
+      await driver.getEvents(id);
+      for (const [prompt, reason, outcome] of [
+        ["stream", "aborted_streaming", "interrupted"],
+        ["cancel", undefined, "interrupted"],
+        ["failure", "error", "failed"],
+      ] as const) {
+        await driver.sendMessage(id, { text: prompt });
+        await fs.appendFile(
+          file,
+          JSON.stringify({
+            type: "user",
+            uuid: prompt,
+            sessionId: id,
+            message: { role: "user", content: prompt },
+          }) + "\n",
+        );
+        await driver.interruptTurn(id);
+        transport.emit({
+          type: "result",
+          is_error: true,
+          subtype: "error_during_execution",
+          terminal_reason: reason,
+          result: reason === "error" ? "Model unavailable" : "Cancelled",
+        });
+        await driver.getEvents(id);
+        const fact = driver
+          .getTurnJournal(id)
+          ?.snapshot()
+          .find((item) => item.opener.id === prompt);
+        assert.equal(fact?.completion.outcome, outcome);
+        if (outcome === "failed") {
+          assert.equal(fact?.reason, "Model unavailable");
+        }
+      }
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("unified interruptTurn works during running and waiting_question, maps error_during_execution to idle, and throws turn_not_running when idle", async () => {
     const sessId = "ffffffff-ffff-4fff-8fff-fffffffffff1";
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });

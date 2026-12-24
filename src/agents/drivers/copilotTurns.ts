@@ -133,10 +133,13 @@ export class CopilotTurns {
     }
   }
   stillWorking(): boolean {
+    if (this.steps.size) {
+      return true;
+    }
     for (const req of this.requests.values()) {
       if (
-        req.id.startsWith("copilot-interaction:") &&
-        (!req.ended || req.pending.size)
+        req.pending.size ||
+        (req.id.startsWith("copilot-interaction:") && !req.ended)
       ) {
         return true;
       }

@@ -247,6 +247,7 @@ interface CopilotNormalizerState {
   turns?: CopilotTurns;
   seq: number;
   turnRunning: boolean;
+  stepEnded?: boolean;
   pendingPermissionIds: Set<string>;
   questionId?: string;
   recordedPermissions?: Set<string>;
@@ -831,6 +832,7 @@ export function normalizeCopilotEventLine(
 
     case "assistant.turn_start": {
       state.turnRunning = true;
+      state.stepEnded = false;
       state.sawError = false;
       push({
         ts,
@@ -1008,6 +1010,7 @@ export function normalizeCopilotEventLine(
     case "session.shutdown":
     case "session.error": {
       const stepEnd = type === "assistant.turn_end";
+      state.stepEnded = stepEnd;
       if (!stepEnd) {
         state.pendingPermissionIds.clear();
         state.recordedPermissions?.clear();
@@ -1051,12 +1054,6 @@ export function normalizeCopilotEventLine(
             }
           : {}),
       });
-      if (stepEnd) {
-        state.turnRunning =
-          !!state.questionId ||
-          state.pendingPermissionIds.size > 0 ||
-          turns.stillWorking();
-      }
       break;
     }
 
@@ -1065,6 +1062,19 @@ export function normalizeCopilotEventLine(
       break;
   }
 
+  // A log can start in the middle of an unowned step. Completing a tool
+  // cannot end that step, but may release a step that has already ended.
+  if (
+    state.stepEnded &&
+    (type === "assistant.turn_end" ||
+      type === "tool.execution_complete" ||
+      type === "permission.completed")
+  ) {
+    state.turnRunning =
+      !!state.questionId ||
+      state.pendingPermissionIds.size > 0 ||
+      turns.stillWorking();
+  }
   return out;
 }
 

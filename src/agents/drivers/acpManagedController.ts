@@ -838,8 +838,19 @@ export class AcpManagedSessionController {
     }
 
     const runtime = await this.ensureRuntime(nativeId, cwd);
-    if (this.opts.beginTurn) {
-      await this.opts.onPollDisk(nativeId);
+    let beginTurn = this.opts.beginTurn;
+    if (beginTurn) {
+      try {
+        await this.opts.onPollDisk(nativeId);
+      } catch (error) {
+        // A stale cursor cannot identify this dispatch. The ACP client can
+        // still accept it, and the next dispatch will refresh independently.
+        beginTurn = undefined;
+        logger.debug(
+          "Skipping managed turn tracking after transcript refresh failed",
+          error,
+        );
+      }
     }
     if (this.disposed || this.runtimes.get(nativeId) !== runtime) {
       throw new AgentControlError(
@@ -858,7 +869,7 @@ export class AcpManagedSessionController {
     runtime.turnInFlight = true;
     runtime.interruptRequested = false;
     runtime.status = "running";
-    runtime.journal = this.opts.beginTurn?.(nativeId, input.text);
+    runtime.journal = beginTurn?.(nativeId, input.text);
     this.opts.onTurnStart?.(nativeId);
     void this.opts.onSessionChanged(nativeId);
 

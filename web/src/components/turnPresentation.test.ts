@@ -89,6 +89,41 @@ function view(
   };
 }
 describe("turn presentation", () => {
+  it("keeps an anonymous Codex start separate from the previous completion", () => {
+    const records: UnifiedEvent[] = [
+      user(1, "A"),
+      text(2, "commentary", "A"),
+      text(3, "final", "A"),
+      end(4, "completed", "A"),
+      { type: "turn_status", seq: 5, ts, status: "running" },
+    ];
+    const before = view(records, "codex", [], true);
+    expect(before.index.awaitingOpener).toBe(true);
+    expect(before.index.owners.has(5)).toBe(false);
+    expect(before.groups[0].turn.completion?.outcome).toBe("completed");
+    const after = view(
+      [...records, thought(6), user(7, "B")],
+      "codex",
+      [],
+      true,
+    );
+    expect(after.index.owners.has(6)).toBe(false);
+    expect(after.index.awaitingOpener).toBe(false);
+    expect(after.groups[0].turn.completion?.outcome).toBe("completed");
+  });
+
+  it("splits Copilot navigation at shutdown even when the same interaction ID returns", () => {
+    const id = "copilot-interaction:a";
+    const records: UnifiedEvent[] = [
+      user(1, id),
+      user(2, id),
+      { type: "turn_status", seq: 3, ts, status: "idle", sessionEnded: true },
+      user(4, id),
+    ];
+    expect(promptIndex(records, "copilot").map((p) => p.turn)).toEqual([
+      1, 1, 2,
+    ]);
+  });
   it.each(["claude", "antigravity", "copilot"] as const)(
     "%s requires its exact last content anchor",
     (agent) => {

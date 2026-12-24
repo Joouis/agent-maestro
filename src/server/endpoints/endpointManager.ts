@@ -3214,6 +3214,16 @@ export class EndpointManager {
           historyPage: !!page,
           maxBodyBytes: SESSION_SNAPSHOT_MAX_BYTES,
         });
+        if (
+          page?.generation &&
+          (Array.isArray(events) || events.generation !== page.generation)
+        ) {
+          throw new EndpointOperationError(
+            409,
+            "transcript_reset",
+            "Transcript changed",
+          );
+        }
         // Older peers may ignore the window and return the entire transcript.
         if (Array.isArray(events)) {
           return transcriptWindow(events, page);
@@ -3221,13 +3231,6 @@ export class EndpointManager {
         const rows = transcriptWindow(events.events, page);
         if (!page?.generation) {
           return rows;
-        }
-        if (events.generation !== page.generation) {
-          throw new EndpointOperationError(
-            409,
-            "transcript_reset",
-            "Transcript changed",
-          );
         }
         const prompts = new Map(
           rows

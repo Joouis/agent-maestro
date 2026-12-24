@@ -6193,27 +6193,46 @@ export class ClaudeDriver implements AgentDriver {
       return;
     }
 
-    const wasInterrupted = runtime.interruptRequested;
-    if (
-      result.terminalReason === "aborted_tools" ||
-      result.stopReason === "aborted_tools"
-    ) {
+    const pendingStop =
+      runtime.interruptRequested &&
+      !result.terminalReason &&
+      !result.stopReason &&
+      (!result.subtype || result.subtype === "error_during_execution");
+    const stopped = [
+      result.terminalReason,
+      result.stopReason,
+      pendingStop && result.isError
+        ? result.result?.trim().toLowerCase()
+        : undefined,
+    ].some(
+      (reason) =>
+        reason === "aborted_tools" ||
+        reason === "aborted_streaming" ||
+        reason === "cancelled" ||
+        reason === "canceled" ||
+        reason === "interrupted",
+    );
+    // A bare error following Stop can precede the transcript's interruption
+    // marker. Preserve an explicit failure even when Stop raced the result.
+    const failed =
+      result.isError && !stopped && !(pendingStop && !result.result?.trim());
+    if (stopped) {
       runtime.journal?.finish("interrupted");
-    } else if (result.isError) {
+    } else if (failed) {
       runtime.journal?.finish(
         "failed",
         result.result?.trim() || "Claude Code turn failed",
       );
     } else if (
-      !wasInterrupted &&
+      !runtime.interruptRequested &&
       result.terminalReason === "completed" &&
       result.stopReason === "end_turn"
     ) {
       runtime.journal?.finish("completed");
     }
     runtime.interruptRequested = false;
-    runtime.status = result.isError && !wasInterrupted ? "error" : "idle";
-    if (result.isError && !wasInterrupted) {
+    runtime.status = failed ? "error" : "idle";
+    if (failed) {
       const failureReason = result.result?.trim() || "Claude Code turn failed";
       this.crashedSessions.set(nativeId, failureReason);
       if (

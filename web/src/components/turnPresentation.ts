@@ -73,7 +73,7 @@ export function indexTurns(
   const openAgy = new Set<string>();
   let overlap = false;
   let current: Turn | undefined;
-  let start: string | undefined;
+  let start: { id?: string } | undefined;
   let previous: Turn | undefined;
   let prose: number[] = [];
   let lastProse = false;
@@ -83,7 +83,7 @@ export function indexTurns(
   };
   for (const e of events) {
     const id = requestId(agent, e.turnId);
-    let owner = id ? native.get(id) : current;
+    let owner = id ? native.get(id) : start ? undefined : current;
     if (agent === "copilot" && e.type === "turn_status") {
       if (e.sessionEnded) {
         copilotSteps.clear();
@@ -100,7 +100,7 @@ export function indexTurns(
       }
     }
     if (e.type === "user_message") {
-      const accepted = id ?? (agent === "codex" || !agent ? start : undefined);
+      const accepted = id ?? start?.id;
       start = undefined;
       boundary();
       if (openAgy.size && !evidence.generation) overlap = true;
@@ -126,12 +126,14 @@ export function indexTurns(
       e.type === "turn_status" &&
       e.status === "running" &&
       (agent === "codex" || !agent) &&
-      !owner
+      (!id || !owner)
     ) {
-      start = id;
+      start = { id };
+      owner = undefined;
     } else if (
       id &&
       !owner &&
+      !start &&
       current &&
       !current.id &&
       agent !== "copilot" &&
@@ -224,7 +226,7 @@ export function indexTurns(
           owner.completion = e.completion;
         owner.candidate = e.status === "idle";
       }
-      if (!id || id === start) start = undefined;
+      if (!id || id === start?.id) start = undefined;
       continue;
     }
     if (owner) {

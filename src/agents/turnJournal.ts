@@ -27,7 +27,8 @@ interface Dispatch {
   afterSeq: number;
   started: number;
   text: string;
-  lastMessageId?: string;
+  // null means text arrived without an ID. undefined means no reply yet.
+  lastMessageId?: string | null;
   result?: TurnCompletion;
   reason?: string;
   ambiguous: boolean;
@@ -42,6 +43,7 @@ export class TurnJournal {
   readonly generation = randomUUID();
   private readonly recorded = new Map<number, TurnOutcome>();
   private readonly live = new Map<number, TurnOutcome>();
+  private readonly missingOpeners = new Map<string, number>();
   private dispatch?: Dispatch;
   constructor(private readonly emit: (outcome: TurnOutcome) => void) {}
 
@@ -83,24 +85,38 @@ export class TurnJournal {
 
   begin(events: UnifiedEvent[], text: string, partial = false): void {
     const prior = this.dispatch;
-    // A delayed opener for A must never be assigned to B on a shared cursor.
-    const ambiguous =
-      partial ||
-      (!!prior &&
-        (prior.ambiguous ||
-          !events.slice(prior.after).some((e) => e.type === "user_message")));
+    if (prior) {
+      // Account for late openers only at the next cursor. One recorded
+      // prompt cannot settle two identical sends or an unrelated dispatch.
+      const missing = this.missingOpeners;
+      missing.set(prior.text, (missing.get(prior.text) ?? 0) + 1);
+      const seen = new Set<string>();
+      for (const event of events.slice(prior.after)) {
+        if (event.type !== "user_message" || seen.has(event.id)) {
+          continue;
+        }
+        seen.add(event.id);
+        const prompt = event.text.trim();
+        const count = missing.get(prompt);
+        if (count === 1) {
+          missing.delete(prompt);
+        } else if (count) {
+          missing.set(prompt, count - 1);
+        }
+      }
+    }
     this.dispatch = {
       after: events.length,
       afterSeq: events.at(-1)?.seq ?? 0,
       started: Date.now(),
       text: text.trim(),
-      ambiguous,
+      ambiguous: partial || this.missingOpeners.size > 0,
     };
   }
 
   message(id: string | undefined): void {
     if (this.dispatch && !this.dispatch.result) {
-      this.dispatch.lastMessageId = id;
+      this.dispatch.lastMessageId = id ?? null;
     }
   }
 
@@ -121,7 +137,7 @@ export class TurnJournal {
     agyContent?: number,
   ): void {
     const run = this.dispatch;
-    if (!run?.result || run.ambiguous) {
+    if (!run?.result) {
       return;
     }
     const batch = events.slice(run.after);
@@ -195,7 +211,8 @@ export class TurnJournal {
           ? id === "step-" + agyStep &&
             content.id === "agy-assistant-" + agyStep
           : content.id === id);
-    const ready = !partial && !pending.size && (matched || (!id && !content));
+    const ready =
+      !partial && !pending.size && (matched || (id === undefined && !content));
     if (
       success &&
       (!ready ||
@@ -205,6 +222,14 @@ export class TurnJournal {
         content.phase === "commentary" ||
         (agent === "claude" ? content.phase !== "final" : !end))
     ) {
+      return;
+    }
+    if (run.ambiguous) {
+      // An independently matched final reply bounds future dispatches even
+      // when this dispatch began with an unread or incomplete transcript.
+      if (success) {
+        this.missingOpeners.clear();
+      }
       return;
     }
     const outcome: TurnOutcome = {

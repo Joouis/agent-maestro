@@ -349,6 +349,7 @@ interface AgyNormalizerState {
   unresolved?: number;
   anonymousResults?: number;
   overlap?: "waiting" | "batch" | "unverified";
+  nativeOnly?: Map<string, string | null>;
   batch?: number;
   hasPrompt?: boolean;
   finalStep?: number;
@@ -557,6 +558,7 @@ function clearAgyCalls(state: AgyNormalizerState): void {
   }
   state.anonymousResults = 0;
   state.pendingToolCallIds = [];
+  state.nativeOnly?.clear();
 }
 
 function createAgyNormalizerState(): AgyNormalizerState {
@@ -654,16 +656,23 @@ export function normalizeAgyTranscriptLine(
       const rawContent =
         typeof entry.content === "string" ? entry.content.trim() : "";
       const rawTools = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
-      if (state.overlap === "unverified") {
-        state.pendingToolCallIds = [];
-      }
-      if (state.overlap === "batch") {
+      if (state.overlap === "unverified" || state.overlap === "batch") {
+        // A continuation retires the positional queue. A later named result
+        // can still identify a unique call from an earlier planner step.
+        const retained = (state.nativeOnly ??= new Map());
+        for (const { nativeId, callId } of state.pendingToolCallIds) {
+          if (nativeId) {
+            retained.set(nativeId, retained.has(nativeId) ? null : callId);
+          }
+        }
         // A missing result makes later positional matches unprovable on this client.
-        state.overlap =
-          state.unresolved ||
-          state.pendingToolCallIds.length > (state.anonymousResults ?? 0)
-            ? "unverified"
-            : undefined;
+        if (state.overlap === "batch") {
+          state.overlap =
+            state.unresolved ||
+            state.pendingToolCallIds.length > (state.anonymousResults ?? 0)
+              ? "unverified"
+              : undefined;
+        }
         state.pendingToolCallIds = [];
         state.unresolved = undefined;
         state.anonymousResults = 0;
@@ -754,11 +763,17 @@ export function normalizeAgyTranscriptLine(
       const index = nativeId
         ? state.pendingToolCallIds.findIndex((c) => c.nativeId === nativeId)
         : 0;
+      const retained = nativeId ? state.nativeOnly?.get(nativeId) : undefined;
       const uncertain = !nativeId && !!state.overlap;
-      const paired =
-        uncertain || index < 0
-          ? undefined
-          : state.pendingToolCallIds.splice(index, 1)[0];
+      let matched: string | undefined;
+      if (nativeId && retained !== undefined) {
+        if (index < 0 && retained !== null) {
+          matched = retained;
+          state.nativeOnly?.delete(nativeId);
+        }
+      } else if (!uncertain && index >= 0) {
+        matched = state.pendingToolCallIds.splice(index, 1)[0]?.callId;
+      }
       if (uncertain && state.overlap !== "unverified") {
         if (state.unresolved) {
           state.unresolved--;
@@ -771,7 +786,7 @@ export function normalizeAgyTranscriptLine(
         }
       }
       const callId =
-        paired?.callId ??
+        matched ??
         (state.overlap === "unverified"
           ? "agy-batch-" + state.batch + "-result-" + stepIndex
           : "agy-result-" + stepIndex);
@@ -817,6 +832,7 @@ export function normalizeAgyTranscriptLine(
     }
 
     case "ERROR_MESSAGE": {
+      const owned = state.hasPrompt && !state.overlap;
       clearAgyCalls(state);
       state.lastStepKind = "error";
       const errText =
@@ -826,9 +842,7 @@ export function normalizeAgyTranscriptLine(
         ts,
         type: "turn_status",
         status: "error",
-        ...(state.hasPrompt
-          ? { completion: { outcome: "failed" as const } }
-          : {}),
+        ...(owned ? { completion: { outcome: "failed" as const } } : {}),
         ...(errText ? { error: errText } : {}),
       });
       break;

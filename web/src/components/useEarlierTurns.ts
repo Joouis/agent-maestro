@@ -51,8 +51,9 @@ export function useEarlierTurns(
       );
       if (request.signal.aborted) return;
       if (
-        !Array.isArray(page) &&
-        (!generation || page.generation !== generation)
+        Array.isArray(page)
+          ? !!generation
+          : !generation || page.generation !== generation
       ) {
         onReset?.();
         return;

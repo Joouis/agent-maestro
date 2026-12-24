@@ -20,6 +20,8 @@ export function promptIndex(
   let turn = 0,
     occurrence = 0;
   for (const event of events) {
+    if (event.type === "turn_status" && event.sessionEnded)
+      lastTurn = undefined;
     if (event.type !== "user_message") continue;
     const id = requestId(agentId, event.turnId);
     if (!id || lastTurn !== id) {

@@ -98,6 +98,7 @@ export type TranscriptBlock =
   | (UserBubbleBlock & { kind: "question_answer"; readingKey: string })
   | {
       kind: "turn_error";
+      readingKey?: string;
       confirmed?: boolean;
       stopped?: boolean;
       seq: number;
@@ -622,6 +623,7 @@ export function buildTranscriptBlocks(
       seq: t.opener.seq,
       ts: t.opener.ts,
       id: "outcome-" + t.opener.seq,
+      readingKey: "outcome:" + t.opener.id,
       turnId: t.id,
       confirmed: true,
       stopped: outcome === "interrupted",
@@ -1582,7 +1584,7 @@ export function TranscriptBlockView({
       const Icon = block.stopped ? CircleStop : AlertCircle;
       return (
         <div
-          data-reading-key={"error:" + block.id}
+          data-reading-key={block.readingKey ?? "error:" + block.id}
           data-reading-seq={block.seq}
           className="group px-1 py-0.5"
         >

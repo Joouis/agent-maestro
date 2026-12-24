@@ -42,6 +42,29 @@ afterEach(() => {
 });
 
 describe("Podium turn paging", () => {
+  it("resets a generation-bound request when a peer returns a legacy array", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(page(1, 2)));
+    const reset = vi.fn(),
+      commit = vi.fn();
+    const { result } = renderHook(() => {
+      const [events, set] = useState([event(3)]);
+      const earlier = useEarlierTurns(
+        "ep:p:codex:s",
+        3,
+        set,
+        undefined,
+        "g",
+        commit,
+        reset,
+      );
+      return { events, earlier };
+    });
+    await act(async () => result.current.earlier?.load());
+    expect(reset).toHaveBeenCalledOnce();
+    expect(commit).not.toHaveBeenCalled();
+    expect(result.current.events).toEqual([event(3)]);
+  });
+
   it("rejects a mismatched page and ignores an old subscription on a delayed response", async () => {
     const late = deferredPage();
     const fetchPage = vi

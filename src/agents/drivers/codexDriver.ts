@@ -1323,6 +1323,9 @@ export class CodexRolloutNormalizer {
       const start = this.started.get(turnId);
       if (identified) {
         this.started.delete(turnId);
+        if (!this.started.size) {
+          this.ambiguousStart = false;
+        }
       }
       const duration =
         typeof payload.duration_ms === "number" && payload.duration_ms > 0

@@ -3700,6 +3700,33 @@ describe("inline turn disclosure", () => {
     expect(f.isConnected).toBe(true);
     expect(f.getAttribute("aria-expanded")).toBe("true");
   });
+  it("anchors supplemental failures to the recorded prompt across renumbering", () => {
+    const show = (seq: number) =>
+      pane([{ type: "user_message", seq, id: "stable", ts, text: "request" }], {
+        history: {
+          generation: "g",
+          outcomes: [
+            {
+              generation: "g",
+              opener: { seq, id: "stable" },
+              phase: "confirmed",
+              completion: { outcome: "failed" },
+              reason: "Recorded failure",
+            },
+          ],
+        },
+      });
+    const { rerender } = render(show(1));
+    for (const seq of [1, 23]) {
+      rerender(show(seq));
+      const row = screen
+        .getByText("Recorded failure")
+        .closest("[data-reading-key]");
+      expect(row?.getAttribute("data-reading-key")).toBe("outcome:stable");
+      expect(row?.getAttribute("data-reading-seq")).toBe(String(seq));
+    }
+  });
+
   it("keeps a pinned group focused as disconnect exposes its tools", () => {
     const events = [start[0], command(2, "running"), command(3, "running")];
     const { rerender } = renderPane(events, running);
