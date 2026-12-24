@@ -1028,6 +1028,85 @@ suite("CodexDriver Test Suite", () => {
       }
     });
 
+    for (const entry of [
+      "list limit 1",
+      "full list",
+      "direct",
+      "day scan",
+      "cached original",
+      "cached original outside the lookup limit",
+    ] as const) {
+      test(
+        "an earlier-named same-day revision wins without SQLite via " + entry,
+        async () => {
+          const dir = path.dirname(file(first));
+          await fs.mkdir(dir, { recursive: true });
+          await fs.rename(
+            file(),
+            path.join(dir, "rollout-2026-12-23T15-30-00-" + id + ".jsonl"),
+          );
+          const driver = makeDriver();
+          try {
+            if (entry.startsWith("cached original")) {
+              assert.deepStrictEqual(await messages(driver), [
+                "保留这一轮",
+                "retracted",
+              ]);
+            }
+            if (entry === "cached original outside the lookup limit") {
+              for (let i = 0; i < 201; i++) {
+                await writeJsonl(
+                  path.join(
+                    tmpDir,
+                    "sessions",
+                    "2026",
+                    "12",
+                    "24",
+                    "rollout-newer-" + i + ".jsonl",
+                  ),
+                  [{}],
+                );
+              }
+            }
+            await writeJsonl(file(first), changed);
+            if (entry === "day scan") {
+              const models: Array<string | undefined> = [];
+              driver.startWatching(
+                (delta) => {
+                  if (delta.type === "session_upsert") {
+                    models.push(delta.session?.config?.model);
+                  }
+                },
+                () => {},
+              );
+              await driver["scanDayDirForChanges"](dir);
+              assert.deepStrictEqual(models, ["new-model"]);
+            }
+            if (entry === "list limit 1" || entry === "full list") {
+              const rows = await driver.listSessions(
+                entry === "list limit 1" ? 1 : undefined,
+              );
+              assert.deepStrictEqual(
+                rows.map((row) => row.config?.model),
+                ["new-model"],
+              );
+            }
+            assert.deepStrictEqual(await messages(driver), [
+              "保留这一轮",
+              "edited",
+            ]);
+            assert.equal(driver.requiresReplayOnResume(id), true);
+            assert.equal(
+              typeof (await driver.externalReplyState(id)),
+              "string",
+            );
+          } finally {
+            driver.dispose();
+          }
+        },
+      );
+    }
+
     test("a same-second revision takes priority over its unsuffixed original", async () => {
       await writeJsonl(file(first), changed);
       await fs.rename(file(), file(first).replace("_" + first, ""));

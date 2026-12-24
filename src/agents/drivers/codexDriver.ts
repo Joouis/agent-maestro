@@ -523,6 +523,13 @@ interface RolloutMeta {
   forkedFromId?: string;
 }
 
+type DayRevisions = ReadonlyMap<string, readonly string[]>;
+
+interface RolloutCandidate {
+  filePath: string;
+  dayRevisions: DayRevisions;
+}
+
 interface IndexedFile {
   filePath: string;
   historyParentId?: string;
@@ -2000,8 +2007,6 @@ async function listSortedSubdirsDesc(dirPath: string): Promise<string[]> {
 async function listRolloutFilesDesc(dirPath: string): Promise<string[]> {
   try {
     const entries = await fsPromises.readdir(dirPath, { withFileTypes: true });
-    // For identical timestamps, visit the revision suffix (_) before the
-    // original extension (.). Locale collation can reverse these two.
     return entries
       .filter((e) => e.isFile() && ROLLOUT_FILE_PATTERN.test(e.name))
       .map((e) => e.name)
@@ -2010,6 +2015,21 @@ async function listRolloutFilesDesc(dirPath: string): Promise<string[]> {
   } catch {
     return [];
   }
+}
+
+// A retired original may sort first. Group names before any caller can stop
+// at its list limit, without opening unrelated rollouts.
+function groupDayRevisions(names: string[]): DayRevisions {
+  const groups = new Map<string, string[]>();
+  for (const name of names) {
+    const revision = rolloutRevision(name);
+    if (revision) {
+      const siblings = groups.get(revision.threadId) ?? [];
+      siblings.push(name);
+      groups.set(revision.threadId, siblings);
+    }
+  }
+  return groups;
 }
 
 function isActiveWriterError(error: unknown): boolean {
@@ -6194,9 +6214,9 @@ export class CodexDriver implements AgentDriver {
   }
 
   // Yield newest paths first so each caller can stop at its own limit.
-  private async *recentRolloutPaths(
+  private async *recentRolloutCandidates(
     sessionsRoot: string,
-  ): AsyncGenerator<string> {
+  ): AsyncGenerator<RolloutCandidate> {
     const years = await listSortedSubdirsDesc(sessionsRoot);
 
     for (const year of years) {
@@ -6208,8 +6228,9 @@ export class CodexDriver implements AgentDriver {
         for (const day of days) {
           const dayDir = path.join(monthDir, day);
           const names = await listRolloutFilesDesc(dayDir);
+          const dayRevisions = groupDayRevisions(names);
           for (const name of names) {
-            yield path.join(dayDir, name);
+            yield { filePath: path.join(dayDir, name), dayRevisions };
           }
         }
       }
@@ -6221,12 +6242,14 @@ export class CodexDriver implements AgentDriver {
     limit: number,
   ): Promise<Map<string, UnifiedSession>> {
     const sessions = new Map<string, UnifiedSession>();
-    for await (const filePath of this.recentRolloutPaths(sessionsRoot)) {
+    for await (const { filePath, dayRevisions } of this.recentRolloutCandidates(
+      sessionsRoot,
+    )) {
       const revision = rolloutRevision(filePath);
       if (revision && sessions.has(revision.threadId)) {
         continue;
       }
-      const indexed = await this.indexFileMetadata(filePath);
+      const indexed = await this.indexFileMetadata(filePath, dayRevisions);
       if (!indexed) {
         continue;
       }
@@ -6260,11 +6283,14 @@ export class CodexDriver implements AgentDriver {
 
   // Several reverts can share one timestamp. UUID order says nothing about
   // ancestry, so use the existing newest-first order only among leaf revisions.
-  private async latestRevisionInDay(file: IndexedFile): Promise<IndexedFile> {
+  private async latestRevisionInDay(
+    file: IndexedFile,
+    names?: readonly string[],
+  ): Promise<IndexedFile> {
     const dir = path.dirname(file.filePath);
     const candidates = new Map<string, IndexedFile>();
     const parents = new Set<string>();
-    for (const name of await listRolloutFilesDesc(dir)) {
+    for (const name of names ?? (await listRolloutFilesDesc(dir))) {
       const revision = rolloutRevision(name);
       if (revision?.threadId !== file.nativeId) {
         continue;
@@ -6292,20 +6318,19 @@ export class CodexDriver implements AgentDriver {
 
   private async indexFileMetadata(
     filePath: string,
+    dayRevisions?: DayRevisions,
   ): Promise<IndexedFile | undefined> {
     let indexed = await this.readFileMetadata(filePath);
     if (!indexed) {
       return;
     }
     const { nativeId } = indexed;
-    const revision = rolloutRevision(filePath);
-    if (revision) {
-      this.revisedThreads.add(nativeId);
-    }
-    // A retired original remains readable. Native selection wins even if its
-    // replacement is not yet readable. Without it, prefer the latest revision.
+    // Native selection wins even when its replacement is not yet readable.
     const selected = selectedRolloutName(this.getCodexHome(), nativeId);
     if (selected) {
+      if (rolloutRevision(filePath) || dayRevisions?.has(nativeId)) {
+        this.revisedThreads.add(nativeId);
+      }
       if (selected !== path.basename(filePath)) {
         return;
       }
@@ -6314,12 +6339,20 @@ export class CodexDriver implements AgentDriver {
       if (
         current &&
         rolloutRevision(current) &&
-        (!revision || path.dirname(current) > path.dirname(filePath))
+        path.dirname(current) > path.dirname(filePath)
       ) {
         return;
       }
-      if (revision) {
-        indexed = await this.latestRevisionInDay(indexed);
+      if (!dayRevisions || dayRevisions.has(nativeId)) {
+        indexed = await this.latestRevisionInDay(
+          indexed,
+          dayRevisions?.get(nativeId),
+        );
+      }
+      if (rolloutRevision(indexed.filePath)) {
+        this.revisedThreads.add(nativeId);
+      } else if (current && rolloutRevision(current)) {
+        return;
       }
     }
     this.idToPath.set(nativeId, indexed.filePath);
@@ -6448,16 +6481,17 @@ export class CodexDriver implements AgentDriver {
       ) {
         return known;
       }
-      for await (const candidate of this.recentRolloutPaths(
-        this.getSessionsRoot(),
-      )) {
-        if (path.basename(candidate) !== selected) {
-          if (rolloutRevision(candidate)?.threadId === nativeId) {
-            this.revisedThreads.add(nativeId);
-          }
+      for await (const {
+        filePath,
+        dayRevisions,
+      } of this.recentRolloutCandidates(this.getSessionsRoot())) {
+        if (dayRevisions.has(nativeId)) {
+          this.revisedThreads.add(nativeId);
+        }
+        if (path.basename(filePath) !== selected) {
           continue;
         }
-        const indexed = await this.indexFileMetadata(candidate);
+        const indexed = await this.indexFileMetadata(filePath, dayRevisions);
         if (indexed?.nativeId === nativeId) {
           return indexed.filePath;
         }
@@ -6468,69 +6502,51 @@ export class CodexDriver implements AgentDriver {
       }
       return;
     }
-    if (known) {
-      if (await this.isNonEmptyRegularFile(known)) {
-        if (/^[a-f0-9-]{36}$/i.test(nativeId)) {
-          let checked = 0;
-          for await (const candidate of this.recentRolloutPaths(
-            this.getSessionsRoot(),
-          )) {
-            const revision = rolloutRevision(candidate);
-            if (
-              (candidate === known && !revision) ||
-              ++checked > DIRECT_LOOKUP_LIMIT
-            ) {
-              break;
-            }
-            if (revision?.threadId === nativeId) {
-              const indexed = await this.indexFileMetadata(candidate);
-              if (indexed) {
-                return indexed.filePath;
-              }
-            }
-          }
-        }
-        return this.idToPath.get(nativeId);
-      }
+    let fallback = known;
+    if (known && !(await this.isNonEmptyRegularFile(known))) {
       if (this.idToPath.get(nativeId) === known) {
         this.idToPath.delete(nativeId);
       }
+      fallback = undefined;
+    }
+    // A newly created thread can have a known path before its first write.
+    const expected = this.createdSessions.get(nativeId)?.expectedRolloutPath;
+    if (!fallback && expected && (await this.isNonEmptyRegularFile(expected))) {
+      fallback = expected;
     }
 
-    // Check expected rollout path recorded during `thread/start` without mutating
-    // `idToPath` until the file actually materializes on disk with content.
-    const expectedPath =
-      this.createdSessions.get(nativeId)?.expectedRolloutPath;
-    if (expectedPath && (await this.isNonEmptyRegularFile(expectedPath))) {
-      this.idToPath.set(nativeId, expectedPath);
-      return expectedPath;
-    }
-
-    // Direct lookup includes subagents and prefers a filename match.
-    const files: string[] = [];
-    for await (const filePath of this.recentRolloutPaths(
+    // A filename match identifies a thread, but the selected history may be
+    // in a different file in the same directory, even for a cached original.
+    const files: RolloutCandidate[] = [];
+    for await (const candidate of this.recentRolloutCandidates(
       this.getSessionsRoot(),
     )) {
-      if (!(await this.isNonEmptyRegularFile(filePath))) {
+      const { filePath, dayRevisions } = candidate;
+      if (!fallback && !(await this.isNonEmptyRegularFile(filePath))) {
         continue;
       }
       const revision = rolloutRevision(filePath);
-      if (revision?.threadId === nativeId) {
-        const indexed = await this.indexFileMetadata(filePath);
-        if (indexed) {
+      const matches = revision
+        ? revision.threadId === nativeId
+        : filePath.endsWith(nativeId + ".jsonl");
+      if (filePath === fallback || matches) {
+        const indexed = await this.indexFileMetadata(filePath, dayRevisions);
+        if (indexed?.nativeId === nativeId) {
           return indexed.filePath;
         }
-      } else if (!revision && filePath.endsWith(`${nativeId}.jsonl`)) {
-        this.idToPath.set(nativeId, filePath);
-        return filePath;
       }
-      files.push(filePath);
+      files.push(candidate);
       if (files.length >= DIRECT_LOOKUP_LIMIT) {
         break;
       }
     }
-    for (const filePath of files) {
-      const indexed = await this.indexFileMetadata(filePath);
+    // The bounded scan may never reach the cached file's day.
+    if (fallback) {
+      const indexed = await this.indexFileMetadata(fallback);
+      return indexed?.nativeId === nativeId ? indexed.filePath : undefined;
+    }
+    for (const { filePath, dayRevisions } of files) {
+      const indexed = await this.indexFileMetadata(filePath, dayRevisions);
       if (indexed?.nativeId === nativeId) {
         return indexed.filePath;
       }
@@ -6616,7 +6632,7 @@ export class CodexDriver implements AgentDriver {
       return await retainedRolloutSegments(
         filePath,
         header,
-        this.recentRolloutPaths(this.getSessionsRoot()),
+        this.recentRolloutCandidates(this.getSessionsRoot()),
       );
     } catch (error) {
       logger.debug("Could not restore the retained Codex history", error);
@@ -7021,6 +7037,7 @@ export class CodexDriver implements AgentDriver {
 
   private async scanDayDirForChanges(dirPath: string): Promise<void> {
     const names = await listRolloutFilesDesc(dirPath);
+    const dayRevisions = groupDayRevisions(names);
     for (const name of names) {
       const filePath = path.join(dirPath, name);
       try {
@@ -7039,7 +7056,7 @@ export class CodexDriver implements AgentDriver {
           cached.mtimeMs !== stat.mtimeMs ||
           cached.size !== stat.size
         ) {
-          await this.handleWatchedFileChange(filePath);
+          await this.handleWatchedFileChange(filePath, dayRevisions);
         }
       } catch {
         // File vanished between readdir and stat.
@@ -7047,7 +7064,10 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
-  private async handleWatchedFileChange(filePath: string): Promise<void> {
+  private async handleWatchedFileChange(
+    filePath: string,
+    dayRevisions?: DayRevisions,
+  ): Promise<void> {
     if (!this.watching) {
       return;
     }
@@ -7082,7 +7102,7 @@ export class CodexDriver implements AgentDriver {
       return;
     }
 
-    const indexed = await this.indexFileMetadata(filePath);
+    const indexed = await this.indexFileMetadata(filePath, dayRevisions);
     if (!indexed) {
       const owner = this.metaCache.get(filePath)?.nativeId;
       const partial = owner && this.activeTails.get(owner);

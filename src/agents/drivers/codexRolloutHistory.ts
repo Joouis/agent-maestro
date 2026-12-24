@@ -125,7 +125,7 @@ async function readPrefix(file: string, bytes: number): Promise<string[]> {
 export async function retainedRolloutSegments(
   file: string,
   firstLine: string,
-  paths: AsyncIterable<string>,
+  paths: AsyncIterable<{ filePath: string }>,
 ): Promise<string[][]> {
   const revision = rolloutRevision(file);
   if (!revision) {
@@ -141,7 +141,7 @@ export async function retainedRolloutSegments(
   // Timestamps and suffixes need not sort in parent order. Keep only this
   // thread's candidates, stopping as soon as the entire chain is known.
   const available = new Map<string, string>();
-  for await (const candidate of paths) {
+  for await (const { filePath: candidate } of paths) {
     const name = path.basename(candidate);
     if (name.endsWith("-" + threadId + ".jsonl")) {
       available.set(threadId, candidate);
