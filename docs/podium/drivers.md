@@ -130,7 +130,9 @@ The optional [user extension](../../assets/copilot/extension.mjs) and [AM connec
 
 ## Antigravity CLI
 
-[AgyDriver](../../src/agents/drivers/agyDriver.ts) reads `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl`. Annotations and `history.jsonl` supply titles and working directories. When history lacks a directory, default-home ACP discovery can supply it. Conversation files and presence evidence help distinguish top-level sessions from subagent logs. This avoids a native SQLite dependency.
+[AgyDriver](../../src/agents/drivers/agyDriver.ts) prefers `<agyHome>/brain/<id>/.system_generated/logs/transcript_full.jsonl` for history and live updates. If the full log is missing, empty or unreadable, Podium falls back to `transcript.jsonl` in the same directory. That log can omit the middle of long replies and mark the gap with `<truncated … bytes>`. When the full log becomes available, Podium replays it to restore the missing text.
+
+Annotations and `history.jsonl` supply titles and working directories. When history lacks a directory, default-home ACP discovery can supply it. Conversation files and presence evidence help distinguish top-level sessions from subagent logs. This avoids a native SQLite dependency.
 
 The 1.5.28 client joined relative home flags under the OS home directory. AM supports the default `~/.gemini/antigravity-cli` and can express an eligible two-component path under the home using the native flags. A custom storage path that the CLI cannot represent must not silently launch a runtime in the default home.
 

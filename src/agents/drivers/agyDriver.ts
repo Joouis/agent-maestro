@@ -364,9 +364,13 @@ interface AgyNormalizerState {
     | "error";
 }
 
+interface AgyTranscript {
+  filePath: string;
+  stat: fs.Stats;
+}
+
 interface AgySessionTail {
   nativeId: string;
-  transcriptPath: string;
   tailer: JsonlTailer;
   normalizer: AgyNormalizerState;
   events: UnifiedEvent[];
@@ -536,7 +540,7 @@ function createAgyNormalizerState(): AgyNormalizerState {
 }
 
 /**
- * Normalizes a single line from Antigravity's `transcript.jsonl` into zero or
+ * Normalizes a single line from an Antigravity transcript into zero or
  * more `UnifiedEvent` records.
  */
 export function normalizeAgyTranscriptLine(
@@ -821,7 +825,7 @@ function parseAgyConversationsListActiveIds(stdout: string): Set<string> {
 
 /**
  * Antigravity CLI (`agy`) driver for Podium:
- * - Passive live watch via `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl`
+ * - Passive live watch via the full or compact transcript in `<agyHome>/brain/<id>/.system_generated/logs/`
  * - Plain-text metadata (`annotations/<id>.pbtxt`, `history.jsonl`, optional cached ACP `session/list`)
  * - Non-blocking presence lock detection (`presence/<id>.lock` via `flock -n` or `agy conversations list`)
  * - Managed control (prompts, inline ACP approvals, cancel) via `agy acp --stdio`
@@ -883,7 +887,7 @@ export class AgyDriver implements AgentDriver {
     string,
     Promise<AgySessionTail | undefined>
   >();
-  /** Fileless/newly-created sessions tracked until canonical transcript.jsonl lands. */
+  /** Fileless/newly-created sessions tracked until a transcript lands. */
   private readonly createdSessions = new Map<
     string,
     { cwd: string; title: string; createdAt: string; config?: SessionConfig }
@@ -2281,12 +2285,7 @@ export class AgyDriver implements AgentDriver {
   }
 
   private async hasDiskTranscript(nativeId: string): Promise<boolean> {
-    try {
-      const st = await fsPromises.lstat(this.getTranscriptPath(nativeId));
-      return st.isFile() && !st.isSymbolicLink() && st.size > 0;
-    } catch {
-      return false;
-    }
+    return Boolean((await this.resolveTranscript(nativeId))?.stat.size);
   }
 
   private async handlePostRuntimeClose(
@@ -2974,22 +2973,41 @@ export class AgyDriver implements AgentDriver {
     return value;
   }
 
-  private getTranscriptPath(nativeId: string): string {
-    return path.join(
+  private async resolveTranscript(
+    nativeId: string,
+  ): Promise<AgyTranscript | undefined> {
+    const logsDir = path.join(
       this.getAgyHome(),
       "brain",
       nativeId,
       ".system_generated",
       "logs",
-      "transcript.jsonl",
     );
+    // The compact log can replace the middle of a reply with <truncated N bytes>.
+    let empty: AgyTranscript | undefined;
+    for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
+      const filePath = path.join(logsDir, name);
+      try {
+        const stat = await fsPromises.lstat(filePath);
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          continue;
+        }
+        await fsPromises.access(filePath, fs.constants.R_OK);
+        if (stat.size > 0) {
+          return { filePath, stat };
+        }
+        empty ??= { filePath, stat };
+      } catch {
+        // Older clients may only write the compact log.
+      }
+    }
+    // Keep an empty file watchable without treating it as persisted history.
+    return empty;
   }
 
   private async discoverBrainSessions(
     throwOnError = false,
-  ): Promise<
-    Array<{ nativeId: string; transcriptPath: string; mtimeMs: number }>
-  > {
+  ): Promise<Array<{ nativeId: string; mtimeMs: number }>> {
     const agyHome = this.getAgyHome();
     const brainDir = path.join(agyHome, "brain");
     let entries: fs.Dirent[];
@@ -3007,11 +3025,7 @@ export class AgyDriver implements AgentDriver {
     // lock nor a history entry.
     const knownMainIds = await this.collectMainConversationIds(agyHome);
 
-    const found: Array<{
-      nativeId: string;
-      transcriptPath: string;
-      mtimeMs: number;
-    }> = [];
+    const found: Array<{ nativeId: string; mtimeMs: number }> = [];
 
     for (const entry of entries) {
       if (entry.name.startsWith(".") || !isSafeNativeId(entry.name)) {
@@ -3023,38 +3037,22 @@ export class AgyDriver implements AgentDriver {
       if (knownMainIds && !knownMainIds.has(entry.name)) {
         continue;
       }
-      const transcriptPath = this.getTranscriptPath(entry.name);
-      try {
-        const st = await fsPromises.lstat(transcriptPath);
-        if (!st.isFile() || st.isSymbolicLink() || st.size === 0) {
-          throw new Error("missing or empty transcript");
+      const transcript = await this.resolveTranscript(entry.name);
+      if (transcript?.stat.size) {
+        found.push({ nativeId: entry.name, mtimeMs: transcript.stat.mtimeMs });
+      } else if (await this.hasForkMarkerWithDb(entry.name)) {
+        // Only marked Podium forks qualify before the first transcript arrives.
+        let mtimeMs = Date.now();
+        try {
+          const [markerStat, dbStat] = await Promise.all([
+            fsPromises.lstat(this.getForkMarkerPath(entry.name)),
+            fsPromises.lstat(this.getConversationDbPath(entry.name)),
+          ]);
+          mtimeMs = Math.max(markerStat.mtimeMs, dbStat.mtimeMs);
+        } catch {
+          // Use current timestamp fallback.
         }
-        found.push({
-          nativeId: entry.name,
-          transcriptPath,
-          mtimeMs: st.mtimeMs,
-        });
-      } catch {
-        // Also admit pre-transcript Podium forks that have BOTH a valid
-        // `.podium-fork.json` marker AND a non-empty `conversations/<id>.db`
-        // (cleanly excluding internal `.db`-only subagents).
-        if (await this.hasForkMarkerWithDb(entry.name)) {
-          let mtimeMs = Date.now();
-          try {
-            const [markerStat, dbStat] = await Promise.all([
-              fsPromises.lstat(this.getForkMarkerPath(entry.name)),
-              fsPromises.lstat(this.getConversationDbPath(entry.name)),
-            ]);
-            mtimeMs = Math.max(markerStat.mtimeMs, dbStat.mtimeMs);
-          } catch {
-            // Use current timestamp fallback.
-          }
-          found.push({
-            nativeId: entry.name,
-            transcriptPath,
-            mtimeMs,
-          });
-        }
+        found.push({ nativeId: entry.name, mtimeMs });
       }
     }
 
@@ -3392,13 +3390,8 @@ export class AgyDriver implements AgentDriver {
       return pending;
     }
     const task = (async (): Promise<AgySessionTail | undefined> => {
-      const transcriptPath = this.getTranscriptPath(nativeId);
-      try {
-        const st = await fsPromises.lstat(transcriptPath);
-        if (!st.isFile() || st.isSymbolicLink()) {
-          return undefined;
-        }
-      } catch {
+      const transcript = await this.resolveTranscript(nativeId);
+      if (!transcript) {
         return undefined;
       }
 
@@ -3409,8 +3402,7 @@ export class AgyDriver implements AgentDriver {
 
       const tail: AgySessionTail = {
         nativeId,
-        transcriptPath,
-        tailer: new JsonlTailer(transcriptPath),
+        tailer: new JsonlTailer(transcript.filePath),
         normalizer: createAgyNormalizerState(),
         events: [],
         lastMtimeMs: 0,
@@ -3455,13 +3447,29 @@ export class AgyDriver implements AgentDriver {
     }
     let changed = false;
     const run = async () => {
-      const result = await tail.tailer.readNewLines();
+      const transcript = await this.resolveTranscript(tail.nativeId);
+      if (!transcript) {
+        tail.pendingEmitEvents = false;
+        return;
+      }
+      // Byte offsets and partial lines belong to one file. Switch inside the
+      // serialized poll so a concurrent snapshot cannot mix both histories.
+      const switched = transcript.filePath !== tail.tailer.filePath;
+      const reader = switched
+        ? new JsonlTailer(transcript.filePath)
+        : tail.tailer;
+      const result = await reader.readNewLines();
       const shouldEmit =
         emitEvents ||
         tail.pendingEmitEvents ||
         this.viewedNativeIds.has(tail.nativeId);
       tail.pendingEmitEvents = false;
-      if (result.truncated) {
+      // A newly created log may still be writing its first JSON record.
+      if (switched && !result.lines.length) {
+        return;
+      }
+      tail.tailer = reader;
+      if (switched || result.truncated) {
         tail.events = [];
         tail.normalizer = createAgyNormalizerState();
         changed = true;

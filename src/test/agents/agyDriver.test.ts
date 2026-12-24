@@ -330,6 +330,134 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
     }
   });
 
+  test("discovers full-only history and prefers complete Markdown even when the compact transcript is newer", async () => {
+    const id = "full-only";
+    const compact = await seedAgySession(tmpDir, id, {
+      createConversationPb: false,
+    });
+    const full = path.join(path.dirname(compact), "transcript_full.jsonl");
+    const prompt = { type: "USER_INPUT", step_index: 0, content: "Compare" };
+    const reply = {
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      content: "Before\n\n| Agent | Status |\n| --- | --- |\n| CLI | OK |",
+    };
+    await fs.writeFile(
+      full,
+      [prompt, reply].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      getCliVersion: async () => "1.6.3",
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [],
+      createTransport: () => {
+        throw new Error("Unexpected ACP launch");
+      },
+    });
+    try {
+      assert.strictEqual((await driver.probe()).sessionCount, 1);
+      const [session] = await driver.listSessions();
+      assert.strictEqual(session.title, prompt.content);
+      assert.strictEqual(session.capabilities.forkSession, true);
+      await seedAgySession(tmpDir, id, {
+        createConversationPb: false,
+        transcript: [
+          prompt,
+          {
+            ...reply,
+            content: "Before\n<truncated 30 bytes>\n| CLI | OK |",
+            truncated_fields: ["content"],
+          },
+        ],
+      });
+      driver.stopWatching();
+      const events = await driver.getEvents(id);
+      assert.deepStrictEqual(
+        events.filter((e) => e.type === "assistant_text").map((e) => e.text),
+        [reply.content],
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("replays once on a live transcript switch and tails only the selected log", async () => {
+    const id = "switch-logs";
+    const prompt = { type: "USER_INPUT", step_index: 0, content: "Hello" };
+    const compact = await seedAgySession(tmpDir, id, { transcript: [prompt] });
+    const full = path.join(path.dirname(compact), "transcript_full.jsonl");
+    await fs.writeFile(full, "");
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      checkCliAvailable: async () => false,
+      isPresenceLocked: async () => false,
+      pollIntervalMs: 60_000,
+    });
+    const received: SessionStreamEvent[] = [];
+    try {
+      assert.strictEqual((await driver.getEvents(id)).length, 1);
+      driver.watchSession(id);
+      driver.startWatching(
+        () => {},
+        (_, ev) => received.push(ev),
+      );
+      await driver["triggerRescan"]();
+      assert.deepStrictEqual(received, []);
+
+      await fs.writeFile(
+        full,
+        JSON.stringify({ ...prompt, content: "Hello in full" }),
+      );
+      await driver["triggerRescan"]();
+      assert.deepStrictEqual(received, []);
+      assert.strictEqual((await driver.getEvents(id)).length, 1);
+      await fs.appendFile(full, "\n");
+      await driver["triggerRescan"]();
+      const reply = {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        content: "Complete",
+      };
+      await fs.appendFile(full, JSON.stringify(reply) + "\n");
+      await fs.appendFile(
+        compact,
+        JSON.stringify({ ...reply, content: "Short" }) + "\n",
+      );
+      await driver["triggerRescan"]();
+      const events = await driver.getEvents(id);
+      assert.deepStrictEqual(
+        events.map((e) => e.seq),
+        [1, 2, 3],
+      );
+      assert.ok(
+        events[0].type === "user_message" && events[0].text === "Hello in full",
+      );
+      assert.ok(
+        events[1].type === "assistant_text" && events[1].text === "Complete",
+      );
+      assert.deepStrictEqual(received, [
+        { kind: "reset" },
+        ...events.map((event) => ({ kind: "event", event })),
+      ]);
+
+      received.length = 0;
+      await fs.unlink(full);
+      await driver["triggerRescan"]();
+      const fallback = await driver.getEvents(id);
+      assert.ok(
+        fallback[1].type === "assistant_text" && fallback[1].text === "Short",
+      );
+      assert.deepStrictEqual(received, [
+        { kind: "reset" },
+        ...fallback.map((event) => ({ kind: "event", event })),
+      ]);
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("discovers main conversations only (excludes subagent brain dirs), hydrates titles & cwd via ACP session/list cache, detects presence lock, and tails live appends", async () => {
     const mainId = "11111111-1111-4111-8111-111111111111";
     const subagentNoDbId = "22222222-2222-4222-8222-222222222222";
