@@ -74,6 +74,9 @@ function resolveReadingTarget(
   rendered?: TranscriptBlock[],
 ) {
   const { key, groupHeader, row } = position;
+  const firstTool = key.startsWith("tools:")
+    ? "tool:" + key.slice(6)
+    : undefined;
   const rows = content.children;
   const cached = rows[row.index];
   const matchesPrompt = (el: Element) =>
@@ -84,8 +87,12 @@ function resolveReadingTarget(
     matchesPrompt(cached);
   function findStep(container: Element) {
     if (groupHeader || !container.hasAttribute("data-reading-group")) return;
-    return Array.from(container.querySelectorAll("[data-reading-step]")).find(
-      (el) => el.getAttribute("data-reading-step") === key,
+    const steps = Array.from(container.querySelectorAll("[data-reading-step]"));
+    return (
+      steps.find((el) => el.getAttribute("data-reading-step") === key) ??
+      (firstTool
+        ? steps.find((el) => el.getAttribute("data-reading-step") === firstTool)
+        : undefined)
     );
   }
 
@@ -111,7 +118,7 @@ function resolveReadingTarget(
       const group = rendered.find(
         (b) =>
           b.kind === "work_log" &&
-          b.steps.some((s) => workStepReadingKey(s) === key),
+          b.steps.some((s) => workStepReadingKey(s) === (firstTool ?? key)),
       );
       if (group?.kind === "work_log")
         index = indexOf(workStepReadingKey(group.steps[0]));
@@ -370,14 +377,16 @@ export function useTranscriptScroll({
     const view = scrollRef.current,
       content = contentRef.current;
     if (!sessionId || !view || !content) return;
-    const key = button.dataset.readingKey!;
+    const row = button.closest<HTMLElement>("[data-reading-key]");
+    if (!row || row.parentElement !== content) return;
+    const key = row.dataset.readingKey!;
     memory.set(sessionId, {
-      key,
+      key: button.dataset.readingStep ?? key,
       seq: Number(button.dataset.readingSeq),
       groupHeader: false,
       offset:
         button.getBoundingClientRect().top - view.getBoundingClientRect().top,
-      row: { key, index: Array.from(content.children).indexOf(button) },
+      row: { key, index: Array.from(content.children).indexOf(row) },
     });
   };
   return {

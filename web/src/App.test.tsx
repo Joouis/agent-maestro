@@ -906,6 +906,37 @@ it("shows slow history in batches and drops unfinished records on a stream reset
   expect(screen.getByText("Replacement")).toBeTruthy();
 });
 
+it("drops tool choices on reset before the first replay marker", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  const call = {
+    type: "tool_call",
+    kind: "command",
+    name: "Shell",
+    callId: "a",
+    status: "done",
+    input: { command: "check" },
+  };
+  const prompt = { type: "user_message", id: "a", text: "Prompt" };
+  const read = () => screen.getByRole("button", { name: "Ran check" });
+  act(() => {
+    view.emit(prompt);
+    view.emit(call);
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(1500));
+  fireEvent.click(read());
+  expect(read().getAttribute("aria-expanded")).toBe("true");
+  act(() => view.stream.send("reset", {}));
+  act(() => {
+    const stream = view.currentStream();
+    stream.onopen?.();
+    stream.send("event", { ...prompt, seq: 1, ts: view.row.updatedAt });
+    stream.send("event", { ...call, seq: 2, ts: view.row.updatedAt });
+    stream.send("replay_complete", { generation: "new" });
+  });
+  expect(read().getAttribute("aria-expanded")).toBe("false");
+});
+
 it("discards the previous session's opening batch when navigating away", async () => {
   const view = await renderLiveConversation({ mode: "replaying" });
   vi.useFakeTimers();

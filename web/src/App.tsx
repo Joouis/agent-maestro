@@ -3659,6 +3659,7 @@ export function App() {
                 history={currentHistory ? history : undefined}
                 readingPositions={readingPositions.current}
                 activityMemory={activityMemory.current}
+                replayEpoch={replayEpoch}
                 previewCovering={preview.covering}
                 earlierTurns={earlierTurns}
                 replayComplete={replayComplete}

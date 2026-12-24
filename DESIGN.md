@@ -36,10 +36,9 @@ typography:
     letterSpacing: "-0.025em"
   podium-title:
     fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
-    fontSize: "0.875rem"
+    fontSize: "0.9375rem"
     fontWeight: 600
-    lineHeight: 1.25
-    letterSpacing: "-0.025em"
+    lineHeight: "1.25rem"
   podium-session:
     fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "0.875rem"
@@ -55,6 +54,11 @@ typography:
     fontSize: "0.875rem"
     fontWeight: 400
     lineHeight: 1.625
+  podium-detail:
+    fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
+    fontSize: "0.8125rem"
+    fontWeight: 500
+    lineHeight: "1.25rem"
   podium-label:
     fontFamily: '"Instrument Sans", "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "0.75rem"
@@ -104,6 +108,7 @@ rounded:
   lg: "0.5rem"
   xl: "0.75rem"
   2xl: "1rem"
+  podium-composer: "1.25rem"
   site-md: "10px"
   site-lg: "12px"
   guide-action: "9px"
@@ -134,8 +139,8 @@ components:
     rounded: "{rounded.md}"
     padding: "2px 6px"
   podium-composer:
-    rounded: "{rounded.2xl}"
-    padding: "{spacing.2}"
+    rounded: "{rounded.podium-composer}"
+    padding: "10px 8px 6px"
   podium-turn-activity:
     rounded: "{rounded.md}"
     padding: "0 4px"
@@ -181,12 +186,12 @@ The [product brief](PRODUCT.md) prioritizes resuming work on a phone while suppo
 
 ### Podium
 
-[Theme selection](web/src/theme.ts) switches the root `dark` class. In light mode the sidebar is white and the transcript uses a partial Slate 50 fill. In dark mode the sidebar and header use Slate 900 over a Slate 950 transcript. Theme chrome and the PWA manifest have separate fixed values. Body text and borders use shades of Slate.
+[Theme selection](web/src/theme.ts) switches the root `dark` class. The conversation header shares the transcript background in both themes. In light mode the sidebar and transcript are white. In dark mode the sidebar uses Slate 900 over a Slate 950 transcript. Theme chrome and the PWA manifest have separate fixed values. Body text and borders use shades of Slate.
 
 | Meaning                 | Current signal                                                                                                                                                                                                                                                     |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Selection and action    | Indigo primary controls, a tinted selected row with a 3px leading bar, and an indigo unread dot. Markdown links are underlined in `#4f46e5` or `#818cf8` in dark mode.                                                                                             |
-| Running                 | A 16px green spinner in each row with a screen-reader label and tooltip. Activity keeps the Running heading. The conversation shows **Working…** after the latest message. The conversation title stays still.                                                     |
+| Running                 | A 16px green spinner in each row with a screen-reader label and tooltip. In the transcript, highlight one live tool or the **Working…** fallback in muted text. The conversation title stays still.                                                                |
 | Needs attention         | Pending icons use Sky 700 in light mode and Indigo 300 in dark mode. Status labels stay neutral. Approval and question cards use a faint tint and matching border.                                                                                                 |
 | Permission mode         | An editable high-permission option uses amber text. Read-only controls share the muted treatment.                                                                                                                                                                  |
 | Accept, decline, cancel | When a session-scoped allowance is available, it takes the primary solid emerald treatment; otherwise one-time acceptance takes it. The remaining allow option uses a lighter treatment, decline a neutral one and cancellation red. The labels distinguish scope. |
@@ -201,8 +206,8 @@ The [extension icon](assets/icons/icon.svg), [site logo](website/public/logo.svg
 ## Typography
 
 - **Podium wordmark.** Set the name in upright Newsreader 520. Keep the surrounding type size in the website preview (12 or 14px), sidebar (18px), sign-in heading (16px) and version label (11px). Mentions in sentences and controls follow the surrounding typeface.
-- **Podium.** Instrument Sans leads the [shared font stack](assets/fonts/fonts.css). Chinese text uses locally installed fonts. Conversation titles use 14px semibold with tight tracking. Session titles use 14px and clamp at two lines. The agent, path and time use 12px. The composer toolbar uses 11.5px labels. These sizes describe the current build.
-- **Reading.** Assistant Markdown uses 15px text at 1.65 line height. Headings step through 20, 18 and 16px. User messages use 14px at 1.625. Code and commands use JetBrains Mono with ligatures disabled. Fenced code uses 13px at 1.55. The [source viewer](web/src/components/PreviewSource.tsx) uses 12px monospace on a 20px line. These pixel equivalents assume a 16px root.
+- **Podium.** Instrument Sans leads the [shared font stack](assets/fonts/fonts.css). Chinese text uses locally installed fonts. Conversation headers use a 15px semibold title with 12px metadata. Keep Turns and Fork unframed and omit the bottom divider. Session titles use 14px and clamp at two lines. The agent, path and time use 12px. The composer toolbar uses 12px regular labels. These sizes describe the current build.
+- **Reading.** Assistant Markdown uses 15px text at 1.65 line height. Headings step through 20, 18 and 16px. User messages use 14px at 1.625. Activity labels and file summaries use 14px regular text on a 20px line. Message timestamps and raw tool output use 12px. Code and commands use JetBrains Mono with ligatures disabled. Fenced code uses 13px at 1.55. The [source viewer](web/src/components/PreviewSource.tsx) uses 12px monospace on a 20px line. These pixel equivalents assume a 16px root.
 - **VS Code.** Podium Setup uses the bundled Podium fonts. Its title uses upright Newsreader 520 at 28–36px. Body text uses Instrument Sans at the workbench size with a 14px minimum. Ports, key labels and addresses use JetBrains Mono. Addresses stay left to right. Native picker labels and descriptions inherit VS Code settings.
 - **Website.** The [headline](website/src/components/landing/Hero.tsx) starts in Instrument Sans 650 with its original comma. The second line “in concert.” uses upright Newsreader 520, set at 112% of the first line’s size. The first line scales from 28 to 62px in one column and from 44.8 to 74px in two columns. Section headings scale from 32 to 48px, with short accents in upright Newsreader.
 
@@ -213,7 +218,7 @@ Podium uses a quarter-rem spacing unit. The main reading column and composer sha
 | Width       | Podium                                                                                                                                                    | Website                                                                            |
 | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | Below 40rem | One pane. The editable composer uses 16px text.                                                                                                           | Install links wrap. The walkthrough uses four step buttons and a phone screenshot. |
-| From 40rem  | Composer text switches to 14px. Enabled form controls retain a 16px floor in a touch-first browser.                                                       | Install actions share a row when space allows.                                     |
+| From 40rem  | Composer text switches to 15px. Enabled form controls retain a 16px floor in a touch-first browser.                                                       | Install actions share a row when space allows.                                     |
 | From 48rem  | A 20rem sidebar sits alongside the conversation.                                                                                                          | Navigation appears. A button list replaces the native client picker.               |
 | From 64rem  | [File preview](web/src/components/ResourcePreview.tsx) sits beside the conversation. Below this width it covers the screen and Back unwinds nested files. | The hero, FAQ and installation section each use two columns.                       |
 
@@ -221,21 +226,22 @@ The guide caps content at 672px. Five lines connect a computer and phone beside 
 
 ## Elevation & Depth
 
-Podium separates panes with thin borders. User messages have a small shadow. The composer uses a translucent background, blur and a soft shadow. Popovers sit above controls. [Environment Doctor](web/src/components/DoctorModal.tsx) uses a dimmed backdrop, a rounded dialog and a scrolling middle section. The setup guide connects steps with a vertical line. The website uses a blurred fixed header, flat navy sections and a subtle light behind the Podium capture.
+Podium separates panes with thin borders. Pale indigo user bubbles use a subtle outline. The conversation uses a white or deep slate background. The composer has an opaque background, a fine outline and a soft shadow. Popovers sit above controls. [Environment Doctor](web/src/components/DoctorModal.tsx) uses a dimmed backdrop, a rounded dialog and a scrolling middle section. The setup guide connects steps with a vertical line. The website uses a blurred fixed header, flat navy sections and a subtle light behind the Podium capture.
 
-Motion also differs by surface. The pending reply border softens over three seconds when motion is allowed. Activity opens and closes without a height animation. Podium popovers enter over 110ms. The guide's checking spinner runs only when motion is allowed. The website keeps the [hero](website/src/components/landing/Hero.tsx) static. Visitors advance the screenshot walkthrough at their own pace.
+Motion also differs by surface. The pending reply border softens over three seconds when motion is allowed. During execution a 1.8s linear gradient sweeps across the current activity text. Keep icons, counts and the answer still. Reduced motion and forced colors use static text. Activity opens and closes without a height animation. Podium popovers enter over 110ms. The guide's checking spinner runs only when motion is allowed. The website keeps the [hero](website/src/components/landing/Hero.tsx) static. Visitors advance the screenshot walkthrough at their own pace.
 
 ## Shapes
 
-Podium uses 6px for small badges, 8px for compact controls, 12px for session rows and 16px for the composer, user bubbles and dialogs. User messages have a tighter 4px bottom-right corner. The main composer action is circular. The guide's primary link has a 9px radius. The website's medium button radius resolves to 10px, and the client detail panel uses 16px. The same Tailwind class can resolve differently in the two builds.
+Podium uses 6px for small badges, 8px for compact controls, 12px for session rows, 16px for user bubbles and dialogs, and 20px for the composer. User messages have a tighter 4px bottom-right corner. The main composer action is circular. The guide's primary link has a 9px radius. The website's medium button radius resolves to 10px, and the client detail panel uses 16px. The same Tailwind class can resolve differently in the two builds.
 
 ## Components
 
 ### Podium
 
 - **[Session list](web/src/components/SessionSidebar.tsx).** Activity opens with pending requests, new results and running work, followed by remaining pins and recent updates. By project and All share the same filters. The active view has a raised fill. Hover tints an unselected row. The active row also changes weight. For supported sessions the pencil appears on hover or keyboard focus in the wide sidebar. In a narrow window or on a touch screen, use the conversation title to rename. Both pin states use a 35° tilt. Pulling down reveals three dots. A refresh button offers the same action.
-- **[Conversation](web/src/components/TranscriptItem.tsx).** Assistant text sits directly in the transcript. User bubbles align right and cap at 88% width, then 78% from medium width. Show progress and readable reasoning inline at 14px. Give reasoning a muted label and leading rule. Each tool row pairs a verb with a wrapping 13px monospace target. Keep 4px between tools and 12px between prose groups. A single 14px disclosure with tabular digits and a trailing rule opens the work above the reply. The conversation owns scrolling.
-- **[Composer](web/src/components/ComposerBox.tsx).** New Chat and replies use a full-width text row. Model, effort and permission controls share the lower row with one 28px circular action in a 44px hit area. Send, Stop and loading occupy the same position. Disabled opacity is 35% or 70% when busy. Focus changes the container border.
+- **[Conversation](web/src/components/TranscriptItem.tsx).** Assistant text sits directly in the transcript. User bubbles align right and cap at 88% width, then 78% from medium width. Keep 14px progress updates on the same left edge as the reply. Indent only grouped tools. Omit assistant thinking from both live and expanded activity. Each tool row starts with an icon and a verb. Summarize consecutive tools during execution and in reopened history. Highlight a single tool in place or the current group title until expanded. Leave 8px after each verb and keep the 13px monospace target on one line with an ellipsis. Match the activity label’s muted gray and regular weight. On hover, darken the text in light mode and lighten it in dark mode. Keep the row background clear. Reveal the tool’s trailing chevron on hover, keyboard focus or expansion. Keep 4px between tools and 12px between prose groups. Align the activity label with the reply and put a small chevron immediately after the text. Use the same muted gray, regular 14px weight and tabular digits for every outcome. Leave the rest of the row empty and keep the full width tappable. Give the failure reason its own emphasis. The conversation owns scrolling.
+- **[Tool details](web/src/components/TranscriptItem.tsx).** Keep the tool row transparent. Give input and output separate soft backgrounds aligned with the tool icon. Reserve the top right of each block for its copy action, visible on hover, keyboard focus and touch. Align a recorded exit code to the bottom right of the output. Use an indigo underline for the selected Diff or Raw view. Place file links below the reply in a compact [Files changed](web/src/components/TurnFiles.tsx) disclosure. Match the file disclosure to the elapsed label, including its text-only hover and focus treatment. Keep the path and its actions together when they fit. Allow long paths to wrap. Tool rows, disclosure buttons, view selectors and copy actions have 44px touch targets and a 32px minimum on fine pointers.
+- **[Composer](web/src/components/ComposerBox.tsx).** New Chat and replies share a 20px corner radius, a fine border, soft shadow and full-width text row. Use the same muted 14px gray as the elapsed-time label for placeholder text, independent of the typing size. Model, effort and permission controls share the lower row with one 30px circular action in a 44px hit area. Send, Stop and loading occupy the same position. Disabled actions have a neutral fill. Keep the busy indicator indigo at 70% opacity. Focus changes the container border.
 - **[Requests](web/src/components/InteractionCard.tsx).** Below 64rem, show the active approval in the transcript with fixed actions and a compact stop control when available. Session tools collapse into the header menu for both approvals and questions. Commands scroll after eight wrapped lines. Live question cards put the prompt above equal-width choices. Narrow cards stack the choices. Circles indicate single selection and checkboxes indicate multiple selection. Use an indigo outline and a light tint for chosen options. Keep Submit visible while the questions scroll. [Recorded questions](web/src/components/RecordedQuestions.tsx) show history. Only a live request with supported actions is interactive.
 - **[File access](web/src/components/ResourcePreview.tsx).** Review access opens a confirmation that names the computer and explains the scope. Enable and retry commits the setting. Manual setup exposes the setting ID. A lost connection disables new writes and retains an in-flight save.
 

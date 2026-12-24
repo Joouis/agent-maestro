@@ -8,7 +8,9 @@ import {
   useState,
 } from "react";
 
+import type { DiffChoices } from "./DiffView";
 import {
+  type PairedToolStep,
   type TranscriptBlock,
   type WorkLogBlock,
   workStepReadingKey,
@@ -20,17 +22,53 @@ import {
 } from "./turnPresentation";
 import type { ReadingPosition } from "./useTranscriptScroll";
 
-export type ToolChoices = Map<number, "raw" | "diff">;
+export type ToolChoices = Map<
+  number,
+  { open: boolean; mode?: "raw" | "diff"; files: DiffChoices }
+>;
+export type GroupChoices = Map<number, boolean>;
 interface Choices {
   generation?: string;
+  renderKey: string;
   open: Map<string, boolean>;
   tools: ToolChoices;
+  review: Map<string, GroupChoices>;
   displayed: Map<string, boolean>;
 }
 export type ActivityMemory = Map<string, Choices>;
 
+function restoreChoices(saved: Choices, pending: Choices): Choices {
+  // Opening the tool during replay doesn't choose a view. Interacting with
+  // a file does choose Diff, even if the reader never clicked the Diff tab.
+  const tools = new Map(saved.tools);
+  for (const [seq, choice] of pending.tools) {
+    const prior = saved.tools.get(seq);
+    const files = new Map(prior?.files);
+    for (const [key, file] of choice.files)
+      files.set(key, { ...files.get(key), ...file });
+    tools.set(seq, {
+      open: choice.open,
+      mode: choice.mode ?? (choice.files.size ? "diff" : prior?.mode),
+      files,
+    });
+  }
+  const review = new Map(saved.review);
+  for (const [turn, calls] of pending.review) {
+    const prior = review.get(turn);
+    review.set(turn, prior ? new Map([...prior, ...calls]) : calls);
+  }
+  return {
+    ...saved,
+    renderKey: pending.renderKey,
+    open: new Map([...saved.open, ...pending.open]),
+    tools,
+    review,
+  };
+}
+
 export function useTurnActivity(
   sessionId: string | undefined,
+  replayEpoch: number,
   index: TurnIndex,
   blocks: TranscriptBlock[],
   memory: ActivityMemory | undefined,
@@ -43,23 +81,78 @@ export function useTurnActivity(
   const sessions = memory ?? local;
   const [, refresh] = useReducer((n) => n + 1, 0);
   const { generation, replayComplete, connected } = index.evidence;
+  // A first replay may expose rows before its generation marker. Keep those
+  // local interactions separate from the last verified session snapshot.
+  const replay = useMemo<{ current?: Choices }>(
+    () => ({}),
+    [sessionId, replayEpoch],
+  );
+  const identified = generation !== undefined || replayComplete;
   const choices = useMemo<Choices>(() => {
-    const saved = sessionId && sessions.get(sessionId);
-    if (saved && (!replayComplete || saved.generation === generation))
-      return saved;
+    const saved = sessionId ? sessions.get(sessionId) : undefined;
+    const active = replay.current;
+    const pending = active !== saved && active?.generation === undefined;
+    if (identified && saved && saved.generation === generation)
+      return active && pending ? restoreChoices(saved, active) : saved;
+    if (active && (pending || active.generation === generation)) return active;
     return {
       generation,
+      renderKey: JSON.stringify([sessionId, replayEpoch, generation]),
       open: new Map(),
       tools: new Map(),
+      review: new Map(),
       displayed: new Map(),
     };
-  }, [sessions, sessionId, generation, replayComplete]);
+  }, [sessions, sessionId, generation, identified, replay, replayEpoch]);
   useLayoutEffect(() => {
-    if (sessionId && replayComplete) sessions.set(sessionId, choices);
-  }, [sessionId, replayComplete, sessions, choices]);
+    if (!sessionId) return;
+    choices.generation = generation;
+    replay.current = choices;
+    if (replayComplete) sessions.set(sessionId, choices);
+  }, [sessionId, replayComplete, sessions, choices, replay, generation]);
   const groups = activityGroups(blocks, index, choices.displayed);
   const headers = new Map<TranscriptBlock, React.ReactNode>();
   const hidden = new Set<WorkLogBlock>();
+  const review = new Map<WorkLogBlock, GroupChoices>();
+  const current = index.current;
+  const liveGroups =
+    current?.active && !current.uncertain && !current.reconciling
+      ? (choices.review.get(current.key) ?? new Map<number, boolean>())
+      : undefined;
+  let liveTool: PairedToolStep | undefined;
+  if (current && liveGroups) {
+    for (const block of blocks) {
+      if (block.kind !== "work_log") continue;
+      const first = block.steps[0].seq;
+      if (index.owners.get(first) !== current || index.exposed.has(first))
+        continue;
+      review.set(block, liveGroups);
+      for (const step of block.steps) {
+        if (
+          step.kind !== "tool" ||
+          step.backgrounded ||
+          step.orphan ||
+          step.unavailable
+        )
+          continue;
+        if (step.status === "running" && current.pending.has(step.seq))
+          liveTool = step;
+      }
+    }
+    // A result can arrive together with the call (notably Codex shell commands).
+    // Reuse only the trailing tool row, never a range above newer prose.
+    const last = blocks.at(-1);
+    if (!liveTool && last?.kind === "work_log" && review.has(last)) {
+      const tail = last.steps.at(-1);
+      if (
+        tail?.kind === "tool" &&
+        tail.status === "done" &&
+        !tail.orphan &&
+        !tail.backgrounded
+      )
+        liveTool = tail;
+    }
+  }
   const rangeId = (block: WorkLogBlock) =>
     prefix + "-range-" + block.steps[0].seq;
   const protectedTurns: string[] = [];
@@ -71,7 +164,10 @@ export function useTurnActivity(
       ranges.some((b) =>
         b.steps.some(
           (s) =>
-            position?.key === workStepReadingKey(s) || choices.tools.has(s.seq),
+            position?.key === workStepReadingKey(s) ||
+            (s.kind === "tool" && position?.key === "tools:" + s.callId) ||
+            choices.tools.get(s.seq)?.open ||
+            choices.review.get(turn.key)?.get(s.seq),
         ),
       );
     if (inspecting) protectedTurns.push(turn.key);
@@ -90,8 +186,14 @@ export function useTurnActivity(
     const controls = ranges.map(rangeId);
     if (!open) {
       for (const b of ranges) hidden.add(b);
+    } else {
+      const expanded = choices.review.get(turn.key);
+      if (expanded) for (const b of ranges) review.set(b, expanded);
     }
     const Icon = open ? ChevronDown : ChevronRight;
+    const completion = turn.reconciling
+      ? turn.notice?.completion
+      : turn.completion;
     headers.set(
       first,
       <button
@@ -100,7 +202,7 @@ export function useTurnActivity(
         aria-expanded={open}
         data-reading-key={"activity:" + turn.opener.id}
         data-reading-seq={turn.opener.seq}
-        className="flex min-h-11 w-full items-center gap-2 rounded px-1 text-left text-sm font-medium text-slate-600 tabular-nums hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-indigo-500 pointer-fine:min-h-8 dark:text-slate-400 dark:hover:text-slate-100"
+        className="podium-activity-label flex items-center gap-1 tabular-nums"
         onClick={({ currentTarget }) => {
           currentTarget.focus({ preventScroll: true });
           pin(currentTarget);
@@ -108,20 +210,17 @@ export function useTurnActivity(
           refresh();
         }}
       >
-        <Icon aria-hidden="true" className="size-4 shrink-0" />
-        {outcomeLabel(
-          turn.reconciling ? turn.notice?.completion : turn.completion,
-          open,
-        )}
-        <span
-          aria-hidden="true"
-          className="ml-1 h-px grow bg-slate-200/80 dark:bg-slate-800"
-        />
+        {outcomeLabel(completion, open)}
+        <Icon aria-hidden="true" className="size-3.5 shrink-0" />
       </button>,
     );
   }
   useLayoutEffect(() => {
     choices.displayed = displayed;
+    if (current && liveGroups) choices.review.set(current.key, liveGroups);
+    for (const [key, open] of displayed) {
+      if (!open && !choices.review.has(key)) choices.review.set(key, new Map());
+    }
     for (const key of protectedTurns) choices.open.set(key, true);
   });
   // Capture selection and keyboard inspection before a terminal update can remove the row.
@@ -133,8 +232,15 @@ export function useTurnActivity(
         node instanceof Element ? node : node?.parentElement
       )?.closest<HTMLElement>("[data-reading-step]");
       if (!row || !root.contains(row)) return;
-      const t = index.owners.get(Number(row.dataset.readingSeq));
-      if (t) choices.open.set(t.key, true);
+      const seq = Number(row.dataset.readingSeq);
+      const t = index.owners.get(seq);
+      if (!t) return;
+      if (row.dataset.readingStep?.startsWith("tool:")) {
+        let group = choices.review.get(t.key);
+        if (!group) choices.review.set(t.key, (group = new Map()));
+        group.set(seq, true);
+      }
+      choices.open.set(t.key, true);
     };
     const focus = (event: FocusEvent) => protect(event.target as Node);
     const selection = () => {
@@ -156,5 +262,14 @@ export function useTurnActivity(
     if (t) choices.open.set(t.key, true);
     refresh();
   }
-  return { headers, hidden, rangeId, tools: choices.tools, reveal };
+  return {
+    renderKey: choices.renderKey,
+    headers,
+    hidden,
+    review,
+    liveTool,
+    rangeId,
+    tools: choices.tools,
+    reveal,
+  };
 }

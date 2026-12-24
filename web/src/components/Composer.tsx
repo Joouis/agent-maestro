@@ -559,7 +559,7 @@ export function Composer({
 
   return (
     <div className="pointer-events-none px-3 pb-3 md:px-6 md:pb-4">
-      <div className="pointer-events-auto mx-auto max-w-3xl">
+      <div className="pointer-events-auto mx-auto max-w-[46rem]">
         {state.announcement && !showQueued && (
           <span role="status" className="sr-only">
             {state.announcement}
@@ -818,7 +818,7 @@ export function Composer({
             className={
               input.compact
                 ? "h-8 min-w-0 flex-1 resize-none overflow-hidden bg-transparent py-1.5 text-xs leading-5 whitespace-nowrap text-slate-400 outline-none disabled:cursor-not-allowed sm:text-sm dark:text-slate-400"
-                : "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none placeholder:text-slate-600 disabled:cursor-not-allowed disabled:text-slate-400 sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-400"
+                : "podium-composer-input max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-base leading-5 text-slate-900 outline-none disabled:cursor-not-allowed disabled:text-slate-400 sm:text-[15px] dark:text-slate-100"
             }
           />
         </ComposerBox>

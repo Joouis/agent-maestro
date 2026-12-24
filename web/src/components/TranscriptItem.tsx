@@ -1,10 +1,20 @@
 import {
   AlertCircle,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
+  CircleStop,
   Copy,
+  FilePenLine,
+  FileText,
+  Globe,
+  Layers,
+  Plug,
+  Search,
   Shield,
+  Terminal,
+  Wrench,
 } from "lucide-react";
 import {
   type ReactNode,
@@ -12,6 +22,7 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from "react";
@@ -25,7 +36,7 @@ import type {
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { extractToolStepDiff } from "../utils/diff";
-import { DiffView } from "./DiffView";
+import { type DiffChoices, DiffView } from "./DiffView";
 import { MarkdownContent } from "./MarkdownContent";
 import { type QuestionAction, RecordedQuestions } from "./RecordedQuestions";
 import { type RecordedPrompt, approvalText } from "./recordedInteractions";
@@ -37,7 +48,7 @@ import {
   indexTurns,
   visibleProse,
 } from "./turnPresentation";
-import type { ToolChoices } from "./useTurnActivity";
+import type { GroupChoices, ToolChoices } from "./useTurnActivity";
 import { type QuestionReply, presentUserMessage } from "./userMessage";
 
 export interface PairedToolStep {
@@ -58,14 +69,6 @@ export interface PairedToolStep {
   unavailable?: "Status unknown" | "No result recorded";
 }
 
-export interface ThinkingStep {
-  kind: "thinking";
-  seq: number;
-  ts: string;
-  id: string;
-  text: string;
-}
-
 export interface CommentaryStep {
   kind: "commentary";
   seq: number;
@@ -74,7 +77,7 @@ export interface CommentaryStep {
   text: string;
 }
 
-export type WorkStep = PairedToolStep | ThinkingStep | CommentaryStep;
+export type WorkStep = PairedToolStep | CommentaryStep;
 
 export interface WorkLogBlock {
   kind: "work_log";
@@ -157,7 +160,7 @@ function formatDividerTimestamp(d: Date, now: Date): string {
 /**
  * Groups raw normalized events into clean conversation blocks:
  * - User prompts
- * - Collapsible Turn Work Log groups (thinking, commentary preambles, paired tool calls)
+ * - Foldable progress commentary and paired tool calls
  * - Final Assistant Markdown answers
  *
  * When an assistant message carries no `phase` (legacy rollouts or agents that
@@ -360,7 +363,14 @@ export function buildTranscriptBlocks(
           const stale = Boolean(
             event.turnId && latestTurnId && event.turnId !== latestTurnId,
           );
-          if (!stale) closeWorkLog();
+          // Copilot also emits idle between model steps in a single request.
+          // ensureWorkLog still splits calls when their request owner changes.
+          const stepEnd =
+            agentId === "copilot" &&
+            event.status === "idle" &&
+            !event.error &&
+            !event.completion;
+          if (!stale && !stepEnd) closeWorkLog();
           const text =
             event.error?.trim() ||
             (event.status === "error" && !event.completion
@@ -422,18 +432,9 @@ export function buildTranscriptBlocks(
         break;
       }
 
-      case "assistant_thinking": {
-        if (!event.text.trim()) break;
-        const log = ensureWorkLog(event.seq, event.turnId);
-        log.steps.push({
-          kind: "thinking",
-          seq: event.seq,
-          ts: event.ts,
-          id: event.id,
-          text: event.text,
-        });
+      case "assistant_thinking":
+        // The turn index still tracks resumed work, but it has no visible row.
         break;
-      }
 
       case "tool_call": {
         const existingLoc = toolLocations.get(
@@ -485,6 +486,12 @@ export function buildTranscriptBlocks(
             exitCode: event.exitCode,
             isError: event.isError,
             backgrounded: event.backgrounded,
+            ...(agentId === "antigravity" &&
+            event.backgrounded === undefined &&
+            !event.isError &&
+            !event.exitCode
+              ? { unavailable: "Status unknown" as const }
+              : {}),
             status: event.isError || event.exitCode ? "error" : "done",
           };
           existingLoc.log.steps[existingLoc.stepIndex] = updated;
@@ -584,6 +591,7 @@ export function buildTranscriptBlocks(
         step.unavailable = "Status unknown";
       else if (owner && !owner.active && owner.candidate)
         step.unavailable = "No result recorded";
+      else if (owner && !owner.active) step.unavailable = "Status unknown";
     }
   }
   const notices = new Map<TranscriptBlock, TranscriptBlock>();
@@ -662,6 +670,17 @@ function formatPrettyInput(input: unknown): string {
   }
 }
 
+const toolIcons = {
+  command: Terminal,
+  file_read: FileText,
+  file_edit: FilePenLine,
+  search: Search,
+  web: Globe,
+  mcp: Plug,
+  subagent: Bot,
+  other: Wrench,
+} satisfies Record<ToolKind, typeof Terminal>;
+
 const verbs: Record<ToolKind, [string, string]> = {
   command: ["Running", "Ran"],
   file_read: ["Reading", "Read"],
@@ -731,25 +750,65 @@ function extractFirstNonBlankLine(text: string | undefined): string {
   return "";
 }
 
+function ToolPayload({
+  label,
+  text,
+  footer,
+}: {
+  label: "Input" | "Output" | "Error output";
+  text?: string;
+  footer?: ReactNode;
+}) {
+  const error = label === "Error output";
+  return (
+    <div
+      role="group"
+      aria-label={label}
+      className={
+        "group min-w-0 rounded-xl border px-3 pb-2.5 " +
+        (error
+          ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200"
+          : "border-neutral-200 bg-neutral-100 text-neutral-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300")
+      }
+    >
+      <div className="flex min-h-8 items-center justify-between gap-2">
+        <span className="font-medium">{label}</span>
+        {text && (
+          <CopyAction
+            className="-me-2"
+            label={label === "Input" ? "Copy input" : "Copy output"}
+            text={text}
+          />
+        )}
+      </div>
+      {text && (
+        <pre
+          className={
+            "overflow-auto font-mono text-xs leading-5 wrap-anywhere whitespace-pre-wrap " +
+            (label === "Input" ? "max-h-48" : "max-h-72")
+          }
+        >
+          {text}
+        </pre>
+      )}
+      {footer}
+    </div>
+  );
+}
+
 function ToolStepDetails({
   step,
   reveal,
-  tools,
+  files,
+  viewMode,
+  setViewMode,
 }: {
   step: PairedToolStep;
   reveal?: EditLink;
-  tools?: ToolChoices;
+  files: DiffChoices;
+  viewMode: "diff" | "raw";
+  setViewMode: (mode: "diff" | "raw") => void;
 }) {
-  const [viewMode, changeView] = useState<"diff" | "raw">(
-    tools?.get(step.seq) ?? "diff",
-  );
-  const setViewMode = (mode: "diff" | "raw") => {
-    tools?.set(step.seq, mode);
-    changeView(mode);
-  };
-  useLayoutEffect(() => {
-    if (reveal) setViewMode(reveal.index === undefined ? "raw" : "diff");
-  }, [reveal]);
   const parsedDiff = useMemo(
     () =>
       extractToolStepDiff({
@@ -763,6 +822,23 @@ function ToolStepDetails({
 
   const showDiffView = parsedDiff !== null && viewMode === "diff";
   const isErrorOutput = Boolean(step.isError || step.status === "error");
+  const exit = step.exitCode !== undefined && (
+    <div
+      className={
+        "mt-1 flex items-center justify-end gap-1 tabular-nums " +
+        (isErrorOutput || step.exitCode !== 0
+          ? "text-red-700 dark:text-red-300"
+          : "text-neutral-600 dark:text-slate-400")
+      }
+    >
+      {step.exitCode === 0 &&
+        !isErrorOutput &&
+        !step.backgrounded &&
+        !step.unavailable &&
+        !step.orphan && <Check aria-hidden="true" className="size-3.5" />}
+      exit {step.exitCode}
+    </div>
+  );
   const outputFirstLine = useMemo(
     () =>
       showDiffView && !isErrorOutput
@@ -772,161 +848,208 @@ function ToolStepDetails({
   );
 
   return (
-    <div className="space-y-2 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800">
+    <div className="min-w-0 space-y-2 text-xs text-slate-700 dark:text-slate-300">
       {parsedDiff !== null && (
-        <div className="flex items-center justify-between gap-2">
-          <div
-            data-testid="tool-diff-toggle"
-            role="group"
-            aria-label="Tool details view"
-            className="inline-flex rounded-md border border-slate-200 bg-slate-100/80 p-0.5 text-[10px] font-medium dark:border-slate-700 dark:bg-slate-800/80"
-          >
+        <div
+          data-testid="tool-diff-toggle"
+          role="group"
+          aria-label="Tool details view"
+          className="flex gap-1 border-b border-slate-200 dark:border-slate-800"
+        >
+          {(["diff", "raw"] as const).map((mode) => (
             <button
+              key={mode}
               type="button"
-              aria-pressed={viewMode === "diff"}
-              onClick={() => setViewMode("diff")}
-              className={`rounded px-2 py-0.5 transition ${
-                viewMode === "diff"
-                  ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-slate-100"
-                  : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
-              }`}
+              aria-pressed={viewMode === mode}
+              onClick={() => setViewMode(mode)}
+              className="-mb-px min-h-11 min-w-14 border-b-2 border-transparent px-3 text-podium-detail font-medium text-slate-600 hover:text-slate-900 aria-pressed:border-indigo-600 aria-pressed:text-indigo-700 pointer-fine:min-h-8 dark:text-slate-400 dark:hover:text-slate-100 dark:aria-pressed:border-indigo-400 dark:aria-pressed:text-indigo-300"
             >
-              Diff
+              {mode === "diff" ? "Diff" : "Raw"}
             </button>
-            <button
-              type="button"
-              aria-pressed={viewMode === "raw"}
-              onClick={() => setViewMode("raw")}
-              className={`rounded px-2 py-0.5 transition ${
-                viewMode === "raw"
-                  ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-slate-100"
-                  : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
-              }`}
-            >
-              Raw
-            </button>
-          </div>
+          ))}
         </div>
       )}
 
       {showDiffView ? (
+        <DiffView
+          diff={parsedDiff}
+          hasRawToggle={true}
+          reveal={reveal}
+          choices={files}
+        />
+      ) : (
+        step.input !== undefined && (
+          <ToolPayload label="Input" text={formatPrettyInput(step.input)} />
+        )
+      )}
+      {showDiffView && !isErrorOutput ? (
         <>
-          <DiffView diff={parsedDiff} hasRawToggle={true} reveal={reveal} />
-          {step.output !== undefined &&
-            step.output !== "" &&
-            (step.isError || step.status === "error" ? (
-              <div>
-                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-red-600 dark:text-red-400">
-                  Error output
-                </div>
-                <pre className="max-h-72 overflow-auto rounded-md border border-red-200 bg-red-950/90 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-red-100 dark:border-red-900/70">
-                  {step.output}
-                </pre>
-              </div>
-            ) : outputFirstLine ? (
-              <div
-                data-testid="tool-diff-output-summary"
-                title={step.output}
-                className="truncate rounded-md bg-slate-50 px-2 py-1 font-mono text-[10px] text-slate-500 dark:bg-slate-900/70 dark:text-slate-400"
-              >
-                {outputFirstLine}
-              </div>
-            ) : null)}
+          {outputFirstLine && (
+            <div
+              data-testid="tool-diff-output-summary"
+              title={step.output}
+              className="line-clamp-2 font-mono text-xs wrap-anywhere text-slate-600 dark:text-slate-400"
+            >
+              {outputFirstLine}
+            </div>
+          )}
+          {exit}
         </>
       ) : (
-        <>
-          {step.input !== undefined && (
-            <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Input
-              </div>
-              <pre className="max-h-48 overflow-auto rounded-md bg-slate-900 p-2 font-mono text-[11px] leading-relaxed text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
-                {formatPrettyInput(step.input)}
-              </pre>
-            </div>
-          )}
-          {step.output !== undefined && step.output !== "" && (
-            <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Output
-              </div>
-              <pre className="max-h-72 overflow-auto rounded-md bg-slate-900 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-100 dark:border dark:border-slate-800 dark:bg-slate-950">
-                {step.output}
-              </pre>
-            </div>
-          )}
-        </>
+        (step.output || exit) && (
+          <ToolPayload
+            label={isErrorOutput ? "Error output" : "Output"}
+            text={step.output}
+            footer={exit}
+          />
+        )
       )}
     </div>
   );
 }
 
+function followSweep(element: HTMLSpanElement) {
+  // Keep the sweep in phase when it moves between the group and a child.
+  const animation = element.getAnimations?.()[0];
+  if (animation && document.timeline?.currentTime != null)
+    animation.currentTime = document.timeline.currentTime;
+  let visible = true;
+  const sync = () => {
+    element.style.animationPlayState =
+      visible && !document.hidden ? "running" : "paused";
+  };
+  const observer =
+    typeof IntersectionObserver === "function"
+      ? new IntersectionObserver(([entry]) => {
+          visible = entry.isIntersecting;
+          sync();
+        })
+      : undefined;
+  observer?.observe(element);
+  document.addEventListener("visibilitychange", sync);
+  sync();
+  return () => {
+    observer?.disconnect();
+    document.removeEventListener("visibilitychange", sync);
+    element.style.animationPlayState = "";
+  };
+}
+
+export function ActivityText({
+  live,
+  children,
+}: {
+  live: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <span
+      ref={live ? followSweep : undefined}
+      className={
+        "inline-flex min-w-0 items-baseline gap-2" +
+        (live ? " podium-sweep" : "")
+      }
+    >
+      {children}
+    </span>
+  );
+}
+
+function ToolLabel({ step, live }: { step: PairedToolStep; live: boolean }) {
+  const { verb, summary } = toolTitle(step);
+  const failed = step.status === "error";
+  const Icon = failed ? AlertCircle : (toolIcons[step.toolKind] ?? Wrench);
+  return (
+    <>
+      <Icon
+        aria-hidden="true"
+        className={
+          failed
+            ? "size-4 shrink-0 text-red-700 dark:text-red-300"
+            : "size-4 shrink-0"
+        }
+        strokeWidth={1.75}
+      />
+      <ActivityText live={live}>
+        <span className="shrink-0 whitespace-nowrap">{verb}</span>
+        <bdi className="min-w-0 truncate font-mono text-podium-detail">
+          {summary}
+        </bdi>
+      </ActivityText>
+    </>
+  );
+}
+
 function ToolStepRow({
   step,
+  expandedGroups,
+  live,
+  single,
   reveal,
   tools,
 }: {
   step: PairedToolStep;
+  expandedGroups?: GroupChoices;
+  live: boolean;
+  single: boolean;
   reveal?: EditLink;
-  tools?: ToolChoices;
+  tools: ToolChoices;
 }) {
   const id = useId();
-  const [open, setOpen] = useState(() => tools?.has(step.seq) ?? false);
+  const [, refresh] = useReducer((n) => n + 1, 0);
+  const choice = tools.get(step.seq);
+  const open = choice?.open ?? false;
+  function update(open: boolean, mode = choice?.mode) {
+    tools.set(step.seq, { open, mode, files: choice?.files ?? new Map() });
+    refresh();
+  }
   useLayoutEffect(() => {
-    if (reveal) {
-      tools?.set(step.seq, reveal.index === undefined ? "raw" : "diff");
-      setOpen(true);
-    }
-  }, [reveal, tools, step.seq]);
-  const { verb, summary } = toolTitle(step);
+    if (reveal) update(true, reveal.index === undefined ? "raw" : "diff");
+  }, [reveal]);
+  const fullTarget =
+    step.input === undefined && step.summary
+      ? toolTitle(step).summary
+      : undefined;
   const hasDetails =
-    step.input !== undefined || !!step.output || step.exitCode !== undefined;
-  const Icon = open ? ChevronDown : ChevronRight;
+    step.input !== undefined ||
+    !!fullTarget ||
+    !!step.output ||
+    step.exitCode !== undefined;
+  const gap = live && step.status === "done";
+  const Chevron = open ? ChevronDown : ChevronRight;
   const label = (
     <>
-      {hasDetails ? (
-        <Icon
-          aria-hidden="true"
-          className="mt-0.5 size-4 shrink-0 text-slate-500 dark:text-slate-400"
-        />
+      {gap && hasDetails ? (
+        <>
+          <ActivityText live>Working…</ActivityText>
+          <span className="shrink-0 text-xs">1 {toolNouns[step.toolKind]}</span>
+        </>
       ) : (
-        <span className="w-4 shrink-0" />
+        <ToolLabel step={step} live={live && !gap} />
       )}
-      <span
-        className={
-          step.status === "error"
-            ? "font-medium text-red-700 dark:text-red-300"
-            : "font-medium"
-        }
-      >
-        {verb}
-      </span>
-      <bdi className="min-w-0 flex-1 font-mono text-[13px] wrap-anywhere whitespace-pre-wrap text-slate-600 dark:text-slate-400">
-        {summary}
-      </bdi>
+      {gap && !hasDetails && <ActivityText live>Working…</ActivityText>}
+      {hasDetails && <Chevron aria-hidden="true" className="size-4 shrink-0" />}
     </>
   );
   const rowClass =
-    "flex min-h-11 w-full items-start gap-2 rounded py-3 text-left text-sm pointer-fine:min-h-8 pointer-fine:py-1.5";
+    "podium-activity-label flex items-center gap-2" +
+    (single && live ? "" : " podium-tool-row");
   return (
     <div
       data-reading-step={workStepReadingKey(step)}
       data-reading-seq={step.seq}
-      className="min-w-0 text-slate-700 dark:text-slate-300"
+      className="min-w-0"
     >
       {hasDetails ? (
         <button
           type="button"
           aria-expanded={open}
           aria-controls={id}
-          className={
-            rowClass +
-            " hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:hover:bg-slate-800/60"
-          }
-          onClick={() => {
-            if (open) tools?.delete(step.seq);
-            else tools?.set(step.seq, "diff");
-            setOpen(!open);
+          className={rowClass}
+          onClick={({ currentTarget }) => {
+            currentTarget.focus({ preventScroll: true });
+            if (!open) expandedGroups?.set(step.seq, true);
+            update(!open);
           }}
         >
           {label}
@@ -935,15 +1058,21 @@ function ToolStepRow({
         <div className={rowClass}>{label}</div>
       )}
       {hasDetails && (
-        <div id={id} hidden={!open} className="min-w-0 overflow-hidden">
-          {open && (
+        <div id={id} hidden={!open} className="min-w-0 px-1 pt-1 pb-2">
+          {choice?.open && (
             <>
-              {step.exitCode !== undefined && (
-                <div className="px-2.5 pb-1 font-mono text-xs">
-                  exit {step.exitCode}
-                </div>
+              {fullTarget && (
+                <pre className="mb-2 font-mono text-xs wrap-anywhere whitespace-pre-wrap">
+                  {fullTarget}
+                </pre>
               )}
-              <ToolStepDetails step={step} reveal={reveal} tools={tools} />
+              <ToolStepDetails
+                step={step}
+                reveal={reveal}
+                files={choice.files}
+                viewMode={choice.mode ?? "diff"}
+                setViewMode={(mode) => update(true, mode)}
+              />
             </>
           )}
         </div>
@@ -955,11 +1084,129 @@ function ToolStepRow({
 export function workStepReadingKey(step: WorkStep): string {
   if (step.kind === "tool")
     return (step.orphan ? "result:" : "tool:") + step.callId;
-  return (step.kind === "thinking" ? "thinking:" : "assistant:") + step.id;
+  return "assistant:" + step.id;
+}
+
+interface ToolGroup {
+  kind: "group";
+  seq: number;
+  calls: PairedToolStep[];
+}
+
+function groupTools(
+  steps: WorkStep[],
+  previous?: ReadonlySet<number>,
+): (WorkStep | ToolGroup)[] {
+  const rows: (WorkStep | ToolGroup)[] = [];
+  let calls: PairedToolStep[] = [];
+  const flush = () => {
+    if (calls.length > 1)
+      rows.push({ kind: "group", seq: calls[0].seq, calls });
+    else if (calls.length) rows.push(calls[0]);
+    calls = [];
+  };
+  for (const step of steps) {
+    if (
+      step.kind === "tool" &&
+      (!previous || previous.has(step.seq)) &&
+      step.status !== "error" &&
+      !step.unavailable &&
+      !step.backgrounded &&
+      !step.orphan
+    ) {
+      calls.push(step);
+    } else {
+      flush();
+      rows.push(step);
+    }
+  }
+  flush();
+  return rows;
+}
+
+const toolNouns: Record<ToolKind, string> = {
+  command: "command",
+  file_read: "file read",
+  file_edit: "edit",
+  search: "search",
+  web: "web request",
+  mcp: "MCP call",
+  subagent: "delegation",
+  other: "tool call",
+};
+
+function groupTitle(calls: PairedToolStep[]) {
+  const counts = new Map<ToolKind, number>();
+  for (const { toolKind } of calls)
+    counts.set(toolKind, (counts.get(toolKind) ?? 0) + 1);
+  if (counts.size === 1 && counts.has("command"))
+    return "Ran " + calls.length + " commands";
+  return Array.from(
+    counts,
+    ([kind, n]) =>
+      n +
+      " " +
+      toolNouns[kind] +
+      (n === 1 ? "" : kind === "search" ? "es" : "s"),
+  ).join(", ");
+}
+
+function ToolGroupLabel({
+  calls,
+  open,
+  liveTool,
+}: {
+  calls: PairedToolStep[];
+  open: boolean;
+  liveTool?: PairedToolStep;
+}) {
+  const pending = calls.filter((call) => call.status === "running");
+  const live = !!liveTool && calls.includes(liveTool);
+  const gap = live && !pending.length;
+  const Icon = calls.every((call) => call.toolKind === calls[0].toolKind)
+    ? (toolIcons[calls[0].toolKind] ?? Wrench)
+    : Layers;
+  if (gap || (!open && pending.length === 1)) {
+    return (
+      <>
+        {gap ? (
+          <ActivityText live>Working…</ActivityText>
+        ) : (
+          <ToolLabel step={pending[0]} live={live} />
+        )}
+        <span className="shrink-0 text-xs">{calls.length} calls</span>
+      </>
+    );
+  }
+  if (pending.length) {
+    return (
+      <>
+        <Layers
+          aria-hidden="true"
+          className="size-4 shrink-0"
+          strokeWidth={1.75}
+        />
+        <ActivityText live={live && !open}>
+          {open
+            ? calls.length + " tool calls"
+            : "Running " + pending.length + " tools"}
+        </ActivityText>
+      </>
+    );
+  }
+  return (
+    <>
+      <Icon aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
+      <span>{groupTitle(calls)}</span>
+    </>
+  );
 }
 
 function InlineActivity({
   block,
+  expandedGroups,
+  deferGrouping,
+  liveTool,
   reveal,
   footer,
   rangeId,
@@ -967,6 +1214,9 @@ function InlineActivity({
   tools,
 }: {
   block: WorkLogBlock;
+  expandedGroups?: GroupChoices;
+  deferGrouping?: boolean;
+  liveTool?: PairedToolStep;
   reveal?: EditLink;
   footer?: ReactNode;
   rangeId?: string;
@@ -974,9 +1224,135 @@ function InlineActivity({
   tools?: ToolChoices;
 }) {
   const first = block.steps[0];
+  const prefix = useId();
+  const [localTools] = useState<ToolChoices>(() => new Map());
+  const details = tools ?? localTools;
+  const [, refresh] = useReducer((n) => n + 1, 0);
+  useLayoutEffect(() => {
+    if (reveal) expandedGroups?.set(reveal.seq, true);
+  }, [expandedGroups, reveal]);
+  const [previous] = useState(() => new Set<number>());
+  const focusedGroup = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    const group = focusedGroup.current;
+    if (!group || group.isConnected) return;
+    focusedGroup.current = null;
+    // An error or disconnect can replace a focused summary with individual rows.
+    if (document.activeElement !== document.body) return;
+    for (const id of group.getAttribute("aria-controls")?.split(" ") ?? []) {
+      const button = document.getElementById(id)?.querySelector("button");
+      if (!button) continue;
+      button.focus({ preventScroll: true });
+      break;
+    }
+  });
+  const rows = hidden
+    ? []
+    : expandedGroups
+      ? groupTools(block.steps, deferGrouping ? previous : undefined)
+      : block.steps;
+  // Reconnect may deliver a partial batch. Only keep groups already on screen.
+  useLayoutEffect(() => {
+    if (deferGrouping) return;
+    previous.clear();
+    for (const row of rows)
+      if (row.kind === "group")
+        for (const call of row.calls) previous.add(call.seq);
+  });
+  const rendered: ReactNode[] = [];
+  const rowId = (step: PairedToolStep) => prefix + "-tool-" + step.seq;
+  // Keep tool rows as keyed siblings so adding a second call or splitting a
+  // group on late failure preserves the reader's focused detail and selection.
+  for (const [i, row] of rows.entries()) {
+    const space =
+      i === 0
+        ? ""
+        : row.kind !== "commentary" && rows[i - 1].kind !== "commentary"
+          ? "mt-1"
+          : "mt-3";
+    if (row.kind === "commentary") {
+      rendered.push(
+        <div key={row.seq} className={space}>
+          <p
+            data-reading-step={workStepReadingKey(row)}
+            data-reading-seq={row.seq}
+            className="px-1 whitespace-pre-wrap"
+          >
+            {row.text}
+          </p>
+        </div>,
+      );
+      continue;
+    }
+    const grouped = row.kind === "group";
+    const calls = grouped ? row.calls : [row];
+    const open =
+      !grouped ||
+      calls.some(
+        (call) =>
+          call.seq === reveal?.seq ||
+          (expandedGroups?.get(call.seq) ?? details.get(call.seq)?.open),
+      );
+    if (grouped && expandedGroups) {
+      const Chevron = open ? ChevronDown : ChevronRight;
+      rendered.push(
+        <button
+          key={"group-" + row.seq}
+          type="button"
+          aria-expanded={open}
+          aria-controls={calls.map(rowId).join(" ")}
+          data-reading-step={"tools:" + calls[0].callId}
+          data-reading-seq={row.seq}
+          onFocus={({ currentTarget }) => {
+            focusedGroup.current = currentTarget;
+          }}
+          onBlur={() => {
+            focusedGroup.current = null;
+          }}
+          className={"podium-activity-label flex items-center gap-2 " + space}
+          onClick={({ currentTarget }) => {
+            currentTarget.focus({ preventScroll: true });
+            for (const call of calls) expandedGroups.set(call.seq, !open);
+            refresh();
+          }}
+        >
+          <ToolGroupLabel calls={calls} open={open} liveTool={liveTool} />
+          <Chevron aria-hidden="true" className="size-3.5 shrink-0" />
+        </button>,
+      );
+    }
+    for (const [j, step] of calls.entries()) {
+      rendered.push(
+        <div
+          id={rowId(step)}
+          key={step.seq}
+          hidden={!open}
+          className={
+            grouped
+              ? "ms-3 border-s border-neutral-200 ps-2 sm:ps-3 dark:border-neutral-800 " +
+                (j ? "pt-1" : "mt-1")
+              : space
+          }
+        >
+          {open && (
+            <ToolStepRow
+              step={step}
+              expandedGroups={expandedGroups}
+              single={!grouped}
+              live={
+                liveTool === step && (!grouped || step.status === "running")
+              }
+              tools={details}
+              reveal={step.seq === reveal?.seq ? reveal : undefined}
+            />
+          )}
+        </div>,
+      );
+    }
+  }
   return (
     <div
-      className={hidden && !footer ? "mb-0!" : "min-w-0 px-1"}
+      className={hidden && !footer ? "mb-0!" : "min-w-0"}
       data-reading-key={hidden ? undefined : workStepReadingKey(first)}
       data-reading-seq={first.seq}
       data-reading-group={hidden ? undefined : ""}
@@ -984,46 +1360,11 @@ function InlineActivity({
       <div
         id={rangeId}
         hidden={hidden}
-        className="min-w-0 text-sm leading-[1.5] wrap-anywhere text-slate-700 dark:text-slate-300"
+        className="min-w-0 text-sm leading-relaxed wrap-anywhere text-slate-700 dark:text-slate-300"
       >
-        {!hidden &&
-          block.steps.map((step, i) => (
-            <div
-              key={step.seq}
-              className={
-                i === 0
-                  ? ""
-                  : step.kind === "tool" && block.steps[i - 1].kind === "tool"
-                    ? "mt-1"
-                    : "mt-3"
-              }
-            >
-              {step.kind === "tool" ? (
-                <ToolStepRow
-                  step={step}
-                  tools={tools}
-                  reveal={step.seq === reveal?.seq ? reveal : undefined}
-                />
-              ) : (
-                <div
-                  data-reading-step={workStepReadingKey(step)}
-                  data-reading-seq={step.seq}
-                  className={
-                    step.kind === "thinking"
-                      ? "border-l-2 border-slate-200 pl-3 text-slate-600 dark:border-slate-700 dark:text-slate-400"
-                      : undefined
-                  }
-                >
-                  {step.kind === "thinking" && (
-                    <div className="mb-1 text-xs font-medium">Reasoning</div>
-                  )}
-                  <p className="whitespace-pre-wrap">{step.text}</p>
-                </div>
-              )}
-            </div>
-          ))}
+        {rendered}
       </div>
-      {footer}
+      {footer && <div className="px-1">{footer}</div>}
     </div>
   );
 }
@@ -1036,6 +1377,43 @@ function MessageActionBar({
   text: string;
   ts: string;
   align: "left" | "right";
+}) {
+  const parsedDate = parseValidDate(ts);
+  const timeLabel = parsedDate ? formatFullShortTimestamp(parsedDate) : "";
+  const fullLocalTitle = parsedDate?.toLocaleString();
+
+  return (
+    <CopyAction
+      text={text}
+      label="Copy message"
+      className={
+        "-mb-4 h-11 gap-1 pointer-fine:h-8 " +
+        (align === "right" ? "-me-2 flex-row-reverse" : "-ms-2 justify-start")
+      }
+    >
+      {timeLabel && (
+        <time
+          dateTime={ts}
+          title={fullLocalTitle}
+          className="select-none text-xs tabular-nums text-slate-500 dark:text-slate-400"
+        >
+          {timeLabel}
+        </time>
+      )}
+    </CopyAction>
+  );
+}
+
+function CopyAction({
+  text,
+  label,
+  className,
+  children,
+}: {
+  text: string;
+  label: string;
+  className: string;
+  children?: ReactNode;
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
@@ -1070,10 +1448,6 @@ function MessageActionBar({
     }, 1500);
   };
 
-  const parsedDate = parseValidDate(ts);
-  const timeLabel = parsedDate ? formatFullShortTimestamp(parsedDate) : "";
-  const fullLocalTitle = parsedDate?.toLocaleString();
-
   const copyTitle =
     copyState === "copied"
       ? "Copied"
@@ -1083,18 +1457,20 @@ function MessageActionBar({
 
   return (
     <div
-      className={`mt-1 -mb-3 flex h-6 items-center gap-1.5 transition-opacity duration-150 ${
-        copyState !== "idle"
+      className={
+        className +
+        " flex items-center motion-safe:transition-opacity " +
+        (copyState !== "idle"
           ? "opacity-100"
-          : "opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
-      } ${align === "right" ? "flex-row-reverse pr-0.5" : "justify-start"}`}
+          : "opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100")
+      }
     >
       <button
         type="button"
         onClick={() => void handleCopy()}
-        aria-label="Copy message"
+        aria-label={label}
         title={copyTitle}
-        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+        className="inline-flex size-11 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 pointer-fine:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
       >
         {copyState === "copied" ? (
           <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -1105,16 +1481,7 @@ function MessageActionBar({
         )}
       </button>
 
-      {timeLabel && (
-        <time
-          dateTime={ts}
-          title={fullLocalTitle}
-          className="select-none text-[11px] tabular-nums text-slate-500 dark:text-slate-400"
-        >
-          {timeLabel}
-        </time>
-      )}
-
+      {children}
       <span className="sr-only" aria-live="polite">
         {copyState === "copied"
           ? "Copied to clipboard"
@@ -1148,10 +1515,10 @@ export function UserMessageBubble({
           data-testid={pending ? "pending-codex-reply" : undefined}
           role={pending ? "status" : undefined}
           aria-label={pending ? "Pending Codex reply" : undefined}
-          className={`max-w-full rounded-2xl rounded-br-sm border bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 shadow-2xs dark:bg-indigo-500/20 dark:text-slate-100 ${
+          className={`max-w-full rounded-2xl rounded-br-sm border bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 dark:bg-indigo-500/20 dark:text-slate-100 ${
             pending
               ? "border-dashed border-indigo-400 dark:border-indigo-300/70"
-              : "border-indigo-200/80 dark:border-indigo-400/25"
+              : "border-indigo-100 dark:border-indigo-400/20"
           } ${pending && !sending ? "motion-safe:animate-podium-reply" : ""}`}
         >
           {replies ? (
@@ -1170,7 +1537,7 @@ export function UserMessageBubble({
           )}
         </div>
         {pending ? (
-          <div className="mt-1 -mb-3 h-6" aria-hidden="true" />
+          <div className="-mb-4 h-11 pointer-fine:h-8" aria-hidden="true" />
         ) : (
           <MessageActionBar text={text} ts={ts} align="right" />
         )}
@@ -1181,6 +1548,9 @@ export function UserMessageBubble({
 
 export function TranscriptBlockView({
   block,
+  expandedGroups,
+  deferGrouping,
+  liveTool,
   questionAction,
   latestQuestion,
   footer,
@@ -1193,6 +1563,9 @@ export function TranscriptBlockView({
   tools,
 }: {
   block: TranscriptBlock;
+  expandedGroups?: GroupChoices;
+  deferGrouping?: boolean;
+  liveTool?: PairedToolStep;
   rangeId?: string;
   hidden?: boolean;
   tools?: ToolChoices;
@@ -1205,18 +1578,23 @@ export function TranscriptBlockView({
   isStreaming?: boolean;
 }) {
   switch (block.kind) {
-    case "turn_error":
+    case "turn_error": {
+      const Icon = block.stopped ? CircleStop : AlertCircle;
       return (
         <div
           data-reading-key={"error:" + block.id}
           data-reading-seq={block.seq}
           className="group px-1 py-0.5"
         >
-          <p className="flex items-start gap-1.5 text-sm leading-relaxed wrap-anywhere text-red-700 dark:text-red-300">
-            <AlertCircle
-              aria-hidden="true"
-              className="mt-1 size-3.5 shrink-0 text-red-600 dark:text-red-400"
-            />
+          <p
+            className={
+              "flex items-start gap-2 text-sm leading-relaxed wrap-anywhere " +
+              (block.stopped
+                ? "text-slate-600 dark:text-slate-300"
+                : "text-red-700 dark:text-red-300")
+            }
+          >
+            <Icon aria-hidden="true" className="mt-1 size-4 shrink-0" />
             <span className="min-w-0">
               {!block.stopped && <span className="sr-only">Error: </span>}
               {block.text}
@@ -1226,6 +1604,7 @@ export function TranscriptBlockView({
           {footer}
         </div>
       );
+    }
     case "question_answer":
     case "user_message": {
       const parsedDate = block.showTimeDivider
@@ -1248,7 +1627,7 @@ export function TranscriptBlockView({
               <time
                 dateTime={block.ts}
                 title={parsedDate?.toLocaleString()}
-                className="select-none text-[11px] font-medium tabular-nums text-slate-500 dark:text-slate-400"
+                className="select-none text-xs font-medium tabular-nums text-slate-500 dark:text-slate-400"
               >
                 {dividerLabel}
               </time>
@@ -1268,6 +1647,9 @@ export function TranscriptBlockView({
       return (
         <InlineActivity
           block={block}
+          expandedGroups={expandedGroups}
+          deferGrouping={deferGrouping}
+          liveTool={liveTool}
           rangeId={rangeId}
           hidden={hidden}
           tools={tools}
@@ -1300,7 +1682,7 @@ export function TranscriptBlockView({
               resolvedTheme={resolvedTheme}
             />
           ) : (
-            <div className="podium-markdown text-slate-800 dark:text-slate-100">
+            <div className="podium-markdown text-slate-900 dark:text-slate-100">
               <MarkdownContent
                 text={block.text}
                 resolvedTheme={resolvedTheme}

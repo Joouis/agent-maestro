@@ -18,19 +18,14 @@ Keep the current composer, session controls, notification rules, native logs and
 
 A developer asks Claude Code to preserve the destination after login. The following snapshots use illustrative text and timing. Each chevron is a disclosure button.
 
-**Working.** The latest tool updates in place. There is no enclosing steps card, inner activity scrollbar, count or elapsed-time header.
+**Working.** A single tool opens directly. Multiple calls in the same range share one expandable row. The latest activity updates in place.
 
 ```text
                  Keep the return path after login.
 
 I'll check how the callback chooses a destination.
 
-Reasoning
-The return path is available before the redirect.
-
-› Read     src/login.ts
-› Edited   src/login.ts
-› Running  pnpm test login
+Running pnpm test login  3 calls ›
 ```
 
 **Answer arriving.** The test finishes and the first answer appears. The earlier content stays where it was, even when the first answer block is marked final.
@@ -40,14 +35,11 @@ The return path is available before the redirect.
 
 I'll check how the callback chooses a destination.
 
-Reasoning
-The return path is available before the redirect.
-
-› Read     src/login.ts
-› Edited   src/login.ts
-› Ran      pnpm test login
+1 file read, 1 edit, 1 command ›
 
 Login now returns you to the page you requested.
+
+Working…
 ```
 
 **Complete.** The user was following the end. Both parts of the answer survive. The file summary belongs to the turn and remains reachable in both states.
@@ -55,7 +47,7 @@ Login now returns you to the page you requested.
 ```text
                  Keep the return path after login.
 
-› Worked for 2m 34s
+Worked for 2m 34s ›
 
 Login now returns you to the page you requested.
 An expired session still opens the sign-in page.
@@ -64,22 +56,20 @@ All 8 login tests passed.
 › Files changed · 1
 ```
 
-**Reviewing.** Tapping the elapsed time restores the same rows, with tool details initially closed. Choosing **Diff** from **Files changed** also opens the matching edit, selects its recorded diff and moves focus there. Closing the activity leaves the answer and file summary in place.
+**Reviewing.** Tapping the elapsed time restores the progress messages and summaries of consecutive successful calls. Open a summary to inspect individual rows. Choosing **Diff** from **Files changed** also opens the matching edit, selects its recorded diff and moves focus there. Closing the activity leaves the answer and file summary in place.
 
 ```text
-⌄ Worked for 2m 34s
+Worked for 2m 34s ⌄
 
 I'll check how the callback chooses a destination.
 
-Reasoning
-The return path is available before the redirect.
-
-› Read     src/login.ts
-⌄ Edited   src/login.ts
-    Diff   Raw
-    − return homePath
-    + return savedPath ?? homePath
-› Ran      pnpm test login
+1 file read, 1 edit, 1 command ⌄
+  Read     src/login.ts
+  Edited   src/login.ts ⌄
+      Diff   Raw
+      − return homePath
+      + return savedPath ?? homePath
+  Ran      pnpm test login
 
 Login now returns you to the page you requested.
 An expired session still opens the sign-in page.
@@ -93,41 +83,43 @@ All 8 login tests passed.
 
 Follow the [Podium design system](../../DESIGN.md#typography). Keep the 48rem reading column, existing user bubbles, day and time dividers, 12px phone gutters and 24px gutters from 48rem. The transcript owns vertical scrolling through the work. Existing bounded raw output, diff and request viewers keep their own controls.
 
-| Content                                                         | Presentation                                                                                                                                                                                           | When the activity closes                                                                                                                                   |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Progress commentary                                             | Left-aligned, 14px regular, wrap prose and preserve line breaks. Same margin as the answer.                                                                                                            | Hide only confirmed progress.                                                                                                                              |
-| Thinking                                                        | Render the readable text already provided by `assistant_thinking` inline under a muted **Reasoning** label. Use 14px text, 1.5 line height and a subtle leading rule. Show the whole entry by default. | Hide with the work. Omit empty entries. Never reconstruct or request hidden reasoning.                                                                     |
-| Tool call                                                       | One row with a verb and target. Use 13px monospace for paths or commands. **Running** becomes **Ran**, **Reading** becomes **Read**, and a failed call says **Failed**.                                | Fold resolved calls and unfinished foreground calls belonging to a confirmed failure or stop. Keep unowned results and known live background work visible. |
-| Answer                                                          | Existing 15px Markdown at 1.65 line height, with copy, timestamps, previews and diagrams. Keep the same message identity across transitions.                                                           | Preserve every part of the final reply, in order.                                                                                                          |
-| Human input, questions, approvals, turn errors and file summary | Keep each component outside all ranges the disclosure hides. Attach **Files changed** after the last visible result, or after the outcome row if it stands alone.                                      | Always visible.                                                                                                                                            |
+| Content                                                         | Presentation                                                                                                                                                            | When the activity closes                                                                                                                                   |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Progress commentary                                             | Left-aligned, 14px regular, wrap prose and preserve line breaks. Same margin as the answer.                                                                             | Hide only confirmed progress.                                                                                                                              |
+| Thinking                                                        | Keep `assistant_thinking` events for turn tracking. Omit their text from the conversation.                                                                              | No row, heading or disclosure.                                                                                                                             |
+| Tool call                                                       | One row with a verb and target. Use 13px monospace for paths or commands. **Running** becomes **Ran**, **Reading** becomes **Read**, and a failed call says **Failed**. | Fold resolved calls and unfinished foreground calls belonging to a confirmed failure or stop. Keep unowned results and known live background work visible. |
+| Answer                                                          | Existing 15px Markdown at 1.65 line height, with copy, timestamps, previews and diagrams. Keep the same message identity across transitions.                            | Preserve every part of the final reply, in order.                                                                                                          |
+| Human input, questions, approvals, turn errors and file summary | Keep each component outside all ranges the disclosure hides. Attach **Files changed** after the last visible result, or after the outcome row if it stands alone.       | Always visible.                                                                                                                                            |
 
-**Spacing and hierarchy.** Use 4px between adjacent tool rows, 12px between prose groups and 16px before the answer. Align the elapsed-time row with the answer. Use a small leading chevron, 14px medium secondary text, tabular digits and a faint trailing rule. The full row is one target. A right-facing chevron opens it, a downward one closes it. Keep the label free of step counts and command previews.
+**Spacing and hierarchy.** Use 4px between adjacent tool rows, 12px between prose groups and 16px before the answer. Align the elapsed-time row with the answer. Use regular 14px muted gray text and tabular digits for all outcomes. Place a small chevron just after the label and leave the rest of the row clear. The full row is one target. A right-facing chevron opens it, a downward one closes it. Keep the label free of step counts and command previews.
 
-**Tool details.** Show a chevron only when details exist. Expanding reveals the input, output, exit status and existing Diff/Raw views as available. Keep the verb visible when a long target wraps or truncates. Make the full target reachable on touch and keyboard.
+**Tool groups.** During execution and when reopening a folded range, summarize consecutive foreground calls, counting each paired call once. When several are active, show the active count. With one active tool, show its verb and target, followed by the group size for multiple calls. Expanding moves the highlight to the latest pending tool. While waiting for more events, reuse the last tool row for **Working…** and a count. Separate the count from the label with an 8px gap. Keep an in-progress inspection open across grouping changes. A run can start before any progress message. End it at visible prose, a range boundary or a call with an error, background handoff or uncertain result. Leave live activity and work under inspection in place. A file jump opens the corresponding group and tool.
+
+**Tool details.** Keep the verb visible and truncate long targets with an ellipsis on one line. Use the elapsed-time label’s text colors without a hover or expanded fill. Reveal a detail chevron on hover, keyboard focus or expansion. Expanding reveals the input, output, exit status and existing Diff/Raw views as available. Make the full target reachable on touch and keyboard. Place input and output in separate tinted blocks. Each copies only its own content. Show the exit code at the lower right of the output even when the command produced no text. Omit the code if the driver supplied none.
 
 **Progress.** Readers must be able to tell that the agent is working, even before the first entry and between updates. Distinguish active work from waiting for input, loss of connection and a finished turn. Convey this without relying on color or motion alone. The visual treatment of the running state is a separate design decision.
 
 ## When a turn folds
 
-A **turn** is the work for one accepted request, including any confirmed steers. **Activity** consists of the thinking, progress prose and tools eligible to be hidden. An **answer** is user-facing assistant prose retained after folding. A visible message can arrive before the driver knows its role.
+A **turn** is the work for one accepted request, including any confirmed steers. **Activity** consists of the progress prose and tools eligible to be hidden. An **answer** is user-facing assistant prose retained after folding. A visible message can arrive before the driver knows its role.
 
 Apply the following rules in order for each turn. A pending interaction or an agent still working on this request prevents automatic folding. A newer turn's session status cannot settle an older turn. If multiple turns could own a live request, leave all plausible owners open until attribution is clear.
 
-| Condition                                                                          | Default presentation                                                     | Disclosure                                                                          |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| No foldable activity                                                               | Render available content directly, including any error or stop notice.   | None.                                                                               |
-| Working, awaiting interaction, receiving content or reconciling an incomplete turn | Show all activity and any answer so far. Keep the request visible.       | None.                                                                               |
-| Ambiguous ownership                                                                | Keep the affected rows visible.                                          | None until attribution is clear.                                                    |
-| Inconclusive outcome                                                               | Leave activity open.                                                     | Offer manual **Hide activity** / **View activity** only under the conditions below. |
-| Success without a usable answer                                                    | Preserve the only output, including tool-only results.                   | Keep the work visible.                                                              |
-| Reader inspecting activity when the turn ends                                      | Keep that turn open for all three outcomes.                              | Expanded outcome row until the reader closes it.                                    |
-| Completed                                                                          | Fold once. Leave the final reply visible.                                | **Worked for 2m 34s** or **View activity**.                                         |
-| Failed                                                                             | Fold once. Leave any partial reply and a concise failure reason visible. | **Failed after 32s** or **Failed**.                                                 |
-| Stopped                                                                            | Fold once. Leave any partial reply and an available stop reason visible. | **Stopped after 32s** or **Stopped**.                                               |
+| Condition                                                                          | Default presentation                                                        | Disclosure                                                                          |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| No foldable activity                                                               | Render available content directly, including any error or stop notice.      | None.                                                                               |
+| Working, awaiting interaction, receiving content or reconciling an incomplete turn | Keep prose and requests visible. Group attributable tools during execution. | None.                                                                               |
+| Ambiguous ownership                                                                | Keep the affected rows visible.                                             | None until attribution is clear.                                                    |
+| Inconclusive outcome                                                               | Leave activity open.                                                        | Offer manual **Hide activity** / **View activity** only under the conditions below. |
+| Success without a usable answer                                                    | Preserve the only output, including tool-only results.                      | Keep the work visible.                                                              |
+| Reader inspecting activity when the turn ends                                      | Keep that turn open for all three outcomes.                                 | Expanded outcome row until the reader closes it.                                    |
+| Completed                                                                          | Fold once. Leave the final reply visible.                                   | **Worked for 2m 34s** or **View activity**.                                         |
+| Failed                                                                             | Fold once. Leave any partial reply and a concise failure reason visible.    | **Failed after 32s** or **Failed**.                                                 |
+| Stopped                                                                            | Fold once. Leave any partial reply and an available stop reason visible.    | **Stopped after 32s** or **Stopped**.                                               |
 
 Failure and interruption can close the work even when the agent never produced an answer. The outcome line alone is sufficient if no reason or partial reply exists. Do not invent an assistant message or repeat the outcome as a separate notice. Keep the existing file summary outside the fold.
 
-**Manual review.** For an uncertain outcome, offer a neutral toggle only when the opener is unique, a retained answer will remain after folding, and there is activity to hide. Commentary, thinking and tools alone do not qualify. Wait for complete interaction replay and no current work or request for that range. Require an independent later prompt or an end candidate with an inactive owner. Candidate examples include Claude final text, a Copilot trailing reply with step end, or Agy planner prose with synthetic idle. This permits manual review only. Disconnection cannot prove inactivity.
+**Manual review.** For an uncertain outcome, offer a neutral toggle only when the opener is unique, a retained answer will remain after folding, and there is activity to hide. Commentary and tools alone do not qualify. Wait for complete interaction replay and no current work or request for that range. Require an independent later prompt or an end candidate with an inactive owner. Candidate examples include Claude final text, a Copilot trailing reply with step end, or Agy planner prose with synthetic idle. This permits manual review only. Disconnection cannot prove inactivity.
 
 A manually opened turn stays open. A deliberate close survives rerenders and a new independent prompt. If a late error corrects a completed turn, update its label and reason without changing the disclosure state. Resumed work or a live request for that turn overrides a close. An explicit reveal, such as a Diff jump, also opens the target without changing the outcome. Re-evaluate after fresh end evidence. A duplicate event or a late paired result does not start another turn.
 
@@ -322,7 +314,7 @@ These are proposed tests. Use synthetic records for deterministic ordering and s
 | Case                       | Stimulus                                                                                                                                                                                                    | Required result                                                                                                                                                                                |
 | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A1 · normal                | For each supported success path, deliver two reply blocks and matching evidence in both orders. Include legacy Codex text and terminal in one and separate reads.                                           | No early collapse. One outcome row. Keep both blocks and file links. No repeated fold when more evidence arrives.                                                                              |
-| A2 · sparse                | Replay answer-only, successful tool-only, thinking-only, marker-only and orphan-only history. Repeat an Agy handoff with its flag present and stripped.                                                     | Preserve the only result. No empty disclosure. Show the handoff only when known. Neither version alone earns file credit.                                                                      |
+| A2 · sparse                | Replay answer-only, successful tool-only, thinking-only, marker-only and orphan-only history. Repeat an Agy handoff with its flag present and stripped.                                                     | Preserve visible output. Thinking alone creates no row or disclosure. Show the handoff only when known. Neither version alone earns file credit.                                               |
 | A3 · boundary              | Append thinking after untagged prose and idle without a turn ID. Repeat with same-turn work before idle.                                                                                                    | Prior answer survives the boundary. Same-range preliminary prose can become activity without a close/reopen flash.                                                                             |
 | A4 · late events           | Receive A's result and error after B's first reply. Repeat with an older peer that filled in B's ID on A's ID-less terminal.                                                                                | Route reliable matches to A. Show the uncertain reason once without closing B, settling B's calls or suppressing B's own error.                                                                |
 | A5 · steering              | Two steers share an ID. Prepend an older page, then navigate to each steer.                                                                                                                                 | One duration, independent prompt targets, unchanged choices. Expansion never reorders work.                                                                                                    |

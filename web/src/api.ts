@@ -374,8 +374,9 @@ export function getSessionEventsStreamUrl(
     params.set("turnLimit", String(INITIAL_TURNS));
     if (includeSeq) {
       params.set("includeSeq", String(includeSeq));
-      if (anchorKey && anchorKey.length <= 512)
-        params.set("anchorKey", anchorKey);
+      // A group header is local to the UI. Replay from its first tool call.
+      const key = anchorKey?.replace(/^tools:/, "tool:");
+      if (key && key.length <= 512) params.set("anchorKey", key);
     }
   }
   return `/api/v1/sessions/${encodedId}/events?${params}`;

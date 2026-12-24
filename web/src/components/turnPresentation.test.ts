@@ -89,7 +89,12 @@ describe("turn presentation", () => {
   it.each(["claude", "antigravity", "copilot"] as const)(
     "%s requires its exact last content anchor",
     (agent) => {
-      const records = [user(1), thought(2), text(3), text(4, "final")];
+      const records = [
+        user(1),
+        text(2, "commentary"),
+        text(3),
+        text(4, "final"),
+      ];
       for (const invalid of [
         { ...fact, generation: "retired" },
         { ...fact, content: { id: "a3", seq: 4 } },
@@ -111,10 +116,10 @@ describe("turn presentation", () => {
   it("keeps replies on either side of a steer, sharing one control", () => {
     const r = view([
       user(1, "a"),
-      thought(2),
+      text(2, "commentary"),
       text(3),
       user(4, "a"),
-      thought(5),
+      text(5, "commentary"),
       text(6),
       end(7, "completed", "a"),
     ]);
@@ -122,6 +127,26 @@ describe("turn presentation", () => {
     expect(r.groups[0].ranges).toHaveLength(2);
     expect(r.answers).toEqual(["answer 3", "answer 6"]);
   });
+  it.each(["codex", "claude", "copilot", "antigravity"] as const)(
+    "%s shows no empty activity for a reply with only hidden thinking",
+    (agent) => {
+      const result = view(
+        [user(1), thought(2), text(3, "final"), end(4, "completed")],
+        agent,
+      );
+      expect(result.blocks.map((b) => b.kind)).toEqual([
+        "user_message",
+        "assistant_final",
+      ]);
+      expect(result.groups).toHaveLength(0);
+      expect(
+        view([user(1), thought(2), end(3, "interrupted")], agent).blocks,
+      ).toMatchObject([
+        { kind: "user_message" },
+        { kind: "turn_error", text: "Stopped" },
+      ]);
+    },
+  );
   it("breaks lookahead at idle and preserves the only output", () => {
     expect(view([user(1), text(2), end(3), thought(4)]).answers).toEqual([
       "answer 2",
@@ -159,7 +184,7 @@ describe("turn presentation", () => {
       [failure],
     );
     expect(r.groups).toHaveLength(0);
-    expect(r.blocks[2]).toMatchObject({ kind: "turn_error", text: "Oops" });
+    expect(r.blocks[1]).toMatchObject({ kind: "turn_error", text: "Oops" });
     const notice = { ...failure, phase: "reconciling" as const };
     const h = mergeOutcomes(
       { generation: "g", outcomes: [] },

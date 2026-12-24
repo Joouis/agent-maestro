@@ -96,6 +96,9 @@ describe("Podium turn paging", () => {
     expect(getSessionEventsStreamUrl("codex:local", 0, 29, "user:a&b")).toBe(
       path + "0&turnLimit=5&includeSeq=29&anchorKey=user%3Aa%26b",
     );
+    expect(getSessionEventsStreamUrl("codex:local", 0, 29, "tools:edit")).toBe(
+      path + "0&turnLimit=5&includeSeq=29&anchorKey=tool%3Aedit",
+    );
     expect(getSessionEventsStreamUrl("codex:local", 0, 29)).toBe(
       path + "0&turnLimit=5&includeSeq=29",
     );

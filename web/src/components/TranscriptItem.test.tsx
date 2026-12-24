@@ -708,6 +708,68 @@ describe("TranscriptBlockView", () => {
     expect(document.body.querySelector(":scope > textarea")).toBeNull();
   });
 
+  it("copies each payload independently and keeps the exit code outside the copied output", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const input = { command: "pnpm test", cwd: "/web" };
+    const output = "first line\nsecond line\n";
+    const call: UnifiedEvent = {
+      type: "tool_call",
+      ts: "",
+      seq: 1,
+      callId: "c",
+      name: "shell",
+      kind: "command",
+      input,
+      status: "running",
+    };
+    const show = (result?: UnifiedEvent) => (
+      <TranscriptBlockView
+        block={buildTranscriptBlocks(result ? [call, result] : [call], true)[0]}
+      />
+    );
+    const { rerender } = render(show());
+    fireEvent.click(screen.getByRole("button", { name: "Running pnpm test" }));
+    const copyInput = screen.getByRole("button", { name: "Copy input" });
+    expect(screen.queryByRole("button", { name: "Copy output" })).toBeNull();
+    expect(screen.queryByText(/exit 0/)).toBeNull();
+    const result: UnifiedEvent = {
+      type: "tool_result",
+      ts: "",
+      seq: 2,
+      callId: "c",
+      output,
+    };
+    rerender(show(result));
+    expect(screen.queryByText(/exit 0/)).toBeNull();
+    rerender(show({ ...result, exitCode: 0 }));
+    const block = screen.getByRole("group", { name: "Output" });
+    expect(block.lastElementChild?.textContent).toBe("exit 0");
+    const copyOutput = screen.getByRole("button", { name: "Copy output" });
+    await act(async () => {
+      fireEvent.click(copyInput);
+    });
+    expect(copyInput.title).toBe("Copied");
+    expect(copyOutput.title).toBe("Copy");
+    await act(async () => {
+      fireEvent.click(copyOutput);
+    });
+    expect(writeText.mock.calls).toEqual([
+      [JSON.stringify(input, null, 2)],
+      [output],
+    ]);
+    expect(copyOutput.title).toBe("Copied");
+    rerender(show({ ...result, output: "", exitCode: 2 }));
+    expect(
+      screen.getByRole("group", { name: "Error output" }).lastElementChild
+        ?.textContent,
+    ).toBe("exit 2");
+    expect(screen.queryByRole("button", { name: "Copy output" })).toBeNull();
+  });
+
   it("renders DiffView lazily on tool expand with Diff/Raw toggle, output summary, error output, and streaming updates", () => {
     const initialEvents: UnifiedEvent[] = [
       {
@@ -735,9 +797,12 @@ describe("TranscriptBlockView", () => {
     expect(screen.queryByTestId("diff-view")).toBeNull();
 
     // Expand tool step -> mounts DiffView + Diff/Raw toggle.
-    fireEvent.click(
-      screen.getByRole("button", { name: /Editing src\/app\.ts/i }),
-    );
+    const editButton = screen.getByRole("button", {
+      name: "Editing src/app.ts",
+    });
+    expect(editButton.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(editButton);
+    expect(editButton.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByTestId("diff-view")).toBeTruthy();
     expect(screen.getByTestId("tool-diff-toggle")).toBeTruthy();
     expect(screen.getByTestId("diff-view").textContent).toContain(
@@ -805,6 +870,7 @@ describe("TranscriptBlockView", () => {
     rerender(<TranscriptBlockView block={blocks3[0]} />);
     expect(screen.getByTestId("diff-view")).toBeTruthy();
     expect(screen.getByText("Error output")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy output" })).toBeTruthy();
     expect(screen.getByText("Error: patch context mismatch")).toBeTruthy();
   });
 
@@ -889,14 +955,14 @@ describe("TranscriptBlockView", () => {
     revokeUrlSpy.mockRestore();
   });
 
-  it("shows all reasoning and progress inline without a second scroll area", () => {
+  it("shows progress inline without a second scroll area", () => {
     const { container } = render(
       <TranscriptBlockView
         block={{
           kind: "work_log",
           key: "w",
           steps: Array.from({ length: 18 }, (_, seq) => ({
-            kind: "thinking",
+            kind: "commentary",
             id: String(seq),
             seq,
             ts: "",
@@ -906,7 +972,7 @@ describe("TranscriptBlockView", () => {
       />,
     );
     expect(screen.getByText("Entry 17")).toBeTruthy();
-    expect(screen.getAllByText("Reasoning")).toHaveLength(18);
+    expect(container.querySelectorAll("[data-reading-step]")).toHaveLength(18);
     expect(container.querySelector("[data-work-steps],button")).toBeNull();
   });
 
@@ -959,7 +1025,7 @@ describe("TranscriptBlockView", () => {
       <TranscriptBlockView block={workBlock} />,
     );
     const target = workContainer.querySelector("bdi");
-    expect(target?.className).toContain("wrap-anywhere");
+    expect(target?.className).toContain("truncate");
     expect(target?.className).toContain("min-w-0");
     const longToken = "https://example.com/" + "a".repeat(160);
     const { container: userContainer } = render(

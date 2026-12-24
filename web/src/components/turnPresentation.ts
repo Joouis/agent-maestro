@@ -28,6 +28,7 @@ export interface Turn {
 }
 export interface TurnEvidence {
   generation?: string;
+  activeTurnId?: string;
   outcomes?: readonly TurnOutcome[];
   replayComplete?: boolean;
   connected?: boolean;
@@ -206,7 +207,7 @@ export function indexTurns(
           owner.completion = e.completion;
         owner.candidate = e.status === "idle";
       }
-      start = undefined;
+      if (!id || id === start) start = undefined;
       continue;
     }
     if (owner) {
@@ -297,8 +298,16 @@ export function indexTurns(
         )
           candidate.waiting = true;
   }
+  // Codex can report the next running turn before its prompt reaches the log.
+  const awaitingOpener =
+    !!start ||
+    !!(
+      evidence.activeTurnId &&
+      current?.id &&
+      evidence.activeTurnId !== current.id
+    );
   for (const t of turns) {
-    t.active = !!t.waiting || (t === current && running);
+    t.active = !!t.waiting || (t === current && running && !awaitingOpener);
     const outcome = t.notice?.completion.outcome ?? t.completion?.outcome;
     if (outcome && outcome !== "completed") {
       for (const seq of t.partial) commentary.delete(seq);
@@ -314,6 +323,7 @@ export function indexTurns(
     commentary,
     evidence,
     current,
+    awaitingOpener,
   };
 }
 export type TurnIndex = ReturnType<typeof indexTurns>;

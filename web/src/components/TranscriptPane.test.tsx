@@ -1846,7 +1846,8 @@ it("removes resolved requests without disturbing a draft or a later request", ()
 it("shows progress in the conversation and reserves title badges for requests", () => {
   const events: UnifiedEvent[] = [
     {
-      type: "assistant_thinking",
+      type: "assistant_text",
+      phase: "commentary",
       seq: 1,
       ts: "2026-12-15T16:30:00Z",
       id: "t1",
@@ -1859,7 +1860,10 @@ it("shows progress in the conversation and reserves title badges for requests", 
   const header = container.querySelector("header")!;
   expect(header.textContent).not.toContain("Running");
   expect(header.querySelector(".animate-spin")).toBeNull();
-  expect(screen.getByText("Working…")).toBeTruthy();
+  const activity = screen.getByText("Working…");
+  expect(activity.closest('[role="status"]')).toBeTruthy();
+  expect(activity.classList.contains("podium-sweep")).toBe(true);
+  expect(activity.closest("button")).toBeNull();
   expect(screen.getByText("Checking the changes")).toBeTruthy();
   expect(container.querySelector("[data-work-steps]")).toBeNull();
   rerender(show("waiting_approval"));
@@ -2287,6 +2291,40 @@ describe("Transcript reading position", () => {
       { seq: 7, ts, type: "user_message", id: "more", text: "more" },
     ]);
     expect(a.view.scrollTop).toBe(280);
+  });
+
+  it("keeps a tool summary anchored across a history prepend", () => {
+    const { open, positions } = fixture();
+    const t = makeSession({ status: "running" });
+    const page = open(t);
+    const ts = t.createdAt;
+    const events: UnifiedEvent[] = [
+      { type: "user_message", ts, id: "u", seq: 1, text: "check" },
+      ...["a", "b"].map((callId, i): UnifiedEvent => ({
+        type: "tool_call",
+        kind: "command",
+        name: "shell",
+        seq: i + 2,
+        callId,
+        status: "done",
+        ts,
+        input: callId,
+      })),
+    ];
+    page.show(events);
+    page.grow(600);
+    const group = page.view.querySelector<HTMLElement>(
+      '[data-reading-step="tools:a"]',
+    )!;
+    fireEvent.click(group);
+    expect(positions.get(t.id)?.key).toBe("tools:a");
+    const y = group.getBoundingClientRect().top;
+    page.show([
+      { type: "user_message", ts, id: "older", seq: 0, text: "older" },
+      ...events,
+    ]);
+    expect(group.getBoundingClientRect().top).toBe(y);
+    expect(positions.get(t.id)?.key).toBe("tools:a");
   });
 
   it("anchors a long inline range in the transcript", () => {
@@ -3125,7 +3163,8 @@ describe("inline turn disclosure", () => {
     {
       seq: 2,
       ts,
-      type: "assistant_thinking",
+      type: "assistant_text",
+      phase: "commentary",
       id: "t",
       text: "Looking at files",
       turnId: "a",
@@ -3169,6 +3208,856 @@ describe("inline turn disclosure", () => {
     turnId: "a",
     completion: { outcome, durationMs: 154000 },
   });
+  const command = (
+    seq: number,
+    status: "running" | "done" = "done",
+  ): UnifiedEvent => ({
+    type: "tool_call",
+    seq,
+    ts,
+    turnId: "a",
+    callId: "cmd-" + seq,
+    kind: "command",
+    name: "shell",
+    status,
+    input: { command: "check " + seq },
+  });
+  const result = (
+    seq: number,
+    call: number,
+    isError = false,
+  ): Extract<UnifiedEvent, { type: "tool_result" }> => ({
+    type: "tool_result",
+    seq,
+    ts,
+    turnId: "a",
+    callId: "cmd-" + call,
+    output: "result " + call,
+    isError,
+  });
+  const running = {
+    session: makeSession({ status: "running", activeTurnId: "a" }),
+  };
+
+  it("keeps one live label across parallel calls, partial completion and a result-only gap", () => {
+    const events = [
+      start[0],
+      command(2),
+      command(3, "running"),
+      command(4, "running"),
+    ];
+    const { container, rerender } = renderPane(events, running);
+    function cue(label: string) {
+      const live = container.querySelectorAll(".podium-sweep");
+      expect(live).toHaveLength(1);
+      expect(live[0].textContent).toBe(label);
+    }
+    const group = screen.getByRole("button", { name: "Running 2 tools" });
+    cue("Running 2 tools");
+    expect(screen.queryByText("Working…")).toBeNull();
+    expect(screen.queryByText("check 2")).toBeNull();
+    fireEvent.click(group);
+    cue("Runningcheck 4");
+    expect(group.textContent).toBe("3 tool calls");
+    fireEvent.click(group);
+    events.push(result(5, 4));
+    rerender(pane(events.slice(), running));
+    cue("Runningcheck 3");
+    expect(
+      screen.getByRole("button", { name: "Running check 3 3 calls" }),
+    ).toBe(group);
+    events.push(result(6, 3));
+    rerender(pane(events.slice(), running));
+    cue("Working…");
+    expect(screen.getByRole("button", { name: "Working… 3 calls" })).toBe(
+      group,
+    );
+    events.push({ ...start[1], seq: 7 });
+    rerender(pane(events.slice(), running));
+    expect(group.textContent).toBe("Ran 3 commands");
+    expect(screen.getByText("Looking at files")).toBeTruthy();
+    cue("Working…");
+    expect(screen.getByText("Working…").closest("button")).toBeNull();
+  });
+
+  it("keeps a focused single tool in place when a group forms or splits on a late failure", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender, container } = renderPane(events, running);
+    const first = screen.getByRole("button", { name: "Running check 2" });
+    fireEvent.click(first);
+    first.focus();
+    events.push(
+      command(3, "running"),
+      command(4, "running"),
+      command(5, "running"),
+    );
+    rerender(pane(events.slice(), running));
+    expect(document.activeElement).toBe(first);
+    expect(first.getAttribute("aria-expanded")).toBe("true");
+    const inspected = screen.getByRole("button", { name: "Running check 4" });
+    fireEvent.click(inspected);
+    inspected.focus();
+    events.push(result(6, 3, true));
+    rerender(pane(events.slice(), running));
+    expect(screen.getByRole("button", { name: "Failed check 3" })).toBeTruthy();
+    expect(document.activeElement).toBe(inspected);
+    expect(inspected.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelectorAll(".podium-sweep")).toHaveLength(1);
+  });
+
+  it("does not infer active work from thinking, completed commands or background results", () => {
+    const events: UnifiedEvent[] = [
+      start[0],
+      {
+        seq: 2,
+        ts,
+        type: "assistant_thinking",
+        id: "hidden",
+        text: "private",
+        turnId: "a",
+      },
+    ];
+    const { rerender } = renderPane(events, running);
+    expect(screen.queryByText(/Thinking|private/)).toBeNull();
+    expect(screen.getByText("Working…").closest("button")).toBeNull();
+    events.push(command(3), result(4, 3));
+    rerender(pane(events.slice(), running));
+    const single = screen.getByRole("button", { name: "Working… 1 command" });
+    fireEvent.click(single);
+    expect(screen.getByText("result 3")).toBeTruthy();
+    events.push(command(5, "running"), {
+      type: "tool_result",
+      seq: 6,
+      turnId: "a",
+      ts,
+      callId: "cmd-5",
+      output: "queued",
+      backgrounded: true,
+    });
+    rerender(pane(events.slice(), running));
+    expect(screen.getByText("Started in background")).toBeTruthy();
+    expect(screen.getByText("Working…").closest("button")).toBeNull();
+    expect(screen.queryByText("Running")).toBeNull();
+  });
+
+  it("pauses live cues for replay, requests, disconnection and confirmed outcomes", () => {
+    const events = [start[0], command(2, "running")];
+    const { container, rerender } = renderPane(events, running);
+    expect(container.querySelector(".podium-sweep")).toBeTruthy();
+    const stopped = () => {
+      expect(container.querySelector(".podium-sweep")).toBeNull();
+      expect(screen.queryByText("Working…")).toBeNull();
+    };
+    rerender(pane(events, { ...running, replayComplete: false }));
+    stopped();
+    rerender(pane(events, { ...running, connectionState: "reconnecting" }));
+    stopped();
+    expect(screen.getByText("Status unknown")).toBeTruthy();
+    rerender(
+      pane(events, { session: makeSession({ status: "waiting_question" }) }),
+    );
+    stopped();
+    rerender(
+      pane(events, { session: makeSession({ status: "waiting_approval" }) }),
+    );
+    stopped();
+    rerender(
+      pane([...events, result(3, 2), start[4], end("completed")], running),
+    );
+    stopped();
+    rerender(pane([...events, result(3, 2), start[4], end("completed")]));
+    stopped();
+    expect(
+      screen
+        .getByRole("button", { name: /Worked for/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+  it.each(["codex", "claude", "copilot", "antigravity"] as const)(
+    "folds %s calls without introductory prose while running and keeps an inspected group open",
+    (agentId) => {
+      const turnId = agentId === "copilot" ? "copilot-interaction:a" : "a";
+      const session = makeSession({ id: agentId + ":s1", agentId });
+      const events: UnifiedEvent[] = [
+        { ...start[0], turnId },
+        { ...command(2), turnId },
+        {
+          type: "assistant_thinking",
+          turnId,
+          ts,
+          id: "hidden",
+          seq: 3,
+          text: "Internal note",
+        },
+        { ...start[2], turnId, seq: 4 },
+        {
+          type: "tool_result",
+          turnId,
+          ts,
+          callId: "c",
+          seq: 5,
+          output: "42 passing",
+          backgrounded: false,
+        },
+        { ...start[4], turnId, seq: 6 },
+      ];
+      const { rerender } = renderPane(events, {
+        session: { ...session, status: "running" },
+        history: { generation: "g" },
+      });
+      const findCommand = () =>
+        screen.getByRole("button", { name: "Ran pnpm test" });
+      const findGroup = () =>
+        screen.getByRole("button", { name: "Ran 2 commands" });
+      expect(findGroup().getAttribute("aria-expanded")).toBe("false");
+      expect(screen.queryByText("pnpm test")).toBeNull();
+      fireEvent.click(findGroup());
+      const inspected = findCommand();
+      fireEvent.click(inspected);
+      rerender(
+        pane([...events, { ...end("completed"), turnId }], {
+          session,
+          history: { generation: "g" },
+        }),
+      );
+      expect(findCommand()).toBe(inspected);
+      const turn = screen.getByRole("button", { name: /Worked for/ });
+      fireEvent.click(turn);
+      fireEvent.click(turn);
+      expect(findGroup().getAttribute("aria-expanded")).toBe("true");
+      expect(screen.queryByText("Internal note")).toBeNull();
+      expect(screen.getByText("42 passing")).toBeTruthy();
+      fireEvent.click(findGroup());
+      expect(screen.queryByText("42 passing")).toBeNull();
+      fireEvent.click(findGroup());
+      expect(screen.getByText("42 passing")).toBeTruthy();
+      fireEvent.click(findCommand());
+      expect(screen.queryByText("42 passing")).toBeNull();
+      fireEvent.click(turn);
+      fireEvent.click(turn);
+      expect(findGroup().getAttribute("aria-expanded")).toBe("true");
+      expect(findCommand().getAttribute("aria-expanded")).toBe("false");
+    },
+  );
+
+  it("keeps adjacent Copilot tools together across model steps and pins the toggle", () => {
+    const turnId = "copilot-interaction:a";
+    const readingPositions = new Map<string, ReadingPosition>();
+    renderPane(
+      [
+        { ...start[0], turnId },
+        { ...command(2), turnId },
+        { type: "turn_status", ts, seq: 3, status: "idle", turnId },
+        { type: "turn_status", ts, seq: 4, status: "running", turnId },
+        { ...command(5, "running"), turnId },
+      ],
+      {
+        readingPositions,
+        session: makeSession({
+          id: "copilot:live",
+          agentId: "copilot",
+          status: "running",
+        }),
+      },
+    );
+    const group = screen.getByRole("button", {
+      name: "Running check 5 2 calls",
+    });
+    fireEvent.click(group);
+    expect(readingPositions.get("copilot:live")?.key).toBe("tools:cmd-2");
+    expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+    expect(screen.queryByText("Working…")).toBeNull();
+  });
+
+  it("preserves keyboard focus when another call is appended", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, running);
+    const focus = screen.getByRole("button", { name: "Running check 2" });
+    focus.focus();
+    expect(document.activeElement === focus).toBe(true);
+    rerender(pane([...events, command(3, "running")], running));
+    expect(document.activeElement === focus).toBe(true);
+  });
+  it("defers the first automatic group fold until replay completes", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { container, rerender } = renderPane(events, {
+      ...running,
+      replayComplete: false,
+    });
+    expect(
+      container.querySelectorAll('[data-reading-step^="tool:"]').length,
+    ).toBe(2);
+    rerender(pane(events, running));
+    expect(
+      container.querySelectorAll('[data-reading-step^="tool:"]').length,
+    ).toBe(0);
+  });
+  it("returns the working indicator when a new turn starts before its prompt", () => {
+    const events = [...start, end("completed")];
+    const { container, rerender } = renderPane(events);
+    rerender(
+      pane(
+        [
+          ...events,
+          { type: "turn_status", turnId: "b", seq: 10, ts, status: "running" },
+        ],
+        { session: makeSession({ status: "running", activeTurnId: "b" }) },
+      ),
+    );
+    expect(container.querySelectorAll(".podium-sweep").length).toBe(1);
+    expect(screen.queryByText(/Worked for/)).toBeTruthy();
+  });
+  it("clears reused tool state on generation replacement", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, {
+      ...running,
+      history: { generation: "before" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Running check 2" }));
+    rerender(pane(events, { ...running, history: { generation: "after" } }));
+    expect(
+      screen
+        .getByRole("button", { name: "Running check 2" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+  it("keeps an opened tool when its group splits then grows", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { rerender } = renderPane(events, running);
+    const group = screen.getByRole("button", { name: "Running 2 tools" });
+    fireEvent.click(group);
+    fireEvent.click(group);
+    events.push(result(4, 2, true));
+    rerender(pane(events.slice(), running));
+    const last = screen.getByRole("button", { name: "Running check 3" });
+    fireEvent.click(last);
+    expect(last.getAttribute("aria-expanded")).toBe("true");
+    rerender(pane([...events, command(5, "running")], running));
+    expect(last.isConnected).toBe(true);
+  });
+  it("restores a fourth-file jump and expanded lines after the tools are hidden", async () => {
+    const patch = [
+      "*** Begin Patch",
+      ...["a", "b", "c", "d"].map(
+        (name, i) =>
+          "*** Add File: " +
+          name +
+          ".ts\n" +
+          Array(i === 3 ? 140 : 1)
+            .fill("+const x = 1;")
+            .join("\n"),
+      ),
+      "*** End Patch",
+    ].join("\n");
+    const events: UnifiedEvent[] = [
+      start[0],
+      {
+        seq: 2,
+        ts,
+        turnId: "a",
+        type: "tool_call",
+        name: "apply_patch",
+        kind: "file_edit",
+        status: "done",
+        callId: "cmd-2",
+        input: patch,
+      },
+      { ...result(3, 2), exitCode: 0 },
+      command(4),
+      start[4],
+      end("completed"),
+    ];
+    const { container } = renderPane(events);
+    fireEvent.click(container.querySelector("[data-turn-files] summary")!);
+    fireEvent.click(screen.getByRole("button", { name: "Diff for d.ts" }));
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-diff-index")).toBe("3"),
+    );
+    fireEvent.click(screen.getByTestId("diff-expand-all"));
+    const group = screen.getByRole("button", { name: "1 edit, 1 command" });
+    fireEvent.click(group);
+    fireEvent.click(group);
+    expect(
+      container
+        .querySelector('[data-diff-index="3"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(screen.getByTestId("diff-expand-all").textContent).toBe(
+      "Collapse diff",
+    );
+  });
+
+  it("retains a focused group header at completion", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { rerender } = renderPane(events, running);
+    const toggle = screen.getByRole("button", { name: "Running 2 tools" });
+    toggle.focus();
+    rerender(
+      pane([
+        ...events,
+        result(4, 2),
+        result(5, 3),
+        { ...start[4], seq: 6 },
+        end("completed"),
+      ]),
+    );
+    expect(document.activeElement === toggle).toBe(true);
+  });
+  it("keeps open details from the partial replay as its generation is confirmed", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { rerender } = renderPane(events, {
+      ...running,
+      replayComplete: false,
+    });
+    const f = screen.getByRole("button", { name: "Running check 3" });
+    fireEvent.click(f);
+    f.focus();
+    rerender(
+      pane(events, {
+        ...running,
+        history: { generation: "g" },
+        replayComplete: true,
+      }),
+    );
+    expect(f.isConnected).toBe(true);
+    expect(f.getAttribute("aria-expanded")).toBe("true");
+  });
+  it("keeps a pinned group focused as disconnect exposes its tools", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { rerender } = renderPane(events, running);
+    const toggle = screen.getByRole("button", { name: "Running 2 tools" });
+    fireEvent.click(toggle);
+    rerender(pane(events, { ...running, connectionState: "reconnecting" }));
+    expect(!!document.activeElement?.closest("[data-reading-step]")).toBe(true);
+  });
+  it("avoids a stale active label on an inactive turn missing a result", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, running);
+    rerender(
+      pane(
+        [
+          ...events,
+          {
+            type: "turn_status",
+            turnId: "a",
+            status: "error",
+            error: "lost connection",
+            seq: 4,
+            ts,
+          },
+        ],
+        { session: makeSession({ status: "error" }) },
+      ),
+    );
+    expect(screen.queryByText("Running") === null).toBe(true);
+  });
+  it("selects live tools in a new owner following an older late result", () => {
+    const records: UnifiedEvent[] = [
+      start[0],
+      command(2, "running"),
+      {
+        type: "user_message",
+        text: "Second request",
+        ts,
+        turnId: "b",
+        id: "b",
+        seq: 3,
+      },
+      { ...command(4, "running"), turnId: "b" },
+      result(5, 2),
+    ];
+    const { container } = renderPane(records, {
+      session: makeSession({ status: "running", activeTurnId: "b" }),
+    });
+    expect(container.querySelector(".podium-sweep")?.textContent).toBe(
+      "Runningcheck 4",
+    );
+  });
+  it("never labels Agy output as successful if the handoff flag is missing", () => {
+    const records: UnifiedEvent[] = [
+      start[0],
+      command(2, "running"),
+      result(3, 2),
+    ];
+    renderPane(records, {
+      session: makeSession({ agentId: "antigravity", status: "running" }),
+    });
+    expect(screen.getByText("Status unknown")).toBeTruthy();
+    expect(screen.queryByText("Ran")).toBeNull();
+  });
+  it("does not use an old choice while a replacement generation replays", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, {
+      ...running,
+      history: { generation: "old" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Running check 2" }));
+    for (const replayComplete of [false, true]) {
+      rerender(
+        pane(events, {
+          ...running,
+          history: { generation: "new" },
+          replayComplete,
+        }),
+      );
+      expect(
+        screen
+          .getByRole("button", { name: "Running check 2" })
+          .getAttribute("aria-expanded"),
+      ).toBe("false");
+    }
+  });
+  it("does not fold a new group when reconnect adds another call until replay completes", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender, container } = renderPane(events, running);
+    events.push(command(3, "running"));
+    rerender(pane(events.slice(), { ...running, replayComplete: false }));
+    expect(
+      container.querySelectorAll('[data-reading-step^="tool:"]'),
+    ).toHaveLength(2);
+    rerender(pane(events.slice(), running));
+    expect(
+      screen
+        .getByRole("button", { name: "Running 2 tools" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    rerender(pane(events.slice(), { ...running, replayComplete: false }));
+    expect(
+      container.querySelectorAll('[data-reading-step^="tool:"]'),
+    ).toHaveLength(0);
+  });
+  it("keeps a pending new start across a named late terminal from a previous turn", () => {
+    const events: UnifiedEvent[] = [
+      ...start,
+      { type: "turn_status", ts, turnId: "b", seq: 8, status: "running" },
+      end("completed"),
+    ];
+    const session = makeSession({ status: "running" });
+    const { rerender, container } = renderPane(events, { session });
+    expect(screen.getByText("Working…")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Worked for/ })).toBeTruthy();
+    rerender(
+      pane(
+        [
+          ...events,
+          { type: "user_message", seq: 10, ts, text: "next", id: "b" },
+          { ...command(11, "running"), turnId: "b" },
+        ],
+        { session },
+      ),
+    );
+    expect(container.querySelector(".podium-sweep")?.textContent).toBe(
+      "Runningcheck 11",
+    );
+  });
+
+  it("keeps the reader on a tool reopened during a slow revisit to a known session", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const confirmed = { ...running, history: { generation: "g" } };
+    const { rerender } = renderPane(events, confirmed);
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(events, { ...running, replayComplete: false }));
+    const inspected = screen.getByRole("button", { name: "Running check 3" });
+    fireEvent.click(inspected);
+    inspected.focus();
+    rerender(pane(events, confirmed));
+    expect(inspected.isConnected).toBe(true);
+    expect(inspected.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement === inspected).toBe(true);
+  });
+
+  it("restores a saved open detail after confirming a previously visited session", () => {
+    const events = [start[0], command(2, "running")];
+    const confirmed = { ...running, history: { generation: "g" } };
+    const { rerender } = renderPane(events, {
+      ...running,
+      replayComplete: false,
+    });
+    rerender(pane(events, confirmed));
+    const read = () => screen.getByRole("button", { name: "Running check 2" });
+    fireEvent.click(read());
+    expect(read().getAttribute("aria-expanded")).toBe("true");
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(events, { ...running, replayComplete: false }));
+    expect(read().getAttribute("aria-expanded")).toBe("false");
+    rerender(pane(events, confirmed));
+    expect(read().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it.each(["reopen", "select Diff", "toggle file", "new generation"])(
+    "restores only untouched patch choices during slow replay (%s)",
+    (action) => {
+      const patch = [
+        "*** Begin Patch",
+        "*** Add File: file.ts",
+        ...Array(140).fill("+let x = 1;"),
+        "*** End Patch",
+      ].join("\n");
+      const events: UnifiedEvent[] = [
+        start[0],
+        {
+          seq: 2,
+          ts,
+          turnId: "a",
+          type: "tool_call",
+          name: "apply_patch",
+          kind: "file_edit",
+          status: "done",
+          callId: "cmd-2",
+          input: patch,
+        },
+        result(3, 2),
+        start[4],
+        end("completed"),
+      ];
+      const { rerender, container } = renderPane(events, {
+        history: { generation: "g" },
+      });
+      const edit = () => screen.getByRole("button", { name: "Edited file.ts" });
+      const file = () =>
+        container.querySelector<HTMLElement>('[data-diff-index="0"]')!;
+      const diff = () => screen.getByRole("button", { name: "Diff" });
+      fireEvent.click(screen.getByRole("button", { name: /Worked for/ }));
+      fireEvent.click(edit());
+      fireEvent.click(screen.getByTestId("diff-expand-all"));
+      fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+
+      rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+      rerender(pane(events.slice(0, 3), { replayComplete: false }));
+      fireEvent.click(edit());
+      if (action === "select Diff") fireEvent.click(diff());
+      if (action === "toggle file") fireEvent.click(file());
+      const generation = action === "new generation" ? "new" : "g";
+      rerender(pane(events, { history: { generation } }));
+
+      expect(diff().getAttribute("aria-pressed")).toBe(
+        String(action !== "reopen"),
+      );
+      if (action === "reopen") fireEvent.click(diff());
+      if (action === "toggle file") {
+        expect(file().getAttribute("aria-expanded")).toBe("false");
+        fireEvent.click(file());
+      }
+      expect(screen.getByTestId("diff-expand-all").textContent).toBe(
+        action === "new generation"
+          ? "Show all 140 lines (60 hidden)"
+          : "Collapse diff",
+      );
+    },
+  );
+
+  it("moves group focus to the first available detail after a split", () => {
+    const first = { ...command(2, "running"), input: undefined };
+    const events = [start[0], first, command(3, "running")];
+    const { rerender } = renderPane(events, running);
+    const toggle = screen.getByRole("button", { name: "Running 2 tools" });
+    toggle.focus();
+    rerender(pane([...events, result(4, 3, true)], running));
+    expect(
+      document.activeElement ===
+        screen.getByRole("button", { name: "Failed check 3" }),
+    ).toBe(true);
+  });
+
+  it("binds pending choices to the first known generation", () => {
+    const events = [start[0], command(2, "running")];
+    const partial = { ...running, replayComplete: false };
+    const { rerender } = renderPane(events, partial);
+    const read = () => screen.getByRole("button", { name: "Running check 2" });
+    fireEvent.click(read());
+    rerender(pane(events, { ...partial, history: { generation: "g" } }));
+    expect(read().getAttribute("aria-expanded")).toBe("true");
+    rerender(pane(events, { ...partial, history: { generation: "next" } }));
+    expect(read().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("respects details closed during replay while restoring untouched choices", () => {
+    const events = [
+      start[0],
+      command(2, "running"),
+      { ...start[1], seq: 3 },
+      command(4, "running"),
+    ];
+    const confirmed = { ...running, history: { generation: "g" } };
+    const { rerender } = renderPane(events, confirmed);
+    const read = (n: number) =>
+      screen.getByRole("button", { name: "Running check " + n });
+    fireEvent.click(read(2));
+    fireEvent.click(read(4));
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(events, { ...running, replayComplete: false }));
+    fireEvent.click(read(2));
+    fireEvent.click(read(2));
+    rerender(pane(events, confirmed));
+    expect(read(2).getAttribute("aria-expanded")).toBe("false");
+    expect(read(4).getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("keeps a detail clicked during replay open even if the turn was previously closed", () => {
+    const events = [...start, end("completed")];
+    const confirmed = { history: { generation: "g" } };
+    const { rerender } = renderPane(events, confirmed);
+    const outer = () => screen.getByRole("button", { name: /Worked for/ });
+    fireEvent.click(outer());
+    fireEvent.click(outer());
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(start, { replayComplete: false }));
+    const inspected = screen.getByRole("button", { name: "Ran pnpm test" });
+    fireEvent.click(inspected);
+    rerender(pane(events, confirmed));
+    expect(outer().getAttribute("aria-expanded")).toBe("true");
+    expect(inspected.isConnected).toBe(true);
+  });
+
+  it("waits for the replay marker before restoring choices from a legacy peer", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, running);
+    const read = () => screen.getByRole("button", { name: "Running check 2" });
+    fireEvent.click(read());
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(events, { ...running, replayComplete: false }));
+    expect(read().getAttribute("aria-expanded")).toBe("false");
+    rerender(pane(events, { ...running, history: { generation: "g" } }));
+    expect(read().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("keeps commentary, single calls and errors outside neighboring groups", () => {
+    renderPane([
+      start[0],
+      command(2),
+      { ...start[1], seq: 3 },
+      command(4),
+      command(5),
+      {
+        type: "tool_result",
+        ts,
+        seq: 6,
+        turnId: "a",
+        callId: "cmd-5",
+        output: "oops",
+        exitCode: 1,
+      },
+      command(7),
+      command(8),
+      { ...start[4], seq: 9 },
+      { ...end("completed"), seq: 10 },
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /Worked for/ }));
+    expect(screen.getByText("Looking at files")).toBeTruthy();
+    for (const name of [
+      "Ran check 2",
+      "Ran check 4",
+      "Failed check 5",
+      "Ran 2 commands",
+    ])
+      expect(screen.getByRole("button", { name })).toBeTruthy();
+    expect(screen.queryByText("check 7")).toBeNull();
+  });
+
+  it("keeps raw details open after jumping to an edit without a diff", async () => {
+    const { container } = renderPane([
+      start[0],
+      {
+        seq: 2,
+        ts,
+        turnId: "a",
+        type: "tool_call",
+        name: "Edit",
+        kind: "file_edit",
+        status: "done",
+        callId: "cmd-2",
+        input: { file_path: "login.ts" },
+      },
+      result(3, 2),
+      start[4],
+      end("completed"),
+    ]);
+    fireEvent.click(container.querySelector("[data-turn-files] summary")!);
+    fireEvent.click(screen.getByRole("button", { name: "Raw for login.ts" }));
+    const edit = screen.getByRole("button", { name: "Edited login.ts" });
+    await waitFor(() => expect(document.activeElement === edit).toBe(true));
+    expect(edit.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("result 2")).toBeTruthy();
+    expect(screen.queryByTestId("tool-diff-toggle")).toBeNull();
+  });
+
+  it("reveals the first edit in a collapsed group and focuses the actual diff", async () => {
+    const { container } = renderPane([
+      start[0],
+      {
+        type: "tool_call",
+        seq: 2,
+        ts,
+        turnId: "a",
+        callId: "edit",
+        name: "apply_patch",
+        kind: "file_edit",
+        status: "done",
+        input:
+          "*** Begin Patch\n*** Update File: login.ts\n@@\n-old\n+new\n*** End Patch",
+      },
+      {
+        type: "tool_result",
+        seq: 3,
+        ts,
+        turnId: "a",
+        callId: "edit",
+        output: "ok",
+        exitCode: 0,
+      },
+      command(4),
+      start[4],
+      end("completed"),
+    ]);
+    fireEvent.click(container.querySelector("[data-turn-files] summary")!);
+    fireEvent.click(screen.getByRole("button", { name: "Diff for login.ts" }));
+    expect(
+      screen
+        .getByRole("button", { name: "1 edit, 1 command" })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      screen
+        .getByRole("button", { name: "Ran check 4" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-diff-index")).toBe("0"),
+    );
+  });
+
+  it("omits thinking between visible progress and a tool, even on expansion", () => {
+    const records: UnifiedEvent[] = [
+      ...start.slice(0, 2),
+      {
+        type: "assistant_thinking",
+        seq: 3,
+        ts,
+        id: "hidden",
+        text: "Internal note",
+        turnId: "a",
+      },
+      ...start.slice(2).map((event) => ({ ...event, seq: event.seq + 1 })),
+    ];
+    const { container, rerender } = renderPane(records, {
+      session: makeSession({ status: "running" }),
+    });
+    const expectProgressAndTool = () => {
+      expect(screen.queryByText("Reasoning")).toBeNull();
+      expect(screen.queryByText("Internal note")).toBeNull();
+      expect(
+        Array.from(container.querySelectorAll("[data-reading-step]"), (row) =>
+          row.getAttribute("data-reading-step"),
+        ),
+      ).toEqual(["assistant:t", "tool:c"]);
+      expect(screen.getByText("Looking at files")).toBeTruthy();
+      expect(screen.getByText("First finding")).toBeTruthy();
+    };
+    expectProgressAndTool();
+    rerender(pane([...records, end("completed")]));
+    fireEvent.click(screen.getByRole("button", { name: "Worked for 2m 34s" }));
+    expectProgressAndTool();
+  });
   it.each([
     ["completed", "Worked for"],
     ["failed", "Failed after"],
@@ -3192,7 +4081,8 @@ describe("inline turn disclosure", () => {
           text: "And tests",
         },
         {
-          type: "assistant_thinking",
+          type: "assistant_text",
+          phase: "commentary",
           seq: 7,
           ts,
           turnId: "a",
@@ -3211,6 +4101,10 @@ describe("inline turn disclosure", () => {
       ];
       rerender(pane(records));
       const button = screen.getByRole("button", { name: verb + " 2m 34s" });
+      expect(button.firstChild?.textContent).toBe(verb + " 2m 34s");
+      expect(button.lastChild).toBe(
+        button.querySelector('svg[aria-hidden="true"]'),
+      );
       expect(button.getAttribute("aria-expanded")).toBe("false");
       expect(
         button
