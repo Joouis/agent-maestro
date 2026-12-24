@@ -104,7 +104,7 @@ When a recorded Codex user message consists entirely of a valid `send_user_messa
 
 Opening a tool or group keeps its heading in place when the details grow. Queuing a Copilot prompt keeps the highlight on the request still running. A tool or permission can outlast its model step. After a session shutdown, resumed work starts a separate turn even if the client reuses an interaction ID. A Codex tool that arrives before its prompt still keeps the work visible until it resolves or the turn fails or stops.
 
-When a peer has agreed to identify the transcript version, each older page must carry that same version. A missing or different version restarts the replay. Returning to an older tool, failure notice or file summary uses the original call or prompt to restore the reading position. File summaries keep their own position when the work above them folds.
+When a peer has agreed to identify the transcript version, each older page must carry that same version. A missing or different version restarts the replay. If the first replay disconnects before its version arrives, Podium reloads the conversation when the peer supplies a version on reconnect. Returning to an older tool, failure notice or file summary uses the original call or prompt to restore the reading position. File summaries keep their own position when the work above them folds.
 
 Before sending a managed reply, Podium checks the latest transcript so a delayed result cannot attach to an older copy of the same prompt. If the read fails, Podium still sends the reply and waits for recorded evidence before folding it.
 

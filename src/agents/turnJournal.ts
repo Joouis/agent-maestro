@@ -45,7 +45,23 @@ export class TurnJournal {
   private readonly live = new Map<number, TurnOutcome>();
   private readonly missingOpeners = new Map<string, number>();
   private dispatch?: Dispatch;
+  private attached = false;
   constructor(private readonly emit: (outcome: TurnOutcome) => void) {}
+
+  // A new session can dispatch before its transcript exists. Only that first
+  // reader may inherit the runtime's journal and its pending dispatch.
+  static attach(
+    runtime: { journal?: TurnJournal } | undefined,
+    create: () => TurnJournal,
+  ): TurnJournal {
+    const prior = runtime?.journal;
+    const journal = prior && !prior.attached ? prior : create();
+    journal.attached = true;
+    if (runtime && prior) {
+      runtime.journal = journal;
+    }
+    return journal;
+  }
 
   snapshot(from = 0, through = Infinity): TurnOutcome[] {
     const matches = Array.from(this.recorded.values()).filter(

@@ -2752,6 +2752,12 @@ export class ClaudeDriver implements AgentDriver {
     );
   }
 
+  private attachJournal(nativeId: string): TurnJournal {
+    return TurnJournal.attach(this.runtimes.get(nativeId), () =>
+      this.newJournal(nativeId),
+    );
+  }
+
   private beginTurn(nativeId: string, text: string) {
     const tail = this.activeTails.get(nativeId);
     const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
@@ -4011,7 +4017,8 @@ export class ClaudeDriver implements AgentDriver {
 
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
-      runtime.journal = refreshed ? this.beginTurn(nativeId, text) : undefined;
+      const journal = this.beginTurn(nativeId, text);
+      runtime.journal = refreshed ? journal : undefined;
       runtime.interruptRequested = false;
       runtime.status = "running";
       try {
@@ -6806,7 +6813,7 @@ export class ClaudeDriver implements AgentDriver {
         nativeId,
         tailer,
         normalizer,
-        journal: this.getTurnJournal(nativeId) ?? this.newJournal(nativeId),
+        journal: this.attachJournal(nativeId),
         events: [],
         session: normalizer.buildSession(0, this.now()),
         lastMtimeMs: 0,
@@ -7022,7 +7029,9 @@ export class ClaudeDriver implements AgentDriver {
         if (!(await this.isRegularFileWithinProjectsRoot(state.filePath))) {
           state.pendingRead = false;
           state.pendingEmit = false;
-          this.activeTails.delete(state.nativeId);
+          if (this.activeTails.get(state.nativeId) === state) {
+            this.activeTails.delete(state.nativeId);
+          }
           return false;
         }
 
@@ -7039,6 +7048,10 @@ export class ClaudeDriver implements AgentDriver {
           return false;
         }
 
+        if (this.activeTails.get(state.nativeId) !== state) {
+          return false;
+        }
+
         // If an emitting poll arrived while `readNewLines()` was in flight,
         // emit this batch too so lines already consumed by the non-emitting
         // read are never silently dropped before the queued iteration runs.
@@ -7051,7 +7064,7 @@ export class ClaudeDriver implements AgentDriver {
             nowIso,
           );
           state.events = [];
-          state.journal = this.newJournal(state.nativeId);
+          state.journal = this.attachJournal(state.nativeId);
           // Always broadcast `reset` when truncation occurs on an active tail so
           // SSE clients holding an older `afterSeq` cursor resync cleanly.
           if (emitBatch || this.viewedNativeIds.has(state.nativeId)) {

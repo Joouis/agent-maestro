@@ -1636,6 +1636,12 @@ export class AgyDriver implements AgentDriver {
     );
   }
 
+  private attachJournal(nativeId: string): TurnJournal {
+    return this.managed.attachTurnJournal(nativeId, () =>
+      this.newJournal(nativeId),
+    );
+  }
+
   private beginTurn(nativeId: string, text: string) {
     const tail = this.activeTails.get(nativeId);
     const journal = this.getTurnJournal(nativeId) ?? this.newJournal(nativeId);
@@ -3573,7 +3579,7 @@ export class AgyDriver implements AgentDriver {
         fileStat: transcript.stat,
         rejected: {},
         normalizer: createAgyNormalizerState(),
-        journal: this.getTurnJournal(nativeId) ?? this.newJournal(nativeId),
+        journal: this.attachJournal(nativeId),
         events: [],
         lastMtimeMs: 0,
         pendingEmitEvents: false,
@@ -3604,6 +3610,8 @@ export class AgyDriver implements AgentDriver {
     return this.pollTail(tail, emitEvents);
   }
 
+  // Null marks a known incomplete copy. An unavailable read (undefined)
+  // can still display the fallback, but cannot establish a send cursor.
   private async readTranscriptUpdate(
     tail: AgySessionTail,
     transcript: AgyTranscript,
@@ -3630,7 +3638,7 @@ export class AgyDriver implements AgentDriver {
       rejected.mtimeMs === transcript.stat.mtimeMs &&
       rejected.ctimeMs === transcript.stat.ctimeMs
     ) {
-      return;
+      return null;
     }
     const reader =
       switched || initialFull
@@ -3688,6 +3696,7 @@ export class AgyDriver implements AgentDriver {
     if ((switched && incomplete) || (initialFull && !events.length)) {
       if (stable) {
         tail.rejected[transcript.kind] = transcript.stat;
+        return null;
       }
       return;
     }
@@ -3725,6 +3734,7 @@ export class AgyDriver implements AgentDriver {
         return;
       }
       let update = await this.readTranscriptUpdate(tail, transcript);
+      const sourceChecked = update === null || update?.stable === true;
       if (transcript.kind === "full" && (!update || update.incomplete)) {
         const compact = await this.inspectTranscript(
           tail.nativeId,
@@ -3762,7 +3772,7 @@ export class AgyDriver implements AgentDriver {
         tail.pendingEmitEvents ||
         this.viewedNativeIds.has(tail.nativeId);
       tail.pendingEmitEvents = false;
-      if (!update) {
+      if (!update || this.activeTails.get(tail.nativeId) !== tail) {
         return;
       }
       tail.tailer = update.reader;
@@ -3772,7 +3782,7 @@ export class AgyDriver implements AgentDriver {
       if (update.reset && tail.events.length) {
         tail.rejected = {};
         tail.events = [];
-        tail.journal = this.newJournal(tail.nativeId);
+        tail.journal = this.attachJournal(tail.nativeId);
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
@@ -3784,9 +3794,9 @@ export class AgyDriver implements AgentDriver {
         }
       }
       verified =
+        sourceChecked &&
         update.stable &&
         !update.incomplete &&
-        update.reader.filePath === transcript.filePath &&
         update.reader.offset === update.fileStat.size;
       tail.journal.reconcile(
         this.id,

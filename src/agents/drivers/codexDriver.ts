@@ -1309,8 +1309,9 @@ export class CodexRolloutNormalizer {
     if (eventType === "task_started") {
       if (this.started.has(turnId)) {
         this.ambiguousStart = true;
+      } else {
+        this.started.set(turnId, Date.parse(recordedAt ?? ""));
       }
-      this.started.set(turnId, Date.parse(recordedAt ?? ""));
       this.lastTurnSignal = "running";
       this.turnGoal = undefined;
       this.questionId = undefined;

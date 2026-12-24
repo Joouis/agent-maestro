@@ -11,7 +11,11 @@ import {
   updateCopilotWorkspaceYamlTitle,
 } from "../../agents/drivers/copilotDriver";
 import { TurnJournal } from "../../agents/turnJournal";
-import { AgentControlError, type SessionStreamEvent } from "../../agents/types";
+import {
+  AgentControlError,
+  type SessionStreamEvent,
+  type UnifiedEvent,
+} from "../../agents/types";
 
 class ScriptedAcpTransport implements AcpTransport {
   readonly pid?: number;
@@ -167,6 +171,55 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  test("rebuilds a managed Copilot transcript under a new generation after disconnect", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const dir = await seedCopilotSession(tmpDir, id, workspaceDir);
+    const file = path.join(dir, "events.jsonl");
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => new ScriptedAcpTransport({ pid: 5500 }),
+    });
+    try {
+      const cursor = (await driver.getEvents(id)).at(-1)!.seq;
+      await driver.sendMessage(id, { text: "work" });
+      const previous = driver.getTurnJournal(id)!;
+      assert.equal(driver["managed"].getTurnJournal(id), previous);
+      const retiring = driver["activeTails"].get(id)!;
+      await retiring.polling;
+      let finishRead!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        finishRead = resolve;
+      });
+      retiring.tailer.readNewLines = async () => {
+        await blocked;
+        return { lines: [], truncated: true, mtimeMs: 1, size: 0 };
+      };
+      const pending = driver["pollTail"](retiring, true);
+      driver.stopWatching();
+      const replacement = Array.from({ length: cursor + 2 }, (_, i) => ({
+        type: "user.message",
+        id: "new-" + i,
+        data: { content: "New prompt " + i },
+      }));
+      await fs.writeFile(
+        file + ".new",
+        replacement.map((x) => JSON.stringify(x)).join("\n") + "\n",
+      );
+      await fs.rename(file + ".new", file);
+      const resumed = await driver.getEvents(id, cursor);
+      assert.equal(resumed.length, 2);
+      const current = driver.getTurnJournal(id)!;
+      assert.notEqual(current.generation, previous.generation);
+      finishRead();
+      await pending;
+      assert.equal(driver["managed"].getTurnJournal(id), current);
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("Copilot pre-send refresh reads past an earlier watcher's snapshot", async () => {
     const id = "11111111-1111-4111-8111-111111111111";
     await seedCopilotSession(tmpDir, id, workspaceDir);
@@ -217,7 +270,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
   test("a failed pre-send refresh skips only this dispatch's journal", async () => {
     const transport = new ScriptedAcpTransport();
     let unavailable = false;
-    const tracked: string[] = [];
+    const journal = new TurnJournal(() => {});
+    const events: UnifiedEvent[] = [];
     const controller = new AcpManagedSessionController({
       agentId: "copilot",
       displayName: "Copilot",
@@ -234,8 +288,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         return true;
       },
       beginTurn: (_id, text) => {
-        tracked.push(text);
-        return new TurnJournal(() => {});
+        journal.begin(events, text);
+        return journal;
       },
     });
     try {
@@ -246,10 +300,22 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         });
         assert.equal(result.action, "started");
         assert.equal(!!controller.getTurnJournal("demo"), !unavailable);
-        transport.resolvePrompt();
+        events.push({
+          type: "user_message",
+          id: text,
+          seq: events.length + 1,
+          ts: new Date().toISOString(),
+          text,
+          turnId: "copilot-interaction:" + text,
+        });
+        transport.resolvePrompt("cancelled");
         await new Promise<void>((resolve) => setImmediate(resolve));
+        journal.reconcile("copilot", events, false);
       }
-      assert.deepStrictEqual(tracked, ["first", "recovered"]);
+      assert.deepStrictEqual(
+        journal.snapshot().map((o) => o.opener.id),
+        ["first", "recovered"],
+      );
       assert.equal(
         transport.sent.filter((m) => m.method === "session/prompt").length,
         3,

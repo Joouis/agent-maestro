@@ -1452,7 +1452,7 @@ export function App() {
       setTranscriptReplay({ id: selectedSessionId, complete: false });
       let replayComplete = false;
       const epoch = subscription.current;
-      const staged: MessageEvent[] = [];
+      const staged: UnifiedEvent[] = [];
       const facts: TurnOutcome[] = [];
       const replayedCards = new Map<string, PendingInteraction>();
       let terminalPeerError = false;
@@ -1624,9 +1624,8 @@ export function App() {
             undefined;
           if (
             afterSeq &&
-            epoch.generation &&
             (gen !== epoch.generation ||
-              !epoch.first ||
+              (gen && !epoch.first) ||
               (epoch.outcomePages && marker.outcomePages !== true))
           ) {
             reset();
@@ -1662,20 +1661,10 @@ export function App() {
         }
       });
 
-      const receive = (raw: MessageEvent) => {
-        if (closed || source !== stream) return;
-        if (afterSeq && epoch.generation && !replayComplete) {
-          staged.push(raw);
-          return;
-        }
+      const receive = (ev: UnifiedEvent) => {
         try {
-          const ev = JSON.parse(raw.data) as UnifiedEvent;
-          if (ev.seq <= highestSeqRef.current) {
-            return;
-          }
           epoch.first ??= ev.seq;
           highestSeqRef.current = ev.seq;
-          startupProgress.current?.();
           if (initialReplayComplete.current) {
             setEvents((prev) => [...prev, ev]);
           } else {
@@ -1744,7 +1733,25 @@ export function App() {
           // Ignore malformed event.
         }
       };
-      source.addEventListener("event", receive);
+      source.addEventListener("event", (raw: MessageEvent) => {
+        if (closed || source !== stream) return;
+        let ev: UnifiedEvent;
+        try {
+          ev = JSON.parse(raw.data);
+        } catch {
+          return;
+        }
+        if (
+          !Number.isSafeInteger(ev?.seq) ||
+          ev.seq <= (staged.at(-1)?.seq ?? highestSeqRef.current)
+        )
+          return;
+        // A partial first replay can have a cursor before its version is known.
+        // Count progress immediately, but only commit verified resume records.
+        startupProgress.current?.();
+        if (afterSeq && !replayComplete) staged.push(ev);
+        else receive(ev);
+      });
       source.addEventListener("interaction_request", (raw: MessageEvent) => {
         if (closed || source !== stream) {
           return;

@@ -1025,6 +1025,40 @@ it("refreshes the window if outcome-aware paging disappears during resume", asyn
   expect(view.currentStream().url).toContain("afterSeq=0");
 });
 
+it("restarts a partial replay when the first version arrives on resume", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => view.emit({ type: "user_message", id: "old", text: "Old prompt" }));
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  expect(resumed.url).toContain("afterSeq=1");
+  act(() => {
+    resumed.onopen?.();
+    view.emit({ type: "assistant_text", id: "b", text: "Replacement answer" });
+  });
+  // The staged record extends the opening deadline without becoming visible.
+  await act(async () => vi.advanceTimersByTimeAsync(14_000));
+  expect(resumed.close).not.toHaveBeenCalled();
+  expect(screen.queryByText("Replacement answer")).toBeNull();
+  act(() => resumed.send("replay_complete", { generation: "new" }));
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+  act(() => {
+    const stream = view.currentStream();
+    stream.send("event", {
+      type: "user_message",
+      id: "new",
+      seq: 1,
+      text: "New prompt",
+      ts: view.row.updatedAt,
+    });
+    stream.send("replay_complete", { generation: "new" });
+  });
+  expect(screen.queryByText("Old prompt")).toBeNull();
+  expect(screen.getByText("New prompt")).toBeTruthy();
+});
+
 it("keeps a partial replay through a disconnect and resumes from its cursor", async () => {
   const view = await renderLiveConversation({ mode: "replaying" });
   vi.useFakeTimers();

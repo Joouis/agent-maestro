@@ -732,9 +732,10 @@ export function normalizeCopilotEventLine(
     typeof data.turnId === "number"
       ? String(data.turnId)
       : asString(data.turnId);
+  const interactionId = asString(data.interactionId);
   const turnId = turns.owner(
     type,
-    asString(data.interactionId),
+    interactionId,
     step,
     type === "permission.completed"
       ? "permission:" + asString(data.requestId)
@@ -1048,7 +1049,11 @@ export function normalizeCopilotEventLine(
       }
       if (type === "abort") {
         const aborted = turns.abort(turnId);
-        if (aborted && journal?.acceptsAbort(aborted.opener)) {
+        if (
+          aborted &&
+          journal &&
+          (interactionId || journal.acceptsAbort(aborted.opener))
+        ) {
           journal.interrupt(
             aborted.opener,
             aborted.last,
@@ -1731,6 +1736,12 @@ export class CopilotDriver implements AgentDriver {
   private newJournal(nativeId: string): TurnJournal {
     return new TurnJournal((outcome) =>
       this.onEventCb?.(nativeId, { kind: "turn_outcome", outcome }),
+    );
+  }
+
+  private attachJournal(nativeId: string): TurnJournal {
+    return this.managed.attachTurnJournal(nativeId, () =>
+      this.newJournal(nativeId),
     );
   }
 
@@ -4125,7 +4136,7 @@ export class CopilotDriver implements AgentDriver {
         eventsPath,
         tailer: new JsonlTailer(eventsPath),
         normalizer: createCopilotNormalizerState(),
-        journal: this.getTurnJournal(nativeId) ?? this.newJournal(nativeId),
+        journal: this.attachJournal(nativeId),
         events: [],
         lastMtimeMs: 0,
         lastSize: 0,
@@ -4171,6 +4182,10 @@ export class CopilotDriver implements AgentDriver {
     let verified = false;
     const run = async () => {
       const result = await tail.tailer.readNewLines();
+      // A read can outlive its watcher. A late reset must not rebind the new reader.
+      if (this.activeTails.get(tail.nativeId) !== tail) {
+        return;
+      }
       const shouldEmit =
         emitEvents ||
         tail.pendingEmitEvents ||
@@ -4178,7 +4193,7 @@ export class CopilotDriver implements AgentDriver {
       tail.pendingEmitEvents = false;
       if (result.truncated) {
         tail.events = [];
-        tail.journal = this.newJournal(tail.nativeId);
+        tail.journal = this.attachJournal(tail.nativeId);
         tail.normalizer = createCopilotNormalizerState();
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });

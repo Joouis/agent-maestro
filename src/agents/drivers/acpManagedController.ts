@@ -1,7 +1,7 @@
 import * as fsPromises from "fs/promises";
 
 import { logger } from "../../utils/logger";
-import type { TurnJournal } from "../turnJournal";
+import { TurnJournal } from "../turnJournal";
 import {
   AgentControlError,
   type AgentId,
@@ -333,6 +333,10 @@ export class AcpManagedSessionController {
 
   getTurnJournal(nativeId: string) {
     return this.runtimes.get(nativeId)?.journal;
+  }
+
+  attachTurnJournal(nativeId: string, create: () => TurnJournal): TurnJournal {
+    return TurnJournal.attach(this.runtimes.get(nativeId), create);
   }
 
   getRuntime(nativeId: string): ManagedAcpRuntimeInfo | undefined {
@@ -838,16 +842,13 @@ export class AcpManagedSessionController {
     }
 
     const runtime = await this.ensureRuntime(nativeId, cwd);
-    let beginTurn = this.opts.beginTurn;
-    if (beginTurn) {
+    let refreshed = false;
+    if (this.opts.beginTurn) {
       try {
-        if (!(await this.opts.onPollDisk(nativeId))) {
-          beginTurn = undefined;
-        }
+        refreshed = await this.opts.onPollDisk(nativeId);
       } catch (error) {
         // A stale cursor cannot identify this dispatch. The ACP client can
         // still accept it, and the next dispatch will refresh independently.
-        beginTurn = undefined;
         logger.debug(
           "Skipping managed turn tracking after transcript refresh failed",
           error,
@@ -871,7 +872,10 @@ export class AcpManagedSessionController {
     runtime.turnInFlight = true;
     runtime.interruptRequested = false;
     runtime.status = "running";
-    runtime.journal = beginTurn?.(nativeId, input.text);
+    // Advance the tail's dispatch even if this result cannot be attributed.
+    // Otherwise a delayed failure can match the retry's identical prompt.
+    const journal = this.opts.beginTurn?.(nativeId, input.text);
+    runtime.journal = refreshed ? journal : undefined;
     this.opts.onTurnStart?.(nativeId);
     void this.opts.onSessionChanged(nativeId);
 

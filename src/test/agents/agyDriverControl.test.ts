@@ -140,7 +140,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  test("an unread Agy prompt cannot inherit a later cancellation when refresh silently fails", async () => {
+  async function managedSession() {
     const id = "33333333-3333-4333-8333-333333333333";
     await seedAgyManagedSession(tmpDir, id);
     const transport = new ScriptedAgyTransport();
@@ -153,6 +153,121 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       ],
       createTransport: () => transport,
     });
+    const file = path.join(
+      tmpDir,
+      "brain",
+      id,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    return { id, file, driver, transport };
+  }
+
+  test("rebuilds a managed Agy transcript under a new generation after disconnect", async () => {
+    const { id, file, driver } = await managedSession();
+    try {
+      const cursor = (await driver.getEvents(id)).at(-1)!.seq;
+      await driver.sendMessage(id, { text: "work" });
+      const previous = driver.getTurnJournal(id)!;
+      assert.equal(driver["managed"].getTurnJournal(id), previous);
+      driver.stopWatching();
+      const replacement = Array.from({ length: cursor + 2 }, (_, i) => ({
+        step_index: i,
+        type: "USER_INPUT",
+        content: "New prompt " + i,
+      }));
+      await fs.writeFile(
+        file + ".new",
+        replacement.map((x) => JSON.stringify(x)).join("\n") + "\n",
+      );
+      await fs.rename(file + ".new", file);
+      const resumed = await driver.getEvents(id, cursor);
+      assert.equal(resumed.length, 2);
+      const current = driver.getTurnJournal(id)!;
+      assert.notEqual(current.generation, previous.generation);
+      assert.equal(driver["managed"].getTurnJournal(id), current);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("a stable compact fallback tracks cancellation while the full log is incomplete", async () => {
+    const { id, file, driver, transport } = await managedSession();
+    try {
+      await driver.getEvents(id);
+      await fs.writeFile(
+        path.join(path.dirname(file), "transcript_full.jsonl"),
+        '{"step_index":',
+      );
+      await driver.sendMessage(id, { text: "next" });
+      await fs.appendFile(
+        file,
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "next" }) +
+          "\n",
+      );
+      transport.resolvePrompt("cancelled");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await driver.getEvents(id);
+      const outcome = driver.getTurnJournal(id)!.snapshot()[0];
+      assert.equal(outcome?.completion.outcome, "interrupted");
+      assert.equal(outcome.opener.id, "agy-user-1");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("a full log read failure still leaves the compact fallback unverified", async () => {
+    const { id, file, driver } = await managedSession();
+    try {
+      const full = path.join(path.dirname(file), "transcript_full.jsonl");
+      await fs.copyFile(file, full);
+      await driver.getEvents(id);
+      const tail = driver["activeTails"].get(id)!;
+      assert.equal(tail.tailer.filePath, full);
+      tail.tailer.readNewLines = async () => {
+        throw new Error("EIO");
+      };
+      assert.equal(await driver["pollSessionTail"](id, false), false);
+      assert.equal(tail.tailer.filePath, file);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("an untracked retry cannot inherit a missing Agy prompt's outcome", async () => {
+    const { id, file, driver, transport } = await managedSession();
+    try {
+      await driver.sendMessage(id, { text: "same" });
+      assert.ok(driver["managed"].getTurnJournal(id));
+      transport.resolvePrompt("cancelled");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      reader.readNewLines = async () => {
+        throw new Error("EACCES");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.equal(driver["managed"].getTurnJournal(id), undefined);
+      await fs.appendFile(
+        file,
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "same" }) +
+          "\n",
+      );
+      reader.readNewLines = read;
+      await driver.getEvents(id);
+      assert.deepEqual(driver.getTurnJournal(id)!.snapshot(), []);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("an unread Agy prompt cannot inherit a later cancellation when refresh silently fails", async () => {
+    const { id, driver, transport } = await managedSession();
     try {
       await driver.getEvents(id);
       const reader = driver["activeTails"].get(id)!.tailer;

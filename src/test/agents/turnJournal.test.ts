@@ -21,6 +21,52 @@ function capture() {
 }
 
 suite("Podium turn evidence", () => {
+  test("first attachment keeps a new session's pending dispatch, a rebuild retires it", () => {
+    const { journal, events } = capture();
+    const runtime = { journal };
+    journal.begin(events, "new chat");
+    journal.finish("interrupted");
+    const create = () => new TurnJournal(() => {});
+    const first = TurnJournal.attach(runtime, create);
+    events.push({
+      type: "user_message",
+      seq: 1,
+      id: "a",
+      ts,
+      text: "new chat",
+    });
+    first.reconcile("claude", events, false);
+    assert.equal(first.snapshot()[0]?.completion.outcome, "interrupted");
+    const rebuilt = TurnJournal.attach(runtime, create);
+    assert.equal(runtime.journal, rebuilt);
+    assert.notEqual(rebuilt.generation, first.generation);
+    rebuilt.reconcile("claude", events, false);
+    assert.deepEqual(rebuilt.snapshot(), []);
+  });
+
+  test("repeated Codex starts keep the original time without overriding a native duration", () => {
+    for (const duration_ms of [undefined, 12000]) {
+      const c = new CodexRolloutNormalizer("thread", ts);
+      const feed = (type: string, seconds: number) =>
+        c.feedLine(
+          JSON.stringify({
+            type: "event_msg",
+            timestamp: new Date(Date.parse(ts) + seconds * 1000).toISOString(),
+            payload: {
+              type,
+              turn_id: "a",
+              ...(type === "task_complete" ? { duration_ms } : {}),
+            },
+          }),
+        )[0];
+      feed("task_started", 0);
+      feed("task_started", 7);
+      const end = feed("task_complete", 10);
+      assert.ok(end.type === "turn_status");
+      assert.equal(end.completion?.durationMs, duration_ms ?? 10000);
+    }
+  });
+
   test("a named Codex prompt identifies its sole anonymous start without poisoning the next end", () => {
     for (const legacy of [false, true]) {
       const c = new CodexRolloutNormalizer("thread", ts);
@@ -583,6 +629,46 @@ suite("Podium turn evidence", () => {
       ],
     );
   });
+  test("only an explicit Copilot abort can correct an already reconciled success", () => {
+    for (const explicit of [false, true]) {
+      const { journal, events } = capture();
+      const state = {
+        seq: 0,
+        turnRunning: false,
+        sawError: false,
+        pendingPermissionIds: new Set<string>(),
+      };
+      const feed = (type: string, data: object) =>
+        events.push(
+          ...normalizeCopilotEventLine(
+            JSON.stringify({ type, data, timestamp: ts }),
+            state,
+            journal,
+          ),
+        );
+      const request = { interactionId: "a" };
+      journal.begin(events, "A");
+      feed("user.message", { ...request, content: "A" });
+      feed("assistant.turn_start", { ...request, turnId: 0 });
+      feed("assistant.message", {
+        ...request,
+        messageId: "reply",
+        content: "answer",
+      });
+      feed("assistant.turn_end", { ...request, turnId: 0 });
+      journal.message("reply");
+      journal.finish("completed");
+      journal.reconcile("copilot", events, false);
+      assert.equal(journal.snapshot()[0]?.completion.outcome, "completed");
+      feed("abort", explicit ? request : {});
+      journal.reconcile("copilot", events, false);
+      assert.equal(
+        journal.snapshot()[0]?.completion.outcome,
+        explicit ? "interrupted" : "completed",
+      );
+    }
+  });
+
   test("Copilot early cancel before B's prompt cannot interrupt the already answered A", () => {
     for (const managed of [true, false]) {
       const { journal, events, outcomes } = capture();
