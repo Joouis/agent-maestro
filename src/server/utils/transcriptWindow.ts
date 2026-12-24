@@ -34,7 +34,7 @@ function anchorSequence(
   key: string,
 ): number | undefined {
   if (!key.startsWith("tool:")) {
-    const target = key.replace(/^(?:activity|outcome):/, "user:");
+    const target = key.replace(/^(?:activity|outcome|files):/, "user:");
     const matches = events.filter((e) => readingKey(e) === target);
     return matches.length === 1 ? matches[0].seq : undefined;
   }

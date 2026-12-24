@@ -670,6 +670,17 @@ it("does not authorize a steer based only on a legacy transcript's ID", async ()
   expect(screen.getByText(/Waiting for the active turn ID/)).toBeTruthy();
 });
 
+it("keeps the running cue if an unowned idle arrives before a named Codex prompt", async () => {
+  const { emit } = await renderLiveConversation();
+  act(() => {
+    emit({ type: "turn_status", status: "running", turnId: "B" });
+    emit({ type: "turn_status", status: "idle" });
+  });
+  expect(screen.getByText("Working…")).toBeTruthy();
+  act(() => emit({ type: "turn_status", status: "idle", turnId: "B" }));
+  expect(screen.queryByText("Working…")).toBeNull();
+});
+
 it("retains the newly started turn through an untagged prompt", async () => {
   const { emit } = await renderLiveConversation();
   act(() => {

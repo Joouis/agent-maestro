@@ -1419,21 +1419,6 @@ export function TranscriptPane({
                         ? reveal
                         : undefined
                     }
-                    footer={
-                      summaries.has(block) ? (
-                        <TurnFiles
-                          changes={summaries.get(block)!}
-                          remember={() => {
-                            if (!readingPositions?.has(session.id))
-                              rememberPosition();
-                          }}
-                          reveal={(link) => {
-                            activity.reveal(link.seq);
-                            setDestination({ sessionId: session.id, link });
-                          }}
-                        />
-                      ) : undefined
-                    }
                     now={todayDate}
                     resolvedTheme={resolvedTheme}
                     isStreaming={
@@ -1443,6 +1428,19 @@ export function TranscriptPane({
                       index === blocks.length - 1
                     }
                   />
+                  {summaries.has(block) && (
+                    <TurnFiles
+                      changes={summaries.get(block)!}
+                      remember={() => {
+                        if (!readingPositions?.has(session.id))
+                          rememberPosition();
+                      }}
+                      reveal={(link) => {
+                        activity.reveal(link.seq);
+                        setDestination({ sessionId: session.id, link });
+                      }}
+                    />
+                  )}
                 </Fragment>
               ))
             )}

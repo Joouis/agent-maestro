@@ -21,6 +21,51 @@ function capture() {
 }
 
 suite("Podium turn evidence", () => {
+  test("a named Codex prompt identifies its sole anonymous start without poisoning the next end", () => {
+    for (const legacy of [false, true]) {
+      const c = new CodexRolloutNormalizer("thread", ts);
+      const feed = (payload: object, timestamp = ts, type = "event_msg") =>
+        c.feedLine(JSON.stringify({ type, timestamp, payload }))[0];
+      feed({ type: "task_started" });
+      if (legacy) {
+        feed(
+          {
+            type: "message",
+            role: "user",
+            turn_id: "a",
+            content: [{ type: "input_text", text: "hello" }],
+          },
+          ts,
+          "response_item",
+        );
+        c.flushFallbackMessages();
+      } else {
+        feed({
+          type: "item_completed",
+          turn_id: "a",
+          item: {
+            type: "UserMessage",
+            id: "p",
+            content: [{ type: "input_text", text: "hello" }],
+          },
+        });
+      }
+      const a = feed(
+        { type: "task_complete", turn_id: "a" },
+        "2026-12-23T02:00:03Z",
+      );
+      assert.ok(a.type === "turn_status");
+      assert.equal(a.completion?.durationMs, 3000);
+      feed({ type: "task_started", turn_id: "b" });
+      const b = feed({ type: "task_complete" });
+      assert.ok(
+        b.type === "turn_status" && b.completion?.outcome === "completed",
+      );
+      assert.equal(b.turnId, "b");
+      assert.equal(c.meta.lastTurnSignal, "idle");
+    }
+  });
+
   test("Codex accepts an anonymous end after all competing starts have resolved", () => {
     const c = new CodexRolloutNormalizer("thread", ts);
     const feed = (type: string, turn_id?: string) =>
@@ -72,6 +117,14 @@ suite("Podium turn evidence", () => {
       prompt(5),
     ];
     const page = { turnLimit: 1, anchorKey: "tool:c", includeSeq: 2 };
+    assert.equal(
+      transcriptWindow(rows, {
+        ...page,
+        anchorKey: "files:u1",
+        includeSeq: 80,
+      })[0].seq,
+      1,
+    );
     assert.equal(transcriptWindow(rows, page)[0].seq, 1);
     assert.equal(
       transcriptWindow(rows, {
@@ -256,6 +309,61 @@ suite("Podium turn evidence", () => {
     assert.equal(outcomes[0].content?.id, "agy-assistant-7");
     assert.equal(state.finalStep, undefined);
   });
+  test("Agy drains a named call from before the prompt without consuming a newer call", () => {
+    for (const late of [false, true]) {
+      const state = { seq: 0, pendingToolCallIds: [] };
+      let step = 0;
+      const feed = (type: string, extra = {}) =>
+        normalizeAgyTranscriptLine(
+          JSON.stringify({
+            type,
+            step_index: ++step,
+            status: "DONE",
+            ...extra,
+          }),
+          state,
+        )[0];
+      const call = (id: string) =>
+        feed("PLANNER_RESPONSE", { tool_calls: [{ name: "read_file", id }] });
+      feed("USER_INPUT", { content: "A" });
+      const old = call("old");
+      feed("USER_INPUT", { content: "B" });
+      const newer = late ? call("new") : undefined;
+      const result = feed("GENERIC", { tool_call_id: "old" });
+      assert.ok(old.type === "tool_call" && result.type === "tool_result");
+      assert.equal(result.callId, old.callId);
+      if (newer) {
+        const next = feed("GENERIC", { tool_call_id: "new" });
+        assert.ok(newer.type === "tool_call" && next.type === "tool_result");
+        assert.equal(next.callId, newer.callId);
+      }
+      const fresh = call("fresh");
+      const anonymous = feed("GENERIC");
+      assert.ok(fresh.type === "tool_call" && anonymous.type === "tool_result");
+      assert.equal(anonymous.callId, fresh.callId);
+    }
+  });
+
+  test("Agy leaves a reused native ID unassigned across a prompt", () => {
+    const state = { seq: 0, pendingToolCallIds: [] };
+    let step = 0;
+    const feed = (type: string, extra = {}) =>
+      normalizeAgyTranscriptLine(
+        JSON.stringify({ type, step_index: ++step, status: "DONE", ...extra }),
+        state,
+      )[0];
+    for (const content of ["A", "B"]) {
+      feed("USER_INPUT", { content });
+      feed("PLANNER_RESPONSE", {
+        tool_calls: [{ name: "read_file", id: "duplicate" }],
+      });
+    }
+    const result = feed("GENERIC", { tool_call_id: "duplicate" });
+    assert.ok(
+      result.type === "tool_result" && result.callId.startsWith("agy-result-"),
+    );
+  });
+
   test("Agy preserves explicit IDs across planner continuations while anonymous matches are unsafe", () => {
     const state = { seq: 0, pendingToolCallIds: [] };
     let step = 0;
@@ -523,6 +631,58 @@ suite("Podium turn evidence", () => {
       );
     }
   });
+  test("ending Copilot request A keeps B's active step, approvals and question", () => {
+    for (const terminal of ["abort", "session.error"]) {
+      const state: Parameters<typeof normalizeCopilotEventLine>[1] = {
+        seq: 0,
+        turnRunning: false,
+        sawError: false,
+        pendingPermissionIds: new Set(),
+      };
+      const feed = (type: string, data = {}) =>
+        normalizeCopilotEventLine(JSON.stringify({ type, data }), state)[0];
+      for (const interactionId of ["a", "b"]) {
+        feed("user.message", {
+          content: interactionId,
+          interactionId,
+          delivery: interactionId === "b" ? "queued" : "idle",
+        });
+        feed("assistant.turn_start", { turnId: 0, interactionId });
+        feed("permission.requested", {
+          interactionId,
+          requestId: interactionId,
+          permissionRequest: { kind: "read" },
+        });
+      }
+      feed("permission.requested", { interactionId: "b", requestId: "plain" });
+      feed("tool.execution_start", {
+        interactionId: "b",
+        toolCallId: "question",
+        toolName: "ask_user",
+        arguments: { question: "Which?" },
+      });
+      feed(terminal, { interactionId: "a", message: "failed" });
+      assert.deepEqual([...state.pendingPermissionIds], ["b", "plain"]);
+      assert.equal(state.questionId, "question");
+      assert.equal(state.turnRunning, true);
+      assert.equal(state.sawError, false);
+      assert.equal(
+        feed("permission.completed", { requestId: "b" }).turnId,
+        "copilot-interaction:b",
+      );
+      feed("permission.completed", { requestId: "plain" });
+      feed("tool.execution_complete", { toolCallId: "question" });
+      assert.equal(state.turnRunning, true);
+      feed("assistant.turn_end", { turnId: 0, interactionId: "b" });
+      assert.equal(state.turnRunning, false);
+      feed("assistant.turn_start", { turnId: 1, interactionId: "b" });
+      feed("permission.requested", { interactionId: "b", requestId: "last" });
+      feed("abort", { interactionId: "b" });
+      assert.equal(state.pendingPermissionIds.size, 0);
+      assert.equal(state.turnRunning, false);
+    }
+  });
+
   test("Copilot shutdown forgets unfinished steps and calls but keeps prior outcomes", () => {
     const { journal } = capture();
     const state = {

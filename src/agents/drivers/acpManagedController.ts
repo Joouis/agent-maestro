@@ -146,8 +146,8 @@ export interface AcpManagedControllerOptions {
     method: string,
     params: Record<string, unknown>,
   ) => boolean;
-  /** Trigger an immediate disk re-poll for canonical transcript events. */
-  onPollDisk: (nativeId: string) => Promise<void>;
+  /** True only when this poll verified the current transcript cursor. */
+  onPollDisk: (nativeId: string) => Promise<boolean>;
   /** Emit updated session metadata (`session_upsert`). */
   onSessionChanged: (nativeId: string) => Promise<void>;
   /** Emit a per-session stream event (`interaction_request` / `interaction_resolved` / `turn_status`). */
@@ -841,7 +841,9 @@ export class AcpManagedSessionController {
     let beginTurn = this.opts.beginTurn;
     if (beginTurn) {
       try {
-        await this.opts.onPollDisk(nativeId);
+        if (!(await this.opts.onPollDisk(nativeId))) {
+          beginTurn = undefined;
+        }
       } catch (error) {
         // A stale cursor cannot identify this dispatch. The ACP client can
         // still accept it, and the next dispatch will refresh independently.

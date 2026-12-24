@@ -21,6 +21,7 @@ export interface EditLink {
   counts?: [number, number];
 }
 export interface TurnChanges {
+  opener: Pick<Prompt, "id" | "seq">;
   files: Map<string, EditLink[]>;
   partial: boolean;
 }
@@ -268,7 +269,7 @@ export function collectChanges(
         continue;
       const t = index.owners.get(step.seq);
       const owner = t && numbers.get(t.opener.seq);
-      if (!owner || t?.uncertain || index.exposed.has(step.seq)) {
+      if (!t || !owner || t.uncertain || index.exposed.has(step.seq)) {
         incomplete.add(owner ?? turn);
         continue;
       }
@@ -282,7 +283,13 @@ export function collectChanges(
         continue;
       let changes = byTurn.get(owner);
       if (!changes) {
-        changes = { files: new Map(), partial: false, inspected: 0, links: 0 };
+        changes = {
+          opener: t.opener,
+          files: new Map(),
+          partial: false,
+          inspected: 0,
+          links: 0,
+        };
         byTurn.set(owner, changes);
       }
       if (changes.inspected >= MAX_EDITS) {

@@ -547,6 +547,16 @@ function summarizeAgyToolCall(
   return summary ? truncateTitle(summary) : toolName;
 }
 
+// Retire positional matches without discarding an outstanding native ID.
+function retainAgyCallIds(state: AgyNormalizerState): void {
+  for (const { nativeId, callId } of state.pendingToolCallIds) {
+    if (nativeId) {
+      const retained = (state.nativeOnly ??= new Map());
+      retained.set(nativeId, retained.has(nativeId) ? null : callId);
+    }
+  }
+}
+
 function clearAgyCalls(state: AgyNormalizerState): void {
   if (state.overlap !== "unverified") {
     const remaining = Math.max(
@@ -556,9 +566,9 @@ function clearAgyCalls(state: AgyNormalizerState): void {
     state.unresolved = (state.unresolved ?? 0) + remaining;
     state.overlap = state.unresolved ? "waiting" : undefined;
   }
+  retainAgyCallIds(state);
   state.anonymousResults = 0;
   state.pendingToolCallIds = [];
-  state.nativeOnly?.clear();
 }
 
 function createAgyNormalizerState(): AgyNormalizerState {
@@ -657,14 +667,7 @@ export function normalizeAgyTranscriptLine(
         typeof entry.content === "string" ? entry.content.trim() : "";
       const rawTools = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
       if (state.overlap === "unverified" || state.overlap === "batch") {
-        // A continuation retires the positional queue. A later named result
-        // can still identify a unique call from an earlier planner step.
-        const retained = (state.nativeOnly ??= new Map());
-        for (const { nativeId, callId } of state.pendingToolCallIds) {
-          if (nativeId) {
-            retained.set(nativeId, retained.has(nativeId) ? null : callId);
-          }
-        }
+        retainAgyCallIds(state);
         // A missing result makes later positional matches unprovable on this client.
         if (state.overlap === "batch") {
           state.overlap =
@@ -774,13 +777,16 @@ export function normalizeAgyTranscriptLine(
       } else if (!uncertain && index >= 0) {
         matched = state.pendingToolCallIds.splice(index, 1)[0]?.callId;
       }
-      if (uncertain && state.overlap !== "unverified") {
+      if (
+        (uncertain || (matched && matched === retained)) &&
+        state.overlap !== "unverified"
+      ) {
         if (state.unresolved) {
           state.unresolved--;
           if (!state.unresolved && state.overlap === "waiting") {
             state.overlap = undefined;
           }
-        } else {
+        } else if (uncertain) {
           // Anonymous results do not establish which native IDs are still pending.
           state.anonymousResults = (state.anonymousResults ?? 0) + 1;
         }
@@ -1463,9 +1469,7 @@ export class AgyDriver implements AgentDriver {
           Boolean(closeOpts?.silent),
         );
       },
-      onPollDisk: async (nativeId) => {
-        await this.pollSessionTail(nativeId, true);
-      },
+      onPollDisk: (nativeId) => this.pollSessionTail(nativeId, true),
       onSessionChanged: async (nativeId) => {
         await this.emitSessionUpdate(nativeId);
       },
@@ -3588,16 +3592,16 @@ export class AgyDriver implements AgentDriver {
   private async pollSessionTail(
     nativeId: string,
     emitEvents: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const tail = await this.ensureTail(nativeId);
     if (!tail) {
-      return;
+      return false;
     }
     // An overlapping watcher may have sampled the file before the final append.
     if (tail.polling) {
       await tail.polling;
     }
-    await this.pollTail(tail, emitEvents);
+    return this.pollTail(tail, emitEvents);
   }
 
   private async readTranscriptUpdate(
@@ -3710,7 +3714,7 @@ export class AgyDriver implements AgentDriver {
       await tail.polling;
       return false;
     }
-    let changed = false;
+    let verified = false;
     const run = async () => {
       const transcript = await this.resolveTranscript(
         tail.nativeId,
@@ -3769,18 +3773,21 @@ export class AgyDriver implements AgentDriver {
         tail.rejected = {};
         tail.events = [];
         tail.journal = this.newJournal(tail.nativeId);
-        changed = true;
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
       }
       for (const ev of update.events) {
         tail.events.push(ev);
-        changed = true;
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
         }
       }
+      verified =
+        update.stable &&
+        !update.incomplete &&
+        update.reader.filePath === transcript.filePath &&
+        update.reader.offset === update.fileStat.size;
       tail.journal.reconcile(
         this.id,
         tail.events,
@@ -3793,7 +3800,7 @@ export class AgyDriver implements AgentDriver {
       tail.polling = undefined;
     });
     await tail.polling;
-    return changed;
+    return verified && this.activeTails.get(tail.nativeId) === tail;
   }
 
   private async buildSessionSnapshot(

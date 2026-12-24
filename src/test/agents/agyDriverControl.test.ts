@@ -140,6 +140,49 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  test("an unread Agy prompt cannot inherit a later cancellation when refresh silently fails", async () => {
+    const id = "33333333-3333-4333-8333-333333333333";
+    await seedAgyManagedSession(tmpDir, id);
+    const transport = new ScriptedAgyTransport();
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [
+        { sessionId: id, cwd: workspaceDir, title: "Managed Agy" },
+      ],
+      createTransport: () => transport,
+    });
+    try {
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      await fs.appendFile(
+        reader.filePath,
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "same" }) +
+          "\n",
+      );
+      reader.readNewLines = async () => {
+        throw new Error("EACCES");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      transport.resolvePrompt("cancelled");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      reader.readNewLines = read;
+      await driver.getEvents(id);
+      assert.deepEqual(driver.getTurnJournal(id)?.snapshot(), []);
+      assert.equal(driver["managed"].getTurnJournal(id), undefined);
+      await driver.sendMessage(id, { text: "recovered" });
+      assert.ok(driver["managed"].getTurnJournal(id));
+      transport.resolvePrompt();
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("handles non-blocking sendMessage, string-ID permissions (allow_once/reject_once without accept_session), unified interruptTurn, external presence lock on cold & idle reuse, idle release, and crash expiry", async () => {
     const sessId = "33333333-3333-4333-8333-333333333333";
     await seedAgyManagedSession(tmpDir, sessId);

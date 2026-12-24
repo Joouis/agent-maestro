@@ -250,7 +250,8 @@ interface CopilotNormalizerState {
   stepEnded?: boolean;
   pendingPermissionIds: Set<string>;
   questionId?: string;
-  recordedPermissions?: Set<string>;
+  questionTurnId?: string;
+  permissions?: Map<string, { turnId?: string; recorded: boolean }>;
   sawError: boolean;
   userTurnCount?: number;
   firstUserText?: string;
@@ -889,6 +890,7 @@ export function normalizeCopilotEventLine(
       const toolTitle = asString(data.toolTitle);
       if (!mcpServerName && readQuestions("copilot", toolName, args)) {
         state.questionId = callId;
+        state.questionTurnId = turnId;
       }
       const kind = classifyCopilotToolKind(toolName, mcpServerName);
       const summary = summarizeCopilotToolCall(toolName, args, toolTitle);
@@ -911,6 +913,7 @@ export function normalizeCopilotEventLine(
       const callId = asString(data.toolCallId) ?? id;
       if (state.questionId === callId) {
         state.questionId = undefined;
+        state.questionTurnId = undefined;
       }
       const resultRec = asRecord(data.result);
       const shellRec = asRecord(data.shellExecution);
@@ -948,8 +951,11 @@ export function normalizeCopilotEventLine(
       const reqId = asString(data.requestId) ?? id;
       state.pendingPermissionIds.add(reqId);
       const kind = asString(asRecord(data.permissionRequest)?.kind);
+      (state.permissions ??= new Map()).set(reqId, {
+        turnId,
+        recorded: !!kind,
+      });
       if (kind) {
-        (state.recordedPermissions ??= new Set()).add(reqId);
         push({
           ts,
           turnId,
@@ -970,7 +976,9 @@ export function normalizeCopilotEventLine(
       const reqId = asString(data.requestId);
       if (reqId) {
         state.pendingPermissionIds.delete(reqId);
-        if (state.recordedPermissions?.delete(reqId)) {
+        const permission = state.permissions?.get(reqId);
+        state.permissions?.delete(reqId);
+        if (permission?.recorded) {
           const result = asString(asRecord(data.result)?.kind);
           const decision =
             result === "approved"
@@ -1009,18 +1017,34 @@ export function normalizeCopilotEventLine(
     case "assistant.turn_end":
     case "session.shutdown":
     case "session.error": {
-      const stepEnd = type === "assistant.turn_end";
-      state.stepEnded = stepEnd;
-      if (!stepEnd) {
-        state.pendingPermissionIds.clear();
-        state.recordedPermissions?.clear();
-        state.questionId = undefined;
-        state.turnRunning = false;
-      }
       if (type === "session.shutdown") {
+        state.pendingPermissionIds.clear();
+        state.permissions?.clear();
+        state.questionId = undefined;
+        state.questionTurnId = undefined;
+        state.turnRunning = false;
+        state.stepEnded = false;
         state.turns = undefined;
         push({ ts, type: "turn_status", status: "idle", sessionEnded: true });
         break;
+      }
+      state.stepEnded = true;
+      if (type !== "assistant.turn_end") {
+        // A late terminal can belong to an earlier, overlapping request.
+        const unowned = !turnId && !turns.stillWorking();
+        for (const requestId of state.pendingPermissionIds) {
+          if (
+            unowned ||
+            (turnId && state.permissions?.get(requestId)?.turnId === turnId)
+          ) {
+            state.pendingPermissionIds.delete(requestId);
+            state.permissions?.delete(requestId);
+          }
+        }
+        if (unowned || (turnId && state.questionTurnId === turnId)) {
+          state.questionId = undefined;
+          state.questionTurnId = undefined;
+        }
       }
       if (type === "abort") {
         const aborted = turns.abort(turnId);
@@ -1038,9 +1062,6 @@ export function normalizeCopilotEventLine(
         break;
       }
       const failed = type === "session.error";
-      if (failed) {
-        state.sawError = true;
-      }
       push({
         ts,
         ...(turnId ? { turnId } : {}),
@@ -1067,6 +1088,8 @@ export function normalizeCopilotEventLine(
   if (
     state.stepEnded &&
     (type === "assistant.turn_end" ||
+      type === "abort" ||
+      type === "session.error" ||
       type === "tool.execution_complete" ||
       type === "permission.completed")
   ) {
@@ -1074,6 +1097,9 @@ export function normalizeCopilotEventLine(
       !!state.questionId ||
       state.pendingPermissionIds.size > 0 ||
       turns.stillWorking();
+    if (type === "session.error") {
+      state.sawError = !state.turnRunning;
+    }
   }
   return out;
 }
@@ -1565,9 +1591,7 @@ export class CopilotDriver implements AgentDriver {
           eventType === "assistant.turn_end"
         );
       },
-      onPollDisk: async (nativeId) => {
-        await this.pollSessionTail(nativeId, true);
-      },
+      onPollDisk: (nativeId) => this.pollSessionTail(nativeId, true),
       onSessionChanged: async (nativeId) => {
         await this.emitSessionUpdate(nativeId);
       },
@@ -4121,12 +4145,16 @@ export class CopilotDriver implements AgentDriver {
   private async pollSessionTail(
     nativeId: string,
     emitEvents: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const tail = await this.ensureTail(nativeId);
     if (!tail) {
-      return;
+      return false;
     }
-    await this.pollTail(tail, emitEvents);
+    // A watcher may already have sampled the file before this send.
+    if (tail.polling) {
+      await tail.polling;
+    }
+    return this.pollTail(tail, emitEvents);
   }
 
   private async pollTail(
@@ -4140,7 +4168,7 @@ export class CopilotDriver implements AgentDriver {
       await tail.polling;
       return false;
     }
-    let changed = false;
+    let verified = false;
     const run = async () => {
       const result = await tail.tailer.readNewLines();
       const shouldEmit =
@@ -4152,7 +4180,6 @@ export class CopilotDriver implements AgentDriver {
         tail.events = [];
         tail.journal = this.newJournal(tail.nativeId);
         tail.normalizer = createCopilotNormalizerState();
-        changed = true;
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
@@ -4169,19 +4196,19 @@ export class CopilotDriver implements AgentDriver {
         );
         for (const ev of normalized) {
           tail.events.push(ev);
-          changed = true;
           if (shouldEmit) {
             this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
           }
         }
       }
+      verified = result.mtimeMs > 0 && tail.tailer.offset === result.size;
       tail.journal.reconcile(this.id, tail.events, tail.tailer.hasPartialLine);
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;
     });
     await tail.polling;
-    return changed;
+    return verified && this.activeTails.get(tail.nativeId) === tail;
   }
 
   private async buildSessionSnapshot(

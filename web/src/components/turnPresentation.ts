@@ -226,7 +226,7 @@ export function indexTurns(
           owner.completion = e.completion;
         owner.candidate = e.status === "idle";
       }
-      if (!id || id === start?.id) start = undefined;
+      if (id === start?.id && (id || e.completion)) start = undefined;
       continue;
     }
     if (owner) {

@@ -1243,6 +1243,21 @@ export class CodexRolloutNormalizer {
     ];
   }
 
+  private identifyAnonymousStart(turnId: string | undefined): void {
+    const start = this.started.get(undefined);
+    if (
+      !turnId ||
+      start === undefined ||
+      this.ambiguousStart ||
+      this.started.size !== 1
+    ) {
+      return;
+    }
+    this.started.delete(undefined);
+    this.started.set(turnId, start);
+    this.currentTurnId = turnId;
+  }
+
   private handleEventMsg(
     payload: Record<string, unknown>,
     ts: string,
@@ -1379,6 +1394,7 @@ export class CodexRolloutNormalizer {
 
     switch (itemType) {
       case "UserMessage": {
+        this.identifyAnonymousStart(nativeTurn);
         this.questionId = undefined;
         this.sawItemCompletedMessages = true;
         this.fallbackMessages.length = 0;
@@ -1599,6 +1615,7 @@ export class CodexRolloutNormalizer {
 
     // The explicit objective has no UserMessage counterpart in mixed Desktop rollouts.
     if (itemType === "message" && payload.role === "user") {
+      this.identifyAnonymousStart(explicitTurnId);
       const goal = externalGoal(
         extractTextFromContent(payload.content, payload.role).trim(),
       );

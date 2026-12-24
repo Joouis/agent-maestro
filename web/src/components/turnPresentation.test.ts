@@ -89,6 +89,27 @@ function view(
   };
 }
 describe("turn presentation", () => {
+  it("does not consume a pending Codex start on an ambiguous terminal", () => {
+    const records: UnifiedEvent[] = [
+      user(1, "A"),
+      text(2, "final", "A"),
+      end(3, "completed", "A"),
+      { type: "turn_status", seq: 4, ts, turnId: "B", status: "running" },
+      end(5),
+      thought(6),
+    ];
+    const before = indexTurns(records, "codex", true);
+    expect(before.awaitingOpener).toBe(true);
+    expect(before.owners.has(6)).toBe(false);
+    const after = indexTurns([...records, user(7)], "codex", true);
+    expect(after.current?.id).toBe("B");
+    expect(after.turns[0].completion?.outcome).toBe("completed");
+    expect(
+      indexTurns([...records, end(7, "interrupted", "B")], "codex", true)
+        .awaitingOpener,
+    ).toBe(false);
+  });
+
   it("keeps an anonymous Codex start separate from the previous completion", () => {
     const records: UnifiedEvent[] = [
       user(1, "A"),

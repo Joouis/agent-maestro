@@ -1210,7 +1210,6 @@ function InlineActivity({
   deferGrouping,
   liveTool,
   reveal,
-  footer,
   rangeId,
   hidden,
   tools,
@@ -1220,7 +1219,6 @@ function InlineActivity({
   deferGrouping?: boolean;
   liveTool?: PairedToolStep;
   reveal?: EditLink;
-  footer?: ReactNode;
   rangeId?: string;
   hidden?: boolean;
   tools?: ToolChoices;
@@ -1354,7 +1352,7 @@ function InlineActivity({
   }
   return (
     <div
-      className={hidden && !footer ? "mb-0!" : "min-w-0"}
+      className={hidden ? "mb-0!" : "min-w-0"}
       data-reading-key={hidden ? undefined : workStepReadingKey(first)}
       data-reading-seq={first.seq}
       data-reading-group={hidden ? undefined : ""}
@@ -1366,7 +1364,6 @@ function InlineActivity({
       >
         {rendered}
       </div>
-      {footer && <div className="px-1">{footer}</div>}
     </div>
   );
 }
@@ -1555,7 +1552,6 @@ export function TranscriptBlockView({
   liveTool,
   questionAction,
   latestQuestion,
-  footer,
   reveal,
   now = new Date(),
   resolvedTheme = "light",
@@ -1573,7 +1569,6 @@ export function TranscriptBlockView({
   tools?: ToolChoices;
   questionAction?: QuestionAction;
   latestQuestion?: boolean;
-  footer?: ReactNode;
   reveal?: EditLink;
   now?: Date;
   resolvedTheme?: ResolvedTheme;
@@ -1603,7 +1598,6 @@ export function TranscriptBlockView({
             </span>
           </p>
           <MessageActionBar text={block.text} ts={block.ts} align="left" />
-          {footer}
         </div>
       );
     }
@@ -1640,7 +1634,6 @@ export function TranscriptBlockView({
             replies={block.replies}
             ts={block.ts}
           />
-          {footer}
         </div>
       );
     }
@@ -1655,7 +1648,6 @@ export function TranscriptBlockView({
           rangeId={rangeId}
           hidden={hidden}
           tools={tools}
-          footer={footer}
           reveal={reveal}
         />
       );
@@ -1693,7 +1685,6 @@ export function TranscriptBlockView({
             </div>
           )}
           <MessageActionBar text={block.text} ts={block.ts} align="left" />
-          {footer}
         </div>
       );
   }

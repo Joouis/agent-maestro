@@ -1716,6 +1716,11 @@ export function App() {
             );
             if (
               row?.controlMode !== "discovered" ||
+              (row.agentId === "codex" &&
+                awaitingTurnPrompt.current &&
+                ev.status === "idle" &&
+                !ev.turnId &&
+                !ev.completion) ||
               (row.agentId === "copilot" &&
                 ev.status === "idle" &&
                 !ev.completion)

@@ -104,7 +104,9 @@ When a recorded Codex user message consists entirely of a valid `send_user_messa
 
 Opening a tool or group keeps its heading in place when the details grow. Queuing a Copilot prompt keeps the highlight on the request still running. A tool or permission can outlast its model step. After a session shutdown, resumed work starts a separate turn even if the client reuses an interaction ID. A Codex tool that arrives before its prompt still keeps the work visible until it resolves or the turn fails or stops.
 
-When a peer has agreed to identify the transcript version, each older page must carry that same version. A missing or different version restarts the replay. Returning to an older tool or failure notice uses the original call or prompt to restore the reading position.
+When a peer has agreed to identify the transcript version, each older page must carry that same version. A missing or different version restarts the replay. Returning to an older tool, failure notice or file summary uses the original call or prompt to restore the reading position. File summaries keep their own position when the work above them folds.
+
+Before sending a managed reply, Podium checks the latest transcript so a delayed result cannot attach to an older copy of the same prompt. If the read fails, Podium still sends the reply and waits for recorded evidence before folding it.
 
 When the owner confirms a completion, failure or interruption, one button opens the activity in its original positions. The muted label names the outcome and ends with a chevron. Failure details remain prominent beside the reply. Keep final and partial replies, questions, approvals, error reasons and file links visible. Preserve the only output of a successful turn. Keep the work open for a reader inspecting it. The elapsed time comes from the owner. Use **View activity** when a successful turn lacks a reliable interval.
 

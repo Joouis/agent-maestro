@@ -3700,6 +3700,36 @@ describe("inline turn disclosure", () => {
     expect(f.isConnected).toBe(true);
     expect(f.getAttribute("aria-expanded")).toBe("true");
   });
+  it("keeps Files changed anchored to the opener when stopped work is folded", () => {
+    const events: UnifiedEvent[] = [
+      start[0],
+      {
+        type: "tool_call",
+        turnId: "a",
+        ts,
+        seq: 2,
+        kind: "file_edit",
+        name: "Edit",
+        status: "done",
+        input: { file_path: "login.ts" },
+        callId: "cmd-2",
+      },
+      result(3, 2),
+      end("interrupted"),
+    ];
+    const { container } = renderPane(events);
+    const header = screen.getByRole("button", { name: /Stopped/ });
+    const files = container.querySelector("[data-turn-files]")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    for (const open of [false, true]) {
+      if (open) fireEvent.click(header);
+      const anchor = files.closest("[data-reading-key]");
+      expect(anchor?.getAttribute("data-reading-key")).toBe("files:u");
+      expect(anchor?.getAttribute("data-reading-seq")).toBe("1");
+      expect(anchor?.parentElement === header.parentElement).toBe(true);
+    }
+  });
+
   it("anchors supplemental failures to the recorded prompt across renumbering", () => {
     const show = (seq: number) =>
       pane([{ type: "user_message", seq, id: "stable", ts, text: "request" }], {

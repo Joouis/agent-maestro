@@ -15,7 +15,9 @@ export function TurnFiles({
   return (
     <details
       data-turn-files=""
-      className="group/files mt-4 min-w-0 text-podium-detail text-slate-700 dark:text-slate-300"
+      data-reading-key={"files:" + changes.opener.id}
+      data-reading-seq={changes.opener.seq}
+      className="group/files min-w-0 px-1 text-podium-detail text-slate-700 dark:text-slate-300"
     >
       <summary
         onClick={remember}

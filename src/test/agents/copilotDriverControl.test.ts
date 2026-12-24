@@ -167,6 +167,53 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
+  test("Copilot pre-send refresh reads past an earlier watcher's snapshot", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    await seedCopilotSession(tmpDir, id, workspaceDir);
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+    });
+    try {
+      await driver.getEvents(id);
+      const tail = driver["activeTails"].get(id)!;
+      const read = tail.tailer.readNewLines.bind(tail.tailer);
+      let sampled!: () => void, release!: () => void;
+      const snapshot = new Promise<void>((resolve) => {
+        sampled = resolve;
+      });
+      const resume = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      tail.tailer.readNewLines = async () => {
+        tail.tailer.readNewLines = read;
+        const stale = await read();
+        sampled();
+        await resume;
+        return stale;
+      };
+      const watcher = driver["pollTail"](tail, false);
+      await snapshot;
+      await fs.appendFile(
+        tail.eventsPath,
+        JSON.stringify({
+          id: "old",
+          type: "user.message",
+          data: { content: "same" },
+        }) + "\n",
+      );
+      const refresh = driver["pollSessionTail"](id, true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release();
+      await Promise.all([watcher, refresh]);
+      const last = tail.events.at(-1);
+      assert.ok(last?.type === "user_message" && last.text === "same");
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("a failed pre-send refresh skips only this dispatch's journal", async () => {
     const transport = new ScriptedAcpTransport();
     let unavailable = false;
@@ -184,6 +231,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         if (unavailable) {
           throw new Error("EACCES");
         }
+        return true;
       },
       beginTurn: (_id, text) => {
         tracked.push(text);

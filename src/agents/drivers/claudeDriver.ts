@@ -408,7 +408,7 @@ interface ActiveTailState {
   lastTurnSignal?: "running" | "idle";
   lastMtimeMs: number;
   lastSize: number;
-  reading: Promise<void> | null;
+  reading: Promise<boolean> | null;
   pendingRead: boolean;
   pendingEmit: boolean;
 }
@@ -3973,7 +3973,9 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
 
-      await this.triggerImmediateTailPoll(nativeId);
+      const refreshed = await this.triggerImmediateTailPoll(nativeId).catch(
+        () => false,
+      );
       // Re-check for external writers even when reusing a live idle managed child:
       // if a user opened `claude --resume <id>` during the 60s idle window, tear
       // down AM's idle child and reject with 409 session_busy instead of writing
@@ -4009,7 +4011,7 @@ export class ClaudeDriver implements AgentDriver {
 
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
-      runtime.journal = this.beginTurn(nativeId, text);
+      runtime.journal = refreshed ? this.beginTurn(nativeId, text) : undefined;
       runtime.interruptRequested = false;
       runtime.status = "running";
       try {
@@ -6437,7 +6439,7 @@ export class ClaudeDriver implements AgentDriver {
     runtime.idleTimer.unref();
   }
 
-  private async triggerImmediateTailPoll(nativeId: string): Promise<void> {
+  private async triggerImmediateTailPoll(nativeId: string): Promise<boolean> {
     const active = this.activeTails.get(nativeId);
     if (active) {
       return this.pollActiveTail(active, true);
@@ -6454,7 +6456,14 @@ export class ClaudeDriver implements AgentDriver {
       if (attached && this.watching) {
         this.ensureDirWatched(path.dirname(attached.filePath));
       }
+      return (
+        !!attached &&
+        attached.lastMtimeMs > 0 &&
+        attached.tailer.offset === attached.lastSize &&
+        this.activeTails.get(nativeId) === attached
+      );
     }
+    return false;
   }
 
   private async listProjectDirs(): Promise<
@@ -6995,16 +7004,16 @@ export class ClaudeDriver implements AgentDriver {
   private async pollActiveTail(
     state: ActiveTailState,
     emitEvents: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (state.reading) {
       state.pendingRead = true;
       state.pendingEmit = state.pendingEmit || emitEvents;
-      await state.reading;
-      return;
+      return state.reading;
     }
 
     let shouldEmit = emitEvents;
     const run = async () => {
+      let verified = false;
       do {
         state.pendingRead = false;
         shouldEmit = shouldEmit || state.pendingEmit;
@@ -7014,7 +7023,7 @@ export class ClaudeDriver implements AgentDriver {
           state.pendingRead = false;
           state.pendingEmit = false;
           this.activeTails.delete(state.nativeId);
-          return;
+          return false;
         }
 
         let result;
@@ -7027,7 +7036,7 @@ export class ClaudeDriver implements AgentDriver {
           );
           state.pendingRead = false;
           state.pendingEmit = false;
-          return;
+          return false;
         }
 
         // If an emitting poll arrived while `readNewLines()` was in flight,
@@ -7064,6 +7073,7 @@ export class ClaudeDriver implements AgentDriver {
         const nextSession = state.normalizer.buildSession(mtimeMs, this.now());
         state.lastMtimeMs = mtimeMs;
         state.lastSize = result.size;
+        verified = result.mtimeMs > 0 && state.tailer.offset === result.size;
         state.lastTurnSignal = state.normalizer.turnSignal;
         state.session = nextSession;
 
@@ -7154,12 +7164,13 @@ export class ClaudeDriver implements AgentDriver {
         }
         shouldEmit = false;
       } while (state.pendingRead);
+      return verified && this.activeTails.get(state.nativeId) === state;
     };
 
     state.reading = run().finally(() => {
       state.reading = null;
     });
-    await state.reading;
+    return state.reading;
   }
 
   private async refreshProjectDirWatchers(): Promise<void> {
