@@ -346,6 +346,7 @@ interface HistoryEntryMeta {
 
 interface AgyNormalizerState {
   seq: number;
+  visibleEvents?: Set<string>;
   pendingToolCallIds: Array<{
     callId: string;
     name: string;
@@ -364,10 +365,17 @@ interface AgyNormalizerState {
     | "error";
 }
 
+interface AgyTranscript {
+  filePath: string;
+  stat: fs.Stats;
+  kind: "full" | "compact";
+}
+
 interface AgySessionTail {
   nativeId: string;
-  transcriptPath: string;
   tailer: JsonlTailer;
+  fileStat: fs.Stats;
+  rejected: Partial<Record<AgyTranscript["kind"], fs.Stats>>;
   normalizer: AgyNormalizerState;
   events: UnifiedEvent[];
   lastMtimeMs: number;
@@ -536,7 +544,7 @@ function createAgyNormalizerState(): AgyNormalizerState {
 }
 
 /**
- * Normalizes a single line from Antigravity's `transcript.jsonl` into zero or
+ * Normalizes a single line from an Antigravity transcript into zero or
  * more `UnifiedEvent` records.
  */
 export function normalizeAgyTranscriptLine(
@@ -575,6 +583,10 @@ export function normalizeAgyTranscriptLine(
 
   const out: UnifiedEvent[] = [];
   const push = (ev: UnifiedEventInput) => {
+    // A planner step can include thinking, a reply and several tool calls.
+    // Text may differ across logs, but switching must preserve each event.
+    const id = ev.type === "tool_call" ? ev.callId : stepIndex;
+    (state.visibleEvents ??= new Set()).add(`${ev.type}:${id}`);
     state.seq += 1;
     out.push({ ...ev, seq: state.seq } as UnifiedEvent);
   };
@@ -821,7 +833,7 @@ function parseAgyConversationsListActiveIds(stdout: string): Set<string> {
 
 /**
  * Antigravity CLI (`agy`) driver for Podium:
- * - Passive live watch via `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl`
+ * - Passive live watch via the full or compact transcript in `<agyHome>/brain/<id>/.system_generated/logs/`
  * - Plain-text metadata (`annotations/<id>.pbtxt`, `history.jsonl`, optional cached ACP `session/list`)
  * - Non-blocking presence lock detection (`presence/<id>.lock` via `flock -n` or `agy conversations list`)
  * - Managed control (prompts, inline ACP approvals, cancel) via `agy acp --stdio`
@@ -883,7 +895,7 @@ export class AgyDriver implements AgentDriver {
     string,
     Promise<AgySessionTail | undefined>
   >();
-  /** Fileless/newly-created sessions tracked until canonical transcript.jsonl lands. */
+  /** Fileless/newly-created sessions tracked until a transcript lands. */
   private readonly createdSessions = new Map<
     string,
     { cwd: string; title: string; createdAt: string; config?: SessionConfig }
@@ -2281,12 +2293,7 @@ export class AgyDriver implements AgentDriver {
   }
 
   private async hasDiskTranscript(nativeId: string): Promise<boolean> {
-    try {
-      const st = await fsPromises.lstat(this.getTranscriptPath(nativeId));
-      return st.isFile() && !st.isSymbolicLink() && st.size > 0;
-    } catch {
-      return false;
-    }
+    return Boolean((await this.resolveTranscript(nativeId))?.stat.size);
   }
 
   private async handlePostRuntimeClose(
@@ -2974,22 +2981,77 @@ export class AgyDriver implements AgentDriver {
     return value;
   }
 
-  private getTranscriptPath(nativeId: string): string {
-    return path.join(
+  // Undefined means absent or ineligible. Null means the filesystem could not
+  // establish whether a fallback was available, so a rewrite must wait.
+  private async inspectTranscript(
+    nativeId: string,
+    kind: AgyTranscript["kind"],
+    active?: JsonlTailer,
+  ): Promise<AgyTranscript | undefined | null> {
+    const filePath = path.join(
       this.getAgyHome(),
       "brain",
       nativeId,
       ".system_generated",
       "logs",
-      "transcript.jsonl",
+      kind === "full" ? "transcript_full.jsonl" : "transcript.jsonl",
+    );
+    try {
+      const stat = await fsPromises.lstat(filePath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        return undefined;
+      }
+      await fsPromises.access(filePath, fs.constants.R_OK);
+      return { filePath, stat, kind };
+    } catch (error) {
+      // A recreated file may reuse both the inode and the old byte length.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return null;
+      }
+      if (active?.filePath === filePath) {
+        active.reset();
+      }
+      return undefined;
+    }
+  }
+
+  private async resolveTranscript(
+    nativeId: string,
+    active?: JsonlTailer,
+  ): Promise<AgyTranscript | undefined> {
+    // The compact log can replace the middle of a reply with <truncated N bytes>.
+    const full = await this.inspectTranscript(nativeId, "full", active);
+    if (full && (full.stat.size || active?.filePath === full.filePath)) {
+      return full;
+    }
+    // Keep an empty file watchable without treating it as persisted history.
+    return (
+      (await this.inspectTranscript(nativeId, "compact", active)) ??
+      full ??
+      undefined
+    );
+  }
+
+  private async latestTranscriptMtimeMs(
+    nativeId: string,
+  ): Promise<number | undefined> {
+    // The compact log can advance first, even while full supplies the text.
+    const [full, compact] = await Promise.all([
+      this.inspectTranscript(nativeId, "full"),
+      this.inspectTranscript(nativeId, "compact"),
+    ]);
+    if (!full?.stat.size && !compact?.stat.size) {
+      return undefined;
+    }
+    return Math.max(
+      full?.stat.size ? full.stat.mtimeMs : 0,
+      compact?.stat.size ? compact.stat.mtimeMs : 0,
     );
   }
 
   private async discoverBrainSessions(
     throwOnError = false,
-  ): Promise<
-    Array<{ nativeId: string; transcriptPath: string; mtimeMs: number }>
-  > {
+  ): Promise<Array<{ nativeId: string; mtimeMs: number }>> {
     const agyHome = this.getAgyHome();
     const brainDir = path.join(agyHome, "brain");
     let entries: fs.Dirent[];
@@ -3007,11 +3069,7 @@ export class AgyDriver implements AgentDriver {
     // lock nor a history entry.
     const knownMainIds = await this.collectMainConversationIds(agyHome);
 
-    const found: Array<{
-      nativeId: string;
-      transcriptPath: string;
-      mtimeMs: number;
-    }> = [];
+    const found: Array<{ nativeId: string; mtimeMs: number }> = [];
 
     for (const entry of entries) {
       if (entry.name.startsWith(".") || !isSafeNativeId(entry.name)) {
@@ -3023,38 +3081,22 @@ export class AgyDriver implements AgentDriver {
       if (knownMainIds && !knownMainIds.has(entry.name)) {
         continue;
       }
-      const transcriptPath = this.getTranscriptPath(entry.name);
-      try {
-        const st = await fsPromises.lstat(transcriptPath);
-        if (!st.isFile() || st.isSymbolicLink() || st.size === 0) {
-          throw new Error("missing or empty transcript");
+      const transcriptMtimeMs = await this.latestTranscriptMtimeMs(entry.name);
+      if (transcriptMtimeMs !== undefined) {
+        found.push({ nativeId: entry.name, mtimeMs: transcriptMtimeMs });
+      } else if (await this.hasForkMarkerWithDb(entry.name)) {
+        // Only marked Podium forks qualify before the first transcript arrives.
+        let mtimeMs = Date.now();
+        try {
+          const [markerStat, dbStat] = await Promise.all([
+            fsPromises.lstat(this.getForkMarkerPath(entry.name)),
+            fsPromises.lstat(this.getConversationDbPath(entry.name)),
+          ]);
+          mtimeMs = Math.max(markerStat.mtimeMs, dbStat.mtimeMs);
+        } catch {
+          // Use current timestamp fallback.
         }
-        found.push({
-          nativeId: entry.name,
-          transcriptPath,
-          mtimeMs: st.mtimeMs,
-        });
-      } catch {
-        // Also admit pre-transcript Podium forks that have BOTH a valid
-        // `.podium-fork.json` marker AND a non-empty `conversations/<id>.db`
-        // (cleanly excluding internal `.db`-only subagents).
-        if (await this.hasForkMarkerWithDb(entry.name)) {
-          let mtimeMs = Date.now();
-          try {
-            const [markerStat, dbStat] = await Promise.all([
-              fsPromises.lstat(this.getForkMarkerPath(entry.name)),
-              fsPromises.lstat(this.getConversationDbPath(entry.name)),
-            ]);
-            mtimeMs = Math.max(markerStat.mtimeMs, dbStat.mtimeMs);
-          } catch {
-            // Use current timestamp fallback.
-          }
-          found.push({
-            nativeId: entry.name,
-            transcriptPath,
-            mtimeMs,
-          });
-        }
+        found.push({ nativeId: entry.name, mtimeMs });
       }
     }
 
@@ -3392,13 +3434,8 @@ export class AgyDriver implements AgentDriver {
       return pending;
     }
     const task = (async (): Promise<AgySessionTail | undefined> => {
-      const transcriptPath = this.getTranscriptPath(nativeId);
-      try {
-        const st = await fsPromises.lstat(transcriptPath);
-        if (!st.isFile() || st.isSymbolicLink()) {
-          return undefined;
-        }
-      } catch {
+      const transcript = await this.resolveTranscript(nativeId);
+      if (!transcript) {
         return undefined;
       }
 
@@ -3409,8 +3446,9 @@ export class AgyDriver implements AgentDriver {
 
       const tail: AgySessionTail = {
         nativeId,
-        transcriptPath,
-        tailer: new JsonlTailer(transcriptPath),
+        tailer: new JsonlTailer(transcript.filePath),
+        fileStat: transcript.stat,
+        rejected: {},
         normalizer: createAgyNormalizerState(),
         events: [],
         lastMtimeMs: 0,
@@ -3442,6 +3480,105 @@ export class AgyDriver implements AgentDriver {
     await this.pollTail(tail, emitEvents);
   }
 
+  private async readTranscriptUpdate(
+    tail: AgySessionTail,
+    transcript: AgyTranscript,
+  ) {
+    const switched = transcript.filePath !== tail.tailer.filePath;
+    if (
+      !switched &&
+      (transcript.stat.dev !== tail.fileStat.dev ||
+        transcript.stat.ino !== tail.fileStat.ino ||
+        transcript.stat.size < tail.tailer.offset)
+    ) {
+      tail.tailer.reset();
+    }
+    const initialFull = transcript.kind === "full" && !tail.events.length;
+    const restarting = tail.tailer.offset === 0 && tail.events.length > 0;
+    // Recheck eligibility every poll, but don't repeatedly parse an unchanged
+    // replacement that is still missing steps from the current transcript.
+    const rejected = tail.rejected[transcript.kind];
+    if (
+      (switched || initialFull || (restarting && transcript.stat.size > 0)) &&
+      rejected?.dev === transcript.stat.dev &&
+      rejected.ino === transcript.stat.ino &&
+      rejected.size === transcript.stat.size &&
+      rejected.mtimeMs === transcript.stat.mtimeMs &&
+      rejected.ctimeMs === transcript.stat.ctimeMs
+    ) {
+      return;
+    }
+    const reader =
+      switched || initialFull
+        ? new JsonlTailer(transcript.filePath)
+        : tail.tailer;
+    const start = reader.offset;
+    let result;
+    try {
+      result = await reader.readNewLines();
+      if (reader.offset !== start || result.truncated) {
+        // A rename between selection and opening can make this a suffix of
+        // another log. Discard it before feeding any events to the normalizer.
+        const current = await fsPromises.lstat(transcript.filePath);
+        if (
+          !current.isFile() ||
+          current.dev !== transcript.stat.dev ||
+          current.ino !== transcript.stat.ino ||
+          current.size < reader.offset
+        ) {
+          reader.reset();
+          return;
+        }
+      }
+    } catch (error) {
+      if (
+        reader.offset !== start ||
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+      ) {
+        reader.reset();
+      }
+      logger.debug("AgyDriver failed to read transcript", error);
+      return;
+    }
+    if (!result.mtimeMs && !result.size) {
+      reader.reset();
+      return;
+    }
+    // Normalize a replacement separately. A newline can end a malformed or
+    // internal record, and a full log being populated can trail the live log.
+    const reset = switched || restarting || result.truncated;
+    const normalizer =
+      reset || initialFull ? createAgyNormalizerState() : tail.normalizer;
+    const events = result.lines.flatMap((line) =>
+      normalizeAgyTranscriptLine(line, normalizer),
+    );
+    const incomplete =
+      reset &&
+      (!events.length ||
+        Array.from(tail.normalizer.visibleEvents ?? []).some(
+          (id) => !normalizer.visibleEvents?.has(id),
+        ));
+    const stable =
+      result.size === transcript.stat.size &&
+      result.mtimeMs === transcript.stat.mtimeMs;
+    if ((switched && incomplete) || (initialFull && !events.length)) {
+      if (stable) {
+        tail.rejected[transcript.kind] = transcript.stat;
+      }
+      return;
+    }
+    return {
+      reader,
+      fileStat: transcript.stat,
+      normalizer,
+      events,
+      reset,
+      incomplete,
+      stable,
+      mtimeMs: result.mtimeMs,
+    };
+  }
+
   private async pollTail(
     tail: AgySessionTail,
     emitEvents: boolean,
@@ -3455,31 +3592,72 @@ export class AgyDriver implements AgentDriver {
     }
     let changed = false;
     const run = async () => {
-      const result = await tail.tailer.readNewLines();
+      const transcript = await this.resolveTranscript(
+        tail.nativeId,
+        tail.tailer,
+      );
+      if (!transcript) {
+        tail.pendingEmitEvents = false;
+        return;
+      }
+      let update = await this.readTranscriptUpdate(tail, transcript);
+      if (transcript.kind === "full" && (!update || update.incomplete)) {
+        const compact = await this.inspectTranscript(
+          tail.nativeId,
+          "compact",
+          tail.tailer,
+        );
+        if (
+          compact === null ||
+          (compact &&
+            (compact.stat.size || compact.filePath === tail.tailer.filePath))
+        ) {
+          // A read can observe a shrink after selection. If neither copy has
+          // caught up, keep the displayed history and retry from byte zero.
+          if (update?.incomplete) {
+            update.reader.reset();
+            if (update.stable) {
+              tail.rejected.full = transcript.stat;
+            }
+          }
+          update = compact
+            ? await this.readTranscriptUpdate(tail, compact)
+            : undefined;
+        } else if (
+          !update &&
+          tail.events.length &&
+          tail.tailer.filePath === transcript.filePath
+        ) {
+          // A previously lagging compact copy is gone. Reconsider a shorter
+          // full-only history as an authoritative truncation on the next poll.
+          delete tail.rejected.full;
+        }
+      }
       const shouldEmit =
         emitEvents ||
         tail.pendingEmitEvents ||
         this.viewedNativeIds.has(tail.nativeId);
       tail.pendingEmitEvents = false;
-      if (result.truncated) {
+      if (!update) {
+        return;
+      }
+      tail.tailer = update.reader;
+      tail.fileStat = update.fileStat;
+      tail.normalizer = update.normalizer;
+      tail.lastMtimeMs = update.mtimeMs;
+      if (update.reset && tail.events.length) {
+        tail.rejected = {};
         tail.events = [];
-        tail.normalizer = createAgyNormalizerState();
         changed = true;
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
       }
-      if (result.mtimeMs > 0) {
-        tail.lastMtimeMs = result.mtimeMs;
-      }
-      for (const line of result.lines) {
-        const normalized = normalizeAgyTranscriptLine(line, tail.normalizer);
-        for (const ev of normalized) {
-          tail.events.push(ev);
-          changed = true;
-          if (shouldEmit) {
-            this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
-          }
+      for (const ev of update.events) {
+        tail.events.push(ev);
+        changed = true;
+        if (shouldEmit) {
+          this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
         }
       }
     };
@@ -3579,8 +3757,10 @@ export class AgyDriver implements AgentDriver {
       !crossOs &&
       cliAvailable &&
       (homeFlags.supported || Boolean(this.createTransportFn));
+    const transcriptMtimeMs =
+      tail && (await this.latestTranscriptMtimeMs(nativeId));
     const hasPersistedHistory =
-      (tail !== undefined && (await this.hasDiskTranscript(nativeId))) ||
+      transcriptMtimeMs !== undefined ||
       (await this.hasNonEmptyConversationDb(nativeId));
     const canFork = canForkBase && hasPersistedHistory;
 
@@ -3660,7 +3840,7 @@ export class AgyDriver implements AgentDriver {
       ? Date.parse(forkMarker.createdAt)
       : NaN;
     const latestMs = Math.max(
-      tail?.lastMtimeMs ?? 0,
+      transcriptMtimeMs ?? tail?.lastMtimeMs ?? 0,
       histMeta?.timestampMs ?? 0,
       Number.isNaN(acpUpdatedMs) ? 0 : acpUpdatedMs,
       Number.isNaN(forkCreatedMs) ? 0 : forkCreatedMs,
