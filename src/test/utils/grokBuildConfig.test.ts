@@ -219,7 +219,7 @@ suite("Grok Build Config", () => {
     );
   });
 
-  test("removes a previously written context window from the proxy model", () => {
+  test("preserves an existing context window on the proxy model", () => {
     const config = buildGrokBuildConfig({
       existingConfig: {
         model: {
@@ -236,11 +236,8 @@ suite("Grok Build Config", () => {
     });
 
     assert.strictEqual(
-      Object.hasOwn(
-        config.model?.[GROK_BUILD_MODEL_KEY] ?? {},
-        "context_window",
-      ),
-      false,
+      config.model?.[GROK_BUILD_MODEL_KEY]?.context_window,
+      272000,
     );
     assert.strictEqual(config.model?.["other-model"]?.context_window, 128000);
   });

@@ -83,8 +83,6 @@ export function buildGrokBuildConfig(options: {
 
   // The flag describes the previous endpoint. The proxy does not serve it.
   delete modelEntry.supports_backend_search;
-  // Leave context sizing to Grok Build's built-in defaults.
-  delete modelEntry.context_window;
   if (!isGrokBuildApiBackend(modelEntry.api_backend)) {
     delete modelEntry.api_backend;
   }

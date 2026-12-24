@@ -104,11 +104,11 @@ These paths have different contracts: Gemini has no hosted-search integration he
 
 ## Models and Context Windows
 
-Client configurators leave context-window and auto-compaction thresholds to each client's built-in defaults.
+Client configurators no longer write context-window or auto-compaction overrides, so new setups use each client's built-in defaults. Existing values in your client config files are left untouched when rerunning setup; if an earlier Agent Maestro version wrote them and you want the client's defaults, remove them manually:
 
-- **Claude Code:** For the supported 1M tier, setup still adds the client-side `[1m]` marker to `ANTHROPIC_MODEL`. Rerunning setup removes `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (regardless of who set it) and clears `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` when set to the legacy `"85"` default while preserving other custom percentages; cleanup applies only to the selected user or project settings file. Set custom `CLAUDE_CODE_AUTO_COMPACT_WINDOW` values in `.claude/settings.local.json` or your shell environment if you want them to survive reruns.
-- **Codex:** Rerunning setup removes any top-level `model_context_window` in `~/.codex/config.toml` (nested profile values are left intact). To keep a custom window across reruns, set `model_context_window` in a Codex profile or pass `-c model_context_window=...`.
-- **Grok Build:** Rerunning setup removes `context_window` from `[model."agent-maestro"]` (other custom models are left intact). Grok Build keeps its own client web search; the command does not point that tool at the proxy.
+- **Claude Code:** For the supported 1M tier, setup still adds the client-side `[1m]` marker to `ANTHROPIC_MODEL`. Existing `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` entries in `~/.claude/settings.json` or `.claude/settings.json` are preserved.
+- **Codex:** Existing `model_context_window` values in `~/.codex/config.toml` are preserved.
+- **Grok Build:** Existing `context_window` values under `[model."agent-maestro"]` are preserved. Grok Build keeps its own client web search; the command does not point that tool at the proxy.
 
 AM prefers Copilot-provided usage metadata when available and estimates token counts otherwise. A local estimate can differ from provider usage; see [context-window handling](claude-code-context-window.md) for the exact configuration and limits.
 

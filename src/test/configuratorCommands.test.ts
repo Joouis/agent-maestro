@@ -34,7 +34,7 @@ suite("Configurator Merge Helpers", () => {
       assert.strictEqual(env.CLAUDE_CODE_AUTO_MODE_SERVER, "0");
     });
 
-    test("removes CLAUDE_CODE_AUTO_COMPACT_WINDOW and legacy default CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", () => {
+    test("preserves existing context-window and compaction env vars while clearing deprecated keys", () => {
       const result = buildClaudeCodeSettings({
         current: {
           hooks: { PreToolUse: [] },
@@ -52,14 +52,8 @@ suite("Configurator Merge Helpers", () => {
       });
 
       const env = result.env as Record<string, unknown>;
-      assert.strictEqual(
-        Object.hasOwn(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
-        false,
-      );
-      assert.strictEqual(
-        Object.hasOwn(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"),
-        false,
-      );
+      assert.strictEqual(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "936000");
+      assert.strictEqual(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, "85");
       assert.strictEqual(
         Object.hasOwn(env, "ANTHROPIC_SMALL_FAST_MODEL"),
         false,
@@ -72,30 +66,6 @@ suite("Configurator Merge Helpers", () => {
       assert.strictEqual(env.ANTHROPIC_AUTH_TOKEN, "kept-token");
       assert.strictEqual(env.CUSTOM_VAR, "keep");
       assert.deepStrictEqual(result.hooks, { PreToolUse: [] });
-    });
-
-    test("preserves user-customized CLAUDE_AUTOCOMPACT_PCT_OVERRIDE values other than 85", () => {
-      const result = buildClaudeCodeSettings({
-        current: {
-          env: {
-            CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200000",
-            CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "60",
-          },
-        },
-        proxyPort: 24444,
-        defaultModelValue: "claude-sonnet-4-6",
-      });
-
-      const env = result.env as Record<string, unknown>;
-      assert.strictEqual(
-        Object.hasOwn(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
-        false,
-      );
-      assert.strictEqual(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, "60");
-      assert.strictEqual(
-        env.ANTHROPIC_BASE_URL,
-        "http://127.0.0.1:24444/api/anthropic",
-      );
     });
   });
 
@@ -122,7 +92,7 @@ suite("Configurator Merge Helpers", () => {
       );
     });
 
-    test("removes top-level model_context_window while preserving nested profile settings", () => {
+    test("preserves existing top-level and profile model_context_window settings", () => {
       const result = buildCodexConfig({
         existingConfig: {
           model_context_window: 936000,
@@ -141,7 +111,7 @@ suite("Configurator Merge Helpers", () => {
         proxyPort: 23333,
       });
 
-      assert.strictEqual(Object.hasOwn(result, "model_context_window"), false);
+      assert.strictEqual(result.model_context_window, 936000);
       assert.strictEqual(result.web_search, "disabled");
       const profiles = result.profiles as Record<
         string,

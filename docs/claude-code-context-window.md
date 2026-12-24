@@ -45,17 +45,16 @@ This intentionally targets the current 1M tier. Future larger tiers should get a
 separate rule instead of widening this band.
 
 The configurator no longer writes `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or
-`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. When updating the selected settings file, it
-removes any `CLAUDE_CODE_AUTO_COMPACT_WINDOW` entry regardless of who added it,
-and clears `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` only when set to the legacy `"85"`
-default (preserving other custom percentages). Cleanup applies only to the scope
-you select (`~/.claude/settings.json` or `.claude/settings.json`); overrides in
-the other scope remain until updated or removed.
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. Existing values already present in
+`~/.claude/settings.json` or `.claude/settings.json` are left untouched so
+custom user overrides are never deleted. If an earlier version of Agent Maestro
+wrote them and you want Claude Code's built-in compaction defaults, remove those
+keys from your settings file manually.
 
 Fallback token estimates and `/v1/messages/count_tokens` responses report VS Code's
 raw token count unscaled. If you need earlier compaction for a specific setup,
-use `/autocompact` or set overrides in a place setup does not rewrite (such as
-`.claude/settings.local.json` or your shell environment).
+use `/autocompact` or set those environment variables in your Claude settings or
+shell environment.
 
 ## Proxy Behavior
 

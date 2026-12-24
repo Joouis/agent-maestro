@@ -29,7 +29,6 @@ import { updateEnvFile } from "../utils/updateEnvFile";
 import { createCommandHandler } from "./commandHandler";
 
 const LOOPBACK_HOST = "127.0.0.1";
-const LEGACY_CLAUDE_AUTOCOMPACT_PCT_DEFAULT = "85";
 
 export function buildClaudeCodeSettings(options: {
   current: Record<string, unknown>;
@@ -50,18 +49,8 @@ export function buildClaudeCodeSettings(options: {
       : undefined;
   const authToken = currentToken ? currentToken : "Powered by Agent Maestro";
 
-  // Remove legacy configurator overrides when rewriting settings. Preserve
-  // user-customized CLAUDE_AUTOCOMPACT_PCT_OVERRIDE values other than the
-  // old "85" default that earlier versions wrote when unset.
   delete existingEnv.ANTHROPIC_SMALL_FAST_MODEL;
   delete existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL;
-  delete existingEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-  if (
-    existingEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ===
-    LEGACY_CLAUDE_AUTOCOMPACT_PCT_DEFAULT
-  ) {
-    delete existingEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
-  }
 
   return {
     ...current,
@@ -97,9 +86,6 @@ export function buildCodexConfig(options: {
   proxyPort: number;
 }): Record<string, unknown> {
   const { existingConfig, modelId, proxyPort } = options;
-  const restConfig = { ...existingConfig };
-  // Clear top-level model_context_window so Codex uses its built-in defaults.
-  delete restConfig.model_context_window;
 
   const existingFeatures = asRecord(existingConfig.features);
   const existingProviders = asRecord(existingConfig.model_providers);
@@ -108,7 +94,7 @@ export function buildCodexConfig(options: {
   );
 
   return {
-    ...restConfig,
+    ...existingConfig,
     model: modelId,
     model_provider: "agent-maestro",
     web_search: existingConfig.web_search === "disabled" ? "disabled" : "live",
