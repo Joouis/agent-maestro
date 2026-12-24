@@ -104,9 +104,11 @@ These paths have different contracts: Gemini has no hosted-search integration he
 
 ## Models and Context Windows
 
-- **Claude Code:** Setup writes the selected model's compaction window and defaults the compaction threshold to 85% unless you already set one. For the supported 1M tier, it adds the client-side `[1m]` marker.
-- **Codex:** Setup writes `model_context_window` from the selected model's advertised `maxInputTokens`.
-- **Grok Build:** Setup writes `context_window` from the selected model's advertised `maxInputTokens`. Grok Build keeps its own client web search; the command does not point that tool at the proxy.
+Client configurators no longer write context-window or auto-compaction overrides, so new setups use each client's built-in defaults. Existing values in your client config files are left untouched when rerunning setup; if an earlier Agent Maestro version wrote them and you want the client's defaults, remove them manually:
+
+- **Claude Code:** For the supported 1M tier, setup still adds the client-side `[1m]` marker to `ANTHROPIC_MODEL`. Existing `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` entries in `~/.claude/settings.json` or `.claude/settings.json` are preserved.
+- **Codex:** Existing `model_context_window` values in `~/.codex/config.toml` are preserved.
+- **Grok Build:** Existing `context_window` values under `[model."agent-maestro"]` are preserved. Grok Build keeps its own client web search; the command does not point that tool at the proxy.
 
 AM prefers Copilot-provided usage metadata when available and estimates token counts otherwise. A local estimate can differ from provider usage; see [context-window handling](claude-code-context-window.md) for the exact configuration and limits.
 
