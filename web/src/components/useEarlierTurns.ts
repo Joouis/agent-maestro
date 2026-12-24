@@ -7,8 +7,8 @@ import {
   useState,
 } from "react";
 
-import { fetchEarlierTurns } from "../api";
-import type { UnifiedEvent } from "../types";
+import { ApiError, fetchEarlierTurns } from "../api";
+import type { TurnOutcome, UnifiedEvent } from "../types";
 
 type PageState = "ready" | "loading" | "error" | "end";
 
@@ -22,6 +22,9 @@ export function useEarlierTurns(
   beforeSeq: number | undefined,
   setEvents: Dispatch<SetStateAction<UnifiedEvent[]>>,
   onError?: (sessionId: string, error: unknown) => void,
+  generation?: string,
+  onPage?: (facts: TurnOutcome[], first: number) => void,
+  onReset?: () => void,
 ): EarlierTurns | undefined {
   const pending = useRef<AbortController | null>(null);
   const [state, setState] = useState<PageState>("ready");
@@ -32,7 +35,7 @@ export function useEarlierTurns(
       pending.current?.abort();
       pending.current = null;
     };
-  }, [sessionId, beforeSeq]);
+  }, [sessionId, beforeSeq, generation]);
 
   const load = useCallback(async () => {
     if (!sessionId || !beforeSeq || beforeSeq <= 1 || pending.current) return;
@@ -44,27 +47,49 @@ export function useEarlierTurns(
         sessionId,
         beforeSeq,
         request.signal,
+        generation,
       );
       if (request.signal.aborted) return;
-      const older = page.filter((e) => e.seq < beforeSeq);
+      if (
+        Array.isArray(page)
+          ? !!generation
+          : !generation || page.generation !== generation
+      ) {
+        onReset?.();
+        return;
+      }
+      const older = (Array.isArray(page) ? page : page.events).filter(
+        (e) => e.seq < beforeSeq,
+      );
       if (!older.length) {
         setState("end");
         return;
       }
       // Live appends can land during the fetch. Only prepend to the matching
       // head, and leave the SSE high-water mark untouched.
+      onPage?.(Array.isArray(page) ? [] : page.outcomes, older[0].seq);
       setEvents((current) =>
-        current[0]?.seq === beforeSeq ? [...older, ...current] : current,
+        !request.signal.aborted && current[0]?.seq === beforeSeq
+          ? [...older, ...current]
+          : current,
       );
     } catch (error) {
       if (!request.signal.aborted) {
+        if (
+          error instanceof ApiError &&
+          (error.code === "transcript_reset" ||
+            (generation && error.status === 409))
+        ) {
+          onReset?.();
+          return;
+        }
         setState("error");
         onError?.(sessionId, error);
       }
     } finally {
       if (pending.current === request) pending.current = null;
     }
-  }, [sessionId, beforeSeq, setEvents, onError]);
+  }, [sessionId, beforeSeq, setEvents, onError, generation, onPage, onReset]);
 
   // All four normalizers number the first event 1. Older peers that ignore
   // turnLimit return the full transcript, so no paging control is needed.

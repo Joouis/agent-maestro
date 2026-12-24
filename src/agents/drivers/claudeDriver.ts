@@ -11,6 +11,11 @@ import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
+  TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+} from "../turnJournal";
+import {
   type AgentCapabilities,
   AgentControlError,
   type AgentInfo,
@@ -401,17 +406,19 @@ interface ActiveTailState {
   nativeId: string;
   tailer: JsonlTailer;
   normalizer: ClaudeTranscriptNormalizer;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   session: UnifiedSession;
   lastTurnSignal?: "running" | "idle";
   lastMtimeMs: number;
   lastSize: number;
-  reading: Promise<void> | null;
+  reading: Promise<boolean> | null;
   pendingRead: boolean;
   pendingEmit: boolean;
 }
 
 interface ClaudeRuntimeState {
+  journal?: TurnJournal;
   nativeId: string;
   client: ClaudeStreamClient;
   connSeq: number;
@@ -1336,6 +1343,9 @@ export class ClaudeTranscriptNormalizer {
           ...(this.currentTurnId ? { turnId: this.currentTurnId } : {}),
           type: "turn_status",
           status: "idle",
+          ...(this.currentTurnId
+            ? { completion: { outcome: "interrupted" as const } }
+            : {}),
         },
       ];
     }
@@ -2734,6 +2744,27 @@ export class ClaudeDriver implements AgentDriver {
     );
   }
 
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.runtimes.get(nativeId)?.journal
+    );
+  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
+
+  private attachJournal(nativeId: string): TurnJournal {
+    return TurnJournal.attach(this.runtimes.get(nativeId), () =>
+      this.newJournal(nativeId),
+    );
+  }
+
+  private readonly beginTurn = createTurnStarter(
+    this.activeTails,
+    (nativeId) => this.getTurnJournal(nativeId),
+    this.newJournal,
+  );
+
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
     const existed = this.activeTails.has(nativeId);
     const active = await this.ensureActiveTail(nativeId);
@@ -3631,7 +3662,17 @@ export class ClaudeDriver implements AgentDriver {
         onControlCancel: (controlReqId) =>
           this.handleControlCancel(c, connSeq, nativeId, controlReqId),
         onResult: (res) => this.handleResult(c, nativeId, res),
-        onStreamActivity: () => this.triggerImmediateTailPoll(nativeId),
+        onStreamActivity: (type, message) => {
+          const runtime = this.runtimes.get(nativeId);
+          if (
+            type === "assistant" &&
+            !message.parent_tool_use_id &&
+            runtime?.client === c
+          ) {
+            runtime.journal?.message(asString(message.uuid));
+          }
+          void this.triggerImmediateTailPoll(nativeId);
+        },
         onSessionIdMismatch: (reportedId) => {
           const msg = `Claude Code reported mismatched session ID "${reportedId}" (expected "${nativeId}")`;
           this.crashedSessions.set(nativeId, msg);
@@ -3781,6 +3822,7 @@ export class ClaudeDriver implements AgentDriver {
       this.createdSessions.set(nativeId, initialSession);
 
       try {
+        runtime.journal = this.beginTurn(nativeId, text, true);
         client.sendUserMessage(text);
       } catch (error) {
         this.runtimes.delete(nativeId);
@@ -3937,6 +3979,9 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
 
+      const refreshed = await this.triggerImmediateTailPoll(nativeId).catch(
+        () => false,
+      );
       // Re-check for external writers even when reusing a live idle managed child:
       // if a user opened `claude --resume <id>` during the 60s idle window, tear
       // down AM's idle child and reject with 409 session_busy instead of writing
@@ -3972,8 +4017,7 @@ export class ClaudeDriver implements AgentDriver {
 
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
-      void this.ensureActiveTail(nativeId);
-
+      runtime.journal = this.beginTurn(nativeId, text, refreshed);
       runtime.interruptRequested = false;
       runtime.status = "running";
       try {
@@ -5811,7 +5855,17 @@ export class ClaudeDriver implements AgentDriver {
         onControlCancel: (controlReqId) =>
           this.handleControlCancel(c, connSeq, nativeId, controlReqId),
         onResult: (res) => this.handleResult(c, nativeId, res),
-        onStreamActivity: () => this.triggerImmediateTailPoll(nativeId),
+        onStreamActivity: (type, message) => {
+          const runtime = this.runtimes.get(nativeId);
+          if (
+            type === "assistant" &&
+            !message.parent_tool_use_id &&
+            runtime?.client === c
+          ) {
+            runtime.journal?.message(asString(message.uuid));
+          }
+          void this.triggerImmediateTailPoll(nativeId);
+        },
         onClose: (reason) => this.handleClientClosed(c, reason),
       });
       this.connectingClients.add(c);
@@ -6147,10 +6201,46 @@ export class ClaudeDriver implements AgentDriver {
       return;
     }
 
-    const wasInterrupted = runtime.interruptRequested;
+    const pendingStop =
+      runtime.interruptRequested &&
+      !result.terminalReason &&
+      !result.stopReason &&
+      (!result.subtype || result.subtype === "error_during_execution");
+    const stopped = [
+      result.terminalReason,
+      result.stopReason,
+      pendingStop && result.isError
+        ? result.result?.trim().toLowerCase()
+        : undefined,
+    ].some(
+      (reason) =>
+        reason === "aborted_tools" ||
+        reason === "aborted_streaming" ||
+        reason === "cancelled" ||
+        reason === "canceled" ||
+        reason === "interrupted",
+    );
+    // A bare error following Stop can precede the transcript's interruption
+    // marker. Preserve an explicit failure even when Stop raced the result.
+    const failed =
+      result.isError && !stopped && !(pendingStop && !result.result?.trim());
+    if (stopped) {
+      runtime.journal?.finish("interrupted");
+    } else if (failed) {
+      runtime.journal?.finish(
+        "failed",
+        result.result?.trim() || "Claude Code turn failed",
+      );
+    } else if (
+      !runtime.interruptRequested &&
+      result.terminalReason === "completed" &&
+      result.stopReason === "end_turn"
+    ) {
+      runtime.journal?.finish("completed");
+    }
     runtime.interruptRequested = false;
-    runtime.status = result.isError && !wasInterrupted ? "error" : "idle";
-    if (result.isError && !wasInterrupted) {
+    runtime.status = failed ? "error" : "idle";
+    if (failed) {
       const failureReason = result.result?.trim() || "Claude Code turn failed";
       this.crashedSessions.set(nativeId, failureReason);
       if (
@@ -6238,6 +6328,8 @@ export class ClaudeDriver implements AgentDriver {
             `Claude Code process closed during active turn for session ${nativeId}: ${detail}`,
           );
           this.crashedSessions.set(nativeId, detail);
+          runtime.journal?.finish("failed", detail);
+          void this.triggerImmediateTailPoll(nativeId);
         } else {
           logger.debug(
             `Claude stream-json client closed for session ${nativeId} (${reason ?? "normal"})`,
@@ -6353,7 +6445,7 @@ export class ClaudeDriver implements AgentDriver {
     runtime.idleTimer.unref();
   }
 
-  private async triggerImmediateTailPoll(nativeId: string): Promise<void> {
+  private async triggerImmediateTailPoll(nativeId: string): Promise<boolean> {
     const active = this.activeTails.get(nativeId);
     if (active) {
       return this.pollActiveTail(active, true);
@@ -6370,7 +6462,14 @@ export class ClaudeDriver implements AgentDriver {
       if (attached && this.watching) {
         this.ensureDirWatched(path.dirname(attached.filePath));
       }
+      return (
+        !!attached &&
+        attached.lastMtimeMs > 0 &&
+        attached.tailer.offset === attached.lastSize &&
+        this.activeTails.get(nativeId) === attached
+      );
     }
+    return false;
   }
 
   private async listProjectDirs(): Promise<
@@ -6713,6 +6812,7 @@ export class ClaudeDriver implements AgentDriver {
         nativeId,
         tailer,
         normalizer,
+        journal: this.attachJournal(nativeId),
         events: [],
         session: normalizer.buildSession(0, this.now()),
         lastMtimeMs: 0,
@@ -6910,16 +7010,16 @@ export class ClaudeDriver implements AgentDriver {
   private async pollActiveTail(
     state: ActiveTailState,
     emitEvents: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (state.reading) {
       state.pendingRead = true;
       state.pendingEmit = state.pendingEmit || emitEvents;
-      await state.reading;
-      return;
+      return state.reading;
     }
 
     let shouldEmit = emitEvents;
     const run = async () => {
+      let verified = false;
       do {
         state.pendingRead = false;
         shouldEmit = shouldEmit || state.pendingEmit;
@@ -6928,8 +7028,10 @@ export class ClaudeDriver implements AgentDriver {
         if (!(await this.isRegularFileWithinProjectsRoot(state.filePath))) {
           state.pendingRead = false;
           state.pendingEmit = false;
-          this.activeTails.delete(state.nativeId);
-          return;
+          if (this.activeTails.get(state.nativeId) === state) {
+            this.activeTails.delete(state.nativeId);
+          }
+          return false;
         }
 
         let result;
@@ -6942,7 +7044,11 @@ export class ClaudeDriver implements AgentDriver {
           );
           state.pendingRead = false;
           state.pendingEmit = false;
-          return;
+          return false;
+        }
+
+        if (this.activeTails.get(state.nativeId) !== state) {
+          return false;
         }
 
         // If an emitting poll arrived while `readNewLines()` was in flight,
@@ -6957,6 +7063,7 @@ export class ClaudeDriver implements AgentDriver {
             nowIso,
           );
           state.events = [];
+          state.journal = this.attachJournal(state.nativeId);
           // Always broadcast `reset` when truncation occurs on an active tail so
           // SSE clients holding an older `afterSeq` cursor resync cleanly.
           if (emitBatch || this.viewedNativeIds.has(state.nativeId)) {
@@ -6978,6 +7085,7 @@ export class ClaudeDriver implements AgentDriver {
         const nextSession = state.normalizer.buildSession(mtimeMs, this.now());
         state.lastMtimeMs = mtimeMs;
         state.lastSize = result.size;
+        verified = result.mtimeMs > 0 && state.tailer.offset === result.size;
         state.lastTurnSignal = state.normalizer.turnSignal;
         state.session = nextSession;
 
@@ -7014,6 +7122,11 @@ export class ClaudeDriver implements AgentDriver {
             this.onEventCb?.(state.nativeId, { kind: "event", event: ev });
           }
         }
+        state.journal.reconcile(
+          this.id,
+          state.events,
+          state.tailer.hasPartialLine,
+        );
         if (
           newEvents.length > 0 ||
           result.truncated ||
@@ -7063,12 +7176,13 @@ export class ClaudeDriver implements AgentDriver {
         }
         shouldEmit = false;
       } while (state.pendingRead);
+      return verified && this.activeTails.get(state.nativeId) === state;
     };
 
     state.reading = run().finally(() => {
       state.reading = null;
     });
-    await state.reading;
+    return state.reading;
   }
 
   private async refreshProjectDirWatchers(): Promise<void> {

@@ -24,6 +24,7 @@ import type {
   SendMessageMode,
   SendMessageResult,
   SessionConfigOptions,
+  TurnOutcome,
   UnifiedEvent,
   UnifiedSession,
   UpdateEndpointInput,
@@ -336,10 +337,18 @@ export function fetchEarlierTurns(
   sessionId: string,
   beforeSeq: number,
   signal: AbortSignal,
-): Promise<UnifiedEvent[]> {
+  generation?: string,
+) {
   const encodedId = encodeURIComponent(sessionId);
-  return requestJson<UnifiedEvent[]>(
-    `/api/v1/sessions/${encodedId}/events?turnLimit=${EARLIER_TURNS}&beforeSeq=${beforeSeq}`,
+  const extra = generation
+    ? "&includeOutcomes=1&generation=" + encodeURIComponent(generation)
+    : "";
+  return requestJson<
+    | UnifiedEvent[]
+    | { generation: string; events: UnifiedEvent[]; outcomes: TurnOutcome[] }
+  >(
+    `/api/v1/sessions/${encodedId}/events?turnLimit=${EARLIER_TURNS}&beforeSeq=${beforeSeq}` +
+      extra,
     { signal },
   );
 }
@@ -353,18 +362,21 @@ export function getSessionEventsStreamUrl(
   afterSeq: number,
   includeSeq?: number,
   anchorKey?: string,
+  outcomeFrom?: number,
 ): string {
   const encodedId = encodeURIComponent(sessionId);
   const params = new URLSearchParams({
     stream: "1",
     afterSeq: String(afterSeq),
   });
+  if (afterSeq && outcomeFrom) params.set("outcomeFrom", String(outcomeFrom));
   if (!afterSeq) {
     params.set("turnLimit", String(INITIAL_TURNS));
     if (includeSeq) {
       params.set("includeSeq", String(includeSeq));
-      if (anchorKey && anchorKey.length <= 512)
-        params.set("anchorKey", anchorKey);
+      // A group header is local to the UI. Replay from its first tool call.
+      const key = anchorKey?.replace(/^tools:/, "tool:");
+      if (key && key.length <= 512) params.set("anchorKey", key);
     }
   }
   return `/api/v1/sessions/${encodedId}/events?${params}`;

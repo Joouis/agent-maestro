@@ -346,6 +346,25 @@ export type ToolKind =
 
 export type AssistantMessagePhase = "commentary" | "final";
 
+export interface TurnCompletion {
+  outcome: "completed" | "failed" | "interrupted";
+  durationMs?: number;
+}
+
+export interface TurnAnchor {
+  id: string;
+  seq: number;
+}
+
+export interface TurnOutcome {
+  generation: string;
+  opener: TurnAnchor;
+  content?: TurnAnchor;
+  phase: "reconciling" | "confirmed";
+  completion: TurnCompletion;
+  reason?: string;
+}
+
 export type UnifiedEvent =
   | {
       seq: number;
@@ -393,6 +412,7 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "tool_result";
+      backgrounded?: boolean;
       callId: string;
       output: string;
       questionAnswers?: Record<string, string>;
@@ -408,6 +428,8 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "turn_status";
+      sessionEnded?: boolean;
+      completion?: TurnCompletion;
       status: SessionStatus;
       error?: string;
     };
@@ -421,6 +443,7 @@ export interface SessionDelta {
 }
 
 export type SessionStreamEvent =
+  | { kind: "turn_outcome"; outcome: TurnOutcome }
   | { kind: "event"; event: UnifiedEvent }
   | { kind: "reset" }
   | { kind: "interaction_request"; interaction: PendingInteraction }

@@ -810,6 +810,231 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     }
   });
 
+  async function managedSession() {
+    const id = "ffffffff-ffff-4fff-8fff-fffffffffff1";
+    const file = await writeClaudeSession(tmpDir, id, { cwd: workspaceDir });
+    const transport = new ScriptedClaudeTransport({ pid: 6300 });
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createStreamClient: (opts) =>
+        new ClaudeStreamClient({ ...opts, transport }),
+    });
+    return { id, file, driver, transport };
+  }
+
+  test("rebuilds a managed Claude transcript under a new generation after disconnect", async () => {
+    const { id, file, driver } = await managedSession();
+    try {
+      const cursor = (await driver.getEvents(id)).at(-1)!.seq;
+      await driver.sendMessage(id, { text: "work" });
+      const previous = driver.getTurnJournal(id)!;
+      assert.equal(driver["runtimes"].get(id)?.journal, previous);
+      driver.stopWatching();
+      const replacement = Array.from({ length: cursor + 2 }, (_, i) => ({
+        type: "user",
+        uuid: "new-" + i,
+        sessionId: id,
+        message: { role: "user", content: "New prompt " + i },
+      }));
+      await fs.writeFile(
+        file + ".new",
+        replacement.map((x) => JSON.stringify(x)).join("\n") + "\n",
+      );
+      await fs.rename(file + ".new", file);
+      const resumed = await driver.getEvents(id, cursor);
+      assert.equal(resumed.length, 2);
+      const current = driver.getTurnJournal(id)!;
+      assert.notEqual(current.generation, previous.generation);
+      assert.equal(driver["runtimes"].get(id)?.journal, current);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("Claude leaves a cancellation unassigned after an unread identical prompt", async () => {
+    const { id, file, driver, transport } = await managedSession();
+    const write = (uuid: string) =>
+      fs.appendFile(
+        file,
+        JSON.stringify({
+          type: "user",
+          uuid,
+          sessionId: id,
+          message: { role: "user", content: "same" },
+        }) + "\n",
+      );
+    try {
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      await write("A");
+      reader.readNewLines = async () => {
+        throw new Error("EACCES");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.equal(driver["runtimes"].get(id)?.journal, undefined);
+      transport.emitResult();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      reader.readNewLines = read;
+      const beforeC = await driver.getEvents(id);
+      assert.ok(beforeC.some((e) => e.type === "user_message" && e.id === "A"));
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.ok(driver["runtimes"].get(id)?.journal);
+      await write("B");
+      await driver.interruptTurn(id);
+      transport.emit({
+        type: "result",
+        is_error: true,
+        subtype: "error_during_execution",
+        terminal_reason: "aborted_streaming",
+        result: "Cancelled",
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await driver.getEvents(id);
+      const before = driver.getTurnJournal(id)?.snapshot();
+      await write("C");
+      await driver.getEvents(id);
+      assert.deepStrictEqual(
+        [before, driver.getTurnJournal(id)?.snapshot()],
+        [[], []],
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+  test("an untracked retry cannot inherit a missing Claude prompt's outcome", async () => {
+    const { id, file, driver, transport } = await managedSession();
+    try {
+      await driver.sendMessage(id, { text: "same" });
+      assert.ok(driver["runtimes"].get(id)?.journal);
+      transport.emitResult({ is_error: true, result: "old failure" });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      reader.readNewLines = async () => {
+        throw new Error("EACCES");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.equal(driver["runtimes"].get(id)?.journal, undefined);
+      await fs.appendFile(
+        file,
+        JSON.stringify({
+          type: "user",
+          uuid: "retry",
+          sessionId: id,
+          message: { role: "user", content: "same" },
+        }) + "\n",
+      );
+      reader.readNewLines = read;
+      await driver.getEvents(id);
+      assert.deepEqual(driver.getTurnJournal(id)!.snapshot(), []);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("an unread Claude prompt cannot inherit a later failure when refresh silently fails", async () => {
+    const { id, file, driver, transport } = await managedSession();
+    try {
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      await fs.appendFile(
+        file,
+        JSON.stringify({
+          type: "user",
+          uuid: "old",
+          sessionId: id,
+          message: { role: "user", content: "same" },
+        }) + "\n",
+      );
+      reader.readNewLines = async () => {
+        throw new Error("EACCES");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      transport.emitResult({ is_error: true, result: "failed" });
+      reader.readNewLines = read;
+      await driver.getEvents(id);
+      assert.deepEqual(driver.getTurnJournal(id)?.snapshot(), []);
+      assert.equal(driver["runtimes"].get(id)?.journal, undefined);
+      await driver.sendMessage(id, { text: "recovered" });
+      assert.ok(driver["runtimes"].get(id)?.journal);
+      transport.emitResult();
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("distinguishes Claude streaming cancellation from a concurrent model failure after Stop", async () => {
+    const id = "ffffffff-ffff-4fff-8fff-fffffffffff1";
+    const file = await writeClaudeSession(tmpDir, id, { cwd: workspaceDir });
+    const transport = new ScriptedClaudeTransport({ pid: 6300 });
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createStreamClient: (opts) =>
+        new ClaudeStreamClient({ ...opts, transport }),
+    });
+    driver.startWatching(
+      () => {},
+      () => {},
+    );
+    try {
+      await driver.getEvents(id);
+      for (const [prompt, reason, outcome] of [
+        ["stream", "aborted_streaming", "interrupted"],
+        ["cancel", undefined, "interrupted"],
+        ["failure", "error", "failed"],
+      ] as const) {
+        await driver.sendMessage(id, { text: prompt });
+        await fs.appendFile(
+          file,
+          JSON.stringify({
+            type: "user",
+            uuid: prompt,
+            sessionId: id,
+            message: { role: "user", content: prompt },
+          }) + "\n",
+        );
+        await driver.interruptTurn(id);
+        transport.emit({
+          type: "result",
+          is_error: true,
+          subtype: "error_during_execution",
+          terminal_reason: reason,
+          result: reason === "error" ? "Model unavailable" : "Cancelled",
+        });
+        await driver.getEvents(id);
+        const fact = driver
+          .getTurnJournal(id)
+          ?.snapshot()
+          .find((item) => item.opener.id === prompt);
+        assert.equal(fact?.completion.outcome, outcome);
+        if (outcome === "failed") {
+          assert.equal(fact?.reason, "Model unavailable");
+        }
+      }
+    } finally {
+      driver.dispose();
+    }
+  });
+
   test("unified interruptTurn works during running and waiting_question, maps error_during_execution to idle, and throws turn_not_running when idle", async () => {
     const sessId = "ffffffff-ffff-4fff-8fff-fffffffffff1";
     await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });

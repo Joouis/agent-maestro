@@ -61,14 +61,14 @@ export function TurnNavigator({
         title="Turns"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="inline-flex h-9 min-w-9 items-center justify-center gap-1 rounded-lg text-xs text-slate-600 hover:bg-indigo-50 hover:text-indigo-700 md:px-2 dark:text-slate-300 dark:hover:bg-slate-800"
+        className="podium-session-action"
         onClick={() => {
           const seq = current();
           select(prompts.find((p) => p.seq === seq) ?? prompts.at(-1));
           setOpen(true);
         }}
       >
-        <List className="size-4" />
+        <List className="size-4" strokeWidth={1.75} />
         <span className="hidden md:inline">Turns</span>
       </button>
       {open && (

@@ -87,6 +87,7 @@ import {
   SessionPreviewSchema,
   SessionProjectsSchema,
   TestEndpointRequestSchema,
+  TranscriptPageSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
   UpdateEndpointRequestSchema,
@@ -932,6 +933,9 @@ const getSessionEventsRoute = createRoute({
     }),
     query: z.object({
       afterSeq: z.coerce.number().int().min(0).optional(),
+      outcomeFrom: z.coerce.number().int().positive().optional(),
+      includeOutcomes: z.literal("1").optional(),
+      generation: z.string().min(1).max(128).optional(),
       stream: z.string().optional(),
       turnLimit: z.coerce.number().int().min(1).max(50).optional().openapi({
         description:
@@ -955,7 +959,7 @@ const getSessionEventsRoute = createRoute({
     200: {
       content: {
         "application/json": {
-          schema: z.array(UnifiedEventSchema),
+          schema: z.union([z.array(UnifiedEventSchema), TranscriptPageSchema]),
         },
         "text/event-stream": {
           schema: z.string(),
@@ -3241,6 +3245,9 @@ export function registerPodiumRoutes(
     const { id } = c.req.valid("param");
     const {
       afterSeq: queryAfterSeq,
+      includeOutcomes,
+      generation,
+      outcomeFrom,
       stream: streamParam,
       turnLimit,
       beforeSeq,
@@ -3256,6 +3263,8 @@ export function registerPodiumRoutes(
     const lastEventIdSeq = parseNonNegativeInt(c.req.header("last-event-id"));
     const afterSeq = Math.max(queryAfterSeq ?? 0, lastEventIdSeq);
     if (
+      (includeOutcomes &&
+        (wantsSse || !generation || !turnLimit || afterSeq > 0)) ||
       (anchorKey !== undefined && includeSeq === undefined) ||
       (beforeSeq !== undefined &&
         (wantsSse || afterSeq > 0 || includeSeq !== undefined)) ||
@@ -3269,7 +3278,13 @@ export function registerPodiumRoutes(
     }
     const page =
       turnLimit !== undefined && afterSeq === 0
-        ? { turnLimit, beforeSeq, includeSeq, anchorKey }
+        ? {
+            turnLimit,
+            beforeSeq,
+            includeSeq,
+            anchorKey,
+            ...(includeOutcomes ? { generation } : {}),
+          }
         : undefined;
     const resetPage = turnLimit ? { turnLimit } : undefined;
 
@@ -3533,6 +3548,7 @@ export function registerPodiumRoutes(
             prepared,
             remoteSessionId: target.remoteSessionId,
             afterSeq,
+            outcomeFrom,
             page: page ?? resetPage,
             signal: streamAbort.signal,
             onOpen: (controls) => {
@@ -3560,11 +3576,39 @@ export function registerPodiumRoutes(
     const localId = target.localSessionId;
 
     if (!wantsSse) {
+      const before = hub.getTurnJournal?.(localId);
       const events = await hub.getEvents(localId, afterSeq);
       if (events === undefined) {
         return c.json({ message: "Session not found" }, 404);
       }
-      return c.json(transcriptWindow(events, page), 200);
+      const rows = transcriptWindow(events, page);
+      if (includeOutcomes) {
+        const journal = hub.getTurnJournal?.(localId);
+        if (
+          journal &&
+          journal === before &&
+          generation === journal.generation
+        ) {
+          const openers = new Set(
+            rows.filter((e) => e.type === "user_message").map((e) => e.seq),
+          );
+          return c.json(
+            {
+              generation: journal.generation,
+              events: rows,
+              outcomes: journal
+                .snapshot(rows[0]?.seq, rows.at(-1)?.seq)
+                .filter((o) => openers.has(o.opener.seq)),
+            },
+            200,
+          );
+        }
+        return c.json(
+          { message: "Transcript changed", code: "transcript_reset" },
+          409,
+        );
+      }
+      return c.json(rows, 200);
     }
 
     const session = await hub.getSession(localId);
@@ -3843,6 +3887,10 @@ export function registerPodiumRoutes(
           enqueue(formatSseFrame("interaction_resolved", item.resolution));
           return;
         }
+        if (item.kind === "turn_outcome") {
+          enqueue(formatSseFrame("turn_outcome", item.outcome));
+          return;
+        }
         if (item.event.seq <= highestSentSeq) {
           return;
         }
@@ -4054,9 +4102,29 @@ export function registerPodiumRoutes(
           }
         };
         // Only a reset starts a new window on resume. Normal catch-up is unbounded.
-        await replayEvents(
-          transcriptWindow(initialEvents, replaceSnapshot ? resetPage : page),
+        const windowEvents = transcriptWindow(
+          initialEvents,
+          replaceSnapshot ? resetPage : page,
         );
+        const journal = hub.getTurnJournal?.(localId);
+        const replayedOutcomes = new Set<string>();
+        await replayEvents(windowEvents);
+        if (journal && !sawReset) {
+          const first =
+            replaceSnapshot || !afterSeq ? windowEvents[0]?.seq : outcomeFrom;
+          for (const outcome of journal.snapshot(first, snapshotHeadSeq)) {
+            replayedOutcomes.add(JSON.stringify(outcome));
+            if (
+              closed ||
+              sawReset ||
+              !(await writeChunkWithBackpressure(
+                formatSseFrame("turn_outcome", outcome),
+              ))
+            ) {
+              break;
+            }
+          }
+        }
 
         // Replay any currently pending interactions without advancing `highestSentSeq`.
         const initialPending = hub.getPendingInteractions(localId);
@@ -4080,6 +4148,9 @@ export function registerPodiumRoutes(
             formatSseFrame("replay_complete", {
               sessionId: localId,
               headSeq: highestSentSeq,
+              ...(journal
+                ? { generation: journal.generation, outcomePages: true }
+                : {}),
             }),
           );
         }
@@ -4154,6 +4225,17 @@ export function registerPodiumRoutes(
               if (
                 !(await writeChunkWithBackpressure(
                   formatSseFrame("interaction_request", buffered.interaction),
+                ))
+              ) {
+                break;
+              }
+            } else if (buffered.kind === "turn_outcome") {
+              if (replayedOutcomes.has(JSON.stringify(buffered.outcome))) {
+                continue;
+              }
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("turn_outcome", buffered.outcome),
                 ))
               ) {
                 break;

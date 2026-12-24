@@ -88,7 +88,9 @@ import {
 import { useSessionPins } from "./components/useSessionPins";
 import { useSessionStartup } from "./components/useSessionStartup";
 import type { ReadingPosition } from "./components/useTranscriptScroll";
+import type { ActivityMemory } from "./components/useTurnActivity";
 import { useTheme } from "./theme";
+import { type OutcomeHistory, mergeOutcomes } from "./turnOutcomes";
 import {
   type AgentId,
   type AgentInfo,
@@ -115,6 +117,7 @@ import {
   type SessionConfig,
   type SessionConfigOptions,
   type SessionDelta,
+  type TurnOutcome,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateEndpointInput,
@@ -287,6 +290,7 @@ export function App() {
       endpointScope.current++;
       pendingForkRef.current = null;
       readingPositions.current.clear();
+      activityMemory.current.clear();
       // Session IDs and sequence numbers can overlap on a replacement host.
       draftNavEpochRef.current++;
       createdSessionIdsRef.current.clear();
@@ -305,12 +309,28 @@ export function App() {
     currentPrimary.current = localNode?.nodeId;
     drafts.reconcile(localNode?.nodeId, endpoints);
   }, [localNode, endpoints, drafts, verifiedPrimary]);
+  const [history, setHistory] = useState<OutcomeHistory>({ outcomes: [] });
+  const subscription = useRef<{
+    generation?: string;
+    outcomePages?: boolean;
+    first?: number;
+    reset?: () => void;
+  }>({});
+  const pageArrived = useCallback((facts: TurnOutcome[], first: number) => {
+    const epoch = subscription.current;
+    epoch.first = first;
+    setHistory((h) =>
+      subscription.current === epoch ? mergeOutcomes(h, facts, first) : h,
+    );
+  }, []);
+  const retireStream = useCallback(() => subscription.current.reset?.(), []);
   const [events, setEvents] = useState<UnifiedEvent[]>([]);
   const [transcriptReplay, setTranscriptReplay] = useState<{
     id: string;
     complete: boolean;
   } | null>(null);
   const [replayEpoch, setReplayEpoch] = useState(0);
+  const activityMemory = useRef<ActivityMemory>(new Map());
   const readingPositions = useRef(new Map<string, ReadingPosition>());
   const [pendingInteractions, setPendingInteractions] = useState<
     PendingInteraction[]
@@ -442,6 +462,7 @@ export function App() {
           if (!status.authenticated) {
             pendingForkRef.current = null;
             readingPositions.current.clear();
+            activityMemory.current.clear();
             connectionVersion.current++;
             drafts.clear();
             verifyHosts(undefined);
@@ -483,6 +504,7 @@ export function App() {
       drafts.clear();
       pendingForkRef.current = null;
       readingPositions.current.clear();
+      activityMemory.current.clear();
       connectionVersion.current++;
       verifyHosts(undefined);
       refreshIdentity((n) => n + 1);
@@ -602,6 +624,10 @@ export function App() {
         if (getEndpointIdFromSessionId(id) === endpointId)
           readingPositions.current.delete(id);
       }
+      for (const id of activityMemory.current.keys()) {
+        if (getEndpointIdFromSessionId(id) === endpointId)
+          activityMemory.current.delete(id);
+      }
       for (const key of Object.keys(agentConfigCacheRef.current)) {
         if (key.startsWith(`${endpointId}:`)) {
           delete agentConfigCacheRef.current[key];
@@ -624,6 +650,7 @@ export function App() {
     (sessionId: string, reason?: string) => {
       drafts.dropWhere((id) => id === sessionId);
       readingPositions.current.delete(sessionId);
+      activityMemory.current.delete(sessionId);
       removedSessionReasonsRef.current.set(sessionId, {
         reason,
         removedAt: Date.now(),
@@ -1349,6 +1376,7 @@ export function App() {
       prevStreamSessionIdRef.current = null;
       if (!isAuthorized) {
         readingPositions.current.clear();
+        activityMemory.current.clear();
         setPendingTarget(undefined);
         setPendingTargets([]);
       }
@@ -1362,6 +1390,10 @@ export function App() {
     }
 
     const sessionChanged = prevStreamSessionIdRef.current !== selectedSessionId;
+    if (sessionChanged) {
+      subscription.current = {};
+      setHistory({ outcomes: [] });
+    }
     if (selectedEndpointDegraded) {
       if (sessionChanged) {
         setTranscriptReplay({ id: selectedSessionId, complete: false });
@@ -1419,6 +1451,9 @@ export function App() {
       }
       setTranscriptReplay({ id: selectedSessionId, complete: false });
       let replayComplete = false;
+      const epoch = subscription.current;
+      const staged: UnifiedEvent[] = [];
+      const facts: TurnOutcome[] = [];
       const replayedCards = new Map<string, PendingInteraction>();
       let terminalPeerError = false;
       let handledPeerError = false;
@@ -1452,12 +1487,14 @@ export function App() {
           afterSeq,
           position?.seq,
           position?.key,
+          epoch.generation ? epoch.first : undefined,
         ),
         { withCredentials: true },
       );
 
+      const stream = source;
       source.onopen = () => {
-        if (!closed) {
+        if (!closed && stream === source) {
           streamOpenEpochRef.current += 1;
           if (!isRemote) {
             dropRetryAttempt = 0;
@@ -1469,7 +1506,7 @@ export function App() {
       };
 
       source.addEventListener("peer_error", (raw: MessageEvent) => {
-        if (closed) {
+        if (closed || source !== stream) {
           return;
         }
         try {
@@ -1526,10 +1563,94 @@ export function App() {
         }
       });
 
-      source.addEventListener("replay_complete", () => {
-        if (!closed) {
-          flush();
+      const reset = () => {
+        if (closed || source !== stream) {
+          return;
+        }
+        // A reset starts a new sequence space. Subscribe again from the latest
+        // window instead of merging a full JSON snapshot with the retired stream.
+        closed = true;
+        activityMemory.current.delete(selectedSessionId);
+        subscription.current = {};
+        setHistory({ outcomes: [] });
+        window.clearTimeout(batchTimer);
+        batch = [];
+        source?.close();
+        drafts.resetPreview(selectedSessionId);
+        if (highestSeqRef.current > 0) startupProgress.current?.();
+        highestSeqRef.current = 0;
+        setTranscriptReplay({ id: selectedSessionId, complete: false });
+        setReplayEpoch((n) => n + 1);
+        setEvents([]);
+        setPendingInteractions([]);
+        setEventsLoading(true);
+        setStreamRetryNonce((n) => n + 1);
+      };
+      epoch.reset = reset;
+      source.addEventListener("reset", reset);
+      source.addEventListener("turn_outcome", (raw: MessageEvent) => {
+        if (closed || stream !== source) return;
+        try {
+          const fact = JSON.parse(raw.data) as TurnOutcome;
+          if (!replayComplete) facts.push(fact);
+          else
+            setHistory((h) =>
+              subscription.current === epoch
+                ? mergeOutcomes(h, [fact], epoch.first)
+                : h,
+            );
+        } catch {
+          /* Ignore incomplete notifications from a peer. */
+        }
+      });
+      source.addEventListener("replay_complete", (raw: MessageEvent) => {
+        if (!closed && source === stream) {
+          let marker: {
+            sessionId?: string;
+            generation?: string;
+            outcomePages?: boolean;
+          };
+          try {
+            marker = JSON.parse(raw.data) ?? {};
+          } catch {
+            return;
+          }
+          if (marker.sessionId && marker.sessionId !== selectedSessionId)
+            return;
+          const gen =
+            (typeof marker.generation === "string" &&
+              marker.generation.length <= 128 &&
+              marker.generation) ||
+            undefined;
+          if (
+            afterSeq &&
+            (gen !== epoch.generation ||
+              (gen && !epoch.first) ||
+              (epoch.outcomePages && marker.outcomePages !== true))
+          ) {
+            reset();
+            return;
+          }
+          epoch.generation = gen;
+          epoch.outcomePages = marker.outcomePages === true;
           replayComplete = true;
+          for (const item of staged) receive(item);
+          staged.length = 0;
+          setHistory((h) =>
+            subscription.current === epoch
+              ? mergeOutcomes(
+                  {
+                    generation: gen,
+                    outcomePages: !!gen && marker.outcomePages === true,
+                    outcomes:
+                      afterSeq && h.generation === gen ? h.outcomes : [],
+                  },
+                  facts,
+                  epoch.first,
+                )
+              : h,
+          );
+          flush();
           initialReplayComplete.current = true;
           // Replace even the first snapshot. Cards can resolve before subscribe.
           syncCards();
@@ -1540,17 +1661,10 @@ export function App() {
         }
       });
 
-      source.addEventListener("event", (raw: MessageEvent) => {
-        if (closed) {
-          return;
-        }
+      const receive = (ev: UnifiedEvent) => {
         try {
-          const ev = JSON.parse(raw.data) as UnifiedEvent;
-          if (ev.seq <= highestSeqRef.current) {
-            return;
-          }
+          epoch.first ??= ev.seq;
           highestSeqRef.current = ev.seq;
-          startupProgress.current?.();
           if (initialReplayComplete.current) {
             setEvents((prev) => [...prev, ev]);
           } else {
@@ -1589,7 +1703,21 @@ export function App() {
             const row = sessionsRef.current.find(
               (s) => s.id === selectedSessionId,
             );
-            if (row?.controlMode !== "discovered") return;
+            if (
+              row?.controlMode !== "discovered" ||
+              (row.agentId === "codex" &&
+                awaitingTurnPrompt.current &&
+                ev.status === "idle" &&
+                !ev.turnId &&
+                !ev.completion) ||
+              // Copilot steps can overlap and arrive after a newer session
+              // snapshot. The owner reports session activity across all steps.
+              (row.agentId === "copilot" &&
+                !ev.sessionEnded &&
+                !ev.completion &&
+                (ev.status === "running" || ev.status === "idle"))
+            )
+              return;
             streamObserver.current?.({
               ...row,
               status: ev.status,
@@ -1607,10 +1735,28 @@ export function App() {
         } catch {
           // Ignore malformed event.
         }
+      };
+      source.addEventListener("event", (raw: MessageEvent) => {
+        if (closed || source !== stream) return;
+        let ev: UnifiedEvent;
+        try {
+          ev = JSON.parse(raw.data);
+        } catch {
+          return;
+        }
+        if (
+          !Number.isSafeInteger(ev?.seq) ||
+          ev.seq <= (staged.at(-1)?.seq ?? highestSeqRef.current)
+        )
+          return;
+        // A partial first replay can have a cursor before its version is known.
+        // Count progress immediately, but only commit verified resume records.
+        startupProgress.current?.();
+        if (afterSeq && !replayComplete) staged.push(ev);
+        else receive(ev);
       });
-
       source.addEventListener("interaction_request", (raw: MessageEvent) => {
-        if (closed) {
+        if (closed || source !== stream) {
           return;
         }
         try {
@@ -1623,7 +1769,7 @@ export function App() {
       });
 
       source.addEventListener("interaction_resolved", (raw: MessageEvent) => {
-        if (closed) {
+        if (closed || source !== stream) {
           return;
         }
         try {
@@ -1635,29 +1781,13 @@ export function App() {
         }
       });
 
-      source.addEventListener("reset", () => {
-        if (closed) {
-          return;
-        }
-        // A reset starts a new sequence space. Subscribe again from the latest
-        // window instead of merging a full JSON snapshot with the retired stream.
-        closed = true;
-        window.clearTimeout(batchTimer);
-        batch = [];
-        source?.close();
-        drafts.resetPreview(selectedSessionId);
-        if (highestSeqRef.current > 0) startupProgress.current?.();
-        highestSeqRef.current = 0;
-        setTranscriptReplay({ id: selectedSessionId, complete: false });
-        setReplayEpoch((n) => n + 1);
-        setEvents([]);
-        setPendingInteractions([]);
-        setEventsLoading(true);
-        setStreamRetryNonce((n) => n + 1);
-      });
-
       source.onerror = () => {
-        if (closed || terminalPeerError || handledPeerError) {
+        if (
+          closed ||
+          source !== stream ||
+          terminalPeerError ||
+          handledPeerError
+        ) {
           return;
         }
         flush();
@@ -2635,6 +2765,7 @@ export function App() {
     verifyHosts(undefined);
     drafts.clear();
     readingPositions.current.clear();
+    activityMemory.current.clear();
     pendingForkRef.current = null;
     // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
     try {
@@ -3352,6 +3483,9 @@ export function App() {
     events[0]?.seq,
     setEvents,
     handleSessionError,
+    history.outcomePages ? history.generation : undefined,
+    pageArrived,
+    retireStream,
   );
 
   if (!authStatus) {
@@ -3537,7 +3671,10 @@ export function App() {
                 }
                 configOptionsLoading={configOptionsLoading}
                 events={currentHistory ? events : []}
+                history={currentHistory ? history : undefined}
                 readingPositions={readingPositions.current}
+                activityMemory={activityMemory.current}
+                replayEpoch={replayEpoch}
                 previewCovering={preview.covering}
                 earlierTurns={earlierTurns}
                 replayComplete={replayComplete}

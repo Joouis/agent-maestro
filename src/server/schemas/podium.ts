@@ -507,6 +507,35 @@ export const ToolKindSchema = z.enum([
 
 export const AssistantMessagePhaseSchema = z.enum(["commentary", "final"]);
 
+const TurnCompletionSchema = z.object({
+  outcome: z.enum(["completed", "failed", "interrupted"]),
+  durationMs: z.preprocess(
+    (value) =>
+      typeof value === "number" && Number.isSafeInteger(value) && value > 0
+        ? value
+        : undefined,
+    z.number().int().positive().optional(),
+  ),
+});
+const TurnAnchorSchema = z.object({
+  id: z.string().min(1),
+  seq: z.number().int().positive(),
+});
+export const TurnOutcomeSchema = z
+  .object({
+    generation: z.string().min(1).max(128),
+    opener: TurnAnchorSchema,
+    content: TurnAnchorSchema.optional(),
+    phase: z.enum(["reconciling", "confirmed"]),
+    completion: TurnCompletionSchema,
+    reason: z.string().optional(),
+  })
+  .refine(
+    (o) =>
+      o.completion.outcome !== "completed" ||
+      (o.phase === "confirmed" && !!o.content && !o.reason),
+  );
+
 export const UnifiedEventSchema = z
   .discriminatedUnion("type", [
     z.object({
@@ -555,6 +584,10 @@ export const UnifiedEventSchema = z
       ts: z.string(),
       turnId: z.string().optional(),
       type: z.literal("tool_result"),
+      backgrounded: z.preprocess(
+        (value) => (typeof value === "boolean" ? value : undefined),
+        z.boolean().optional(),
+      ),
       callId: z.string(),
       output: z.string(),
       questionAnswers: z.record(z.string(), z.string()).optional(),
@@ -572,11 +605,22 @@ export const UnifiedEventSchema = z
       ts: z.string(),
       turnId: z.string().optional(),
       type: z.literal("turn_status"),
+      sessionEnded: z.boolean().optional(),
+      completion: z.preprocess(
+        (value) => TurnCompletionSchema.safeParse(value).data,
+        TurnCompletionSchema.optional(),
+      ),
       status: SessionStatusSchema,
       error: z.string().optional(),
     }),
   ])
   .openapi("UnifiedEvent");
+
+export const TranscriptPageSchema = z.object({
+  generation: z.string().min(1).max(128),
+  events: z.array(UnifiedEventSchema),
+  outcomes: z.array(TurnOutcomeSchema),
+});
 
 export const AuthStatusResponseSchema = z
   .object({

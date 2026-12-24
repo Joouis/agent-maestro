@@ -30,6 +30,8 @@ export interface ClaudeControlRequestMessage {
 }
 
 export interface ClaudeResultMessage {
+  terminalReason?: string;
+  stopReason?: string;
   subtype?: string;
   isError: boolean;
   result?: string;
@@ -637,6 +639,12 @@ export class ClaudeStreamClient {
 
     if (type === "result") {
       const resultMsg: ClaudeResultMessage = {
+        terminalReason:
+          typeof msg.terminal_reason === "string"
+            ? msg.terminal_reason
+            : undefined,
+        stopReason:
+          typeof msg.stop_reason === "string" ? msg.stop_reason : undefined,
         subtype: typeof msg.subtype === "string" ? msg.subtype : undefined,
         isError: Boolean(msg.is_error),
         result: typeof msg.result === "string" ? msg.result : undefined,

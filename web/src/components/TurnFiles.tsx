@@ -1,3 +1,5 @@
+import { ChevronRight, Files } from "lucide-react";
+
 import type { EditLink, TurnChanges } from "./turnChanges";
 
 export function TurnFiles({
@@ -13,16 +15,29 @@ export function TurnFiles({
   return (
     <details
       data-turn-files=""
-      className="mt-3 rounded-xl border border-slate-200 bg-slate-50/70 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+      data-reading-key={"files:" + changes.opener.id}
+      data-reading-seq={changes.opener.seq}
+      className="group/files min-w-0 px-1 text-podium-detail text-slate-700 dark:text-slate-300"
     >
       <summary
         onClick={remember}
-        className="cursor-pointer rounded-xl px-3 py-3 font-medium focus-visible:outline-indigo-500"
+        className="podium-activity-label -mx-1 flex w-fit max-w-full cursor-pointer list-none items-center gap-2 tabular-nums [&::-webkit-details-marker]:hidden"
       >
-        Files changed · {files.size}
-        {partial ? " · Partial" : ""}
+        <Files
+          aria-hidden="true"
+          className="size-4 shrink-0"
+          strokeWidth={1.75}
+        />
+        <span>
+          Files changed · {files.size}
+          {partial ? " · Partial" : ""}
+        </span>
+        <ChevronRight
+          aria-hidden="true"
+          className="size-3.5 shrink-0 group-open/files:rotate-90"
+        />
       </summary>
-      <p className="px-3 pb-2 text-[11px] text-slate-500 dark:text-slate-400">
+      <p className="pb-2 text-xs text-slate-600 dark:text-slate-400">
         Recognized edits in this turn
         {partial ? ". Some details are missing or truncated." : ""}
       </p>
@@ -35,45 +50,47 @@ export function TurnFiles({
           <div
             key={path}
             data-changed-path={path}
-            className="flex flex-wrap items-center gap-x-2 border-t border-slate-200 px-3 py-1 dark:border-slate-800"
+            className="flex flex-wrap items-center gap-x-3 border-t border-slate-200 py-1 dark:border-slate-800"
           >
             <span
               dir="auto"
-              className="min-w-0 flex-1 basis-40 py-1 font-mono wrap-anywhere"
+              className="min-w-0 flex-1 basis-28 py-1 font-mono wrap-anywhere text-slate-800 dark:text-slate-200"
             >
               {oldPath ? oldPath + " → " : ""}
               {path}
             </span>
-            <span className="text-[11px] capitalize opacity-75">
-              {entries.length > 1
-                ? entries.length + " edits"
-                : first.action.replace("_", " ")}
-            </span>
-            {counts && (
-              <span className="font-mono tabular-nums">
-                <span className="text-emerald-700 dark:text-emerald-400">
-                  +{counts[0]}
-                </span>{" "}
-                <span className="text-red-700 dark:text-red-400">
-                  −{counts[1]}
-                </span>
+            <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-x-2">
+              <span className="text-xs capitalize text-slate-600 dark:text-slate-400">
+                {entries.length > 1
+                  ? entries.length + " edits"
+                  : first.action.replace("_", " ")}
               </span>
-            )}
-            {entries.map((link, i) => {
-              const mode = link.index === undefined ? "Raw" : "Diff";
-              const label = entries.length > 1 ? mode + " " + (i + 1) : mode;
-              return (
-                <button
-                  type="button"
-                  key={i}
-                  onClick={() => reveal(link)}
-                  aria-label={label + " for " + path}
-                  className="min-h-10 rounded-lg px-2 font-semibold text-indigo-700 hover:bg-indigo-100 focus-visible:outline-indigo-500 dark:text-indigo-300 dark:hover:bg-indigo-950"
-                >
-                  {label}
-                </button>
-              );
-            })}
+              {counts && (
+                <span className="font-mono tabular-nums">
+                  <span className="text-emerald-700 dark:text-emerald-400">
+                    +{counts[0]}
+                  </span>{" "}
+                  <span className="text-red-700 dark:text-red-400">
+                    −{counts[1]}
+                  </span>
+                </span>
+              )}
+              {entries.map((link, i) => {
+                const mode = link.index === undefined ? "Raw" : "Diff";
+                const label = entries.length > 1 ? mode + " " + (i + 1) : mode;
+                return (
+                  <button
+                    type="button"
+                    key={i}
+                    onClick={() => reveal(link)}
+                    aria-label={label + " for " + path}
+                    className="min-h-11 min-w-11 rounded-md px-2 font-medium text-indigo-700 hover:bg-indigo-50 pointer-fine:min-h-8 dark:text-indigo-300 dark:hover:bg-indigo-950"
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         );
       })}

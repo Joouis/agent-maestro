@@ -1474,10 +1474,13 @@ suite("CodexDriver Test Suite", () => {
           "保留这一轮",
           "retracted",
         ]);
+        const originalGeneration = driver.getTurnJournal(id)!.generation;
         driver.watchSession(id);
         await writeJsonl(file(first), changed);
         await driver["runFallbackPoll"]();
         assert.deepStrictEqual(seen, ["reset", "保留这一轮", "edited"]);
+        const revisedGeneration = driver.getTurnJournal(id)!.generation;
+        assert.notEqual(revisedGeneration, originalGeneration);
         await fs.appendFile(file(), encode([message("stale")]));
         await driver["handleWatchedFileChange"](file());
         await fs.appendFile(file(first), encode([message("follow-up")]));
@@ -1493,6 +1496,7 @@ suite("CodexDriver Test Suite", () => {
           "edited",
           "follow-up",
         ]);
+        assert.equal(driver.getTurnJournal(id)?.generation, revisedGeneration);
       } finally {
         driver.dispose();
       }

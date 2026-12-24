@@ -10,6 +10,7 @@ import {
 } from "../utils/diff";
 import type { PairedToolStep, TranscriptBlock } from "./TranscriptItem";
 import type { Prompt } from "./promptIndex";
+import { type TurnIndex, indexTurns } from "./turnPresentation";
 
 export interface EditLink {
   seq: number;
@@ -20,6 +21,7 @@ export interface EditLink {
   counts?: [number, number];
 }
 export interface TurnChanges {
+  opener: Pick<Prompt, "id" | "seq">;
   files: Map<string, EditLink[]>;
   partial: boolean;
 }
@@ -223,70 +225,20 @@ export function collectChanges(
   prompts: Prompt[],
   settled: boolean,
   cache: ChangeCache = new Map(),
+  index: TurnIndex = indexTurns(events),
 ) {
+  const numbers = new Map(prompts.map((p) => [p.seq, p.turn]));
   const footers = new Map<TranscriptBlock, TurnChanges>();
   const failed = new Set<string>();
-  const terminal = new Set<number>();
-  // A driver can flush a buffered prompt after a tool already appeared.
-  const native = new Map<string, number>();
-  const callTurns = new Map<string, string>();
-  const tagged = new Set<number>();
-  const inferred = new Map<string, number>();
-  const ambiguous = new Set<string>();
-  const seenCalls = new Set<string>();
-  let prompt = 0;
-  let started: string | undefined;
   for (const ev of events) {
-    if (ev.type === "turn_status") {
-      if (ev.status === "running") started = ev.turnId;
-      else if (!ev.turnId || ev.turnId === started) started = undefined;
-    }
-    if (ev.type === "user_message") {
-      const current = prompts[prompt++].turn;
-      const owner = ev.turnId ?? started;
-      started = undefined;
-      if (owner) {
-        native.set(owner, current);
-        tagged.add(current);
-      }
-    }
-    if (ev.type === "tool_call" && ev.turnId && !callTurns.has(ev.callId))
-      callTurns.set(ev.callId, ev.turnId);
     if (
       (ev.type === "tool_call" && ev.status === "error") ||
-      (ev.type === "tool_result" && (ev.isError || !!ev.exitCode))
+      (ev.type === "tool_result" && (ev.isError || ev.exitCode))
     )
       failed.add(ev.callId);
   }
-  const resolveOwner = (id: string | undefined, current: number) =>
-    id
-      ? (native.get(id) ?? (!tagged.has(current) ? current : undefined))
-      : current;
-  let turn = 0;
-  prompt = 0;
-  for (const ev of events) {
-    if (ev.type === "user_message") turn = prompts[prompt++].turn;
-    // Some drivers tag calls but omit the native ID on the user message.
-    if (ev.type === "tool_call" && !seenCalls.has(ev.callId)) {
-      seenCalls.add(ev.callId);
-      const id = callTurns.get(ev.callId);
-      if (id && turn && !tagged.has(turn) && !native.has(id)) {
-        if (inferred.has(id) && inferred.get(id) !== turn) ambiguous.add(id);
-        inferred.set(id, turn);
-      }
-    }
-    if (ev.type !== "turn_status" || (ev.turnId && ambiguous.has(ev.turnId)))
-      continue;
-    const owner =
-      (ev.turnId ? inferred.get(ev.turnId) : undefined) ??
-      resolveOwner(ev.turnId, turn);
-    if (!owner) continue;
-    if (ev.status === "idle" || ev.status === "error") terminal.add(owner);
-    else terminal.delete(owner);
-  }
-  const last = turn;
-  turn = 0;
-  prompt = 0;
+  let turn = 0,
+    prompt = 0;
   const incomplete = new Set<number>();
   const ends = new Map<number, TranscriptBlock>();
   const byTurn = new Map<
@@ -296,7 +248,9 @@ export function collectChanges(
   for (const block of blocks) {
     if (block.kind === "user_message") turn = prompts[prompt++].turn;
     if (!turn) continue;
-    ends.set(turn, block);
+    const blockSeq = block.kind === "work_log" ? block.steps[0].seq : block.seq;
+    const owned = index.owners.get(blockSeq);
+    ends.set(owned ? (numbers.get(owned.opener.seq) ?? turn) : turn, block);
     if (block.kind !== "work_log") continue;
     for (const step of block.steps) {
       if (
@@ -313,15 +267,29 @@ export function collectChanges(
         !(step.toolKind === "command" && isShellPatch(step))
       )
         continue;
-      const owner = resolveOwner(callTurns.get(step.callId), turn);
-      if (!owner) {
-        incomplete.add(turn);
+      const t = index.owners.get(step.seq);
+      const owner = t && numbers.get(t.opener.seq);
+      if (!t || !owner || t.uncertain || index.exposed.has(step.seq)) {
+        incomplete.add(owner ?? turn);
         continue;
       }
-      if (owner === last && !settled && !terminal.has(owner)) continue;
+      if (
+        t.active ||
+        (!settled &&
+          !t.completion &&
+          !t.bounded &&
+          (!t.candidate || index.agent === "copilot"))
+      )
+        continue;
       let changes = byTurn.get(owner);
       if (!changes) {
-        changes = { files: new Map(), partial: false, inspected: 0, links: 0 };
+        changes = {
+          opener: t.opener,
+          files: new Map(),
+          partial: false,
+          inspected: 0,
+          links: 0,
+        };
         byTurn.set(owner, changes);
       }
       if (changes.inspected >= MAX_EDITS) {

@@ -1,6 +1,7 @@
 import * as fsPromises from "fs/promises";
 
 import { logger } from "../../utils/logger";
+import { TurnJournal } from "../turnJournal";
 import {
   AgentControlError,
   type AgentId,
@@ -138,14 +139,19 @@ export interface AcpManagedControllerOptions {
   ) => Promise<{ fileless: boolean }> | { fileless: boolean };
   /** Optional hook called right before a new turn starts on an existing runtime (e.g. clear prior lastError). */
   onTurnStart?: (nativeId: string) => void;
+  beginTurn?: (
+    nativeId: string,
+    text: string,
+    verified: boolean,
+  ) => TurnJournal | undefined;
   /** Optional predicate returning true when a vendor notification should trigger a disk poll. */
   shouldPollOnVendorNotification?: (
     nativeId: string,
     method: string,
     params: Record<string, unknown>,
   ) => boolean;
-  /** Trigger an immediate disk re-poll for canonical transcript events. */
-  onPollDisk: (nativeId: string) => Promise<void>;
+  /** True only when this poll verified the current transcript cursor. */
+  onPollDisk: (nativeId: string) => Promise<boolean>;
   /** Emit updated session metadata (`session_upsert`). */
   onSessionChanged: (nativeId: string) => Promise<void>;
   /** Emit a per-session stream event (`interaction_request` / `interaction_resolved` / `turn_status`). */
@@ -165,6 +171,7 @@ interface PendingAcpInteractionEntry {
 }
 
 interface ManagedAcpRuntime {
+  journal?: TurnJournal;
   nativeId: string;
   cwd: string;
   connSeq: number;
@@ -326,6 +333,14 @@ export class AcpManagedSessionController {
 
   setOnPendingInteractionsChanged(cb: (() => void) | undefined): void {
     this.onPendingChangedCb = cb;
+  }
+
+  getTurnJournal(nativeId: string) {
+    return this.runtimes.get(nativeId)?.journal;
+  }
+
+  attachTurnJournal(nativeId: string, create: () => TurnJournal): TurnJournal {
+    return TurnJournal.attach(this.runtimes.get(nativeId), create);
   }
 
   getRuntime(nativeId: string): ManagedAcpRuntimeInfo | undefined {
@@ -689,6 +704,7 @@ export class AcpManagedSessionController {
       this.runtimes.set(nativeId, runtime);
       this.creatingSessionIds.delete(nativeId);
 
+      runtime.journal = this.opts.beginTurn?.(nativeId, text, true);
       let promptCompletion: Promise<AcpPromptResult>;
       try {
         const started = await runtime.client.startPrompt({
@@ -830,6 +846,19 @@ export class AcpManagedSessionController {
     }
 
     const runtime = await this.ensureRuntime(nativeId, cwd);
+    let refreshed = false;
+    if (this.opts.beginTurn) {
+      try {
+        refreshed = await this.opts.onPollDisk(nativeId);
+      } catch (error) {
+        // A stale cursor cannot identify this dispatch. The ACP client can
+        // still accept it, and the next dispatch will refresh independently.
+        logger.debug(
+          "Skipping managed turn tracking after transcript refresh failed",
+          error,
+        );
+      }
+    }
     if (this.disposed || this.runtimes.get(nativeId) !== runtime) {
       throw new AgentControlError(
         "runtime_unavailable",
@@ -847,6 +876,7 @@ export class AcpManagedSessionController {
     runtime.turnInFlight = true;
     runtime.interruptRequested = false;
     runtime.status = "running";
+    runtime.journal = this.opts.beginTurn?.(nativeId, input.text, refreshed);
     this.opts.onTurnStart?.(nativeId);
     void this.opts.onSessionChanged(nativeId);
 
@@ -875,6 +905,11 @@ export class AcpManagedSessionController {
         }
         const wasInterrupted =
           runtime.interruptRequested || result.stopReason === "cancelled";
+        if (result.stopReason === "cancelled") {
+          runtime.journal?.finish("interrupted");
+        } else if (result.stopReason === "end_turn" && !wasInterrupted) {
+          runtime.journal?.finish("completed");
+        }
         runtime.turnInFlight = false;
         runtime.interruptRequested = false;
         this.resolvePendingForRuntime(
@@ -901,6 +936,9 @@ export class AcpManagedSessionController {
         );
         runtime.status = wasInterrupted ? "idle" : "error";
         const errorMessage = err instanceof Error ? err.message : String(err);
+        if (!wasInterrupted) {
+          runtime.journal?.finish("failed", errorMessage);
+        }
         if (!wasInterrupted) {
           logger.warn(
             `[${this.opts.agentId}] ACP prompt failed for ${nativeId}:`,
@@ -1385,6 +1423,13 @@ export class AcpManagedSessionController {
     update: Record<string, unknown>,
   ): void {
     const kind = asString(update.sessionUpdate);
+    if (
+      kind === "agent_message_chunk" &&
+      runtime.turnInFlight &&
+      asString(asRecord(update.content)?.text)
+    ) {
+      runtime.journal?.message(asString(update.messageId));
+    }
     if (kind === "config_option_update" || kind === "current_mode_update") {
       this.opts.onConfigUpdate?.(runtime.nativeId, update);
     }
@@ -1457,6 +1502,10 @@ export class AcpManagedSessionController {
     runtime.turnInFlight = false;
     runtime.interruptRequested = false;
     runtime.status = wasRunning ? "error" : "idle";
+    if (terminalError && runtime.journal) {
+      runtime.journal.finish("failed", terminalError);
+      void this.opts.onPollDisk(runtime.nativeId).catch(() => undefined);
+    }
     this.runtimes.delete(runtime.nativeId);
     this.resolvePendingForRuntime(runtime, "expired");
     // Let `onRuntimeClosed` own the post-close notification (`session_removed`

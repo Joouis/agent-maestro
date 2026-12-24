@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import {
   type CSSProperties,
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -46,6 +47,7 @@ import { Composer } from "./Composer";
 import { InteractionTray } from "./InteractionTray";
 import type { QuestionAction } from "./RecordedQuestions";
 import {
+  ActivityText,
   TranscriptBlockView,
   UserMessageBubble,
   buildTranscriptBlocks,
@@ -56,6 +58,7 @@ import { promptIndex } from "./promptIndex";
 import { ReplyDrafts, requestSignature } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
+import { type TurnEvidence, indexTurns } from "./turnPresentation";
 import type { EarlierTurns } from "./useEarlierTurns";
 import { useNarrowLayout } from "./useNarrowLayout";
 import type { StartupPhase } from "./useSessionStartup";
@@ -63,6 +66,7 @@ import {
   type ReadingPosition,
   useTranscriptScroll,
 } from "./useTranscriptScroll";
+import { type ActivityMemory, useTurnActivity } from "./useTurnActivity";
 
 interface TranscriptPaneProps {
   pendingTarget?: PendingTarget;
@@ -71,7 +75,10 @@ interface TranscriptPaneProps {
   readingPositions?: Map<string, ReadingPosition>;
   previewCovering?: boolean;
   earlierTurns?: EarlierTurns;
+  replayEpoch?: number;
   replayComplete?: boolean;
+  history?: TurnEvidence;
+  activityMemory?: ActivityMemory;
   startup?: StartupPhase;
   session: UnifiedSession | null;
   configOptions?: SessionConfigOptions | null;
@@ -155,9 +162,12 @@ export function TranscriptPane({
   pendingInteractions,
   loading,
   readingPositions,
+  activityMemory,
   previewCovering,
   earlierTurns,
+  replayEpoch = 0,
   replayComplete = !loading,
+  history,
   startup,
   connectionState,
   globalConnectionState,
@@ -374,6 +384,27 @@ export function TranscriptPane({
     () => promptIndex(events, agentId),
     [events, agentId],
   );
+  const connected =
+    connectionState === "connected" && globalConnectionState === "connected";
+  const turnIndex = useMemo(
+    () =>
+      indexTurns(events, agentId, isSessionActive, pendingInteractions, {
+        ...history,
+        activeTurnId: session?.activeTurnId,
+        connected,
+        replayComplete,
+      }),
+    [
+      events,
+      agentId,
+      isSessionActive,
+      pendingInteractions,
+      history,
+      session?.activeTurnId,
+      connected,
+      replayComplete,
+    ],
+  );
   const blocks = useMemo(() => {
     void localTimeZone;
     return buildTranscriptBlocks(
@@ -381,8 +412,16 @@ export function TranscriptPane({
       isSessionActive,
       agentId,
       pendingInteractions,
+      turnIndex,
     );
-  }, [events, isSessionActive, localTimeZone, agentId, pendingInteractions]);
+  }, [
+    events,
+    isSessionActive,
+    localTimeZone,
+    agentId,
+    pendingInteractions,
+    turnIndex,
+  ]);
 
   const requestsReady =
     !!ownerReady &&
@@ -475,11 +514,17 @@ export function TranscriptPane({
   // turn_error already represents the same failure (or the generic fallback
   // string emitted when turn/completed omits an error message for the same turn).
   const errorInTranscript =
-    lastBlock?.kind === "turn_error" &&
-    trailingErrorMatchesTurn &&
-    (!session?.lastError ||
-      lastBlock.text === session.lastError ||
-      session.lastError === "Codex turn failed");
+    (lastBlock?.kind === "assistant_final" &&
+      lastBlock.failure &&
+      lastBlock.text.trim() === session?.lastError) ||
+    (lastBlock?.kind === "turn_error" &&
+      lastBlock.confirmed &&
+      turnIndex.owners.get(lastBlock.seq) === turnIndex.current &&
+      (trailingErrorMatchesTurn ||
+        lastBlock.id === "outcome-" + turnIndex.current?.opener.seq) &&
+      (!session?.lastError ||
+        lastBlock.text === session.lastError ||
+        session.lastError === "Codex turn failed"));
 
   // Announce newly arriving live inline turn errors after replay completes via
   // a persistent, initially empty live region (historical errors stay quiet).
@@ -487,51 +532,43 @@ export function TranscriptPane({
     seq: number;
     text: string;
   } | null>(null);
-  const lastAnnouncedErrorSeqRef = useRef<number>(0);
-  const wasReplayCompleteRef = useRef(false);
+  const announced = useRef(new Set<string>());
+  const replayStart = useRef<number | undefined>(undefined);
   useEffect(() => {
-    lastAnnouncedErrorSeqRef.current = 0;
-    wasReplayCompleteRef.current = false;
+    announced.current.clear();
+    replayStart.current = undefined;
     setLiveErrorAnnouncement(null);
-  }, [session?.id]);
+  }, [session?.id, history?.generation]);
   useEffect(() => {
-    // Scan all turn_error blocks by highest seq so delayed errors inserted
-    // before a newer prompt and repeated identical error strings are announced.
-    let newestError: { seq: number; text: string } | undefined;
-    for (const block of blocks) {
-      if (
-        block.kind === "turn_error" &&
-        (!newestError || block.seq > newestError.seq)
-      ) {
-        newestError = { seq: block.seq, text: block.text };
-      }
-    }
     if (!replayComplete) {
-      wasReplayCompleteRef.current = false;
+      replayStart.current = undefined;
       return;
     }
-    if (!wasReplayCompleteRef.current) {
-      // First render after replay completes: seed the cutoff from the highest
-      // sequence across ALL replayed events so prepending older history pages
-      // containing historical errors never triggers the live announcer.
-      wasReplayCompleteRef.current = true;
-      let highestSeq = newestError?.seq ?? 0;
-      for (const ev of events) {
-        if (ev.seq > highestSeq) {
-          highestSeq = ev.seq;
-        }
+    const previous = replayStart.current;
+    replayStart.current = events[0]?.seq ?? 0;
+    const messages: string[] = [];
+    let latest = 0;
+    for (const block of blocks) {
+      if (block.kind === "turn_error") {
+        if (block.stopped) continue;
+      } else if (block.kind !== "assistant_final" || !block.failure) continue;
+      const owner = turnIndex.owners.get(block.seq);
+      const key = JSON.stringify([
+        owner && (block.kind === "assistant_final" || block.confirmed)
+          ? owner.key
+          : [block.id, block.seq],
+        block.text,
+      ]);
+      if (announced.current.has(key)) continue;
+      announced.current.add(key);
+      if (previous !== undefined && block.seq >= previous) {
+        messages.push("Error: " + block.text);
+        latest = block.seq;
       }
-      lastAnnouncedErrorSeqRef.current = highestSeq;
-      return;
     }
-    if (newestError && newestError.seq > lastAnnouncedErrorSeqRef.current) {
-      lastAnnouncedErrorSeqRef.current = newestError.seq;
-      setLiveErrorAnnouncement({
-        seq: newestError.seq,
-        text: `Error: ${newestError.text}`,
-      });
-    }
-  }, [replayComplete, blocks, events]);
+    if (messages.length)
+      setLiveErrorAnnouncement({ seq: latest, text: messages.join("\n") });
+  }, [replayComplete, blocks, events, turnIndex]);
   const showOptimisticUserBubble = Boolean(
     optimisticUserText &&
     !hasPersistedUserMessage &&
@@ -550,6 +587,8 @@ export function TranscriptPane({
     jumpToElement,
     jumpToPrompt,
     currentPrompt,
+    pin,
+    position,
   } = useTranscriptScroll({
     sessionId: session?.id,
     positions: readingPositions,
@@ -561,6 +600,16 @@ export function TranscriptPane({
     bottomDockHeight,
   });
 
+  const activity = useTurnActivity(
+    sessionId,
+    replayEpoch,
+    turnIndex,
+    blocks,
+    activityMemory,
+    position,
+    contentRef,
+    pin,
+  );
   // A long reason can leave the heading visible while the command is behind the dock.
   const [approvalTarget, setApprovalTarget] = useState<HTMLElement | null>(
     null,
@@ -620,8 +669,17 @@ export function TranscriptPane({
         replayComplete &&
           (session?.status === "idle" || session?.status === "error"),
         cache,
+        turnIndex,
       ),
-    [events, blocks, prompts, replayComplete, session?.status, cache],
+    [
+      events,
+      blocks,
+      prompts,
+      replayComplete,
+      session?.status,
+      cache,
+      turnIndex,
+    ],
   );
   const [destination, setDestination] = useState<{
     sessionId: string;
@@ -633,7 +691,7 @@ export function TranscriptPane({
     if (!reveal) return;
     const frame = requestAnimationFrame(() => {
       const step = contentRef.current?.querySelector<HTMLElement>(
-        `[data-reading-step][data-reading-seq="${reveal.seq}"]`,
+        `[data-reading-step^="tool:"][data-reading-seq="${reveal.seq}"]`,
       );
       if (step) {
         const header =
@@ -706,8 +764,7 @@ export function TranscriptPane({
         </h2>
         <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-slate-500 dark:text-slate-400">
           Pick any Codex, Claude Code, Copilot, or Antigravity session from the
-          sidebar. Messages, reasoning, and tool executions stream
-          automatically.
+          sidebar. Messages and tool calls stream automatically.
         </p>
         {onStartNewChat && (
           <button
@@ -743,6 +800,19 @@ export function TranscriptPane({
   const waitingForQuestion =
     !waitingForApproval &&
     (session.status === "waiting_question" || pendingInteractions.length > 0);
+  const working =
+    session.status === "running" &&
+    connected &&
+    replayComplete &&
+    !waitingForApproval &&
+    !waitingForQuestion &&
+    (turnIndex.awaitingOpener ||
+      (!turnIndex.current?.completion && !turnIndex.current?.reconciling));
+  const liveTool =
+    working &&
+    (!session.activeTurnId || session.activeTurnId === turnIndex.current?.id)
+      ? activity.liveTool
+      : undefined;
   let latestPrompt: (typeof blocks)[number] | undefined;
   if (agentId === "codex") {
     for (let i = blocks.length - 1; i >= 0; i--) {
@@ -880,16 +950,16 @@ export function TranscriptPane({
   };
 
   return (
-    <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
-      <header className="flex min-h-14 flex-wrap shrink-0 items-center gap-x-2.5 gap-y-1 border-b border-slate-200/80 bg-white/90 px-3 py-2 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
+    <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-white dark:bg-slate-950">
+      <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-1 p-1.5 md:gap-x-2 md:py-2 md:pr-3 md:pl-6">
         <button
           type="button"
           data-modal-focus-fallback=""
           onClick={onBackMobile}
           aria-label="Back to sessions"
-          className="-ml-1.5 grid size-11 shrink-0 place-items-center rounded-xl text-slate-600 transition hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+          className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
         >
-          <ArrowLeft className="h-5 w-5" />
+          <ArrowLeft className="size-4" strokeWidth={1.75} />
         </button>
 
         <div className="min-w-0 flex-1">
@@ -958,7 +1028,7 @@ export function TranscriptPane({
               )}
             </div>
           ) : (
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 items-center text-[15px] leading-5 font-semibold text-slate-900 dark:text-slate-100">
               {canRename ? (
                 <button
                   ref={renameTriggerRef}
@@ -969,14 +1039,22 @@ export function TranscriptPane({
                   className="-ml-1.5 inline-flex min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
                 >
                   <h2
-                    className={`min-w-0 text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100 ${waitingForApproval || waitingForQuestion ? "line-clamp-2 wrap-anywhere" : "truncate"}`}
+                    className={
+                      waitingForApproval || waitingForQuestion
+                        ? "line-clamp-2 wrap-anywhere"
+                        : "truncate"
+                    }
                   >
                     {session.title}
                   </h2>
                 </button>
               ) : (
                 <h2
-                  className={`min-w-0 text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100 ${waitingForApproval || waitingForQuestion ? "line-clamp-2 wrap-anywhere" : "truncate"}`}
+                  className={
+                    waitingForApproval || waitingForQuestion
+                      ? "line-clamp-2 wrap-anywhere"
+                      : "truncate"
+                  }
                 >
                   {session.title}
                 </h2>
@@ -1036,7 +1114,7 @@ export function TranscriptPane({
         )}
         <div
           id="session-actions"
-          className={`${toolsVisible ? "flex" : "hidden"} shrink-0 flex-wrap items-center gap-1.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
+          className={`${toolsVisible ? "flex" : "hidden"} shrink-0 flex-wrap items-center gap-0.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
         >
           {!compactRequest && (waitingForApproval || waitingForQuestion) && (
             <span className="mr-auto inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium leading-tight text-podium-status ring-1 ring-sky-200/80 dark:bg-indigo-400/10 dark:ring-indigo-400/30">
@@ -1092,14 +1170,14 @@ export function TranscriptPane({
               aria-label="Fork session"
               title="Fork conversation into a new independent session"
               data-testid="fork-session-button"
-              className="inline-flex size-11 shrink-0 items-center justify-center gap-1 rounded-full border border-slate-200/90 bg-white text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-700 disabled:opacity-50 sm:h-7 sm:w-auto sm:px-2.5 dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-200"
+              className="podium-session-action"
             >
               {forking ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="size-4 animate-spin" />
               ) : (
-                <GitFork className="h-3.5 w-3.5" />
+                <GitFork className="size-4" strokeWidth={1.75} />
               )}
-              <span className="hidden sm:inline">Fork</span>
+              <span className="hidden md:inline">Fork</span>
             </button>
           )}
         </div>
@@ -1248,7 +1326,14 @@ export function TranscriptPane({
           )}
           <div
             ref={contentRef}
-            className="mx-auto max-w-3xl space-y-5 pb-[var(--dock-space)]"
+            onClickCapture={(event) => {
+              if (!(event.target instanceof Element)) return;
+              const toggle = event.target.closest("button[aria-expanded]");
+              const step = toggle?.closest<HTMLElement>("[data-reading-step]");
+              if (step && (step === toggle || step === toggle?.parentElement))
+                pin(step);
+            }}
+            className="mx-auto max-w-3xl space-y-4 pb-[var(--dock-space)]"
             style={
               { "--dock-space": `${bottomDockHeight + 24}px` } as CSSProperties
             }
@@ -1258,7 +1343,7 @@ export function TranscriptPane({
                 data-testid="optimistic-user-bubble"
                 className="flex justify-end"
               >
-                <div className="min-w-0 max-w-[88%] rounded-2xl rounded-br-sm border border-indigo-200/80 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 shadow-2xs md:max-w-[78%] dark:border-indigo-400/25 dark:bg-indigo-500/20 dark:text-slate-100">
+                <div className="min-w-0 max-w-[88%] rounded-2xl rounded-br-sm border border-indigo-100 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 md:max-w-[78%] dark:border-indigo-400/20 dark:bg-indigo-500/20 dark:text-slate-100">
                   {optimisticUserText}
                 </div>
               </div>
@@ -1297,49 +1382,83 @@ export function TranscriptPane({
               </div>
             ) : (
               blocks.map((block, index) => (
-                <TranscriptBlockView
+                <Fragment
                   key={
                     block.kind === "work_log"
-                      ? block.key
+                      ? activity.renderKey + block.key
                       : `${session.id}-${block.kind}-${block.seq}-${block.id}`
                   }
-                  block={block}
-                  collapseSteps={compactRequest}
-                  latestQuestion={block === latestPrompt}
-                  questionAction={
-                    block === latestPrompt ? questionAction : undefined
-                  }
-                  reveal={
-                    reveal &&
-                    block.kind === "work_log" &&
-                    block.steps.some((s) => s.seq === reveal.seq)
-                      ? reveal
-                      : undefined
-                  }
-                  footer={
-                    summaries.has(block) ? (
-                      <TurnFiles
-                        changes={summaries.get(block)!}
-                        remember={() => {
-                          if (!readingPositions?.has(session.id))
-                            rememberPosition();
-                        }}
-                        reveal={(link) =>
-                          setDestination({ sessionId: session.id, link })
-                        }
-                      />
-                    ) : undefined
-                  }
-                  now={todayDate}
-                  resolvedTheme={resolvedTheme}
-                  isStreaming={
-                    session.status === "running" &&
-                    !waitingForApproval &&
-                    !waitingForQuestion &&
-                    index === blocks.length - 1
-                  }
-                />
+                >
+                  {activity.headers.get(block)}
+                  <TranscriptBlockView
+                    block={block}
+                    hidden={
+                      block.kind === "work_log" && activity.hidden.has(block)
+                    }
+                    rangeId={
+                      block.kind === "work_log"
+                        ? activity.rangeId(block)
+                        : undefined
+                    }
+                    tools={activity.tools}
+                    liveTool={liveTool}
+                    deferGrouping={!replayComplete || !connected}
+                    expandedGroups={
+                      block.kind === "work_log"
+                        ? activity.review.get(block)
+                        : undefined
+                    }
+                    latestQuestion={block === latestPrompt}
+                    questionAction={
+                      block === latestPrompt ? questionAction : undefined
+                    }
+                    reveal={
+                      reveal &&
+                      block.kind === "work_log" &&
+                      block.steps.some((s) => s.seq === reveal.seq)
+                        ? reveal
+                        : undefined
+                    }
+                    now={todayDate}
+                    resolvedTheme={resolvedTheme}
+                    isStreaming={
+                      session.status === "running" &&
+                      !waitingForApproval &&
+                      !waitingForQuestion &&
+                      index === blocks.length - 1
+                    }
+                  />
+                  {summaries.has(block) && (
+                    <TurnFiles
+                      changes={summaries.get(block)!}
+                      remember={() => {
+                        if (!readingPositions?.has(session.id))
+                          rememberPosition();
+                      }}
+                      reveal={(link) => {
+                        activity.reveal(link.seq);
+                        setDestination({ sessionId: session.id, link });
+                      }}
+                    />
+                  )}
+                </Fragment>
               ))
+            )}
+            {working && (
+              <div
+                role="status"
+                className={
+                  liveTool
+                    ? "sr-only"
+                    : "podium-activity-label flex items-center"
+                }
+              >
+                {liveTool ? (
+                  "Working"
+                ) : (
+                  <ActivityText live>Working…</ActivityText>
+                )}
+              </div>
             )}
 
             {awaitingEcho && (
@@ -1416,7 +1535,7 @@ export function TranscriptPane({
           className={
             compactRequest
               ? "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-h-full flex-col border-t border-slate-200 bg-white pb-1 dark:border-slate-800 dark:bg-slate-900"
-              : "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-slate-50/95 via-slate-50/65 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950/95 dark:via-slate-950/65 dark:via-55% dark:to-transparent"
+              : "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-white via-white/90 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950 dark:via-slate-950/90"
           }
         >
           {pendingInteractions.length > 0 && !requestsReady && (

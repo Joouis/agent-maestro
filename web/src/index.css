@@ -22,20 +22,10 @@
 @theme {
   --font-sans: var(--maestro-sans);
   --font-mono: var(--maestro-mono);
+  --text-podium-detail: 0.8125rem;
+  --text-podium-detail--line-height: 1.25rem;
 
-  --animate-podium-breathe: podium-breathe 3s cubic-bezier(0.4, 0, 0.6, 1)
-    infinite;
   --animate-podium-reply: podium-reply 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-
-  @keyframes podium-breathe {
-    0%,
-    100% {
-      opacity: 0.25;
-    }
-    50% {
-      opacity: 1;
-    }
-  }
 
   @keyframes podium-reply {
     50% {
@@ -65,14 +55,6 @@
 
   .dark * {
     scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
-  }
-
-  [data-work-steps] {
-    scrollbar-width: none;
-  }
-
-  [data-work-steps]::-webkit-scrollbar {
-    display: none;
   }
 
   /* Keep the gutter stable on platforms with classic scrollbars. */
@@ -160,6 +142,71 @@
 @media (prefers-reduced-motion: reduce) {
   .podium-popover-enter {
     animation: none;
+  }
+}
+
+@layer components {
+  .podium-session-action {
+    @apply inline-flex size-11 shrink-0 items-center justify-center gap-1.5 rounded-lg text-podium-detail font-medium text-slate-600 transition-colors enabled:hover:bg-slate-100 enabled:hover:text-slate-900 disabled:opacity-50 md:w-auto md:px-2.5 md:pointer-fine:h-8 dark:text-slate-300 dark:enabled:hover:bg-slate-800 dark:enabled:hover:text-slate-100;
+  }
+
+  .podium-activity-label,
+  .podium-composer-input::placeholder {
+    @apply text-sm font-normal text-neutral-500;
+  }
+  .dark .podium-activity-label,
+  .dark .podium-composer-input::placeholder {
+    @apply text-neutral-400/85;
+  }
+  .podium-composer-input::placeholder {
+    line-height: inherit;
+    opacity: 1;
+  }
+  .podium-activity-label {
+    @apply min-h-11 w-full rounded-md px-1 text-left pointer-fine:min-h-8;
+  }
+  :is(button, summary).podium-activity-label {
+    @apply hover:text-neutral-700 focus-visible:text-neutral-700 dark:hover:text-neutral-300 dark:focus-visible:text-neutral-300;
+  }
+  .podium-tool-row > svg:last-child {
+    margin-inline-start: auto;
+  }
+  .podium-tool-row[aria-expanded="false"]:not(:focus-visible) > svg:last-child {
+    opacity: 0;
+  }
+  @media (hover: hover) {
+    .podium-tool-row[aria-expanded="false"]:hover > svg:last-child {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    @supports (background-clip: text) or (-webkit-background-clip: text) {
+      .podium-sweep {
+        --rest: light-dark(#757575, #80899a);
+        --peak: light-dark(#020408, #fff);
+        background: linear-gradient(
+            100deg,
+            var(--rest) 36%,
+            var(--peak) 45% 55%,
+            var(--rest) 64%
+          )
+          100% 0 / 280% 100% no-repeat;
+        -webkit-background-clip: text;
+        background-clip: text;
+        -webkit-text-fill-color: transparent;
+        animation: podium-sweep 1.8s linear infinite;
+      }
+    }
+  }
+  @keyframes podium-sweep {
+    0% {
+      background-position: 100% 0;
+    }
+    94%,
+    100% {
+      background-position: 0 0;
+    }
   }
 }
 

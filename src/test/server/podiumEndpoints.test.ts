@@ -922,6 +922,12 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           return;
         }
         if (req.url?.includes("/events?")) {
+          if (req.url.includes("beforeSeq=")) {
+            res
+              .writeHead(200, { "Content-Type": "application/json" })
+              .end("[]");
+            return;
+          }
           if (resetSessionStream) {
             req.socket.destroy();
           }
@@ -968,6 +974,26 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       manager.stop();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    test("a legacy peer can only serve pages without a negotiated generation", async () => {
+      const page = { turnLimit: 5, beforeSeq: 8 };
+      assert.deepStrictEqual(
+        await manager.proxyGetSessionEventsSnapshot(
+          id,
+          "codex:remote-1",
+          0,
+          page,
+        ),
+        [],
+      );
+      await assert.rejects(
+        manager.proxyGetSessionEventsSnapshot(id, "codex:remote-1", 0, {
+          ...page,
+          generation: "g",
+        }),
+        { code: "transcript_reset" },
+      );
     });
 
     test("a dispatched interaction gets the mutation deadline and leaves the peer connected on timeout", async () => {

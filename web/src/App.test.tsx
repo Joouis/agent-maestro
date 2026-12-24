@@ -27,6 +27,7 @@ afterEach(() => {
 });
 
 async function renderLiveConversation({
+  agentId = "codex",
   steerable = false,
   missingIdentity = false,
   mode = "running",
@@ -37,6 +38,7 @@ async function renderLiveConversation({
   hostPage,
   hostVersion = version,
 }: {
+  agentId?: "codex" | "copilot";
   steerable?: boolean;
   missingIdentity?: boolean;
   mode?: "running" | "idle" | "replaying";
@@ -65,11 +67,11 @@ async function renderLiveConversation({
   };
   const ts = "2026-12-15T00:00:00Z";
   const row: UnifiedSession = {
-    id: peer ? "ep:peer1234:codex:one" : "codex:one",
+    id: (peer ? "ep:peer1234:" : "") + agentId + ":one",
     nativeId: "one",
     title: "Live conversation",
-    agentId: "codex",
-    source: "desktop",
+    agentId,
+    source: agentId === "copilot" ? "cli" : "desktop",
     cwd: "/project",
     status: mode === "running" ? "running" : "idle",
     controlMode: managed ? "managed" : "discovered",
@@ -115,7 +117,7 @@ async function renderLiveConversation({
       return Response.json([
         {
           id: row.agentId,
-          displayName: "Codex",
+          displayName: agentId === "copilot" ? "Copilot" : "Codex",
           installed: true,
           cliAvailable: true,
           storageReadable: true,
@@ -670,6 +672,47 @@ it("does not authorize a steer based only on a legacy transcript's ID", async ()
   expect(screen.getByText(/Waiting for the active turn ID/)).toBeTruthy();
 });
 
+it("keeps observed Copilot status in sync when a model step arrives after the session update", async () => {
+  const { global, row, emit } = await renderLiveConversation({
+    agentId: "copilot",
+  });
+  const upsert = (status: UnifiedSession["status"]) =>
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: row.id,
+        session: { ...row, status },
+      });
+    });
+  const turnId = "copilot-interaction:a";
+  const step = (status: "running" | "idle") =>
+    act(() => emit({ type: "turn_status", turnId, status }));
+  act(() => emit({ type: "user_message", id: "a", turnId, text: "Review" }));
+  step("idle");
+  expect(screen.getByText("Working…")).toBeTruthy();
+  upsert("idle");
+  step("running");
+  step("idle");
+  expect(screen.queryByText("Working…")).toBeNull();
+  expect(screen.queryByTitle("Running")).toBeNull();
+  upsert("running");
+  expect(screen.getByText("Working…")).toBeTruthy();
+  act(() => emit({ type: "turn_status", status: "idle", sessionEnded: true }));
+  expect(screen.queryByText("Working…")).toBeNull();
+  expect(screen.queryByTitle("Running")).toBeNull();
+});
+
+it("keeps the running cue if an unowned idle arrives before a named Codex prompt", async () => {
+  const { emit } = await renderLiveConversation();
+  act(() => {
+    emit({ type: "turn_status", status: "running", turnId: "B" });
+    emit({ type: "turn_status", status: "idle" });
+  });
+  expect(screen.getByText("Working…")).toBeTruthy();
+  act(() => emit({ type: "turn_status", status: "idle", turnId: "B" }));
+  expect(screen.queryByText("Working…")).toBeNull();
+});
+
 it("retains the newly started turn through an untagged prompt", async () => {
   const { emit } = await renderLiveConversation();
   act(() => {
@@ -678,7 +721,7 @@ it("retains the newly started turn through an untagged prompt", async () => {
     emit({ type: "assistant_thinking", id: "thought", text: "working" });
     emit({ type: "turn_status", status: "idle", turnId: "a" });
   });
-  expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
+  expect(screen.getByText("Working…")).toBeTruthy();
 });
 
 it("does not settle a newer edit on a delayed completion from another turn", async () => {
@@ -906,6 +949,37 @@ it("shows slow history in batches and drops unfinished records on a stream reset
   expect(screen.getByText("Replacement")).toBeTruthy();
 });
 
+it("drops tool choices on reset before the first replay marker", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  const call = {
+    type: "tool_call",
+    kind: "command",
+    name: "Shell",
+    callId: "a",
+    status: "done",
+    input: { command: "check" },
+  };
+  const prompt = { type: "user_message", id: "a", text: "Prompt" };
+  const read = () => screen.getByRole("button", { name: "Ran check" });
+  act(() => {
+    view.emit(prompt);
+    view.emit(call);
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(1500));
+  fireEvent.click(read());
+  expect(read().getAttribute("aria-expanded")).toBe("true");
+  act(() => view.stream.send("reset", {}));
+  act(() => {
+    const stream = view.currentStream();
+    stream.onopen?.();
+    stream.send("event", { ...prompt, seq: 1, ts: view.row.updatedAt });
+    stream.send("event", { ...call, seq: 2, ts: view.row.updatedAt });
+    stream.send("replay_complete", { generation: "new" });
+  });
+  expect(read().getAttribute("aria-expanded")).toBe("false");
+});
+
 it("discards the previous session's opening batch when navigating away", async () => {
   const view = await renderLiveConversation({ mode: "replaying" });
   vi.useFakeTimers();
@@ -927,6 +1001,94 @@ it("discards the previous session's opening batch when navigating away", async (
   await act(async () => vi.advanceTimersByTimeAsync(1600));
   expect(screen.queryByText("Stale prompt")).toBeNull();
   expect(screen.getByText("Fresh prompt")).toBeTruthy();
+});
+
+it("stages resume records until the generation matches and retires reused cursors", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => {
+    view.emit({ type: "user_message", id: "a", text: "First prompt" });
+    view.stream.send("replay_complete", {
+      generation: "v1",
+      outcomePages: true,
+    });
+  });
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  expect(resumed.url).toContain("outcomeFrom=1");
+  act(() => {
+    resumed.onopen?.();
+    view.emit({ type: "assistant_text", id: "b", text: "Stale answer" });
+  });
+  expect(screen.queryByText("Stale answer")).toBeNull();
+  act(() => resumed.send("replay_complete", { generation: "v2" }));
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+  act(() => {
+    resumed.send("event", {
+      type: "assistant_text",
+      seq: 3,
+      text: "Stale answer",
+    });
+    view.currentStream().send("replay_complete", {});
+  });
+  expect(screen.queryByText("Stale answer")).toBeNull();
+});
+
+it("refreshes the window if outcome-aware paging disappears during resume", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => {
+    view.emit({ type: "user_message", id: "a", text: "First prompt" });
+    view.stream.send("replay_complete", {
+      generation: "v1",
+      outcomePages: true,
+    });
+  });
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  act(() => {
+    resumed.onopen?.();
+    resumed.send("replay_complete", { generation: "v1" });
+  });
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+});
+
+it("restarts a partial replay when the first version arrives on resume", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => view.emit({ type: "user_message", id: "old", text: "Old prompt" }));
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  expect(resumed.url).toContain("afterSeq=1");
+  act(() => {
+    resumed.onopen?.();
+    view.emit({ type: "assistant_text", id: "b", text: "Replacement answer" });
+  });
+  // The staged record extends the opening deadline without becoming visible.
+  await act(async () => vi.advanceTimersByTimeAsync(14_000));
+  expect(resumed.close).not.toHaveBeenCalled();
+  expect(screen.queryByText("Replacement answer")).toBeNull();
+  act(() => resumed.send("replay_complete", { generation: "new" }));
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+  act(() => {
+    const stream = view.currentStream();
+    stream.send("event", {
+      type: "user_message",
+      id: "new",
+      seq: 1,
+      text: "New prompt",
+      ts: view.row.updatedAt,
+    });
+    stream.send("replay_complete", { generation: "new" });
+  });
+  expect(screen.queryByText("Old prompt")).toBeNull();
+  expect(screen.getByText("New prompt")).toBeTruthy();
 });
 
 it("keeps a partial replay through a disconnect and resumes from its cursor", async () => {

@@ -17,6 +17,11 @@ import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
+  type TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+} from "../turnJournal";
+import {
   type AgentCapabilities,
   AgentControlError,
   type AgentInfo,
@@ -345,11 +350,20 @@ interface HistoryEntryMeta {
 }
 
 interface AgyNormalizerState {
+  unresolved?: number;
+  anonymousResults?: number;
+  overlap?: "waiting" | "batch" | "unverified";
+  nativeOnly?: Map<string, string | null>;
+  batch?: number;
+  hasPrompt?: boolean;
+  finalStep?: number;
+  contentStep?: number;
   seq: number;
   visibleEvents?: Set<string>;
   pendingToolCallIds: Array<{
     callId: string;
     name: string;
+    nativeId?: string;
     question?: boolean;
   }>;
   firstUserText?: string;
@@ -377,6 +391,7 @@ interface AgySessionTail {
   fileStat: fs.Stats;
   rejected: Partial<Record<AgyTranscript["kind"], fs.Stats>>;
   normalizer: AgyNormalizerState;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   lastMtimeMs: number;
   polling?: Promise<void>;
@@ -536,6 +551,30 @@ function summarizeAgyToolCall(
   return summary ? truncateTitle(summary) : toolName;
 }
 
+// Retire positional matches without discarding an outstanding native ID.
+function retainAgyCallIds(state: AgyNormalizerState): void {
+  for (const { nativeId, callId } of state.pendingToolCallIds) {
+    if (nativeId) {
+      const retained = (state.nativeOnly ??= new Map());
+      retained.set(nativeId, retained.has(nativeId) ? null : callId);
+    }
+  }
+}
+
+function clearAgyCalls(state: AgyNormalizerState): void {
+  if (state.overlap !== "unverified") {
+    const remaining = Math.max(
+      0,
+      state.pendingToolCallIds.length - (state.anonymousResults ?? 0),
+    );
+    state.unresolved = (state.unresolved ?? 0) + remaining;
+    state.overlap = state.unresolved ? "waiting" : undefined;
+  }
+  retainAgyCallIds(state);
+  state.anonymousResults = 0;
+  state.pendingToolCallIds = [];
+}
+
 function createAgyNormalizerState(): AgyNormalizerState {
   return {
     seq: 0,
@@ -604,7 +643,10 @@ export function normalizeAgyTranscriptLine(
       if (!state.firstUserText) {
         state.firstUserText = text;
       }
-      state.pendingToolCallIds = [];
+      clearAgyCalls(state);
+      state.hasPrompt = true;
+      state.contentStep = undefined;
+      state.finalStep = undefined;
       state.lastStepKind = "user";
       push({
         ts,
@@ -616,6 +658,7 @@ export function normalizeAgyTranscriptLine(
     }
 
     case "PLANNER_RESPONSE": {
+      state.finalStep = undefined;
       const rawModel = asString(entry.model);
       if (rawModel) {
         const split = splitAgyModelAndEffort(rawModel);
@@ -627,6 +670,26 @@ export function normalizeAgyTranscriptLine(
       const rawContent =
         typeof entry.content === "string" ? entry.content.trim() : "";
       const rawTools = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      if (state.overlap === "unverified" || state.overlap === "batch") {
+        retainAgyCallIds(state);
+        // A missing result makes later positional matches unprovable on this client.
+        if (state.overlap === "batch") {
+          state.overlap =
+            state.unresolved ||
+            state.pendingToolCallIds.length > (state.anonymousResults ?? 0)
+              ? "unverified"
+              : undefined;
+        }
+        state.pendingToolCallIds = [];
+        state.unresolved = undefined;
+        state.anonymousResults = 0;
+      }
+      if (rawTools.length) {
+        state.batch = stepIndex;
+        if (state.overlap === "waiting") {
+          state.overlap = "batch";
+        }
+      }
 
       if (rawThinking) {
         push({
@@ -638,6 +701,9 @@ export function normalizeAgyTranscriptLine(
       }
 
       if (rawContent) {
+        state.contentStep = Number.isSafeInteger(entry.step_index)
+          ? stepIndex
+          : undefined;
         // Tag `commentary` when tool calls accompany this message; leave
         // `phase` omitted otherwise so TranscriptItem promotes pre-tool prose
         // into the Work Log and keeps trailing replies as `assistant_final`.
@@ -674,6 +740,7 @@ export function normalizeAgyTranscriptLine(
           state.pendingToolCallIds.push({
             callId,
             name: toolName,
+            nativeId: asString(tc?.id),
             ...(readQuestions("antigravity", toolName, args)
               ? { question: true }
               : {}),
@@ -681,6 +748,9 @@ export function normalizeAgyTranscriptLine(
         }
       } else if (rawContent) {
         state.lastStepKind = "planner_final";
+        if (status === "DONE" && Number.isSafeInteger(entry.step_index)) {
+          state.finalStep = stepIndex;
+        }
         push({
           ts,
           type: "turn_status",
@@ -694,11 +764,42 @@ export function normalizeAgyTranscriptLine(
       if (source && source !== "MODEL") {
         break;
       }
-      // Always pop from FIFO queue: agy appends one permanent GENERIC line per
-      // tool call (including backgrounded `status: "RUNNING"` tasks), never
-      // updating lines in-place.
-      const paired = state.pendingToolCallIds.shift();
-      const callId = paired?.callId ?? `agy-result-${stepIndex}`;
+      // Positional matches are unsafe after cancellation until every candidate
+      // has drained. A native match remains valid even across an overlap.
+      const nativeId = asString(entry.tool_call_id);
+      const index = nativeId
+        ? state.pendingToolCallIds.findIndex((c) => c.nativeId === nativeId)
+        : 0;
+      const retained = nativeId ? state.nativeOnly?.get(nativeId) : undefined;
+      const uncertain = !nativeId && !!state.overlap;
+      let matched: string | undefined;
+      if (nativeId && retained !== undefined) {
+        if (index < 0 && retained !== null) {
+          matched = retained;
+          state.nativeOnly?.delete(nativeId);
+        }
+      } else if (!uncertain && index >= 0) {
+        matched = state.pendingToolCallIds.splice(index, 1)[0]?.callId;
+      }
+      if (
+        (uncertain || (matched && matched === retained)) &&
+        state.overlap !== "unverified"
+      ) {
+        if (state.unresolved) {
+          state.unresolved--;
+          if (!state.unresolved && state.overlap === "waiting") {
+            state.overlap = undefined;
+          }
+        } else if (uncertain) {
+          // Anonymous results do not establish which native IDs are still pending.
+          state.anonymousResults = (state.anonymousResults ?? 0) + 1;
+        }
+      }
+      const callId =
+        matched ??
+        (state.overlap === "unverified"
+          ? "agy-batch-" + state.batch + "-result-" + stepIndex
+          : "agy-result-" + stepIndex);
       const rawContent = typeof entry.content === "string" ? entry.content : "";
       const cleaned = rawContent
         .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
@@ -713,6 +814,7 @@ export function normalizeAgyTranscriptLine(
       const isError =
         status === "ERROR" ||
         status === "CANCELED" ||
+        status === "INVALID" ||
         (exitCode !== undefined && exitCode !== 0);
 
       state.lastStepKind = state.pendingToolCallIds.some(
@@ -729,13 +831,19 @@ export function normalizeAgyTranscriptLine(
         callId,
         output: cleaned,
         isError,
+        ...(status === "RUNNING"
+          ? { backgrounded: true }
+          : ["DONE", "CANCELED", "ERROR", "INVALID"].includes(status ?? "")
+            ? { backgrounded: false }
+            : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
       break;
     }
 
     case "ERROR_MESSAGE": {
-      state.pendingToolCallIds = [];
+      const owned = state.hasPrompt && !state.overlap;
+      clearAgyCalls(state);
       state.lastStepKind = "error";
       const errText =
         asString(entry.error) ??
@@ -744,6 +852,7 @@ export function normalizeAgyTranscriptLine(
         ts,
         type: "turn_status",
         status: "error",
+        ...(owned ? { completion: { outcome: "failed" as const } } : {}),
         ...(errText ? { error: errText } : {}),
       });
       break;
@@ -1331,6 +1440,11 @@ export class AgyDriver implements AgentDriver {
       onConfigUpdate: (nativeId, update) => {
         this.applyAgyConfigUpdate(nativeId, update, true);
       },
+      beginTurn: createTurnStarter(
+        this.activeTails,
+        (nativeId) => this.getTurnJournal(nativeId),
+        this.newJournal,
+      ),
       onTurnStart: (nativeId) => {
         this.idleConfigs.forget(nativeId);
         this.lastErrorBySession.delete(nativeId);
@@ -1363,9 +1477,7 @@ export class AgyDriver implements AgentDriver {
           Boolean(closeOpts?.silent),
         );
       },
-      onPollDisk: async (nativeId) => {
-        await this.pollSessionTail(nativeId, true);
-      },
+      onPollDisk: (nativeId) => this.pollSessionTail(nativeId, true),
       onSessionChanged: async (nativeId) => {
         await this.emitSessionUpdate(nativeId);
       },
@@ -1518,6 +1630,21 @@ export class AgyDriver implements AgentDriver {
       return undefined;
     }
     return this.buildSessionSnapshot(nativeId, true);
+  }
+
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.managed.getTurnJournal(nativeId)
+    );
+  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
+
+  private attachJournal(nativeId: string): TurnJournal {
+    return this.managed.attachTurnJournal(nativeId, () =>
+      this.newJournal(nativeId),
+    );
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
@@ -3450,6 +3577,7 @@ export class AgyDriver implements AgentDriver {
         fileStat: transcript.stat,
         rejected: {},
         normalizer: createAgyNormalizerState(),
+        journal: this.attachJournal(nativeId),
         events: [],
         lastMtimeMs: 0,
         pendingEmitEvents: false,
@@ -3468,18 +3596,20 @@ export class AgyDriver implements AgentDriver {
   private async pollSessionTail(
     nativeId: string,
     emitEvents: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const tail = await this.ensureTail(nativeId);
     if (!tail) {
-      return;
+      return false;
     }
     // An overlapping watcher may have sampled the file before the final append.
     if (tail.polling) {
       await tail.polling;
     }
-    await this.pollTail(tail, emitEvents);
+    return this.pollTail(tail, emitEvents);
   }
 
+  // Null marks a known incomplete copy. An unavailable read (undefined)
+  // can still display the fallback, but cannot establish a send cursor.
   private async readTranscriptUpdate(
     tail: AgySessionTail,
     transcript: AgyTranscript,
@@ -3506,7 +3636,7 @@ export class AgyDriver implements AgentDriver {
       rejected.mtimeMs === transcript.stat.mtimeMs &&
       rejected.ctimeMs === transcript.stat.ctimeMs
     ) {
-      return;
+      return null;
     }
     const reader =
       switched || initialFull
@@ -3564,6 +3694,7 @@ export class AgyDriver implements AgentDriver {
     if ((switched && incomplete) || (initialFull && !events.length)) {
       if (stable) {
         tail.rejected[transcript.kind] = transcript.stat;
+        return null;
       }
       return;
     }
@@ -3590,7 +3721,7 @@ export class AgyDriver implements AgentDriver {
       await tail.polling;
       return false;
     }
-    let changed = false;
+    let verified = false;
     const run = async () => {
       const transcript = await this.resolveTranscript(
         tail.nativeId,
@@ -3601,6 +3732,7 @@ export class AgyDriver implements AgentDriver {
         return;
       }
       let update = await this.readTranscriptUpdate(tail, transcript);
+      const sourceChecked = update === null || update?.stable === true;
       if (transcript.kind === "full" && (!update || update.incomplete)) {
         const compact = await this.inspectTranscript(
           tail.nativeId,
@@ -3638,7 +3770,7 @@ export class AgyDriver implements AgentDriver {
         tail.pendingEmitEvents ||
         this.viewedNativeIds.has(tail.nativeId);
       tail.pendingEmitEvents = false;
-      if (!update) {
+      if (!update || this.activeTails.get(tail.nativeId) !== tail) {
         return;
       }
       tail.tailer = update.reader;
@@ -3648,24 +3780,35 @@ export class AgyDriver implements AgentDriver {
       if (update.reset && tail.events.length) {
         tail.rejected = {};
         tail.events = [];
-        changed = true;
+        tail.journal = this.attachJournal(tail.nativeId);
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
       }
       for (const ev of update.events) {
         tail.events.push(ev);
-        changed = true;
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
         }
       }
+      verified =
+        sourceChecked &&
+        update.stable &&
+        !update.incomplete &&
+        update.reader.offset === update.fileStat.size;
+      tail.journal.reconcile(
+        this.id,
+        tail.events,
+        tail.tailer.hasPartialLine,
+        tail.normalizer.finalStep,
+        tail.normalizer.contentStep,
+      );
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;
     });
     await tail.polling;
-    return changed;
+    return verified && this.activeTails.get(tail.nativeId) === tail;
   }
 
   private async buildSessionSnapshot(

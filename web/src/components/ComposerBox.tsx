@@ -24,10 +24,10 @@ export function ComposerBox({
   return (
     <div
       data-testid="composer-box"
-      className={`@container rounded-2xl border p-2 shadow-sm backdrop-blur-xl transition ${
+      className={`@container rounded-[1.25rem] border px-2 pt-2.5 pb-1.5 shadow-[0_1px_2px_rgb(22_28_46/5%),0_12px_32px_-16px_rgb(22_28_46/20%)] transition-colors dark:shadow-black/30 ${
         readOnly
-          ? "border-slate-200/90 bg-white/75 dark:border-slate-800/90 dark:bg-slate-900/75"
-          : "border-slate-200/95 bg-white/95 shadow-sm shadow-slate-900/5 focus-within:border-indigo-400 dark:border-slate-700/80 dark:bg-slate-900/95 dark:shadow-black/40 dark:focus-within:border-indigo-400/70"
+          ? "border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900"
+          : "border-slate-200 bg-white focus-within:border-indigo-400 dark:border-slate-700/80 dark:bg-slate-900 dark:focus-within:border-indigo-400/70"
       }`}
     >
       <div className="flex items-start gap-2 px-1.5">{children}</div>
@@ -43,9 +43,15 @@ export function ComposerBox({
             // A fast response can put a different action under the second click.
             if (event.detail <= 1) void action.onClick();
           }}
-          className="group/action -my-1.5 -mr-1 ml-auto inline-flex size-11 shrink-0 items-center justify-center rounded-full text-white transition disabled:cursor-not-allowed disabled:opacity-35 disabled:aria-busy:opacity-70"
+          className="group/action -my-1.5 -mr-1 ml-auto inline-flex size-11 shrink-0 items-center justify-center rounded-full text-white transition disabled:cursor-not-allowed disabled:aria-busy:opacity-70"
         >
-          <span className="inline-flex size-7 items-center justify-center rounded-full bg-indigo-600 transition-colors group-enabled/action:group-hover/action:bg-indigo-700 dark:group-enabled/action:group-hover/action:bg-indigo-500">
+          <span
+            className={`inline-flex size-7.5 items-center justify-center rounded-full transition-colors ${
+              action.disabled && !action.busy
+                ? "bg-slate-200 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                : "bg-indigo-600 group-enabled/action:group-hover/action:bg-indigo-700 dark:group-enabled/action:group-hover/action:bg-indigo-500"
+            }`}
+          >
             {action.busy ? (
               <Loader2 className="size-4 animate-spin motion-reduce:animate-none" />
             ) : (

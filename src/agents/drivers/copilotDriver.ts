@@ -17,6 +17,12 @@ import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
+  type TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+  turnCompletion,
+} from "../turnJournal";
+import {
   type AgentCapabilities,
   AgentControlError,
   type AgentInfo,
@@ -57,6 +63,7 @@ import {
   parseAcpLoadConfigState,
 } from "./acpConfigOptions";
 import { AcpManagedSessionController } from "./acpManagedController";
+import { CopilotTurns } from "./copilotTurns";
 import { verifyAuthorizedDirectoryIdentity } from "./cwdValidation";
 import {
   FORK_SOURCE_MAX_BYTES,
@@ -242,11 +249,14 @@ interface CopilotWorkspaceMeta {
 }
 
 interface CopilotNormalizerState {
+  turns?: CopilotTurns;
   seq: number;
   turnRunning: boolean;
+  stepEnded?: boolean;
   pendingPermissionIds: Set<string>;
   questionId?: string;
-  recordedPermissions?: Set<string>;
+  questionTurnId?: string;
+  permissions?: Map<string, { turnId?: string; recorded: boolean }>;
   sawError: boolean;
   userTurnCount?: number;
   firstUserText?: string;
@@ -262,6 +272,7 @@ interface CopilotSessionTail {
   eventsPath: string;
   tailer: JsonlTailer;
   normalizer: CopilotNormalizerState;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   lastMtimeMs: number;
   lastSize: number;
@@ -702,6 +713,7 @@ function createCopilotNormalizerState(): CopilotNormalizerState {
 export function normalizeCopilotEventLine(
   rawLine: string,
   state: CopilotNormalizerState,
+  journal?: TurnJournal,
 ): UnifiedEvent[] {
   let parsed: unknown;
   try {
@@ -720,7 +732,20 @@ export function normalizeCopilotEventLine(
   const data = asRecord(record.data) ?? {};
   const ts = asString(record.timestamp) ?? new Date().toISOString();
   const id = asString(record.id) ?? `cop-${state.seq + 1}`;
-  const turnId = asString(data.turnId);
+  const turns = (state.turns ??= new CopilotTurns());
+  const step =
+    typeof data.turnId === "number"
+      ? String(data.turnId)
+      : asString(data.turnId);
+  const interactionId = asString(data.interactionId);
+  const turnId = turns.owner(
+    type,
+    interactionId,
+    step,
+    type === "permission.completed"
+      ? "permission:" + asString(data.requestId)
+      : asString(data.toolCallId),
+  );
 
   type UnifiedEventInput = UnifiedEvent extends infer E
     ? E extends UnifiedEvent
@@ -731,7 +756,15 @@ export function normalizeCopilotEventLine(
   const out: UnifiedEvent[] = [];
   const push = (ev: UnifiedEventInput) => {
     state.seq += 1;
-    out.push({ ...ev, seq: state.seq } as UnifiedEvent);
+    const event = { ...ev, seq: state.seq } as UnifiedEvent;
+    turns.observe(
+      event,
+      type,
+      step,
+      asString(record.timestamp),
+      data.delivery !== "idle" && data.delivery !== undefined,
+    );
+    out.push(event);
   };
 
   switch (type) {
@@ -805,8 +838,8 @@ export function normalizeCopilotEventLine(
     }
 
     case "assistant.turn_start": {
-      state.questionId = undefined;
       state.turnRunning = true;
+      state.stepEnded = false;
       state.sawError = false;
       push({
         ts,
@@ -840,7 +873,9 @@ export function normalizeCopilotEventLine(
         // into the Work Log and keeps trailing replies as `assistant_final`.
         const phase: AssistantMessagePhase | undefined = hasTools
           ? "commentary"
-          : undefined;
+          : data.phase === "final_answer"
+            ? "final"
+            : undefined;
         push({
           ts,
           ...(turnId ? { turnId } : {}),
@@ -861,6 +896,7 @@ export function normalizeCopilotEventLine(
       const toolTitle = asString(data.toolTitle);
       if (!mcpServerName && readQuestions("copilot", toolName, args)) {
         state.questionId = callId;
+        state.questionTurnId = turnId;
       }
       const kind = classifyCopilotToolKind(toolName, mcpServerName);
       const summary = summarizeCopilotToolCall(toolName, args, toolTitle);
@@ -883,6 +919,7 @@ export function normalizeCopilotEventLine(
       const callId = asString(data.toolCallId) ?? id;
       if (state.questionId === callId) {
         state.questionId = undefined;
+        state.questionTurnId = undefined;
       }
       const resultRec = asRecord(data.result);
       const shellRec = asRecord(data.shellExecution);
@@ -920,8 +957,11 @@ export function normalizeCopilotEventLine(
       const reqId = asString(data.requestId) ?? id;
       state.pendingPermissionIds.add(reqId);
       const kind = asString(asRecord(data.permissionRequest)?.kind);
+      (state.permissions ??= new Map()).set(reqId, {
+        turnId,
+        recorded: !!kind,
+      });
       if (kind) {
-        (state.recordedPermissions ??= new Set()).add(reqId);
         push({
           ts,
           turnId,
@@ -942,7 +982,9 @@ export function normalizeCopilotEventLine(
       const reqId = asString(data.requestId);
       if (reqId) {
         state.pendingPermissionIds.delete(reqId);
-        if (state.recordedPermissions?.delete(reqId)) {
+        const permission = state.permissions?.get(reqId);
+        state.permissions?.delete(reqId);
+        if (permission?.recorded) {
           const result = asString(asRecord(data.result)?.kind);
           const decision =
             result === "approved"
@@ -972,21 +1014,64 @@ export function normalizeCopilotEventLine(
       break;
     }
 
+    case "session.fusion_completed":
+    case "session.usage_checkpoint": {
+      turns.retireEnded("checkpoint");
+      break;
+    }
     case "abort":
     case "assistant.turn_end":
     case "session.shutdown":
     case "session.error": {
-      state.turnRunning = false;
-      state.pendingPermissionIds.clear();
-      state.recordedPermissions?.clear();
-      state.questionId = undefined;
+      if (type === "session.shutdown") {
+        state.pendingPermissionIds.clear();
+        state.permissions?.clear();
+        state.questionId = undefined;
+        state.questionTurnId = undefined;
+        state.turnRunning = false;
+        state.stepEnded = false;
+        state.turns = undefined;
+        push({ ts, type: "turn_status", status: "idle", sessionEnded: true });
+        break;
+      }
+      state.stepEnded = true;
+      if (type !== "assistant.turn_end") {
+        // A late terminal can belong to an earlier, overlapping request.
+        const unowned = !turnId && !turns.stillWorking();
+        for (const requestId of state.pendingPermissionIds) {
+          if (
+            unowned ||
+            (turnId && state.permissions?.get(requestId)?.turnId === turnId)
+          ) {
+            state.pendingPermissionIds.delete(requestId);
+            state.permissions?.delete(requestId);
+          }
+        }
+        if (unowned || (turnId && state.questionTurnId === turnId)) {
+          state.questionId = undefined;
+          state.questionTurnId = undefined;
+        }
+      }
       if (type === "abort") {
+        const aborted = turns.abort(turnId);
+        if (
+          aborted &&
+          journal &&
+          (interactionId || journal.acceptsAbort(aborted.opener))
+        ) {
+          journal.interrupt(
+            aborted.opener,
+            aborted.last,
+            turnCompletion(
+              "interrupted",
+              aborted.started,
+              Date.parse(asString(record.timestamp) ?? ""),
+            ).durationMs,
+          );
+        }
         break;
       }
       const failed = type === "session.error";
-      if (failed) {
-        state.sawError = true;
-      }
       push({
         ts,
         ...(turnId ? { turnId } : {}),
@@ -1008,6 +1093,24 @@ export function normalizeCopilotEventLine(
       break;
   }
 
+  // A log can start in the middle of an unowned step. Completing a tool
+  // cannot end that step, but may release a step that has already ended.
+  if (
+    state.stepEnded &&
+    (type === "assistant.turn_end" ||
+      type === "abort" ||
+      type === "session.error" ||
+      type === "tool.execution_complete" ||
+      type === "permission.completed")
+  ) {
+    state.turnRunning =
+      !!state.questionId ||
+      state.pendingPermissionIds.size > 0 ||
+      turns.stillWorking();
+    if (type === "session.error") {
+      state.sawError = !state.turnRunning;
+    }
+  }
   return out;
 }
 
@@ -1461,6 +1564,11 @@ export class CopilotDriver implements AgentDriver {
       onConfigUpdate: (nativeId, update) => {
         this.applyCopilotConfigUpdate(nativeId, update, true);
       },
+      beginTurn: createTurnStarter(
+        this.activeTails,
+        (nativeId) => this.getTurnJournal(nativeId),
+        this.newJournal,
+      ),
       onTurnStart: (nativeId) => {
         this.lastErrorBySession.delete(nativeId);
       },
@@ -1497,9 +1605,7 @@ export class CopilotDriver implements AgentDriver {
           eventType === "assistant.turn_end"
         );
       },
-      onPollDisk: async (nativeId) => {
-        await this.pollSessionTail(nativeId, true);
-      },
+      onPollDisk: (nativeId) => this.pollSessionTail(nativeId, true),
       onSessionChanged: async (nativeId) => {
         await this.emitSessionUpdate(nativeId);
       },
@@ -1628,6 +1734,21 @@ export class CopilotDriver implements AgentDriver {
       return undefined;
     }
     return this.buildSessionSnapshot(nativeId);
+  }
+
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.managed.getTurnJournal(nativeId)
+    );
+  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
+
+  private attachJournal(nativeId: string): TurnJournal {
+    return this.managed.attachTurnJournal(nativeId, () =>
+      this.newJournal(nativeId),
+    );
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
@@ -4014,6 +4135,7 @@ export class CopilotDriver implements AgentDriver {
         eventsPath,
         tailer: new JsonlTailer(eventsPath),
         normalizer: createCopilotNormalizerState(),
+        journal: this.attachJournal(nativeId),
         events: [],
         lastMtimeMs: 0,
         lastSize: 0,
@@ -4033,12 +4155,16 @@ export class CopilotDriver implements AgentDriver {
   private async pollSessionTail(
     nativeId: string,
     emitEvents: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const tail = await this.ensureTail(nativeId);
     if (!tail) {
-      return;
+      return false;
     }
-    await this.pollTail(tail, emitEvents);
+    // A watcher may already have sampled the file before this send.
+    if (tail.polling) {
+      await tail.polling;
+    }
+    return this.pollTail(tail, emitEvents);
   }
 
   private async pollTail(
@@ -4052,9 +4178,13 @@ export class CopilotDriver implements AgentDriver {
       await tail.polling;
       return false;
     }
-    let changed = false;
+    let verified = false;
     const run = async () => {
       const result = await tail.tailer.readNewLines();
+      // A read can outlive its watcher. A late reset must not rebind the new reader.
+      if (this.activeTails.get(tail.nativeId) !== tail) {
+        return;
+      }
       const shouldEmit =
         emitEvents ||
         tail.pendingEmitEvents ||
@@ -4062,8 +4192,8 @@ export class CopilotDriver implements AgentDriver {
       tail.pendingEmitEvents = false;
       if (result.truncated) {
         tail.events = [];
+        tail.journal = this.attachJournal(tail.nativeId);
         tail.normalizer = createCopilotNormalizerState();
-        changed = true;
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
@@ -4073,21 +4203,26 @@ export class CopilotDriver implements AgentDriver {
       }
       tail.lastSize = result.size;
       for (const line of result.lines) {
-        const normalized = normalizeCopilotEventLine(line, tail.normalizer);
+        const normalized = normalizeCopilotEventLine(
+          line,
+          tail.normalizer,
+          tail.journal,
+        );
         for (const ev of normalized) {
           tail.events.push(ev);
-          changed = true;
           if (shouldEmit) {
             this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
           }
         }
       }
+      verified = result.mtimeMs > 0 && tail.tailer.offset === result.size;
+      tail.journal.reconcile(this.id, tail.events, tail.tailer.hasPartialLine);
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;
     });
     await tail.polling;
-    return changed;
+    return verified && this.activeTails.get(tail.nativeId) === tail;
   }
 
   private async buildSessionSnapshot(
