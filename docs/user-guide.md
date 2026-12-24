@@ -358,6 +358,26 @@ The default HTTP origin is `http://127.0.0.1:23333`. Inspect the running instanc
 
 `PATCH /api/v1/podium/settings/workspace-access` sets `allowOutsideWorkspaceAccess` to `true` or `false`. Supply the target `ownerNodeId` and, for a paired computer, its `endpointId`. This persistent change [requires Admin authentication](podium/experience.md#local-file-previews) even on localhost.
 
+### Reload the VS Code window
+
+`POST /api/v1/workspace/reloadWindow` runs **Developer: Reload Window** in the VS Code window serving the request, even if another window has focus. It takes no request body and follows the [control API access rules](#access-and-authentication).
+
+For a direct local connection without an Admin key, run
+
+```bash
+curl -X POST http://127.0.0.1:23333/api/v1/workspace/reloadWindow
+```
+
+If an Admin key is configured, add `-H "Authorization: Bearer $AM_ADMIN_KEY"`. AM sends `202 Accepted` before asking VS Code to reload and runs at most one reload command at a time. Reloading interrupts connections and can stop active turns managed by Podium. If you use a tunnel, you may need to [forward the port again](#reconnect-after-a-vs-code-window-reload).
+
+Scripts can check when a new AM instance is ready. The old instance can still answer `GET /health` just after the POST.
+
+1. Before the POST, record `serverInstanceId` from `GET /api/v1/podium/settings`.
+2. After the POST, poll the same endpoint until the ID changes. Allow for temporary connection failures and set a timeout. If it expires, check VS Code for a pending save prompt and the **Agent Maestro** Output channel for errors.
+3. If several windows share a port, another window may take over during reload. The `workspace` field in `GET /api/v1/info` gives only the first folder. Resume workspace operations automatically only if that folder uniquely identifies the expected workspace. Otherwise, pause and verify the serving window manually.
+
+### Command Palette
+
 Use these Command Palette actions to manage the extension:
 
 - **Agent Maestro: Start API Server**, **Stop API Server**, **Restart API Server**, **Get API Server Status**.

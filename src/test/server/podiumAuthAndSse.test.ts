@@ -1,6 +1,9 @@
+import { createAdaptorServer } from "@hono/node-server";
 import { OpenAPIHono } from "@hono/zod-openapi";
 import * as assert from "assert";
 import * as fs from "fs/promises";
+import { EventEmitter, once } from "node:events";
+import { mock } from "node:test";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
@@ -16,6 +19,7 @@ import type {
 import { ProxyServer, type ProxyServerOptions } from "../../server/ProxyServer";
 import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
 import { getEffectiveBrowserOrigin } from "../../server/middleware/originMiddleware";
+import { logger } from "../../utils/logger";
 import { localRequest } from "./localRequest";
 
 const ADMIN = "admin-key-0123456789";
@@ -606,6 +610,137 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
       assert.strictEqual((await res.body!.getReader().read()).done, true);
     } finally {
       ctrl.abort();
+      await proxy.stop();
+    }
+  });
+
+  test("workspace reload requires control API access and runs once after the 202 response finishes", async () => {
+    const { proxy, app } = createServer(webDir);
+    const url = "/api/v1/workspace/reloadWindow";
+    const execute = mock.method(
+      vscode.commands,
+      "executeCommand",
+      async () => {},
+    );
+    try {
+      assert.strictEqual(
+        (await app.request(url, { method: "POST" })).status,
+        403,
+      );
+      proxy.setAdminApiKey(ADMIN);
+      proxy.setLlmApiKey(LLM);
+      assert.strictEqual(
+        (await localRequest(app, url, { method: "POST" })).status,
+        401,
+      );
+      const denied = await localRequest(app, url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${LLM}` },
+      });
+      assert.strictEqual(denied.status, 401);
+      const headers = { authorization: `Bearer ${ADMIN}` };
+      assert.strictEqual((await app.request(url, { headers })).status, 404);
+
+      const outgoing = Object.assign(new EventEmitter(), { statusCode: 202 });
+      const res = await app.request(
+        url,
+        { method: "POST", headers },
+        { outgoing },
+      );
+      assert.strictEqual(res.status, 202);
+      assert.deepStrictEqual(await res.json(), {
+        message: "VS Code window reload requested.",
+      });
+      assert.strictEqual(execute.mock.callCount(), 0);
+      outgoing.emit("finish");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      outgoing.emit("finish");
+      assert.deepStrictEqual(
+        execute.mock.calls.map((call) => call.arguments),
+        [["workbench.action.reloadWindow"]],
+      );
+    } finally {
+      execute.mock.restore();
+      await proxy.stop();
+    }
+  });
+
+  test("workspace reload coalesces HTTP requests while the command is pending and allows a later retry", async () => {
+    const { proxy, app } = createServer(webDir);
+    const server = createAdaptorServer({
+      fetch: app.fetch,
+      overrideGlobalObjects: false,
+    });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const execute = mock.method(
+      vscode.commands,
+      "executeCommand",
+      () => pending,
+    );
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      assert.ok(address && typeof address === "object");
+      const url = `http://127.0.0.1:${address.port}/api/v1/workspace/reloadWindow`;
+      const post = async () => {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "accept-encoding": "gzip" },
+        });
+        assert.strictEqual(res.status, 202);
+        assert.deepStrictEqual(await res.json(), {
+          message: "VS Code window reload requested.",
+        });
+      };
+      await post();
+      await post();
+      assert.strictEqual(execute.mock.callCount(), 1);
+      release();
+      await post();
+      assert.strictEqual(execute.mock.callCount(), 2);
+    } finally {
+      release();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      execute.mock.restore();
+      await proxy.stop();
+    }
+  });
+
+  test("workspace reload skips a failed response and allows retries after a rejected command", async () => {
+    const { proxy, app } = createServer(webDir);
+    const failure = new Error("Reload failed");
+    const execute = mock.method(vscode.commands, "executeCommand", async () => {
+      throw failure;
+    });
+    const log = mock.method(logger, "error", () => {});
+    try {
+      for (const [statusCode, expectedCalls] of [
+        [500, 0],
+        [202, 1],
+        [202, 2],
+      ]) {
+        const outgoing = Object.assign(new EventEmitter(), { statusCode });
+        const res = await app.request(
+          "http://localhost/api/v1/workspace/reloadWindow",
+          {
+            method: "POST",
+            headers: { host: "localhost" },
+          },
+          { incoming: { socket: { remoteAddress: "127.0.0.1" } }, outgoing },
+        );
+        assert.strictEqual(res.status, 202);
+        outgoing.emit("finish");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.strictEqual(execute.mock.callCount(), expectedCalls);
+      }
+      assert.strictEqual(log.mock.calls[0].arguments[1], failure);
+    } finally {
+      log.mock.restore();
+      execute.mock.restore();
       await proxy.stop();
     }
   });
