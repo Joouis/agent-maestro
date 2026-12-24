@@ -67,8 +67,14 @@ export function getComposerState({
     : isRunning
       ? "steer"
       : "start";
+  // An idle Agy process can be released while the user types. Starting the
+  // next turn still goes through Podium's managed ACP controller.
+  const resumeAgy =
+    session.agentId === "antigravity" &&
+    mode === "start" &&
+    session.controlMode === "discovered";
   const route = JSON.stringify([
-    session.controlMode,
+    resumeAgy ? "managed" : session.controlMode,
     mode,
     mode === "steer" ? session.activeTurnId : observation,
   ]);

@@ -284,6 +284,86 @@ describe("Composer", () => {
     expect(textarea.disabled).toBe(true);
   });
 
+  it("keeps an Agy draft ready when Podium releases its idle process", async () => {
+    const session = makeSession({
+      id: "antigravity:idle",
+      agentId: "antigravity",
+      lockState: "available",
+    });
+    const { props, rerenderWith } = renderComposer(session);
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "确认" } });
+    rerenderWith({ ...session, controlMode: "discovered" });
+
+    expect(input).toHaveProperty("value", "确认");
+    expect(screen.queryByText(/Session changed/)).toBeNull();
+    expect(screen.queryByText("Use current session")).toBeNull();
+    expect(props.onSendMessage).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(input).toHaveProperty("value", ""));
+    expect(props.onSendMessage).toHaveBeenCalledExactlyOnceWith(
+      "确认",
+      "start",
+    );
+  });
+
+  it("keeps a restored Agy draft blocked during reconnect and an external lock", () => {
+    const session = makeSession({
+      id: "antigravity:reconnect",
+      agentId: "antigravity",
+    });
+    const replyDrafts = new ReplyDrafts();
+    const first = renderComposer(session, { replyDrafts });
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "keep this" },
+    });
+    first.unmount();
+    const released = { ...session, controlMode: "discovered" as const };
+    const { props, rerenderWith } = renderComposer(released, {
+      replyDrafts,
+      streamConnected: false,
+    });
+    const input = screen.getByRole("textbox");
+    fireEvent.keyDown(input, { key: "Enter" });
+    rerenderWith(
+      {
+        ...released,
+        lockState: "busy",
+        capabilities: { ...session.capabilities, sendMessage: false },
+      },
+      { streamConnected: true },
+    );
+    expect(input).toHaveProperty("disabled", true);
+    expect(props.onSendMessage).not.toHaveBeenCalled();
+    rerenderWith(
+      { ...released, lockState: "available" },
+      { streamConnected: true },
+    );
+    expect(input).toHaveProperty("value", "keep this");
+    expect(screen.getByRole("button", { name: "Send message" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+    expect(props.onSendMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps the duplicate warning for an uncertain Agy send after idle release", async () => {
+    const session = makeSession({
+      id: "antigravity:uncertain",
+      agentId: "antigravity",
+    });
+    const send = vi.fn().mockRejectedValue(new TypeError("Connection lost"));
+    const { rerenderWith } = renderComposer(session, { onSendMessage: send });
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "continue" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText(/Delivery uncertain/);
+    rerenderWith({ ...session, controlMode: "discovered" });
+    expect(screen.getByRole("alert").textContent).toMatch(/may duplicate/);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("leaves the placeholder blank and shows only Stop during a non-steerable turn", () => {
     const runningSession = makeSession({
       agentId: "antigravity",
