@@ -255,13 +255,13 @@
   .podium-transcript-stack
     > [data-reading-group]:has(
       + :is(
-        [data-reading-key^="assistant:"],
-        [data-reading-key^="error:"],
-        [data-reading-key^="outcome:"],
-        [data-reading-key^="tool:"],
-        [data-reading-key^="result:"],
-        [data-turn-files]
-      )
+          [data-reading-key^="assistant:"],
+          [data-reading-key^="error:"],
+          [data-reading-key^="outcome:"],
+          [data-reading-key^="tool:"],
+          [data-reading-key^="result:"],
+          [data-turn-files]
+        ):not([data-reading-group])
     ),
   .podium-transcript-stack
     > [data-reading-key^="activity:"][data-turn-continues]:has(
@@ -270,13 +270,13 @@
   .podium-transcript-stack
     > [data-reading-key^="activity:"]:has(
       + :is(
-        [data-reading-key^="assistant:"],
-        [data-reading-key^="error:"],
-        [data-reading-key^="outcome:"],
-        [data-reading-key^="tool:"],
-        [data-reading-key^="result:"],
-        [data-turn-files]
-      )
+          [data-reading-key^="assistant:"],
+          [data-reading-key^="error:"],
+          [data-reading-key^="outcome:"],
+          [data-reading-key^="tool:"],
+          [data-reading-key^="result:"],
+          [data-turn-files]
+        ):not([data-reading-group])
     ) {
     margin-block-end: 0.5rem;
   }
