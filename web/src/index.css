@@ -115,10 +115,10 @@
 }
 
 @media (pointer: coarse) {
-  /* Prevent double-tap and pinch zoom across mobile browsers and standalone PWAs. */
+  /* Suppress double-tap zoom in mobile browsers while preserving pinch-to-zoom. */
   html,
   body {
-    touch-action: pan-x pan-y;
+    touch-action: manipulation;
   }
 
   /* Small form controls can leave the visual viewport zoomed after editing. */
@@ -128,6 +128,14 @@
     select
   ):enabled {
     font-size: max(1rem, 16px);
+  }
+}
+
+@media (pointer: coarse) and (display-mode: standalone) {
+  /* Lock accidental pinch-zoom only inside installed standalone mobile PWAs. */
+  html,
+  body {
+    touch-action: pan-x pan-y;
   }
 }
 
