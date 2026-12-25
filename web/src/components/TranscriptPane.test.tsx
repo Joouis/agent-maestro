@@ -1496,6 +1496,346 @@ describe("Recorded Codex questions", () => {
     ).toBe(false);
   });
 
+  it("does not apply a settled sent receipt from call_a+call_b to newly arrived call_c", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const eventsAB: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_a",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI",
+      },
+      {
+        type: "tool_result",
+        callId: "call_a",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "request_user_input_async",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_b",
+        phase: "final",
+        seq: 5,
+        ts,
+        turnId: "t1",
+        text: "Format?\n- JSON\n- Text",
+      },
+      {
+        type: "tool_result",
+        callId: "call_b",
+        seq: 6,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const eventsABC: UnifiedEvent[] = [
+      ...eventsAB,
+      {
+        type: "tool_call",
+        callId: "call_c",
+        name: "request_user_input_async",
+        seq: 7,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Color?", options: ["Blue", "Green"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_c",
+        phase: "final",
+        seq: 8,
+        ts,
+        turnId: "t1",
+        text: "Color?\n- Blue\n- Green",
+      },
+      {
+        type: "tool_result",
+        callId: "call_c",
+        seq: 9,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const managedSession = (observedRequestId: string) =>
+      makeSession({
+        controlMode: "managed",
+        status: "waiting_question",
+        observedRequestId,
+        activeTurnId: "t1",
+        capabilities: {
+          ...makeSession().capabilities,
+          steerTurn: true,
+        },
+      });
+    const { rerender } = renderPane(eventsAB, {
+      replyDrafts,
+      session: managedSession("call_b"),
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    });
+    expect(screen.getByText("Answer sent.")).toBeTruthy();
+
+    // call_c arrives before the user-message echo: the expanded card must stay
+    // interactive instead of inheriting call_a+call_b's settled "sent" receipt.
+    rerender(
+      pane(eventsABC, {
+        replyDrafts,
+        session: managedSession("call_c"),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(screen.queryByText("Answer sent.")).toBeNull();
+    expect(screen.getByRole("button", { name: /^Local$/ })).toBeTruthy();
+  });
+
+  it("migrates unsent prefix answers when another async call arrives mid-edit", () => {
+    const replyDrafts = new ReplyDrafts();
+    const eventsA: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: {
+          questions: [
+            { title: "Target?", options: ["Local", "CI"] },
+            { title: "Note?" },
+          ],
+        },
+      },
+      {
+        type: "assistant_text",
+        id: "call_a",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI\n\nNote?",
+      },
+      {
+        type: "tool_result",
+        callId: "call_a",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const eventsAB: UnifiedEvent[] = [
+      ...eventsA,
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "request_user_input_async",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_b",
+        phase: "final",
+        seq: 5,
+        ts,
+        turnId: "t1",
+        text: "Format?\n- JSON\n- Text",
+      },
+      {
+        type: "tool_result",
+        callId: "call_b",
+        seq: 6,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const managedSession = (observedRequestId: string) =>
+      makeSession({
+        controlMode: "managed",
+        status: "waiting_question",
+        observedRequestId,
+        activeTurnId: "t1",
+        capabilities: {
+          ...makeSession().capabilities,
+          steerTurn: true,
+        },
+      });
+    const { rerender } = renderPane(eventsA, {
+      replyDrafts,
+      session: managedSession("call_a"),
+      onSendMessage: vi.fn().mockResolvedValue(undefined),
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    // Select Q1 ("CI") and type Q2 ("keep me") without submitting yet.
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+      target: { value: "keep me" },
+    });
+
+    // call_b arrives in the same turn; Q1 and Q2 answers must survive migration
+    // and the merged card should resume on the first unanswered question (Q3).
+    rerender(
+      pane(eventsAB, {
+        replyDrafts,
+        session: managedSession("call_b"),
+        onSendMessage: vi.fn().mockResolvedValue(undefined),
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(screen.getByText("Question 3 of 3")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+    expect(
+      (screen.getByLabelText("Custom answer 2") as HTMLInputElement).value,
+    ).toBe("keep me");
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+    expect(
+      screen.getByRole("button", { name: /^CI$/ }).getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
+  it("keeps delivery-unconfirmed warning visible when an idle async answer switches the session to running before settling", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const events: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_idle",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_idle",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI",
+      },
+      {
+        type: "tool_result",
+        callId: "call_idle",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "turn_status",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "idle",
+      },
+    ];
+    let rejectSend!: (err: Error) => void;
+    const onSendMessage = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectSend = reject;
+        }),
+    );
+    const idleSession = makeSession({
+      controlMode: "managed",
+      status: "idle",
+      observedRequestId: undefined,
+      capabilities: {
+        ...makeSession().capabilities,
+        sendMessage: true,
+      },
+    });
+    const { rerender } = renderPane(events, {
+      replyDrafts,
+      session: idleSession,
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    expect(onSendMessage).toHaveBeenCalledOnce();
+
+    // Session transitions to running before HTTP response or user_message echo arrives.
+    rerender(
+      pane(events, {
+        replyDrafts,
+        session: makeSession({
+          controlMode: "managed",
+          status: "running",
+          observedRequestId: undefined,
+          activeTurnId: "t2",
+          capabilities: {
+            ...makeSession().capabilities,
+            sendMessage: true,
+          },
+        }),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(screen.getByText(/Sending answer/i)).toBeTruthy();
+
+    await act(async () => {
+      rejectSend(new TypeError("Failed to fetch"));
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Delivery unconfirmed",
+    );
+  });
+
   it("renders recorded blocking Codex request_user_input prompts and answers", () => {
     const blockingCall: UnifiedEvent = {
       seq: 2,

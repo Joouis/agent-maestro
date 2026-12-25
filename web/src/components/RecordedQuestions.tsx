@@ -99,9 +99,18 @@ export function RecordedQuestions({
   const stepTitleRef = useRef<HTMLDivElement>(null);
   const moveFocusOnStepRef = useRef(false);
   const hasActivatedRef = useRef(active);
+  const interactedRef = useRef(false);
+  const hadDraftRef = useRef(Boolean(draft));
   useEffect(() => {
-    if (active && !hasActivatedRef.current) {
-      hasActivatedRef.current = true;
+    const activatedNow = active && !hasActivatedRef.current;
+    const hydratedDraft =
+      active &&
+      !interactedRef.current &&
+      !hadDraftRef.current &&
+      Boolean(draft);
+    if (active) hasActivatedRef.current = true;
+    hadDraftRef.current = Boolean(draft);
+    if (activatedNow || hydratedDraft) {
       const saved = draft?.answers ?? {};
       const firstUnanswered = prompt.questions.findIndex(
         (q, i) => !answerValue(q, saved[i]),
@@ -110,7 +119,7 @@ export function RecordedQuestions({
         firstUnanswered !== -1 ? firstUnanswered : Math.max(0, total - 1),
       );
     }
-  }, [active, draft?.answers, prompt.questions, total]);
+  }, [active, draft, prompt.questions, total]);
   const currentStep = Math.min(step, Math.max(0, total - 1));
   useEffect(() => {
     if (step >= total) setStep(Math.max(0, total - 1));
@@ -122,12 +131,14 @@ export function RecordedQuestions({
   }, [currentStep]);
 
   const goToStep = (next: number) => {
+    interactedRef.current = true;
     moveFocusOnStepRef.current = true;
     setStep(next);
   };
 
   const edit = (index: number, value: QuestionAnswers[string]) => {
     if (!action) return;
+    interactedRef.current = true;
     const next = { ...answers, [index]: value };
     action.drafts.editRequest(
       action.sessionId,

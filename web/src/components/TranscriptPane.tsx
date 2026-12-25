@@ -558,7 +558,11 @@ export function TranscriptPane({
     }
     const match = drafts.findRequest(session.id, (id, d) => {
       if (id === trailingPromptRequestId) return false;
-      if (!d.phase && !d.uncertain) return false;
+      // Only treat in-flight or delivery-unconfirmed submissions as blocking
+      // overlaps; settled "sent"/"queued" receipts belong to the earlier call
+      // set and must not mark newly arrived questions as already answered.
+      const inFlight = d.phase === "sending" || d.phase === "cancelling";
+      if (!inFlight && !d.uncertain) return false;
       return (
         trailingPromptRequestId.startsWith(`${id}+`) ||
         trailingCodexPrompts.some((b) => b.id === id)
@@ -585,6 +589,54 @@ export function TranscriptPane({
         hasUnansweredCompletedCodexPrompt)
         ? trailingPromptRequestId
         : undefined;
+    // Before pruning, if another async question call arrived in the same turn
+    // while the user was still filling out an earlier prefix draft, migrate
+    // those answers into the new combined draft so typed/selected work isn't lost.
+    if (
+      activeCodexPromptId &&
+      combinedTrailingPrompt &&
+      trailingCodexPrompts.length > 1
+    ) {
+      const combinedSignature = JSON.stringify(
+        combinedTrailingPrompt.questions,
+      );
+      const alreadyHasCombined = drafts.readRequest(
+        session.id,
+        activeCodexPromptId,
+        combinedSignature,
+      );
+      if (!alreadyHasCombined) {
+        const prefixDraft = drafts.findRequest(session.id, (id, d) => {
+          if (id === activeCodexPromptId || d.phase || d.uncertain) {
+            return false;
+          }
+          if (!activeCodexPromptId.startsWith(`${id}+`)) return false;
+          const prefixIds = id.split("+");
+          if (prefixIds.length >= trailingCodexPrompts.length) return false;
+          const prefixPrompts = trailingCodexPrompts.slice(0, prefixIds.length);
+          if (prefixPrompts.some((b, idx) => b.id !== prefixIds[idx])) {
+            return false;
+          }
+          const expectedPrefixSig = JSON.stringify(
+            prefixPrompts.flatMap((b) => b.prompt!.questions),
+          );
+          return d.signature === expectedPrefixSig;
+        });
+        if (
+          prefixDraft &&
+          Object.values(prefixDraft.draft.answers).some(
+            (a) => a.selected.length || a.text,
+          )
+        ) {
+          drafts.editRequest(
+            session.id,
+            activeCodexPromptId,
+            combinedSignature,
+            { ...prefixDraft.draft.answers },
+          );
+        }
+      }
+    }
     drafts.pruneRequests(session.id, (id, signature) => {
       const request = pendingInteractions.find((item) => item.requestId === id);
       if (request) return requestSignature(request) === signature;
@@ -604,7 +656,15 @@ export function TranscriptPane({
               trailingCodexPrompts.some((b) => b.id === id)))
       ) {
         const existing = drafts.readRequest(session.id, id, signature);
-        if (existing?.phase || existing?.uncertain) return true;
+        const inFlight =
+          existing?.phase === "sending" || existing?.phase === "cancelling";
+        if (
+          id === trailingPromptRequestId
+            ? Boolean(existing?.phase || existing?.uncertain)
+            : Boolean(inFlight || existing?.uncertain)
+        ) {
+          return true;
+        }
       }
       if (id !== observedQuestionId) return false;
       // A partial history may not include the observed Codex question yet.
@@ -1068,14 +1128,29 @@ export function TranscriptPane({
         queued: false,
         send: (answers) => onSendMessage(serialize(answers), "start"),
       };
-    } else if (matchesLiveObservation || hasUnansweredCompletedCodexPrompt) {
+    } else {
+      // Keep a non-sending action attached when an existing draft or overlap
+      // is still in flight or delivery-unconfirmed (e.g. an idle async answer
+      // transitioned the session to "running" before the HTTP response or
+      // user-message echo arrived), so status/retry warnings remain visible.
       const prior = drafts.readRequest(
         session.id,
         trailingPromptRequestId,
         JSON.stringify(combinedTrailingPrompt.questions),
       );
-      if (prior?.phase || prior?.uncertain || prior?.error || unresolvedOverlap)
+      const hasUnresolved = Boolean(
+        prior?.phase === "sending" ||
+        prior?.phase === "cancelling" ||
+        prior?.uncertain ||
+        unresolvedOverlap,
+      );
+      if (
+        hasUnresolved ||
+        ((matchesLiveObservation || hasUnansweredCompletedCodexPrompt) &&
+          (prior?.phase || prior?.error))
+      ) {
         questionAction = draft;
+      }
     }
   }
   const mergedTrailingPromptIds =
