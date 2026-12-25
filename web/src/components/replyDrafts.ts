@@ -109,6 +109,17 @@ export class ReplyDrafts {
     const draft = this.requests.get(sessionId)?.get(requestId);
     return draft?.signature === signature ? draft : undefined;
   }
+  findRequest(
+    sessionId: string,
+    match: (requestId: string, draft: RequestDraft) => boolean,
+  ): { requestId: string; draft: RequestDraft } | undefined {
+    const requests = this.requests.get(sessionId);
+    if (!requests) return undefined;
+    for (const [requestId, draft] of requests) {
+      if (match(requestId, draft)) return { requestId, draft };
+    }
+    return undefined;
+  }
   editRequest(
     sessionId: string,
     requestId: string,

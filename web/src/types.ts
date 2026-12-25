@@ -324,6 +324,7 @@ export type UnifiedEvent =
       sessionEnded?: boolean;
       completion?: TurnCompletion;
       status: SessionStatus;
+      aborted?: boolean;
       error?: string;
     };
 

@@ -4,7 +4,10 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import { codexQuestionReply } from "../../agents/codexQuestionReply";
+import {
+  codexQuestionReplies,
+  codexQuestionReply,
+} from "../../agents/codexQuestionReply";
 import {
   CodexAppServerClient,
   type CodexAppServerClientOptions,
@@ -240,9 +243,364 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       await assert.rejects(answer("q2", "Changed?"), /question/);
       await record({ type: "task_complete", turn_id: "earlier" });
       await answer("q2");
+      // Answering both unanswered async calls from the same turn together also succeeds.
+      await driver.sendMessage(id, {
+        text: codexQuestionReplies([
+          { callId: "q1", index: 0, question: "Choose?", answer: "Yes" },
+          { callId: "q2", index: 0, question: "Choose?", answer: "No" },
+        ]),
+        mode: "steer",
+        expectedTurnId: "turn",
+      });
       await record({ type: "task_complete", turn_id: "turn" });
       await assert.rejects(answer("q2"), /question/);
-      assert.strictEqual(steers, 1);
+      assert.strictEqual(steers, 2);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("answers an unanswered async question after its turn finishes idle via turn/start without resuming stale questions", async () => {
+    const id = "00000000-0000-4000-8000-000000000113";
+    const file = await writeRollout(tmpDir, id);
+    const record = (payload: object) =>
+      fs.appendFile(
+        file,
+        JSON.stringify({ type: "event_msg", payload }) + "\n",
+      );
+    await record({ type: "task_started", turn_id: "t1" });
+    await record({
+      type: "item_completed",
+      turn_id: "t1",
+      item: {
+        id: "q_a",
+        type: "AgentMessage",
+        delivery: "async",
+        questions: [{ title: "Target?", options: ["Local", "CI"] }],
+        content: [{ text: "Target?\n- Local\n- CI" }],
+      },
+    });
+    await record({
+      type: "item_completed",
+      turn_id: "t1",
+      item: {
+        id: "q_b",
+        type: "AgentMessage",
+        delivery: "async",
+        questions: [{ title: "Format?", options: ["JSON", "Text"] }],
+        content: [{ text: "Format?\n- JSON\n- Text" }],
+      },
+    });
+    await record({ type: "task_complete", turn_id: "t1" });
+
+    let spawns = 0;
+    const startedTexts: string[] = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        spawns++;
+        return new CodexAppServerClient({
+          ...opts,
+          transport: new ScriptedTransport((method, params) => {
+            if (method === "thread/resume") {
+              return { result: { thread: { status: { type: "idle" } } } };
+            }
+            if (method === "turn/start") {
+              const rec = params as { input?: { text?: string }[] };
+              startedTexts.push(rec?.input?.[0]?.text ?? "");
+              return { result: { turn: { id: "t2" } } };
+            }
+            return { result: {} };
+          }),
+        });
+      },
+    });
+
+    try {
+      await driver.listSessions();
+      // Malformed / incomplete question envelopes must be rejected rather than sent as ordinary text.
+      await assert.rejects(
+        driver.sendMessage(id, {
+          text: '<send_user_message_question_reply>\n[{"questionItemId":"[\\"request_user_input_async\\",\\"q_a\\",0]","question":"Target?","answer":""}]\n</send_user_message_question_reply>',
+          mode: "start",
+        }),
+        /question/,
+      );
+      await assert.rejects(
+        driver.sendMessage(id, {
+          text: "<send_user_message_question_reply>\nnot json\n</send_user_message_question_reply>",
+          mode: "start",
+        }),
+        /question/,
+      );
+      assert.strictEqual(spawns, 0);
+
+      // Stale / mismatched question reply must fail before spawning app-server.
+      await assert.rejects(
+        driver.sendMessage(id, {
+          text: codexQuestionReply("q_stale", [{ title: "Old?" }], ["No"]),
+          mode: "start",
+        }),
+        /question/,
+      );
+      assert.strictEqual(spawns, 0);
+
+      // Post-completion non-metadata response_item makes the turn ineligible until a clean completion.
+      await fs.appendFile(
+        file,
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "unrelated_tool",
+            output: [{ type: "input_text", text: "ok" }],
+          },
+        }) + "\n",
+      );
+      await assert.rejects(
+        driver.sendMessage(id, {
+          text: codexQuestionReplies([
+            { callId: "q_a", index: 0, question: "Target?", answer: "CI" },
+            { callId: "q_b", index: 0, question: "Format?", answer: "JSON" },
+          ]),
+          mode: "start",
+        }),
+        /question/,
+      );
+      assert.strictEqual(spawns, 0);
+
+      // Clean turn with mixed non-string function_call_output BEFORE task_complete succeeds,
+      // and concurrent second submission is rejected before dispatching a duplicate turn/start.
+      const cleanId = "00000000-0000-4000-8000-000000000114";
+      const cleanFile = await writeRollout(tmpDir, cleanId);
+      const recordClean = (payload: object, type = "event_msg") =>
+        fs.appendFile(cleanFile, JSON.stringify({ type, payload }) + "\n");
+      await recordClean({ type: "task_started", turn_id: "t1" });
+      await recordClean(
+        {
+          type: "function_call_output",
+          call_id: "unrelated_tool",
+          output: [{ type: "input_text", text: "ok" }],
+        },
+        "response_item",
+      );
+      await recordClean({
+        type: "item_completed",
+        turn_id: "t1",
+        item: {
+          id: "q_a",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Target?", options: ["Local", "CI"] }],
+          content: [{ text: "Target?\n- Local\n- CI" }],
+        },
+      });
+      await recordClean({
+        type: "item_completed",
+        turn_id: "t1",
+        item: {
+          id: "q_b",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Format?", options: ["JSON", "Text"] }],
+          content: [{ text: "Format?\n- JSON\n- Text" }],
+        },
+      });
+      await recordClean({ type: "task_complete", turn_id: "t1" });
+      await driver.listSessions();
+
+      // Valid combined reply for the finished turn's unanswered questions starts the next turn.
+      const combined = codexQuestionReplies([
+        { callId: "q_a", index: 0, question: "Target?", answer: "CI" },
+        { callId: "q_b", index: 0, question: "Format?", answer: "JSON" },
+      ]);
+      const outcomes = await Promise.allSettled([
+        driver.sendMessage(cleanId, { text: combined, mode: "start" }),
+        driver.sendMessage(cleanId, { text: combined, mode: "start" }),
+      ]);
+      const fulfilled = outcomes.filter((r) => r.status === "fulfilled");
+      const rejected = outcomes.filter((r) => r.status === "rejected");
+      assert.strictEqual(fulfilled.length, 1);
+      assert.strictEqual(rejected.length, 1);
+      assert.deepStrictEqual(fulfilled[0].value, {
+        action: "started",
+        turnId: "t2",
+      });
+      assert.ok(
+        rejected[0].reason instanceof AgentControlError &&
+          rejected[0].reason.code === "session_busy",
+      );
+      assert.strictEqual(spawns, 1);
+      assert.deepStrictEqual(startedTexts, [combined]);
+
+      // Aborted trailing turn with async question must be rejected without spawning app-server.
+      const abortedId = "00000000-0000-4000-8000-000000000115";
+      const abortedFile = await writeRollout(tmpDir, abortedId);
+      const recordAborted = (payload: object) =>
+        fs.appendFile(
+          abortedFile,
+          JSON.stringify({ type: "event_msg", payload }) + "\n",
+        );
+      await recordAborted({ type: "task_started", turn_id: "t_abort" });
+      await recordAborted({
+        type: "item_completed",
+        turn_id: "t_abort",
+        item: {
+          id: "q_aborted",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Abort?", options: ["Yes", "No"] }],
+          content: [{ text: "Abort?\n- Yes\n- No" }],
+        },
+      });
+      await recordAborted({ type: "turn_aborted", turn_id: "t_abort" });
+      await driver.listSessions();
+      await assert.rejects(
+        driver.sendMessage(abortedId, {
+          text: codexQuestionReply("q_aborted", [{ title: "Abort?" }], ["Yes"]),
+          mode: "start",
+        }),
+        /question/,
+      );
+      assert.strictEqual(spawns, 1);
+
+      // Failed trailing task_complete (even with non-message payload.error) must be rejected.
+      const failedId = "00000000-0000-4000-8000-000000000116";
+      const failedFile = await writeRollout(tmpDir, failedId);
+      const recordFailed = (payload: object) =>
+        fs.appendFile(
+          failedFile,
+          JSON.stringify({ type: "event_msg", payload }) + "\n",
+        );
+      await recordFailed({ type: "task_started", turn_id: "t_fail" });
+      await recordFailed({
+        type: "item_completed",
+        turn_id: "t_fail",
+        item: {
+          id: "q_failed",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Retry?", options: ["Yes", "No"] }],
+          content: [{ text: "Retry?\n- Yes\n- No" }],
+        },
+      });
+      await recordFailed({
+        type: "task_complete",
+        turn_id: "t_fail",
+        error: { code: 500 },
+      });
+      await driver.listSessions();
+      await assert.rejects(
+        driver.sendMessage(failedId, {
+          text: codexQuestionReply("q_failed", [{ title: "Retry?" }], ["Yes"]),
+          mode: "start",
+        }),
+        /question/,
+      );
+      assert.strictEqual(spawns, 1);
+
+      // An ordinary send already in flight blocks a competing question reply.
+      const raceId = "00000000-0000-4000-8000-000000000117";
+      const raceFile = await writeRollout(tmpDir, raceId);
+      const recordRace = (payload: object) =>
+        fs.appendFile(
+          raceFile,
+          JSON.stringify({ type: "event_msg", payload }) + "\n",
+        );
+      await recordRace({ type: "task_started", turn_id: "t_race" });
+      await recordRace({
+        type: "item_completed",
+        turn_id: "t_race",
+        item: {
+          id: "q_race",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Proceed?", options: ["Yes", "No"] }],
+          content: [{ text: "Proceed?\n- Yes\n- No" }],
+        },
+      });
+      await recordRace({ type: "task_complete", turn_id: "t_race" });
+      await driver.listSessions();
+      const [ordinaryOutcome, questionOutcome] = await Promise.allSettled([
+        driver.sendMessage(raceId, { text: "Ordinary follow-up" }),
+        driver.sendMessage(raceId, {
+          text: codexQuestionReply("q_race", [{ title: "Proceed?" }], ["Yes"]),
+          mode: "start",
+        }),
+      ]);
+      assert.strictEqual(ordinaryOutcome.status, "fulfilled");
+      assert.strictEqual(questionOutcome.status, "rejected");
+      assert.ok(
+        questionOutcome.reason instanceof AgentControlError &&
+          questionOutcome.reason.code === "session_busy",
+      );
+
+      // A large (>512 KiB) tool output between two async question calls in the
+      // same turn must not drop the earlier question from disk verification.
+      const largeId = "00000000-0000-4000-8000-000000000118";
+      const largeFile = await writeRollout(tmpDir, largeId);
+      const recordLarge = (type: string, payload: object) =>
+        fs.appendFile(largeFile, JSON.stringify({ type, payload }) + "\n");
+      await recordLarge("event_msg", {
+        type: "task_started",
+        turn_id: "t_large",
+      });
+      await recordLarge("event_msg", {
+        type: "item_completed",
+        turn_id: "t_large",
+        item: {
+          id: "q_large_a",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Target?", options: ["Local", "CI"] }],
+          content: [{ text: "Target?\n- Local\n- CI" }],
+        },
+      });
+      await recordLarge("response_item", {
+        type: "function_call_output",
+        call_id: "tool_big",
+        output: "x".repeat(600 * 1024),
+      });
+      await recordLarge("event_msg", {
+        type: "item_completed",
+        turn_id: "t_large",
+        item: {
+          id: "q_large_b",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Format?", options: ["JSON", "Text"] }],
+          content: [{ text: "Format?\n- JSON\n- Text" }],
+        },
+      });
+      await recordLarge("event_msg", {
+        type: "task_complete",
+        turn_id: "t_large",
+      });
+      await driver.listSessions();
+      const largeCombined = codexQuestionReplies([
+        {
+          callId: "q_large_a",
+          index: 0,
+          question: "Target?",
+          answer: "CI",
+        },
+        {
+          callId: "q_large_b",
+          index: 0,
+          question: "Format?",
+          answer: "JSON",
+        },
+      ]);
+      const largeResult = await driver.sendMessage(largeId, {
+        text: largeCombined,
+        mode: "start",
+      });
+      assert.deepStrictEqual(largeResult, {
+        action: "started",
+        turnId: "t2",
+      });
     } finally {
       driver.dispose();
     }

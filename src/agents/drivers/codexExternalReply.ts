@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 
 import type { ExternalReplyState } from "../driver";
-import { readQuestions } from "../interactionSignals";
+import { type RecordedQuestion, readQuestions } from "../interactionSignals";
 import {
   AgentControlError,
   type ReplyLookup,
@@ -61,10 +61,14 @@ export function isDesktopCodexWriter(exe: string, parent: string): boolean {
   );
 }
 
+const RECENT_LINES_BYTES = 512 * 1024;
+const QUESTION_SCAN_CHUNK_BYTES = 512 * 1024;
+const QUESTION_SCAN_MAX_BYTES = 8 * 1024 * 1024;
+
 async function recentLines(file: string) {
   const { fh, size } = await openSafeRegularFile(file, Number.MAX_SAFE_INTEGER);
   try {
-    const count = Math.min(size, 512 * 1024);
+    const count = Math.min(size, RECENT_LINES_BYTES);
     const buf = Buffer.alloc(count);
     if (
       !count ||
@@ -82,67 +86,195 @@ async function recentLines(file: string) {
   }
 }
 
-/** Recheck the open question on disk right before dispatch. Never resume the owner's thread. */
-export async function pendingCodexQuestion(file: string, callId: string) {
+/** Yield complete lines newest-first in bounded chunks up to `maxBytes` from EOF. */
+async function* reverseLines(
+  file: string,
+  maxBytes: number = QUESTION_SCAN_MAX_BYTES,
+  chunkBytes: number = QUESTION_SCAN_CHUNK_BYTES,
+): AsyncGenerator<string> {
+  const { fh, size } = await openSafeRegularFile(file, Number.MAX_SAFE_INTEGER);
   try {
-    const finished = new Set<string>();
-    for (const line of await recentLines(file)) {
+    if (!size) {
+      return;
+    }
+    const scanFloor = Math.max(0, size - maxBytes);
+    let chunkEnd = size;
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    while (chunkEnd > scanFloor) {
+      const chunkStart = Math.max(scanFloor, chunkEnd - chunkBytes);
+      const chunkLen = chunkEnd - chunkStart;
+      const chunkBuf = Buffer.allocUnsafe(chunkLen);
+      const { bytesRead } = await fh.read(chunkBuf, 0, chunkLen, chunkStart);
+      if (bytesRead !== chunkLen) {
+        return;
+      }
+      const combined = carry.length
+        ? Buffer.concat([chunkBuf, carry])
+        : chunkBuf;
+      let completeStart = 0;
+      if (chunkStart > 0) {
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl >= 0) {
+          carry = Buffer.from(combined.subarray(0, firstNl));
+          completeStart = firstNl + 1;
+        } else {
+          carry = Buffer.from(combined);
+          completeStart = combined.length;
+        }
+      } else {
+        carry = Buffer.alloc(0);
+      }
+      if (completeStart < combined.length) {
+        const lines = combined
+          .subarray(completeStart)
+          .toString("utf8")
+          .split("\n");
+        for (let i = lines.length - 1; i >= 0; i--) {
+          yield lines[i];
+        }
+      }
+      chunkEnd = chunkStart;
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
+export interface PendingCodexQuestionPrompt {
+  callId: string;
+  turnId: string;
+  questions: RecordedQuestion[];
+}
+
+export interface PendingCodexQuestions {
+  turnId: string;
+  finished: boolean;
+  prompts: PendingCodexQuestionPrompt[];
+}
+
+/**
+ * Recheck all unanswered async questions in the latest turn on disk right before dispatch.
+ * Stops at the most recent user message or turn boundary. When `allowFinished` is true,
+ * questions asked in a completed trailing turn remain eligible for a `turn/start` reply.
+ */
+export async function pendingCodexQuestions(
+  file: string,
+  options?: { allowFinished?: boolean },
+): Promise<PendingCodexQuestions | undefined> {
+  try {
+    const allowFinished = options?.allowFinished ?? false;
+    const completed = new Set<string>();
+    const aborted = new Set<string>();
+    const rejected = new Set<string>();
+    const reversed: PendingCodexQuestionPrompt[] = [];
+    let turnId: string | undefined;
+    // Scan backward in bounded chunks up to QUESTION_SCAN_MAX_BYTES until the
+    // trailing turn boundary so large tool outputs between async question calls
+    // in the same turn don't drop earlier prompts from the verified set.
+    for await (const line of reverseLines(file)) {
       if (!line.trim()) {
+        continue;
+      }
+      if (
+        !/"(?:message|function_call_output|task_complete|turn_aborted|task_started|user_message|UserMessage|questions)"/.test(
+          line,
+        )
+      ) {
         continue;
       }
       const record = JSON.parse(line);
       const ev = record?.payload;
-      if (
-        record?.type === "response_item" &&
-        ev?.type === "function_call_output" &&
-        ev.call_id === callId &&
-        ev.output?.trim() !== '{"accepted":true}'
-      ) {
-        return;
+      if (record?.type === "response_item") {
+        if (ev?.type === "message" && ev.role === "user") {
+          break;
+        }
+        if (
+          ev?.type === "function_call_output" &&
+          typeof ev.call_id === "string"
+        ) {
+          const accepted =
+            typeof ev.output === "string" &&
+            ev.output.trim() === '{"accepted":true}';
+          if (!accepted) {
+            rejected.add(ev.call_id);
+          }
+        }
+        continue;
       }
       if (record?.type !== "event_msg") {
         continue;
       }
       if (ev?.type === "task_complete" || ev?.type === "turn_aborted") {
-        if (typeof ev.turn_id !== "string" || !ev.turn_id) {
+        if (
+          typeof ev.turn_id !== "string" ||
+          !ev.turn_id ||
+          ev.turn_id !== ev.turn_id.trim()
+        ) {
           return;
         }
-        finished.add(ev.turn_id);
+        if (ev.type === "turn_aborted" || ev.error) {
+          aborted.add(ev.turn_id);
+        } else {
+          completed.add(ev.turn_id);
+        }
         continue;
       }
       if (ev?.type === "task_started" || ev?.type === "user_message") {
-        return;
+        break;
       }
       if (ev?.type !== "item_completed") {
         continue;
       }
       const item = ev.item;
       if (item?.type === "UserMessage") {
-        return;
+        break;
       }
       if (item?.type !== "AgentMessage" || !item.questions?.length) {
         continue;
       }
       if (
-        finished.has(ev.turn_id) ||
-        item.id !== callId ||
         item.delivery !== "async" ||
+        typeof item.id !== "string" ||
+        !item.id ||
         typeof ev.turn_id !== "string" ||
         !ev.turn_id
       ) {
+        continue;
+      }
+      if (rejected.has(item.id)) {
+        continue;
+      }
+      if (aborted.has(ev.turn_id)) {
         return;
+      }
+      if (completed.has(ev.turn_id) && !allowFinished) {
+        return;
+      }
+      if (turnId && ev.turn_id !== turnId) {
+        break;
       }
       const questions = readQuestions(
         "codex",
         "request_user_input_async",
         item,
       );
-      return questions ? { turnId: ev.turn_id, questions } : undefined;
+      if (!questions) {
+        continue;
+      }
+      turnId = ev.turn_id;
+      reversed.push({ callId: item.id, turnId: ev.turn_id, questions });
     }
+    if (!turnId || !reversed.length || aborted.has(turnId)) {
+      return;
+    }
+    return {
+      turnId,
+      finished: completed.has(turnId),
+      prompts: reversed.reverse(),
+    };
   } catch {
     return;
   }
-  return;
 }
 
 /** Lines are newest first. A delayed task_complete can belong to a different turn. */

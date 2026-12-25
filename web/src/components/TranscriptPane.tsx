@@ -24,7 +24,7 @@ import {
   useSyncExternalStore,
 } from "react";
 
-import { codexQuestionReply } from "../../../src/agents/codexQuestionReply";
+import { codexQuestionReplies } from "../../../src/agents/codexQuestionReply";
 import { formatAgentSourceBadge } from "../agentMeta";
 import { ApiError } from "../api";
 import type { ResolvedTheme } from "../theme";
@@ -55,6 +55,7 @@ import {
 import { TurnFiles } from "./TurnFiles";
 import { TurnNavigator } from "./TurnNavigator";
 import { promptIndex } from "./promptIndex";
+import type { RecordedPrompt } from "./recordedInteractions";
 import { ReplyDrafts, requestSignature } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
@@ -436,12 +437,235 @@ export function TranscriptPane({
       session.source === "desktop")
       ? session.observedRequestId
       : undefined;
+  const trailingCodexPrompts = useMemo(() => {
+    if (agentId !== "codex") return [];
+    const found: Extract<
+      (typeof blocks)[number],
+      { kind: "assistant_final" }
+    >[] = [];
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.kind === "user_message") break;
+      if (
+        b.kind === "assistant_final" &&
+        b.prompt?.tool === "request_user_input_async"
+      ) {
+        found.push(b);
+      }
+    }
+    if (!found.length) return [];
+    const ordered = found.reverse();
+    // Keep only prompts belonging to the same trailing turn when turn IDs are recorded.
+    const turnById = new Map<string, string>();
+    for (const ev of events) {
+      if (ev.type === "assistant_text" && ev.turnId) {
+        turnById.set(ev.id, ev.turnId);
+      }
+    }
+    const latestTurnId = turnById.get(ordered[ordered.length - 1].id);
+    if (!latestTurnId) return ordered;
+    return ordered.filter((b) => turnById.get(b.id) === latestTurnId);
+  }, [agentId, blocks, events]);
+  const latestPrompt = trailingCodexPrompts[trailingCodexPrompts.length - 1];
+  const combinedTrailingPrompt: RecordedPrompt | undefined = useMemo(() => {
+    if (!latestPrompt?.prompt) return undefined;
+    if (trailingCodexPrompts.length === 1) return latestPrompt.prompt;
+    return {
+      agent: "codex",
+      tool: "request_user_input_async",
+      questions: trailingCodexPrompts.flatMap((b) => b.prompt!.questions),
+      text: trailingCodexPrompts.map((b) => b.prompt!.text).join("\n\n"),
+    };
+  }, [latestPrompt, trailingCodexPrompts]);
+  const trailingPromptRequestId =
+    trailingCodexPrompts.length > 0
+      ? trailingCodexPrompts.map((b) => b.id).join("+")
+      : undefined;
+  const trailingPromptTurnId = useMemo(() => {
+    if (!latestPrompt) return undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.type === "assistant_text" && ev.id === latestPrompt.id) {
+        return ev.turnId;
+      }
+    }
+    return undefined;
+  }, [events, latestPrompt]);
+
+  const trailingPromptAnsweredOrCompleted = useMemo(() => {
+    if (!latestPrompt) return { completed: false };
+    let completed = false;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.type === "assistant_text" && ev.id === latestPrompt.id) {
+        break;
+      }
+      if (ev.type === "user_message") {
+        return { completed: false };
+      }
+      if (ev.type === "turn_status") {
+        if (ev.status === "running") {
+          if (
+            !completed ||
+            (trailingPromptTurnId &&
+              ev.turnId &&
+              ev.turnId !== trailingPromptTurnId)
+          ) {
+            return { completed: false };
+          }
+          continue;
+        }
+        if (
+          ev.status === "idle" &&
+          (trailingPromptTurnId ? ev.turnId === trailingPromptTurnId : true)
+        ) {
+          if (
+            ev.aborted ||
+            ev.error ||
+            (ev.completion && ev.completion.outcome !== "completed")
+          ) {
+            return { completed: false };
+          }
+          completed = true;
+        }
+      }
+    }
+    return { completed };
+  }, [events, latestPrompt, trailingPromptTurnId]);
+
+  const hasUnansweredCompletedCodexPrompt =
+    session?.status === "idle" &&
+    !observedQuestionId &&
+    Boolean(latestPrompt) &&
+    trailingPromptAnsweredOrCompleted.completed;
+
+  const canSendCompletedCodexPrompt =
+    hasUnansweredCompletedCodexPrompt &&
+    !session.externalReplyBlockedReason &&
+    Boolean(
+      (session.capabilities.replyToExternalSession &&
+        session.externalReplyToken) ||
+      (session.capabilities.sendMessage && session.lockState !== "busy"),
+    );
+
+  const overlappingCodexDraft = useSyncExternalStore(drafts.subscribe, () => {
+    if (
+      !session ||
+      !trailingPromptRequestId ||
+      trailingCodexPrompts.length <= 1
+    ) {
+      return undefined;
+    }
+    const match = drafts.findRequest(session.id, (id, d) => {
+      if (id === trailingPromptRequestId) return false;
+      // Only treat in-flight or delivery-unconfirmed submissions as blocking
+      // overlaps; settled "sent"/"queued" receipts belong to the earlier call
+      // set and must not mark newly arrived questions as already answered.
+      const inFlight = d.phase === "sending" || d.phase === "cancelling";
+      if (!inFlight && !d.uncertain) return false;
+      return (
+        trailingPromptRequestId.startsWith(`${id}+`) ||
+        trailingCodexPrompts.some((b) => b.id === id)
+      );
+    });
+    return match ? `${match.requestId}\0${match.draft.signature}` : undefined;
+  });
+  const unresolvedOverlap = useMemo(() => {
+    if (!overlappingCodexDraft) return undefined;
+    const sep = overlappingCodexDraft.indexOf("\0");
+    if (sep === -1) return undefined;
+    return {
+      requestId: overlappingCodexDraft.slice(0, sep),
+      signature: overlappingCodexDraft.slice(sep + 1),
+    };
+  }, [overlappingCodexDraft]);
+
   useLayoutEffect(() => {
     // An idle Desktop row may still resolve to a live question after the detail probe.
     if (!session || !requestsReady || deliveryReady === false) return;
+    const activeCodexPromptId =
+      trailingPromptRequestId &&
+      (observedQuestionId === latestPrompt?.id ||
+        hasUnansweredCompletedCodexPrompt)
+        ? trailingPromptRequestId
+        : undefined;
+    // Before pruning, if another async question call arrived in the same turn
+    // while the user was still filling out an earlier prefix draft, migrate
+    // those answers into the new combined draft so typed/selected work isn't lost.
+    if (
+      activeCodexPromptId &&
+      combinedTrailingPrompt &&
+      trailingCodexPrompts.length > 1
+    ) {
+      const combinedSignature = JSON.stringify(
+        combinedTrailingPrompt.questions,
+      );
+      const alreadyHasCombined = drafts.readRequest(
+        session.id,
+        activeCodexPromptId,
+        combinedSignature,
+      );
+      if (!alreadyHasCombined) {
+        const prefixDraft = drafts.findRequest(session.id, (id, d) => {
+          if (id === activeCodexPromptId || d.phase || d.uncertain) {
+            return false;
+          }
+          if (!activeCodexPromptId.startsWith(`${id}+`)) return false;
+          const prefixIds = id.split("+");
+          if (prefixIds.length >= trailingCodexPrompts.length) return false;
+          const prefixPrompts = trailingCodexPrompts.slice(0, prefixIds.length);
+          if (prefixPrompts.some((b, idx) => b.id !== prefixIds[idx])) {
+            return false;
+          }
+          const expectedPrefixSig = JSON.stringify(
+            prefixPrompts.flatMap((b) => b.prompt!.questions),
+          );
+          return d.signature === expectedPrefixSig;
+        });
+        if (
+          prefixDraft &&
+          Object.values(prefixDraft.draft.answers).some(
+            (a) => a.selected.length || a.text,
+          )
+        ) {
+          drafts.editRequest(
+            session.id,
+            activeCodexPromptId,
+            combinedSignature,
+            { ...prefixDraft.draft.answers },
+          );
+        }
+      }
+    }
     drafts.pruneRequests(session.id, (id, signature) => {
       const request = pendingInteractions.find((item) => item.requestId === id);
       if (request) return requestSignature(request) === signature;
+      if (id === activeCodexPromptId && combinedTrailingPrompt) {
+        return JSON.stringify(combinedTrailingPrompt.questions) === signature;
+      }
+      // Preserve an in-flight or unconfirmed question submission while another
+      // async call arrives in the same turn (including when the session update
+      // announces the next call before its transcript block arrives).
+      if (
+        trailingPromptRequestId &&
+        combinedTrailingPrompt &&
+        (id === trailingPromptRequestId
+          ? JSON.stringify(combinedTrailingPrompt.questions) === signature
+          : trailingCodexPrompts.length > 1 &&
+            (trailingPromptRequestId.startsWith(`${id}+`) ||
+              trailingCodexPrompts.some((b) => b.id === id)))
+      ) {
+        const existing = drafts.readRequest(session.id, id, signature);
+        const inFlight =
+          existing?.phase === "sending" || existing?.phase === "cancelling";
+        if (
+          id === trailingPromptRequestId
+            ? Boolean(existing?.phase || existing?.uncertain)
+            : Boolean(inFlight || existing?.uncertain)
+        ) {
+          return true;
+        }
+      }
       if (id !== observedQuestionId) return false;
       // A partial history may not include the observed Codex question yet.
       const block = blocks.find(
@@ -457,6 +681,12 @@ export function TranscriptPane({
     drafts,
     session,
     observedQuestionId,
+    hasUnansweredCompletedCodexPrompt,
+    trailingCodexPrompts,
+    trailingPromptRequestId,
+    latestPrompt,
+    combinedTrailingPrompt,
+    unresolvedOverlap,
     requestsReady,
     deliveryReady,
     pendingInteractions,
@@ -813,36 +1043,51 @@ export function TranscriptPane({
     (!session.activeTurnId || session.activeTurnId === turnIndex.current?.id)
       ? activity.liveTool
       : undefined;
-  let latestPrompt: (typeof blocks)[number] | undefined;
-  if (agentId === "codex") {
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      const b = blocks[i];
-      if (b.kind === "user_message") {
-        break;
-      }
-      if (b.kind === "assistant_final" && b.prompt) {
-        latestPrompt = b;
-        break;
-      }
-    }
-  }
   let questionAction: QuestionAction | undefined;
   if (
     latestPrompt?.kind === "assistant_final" &&
-    latestPrompt.prompt &&
-    observedQuestionId === latestPrompt.id &&
+    combinedTrailingPrompt &&
+    trailingPromptRequestId &&
     requestsReady &&
     deliveryReady &&
     !pendingInteractions.length &&
     !awaitingEcho
   ) {
-    const { prompt, id: callId } = latestPrompt;
-    const draft = { drafts, sessionId: session.id, requestId: callId };
+    const callId = latestPrompt.id;
+    const draft: QuestionAction = {
+      drafts,
+      sessionId: session.id,
+      requestId: trailingPromptRequestId,
+      ...(unresolvedOverlap ? { unresolvedOverlap } : {}),
+    };
     const token =
       session.capabilities.replyToExternalSession && session.externalReplyToken;
-    const serialize = (answers: string[]) =>
-      codexQuestionReply(callId, prompt.questions, answers);
-    if (session.status === "waiting_question" && token) {
+    const serialize = (answers: string[]) => {
+      const entries: {
+        callId: string;
+        index: number;
+        question: string;
+        answer: string;
+      }[] = [];
+      let cursor = 0;
+      for (const b of trailingCodexPrompts) {
+        for (let i = 0; i < b.prompt!.questions.length; i++) {
+          entries.push({
+            callId: b.id,
+            index: i,
+            question: b.prompt!.questions[i].title,
+            answer: answers[cursor++],
+          });
+        }
+      }
+      return codexQuestionReplies(entries);
+    };
+    const matchesLiveObservation = observedQuestionId === callId;
+    if (
+      matchesLiveObservation &&
+      session.status === "waiting_question" &&
+      token
+    ) {
       questionAction = {
         ...draft,
         queued: true,
@@ -850,18 +1095,14 @@ export function TranscriptPane({
           onSendMessage(serialize(answers), "externalReply", token),
       };
     } else if (
+      matchesLiveObservation &&
       session.status === "waiting_question" &&
       session.controlMode !== "discovered" &&
       session.capabilities.sendMessage &&
       session.lockState !== "busy" &&
       session.capabilities.steerTurn &&
       session.activeTurnId &&
-      events.some(
-        (e) =>
-          e.type === "assistant_text" &&
-          e.id === callId &&
-          e.turnId === session.activeTurnId,
-      )
+      trailingPromptTurnId === session.activeTurnId
     ) {
       questionAction = {
         ...draft,
@@ -874,16 +1115,61 @@ export function TranscriptPane({
             session.activeTurnId,
           ),
       };
+    } else if (canSendCompletedCodexPrompt && token) {
+      questionAction = {
+        ...draft,
+        queued: true,
+        send: (answers) =>
+          onSendMessage(serialize(answers), "externalReply", token),
+      };
+    } else if (canSendCompletedCodexPrompt) {
+      questionAction = {
+        ...draft,
+        queued: false,
+        send: (answers) => onSendMessage(serialize(answers), "start"),
+      };
     } else {
+      // Keep a non-sending action attached when an existing draft or overlap
+      // is still in flight or delivery-unconfirmed (e.g. an idle async answer
+      // transitioned the session to "running" before the HTTP response or
+      // user-message echo arrived), so status/retry warnings remain visible.
       const prior = drafts.readRequest(
         session.id,
-        callId,
-        JSON.stringify(prompt.questions),
+        trailingPromptRequestId,
+        JSON.stringify(combinedTrailingPrompt.questions),
       );
-      if (prior?.phase || prior?.uncertain || prior?.error)
+      const hasUnresolved = Boolean(
+        prior?.phase === "sending" ||
+        prior?.phase === "cancelling" ||
+        prior?.uncertain ||
+        unresolvedOverlap,
+      );
+      if (
+        hasUnresolved ||
+        ((matchesLiveObservation || hasUnansweredCompletedCodexPrompt) &&
+          (prior?.phase || prior?.error))
+      ) {
         questionAction = draft;
+      }
     }
   }
+  const mergedTrailingPromptIds =
+    trailingCodexPrompts.length > 1 &&
+    (Boolean(questionAction) ||
+      hasUnansweredCompletedCodexPrompt ||
+      observedQuestionId === latestPrompt?.id)
+      ? new Set(trailingCodexPrompts.slice(0, -1).map((b) => b.id))
+      : undefined;
+  const trailingReadOnlyHint =
+    !questionAction &&
+    latestPrompt &&
+    !pendingInteractions.length &&
+    (waitingForQuestion ||
+      (hasUnansweredCompletedCodexPrompt &&
+        (session.lockState === "busy" ||
+          Boolean(session.externalReplyBlockedReason))))
+      ? (session.externalReplyBlockedReason ?? "Answer in the original client.")
+      : undefined;
   const canRename = Boolean(
     onRenameSession && session.capabilities.renameSession,
   );
@@ -1381,68 +1667,85 @@ export function TranscriptPane({
                   : "Waiting for messages in this session..."}
               </div>
             ) : (
-              blocks.map((block, index) => (
-                <Fragment
-                  key={
-                    block.kind === "work_log"
-                      ? activity.renderKey + block.key
-                      : `${session.id}-${block.kind}-${block.seq}-${block.id}`
-                  }
-                >
-                  {activity.headers.get(block)}
-                  <TranscriptBlockView
-                    block={block}
-                    hidden={
-                      block.kind === "work_log" && activity.hidden.has(block)
-                    }
-                    rangeId={
+              blocks.map((block, index) => {
+                if (
+                  block.kind === "assistant_final" &&
+                  mergedTrailingPromptIds?.has(block.id)
+                ) {
+                  return null;
+                }
+                const isLatestPrompt = block === latestPrompt;
+                return (
+                  <Fragment
+                    key={
                       block.kind === "work_log"
-                        ? activity.rangeId(block)
-                        : undefined
+                        ? activity.renderKey + block.key
+                        : `${session.id}-${block.kind}-${block.seq}-${block.id}`
                     }
-                    tools={activity.tools}
-                    liveTool={liveTool}
-                    deferGrouping={!replayComplete || !connected}
-                    expandedGroups={
-                      block.kind === "work_log"
-                        ? activity.review.get(block)
-                        : undefined
-                    }
-                    latestQuestion={block === latestPrompt}
-                    questionAction={
-                      block === latestPrompt ? questionAction : undefined
-                    }
-                    reveal={
-                      reveal &&
-                      block.kind === "work_log" &&
-                      block.steps.some((s) => s.seq === reveal.seq)
-                        ? reveal
-                        : undefined
-                    }
-                    now={todayDate}
-                    resolvedTheme={resolvedTheme}
-                    isStreaming={
-                      session.status === "running" &&
-                      !waitingForApproval &&
-                      !waitingForQuestion &&
-                      index === blocks.length - 1
-                    }
-                  />
-                  {summaries.has(block) && (
-                    <TurnFiles
-                      changes={summaries.get(block)!}
-                      remember={() => {
-                        if (!readingPositions?.has(session.id))
-                          rememberPosition();
-                      }}
-                      reveal={(link) => {
-                        activity.reveal(link.seq);
-                        setDestination({ sessionId: session.id, link });
-                      }}
+                  >
+                    {activity.headers.get(block)}
+                    <TranscriptBlockView
+                      block={block}
+                      hidden={
+                        block.kind === "work_log" && activity.hidden.has(block)
+                      }
+                      rangeId={
+                        block.kind === "work_log"
+                          ? activity.rangeId(block)
+                          : undefined
+                      }
+                      tools={activity.tools}
+                      liveTool={liveTool}
+                      deferGrouping={!replayComplete || !connected}
+                      expandedGroups={
+                        block.kind === "work_log"
+                          ? activity.review.get(block)
+                          : undefined
+                      }
+                      latestQuestion={isLatestPrompt}
+                      questionAction={
+                        isLatestPrompt ? questionAction : undefined
+                      }
+                      questionPromptOverride={
+                        isLatestPrompt && mergedTrailingPromptIds
+                          ? combinedTrailingPrompt
+                          : undefined
+                      }
+                      questionReadOnlyHint={
+                        isLatestPrompt ? trailingReadOnlyHint : undefined
+                      }
+                      reveal={
+                        reveal &&
+                        block.kind === "work_log" &&
+                        block.steps.some((s) => s.seq === reveal.seq)
+                          ? reveal
+                          : undefined
+                      }
+                      now={todayDate}
+                      resolvedTheme={resolvedTheme}
+                      isStreaming={
+                        session.status === "running" &&
+                        !waitingForApproval &&
+                        !waitingForQuestion &&
+                        index === blocks.length - 1
+                      }
                     />
-                  )}
-                </Fragment>
-              ))
+                    {summaries.has(block) && (
+                      <TurnFiles
+                        changes={summaries.get(block)!}
+                        remember={() => {
+                          if (!readingPositions?.has(session.id))
+                            rememberPosition();
+                        }}
+                        reveal={(link) => {
+                          activity.reveal(link.seq);
+                          setDestination({ sessionId: session.id, link });
+                        }}
+                      />
+                    )}
+                  </Fragment>
+                );
+              })
             )}
             {working && (
               <div

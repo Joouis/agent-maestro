@@ -287,7 +287,8 @@ export function buildTranscriptBlocks(
     if (event.type === "tool_call" || event.type === "tool_result") {
       const prompt = questions?.get(event.callId);
       if (prompt) {
-        if (agentId === "codex") continue;
+        if (agentId === "codex" && prompt.tool === "request_user_input_async")
+          continue;
         if (event.type === "tool_call") {
           if (
             !prompt.replies &&
@@ -556,7 +557,11 @@ export function buildTranscriptBlocks(
           closeWorkLog();
           blocks.push({
             kind: "assistant_final",
-            prompt: agentId === "codex" ? questions?.get(event.id) : undefined,
+            prompt:
+              agentId === "codex" &&
+              questions?.get(event.id)?.tool === "request_user_input_async"
+                ? questions.get(event.id)
+                : undefined,
             seq: event.seq,
             ts: event.ts,
             id: event.id,
@@ -1558,6 +1563,8 @@ export function TranscriptBlockView({
   deferGrouping,
   liveTool,
   questionAction,
+  questionPromptOverride,
+  questionReadOnlyHint,
   latestQuestion,
   reveal,
   now = new Date(),
@@ -1575,6 +1582,8 @@ export function TranscriptBlockView({
   hidden?: boolean;
   tools?: ToolChoices;
   questionAction?: QuestionAction;
+  questionPromptOverride?: RecordedPrompt;
+  questionReadOnlyHint?: string;
   latestQuestion?: boolean;
   reveal?: EditLink;
   now?: Date;
@@ -1675,12 +1684,16 @@ export function TranscriptBlockView({
             <RecordedQuestions
               key={
                 latestQuestion
-                  ? JSON.stringify([block.id, block.prompt.questions])
+                  ? JSON.stringify([
+                      block.id,
+                      (questionPromptOverride ?? block.prompt).questions,
+                    ])
                   : "recorded"
               }
               action={questionAction}
-              prompt={block.prompt}
+              prompt={questionPromptOverride ?? block.prompt}
               resolvedTheme={resolvedTheme}
+              readOnlyHint={questionReadOnlyHint}
             />
           ) : (
             <div className="podium-markdown text-slate-900 dark:text-slate-100">
@@ -1691,7 +1704,11 @@ export function TranscriptBlockView({
               />
             </div>
           )}
-          <MessageActionBar text={block.text} ts={block.ts} align="left" />
+          <MessageActionBar
+            text={questionPromptOverride?.text ?? block.text}
+            ts={block.ts}
+            align="left"
+          />
         </div>
       );
   }

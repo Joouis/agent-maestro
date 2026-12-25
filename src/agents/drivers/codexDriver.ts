@@ -8,8 +8,8 @@ import * as path from "path";
 import { createCliVersionCache, probeCliVersion } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
 import {
-  codexQuestionReplyId,
-  matchesCodexQuestion,
+  isCodexQuestionReplyEnvelope,
+  matchesCodexQuestionReply,
 } from "../codexQuestionReply";
 import type { AgentDriver, ExternalReplyState, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
@@ -72,7 +72,7 @@ import {
   completedThreadState,
   lookupCodexReply,
   matchesCodexReply,
-  pendingCodexQuestion,
+  pendingCodexQuestions,
   probeRolloutCompletion,
   submitCodexReply,
 } from "./codexExternalReply";
@@ -1402,6 +1402,7 @@ export class CodexRolloutNormalizer {
                 },
               }
             : {}),
+          ...(eventType === "turn_aborted" ? { aborted: true } : {}),
           ...(error ? { error } : {}),
         },
       ];
@@ -2289,6 +2290,8 @@ export class CodexDriver implements AgentDriver {
   >();
   /** Per-thread send admissions to block concurrent config mutations during send setup. */
   private readonly sendAdmissions = new Map<string, number>();
+  /** In-flight managed async-question replies per thread to prevent duplicate question delivery or competing starts. */
+  private readonly inFlightQuestionReplies = new Set<string>();
   /** Per-thread config overrides queued for the next `turn/start` (and reflected immediately in snapshots). */
   private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
   /** Live config observed from `thread/resume` responses. */
@@ -4165,16 +4168,32 @@ export class CodexDriver implements AgentDriver {
       }
       const readTurn = async () => {
         if (!questionId) {
-          if (send && codexQuestionReplyId(send.text.trim())) {
-            return;
+          const completedTurn = await probeRolloutCompletion(rollout);
+          if (typeof completedTurn !== "string") {
+            return completedTurn;
           }
-          return probeRolloutCompletion(rollout);
+          if (send && isCodexQuestionReplyEnvelope(send.text)) {
+            const pending = await pendingCodexQuestions(rollout, {
+              allowFinished: true,
+            });
+            if (
+              !pending ||
+              pending.turnId !== completedTurn ||
+              !matchesCodexQuestionReply(send.text, pending.prompts)
+            ) {
+              return;
+            }
+          }
+          return completedTurn;
         }
-        const pending = await pendingCodexQuestion(rollout, questionId);
+        const pending = await pendingCodexQuestions(rollout, {
+          allowFinished: false,
+        });
+        const latest = pending?.prompts[pending.prompts.length - 1];
         if (
           !pending ||
-          (send &&
-            !matchesCodexQuestion(send.text, questionId, pending.questions))
+          latest?.callId !== questionId ||
+          (send && !matchesCodexQuestionReply(send.text, pending.prompts))
         ) {
           return;
         }
@@ -4380,43 +4399,144 @@ export class CodexDriver implements AgentDriver {
       nativeId,
       (this.sendAdmissions.get(nativeId) ?? 0) + 1,
     );
+    const isQuestionReply = isCodexQuestionReplyEnvelope(text);
+    let reservedQuestionReply = false;
     try {
       const mode = input.mode ?? "auto";
-      const questionId = codexQuestionReplyId(text);
-      // A card can only steer its existing writer. Never resume an expired one to check an answer.
-      const runtime = questionId
-        ? this.runtimes.get(nativeId)
-        : await this.ensureThreadRuntime(nativeId);
-      if (!runtime) {
-        throw new AgentControlError(
-          "session_busy",
-          "This question is no longer available. Refresh the session.",
-        );
-      }
-      if (questionId) {
-        const file = await this.resolveFilePath(nativeId);
-        const current = file && (await pendingCodexQuestion(file, questionId));
+      let runtime: ThreadRuntimeState | undefined;
+      let dispatchMode = mode;
+      if (isQuestionReply) {
         if (
-          !current ||
-          mode !== "steer" ||
-          !input.expectedTurnId ||
-          this.runtimes.get(nativeId) !== runtime ||
-          runtime.status !== "running" ||
-          runtime.activeTurnId !== input.expectedTurnId ||
-          current.turnId !== input.expectedTurnId ||
-          !matchesCodexQuestion(text, questionId, current.questions) ||
-          this.getPendingInteractions(nativeId).length
+          this.inFlightQuestionReplies.has(nativeId) ||
+          (this.sendAdmissions.get(nativeId) ?? 0) > 1
         ) {
           throw new AgentControlError(
             "session_busy",
-            "This question is no longer available. Refresh the session.",
+            "A message or question reply is already in progress for this session.",
+          );
+        }
+        this.inFlightQuestionReplies.add(nativeId);
+        reservedQuestionReply = true;
+        const file = await this.resolveFilePath(nativeId);
+        if (mode === "steer") {
+          // A steer card can only target its existing writer. Never resume an expired one to check an answer.
+          runtime = this.runtimes.get(nativeId);
+          const current =
+            file &&
+            (await pendingCodexQuestions(file, { allowFinished: false }));
+          if (
+            !runtime ||
+            !current ||
+            !input.expectedTurnId ||
+            this.runtimes.get(nativeId) !== runtime ||
+            runtime.status !== "running" ||
+            runtime.activeTurnId !== input.expectedTurnId ||
+            current.turnId !== input.expectedTurnId ||
+            !matchesCodexQuestionReply(text, current.prompts) ||
+            this.getPendingInteractions(nativeId).length
+          ) {
+            throw new AgentControlError(
+              "session_busy",
+              "This question is no longer available. Refresh the session.",
+            );
+          }
+        } else {
+          // Answering an async question after its turn completed starts the next turn.
+          // Recheck disk first so a stale or invalid card never resumes a session.
+          dispatchMode = "start";
+          const completedTurn = file
+            ? await probeRolloutCompletion(file)
+            : undefined;
+          const current =
+            file && typeof completedTurn === "string"
+              ? await pendingCodexQuestions(file, { allowFinished: true })
+              : undefined;
+          if (
+            !file ||
+            typeof completedTurn !== "string" ||
+            !current ||
+            !current.finished ||
+            current.turnId !== completedTurn ||
+            !matchesCodexQuestionReply(text, current.prompts) ||
+            this.getPendingInteractions(nativeId).length
+          ) {
+            throw new AgentControlError(
+              "session_busy",
+              "This question is no longer available. Refresh the session.",
+            );
+          }
+          const existing = this.runtimes.get(nativeId);
+          if (existing?.activeTurnId || existing?.status === "running") {
+            throw new AgentControlError(
+              "session_busy",
+              "This question is no longer available. Refresh the session.",
+            );
+          }
+          runtime = await this.ensureThreadRuntime(nativeId);
+          const recheckRollout = await this.resolveFilePath(nativeId);
+          const recheckCompleted =
+            recheckRollout === file
+              ? await probeRolloutCompletion(recheckRollout)
+              : undefined;
+          const rechecked =
+            recheckRollout === file && typeof recheckCompleted === "string"
+              ? await pendingCodexQuestions(recheckRollout, {
+                  allowFinished: true,
+                })
+              : undefined;
+          if (
+            this.runtimes.get(nativeId) !== runtime ||
+            runtime.activeTurnId ||
+            runtime.status === "running" ||
+            this.getPendingInteractions(nativeId).length ||
+            recheckRollout !== file ||
+            recheckCompleted !== completedTurn ||
+            !rechecked ||
+            !rechecked.finished ||
+            rechecked.turnId !== current.turnId ||
+            !matchesCodexQuestionReply(text, rechecked.prompts)
+          ) {
+            if (
+              this.runtimes.get(nativeId) === runtime &&
+              runtime.status !== "running" &&
+              !runtime.activeTurnId &&
+              this.getPendingInteractions(nativeId).length === 0
+            ) {
+              this.scheduleIdleRelease(runtime);
+            }
+            throw new AgentControlError(
+              "session_busy",
+              "This question is no longer available. Refresh the session.",
+            );
+          }
+        }
+      } else {
+        if (this.inFlightQuestionReplies.has(nativeId)) {
+          throw new AgentControlError(
+            "session_busy",
+            "A question reply is already in progress for this session.",
+          );
+        }
+        runtime = await this.ensureThreadRuntime(nativeId);
+        if (this.inFlightQuestionReplies.has(nativeId)) {
+          if (
+            this.runtimes.get(nativeId) === runtime &&
+            runtime.status !== "running" &&
+            !runtime.activeTurnId &&
+            this.getPendingInteractions(nativeId).length === 0
+          ) {
+            this.scheduleIdleRelease(runtime);
+          }
+          throw new AgentControlError(
+            "session_busy",
+            "A question reply is already in progress for this session.",
           );
         }
       }
       this.clearIdleTimer(runtime);
       void this.ensureActiveTail(nativeId);
       const wireInput = [{ type: "text", text }];
-      if (runtime.activeTurnId && mode !== "start") {
+      if (runtime.activeTurnId && dispatchMode !== "start") {
         if (
           input.expectedTurnId &&
           runtime.activeTurnId !== input.expectedTurnId
@@ -4446,7 +4566,7 @@ export class CodexDriver implements AgentDriver {
               "Installed Codex CLI does not support turn/steer",
             );
           }
-          if (mode === "steer" || !isTurnNotRunningError(error)) {
+          if (dispatchMode === "steer" || !isTurnNotRunningError(error)) {
             throw this.translateRpcError(error);
           }
           // Turn ended just before steer arrived; fall through to turn/start in auto mode.
@@ -4454,7 +4574,7 @@ export class CodexDriver implements AgentDriver {
         }
       }
 
-      if (mode === "steer" && !runtime.activeTurnId) {
+      if (dispatchMode === "steer" && !runtime.activeTurnId) {
         throw new AgentControlError(
           "turn_not_running",
           "No active turn to steer",
@@ -4530,6 +4650,9 @@ export class CodexDriver implements AgentDriver {
         throw this.translateRpcError(error);
       }
     } finally {
+      if (reservedQuestionReply) {
+        this.inFlightQuestionReplies.delete(nativeId);
+      }
       const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
       if (remaining <= 0) {
         this.sendAdmissions.delete(nativeId);

@@ -611,6 +611,7 @@ export const UnifiedEventSchema = z
         TurnCompletionSchema.optional(),
       ),
       status: SessionStatusSchema,
+      aborted: z.boolean().optional(),
       error: z.string().optional(),
     }),
   ])
