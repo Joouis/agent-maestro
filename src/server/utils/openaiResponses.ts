@@ -830,11 +830,14 @@ const convertInputImageToVSCodePart = (
   return new vscode.LanguageModelTextPart(JSON.stringify(content));
 };
 
+type ResponsesContentPart =
+  ResponseInputContent | ResponseOutputText | { type: "input_audio" };
+
 /**
  * Convert a single input content part to VSCode part
  */
 export const convertInputContentToVSCodePart = (
-  content: ResponseInputContent | ResponseOutputText,
+  content: ResponsesContentPart,
 ): vscode.LanguageModelTextPart | vscode.LanguageModelDataPart => {
   // Encrypted reasoning belongs to top-level reasoning items, not message
   // text content. Never put ciphertext into the model's ordinary prompt.
@@ -852,6 +855,12 @@ export const convertInputContentToVSCodePart = (
       return new vscode.LanguageModelTextPart(content.text ?? "");
     case "input_image":
       return convertInputImageToVSCodePart(content);
+    case "input_audio":
+      // Serializing Codex WAV data URLs as text can crowd the preceding
+      // tool call out of the model context while leaving its result.
+      return new vscode.LanguageModelTextPart(
+        "[Audio omitted: audio input is unsupported.]",
+      );
     case "input_file":
       logger.warn("input_file not supported, serializing as JSON");
       return new vscode.LanguageModelTextPart(JSON.stringify(content));
@@ -891,7 +900,7 @@ const convertToolOutputToVSCodeParts = (
 
 const isConvertibleToolOutputPart = (
   part: unknown,
-): part is ResponseInputContent | ResponseOutputText => {
+): part is ResponsesContentPart => {
   if (!part || typeof part !== "object") {
     return false;
   }
@@ -901,6 +910,8 @@ const isConvertibleToolOutputPart = (
     case "input_text":
     case "output_text":
       return typeof content.text === "string";
+    case "input_audio":
+      return true;
     case "input_image":
       return (
         (content.image_url === null ||

@@ -3,6 +3,7 @@ import { GoogleGenAI } from "@google/genai";
 import { getRequestListener } from "@hono/node-server";
 import { OpenAPIHono } from "@hono/zod-openapi";
 import * as assert from "assert";
+import { encode } from "jpeg-js";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import OpenAI from "openai";
@@ -374,6 +375,110 @@ suite("Normalized history through official SDKs", () => {
     });
 
   for (const stream of [false, true]) {
+    for (const mode of ["send", "first chunk", "after output", "persistent"]) {
+      test(
+        "Responses limits 413 retries, " + mode + " stream=" + stream,
+        async () => {
+          const data = encode(
+            { width: 800, height: 600, data: Buffer.alloc(800 * 600 * 4, 127) },
+            95,
+          ).data;
+          const sizes: number[] = [];
+          const app = responsesApp({
+            ...modelMetadata,
+            sendRequest: async (
+              messages: vscode.LanguageModelChatMessage[],
+            ) => {
+              const part = messages
+                .flatMap((m) => m.content)
+                .find(
+                  (p) => p instanceof vscode.LanguageModelDataPart,
+                ) as vscode.LanguageModelDataPart;
+              sizes.push(part.data.byteLength);
+              const fail = new Error("Request Failed: 413");
+              if (
+                mode === "persistent" ||
+                (mode === "send" && sizes.length === 1)
+              ) {
+                throw fail;
+              }
+              return {
+                stream: (async function* () {
+                  if (sizes.length === 1) {
+                    if (mode === "after output") {
+                      yield new vscode.LanguageModelTextPart("partial");
+                    }
+                    throw fail;
+                  }
+                  yield new vscode.LanguageModelTextPart("done");
+                })(),
+                text: (async function* () {})(),
+              };
+            },
+          } as vscode.LanguageModelChat);
+          const image = {
+            type: "input_image",
+            image_url: "data:image/jpeg;base64," + data.toString("base64"),
+            detail: "auto",
+          };
+          const res = await app.request("/v1/responses", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: modelMetadata.id,
+              input: [{ role: "user", content: [image, image] }],
+              stream,
+            }),
+          });
+          const body = await res.text();
+          assert.strictEqual(sizes.length, mode === "after output" ? 1 : 2);
+          if (sizes.length === 2) {
+            assert.ok(sizes[1] < sizes[0]);
+          }
+          if (mode === "persistent" || mode === "after output") {
+            assert.match(body, /request_too_large/);
+          } else {
+            assert.match(body, /done/);
+            assert.ok(!body.includes("request_too_large"));
+          }
+        },
+      );
+    }
+    test(`Responses reports upstream 413 once (stream=${stream})`, async () => {
+      let attempts = 0;
+      const app = responsesApp({
+        ...modelMetadata,
+        sendRequest: async () => {
+          attempts++;
+          throw new Error(
+            'Request Failed: 413 {"error":{"message":"failed to parse request"}}',
+          );
+        },
+      } as vscode.LanguageModelChat);
+      const res = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: modelMetadata.id,
+          input: "hello",
+          stream,
+        }),
+      });
+      const body = await res.text();
+      assert.strictEqual(attempts, 1);
+      assert.strictEqual(res.status, stream ? 200 : 413);
+      const error = stream
+        ? JSON.parse(
+            body
+              .split("\n")
+              .filter((line) => line.startsWith("data: "))
+              .at(-1)!
+              .slice(6),
+          ).response.error
+        : JSON.parse(body).error;
+      assert.strictEqual(error.code, "request_too_large");
+      assert.match(error.message, /compact/i);
+    });
     test(`Responses classifies provider reasoning conflicts correctly (stream=${stream})`, async () => {
       const runtime = getThinkingRuntime()!;
       const model = {

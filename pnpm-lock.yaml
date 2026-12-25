@@ -25,9 +25,15 @@ importers:
       image-size:
         specifier: ^2.3.0
         version: 2.3.0
+      jpeg-js:
+        specifier: 0.4.4
+        version: 0.4.4
       openai:
         specifier: ^7.71.0
         version: 7.71.0(google-auth-library@10.5.0(supports-color@8.1.1))(undici@7.10.0)(ws@8.23.1)(zod@4.6.7)
+      pngjs:
+        specifier: 7.0.0
+        version: 7.0.0
       smol-toml:
         specifier: ^1.9.1
         version: 1.9.1
@@ -50,6 +56,9 @@ importers:
       "@types/node":
         specifier: ^22.20.7
         version: 22.20.7
+      "@types/pngjs":
+        specifier: ^6.0.5
+        version: 6.0.5
       "@types/vscode":
         specifier: ^1.140.0
         version: 1.140.0
@@ -1945,6 +1954,12 @@ packages:
     resolution:
       {
         integrity: sha512-F/Mcc4pD3YwXQCG50hb8BjB5RmrOere6hge7n2XHf0V8tpkZOVEjwYv9Ql7n0MpMn8Bv7+q12P9w6UHsBm0Sfw==,
+      }
+
+  "@types/pngjs@6.0.5":
+    resolution:
+      {
+        integrity: sha512-0k5eKfrA83JOZPppLtS2C7OUtyNAl2wKNxfyYl9Q5g9lPkgBl/9hNyAu6HuEH2J4XmIv2znEpkDd0SaZVxW6iQ==,
       }
 
   "@types/react-dom@19.3.0":
@@ -3999,6 +4014,12 @@ packages:
         integrity: sha512-8wb9Yw966OSxApiCt0K3yNJL8pnNeIv+OEq2YMidz4FKP6nonSRoOXc80iXY4JaN2FC11B9qsNmDsm+ZOfMROA==,
       }
 
+  jpeg-js@0.4.4:
+    resolution:
+      {
+        integrity: sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==,
+      }
+
   js-tokens@4.0.0:
     resolution:
       {
@@ -5082,6 +5103,13 @@ packages:
         integrity: sha512-C3FsVNH1udSEX48gGX1xfvwTWfsYWj5U+8/uK15BGzIGrKoUpghX8hWZwa/OFnakBiiVNmBvemTJR5mcy7iPcg==,
       }
     engines: { node: ">=4" }
+
+  pngjs@7.0.0:
+    resolution:
+      {
+        integrity: sha512-LKWqWJRhstyYo9pGvgor/ivk2w94eSjE3RGVuzLGlr3NmD8bf7RcYGze1mNdEHRP6TRP6rMuDHk5t44hnTRyow==,
+      }
+    engines: { node: ">=14.19.0" }
 
   possible-typed-array-names@1.1.0:
     resolution:
@@ -7369,6 +7397,10 @@ snapshots:
     dependencies:
       undici-types: 6.21.0
 
+  "@types/pngjs@6.0.5":
+    dependencies:
+      "@types/node": 22.20.7
+
   "@types/react-dom@19.3.0(@types/react@19.3.3)":
     dependencies:
       "@types/react": 19.3.3
@@ -8673,6 +8705,8 @@ snapshots:
 
   jju@1.4.0: {}
 
+  jpeg-js@0.4.4: {}
+
   js-tokens@4.0.0: {}
 
   js-yaml@4.1.0:
@@ -9496,6 +9530,8 @@ snapshots:
   pidtree@0.3.1: {}
 
   pify@3.0.0: {}
+
+  pngjs@7.0.0: {}
 
   possible-typed-array-names@1.1.0: {}
 

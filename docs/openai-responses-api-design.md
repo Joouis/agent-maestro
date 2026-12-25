@@ -21,6 +21,7 @@ Send the complete conversation history on each request. The Responses endpoint d
 | Explicit server `tool_search` execution                        | Rejected with HTTP 400; AM does not perform native hosted tool discovery.                                                                          |
 | Codex `agent_message`                                          | Plaintext content is retained with author/recipient provenance. Opaque `encrypted_content` cannot be used by VS Code LM.                           |
 | Base64 `input_image`                                           | Supported, including recognized image parts in function/custom outputs.                                                                            |
+| `input_audio` in messages and tool outputs                     | Replaced with an omission notice. The VS Code LM adapter cannot process audio. Send a transcript for audio analysis.                               |
 | URL/file-ID images and `input_file`                            | Serialized as textual metadata; AM does not fetch the referenced content.                                                                          |
 | Stable `web_search`, `web_search_2025_08_26`                   | Hosted Exa-backed search with URL citations; see below.                                                                                            |
 | Preview/unknown `web_search*` declarations                     | Rejected with HTTP 400, including `web_search_preview`.                                                                                            |
@@ -72,6 +73,7 @@ JSON `keepalive` events maintain Codex's SSE idle timer without replacing the Op
 
 - Invalid supported-contract inputs return structured HTTP 400 errors before dispatch.
 - Model resolution with no available fallback returns 404.
+- An upstream HTTP 413 returns HTTP 413 with `error.code` set to `request_too_large` for JSON. An open stream ends with `response.failed` and the same code in `response.error.code`. See [image resizing and retry limits](llm-compatibility.md#openai-responses).
 - Other failures return 500; unfinished requests time out after ten minutes, returning 504 before streaming.
 - Open streams use `response.failed` for errors/timeouts. Hosted-search output-budget exhaustion uses `response.incomplete` rather than successful completion.
 - A failed Exa attempt can yield a failed search item and a completed explanatory answer. Inspect item status as well as HTTP status.

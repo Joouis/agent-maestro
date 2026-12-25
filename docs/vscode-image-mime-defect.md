@@ -2,6 +2,8 @@
 
 Rechecked on 2026-10-15 against VS Code 1.142.0, commit `6d62b1d5dace93a33b3a6d3eca1317bd5e15bcb1`. The LM API still calls `resizeImage` without the source MIME type and leaves the declared MIME unchanged, so the workaround remains necessary. Recheck it when changing the minimum VS Code version.
 
+When bumping `engines.vscode`, also recheck [`projectedBytes`](../src/server/utils/responseImages.ts) against the canvas encoding and both rounded resize steps in `chatImageUtils.ts`. A 4096 × 1024 JPEG currently becomes 2048 × 512 and then 3072 × 768 before PNG encoding.
+
 ## Summary
 
 The VS Code Language Model API silently re-encodes images to PNG when sending

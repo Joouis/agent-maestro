@@ -1218,6 +1218,24 @@ suite("OpenAI Responses Conversion Utils Test Suite", () => {
       );
     });
 
+    test("omits audio in user messages without exposing encoded data", () => {
+      const [message] = convertResponsesInputToVSCode([
+        {
+          role: "user",
+          content: [
+            {
+              type: "input_audio",
+              input_audio: { format: "wav", data: "UklGRg==" },
+            },
+          ],
+        },
+      ] as any);
+      const part = message.content[0];
+      assert.ok(part instanceof vscode.LanguageModelTextPart);
+      assert.match(part.value, /audio.*omitted/i);
+      assert.ok(!part.value.includes("UklGRg=="));
+    });
+
     test("should convert input_image with base64 data URI to DataPart", () => {
       const base64Data =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -1392,6 +1410,49 @@ suite("OpenAI Responses Conversion Utils Test Suite", () => {
         vscode.LanguageModelChatMessageRole.User,
       );
     });
+
+    for (const type of ["custom_tool_call", "function_call"]) {
+      test(`keeps ${type} paired without sending audio as prompt text`, () => {
+        const audio = "data:audio/wav;base64," + "A".repeat(640060);
+        const messages = convertResponsesInputToVSCode([
+          {
+            type,
+            call_id: "call_audio",
+            name: "exec",
+            ...(type === "custom_tool_call"
+              ? { namespace: "functions", input: "test" }
+              : { arguments: "{}" }),
+          },
+          {
+            type: type + "_output",
+            call_id: "call_audio",
+            output: [
+              { type: "input_text", text: "Audio [0s, 30s]" },
+              ...Array.from({ length: 3 }, () => ({
+                type: "input_audio",
+                audio_url: audio,
+              })),
+              { type: "input_text", text: "done" },
+            ],
+          },
+        ] as any);
+        assert.strictEqual(messages.length, 2);
+        const call = messages[0].content[0];
+        const result = messages[1].content[0];
+        assert.ok(call instanceof vscode.LanguageModelToolCallPart);
+        assert.ok(result instanceof vscode.LanguageModelToolResultPart);
+        assert.strictEqual(call.callId, "call_audio");
+        assert.strictEqual(result.callId, call.callId);
+        const text = result.content.map((part) => {
+          assert.ok(part instanceof vscode.LanguageModelTextPart);
+          return part.value;
+        });
+        assert.ok(text.join("").length < 500);
+        assert.strictEqual(text[0], "Audio [0s, 30s]");
+        assert.strictEqual(text.at(-1), "done");
+        assert.match(text.join(""), /audio.*omitted/i);
+      });
+    }
 
     test("should preserve function_call_output images as DataPart", () => {
       const item = {

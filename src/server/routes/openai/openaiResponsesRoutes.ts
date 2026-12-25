@@ -70,6 +70,11 @@ import {
   prepareOpenAIResponsesTools,
 } from "../../utils/openaiResponsesWebSearch";
 import {
+  createImageWorkBudget,
+  payloadError,
+  shrinkHistoryImages,
+} from "../../utils/responseImages";
+import {
   WEB_SEARCH_PROVIDER_TIMEOUT_MS,
   WebSearchProvider,
 } from "../../webSearch/webSearchProvider";
@@ -153,6 +158,10 @@ Limitations:
         },
       },
       description: "Model not found",
+    },
+    413: {
+      content: { "application/json": { schema: CommonResponseError } },
+      description: "Upstream request too large",
     },
     500: {
       content: {
@@ -332,8 +341,10 @@ export function registerOpenaiResponsesRoutes(
       }
       let client = initialClient!;
 
-      logger.debug("/v1/responses payload:");
-      logger.debug(JSON.stringify(requestBody, null, 2));
+      if (logger.debugEnabled) {
+        logger.debug("/v1/responses payload:");
+        logger.debug(JSON.stringify(requestBody, null, 2));
+      }
       requestLifecycle = new LanguageModelRequestLifecycle(
         c.req.raw.signal,
         options.requestTimeoutMs,
@@ -351,6 +362,13 @@ export function registerOpenaiResponsesRoutes(
         client,
         convertResponsesInputToVSCode(input, instructions),
       );
+      const imageWork = createImageWorkBudget();
+      if (client.vendor === "copilot") {
+        await shrinkHistoryImages(vsCodeMessages, cancellationToken, {
+          tools: preparedTools.tools,
+          work: imageWork,
+        });
+      }
       lmChatMessages = vsCodeMessages;
 
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
@@ -394,28 +412,58 @@ export function registerOpenaiResponsesRoutes(
         });
       }
 
+      const lifecycle = requestLifecycle;
+      async function* responseParts() {
+        for (let attempt = 0; ; attempt++) {
+          let started = false;
+          try {
+            const sent = await sendLanguageModelRequest({
+              client,
+              messages: vsCodeMessages,
+              options: lmRequestOptions,
+              copilotConfiguration,
+              lifecycle,
+              resolve: resolveChatModelClient,
+            });
+            client = sent.client;
+            for await (const part of interruptibleLanguageModelStream(
+              sent.response.stream,
+              lifecycle,
+            )) {
+              started = true;
+              yield part;
+            }
+            return;
+          } catch (error) {
+            // Never replay a partially streamed response or resend unchanged input.
+            if (
+              attempt > 0 ||
+              started ||
+              client.vendor !== "copilot" ||
+              !payloadError(error) ||
+              cancellationToken.isCancellationRequested ||
+              !(await shrinkHistoryImages(vsCodeMessages, cancellationToken, {
+                retry: true,
+                work: imageWork,
+              }))
+            ) {
+              throw error;
+            }
+            logger.warn(
+              "Copilot returned HTTP 413 before output. Retrying once with smaller history images.",
+            );
+          }
+        }
+      }
       // 9. Handle non-streaming response
       if (!stream) {
-        const sent = await sendLanguageModelRequest({
-          client,
-          messages: vsCodeMessages,
-          options: lmRequestOptions,
-          copilotConfiguration,
-          lifecycle: requestLifecycle,
-          resolve: resolveChatModelClient,
-        });
-        const response = sent.response;
-        client = sent.client;
         let accumulatedText = "";
         const toolCalls: { callId: string; name: string; input: unknown }[] =
           [];
         const parts: ResponsesModelPart[] = [];
         let responseUsage: ResponseUsage | undefined;
 
-        for await (const chunk of interruptibleLanguageModelStream(
-          response.stream,
-          requestLifecycle,
-        )) {
+        for await (const chunk of responseParts()) {
           if (chunk instanceof vscode.LanguageModelTextPart) {
             accumulatedText += chunk.value;
             parts.push(chunk);
@@ -542,16 +590,6 @@ export function registerOpenaiResponsesRoutes(
             writeSSE,
             sequenceNumberRef,
             async (writeSSE) => {
-              const sent = await sendLanguageModelRequest({
-                client,
-                messages: vsCodeMessages,
-                options: lmRequestOptions,
-                copilotConfiguration,
-                lifecycle: requestLifecycle!,
-                resolve: resolveChatModelClient,
-              });
-              const response = sent.response;
-              client = sent.client;
               // Process stream
               const output: OutputItem[] = [];
               const reasoning = new ReasoningItems("provider");
@@ -607,10 +645,7 @@ export function registerOpenaiResponsesRoutes(
                 accumulatedText = "";
               };
 
-              for await (const chunk of interruptibleLanguageModelStream(
-                response.stream,
-                requestLifecycle!,
-              )) {
+              for await (const chunk of responseParts()) {
                 if (chunk instanceof vscode.LanguageModelTextPart) {
                   if (!chunk.value) {
                     continue;
@@ -871,7 +906,7 @@ export function registerOpenaiResponsesRoutes(
                   created_at: createdAt,
                   model: client.id,
                   output: [],
-                  error: {
+                  error: payloadError(error) ?? {
                     code:
                       error instanceof LanguageModelRequestTimeoutError
                         ? "request_timeout"
@@ -947,6 +982,17 @@ export function registerOpenaiResponsesRoutes(
       if (error instanceof LanguageModelClientDisconnectedError) {
         logger.info("/v1/responses | client disconnected");
         return new Response(null, { status: 499 });
+      }
+
+      const oversized = payloadError(error);
+      if (oversized) {
+        logger.warn("/v1/responses |", oversized.message);
+        return c.json(
+          {
+            error: { ...oversized, type: "invalid_request_error", param: null },
+          },
+          413,
+        );
       }
 
       logger.error("✕ /v1/responses |", error);

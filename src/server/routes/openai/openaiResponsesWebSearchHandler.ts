@@ -35,6 +35,7 @@ import {
   PreparedOpenAIResponsesTools,
   runOpenAIResponsesWebSearchLoop,
 } from "../../utils/openaiResponsesWebSearch";
+import { payloadError } from "../../utils/responseImages";
 import { WebSearchProvider } from "../../webSearch/webSearchProvider";
 
 interface OpenAIResponsesWebSearchHandlerOptions {
@@ -341,15 +342,21 @@ export async function handleOpenAIResponsesWebSearch({
           data: JSON.stringify({
             type: "response.failed",
             sequence_number: sequenceNumberRef.value++,
-            response: buildResponseEnvelope("failed", [], null, null, {
-              code:
-                error instanceof LanguageModelRequestTimeoutError
-                  ? "request_timeout"
-                  : error instanceof ProviderReasoningError
-                    ? error.code
-                    : "server_error",
-              message: error instanceof Error ? error.message : String(error),
-            }),
+            response: buildResponseEnvelope(
+              "failed",
+              [],
+              null,
+              null,
+              payloadError(error) ?? {
+                code:
+                  error instanceof LanguageModelRequestTimeoutError
+                    ? "request_timeout"
+                    : error instanceof ProviderReasoningError
+                      ? error.code
+                      : "server_error",
+                message: error instanceof Error ? error.message : String(error),
+              },
+            ),
           }),
         });
       } finally {
