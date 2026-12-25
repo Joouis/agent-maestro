@@ -75,6 +75,7 @@ function DiffFileSection({
   copyText,
   showCopy,
   hasRawToggle,
+  compact,
 }: {
   file: DiffFile;
   choices?: DiffChoices;
@@ -85,6 +86,7 @@ function DiffFileSection({
   copyText?: string;
   showCopy: boolean;
   hasRawToggle: boolean;
+  compact: boolean;
 }) {
   const [local, setLocal] = useState<DiffChoice>();
   const saved = choices ? choices.get(fileKey) : local;
@@ -162,7 +164,12 @@ function DiffFileSection({
           onClick={() => remember({ ...saved, open: !open })}
           aria-expanded={open}
           data-diff-index={fileIndex}
-          className="flex min-h-11 min-w-0 flex-1 basis-28 items-center gap-1.5 rounded py-1 text-left focus-visible:-outline-offset-2 pointer-fine:min-h-9"
+          className={
+            "flex min-w-0 flex-1 basis-28 items-center gap-1.5 rounded text-left focus-visible:-outline-offset-2 " +
+            (compact
+              ? "min-h-8 py-0.5 pointer-fine:min-h-7"
+              : "min-h-11 py-1 pointer-fine:min-h-9")
+          }
         >
           {open ? (
             <ChevronDown
@@ -230,7 +237,12 @@ function DiffFileSection({
                   ? "Copy failed"
                   : "Copy diff"
             }
-            className="-me-1 inline-flex size-11 shrink-0 items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 focus-visible:-outline-offset-2 pointer-fine:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            className={
+              "-me-1 inline-flex shrink-0 items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 focus-visible:-outline-offset-2 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200 " +
+              (compact
+                ? "size-8 pointer-fine:size-7"
+                : "size-11 pointer-fine:size-8")
+            }
           >
             {copyState === "copied" ? (
               <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
@@ -252,9 +264,19 @@ function DiffFileSection({
       </div>
 
       {open && (
-        <div className="overflow-x-auto font-mono text-xs leading-5">
+        <div
+          className={
+            "overflow-x-auto font-mono text-xs " +
+            (compact ? "leading-snug" : "leading-5")
+          }
+        >
           {visibleLines.length === 0 ? (
-            <div className="px-3 py-2 text-xs italic text-slate-500 dark:text-slate-400">
+            <div
+              className={
+                "px-3 text-xs italic text-slate-500 dark:text-slate-400 " +
+                (compact ? "py-1.5" : "py-2")
+              }
+            >
               {file.status === "deleted"
                 ? "File deleted (deleted contents omitted in patch)."
                 : file.status === "renamed"
@@ -269,7 +291,10 @@ function DiffFileSection({
                     <div
                       key={idx}
                       data-diff-kind="hunk"
-                      className="flex bg-indigo-50/75 px-2.5 py-0.5 text-indigo-700 dark:bg-indigo-950/45 dark:text-indigo-300"
+                      className={
+                        "flex bg-indigo-50/75 px-2.5 text-indigo-700 dark:bg-indigo-950/45 dark:text-indigo-300 " +
+                        (compact ? "py-px" : "py-0.5")
+                      }
                     >
                       <span className="whitespace-pre">{line.text}</span>
                     </div>
@@ -280,7 +305,10 @@ function DiffFileSection({
                     <div
                       key={idx}
                       data-diff-kind="meta"
-                      className="flex bg-slate-50/80 px-2.5 py-0.5 italic text-slate-500 dark:bg-slate-900/60 dark:text-slate-400"
+                      className={
+                        "flex bg-slate-50/80 px-2.5 italic text-slate-500 dark:bg-slate-900/60 dark:text-slate-400 " +
+                        (compact ? "py-px" : "py-0.5")
+                      }
                     >
                       <span className="whitespace-pre">{line.text}</span>
                     </div>
@@ -343,12 +371,22 @@ function DiffFileSection({
           )}
 
           {isLarge && (
-            <div className="border-t border-slate-200/80 bg-slate-50/80 px-2.5 py-1.5 text-center dark:border-slate-800 dark:bg-slate-900/70">
+            <div
+              className={
+                "border-t border-slate-200/80 bg-slate-50/80 px-2.5 text-center dark:border-slate-800 dark:bg-slate-900/70 " +
+                (compact ? "py-1" : "py-1.5")
+              }
+            >
               <button
                 type="button"
                 data-testid="diff-expand-all"
                 onClick={() => remember({ open, expandedAll: !expandedAll })}
-                className="min-h-11 font-sans text-xs font-medium text-indigo-700 hover:underline pointer-fine:min-h-8 dark:text-indigo-300"
+                className={
+                  "rounded font-sans text-xs font-medium text-indigo-700 hover:underline focus-visible:-outline-offset-2 dark:text-indigo-300 " +
+                  (compact
+                    ? "min-h-8 pointer-fine:min-h-7"
+                    : "min-h-11 pointer-fine:min-h-8")
+                }
               >
                 {expandedAll
                   ? "Collapse diff"
@@ -378,6 +416,8 @@ export interface DiffViewProps {
   rawText?: string;
   /** True when rendered inside a tool card that provides a Raw toggle. */
   hasRawToggle?: boolean;
+  /** Use denser vertical rhythm inside expanded tool details. */
+  compact?: boolean;
 }
 
 export function DiffView({
@@ -385,12 +425,17 @@ export function DiffView({
   diff,
   rawText,
   hasRawToggle = false,
+  compact = false,
   reveal,
 }: DiffViewProps) {
   const isSingleFile = diff.files.length === 1;
 
   return (
-    <div data-testid="diff-view" className="my-2 space-y-2">
+    <div
+      data-testid="diff-view"
+      data-compact={compact ? "" : undefined}
+      className={compact ? "my-1.5 space-y-1.5" : "my-2 space-y-2"}
+    >
       {diff.files.map((file, index) => (
         <DiffFileSection
           key={`${file.path}-${index}`}
@@ -403,6 +448,7 @@ export function DiffView({
           copyText={isSingleFile ? rawText : undefined}
           showCopy={true}
           hasRawToggle={hasRawToggle}
+          compact={compact}
         />
       ))}
       {diff.truncated && !diff.files.some((f) => f.truncated) && (

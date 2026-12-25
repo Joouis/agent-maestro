@@ -179,7 +179,7 @@
     opacity: 1;
   }
   .podium-activity-label {
-    @apply min-h-11 w-full rounded-md px-1 text-left pointer-fine:min-h-8;
+    @apply min-h-8 w-full rounded-md px-1 py-0.5 text-left leading-5 focus-visible:-outline-offset-2 pointer-fine:min-h-6;
   }
   :is(button, summary).podium-activity-label {
     @apply hover:text-neutral-700 focus-visible:text-neutral-700 dark:hover:text-neutral-300 dark:focus-visible:text-neutral-300;
@@ -223,6 +223,49 @@
     100% {
       background-position: 0 0;
     }
+  }
+}
+
+/* Keep an opened turn disclosure header and its adjacent activity blocks visually
+   unified without wrapping children under the scroll-anchored transcript root.
+   Tailwind v4 space-y-* sets margin-block-end on preceding siblings via :where() in
+   @layer utilities, so override margin-block-end inside @layer utilities via :has(). */
+@layer utilities {
+  .podium-transcript-stack
+    > [data-reading-key^="activity:"]:has(+ [data-reading-group]),
+  .podium-transcript-stack > [data-reading-group]:has(+ [data-reading-group]) {
+    margin-block-end: 0.25rem;
+  }
+  .podium-transcript-stack
+    > [data-reading-group]:has(
+      + :is(
+        [data-reading-key^="assistant:"],
+        [data-reading-key^="error:"],
+        [data-reading-key^="outcome:"],
+        [data-reading-key^="tool:"],
+        [data-reading-key^="result:"],
+        [data-turn-files]
+      )
+    ),
+  .podium-transcript-stack
+    > [data-reading-key^="activity:"][data-turn-continues]:has(
+      + [data-reading-hidden]
+    ),
+  .podium-transcript-stack
+    > [data-reading-key^="activity:"]:has(
+      + :is(
+        [data-reading-key^="assistant:"],
+        [data-reading-key^="error:"],
+        [data-reading-key^="outcome:"],
+        [data-reading-key^="tool:"],
+        [data-reading-key^="result:"],
+        [data-turn-files]
+      )
+    ) {
+    margin-block-end: 0.5rem;
+  }
+  .podium-transcript-stack > [data-reading-group]:has(+ [data-working-row]) {
+    margin-block-end: 0.125rem;
   }
 }
 

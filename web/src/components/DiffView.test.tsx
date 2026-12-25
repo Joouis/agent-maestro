@@ -105,4 +105,37 @@ describe("DiffView", () => {
       );
     });
   });
+
+  it("keeps standard spacing by default and applies compact styling only when requested", () => {
+    const parsed = extractToolStepDiff({
+      name: "Edit",
+      toolKind: "file_edit",
+      input: { file_path: "a.ts", old_string: "x", new_string: "y" },
+    })!;
+
+    const { rerender } = render(<DiffView diff={parsed} />);
+    const standard = screen.getByTestId("diff-view");
+    expect(standard.hasAttribute("data-compact")).toBe(false);
+    expect(standard.className).toContain("my-2");
+    const standardToggle = screen.getByRole("button", { name: /a\.ts/ });
+    expect(standardToggle.className).toContain("min-h-11");
+    expect(standardToggle.className).toContain("pointer-fine:min-h-9");
+    expect(screen.getByTestId("diff-copy-button").className).toContain(
+      "size-11",
+    );
+
+    rerender(<DiffView diff={parsed} compact />);
+    const compact = screen.getByTestId("diff-view");
+    expect(compact.hasAttribute("data-compact")).toBe(true);
+    expect(compact.className).toContain("my-1.5");
+    const compactToggle = screen.getByRole("button", { name: /a\.ts/ });
+    expect(compactToggle.className).toContain("min-h-8");
+    expect(compactToggle.className).toContain("pointer-fine:min-h-7");
+    expect(screen.getByTestId("diff-copy-button").className).toContain(
+      "size-8",
+    );
+    expect(screen.getByTestId("diff-copy-button").className).toContain(
+      "pointer-fine:size-7",
+    );
+  });
 });

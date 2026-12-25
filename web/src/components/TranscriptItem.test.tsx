@@ -1044,4 +1044,50 @@ describe("TranscriptBlockView", () => {
     expect(bubble?.textContent).toBe(longToken);
     expect(bubble?.className).toContain("max-w-full");
   });
+
+  it("marks hidden inline activity ranges with data-reading-hidden and renders tool diffs in compact mode", () => {
+    const events: UnifiedEvent[] = [
+      {
+        seq: 1,
+        ts: localIso(2026, 12, 14, 12, 0),
+        turnId: "t-compact",
+        type: "tool_call",
+        callId: "edit-compact",
+        name: "Edit",
+        kind: "file_edit",
+        summary: "Edit src/compact.ts",
+        input: {
+          file_path: "src/compact.ts",
+          old_string: "const x = 1;",
+          new_string: "const x = 2;",
+        },
+        status: "running",
+      },
+      {
+        seq: 2,
+        ts: localIso(2026, 12, 14, 12, 0, 1),
+        turnId: "t-compact",
+        type: "tool_result",
+        callId: "edit-compact",
+        output: "Updated src/compact.ts",
+      },
+    ];
+    const [workBlock] = buildTranscriptBlocks(events, false);
+    const { container, rerender } = render(
+      <TranscriptBlockView block={workBlock} hidden />,
+    );
+    expect(container.querySelector("[data-reading-hidden]")).toBeTruthy();
+    expect(container.querySelector("[data-reading-group]")).toBeNull();
+
+    rerender(<TranscriptBlockView block={workBlock} hidden={false} />);
+    expect(container.querySelector("[data-reading-hidden]")).toBeNull();
+    expect(container.querySelector("[data-reading-group]")).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edited src/compact.ts" }),
+    );
+    expect(screen.getByTestId("diff-view").hasAttribute("data-compact")).toBe(
+      true,
+    );
+  });
 });

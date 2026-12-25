@@ -830,6 +830,31 @@ export function TranscriptPane({
     bottomDockHeight,
   });
 
+  const cache = useMemo<ChangeCache>(
+    () => new Map(),
+    [session?.id, events.length === 0],
+  );
+  const summaries = useMemo(
+    () =>
+      collectChanges(
+        events,
+        blocks,
+        prompts,
+        replayComplete &&
+          (session?.status === "idle" || session?.status === "error"),
+        cache,
+        turnIndex,
+      ),
+    [
+      events,
+      blocks,
+      prompts,
+      replayComplete,
+      session?.status,
+      cache,
+      turnIndex,
+    ],
+  );
   const activity = useTurnActivity(
     sessionId,
     replayEpoch,
@@ -839,6 +864,7 @@ export function TranscriptPane({
     position,
     contentRef,
     pin,
+    summaries,
   );
   // A long reason can leave the heading visible while the command is behind the dock.
   const [approvalTarget, setApprovalTarget] = useState<HTMLElement | null>(
@@ -886,31 +912,6 @@ export function TranscriptPane({
     return () => observer.disconnect();
   }, [approvalTarget, scrollRef, bottomDockHeight, isApprovalVisible]);
 
-  const cache = useMemo<ChangeCache>(
-    () => new Map(),
-    [session?.id, events.length === 0],
-  );
-  const summaries = useMemo(
-    () =>
-      collectChanges(
-        events,
-        blocks,
-        prompts,
-        replayComplete &&
-          (session?.status === "idle" || session?.status === "error"),
-        cache,
-        turnIndex,
-      ),
-    [
-      events,
-      blocks,
-      prompts,
-      replayComplete,
-      session?.status,
-      cache,
-      turnIndex,
-    ],
-  );
   const [destination, setDestination] = useState<{
     sessionId: string;
     link: EditLink;
@@ -1619,7 +1620,7 @@ export function TranscriptPane({
               if (step && (step === toggle || step === toggle?.parentElement))
                 pin(step);
             }}
-            className="mx-auto max-w-3xl space-y-4 pb-[var(--dock-space)]"
+            className="podium-transcript-stack mx-auto max-w-3xl space-y-4 pb-[var(--dock-space)]"
             style={
               { "--dock-space": `${bottomDockHeight + 24}px` } as CSSProperties
             }
@@ -1750,6 +1751,7 @@ export function TranscriptPane({
             {working && (
               <div
                 role="status"
+                data-working-row={liveTool ? undefined : ""}
                 className={
                   liveTool
                     ? "sr-only"

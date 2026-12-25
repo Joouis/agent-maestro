@@ -75,6 +75,7 @@ export function useTurnActivity(
   position: ReadingPosition | undefined,
   content: RefObject<HTMLDivElement | null>,
   pin: (row: HTMLElement) => void,
+  summaries?: ReadonlyMap<TranscriptBlock, unknown>,
 ) {
   const prefix = useId();
   const [local] = useState<ActivityMemory>(() => new Map());
@@ -115,6 +116,7 @@ export function useTurnActivity(
   const hidden = new Set<WorkLogBlock>();
   const review = new Map<WorkLogBlock, GroupChoices>();
   const liveGroups = new Map<string, GroupChoices>();
+  const blockIndex = new Map(blocks.map((block, i) => [block, i]));
   let liveTool: PairedToolStep | undefined;
   if (index.current?.active) {
     for (const block of blocks) {
@@ -201,6 +203,26 @@ export function useTurnActivity(
     const completion = turn.reconciling
       ? turn.notice?.completion
       : turn.completion;
+    let continues = false;
+    if (!open) {
+      const start = blockIndex.get(first);
+      if (start !== undefined) {
+        for (let i = start; i < blocks.length; i++) {
+          const next = blocks[i];
+          if (next.kind === "work_log" && hidden.has(next)) {
+            if (summaries?.has(next)) {
+              continues = true;
+              break;
+            }
+            continue;
+          }
+          const seq = next.kind === "work_log" ? next.steps[0].seq : next.seq;
+          continues =
+            next.kind !== "user_message" && index.owners.get(seq) === turn;
+          break;
+        }
+      }
+    }
     headers.set(
       first,
       <button
@@ -209,6 +231,7 @@ export function useTurnActivity(
         aria-expanded={open}
         data-reading-key={"activity:" + turn.opener.id}
         data-reading-seq={turn.opener.seq}
+        data-turn-continues={continues ? "" : undefined}
         className="podium-activity-label flex items-center gap-1 tabular-nums"
         onClick={({ currentTarget }) => {
           currentTarget.focus({ preventScroll: true });
