@@ -19,8 +19,12 @@ import {
   runWebSearchProviderWithTimeout,
   validateWebSearchQueryInput,
 } from "../webSearch/webSearchProvider";
+import { logMissingToolCallBoundaryDiagnostic } from "./errorDiagnostics";
 import { isResponseTooLongError } from "./languageModelErrors";
-import { sendLanguageModelRequest } from "./languageModelRequest";
+import {
+  prepareMessagesForLanguageModel,
+  sendLanguageModelRequest,
+} from "./languageModelRequest";
 import {
   LanguageModelRequestLifecycle,
   interruptibleLanguageModelStream,
@@ -334,9 +338,9 @@ const validatePositiveInteger = (
 const isSearchChoice = (choice: unknown): choice is RawRecord =>
   Boolean(
     choice &&
-      typeof choice === "object" &&
-      !Array.isArray(choice) &&
-      SUPPORTED_WEB_SEARCH_TYPES.has(String((choice as RawRecord).type ?? "")),
+    typeof choice === "object" &&
+    !Array.isArray(choice) &&
+    SUPPORTED_WEB_SEARCH_TYPES.has(String((choice as RawRecord).type ?? "")),
   );
 
 export const isImmediateResponsesToolContinuation = (
@@ -429,8 +433,7 @@ export function prepareOpenAIResponsesTools({
 }): PreparedOpenAIResponsesTools {
   const clientTools: unknown[] = [];
   let webSearch:
-    | Omit<OpenAIResponsesWebSearchConfiguration, "includeSources">
-    | undefined;
+    Omit<OpenAIResponsesWebSearchConfiguration, "includeSources"> | undefined;
 
   for (const value of tools) {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -714,16 +717,28 @@ const collectModelRound = async ({
   requestOptions: vscode.LanguageModelChatRequestOptions;
   lifecycle: LanguageModelRequestLifecycle;
 }): Promise<CollectedModelRound> => {
-  // Request options were configured for this model; a re-resolved handle of
-  // the same model shares its context size, so they are reused as is.
-  const sent = await sendLanguageModelRequest({
-    client,
-    messages: messages,
-    options: requestOptions,
-    // Already configured for this model by the caller.,
-    copilotConfiguration: false,
-    lifecycle,
-  });
+  const dispatchedMessages = prepareMessagesForLanguageModel(client, messages);
+  let streamPartArrived = false;
+  let sent: Awaited<ReturnType<typeof sendLanguageModelRequest>>;
+  try {
+    // Request options were configured for this model; a re-resolved handle of
+    // the same model shares its context size, so they are reused as is.
+    sent = await sendLanguageModelRequest({
+      client,
+      messages: dispatchedMessages,
+      options: requestOptions,
+      // Already configured for this model by the caller.,
+      copilotConfiguration: false,
+      lifecycle,
+    });
+  } catch (error) {
+    logMissingToolCallBoundaryDiagnostic(
+      error,
+      dispatchedMessages,
+      streamPartArrived,
+    );
+    throw error;
+  }
   const response = sent.response;
   client = sent.client;
   const parts: ResponsesModelPart[] = [];
@@ -736,6 +751,7 @@ const collectModelRound = async ({
       response.stream,
       lifecycle,
     )) {
+      streamPartArrived = true;
       if (chunk instanceof vscode.LanguageModelTextPart) {
         const previous = parts.at(-1);
         if (previous instanceof vscode.LanguageModelTextPart) {
@@ -759,6 +775,11 @@ const collectModelRound = async ({
     }
   } catch (error) {
     if (!isResponseTooLongError(error)) {
+      logMissingToolCallBoundaryDiagnostic(
+        error,
+        dispatchedMessages,
+        streamPartArrived,
+      );
       throw error;
     }
     incomplete = true;
