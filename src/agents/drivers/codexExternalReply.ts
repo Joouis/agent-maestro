@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 
 import type { ExternalReplyState } from "../driver";
-import { readQuestions } from "../interactionSignals";
+import { type RecordedQuestion, readQuestions } from "../interactionSignals";
 import {
   AgentControlError,
   type ReplyLookup,
@@ -82,67 +82,131 @@ async function recentLines(file: string) {
   }
 }
 
-/** Recheck the open question on disk right before dispatch. Never resume the owner's thread. */
-export async function pendingCodexQuestion(file: string, callId: string) {
+export interface PendingCodexQuestionPrompt {
+  callId: string;
+  turnId: string;
+  questions: RecordedQuestion[];
+}
+
+export interface PendingCodexQuestions {
+  turnId: string;
+  finished: boolean;
+  prompts: PendingCodexQuestionPrompt[];
+}
+
+/**
+ * Recheck all unanswered async questions in the latest turn on disk right before dispatch.
+ * Stops at the most recent user message or turn boundary. When `allowFinished` is true,
+ * questions asked in a completed trailing turn remain eligible for a `turn/start` reply.
+ */
+export async function pendingCodexQuestions(
+  file: string,
+  options?: { allowFinished?: boolean },
+): Promise<PendingCodexQuestions | undefined> {
   try {
-    const finished = new Set<string>();
+    const allowFinished = options?.allowFinished ?? false;
+    const completed = new Set<string>();
+    const aborted = new Set<string>();
+    const rejected = new Set<string>();
+    const reversed: PendingCodexQuestionPrompt[] = [];
+    let turnId: string | undefined;
     for (const line of await recentLines(file)) {
       if (!line.trim()) {
         continue;
       }
       const record = JSON.parse(line);
       const ev = record?.payload;
-      if (
-        record?.type === "response_item" &&
-        ev?.type === "function_call_output" &&
-        ev.call_id === callId &&
-        ev.output?.trim() !== '{"accepted":true}'
-      ) {
-        return;
+      if (record?.type === "response_item") {
+        if (ev?.type === "message" && ev.role === "user") {
+          break;
+        }
+        if (
+          ev?.type === "function_call_output" &&
+          typeof ev.call_id === "string"
+        ) {
+          const accepted =
+            typeof ev.output === "string" &&
+            ev.output.trim() === '{"accepted":true}';
+          if (!accepted) {
+            rejected.add(ev.call_id);
+          }
+        }
+        continue;
       }
       if (record?.type !== "event_msg") {
         continue;
       }
       if (ev?.type === "task_complete" || ev?.type === "turn_aborted") {
-        if (typeof ev.turn_id !== "string" || !ev.turn_id) {
+        if (
+          typeof ev.turn_id !== "string" ||
+          !ev.turn_id ||
+          ev.turn_id !== ev.turn_id.trim()
+        ) {
           return;
         }
-        finished.add(ev.turn_id);
+        if (ev.type === "turn_aborted" || ev.error) {
+          aborted.add(ev.turn_id);
+        } else {
+          completed.add(ev.turn_id);
+        }
         continue;
       }
       if (ev?.type === "task_started" || ev?.type === "user_message") {
-        return;
+        break;
       }
       if (ev?.type !== "item_completed") {
         continue;
       }
       const item = ev.item;
       if (item?.type === "UserMessage") {
-        return;
+        break;
       }
       if (item?.type !== "AgentMessage" || !item.questions?.length) {
         continue;
       }
       if (
-        finished.has(ev.turn_id) ||
-        item.id !== callId ||
         item.delivery !== "async" ||
+        typeof item.id !== "string" ||
+        !item.id ||
         typeof ev.turn_id !== "string" ||
         !ev.turn_id
       ) {
+        continue;
+      }
+      if (rejected.has(item.id)) {
+        continue;
+      }
+      if (aborted.has(ev.turn_id)) {
         return;
+      }
+      if (completed.has(ev.turn_id) && !allowFinished) {
+        return;
+      }
+      if (turnId && ev.turn_id !== turnId) {
+        break;
       }
       const questions = readQuestions(
         "codex",
         "request_user_input_async",
         item,
       );
-      return questions ? { turnId: ev.turn_id, questions } : undefined;
+      if (!questions) {
+        continue;
+      }
+      turnId = ev.turn_id;
+      reversed.push({ callId: item.id, turnId: ev.turn_id, questions });
     }
+    if (!turnId || !reversed.length || aborted.has(turnId)) {
+      return;
+    }
+    return {
+      turnId,
+      finished: completed.has(turnId),
+      prompts: reversed.reverse(),
+    };
   } catch {
     return;
   }
-  return;
 }
 
 /** Lines are newest first. A delayed task_complete can belong to a different turn. */

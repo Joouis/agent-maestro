@@ -1,6 +1,7 @@
 import type { AgentId, PendingInteraction, UnifiedSession } from "./types";
 
 export interface RecordedQuestion {
+  id?: string;
   title: string;
   options?: string[];
   descriptions?: (string | undefined)[];
@@ -11,11 +12,11 @@ function hasText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-const questionTool: Record<AgentId, string> = {
-  codex: "request_user_input_async",
-  claude: "AskUserQuestion",
-  copilot: "ask_user",
-  antigravity: "ask_question",
+const questionTools: Record<AgentId, readonly string[]> = {
+  codex: ["request_user_input_async", "request_user_input"],
+  claude: ["AskUserQuestion"],
+  copilot: ["ask_user"],
+  antigravity: ["ask_question"],
 };
 
 /** Only native question tools have this contract. Never infer a prompt from prose. */
@@ -24,9 +25,15 @@ export function readQuestions(
   name: string,
   input: unknown,
 ): RecordedQuestion[] | undefined {
-  if (name !== questionTool[agent] || !input || typeof input !== "object") {
+  if (
+    !questionTools[agent].includes(name) ||
+    !input ||
+    typeof input !== "object"
+  ) {
     return;
   }
+  const isCodexAsync = agent === "codex" && name === "request_user_input_async";
+  const isCodexSync = agent === "codex" && name === "request_user_input";
   const items =
     agent === "copilot"
       ? [input]
@@ -41,7 +48,7 @@ export function readQuestions(
     if (!item || typeof item !== "object") {
       return;
     }
-    const title = agent === "codex" ? item.title : item.question;
+    const title = isCodexAsync ? item.title : item.question;
     if (!hasText(title)) {
       return;
     }
@@ -53,9 +60,12 @@ export function readQuestions(
     ) {
       return;
     }
-    const question: RecordedQuestion = { title };
+    const question: RecordedQuestion = {
+      ...(isCodexSync && hasText(item.id) ? { id: item.id } : {}),
+      title,
+    };
     if (Array.isArray(choices) && choices.length) {
-      if (agent === "claude") {
+      if (agent === "claude" || isCodexSync) {
         if (
           !choices.every(
             (o) =>

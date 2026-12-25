@@ -589,11 +589,14 @@ describe("Recorded Codex questions", () => {
       onSendMessage: vi.fn().mockResolvedValue(undefined),
     };
     const view = renderPane([call, message, accepted], options);
-    const custom = screen.getByLabelText("Custom answer 2");
-    fireEvent.change(custom, { target: { value: "Temporary" } });
-    fireEvent.change(custom, { target: { value: "" } });
+    expect(screen.getByText("Question 1 of 2")).toBeTruthy();
+    const custom1 = screen.getByLabelText("Custom answer 1");
+    fireEvent.change(custom1, { target: { value: "Temporary" } });
+    fireEvent.change(custom1, { target: { value: "" } });
     expect(replyDrafts.hasUnsavedWork()).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+    // Picking an option on Q1 automatically advances to Q2.
+    fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Custom answer 2"), {
       target: { value: "Keep this" },
     });
@@ -605,15 +608,38 @@ describe("Recorded Codex questions", () => {
     });
     expect(replyDrafts.hasUnsavedWork()).toBe(true);
     resumed.rerender(pane([call, message, accepted], options));
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
     expect(screen.getByLabelText("Custom answer 2")).toHaveProperty(
       "value",
       "Keep this",
     );
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
     expect(
       screen
-        .getByRole("button", { name: /1 Yes/ })
+        .getByRole("button", { name: /^Yes$/ })
         .getAttribute("aria-pressed"),
     ).toBe("true");
+    // Keyboard focus alone keeps the preset selection; clicking "Other answer…" clears it immediately.
+    const otherInput = screen.getByLabelText("Custom answer 1");
+    fireEvent.focus(otherInput);
+    expect(
+      screen
+        .getByRole("button", { name: /^Yes$/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    fireEvent.pointerDown(otherInput);
+    expect(
+      screen
+        .getByRole("button", { name: /^Yes$/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(screen.getByRole("button", { name: "Next" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(screen.queryByRole("button", { name: "Queue answer" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Queue answer" }));
     });
@@ -651,7 +677,7 @@ describe("Recorded Codex questions", () => {
       };
       const open = () => renderPane([call, message, accepted], options);
       const view = open();
-      fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
       fireEvent.change(screen.getByLabelText("Custom answer 2"), {
         target: { value: "keep" },
       });
@@ -741,7 +767,7 @@ describe("Recorded Codex questions", () => {
         ),
     };
     const view = renderPane([call, message, accepted], opts);
-    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
     fireEvent.change(screen.getByLabelText("Custom answer 2"), {
       target: { value: "docs" },
     });
@@ -788,10 +814,16 @@ describe("Recorded Codex questions", () => {
       deliveryReady: true,
     };
     const { rerender } = renderPane([call, message, accepted], options);
+    expect(screen.getByText("Question 1 of 2")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Next" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
     const submit = screen.getByRole("button", { name: "Queue answer" });
     expect(submit).toHaveProperty("disabled", true);
-    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
-    expect(onSendMessage).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText("Custom answer 2"), {
       target: { value: "Sample <one>" },
     });
@@ -833,27 +865,535 @@ describe("Recorded Codex questions", () => {
   });
 
   it.each(["discovered", "managed"] as const)(
-    "never revives an old question on an idle %s session",
-    (controlMode) => {
+    "keeps an idle %s session question read-only without a completed turn signal, and submits via start once the turn completes",
+    async (controlMode) => {
+      const onSendMessage = vi.fn().mockResolvedValue(undefined);
       const session = makeSession({
         controlMode,
         status: "idle",
-        externalReplyToken: "idle",
+        externalReplyToken: controlMode === "discovered" ? "idle" : undefined,
         capabilities: {
           ...makeSession().capabilities,
           replyToExternalSession: controlMode === "discovered",
         },
       });
-      renderPane([call, message], {
+      const { rerender } = renderPane([call, message], {
         session,
+        onSendMessage,
         ownerReady: true,
         deliveryReady: true,
       });
       expect(
-        screen.queryByRole("button", { name: /^(Send|Queue) answer$/ }),
+        screen.queryByRole("button", { name: /^(Submit|Queue answer|Next)$/ }),
       ).toBeNull();
+      expect(screen.queryByLabelText("Custom answer 1")).toBeNull();
+      // An aborted trailing turn must also remain read-only.
+      rerender(
+        pane(
+          [
+            call,
+            message,
+            accepted,
+            { type: "turn_status", status: "idle", aborted: true, seq: 4, ts },
+          ],
+          {
+            session,
+            onSendMessage,
+            ownerReady: true,
+            deliveryReady: true,
+          },
+        ),
+      );
+      expect(screen.queryByRole("button", { name: "Next" })).toBeNull();
+      expect(screen.queryByLabelText("Custom answer 1")).toBeNull();
+      // Once the turn finishes idle with no user reply, the card becomes interactive.
+      const completed: UnifiedEvent[] = [
+        call,
+        message,
+        accepted,
+        { type: "turn_status", status: "idle", seq: 4, ts },
+      ];
+      rerender(
+        pane(completed, {
+          session,
+          onSendMessage,
+          ownerReady: true,
+          deliveryReady: true,
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+      fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+        target: { value: "src" },
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: controlMode === "discovered" ? "Queue answer" : "Submit",
+          }),
+        );
+      });
+      expect(onSendMessage).toHaveBeenCalledWith(
+        expect.stringContaining("call_1"),
+        controlMode === "discovered" ? "externalReply" : "start",
+        ...(controlMode === "discovered" ? ["idle"] : []),
+      );
     },
   );
+
+  it("submits a single-question async Codex prompt immediately on option click", async () => {
+    const singleCall: UnifiedEvent = {
+      type: "tool_call",
+      callId: "call_single",
+      name: "request_user_input_async",
+      seq: 1,
+      ts,
+      status: "running",
+      kind: "other",
+      input: {
+        questions: [{ title: "Continue?", options: ["Yes", "No"] }],
+      },
+    };
+    const singleMessage: UnifiedEvent = {
+      type: "assistant_text",
+      id: "call_single",
+      phase: "final",
+      seq: 2,
+      ts,
+      text: "Continue?\n- Yes\n- No",
+    };
+    const singleAccepted: UnifiedEvent = {
+      type: "tool_result",
+      callId: "call_single",
+      seq: 3,
+      ts,
+      output: '{"accepted":true}',
+    };
+    const idle: UnifiedEvent = {
+      type: "turn_status",
+      status: "idle",
+      seq: 4,
+      ts,
+    };
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    renderPane([singleCall, singleMessage, singleAccepted, idle], {
+      session: makeSession({ controlMode: "discovered", status: "idle" }),
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    expect(screen.queryByText(/Question 1 of/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+    });
+    expect(onSendMessage).toHaveBeenCalledOnce();
+    const [replyText, mode] = onSendMessage.mock.calls[0];
+    expect(mode).toBe("start");
+    expect(JSON.parse(replyText.split("\n")[1])).toEqual([
+      {
+        questionItemId: JSON.stringify([
+          "request_user_input_async",
+          "call_single",
+          0,
+        ]),
+        question: "Continue?",
+        answer: "Yes",
+      },
+    ]);
+  });
+
+  it("merges multiple request_user_input_async calls in one turn into a stepped prompt and serializes each callId", async () => {
+    const opener: UnifiedEvent = {
+      type: "user_message",
+      id: "u1",
+      seq: 1,
+      ts,
+      turnId: "t1",
+      text: "Prepare release",
+    };
+    const editCall: UnifiedEvent = {
+      type: "tool_call",
+      callId: "edit_1",
+      name: "apply_patch",
+      seq: 2,
+      ts,
+      turnId: "t1",
+      status: "running",
+      kind: "file_edit",
+      input: {
+        patch:
+          "*** Begin Patch\n*** Update File: src/app.ts\n@@\n-a\n+b\n*** End Patch",
+      },
+    };
+    const editResult: UnifiedEvent = {
+      type: "tool_result",
+      callId: "edit_1",
+      seq: 3,
+      ts,
+      turnId: "t1",
+      output: "Success. Updated the following files:\nM src/app.ts",
+    };
+    const call1: UnifiedEvent = {
+      type: "tool_call",
+      callId: "call_a",
+      name: "request_user_input_async",
+      seq: 4,
+      ts,
+      turnId: "t1",
+      status: "running",
+      kind: "other",
+      input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+    };
+    const msg1: UnifiedEvent = {
+      type: "assistant_text",
+      id: "call_a",
+      phase: "final",
+      seq: 5,
+      ts,
+      turnId: "t1",
+      text: "Target?\n- Local\n- CI",
+    };
+    const res1: UnifiedEvent = {
+      type: "tool_result",
+      callId: "call_a",
+      seq: 6,
+      ts,
+      turnId: "t1",
+      output: '{"accepted":true}',
+    };
+    const call2: UnifiedEvent = {
+      type: "tool_call",
+      callId: "call_b",
+      name: "request_user_input_async",
+      seq: 7,
+      ts,
+      turnId: "t1",
+      status: "running",
+      kind: "other",
+      input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+    };
+    const msg2: UnifiedEvent = {
+      type: "assistant_text",
+      id: "call_b",
+      phase: "final",
+      seq: 8,
+      ts,
+      turnId: "t1",
+      text: "Format?\n- JSON\n- Text",
+    };
+    const res2: UnifiedEvent = {
+      type: "tool_result",
+      callId: "call_b",
+      seq: 9,
+      ts,
+      turnId: "t1",
+      output: '{"accepted":true}',
+    };
+    const done: UnifiedEvent = {
+      type: "turn_status",
+      status: "idle",
+      seq: 10,
+      ts,
+      turnId: "t1",
+      completion: { outcome: "completed", durationMs: 2000 },
+    };
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    renderPane(
+      [
+        opener,
+        editCall,
+        editResult,
+        call1,
+        msg1,
+        res1,
+        call2,
+        msg2,
+        res2,
+        done,
+      ],
+      {
+        session: makeSession({ controlMode: "discovered", status: "idle" }),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      },
+    );
+    expect(screen.getByText(/Files changed · 1/)).toBeTruthy();
+    expect(
+      screen.getAllByRole("group", { name: "Codex questions" }),
+    ).toHaveLength(1);
+    const clipboard = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    const copyButtons = screen.getAllByRole("button", { name: "Copy message" });
+    await act(async () => {
+      fireEvent.click(copyButtons[copyButtons.length - 1]);
+    });
+    expect(clipboard).toHaveBeenCalledWith(`${msg1.text}\n\n${msg2.text}`);
+    clipboard.mockRestore();
+    expect(screen.getByText("Question 1 of 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    });
+    expect(onSendMessage).toHaveBeenCalledOnce();
+    const [replyText, mode] = onSendMessage.mock.calls[0];
+    expect(mode).toBe("start");
+    expect(JSON.parse(replyText.split("\n")[1])).toEqual([
+      {
+        questionItemId: JSON.stringify([
+          "request_user_input_async",
+          "call_a",
+          0,
+        ]),
+        question: "Target?",
+        answer: "CI",
+      },
+      {
+        questionItemId: JSON.stringify([
+          "request_user_input_async",
+          "call_b",
+          0,
+        ]),
+        question: "Format?",
+        answer: "JSON",
+      },
+    ]);
+  });
+
+  it("keeps idle Codex async questions read-only when completion outcome is failed or interrupted", () => {
+    const events: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_failed",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t_fail",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Deploy?", options: ["Yes", "No"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_failed",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t_fail",
+        text: "Deploy?\n- Yes\n- No",
+      },
+      {
+        type: "tool_result",
+        callId: "call_failed",
+        seq: 3,
+        ts,
+        turnId: "t_fail",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "turn_status",
+        status: "idle",
+        seq: 4,
+        ts,
+        turnId: "t_fail",
+        completion: { outcome: "failed" },
+      },
+    ];
+    renderPane(events, {
+      session: makeSession({ controlMode: "discovered", status: "idle" }),
+      onSendMessage: vi.fn(),
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    expect(screen.queryByRole("button", { name: /^Yes$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+  });
+
+  it("preserves an in-flight joined Codex draft when a session update announces the next call before its transcript arrives", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const events: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_a",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI",
+      },
+      {
+        type: "tool_result",
+        callId: "call_a",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "request_user_input_async",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_b",
+        phase: "final",
+        seq: 5,
+        ts,
+        turnId: "t1",
+        text: "Format?\n- JSON\n- Text",
+      },
+      {
+        type: "tool_result",
+        callId: "call_b",
+        seq: 6,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    let resolveSend!: () => void;
+    const onSendMessage = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const managedSession = (observedRequestId: string) =>
+      makeSession({
+        controlMode: "managed",
+        status: "waiting_question",
+        observedRequestId,
+        activeTurnId: "t1",
+        capabilities: {
+          ...makeSession().capabilities,
+          steerTurn: true,
+        },
+      });
+    const { rerender } = renderPane(events, {
+      replyDrafts,
+      session: managedSession("call_b"),
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(onSendMessage).toHaveBeenCalledOnce();
+    const joinedSignature = JSON.stringify([
+      {
+        title: "Target?",
+        options: ["Local", "CI"],
+      },
+      {
+        title: "Format?",
+        options: ["JSON", "Text"],
+      },
+    ]);
+    // Session update announces call_c before call_c's transcript block arrives.
+    rerender(
+      pane(events, {
+        replyDrafts,
+        session: managedSession("call_c"),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(
+      replyDrafts.readRequest("codex:s1", "call_a+call_b", joinedSignature)
+        ?.phase,
+    ).toBe("sending");
+    await act(async () => {
+      resolveSend();
+    });
+    expect(
+      replyDrafts.readRequest("codex:s1", "call_a+call_b", joinedSignature)
+        ?.phase,
+    ).toBe("sent");
+  });
+
+  it("renders recorded blocking Codex request_user_input prompts and answers", () => {
+    const blockingCall: UnifiedEvent = {
+      seq: 2,
+      ts,
+      type: "tool_call",
+      callId: "blocking_1",
+      name: "request_user_input",
+      kind: "other",
+      status: "running",
+      input: {
+        questions: [
+          {
+            id: "env",
+            header: "Env",
+            question: "Which env?",
+            options: [
+              { label: "Staging", description: "Pre-prod" },
+              { label: "Prod", description: "Live" },
+            ],
+          },
+          {
+            id: "mode",
+            header: "Mode",
+            question: "Dry run?",
+            options: [{ label: "Yes" }, { label: "No" }],
+          },
+        ],
+      },
+    };
+    const blockingResult: UnifiedEvent = {
+      seq: 3,
+      ts,
+      type: "tool_result",
+      callId: "blocking_1",
+      output: JSON.stringify({
+        answers: {
+          env: { answers: ["Staging"] },
+          mode: { answers: ["Yes"] },
+        },
+      }),
+    };
+    const { container } = renderPane(
+      [
+        { seq: 1, type: "user_message", ts, id: "u1", text: "Deploy" },
+        blockingCall,
+        blockingResult,
+        { seq: 4, type: "turn_status", status: "idle", ts },
+      ],
+      { session: makeSession() },
+    );
+    const card = screen.getByRole("group", { name: "Codex questions" });
+    expect(card.textContent).toContain("Which env?");
+    expect(card.textContent).toContain("Pre-prod");
+    expect(card.textContent).toContain("Dry run?");
+    expect(
+      Array.from(container.querySelectorAll("dl dd"), (el) => el.textContent),
+    ).toEqual(["Staging", "Yes"]);
+    expect(screen.queryByText(/Worked/)).toBeNull();
+  });
 
   it("requires the verified current turn and a completed replay to steer an answer", async () => {
     const session = makeSession({
@@ -874,7 +1414,9 @@ describe("Recorded Codex questions", () => {
       [call, { ...message, turnId: "old" }],
       opts,
     );
-    const action = () => screen.queryByRole("button", { name: "Send answer" });
+    const action = () => screen.queryByRole("button", { name: "Submit" });
+    const interactive = () => screen.queryByLabelText("Custom answer 1");
+    expect(interactive()).toBeNull();
     expect(action()).toBeNull();
     const events = [call, { ...message, turnId: "new" }];
     rerender(
@@ -883,13 +1425,14 @@ describe("Recorded Codex questions", () => {
         session: { ...session, observedRequestId: "newer" },
       }),
     );
-    expect(action()).toBeNull();
+    expect(interactive()).toBeNull();
     rerender(pane(events, { ...opts, replayComplete: false }));
-    expect(action()).toBeNull();
+    expect(interactive()).toBeNull();
     rerender(pane(events, { ...opts, ownerReady: false }));
-    expect(action()).toBeNull();
+    expect(interactive()).toBeNull();
     rerender(pane(events, opts));
-    fireEvent.click(screen.getByRole("button", { name: /2 No/ }));
+    expect(interactive()).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^No$/ }));
     fireEvent.change(screen.getByLabelText("Custom answer 2"), {
       target: { value: "demo" },
     });

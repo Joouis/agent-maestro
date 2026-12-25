@@ -196,18 +196,36 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
 };
 
+const NON_INTERACTIVE_MARKDOWN_COMPONENTS: Components = {
+  a: ({ children }) => <>{children}</>,
+  input: ({ type, checked }) =>
+    type === "checkbox" ? (
+      <span aria-hidden="true" className="mr-1 font-mono text-xs">
+        {checked ? "[x]" : "[ ]"}
+      </span>
+    ) : null,
+  img: ({ alt }) => (
+    <>
+      <ImageIcon className="mr-1 inline size-3.5" aria-hidden="true" />
+      {alt || "Image"}
+    </>
+  ),
+};
+
 const REMARK_PLUGINS = [remarkGfm];
 
 export interface MarkdownContentProps {
   text: string;
   resolvedTheme?: ResolvedTheme;
   isStreaming?: boolean;
+  nonInteractive?: boolean;
 }
 
 export const MarkdownContent = memo(function MarkdownContent({
   text,
   resolvedTheme = "light",
   isStreaming = false,
+  nonInteractive = false,
 }: MarkdownContentProps) {
   const ctxValue = useMemo<MarkdownRenderContextValue>(
     () => ({ resolvedTheme, isStreaming }),
@@ -219,7 +237,11 @@ export const MarkdownContent = memo(function MarkdownContent({
       <Markdown
         urlTransform={urlTransform}
         remarkPlugins={REMARK_PLUGINS}
-        components={MARKDOWN_COMPONENTS}
+        components={
+          nonInteractive
+            ? NON_INTERACTIVE_MARKDOWN_COMPONENTS
+            : MARKDOWN_COMPONENTS
+        }
       >
         {text}
       </Markdown>

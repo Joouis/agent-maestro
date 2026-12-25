@@ -90,10 +90,31 @@ export function codexQuestionReply(
   questions: RecordedQuestion[],
   answers: string[],
 ): string {
-  const items = questions.map(({ title }, i) => ({
-    questionItemId: JSON.stringify([CODEX_QUESTION_REPLY_KIND, callId, i]),
-    question: title,
-    answer: answers[i],
+  return codexQuestionReplies(
+    questions.map(({ title }, index) => ({
+      callId,
+      index,
+      question: title,
+      answer: answers[index],
+    })),
+  );
+}
+
+export interface CodexQuestionAnswerItem {
+  callId: string;
+  index: number;
+  question: string;
+  answer: string;
+}
+
+/** Serialize one or more Codex async question answers into the native reply envelope. */
+export function codexQuestionReplies(
+  entries: readonly CodexQuestionAnswerItem[],
+): string {
+  const items = entries.map(({ callId, index, question, answer }) => ({
+    questionItemId: JSON.stringify([CODEX_QUESTION_REPLY_KIND, callId, index]),
+    question,
+    answer,
   }));
   return [
     CODEX_QUESTION_REPLY_START,
@@ -102,72 +123,98 @@ export function codexQuestionReply(
   ].join("\n");
 }
 
-/** Only treat the native structured envelope as a card reply. Quoted examples remain ordinary text. */
-export function codexQuestionReplyId(text: string): string | undefined {
-  if (
-    !text.startsWith(CODEX_QUESTION_REPLY_START) ||
-    !text.endsWith(CODEX_QUESTION_REPLY_END)
-  ) {
-    return;
-  }
-  try {
-    const items = JSON.parse(
-      text.slice(
-        CODEX_QUESTION_REPLY_START.length,
-        -CODEX_QUESTION_REPLY_END.length,
-      ),
-    );
-    const id = JSON.parse(items[0].questionItemId);
-    if (
-      Array.isArray(id) &&
-      id[0] === CODEX_QUESTION_REPLY_KIND &&
-      typeof id[1] === "string" &&
-      id[1]
-    ) {
-      return id[1];
-    }
-  } catch {
-    return;
-  }
+/** True when text uses the native Codex question-reply envelope (even if incomplete or malformed). */
+export function isCodexQuestionReplyEnvelope(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.startsWith(CODEX_QUESTION_REPLY_START) &&
+    trimmed.endsWith(CODEX_QUESTION_REPLY_END)
+  );
 }
 
-/** An active offer accepts only a complete answer to its exact native question. */
-export function matchesCodexQuestion(
+/** Return the ordered unique call IDs referenced by a structured Codex question reply. */
+export function codexQuestionReplyIds(text: string): string[] | undefined {
+  const parsed = parseCodexQuestionReply(text);
+  if (!parsed) {
+    return;
+  }
+  // Reject leading/trailing whitespace so quoted or padded strings stay plain text.
+  if (
+    !text.startsWith(CODEX_QUESTION_REPLY_START) ||
+    !text.endsWith(CODEX_QUESTION_REPLY_END)
+  ) {
+    return;
+  }
+  const ids: string[] = [];
+  for (const item of parsed) {
+    if (!ids.includes(item.callId)) {
+      ids.push(item.callId);
+    }
+  }
+  return ids.length ? ids : undefined;
+}
+
+/** Verify a structured reply against one or more native async question calls in order. */
+export function matchesCodexQuestions(
   text: string,
-  id: string,
-  questions: RecordedQuestion[],
+  prompts: readonly { callId: string; questions: RecordedQuestion[] }[],
 ): boolean {
   if (
+    !prompts.length ||
     !text.startsWith(CODEX_QUESTION_REPLY_START) ||
     !text.endsWith(CODEX_QUESTION_REPLY_END)
   ) {
     return false;
   }
-  try {
-    const items: unknown = JSON.parse(
-      text.slice(
-        CODEX_QUESTION_REPLY_START.length,
-        -CODEX_QUESTION_REPLY_END.length,
-      ),
-    );
-    if (
-      !Array.isArray(items) ||
-      items.length !== questions.length ||
-      !items.every(
-        (item) => typeof item?.answer === "string" && item.answer.trim(),
-      )
-    ) {
-      return false;
-    }
-    return (
-      text ===
-      codexQuestionReply(
-        id,
-        questions,
-        items.map((item) => item.answer),
-      )
-    );
-  } catch {
+  const parsed = parseCodexQuestionReply(text);
+  if (!parsed) {
     return false;
   }
+  const expected: CodexQuestionAnswerItem[] = [];
+  let cursor = 0;
+  for (const prompt of prompts) {
+    for (let i = 0; i < prompt.questions.length; i++) {
+      const entry = parsed[cursor++];
+      if (
+        !entry ||
+        entry.callId !== prompt.callId ||
+        entry.index !== i ||
+        entry.question !== prompt.questions[i].title ||
+        !entry.answer.trim()
+      ) {
+        return false;
+      }
+      expected.push({
+        callId: prompt.callId,
+        index: i,
+        question: prompt.questions[i].title,
+        answer: entry.answer,
+      });
+    }
+  }
+  if (cursor !== parsed.length) {
+    return false;
+  }
+  return text === codexQuestionReplies(expected);
+}
+
+/**
+ * Accept a complete reply to all unanswered async prompts in the turn, or to
+ * the latest prompt alone (for backwards compatibility with single-card peers),
+ * while rejecting stale earlier prompts.
+ */
+export function matchesCodexQuestionReply(
+  text: string,
+  prompts: readonly { callId: string; questions: RecordedQuestion[] }[],
+): boolean {
+  if (!prompts.length) {
+    return false;
+  }
+  if (matchesCodexQuestions(text, prompts)) {
+    return true;
+  }
+  return (
+    prompts.length > 1 &&
+    matchesCodexQuestions(text, [prompts[prompts.length - 1]])
+  );
 }

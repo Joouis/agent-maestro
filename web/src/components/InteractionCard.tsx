@@ -1,15 +1,13 @@
 import {
-  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
   FilePenLine,
   Loader2,
-  MessageCircleQuestion,
   ShieldAlert,
   Terminal,
 } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import type {
@@ -19,6 +17,17 @@ import type {
   PendingInteraction,
 } from "../types";
 import { extractAgentIdFromSessionId } from "../utils/notifications";
+import {
+  QuestionNavButton,
+  QuestionOptionRow,
+  QuestionStepHeader,
+  QuestionStopButton,
+  QuestionSubmitButton,
+  isImeConfirmKey,
+  isShortBinaryOptions,
+  questionCardSurface,
+  questionCustomInputClass,
+} from "./questionPrimitives";
 import {
   type QuestionAnswers,
   type ReplyDrafts,
@@ -67,7 +76,7 @@ export function RequestError({
           {onReview && (
             <button
               type="button"
-              className="min-h-6 underline"
+              className="inline-flex min-h-9 items-center underline"
               onClick={onReview}
             >
               Enable retry
@@ -360,80 +369,64 @@ function QuestionBlock({
   question,
   selectedOptions,
   disabled,
+  singleChoiceHint,
+  titleRef,
   onToggleOption,
   children,
 }: {
   question: InteractionQuestion;
   selectedOptions: string[];
   disabled: boolean;
+  singleChoiceHint?: boolean;
+  titleRef?: React.RefObject<HTMLSpanElement | null>;
   onToggleOption: (value: string) => void;
   children?: ReactNode;
 }) {
-  const { header, options, multiSelect } = question;
+  const { options, multiSelect } = question;
+  const shortBinary = isShortBinaryOptions(
+    options.map((opt) => opt.label),
+    options.some((opt) => Boolean(opt.description)),
+  );
   return (
-    <fieldset className="min-w-0 space-y-2.5">
+    <fieldset className="podium-question-step-enter min-w-0">
       <legend className="w-full min-w-0">
-        <span className="flex items-start gap-1.5 text-xs font-medium text-podium-status">
-          <MessageCircleQuestion
-            aria-hidden="true"
-            className="podium-pending-icon size-4 shrink-0"
-          />
-          <span className="min-w-0 wrap-anywhere">
-            {header && header !== question.question ? header : "Question"}
-          </span>
-          {multiSelect && options.length > 0 && (
-            <span className="ml-auto max-w-[55%] shrink-0 text-right text-slate-600 dark:text-slate-400">
-              Select all that apply
-            </span>
-          )}
-        </span>
-        <span className="mt-1.5 block wrap-anywhere text-sm font-semibold leading-snug text-slate-700 dark:text-slate-100">
+        <span
+          ref={titleRef}
+          tabIndex={-1}
+          className="block wrap-anywhere text-[0.9375rem] font-medium leading-[1.45] tracking-[-0.015em] text-slate-900 outline-none dark:text-slate-50"
+        >
           {question.question}
         </span>
       </legend>
+      {multiSelect && options.length > 0 ? (
+        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+          Select all that apply
+        </p>
+      ) : (
+        singleChoiceHint &&
+        options.length > 0 && (
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Selecting an option sends your answer.
+          </p>
+        )
+      )}
       {options.length > 0 && (
         <div
-          className={`grid min-w-0 grid-cols-1 gap-2 ${options.length === 3 ? "@min-[38rem]/question:grid-cols-3" : "@min-[32rem]/question:grid-cols-2"}`}
+          className={`mt-3 grid min-w-0 grid-cols-1 gap-1.5 ${
+            shortBinary ? "@min-[26rem]/question:grid-cols-2" : ""
+          }`}
         >
-          {options.map((opt) => {
-            const active = selectedOptions.includes(opt.id);
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                disabled={disabled}
-                aria-pressed={active}
-                onClick={() => onToggleOption(opt.id)}
-                className={`flex min-h-11 min-w-0 items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors disabled:opacity-60 @max-[20rem]/question:py-1.5 ${options.length !== 3 ? "last:odd:col-span-full" : ""} ${
-                  active
-                    ? "border-indigo-500 bg-indigo-50 dark:border-indigo-400 dark:bg-indigo-400/10"
-                    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:border-slate-600 dark:hover:bg-slate-800"
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`grid size-4 shrink-0 place-items-center border ${opt.description ? "mt-0.5 self-start" : ""} ${multiSelect ? "rounded" : "rounded-full"} ${active ? "border-indigo-600 bg-indigo-600 text-white dark:border-indigo-300 dark:bg-indigo-300 dark:text-slate-950" : "border-slate-500 dark:border-slate-400"}`}
-                >
-                  {active &&
-                    (multiSelect ? (
-                      <Check className="size-3" strokeWidth={3} />
-                    ) : (
-                      <span className="size-1.5 rounded-full bg-current" />
-                    ))}
-                </span>
-                <span className="min-w-0 wrap-anywhere">
-                  <span className="block text-sm font-medium text-slate-700 dark:text-slate-100">
-                    {opt.label}
-                  </span>
-                  {opt.description && (
-                    <span className="mt-0.5 block text-xs leading-normal text-slate-600 dark:text-slate-400">
-                      {opt.description}
-                    </span>
-                  )}
-                </span>
-              </button>
-            );
-          })}
+          {options.map((opt, optIndex) => (
+            <QuestionOptionRow
+              key={`${opt.id}-${optIndex}`}
+              selected={selectedOptions.includes(opt.id)}
+              multiSelect={multiSelect}
+              disabled={disabled}
+              onClick={() => onToggleOption(opt.id)}
+              label={opt.label}
+              description={opt.description}
+            />
+          ))}
         </div>
       )}
       {children}
@@ -457,6 +450,37 @@ function UserInputCard({
     draft?.answers,
     secrets,
   );
+  const total = questions.length;
+  const [step, setStep] = useState(() => {
+    const firstUnanswered = questions.findIndex(
+      (q) =>
+        !(
+          fields[q.id]?.text?.trim() ||
+          fields[q.id]?.selected?.some((v) => v.trim())
+        ),
+    );
+    if (firstUnanswered !== -1) return firstUnanswered;
+    return Math.max(0, questions.length - 1);
+  });
+  const currentStep = Math.min(step, Math.max(0, total - 1));
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const stepTitleRef = useRef<HTMLSpanElement>(null);
+  const moveFocusOnStepRef = useRef(false);
+  useEffect(() => {
+    if (step >= total) setStep(Math.max(0, total - 1));
+  }, [step, total]);
+  useEffect(() => {
+    if (!moveFocusOnStepRef.current) return;
+    moveFocusOnStepRef.current = false;
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
+    stepTitleRef.current?.focus({ preventScroll: true });
+  }, [currentStep]);
+  const goToStep = (next: number) => {
+    moveFocusOnStepRef.current = true;
+    setStep(next);
+  };
   const edit = (
     question: InteractionQuestion,
     value: QuestionAnswers[string],
@@ -474,35 +498,22 @@ function UserInputCard({
   const allowCancel =
     !hasComposerStop && interaction.actions?.includes("cancel");
 
-  const canSubmit =
-    questions.length > 0 &&
-    questions.every(
-      ({ id }) =>
-        fields[id]?.text.trim() || fields[id]?.selected.some((v) => v.trim()),
+  const isQuestionAnswered = (
+    q: InteractionQuestion,
+    source: QuestionAnswers = fields,
+  ) =>
+    Boolean(
+      source[q.id]?.text.trim() || source[q.id]?.selected.some((v) => v.trim()),
     );
 
-  const handleToggleOption = (q: InteractionQuestion, optionId: string) => {
-    const current = fields[q.id]?.selected ?? [];
-    const selected = !q.multiSelect
-      ? [optionId]
-      : current.includes(optionId)
-        ? current.filter((v) => v !== optionId)
-        : [...current, optionId];
-    edit(q, {
-      selected,
-      text: q.multiSelect ? (fields[q.id]?.text ?? "") : "",
-    });
-  };
+  const canSubmit =
+    total > 0 && questions.every((q) => isQuestionAnswered(q, fields));
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canSubmit || blocked) {
-      return;
-    }
+  const buildAnswers = (source: QuestionAnswers) => {
     const answers: Record<string, string[]> = Object.create(null);
     for (const q of questions) {
-      const custom = (fields[q.id]?.text ?? "").trim();
-      const selected = (fields[q.id]?.selected ?? [])
+      const custom = (source[q.id]?.text ?? "").trim();
+      const selected = (source[q.id]?.selected ?? [])
         .map((v) => v.trim())
         .filter(Boolean);
       if (q.multiSelect) {
@@ -516,10 +527,63 @@ function UserInputCard({
         answers[q.id] = value ? [value] : [];
       }
     }
+    return answers;
+  };
 
+  const submitAnswers = async (source: QuestionAnswers) => {
+    if (blocked) return;
+    if (!total || !questions.every((q) => isQuestionAnswered(q, source)))
+      return;
+    const answers = buildAnswers(source);
     await drafts.submitRequest(sessionId, requestId, signature, "send", () =>
       onRespond(requestId, { kind: "user_input", answers }),
     );
+  };
+
+  const handleToggleOption = (
+    q: InteractionQuestion,
+    qIndex: number,
+    optionId: string,
+  ) => {
+    const current = fields[q.id]?.selected ?? [];
+    const selected = !q.multiSelect
+      ? [optionId]
+      : current.includes(optionId)
+        ? current.filter((v) => v !== optionId)
+        : [...current, optionId];
+    const nextValue: QuestionAnswers[string] = {
+      selected,
+      text: q.multiSelect ? (fields[q.id]?.text ?? "") : "",
+    };
+    edit(q, nextValue);
+    if (q.multiSelect) return;
+
+    const nextFields: QuestionAnswers = Object.assign(
+      Object.create(null),
+      fields,
+      { [q.id]: nextValue },
+    );
+    if (total === 1) {
+      if (!blocked) void submitAnswers(nextFields);
+      return;
+    }
+    if (qIndex < total - 1) {
+      const nextUnanswered = questions.findIndex(
+        (item, idx) => idx > qIndex && !isQuestionAnswered(item, nextFields),
+      );
+      goToStep(nextUnanswered !== -1 ? nextUnanswered : qIndex + 1);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (total > 1 && currentStep < total - 1) {
+      if (activeQuestion && isQuestionAnswered(activeQuestion)) {
+        goToStep(currentStep + 1);
+      }
+      return;
+    }
+    await submitAnswers(fields);
   };
 
   const handleCancel = () =>
@@ -529,92 +593,161 @@ function UserInputCard({
 
   function customAnswer(q: InteractionQuestion) {
     if (q.options.length && q.allowCustomAnswer === false) return null;
+    const text = fields[q.id]?.text ?? "";
     return (
       <input
         type={q.isSecret ? "password" : "text"}
-        value={fields[q.id]?.text ?? ""}
+        value={text}
         disabled={isBusy}
         aria-label={q.question || q.header || "Your answer"}
+        onPointerDown={() => {
+          if (
+            !blocked &&
+            !q.multiSelect &&
+            (fields[q.id]?.selected.length ?? 0) > 0
+          ) {
+            edit(q, {
+              selected: [],
+              text,
+            });
+          }
+        }}
         onChange={(event) =>
           edit(q, {
             text: event.target.value,
             selected: q.multiSelect ? (fields[q.id]?.selected ?? []) : [],
           })
         }
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && isImeConfirmKey(event)) {
+            event.preventDefault();
+          }
+        }}
         placeholder={
           q.options.length
             ? q.multiSelect
               ? "Add an answer…"
-              : "Custom answer…"
+              : "Other answer…"
             : "Your answer…"
         }
-        className="min-h-11 w-full min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-base text-slate-900 outline-none transition-colors placeholder:text-slate-600 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 sm:text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-400 dark:focus:border-indigo-400 dark:focus:ring-indigo-400/20"
+        className={questionCustomInputClass(
+          q.options.length > 0,
+          text.trim().length > 0,
+        )}
       />
     );
   }
 
-  const single = questions.length === 1;
-  const inlineInput = single && customAnswer(questions[0]);
+  const single = total === 1;
+  const activeQuestion = questions[currentStep];
+  const currentAnswered = activeQuestion
+    ? isQuestionAnswered(activeQuestion)
+    : false;
+  const singleChoiceAutoSubmit =
+    single && Boolean(activeQuestion && !activeQuestion.multiSelect);
+  const inlineInput = single && activeQuestion && customAnswer(activeQuestion);
+  const isBeforeLastStep = !single && currentStep < total - 1;
+  const hideRedundantSubmit =
+    singleChoiceAutoSubmit &&
+    Boolean(activeQuestion?.options.length) &&
+    !inlineInput;
+  const showFooter =
+    Boolean(inlineInput) || !single || allowCancel || !hideRedundantSubmit;
+  const meaningfulHeader =
+    activeQuestion?.header && activeQuestion.header !== activeQuestion.question
+      ? activeQuestion.header
+      : undefined;
+  const showHeader = Boolean(meaningfulHeader || !single);
   const submitDisabled = !canSubmit || blocked;
-  const submitStyle = submitDisabled
-    ? "cursor-not-allowed bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
-    : "bg-indigo-600 text-white hover:bg-indigo-700 dark:hover:bg-indigo-500";
   return (
     <form
       onSubmit={(e) => void handleSubmit(e)}
-      className="@container/question flex min-h-0 min-w-0 max-w-full flex-col overflow-hidden rounded-2xl border border-sky-200 bg-sky-50 p-3 dark:border-indigo-400/30 dark:bg-indigo-400/[0.06] lg:max-h-[calc(var(--tray-height)_-_0.5rem)] dark:lg:bg-slate-900"
+      data-question-surface="dock"
+      className={`@container/question flex min-h-0 min-w-0 max-w-full flex-col rounded-2xl border lg:max-h-[calc(var(--tray-height)_-_0.5rem)] ${questionCardSurface("dock")}`}
     >
-      <div className="-m-1 min-h-0 min-w-0 space-y-4 overflow-y-auto scroll-py-1 p-1 max-lg:overscroll-y-contain">
-        {questions.map((q) => (
-          <QuestionBlock
-            key={q.id}
-            question={q}
-            selectedOptions={fields[q.id]?.selected ?? []}
-            disabled={isBusy}
-            onToggleOption={(val) => handleToggleOption(q, val)}
-          >
-            {!single && customAnswer(q)}
-          </QuestionBlock>
-        ))}
-      </div>
-      <RequestError
-        draft={draft}
-        onReview={() => drafts.reviewRequest(sessionId, requestId, signature)}
-      />
       <div
-        className={`mt-2.5 flex shrink-0 flex-wrap items-stretch justify-end gap-2 ${allowCancel ? "@max-[28rem]/question:[&>input]:basis-full" : "@max-[16rem]/question:[&>input]:basis-full"}`}
+        ref={scrollContainerRef}
+        className="min-h-0 min-w-0 overflow-y-auto scroll-py-1 px-4 pt-3.5 pb-3.5 sm:px-5 sm:pt-4 sm:pb-4 max-lg:overscroll-y-contain"
       >
-        {inlineInput}
-        {allowCancel && (
-          <button
-            type="button"
-            disabled={blocked}
-            title="Cancel this prompt and stop the current turn"
-            onClick={() => void handleCancel()}
-            className={`inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-50 @max-[28rem]/question:flex-1 @max-[16rem]/question:px-1 ${APPROVAL_META.cancel.className}`}
-          >
-            {draft?.phase === "cancelling" && (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            )}
-            Stop turn
-          </button>
+        {showHeader && (
+          <QuestionStepHeader
+            label={meaningfulHeader}
+            currentStep={!single ? currentStep : undefined}
+            total={!single ? total : undefined}
+            className="mb-2.5"
+          />
         )}
-        <button
-          type="submit"
-          disabled={submitDisabled}
-          className={`inline-flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-medium @max-[16rem]/question:px-1 ${submitStyle} ${inlineInput && !allowCancel ? "shrink-0 @max-[16rem]/question:basis-full" : "@max-[28rem]/question:flex-1"}`}
-        >
-          Submit
-          {draft?.phase === "sending" ? (
-            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-          ) : (
-            <ArrowRight
-              className="size-4 @max-[16rem]/question:hidden"
-              aria-hidden="true"
-            />
-          )}
-        </button>
+        {activeQuestion && (
+          <QuestionBlock
+            key={`${activeQuestion.id}-${currentStep}`}
+            question={activeQuestion}
+            selectedOptions={fields[activeQuestion.id]?.selected ?? []}
+            singleChoiceHint={singleChoiceAutoSubmit}
+            titleRef={stepTitleRef}
+            disabled={
+              isBusy ||
+              Boolean(draft?.uncertain && single && !activeQuestion.multiSelect)
+            }
+            onToggleOption={(val) =>
+              handleToggleOption(activeQuestion, currentStep, val)
+            }
+          >
+            {!single && (
+              <div className={activeQuestion.options.length ? "mt-2" : "mt-3"}>
+                {customAnswer(activeQuestion)}
+              </div>
+            )}
+          </QuestionBlock>
+        )}
+        <RequestError
+          draft={draft}
+          onReview={() => drafts.reviewRequest(sessionId, requestId, signature)}
+        />
       </div>
+      {showFooter && (
+        <div
+          className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-100 px-4 py-2 sm:px-5 sm:py-2.5 dark:border-slate-800/80 ${allowCancel ? "@max-[28rem]/question:[&>input]:basis-full" : "@max-[16rem]/question:[&>input]:basis-full"}`}
+        >
+          {inlineInput}
+          {(!single || allowCancel) && (
+            <div className="flex items-center gap-1">
+              {!single && total > 1 && (
+                <QuestionNavButton
+                  direction="prev"
+                  disabled={isBusy}
+                  hidden={currentStep === 0}
+                  onClick={() => goToStep(currentStep - 1)}
+                />
+              )}
+              {allowCancel && (
+                <QuestionStopButton
+                  disabled={blocked}
+                  cancelling={draft?.phase === "cancelling"}
+                  onClick={() => void handleCancel()}
+                />
+              )}
+            </div>
+          )}
+          {!hideRedundantSubmit && (
+            <div className="ml-auto flex items-center">
+              {isBeforeLastStep ? (
+                <QuestionNavButton
+                  direction="next"
+                  disabled={isBusy || !currentAnswered}
+                  onClick={() => goToStep(currentStep + 1)}
+                />
+              ) : (
+                <QuestionSubmitButton
+                  type="submit"
+                  label="Submit"
+                  disabled={submitDisabled}
+                  sending={draft?.phase === "sending"}
+                />
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </form>
   );
 }

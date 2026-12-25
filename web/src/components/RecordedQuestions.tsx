@@ -1,9 +1,19 @@
-import { Check, MessageCircleQuestion } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
 import { AGENT_DISPLAY } from "../agentMeta";
 import type { ResolvedTheme } from "../theme";
 import { RequestError } from "./InteractionCard";
 import { MarkdownContent } from "./MarkdownContent";
+import {
+  QuestionNavButton,
+  QuestionOptionRow,
+  QuestionStepHeader,
+  QuestionSubmitButton,
+  isImeConfirmKey,
+  isShortBinaryOptions,
+  questionCardSurface,
+  questionCustomInputClass,
+} from "./questionPrimitives";
 import type { RecordedPrompt } from "./recordedInteractions";
 import {
   type QuestionAnswers,
@@ -19,14 +29,36 @@ export interface QuestionAction {
   send?: (answers: string[]) => Promise<void>;
 }
 
+function answerValue(
+  question: RecordedPrompt["questions"][number],
+  entry: QuestionAnswers[string] | undefined,
+): string {
+  if (!entry) return "";
+  if (entry.selected.length) {
+    const picked = entry.selected
+      .map((idx) => question.options?.[Number(idx)] ?? "")
+      .filter((v) => v.trim());
+    const custom = entry.text.trim();
+    if (question.multiSelect) {
+      return (
+        custom && !picked.includes(custom) ? [...picked, custom] : picked
+      ).join("\n");
+    }
+    return picked[0] ?? "";
+  }
+  return entry.text.trim();
+}
+
 export function RecordedQuestions({
   prompt,
   action,
   resolvedTheme,
+  readOnlyHint,
 }: {
   prompt: RecordedPrompt;
   action?: QuestionAction;
   resolvedTheme: ResolvedTheme;
+  readOnlyHint?: string;
 }) {
   const agent = AGENT_DISPLAY[prompt.agent].label;
   const signature = action ? JSON.stringify(prompt.questions) : "";
@@ -37,6 +69,47 @@ export function RecordedQuestions({
     signature,
   );
   const answers = draft?.answers ?? {};
+  const state = draft?.phase ?? "ready";
+  const send = action?.send;
+  const active = Boolean(action && send && state === "ready");
+  const values = prompt.questions.map((q, i) => answerValue(q, answers[i]));
+  const total = prompt.questions.length;
+  const resumeStep = () => {
+    const firstUnanswered = values.findIndex((v) => !v);
+    if (firstUnanswered !== -1) return firstUnanswered;
+    return Math.max(0, total - 1);
+  };
+  const [step, setStep] = useState(resumeStep);
+  const stepTitleRef = useRef<HTMLDivElement>(null);
+  const moveFocusOnStepRef = useRef(false);
+  const hasActivatedRef = useRef(active);
+  useEffect(() => {
+    if (active && !hasActivatedRef.current) {
+      hasActivatedRef.current = true;
+      const saved = draft?.answers ?? {};
+      const firstUnanswered = prompt.questions.findIndex(
+        (q, i) => !answerValue(q, saved[i]),
+      );
+      setStep(
+        firstUnanswered !== -1 ? firstUnanswered : Math.max(0, total - 1),
+      );
+    }
+  }, [active, draft?.answers, prompt.questions, total]);
+  const currentStep = Math.min(step, Math.max(0, total - 1));
+  useEffect(() => {
+    if (step >= total) setStep(Math.max(0, total - 1));
+  }, [step, total]);
+  useEffect(() => {
+    if (!moveFocusOnStepRef.current) return;
+    moveFocusOnStepRef.current = false;
+    stepTitleRef.current?.focus({ preventScroll: true });
+  }, [currentStep]);
+
+  const goToStep = (next: number) => {
+    moveFocusOnStepRef.current = true;
+    setStep(next);
+  };
+
   const edit = (index: number, value: QuestionAnswers[string]) => {
     if (!action) return;
     const next = { ...answers, [index]: value };
@@ -47,101 +120,237 @@ export function RecordedQuestions({
       next,
     );
   };
-  const state = draft?.phase ?? "ready";
-  const send = action?.send;
-  const active = action && send && state === "ready";
-  const values = prompt.questions.map((q, i) => {
-    const a = answers[i];
-    return a?.selected.length
-      ? (q.options?.[Number(a.selected[0])] ?? "")
-      : (a?.text.trim() ?? "");
-  });
-  async function submit() {
-    if (!action || !send || values.some((v) => !v)) return;
+  const allAnswered = total > 0 && values.every((v) => !!v);
+  const isMulti = total > 1;
+  const isSingleChoiceAutoSubmit =
+    !isMulti && !prompt.questions[0]?.multiSelect;
+
+  async function submitWith(nextValues: string[]) {
+    if (!action || !send || draft?.uncertain || nextValues.some((v) => !v))
+      return;
     await action.drafts.submitRequest(
       action.sessionId,
       action.requestId,
       signature,
       action.queued ? "queue" : "send",
-      () => send(values),
+      () => send(nextValues),
     );
   }
+
+  function handleOptionClick(index: number, optionIndex: number) {
+    if (!action) return;
+    const question = prompt.questions[index];
+    const key = String(optionIndex);
+    const current = answers[index];
+    if (question.multiSelect) {
+      const selected = current?.selected.includes(key)
+        ? current.selected.filter((v) => v !== key)
+        : [...(current?.selected ?? []), key];
+      edit(index, { selected, text: current?.text ?? "" });
+      return;
+    }
+    const nextValue: QuestionAnswers[string] = { selected: [key], text: "" };
+    edit(index, nextValue);
+    if (isSingleChoiceAutoSubmit) {
+      if (!draft?.uncertain) {
+        const optionText = question.options?.[optionIndex] ?? "";
+        if (optionText.trim()) void submitWith([optionText]);
+      }
+      return;
+    }
+    if (isMulti && index < total - 1) {
+      const nextValues = values.map((v, i) =>
+        i === index ? (question.options?.[optionIndex] ?? "") : v,
+      );
+      const nextUnanswered = nextValues.findIndex((v, i) => i > index && !v);
+      goToStep(nextUnanswered !== -1 ? nextUnanswered : index + 1);
+    }
+  }
+
+  function handleStepAdvance() {
+    if (currentStep < total - 1) {
+      goToStep(currentStep + 1);
+    } else if (allAnswered) {
+      void submitWith(values);
+    }
+  }
+
+  const activeQuestion = prompt.questions[currentStep];
+  const currentAnswered = Boolean(values[currentStep]);
+  const submitLabel = action?.queued ? "Queue answer" : "Submit";
+  const hasOptions = Boolean(activeQuestion?.options?.length);
+  const shortBinary =
+    activeQuestion &&
+    isShortBinaryOptions(
+      activeQuestion.options ?? [],
+      Boolean(activeQuestion.descriptions?.some(Boolean)),
+    );
+  const inlineCustomSubmit = active && isSingleChoiceAutoSubmit && hasOptions;
+
+  const surfaceClass = active
+    ? questionCardSurface("inline")
+    : "border-stone-200/85 bg-stone-50/60 dark:border-slate-800/90 dark:bg-slate-900/45";
+
+  const customText = answers[currentStep]?.text ?? "";
+  const customInput = activeQuestion ? (
+    <input
+      type="text"
+      aria-label={`Custom answer ${currentStep + 1}`}
+      value={customText}
+      onPointerDown={() => {
+        if (
+          !draft?.uncertain &&
+          !activeQuestion.multiSelect &&
+          (answers[currentStep]?.selected.length ?? 0) > 0
+        ) {
+          edit(currentStep, {
+            selected: [],
+            text: customText,
+          });
+        }
+      }}
+      onChange={(e) =>
+        edit(currentStep, {
+          selected: activeQuestion.multiSelect
+            ? (answers[currentStep]?.selected ?? [])
+            : [],
+          text: e.target.value,
+        })
+      }
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !isImeConfirmKey(e)) {
+          e.preventDefault();
+          if (!draft?.uncertain && currentAnswered) handleStepAdvance();
+        }
+      }}
+      placeholder={
+        hasOptions
+          ? activeQuestion.multiSelect
+            ? "Add an answer…"
+            : "Other answer…"
+          : "Your answer…"
+      }
+      className={questionCustomInputClass(
+        hasOptions,
+        customText.trim().length > 0,
+      )}
+    />
+  ) : null;
+
   return (
     <div
       role="group"
       aria-label={`${agent} questions`}
-      className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs dark:border-slate-700/80 dark:bg-slate-900/80"
+      data-question-surface={active ? "active" : "readonly"}
+      className={`@container/question rounded-2xl border ${surfaceClass}`}
     >
-      <div className="flex items-center gap-1.5 px-4 pt-3 text-xs font-medium text-indigo-600 dark:text-indigo-300">
-        <MessageCircleQuestion aria-hidden="true" className="size-4" />
-        {agent} asked
-      </div>
-      <div className="divide-y divide-slate-200 dark:divide-slate-700/70">
-        {prompt.questions.map(
-          ({ title, options, descriptions, multiSelect }, index) => (
-            <div key={index} className="px-4 pt-2 pb-3">
-              <div className="podium-markdown font-medium text-slate-900 dark:text-slate-100">
-                <MarkdownContent text={title} resolvedTheme={resolvedTheme} />
-              </div>
-              {multiSelect && (
-                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Multiple selections allowed
-                </div>
-              )}
-              {active ? (
-                <div className="mt-2 space-y-1.5">
-                  {options?.map((option, i) => {
-                    const selected = answers[index]?.selected[0] === String(i);
-                    return (
-                      <button
-                        type="button"
-                        key={i}
-                        aria-pressed={selected}
-                        onClick={() =>
-                          edit(index, { selected: [String(i)], text: "" })
-                        }
-                        className="flex min-h-10 w-full items-center gap-2.5 rounded-xl border border-slate-200 px-2.5 py-2 text-left text-sm text-slate-700 transition-colors hover:bg-slate-50 aria-pressed:border-indigo-400 aria-pressed:bg-indigo-50 aria-pressed:text-indigo-800 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 dark:aria-pressed:border-indigo-400 dark:aria-pressed:bg-indigo-500/15 dark:aria-pressed:text-indigo-200"
-                      >
-                        <span className="grid size-5 shrink-0 place-items-center rounded-md bg-slate-100 text-xs text-slate-500 dark:bg-slate-800 dark:text-slate-300">
-                          {i + 1}
-                        </span>
-                        <span className="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere">
-                          {option}
-                        </span>
-                        {selected && (
-                          <Check
-                            aria-hidden="true"
-                            className="size-4 shrink-0"
-                          />
-                        )}
-                      </button>
-                    );
-                  })}
-                  <input
-                    type="text"
-                    aria-label={`Custom answer ${index + 1}`}
-                    value={answers[index]?.text ?? ""}
-                    onChange={(e) =>
-                      edit(index, { selected: [], text: e.target.value })
+      <QuestionStepHeader
+        label={`${agent} asked`}
+        currentStep={active && isMulti ? currentStep : undefined}
+        total={active && isMulti ? total : undefined}
+        mutedIcon={!active}
+        className="px-4 pt-3.5 sm:px-5 sm:pt-4"
+      />
+      {active && activeQuestion ? (
+        <div
+          key={currentStep}
+          className="podium-question-step-enter px-4 pt-2.5 pb-3.5 sm:px-5 sm:pb-4"
+        >
+          <div
+            ref={stepTitleRef}
+            tabIndex={-1}
+            className="podium-markdown podium-question-markdown font-medium leading-[1.45] tracking-[-0.015em] text-slate-900 outline-none dark:text-slate-50"
+          >
+            <MarkdownContent
+              text={activeQuestion.title}
+              resolvedTheme={resolvedTheme}
+            />
+          </div>
+          {activeQuestion.multiSelect ? (
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Select all that apply
+            </p>
+          ) : (
+            inlineCustomSubmit && (
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {action?.queued
+                  ? "Selecting an option queues your answer."
+                  : "Selecting an option sends your answer."}
+              </p>
+            )
+          )}
+          {hasOptions && (
+            <div
+              className={`mt-3 grid min-w-0 grid-cols-1 gap-1.5 ${
+                shortBinary ? "@min-[26rem]/question:grid-cols-2" : ""
+              }`}
+            >
+              {activeQuestion.options?.map((option, i) => {
+                const selected =
+                  answers[currentStep]?.selected.includes(String(i)) ?? false;
+                const description = activeQuestion.descriptions?.[i];
+                return (
+                  <QuestionOptionRow
+                    key={i}
+                    selected={selected}
+                    multiSelect={activeQuestion.multiSelect}
+                    disabled={Boolean(
+                      draft?.uncertain && isSingleChoiceAutoSubmit,
+                    )}
+                    onClick={() => handleOptionClick(currentStep, i)}
+                    label={
+                      <span className="podium-markdown podium-option-markdown block">
+                        <MarkdownContent
+                          text={option}
+                          resolvedTheme={resolvedTheme}
+                          nonInteractive
+                        />
+                      </span>
                     }
-                    placeholder={
-                      options?.length ? "Other answer…" : "Your answer…"
-                    }
-                    className="min-h-10 w-full rounded-xl border border-slate-200 bg-transparent px-3 text-base outline-none placeholder:text-slate-600 focus:border-indigo-400 dark:placeholder:text-slate-400 sm:text-sm dark:border-slate-700 dark:focus:border-indigo-400"
+                    description={description}
                   />
+                );
+              })}
+            </div>
+          )}
+          {inlineCustomSubmit ? (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 @max-[24rem]/question:[&>input]:basis-full">
+              {customInput}
+              <QuestionSubmitButton
+                label={submitLabel}
+                disabled={Boolean(draft?.uncertain) || !allAnswered}
+                onClick={() => void submitWith(values)}
+                className="ml-auto"
+              />
+            </div>
+          ) : (
+            <div className={hasOptions ? "mt-2" : "mt-3"}>{customInput}</div>
+          )}
+        </div>
+      ) : (
+        <div className="divide-y divide-stone-200/75 dark:divide-slate-800/80">
+          {prompt.questions.map(
+            ({ title, options, descriptions, multiSelect }, index) => (
+              <div key={index} className="px-4 pt-2.5 pb-3.5 sm:px-5 sm:pb-4">
+                <div className="podium-markdown podium-question-markdown font-medium leading-[1.45] tracking-[-0.015em] text-slate-800 dark:text-slate-200">
+                  <MarkdownContent text={title} resolvedTheme={resolvedTheme} />
                 </div>
-              ) : (
-                !!options?.length && (
-                  <ol className="mt-2 space-y-1 text-sm text-slate-700 dark:text-slate-300">
+                {multiSelect && (
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Select all that apply
+                  </p>
+                )}
+                {!!options?.length && (
+                  <ol className="mt-2 space-y-1 text-sm text-slate-600 dark:text-slate-300">
                     {options.map((option, i) => (
-                      <li key={i} className="flex items-start gap-2.5 py-1">
+                      <li key={i} className="flex items-start gap-2.5 py-0.5">
                         <span
                           aria-hidden="true"
-                          className="grid size-5 shrink-0 place-items-center rounded-md bg-slate-100 text-xs font-medium tabular-nums text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                          className="mt-[2px] min-w-5 shrink-0 font-mono text-xs tabular-nums text-slate-400 dark:text-slate-500"
                         >
-                          {i + 1}
+                          {i + 1}.
                         </span>
-                        <div className="podium-markdown min-w-0 text-sm!">
+                        <div className="podium-markdown podium-option-markdown min-w-0 flex-1">
                           <MarkdownContent
                             text={option}
                             resolvedTheme={resolvedTheme}
@@ -155,14 +364,14 @@ export function RecordedQuestions({
                       </li>
                     ))}
                   </ol>
-                )
-              )}
-            </div>
-          ),
-        )}
-      </div>
+                )}
+              </div>
+            ),
+          )}
+        </div>
+      )}
       {action && (draft?.uncertain || draft?.error) && (
-        <div className="px-4 pb-2">
+        <div className="px-4 pb-2 sm:px-5">
           <RequestError
             draft={draft}
             onReview={
@@ -178,27 +387,55 @@ export function RecordedQuestions({
           />
         </div>
       )}
-      {active && (
-        <div className="flex items-center justify-end gap-3 px-4 pb-3">
-          {action.queued && (
-            <span className="min-w-0 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+      {active && !inlineCustomSubmit && (
+        <div className="border-t border-slate-100 px-4 py-2 sm:px-5 sm:py-2.5 dark:border-slate-800/80">
+          <div className="flex items-center justify-between gap-2">
+            {isMulti ? (
+              <QuestionNavButton
+                direction="prev"
+                hidden={currentStep === 0}
+                onClick={() => goToStep(currentStep - 1)}
+              />
+            ) : (
+              <span />
+            )}
+            <div className="ml-auto flex items-center">
+              {isMulti && currentStep < total - 1 ? (
+                <QuestionNavButton
+                  direction="next"
+                  disabled={!currentAnswered}
+                  onClick={() => goToStep(currentStep + 1)}
+                />
+              ) : (
+                <QuestionSubmitButton
+                  label={submitLabel}
+                  disabled={Boolean(draft?.uncertain) || !allAnswered}
+                  onClick={() => void submitWith(values)}
+                />
+              )}
+            </div>
+          </div>
+          {action?.queued && (
+            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
               Codex Desktop reads queued answers after this turn.
-            </span>
+            </p>
           )}
-          <button
-            type="button"
-            disabled={draft?.uncertain || values.some((v) => !v)}
-            onClick={() => void submit()}
-            className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-indigo-500 dark:hover:bg-indigo-400"
-          >
-            {action.queued ? "Queue answer" : "Send answer"}
-          </button>
         </div>
+      )}
+      {active && inlineCustomSubmit && action?.queued && (
+        <p className="px-4 pb-3 text-xs leading-relaxed text-slate-500 sm:px-5 dark:text-slate-400">
+          Codex Desktop reads queued answers after this turn.
+        </p>
+      )}
+      {!active && state === "ready" && readOnlyHint && (
+        <p className="px-4 pb-3.5 text-xs text-slate-500 sm:px-5 dark:text-slate-400">
+          {readOnlyHint}
+        </p>
       )}
       {state !== "ready" && (
         <p
           role="status"
-          className="px-4 pb-3 text-xs text-indigo-600 dark:text-indigo-300"
+          className="px-4 pb-3.5 text-xs font-medium text-indigo-600 sm:px-5 dark:text-indigo-300"
         >
           {state === "sending"
             ? "Sending answer…"
