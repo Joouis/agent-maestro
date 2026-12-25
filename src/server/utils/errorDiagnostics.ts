@@ -390,10 +390,7 @@ const extractMissingToolCallIdFromMessage = (
 ): string | undefined => {
   const decoded = decodeEmbeddedJsonErrorMessage(message);
   if (decoded !== undefined) {
-    const matchedDecoded = extractMissingToolCallIdFromPlainMessage(decoded);
-    if (matchedDecoded) {
-      return matchedDecoded;
-    }
+    return extractMissingToolCallIdFromPlainMessage(decoded);
   }
   return extractMissingToolCallIdFromPlainMessage(message);
 };
@@ -404,30 +401,36 @@ const extractMissingToolCallIdFromMessage = (
  * Walks a bounded `cause` chain to handle wrapped VS Code LanguageModelError instances.
  */
 export function extractMissingToolCallId(error: unknown): string | undefined {
-  let current: unknown = error;
-  const visited = new Set<unknown>();
+  try {
+    let current: unknown = error;
+    const visited = new Set<unknown>();
 
-  for (
-    let depth = 0;
-    depth <= MAX_ERROR_CAUSE_DEPTH && current !== null && current !== undefined;
-    depth++
-  ) {
-    if (typeof current === "string") {
-      return extractMissingToolCallIdFromMessage(current);
-    }
-    if (typeof current !== "object" || visited.has(current)) {
-      return undefined;
-    }
-    visited.add(current);
-
-    const record = current as { message?: unknown; cause?: unknown };
-    if (typeof record.message === "string") {
-      const matched = extractMissingToolCallIdFromMessage(record.message);
-      if (matched) {
-        return matched;
+    for (
+      let depth = 0;
+      depth <= MAX_ERROR_CAUSE_DEPTH &&
+      current !== null &&
+      current !== undefined;
+      depth++
+    ) {
+      if (typeof current === "string") {
+        return extractMissingToolCallIdFromMessage(current);
       }
+      if (typeof current !== "object" || visited.has(current)) {
+        return undefined;
+      }
+      visited.add(current);
+
+      const record = current as { message?: unknown; cause?: unknown };
+      if (typeof record.message === "string") {
+        const matched = extractMissingToolCallIdFromMessage(record.message);
+        if (matched) {
+          return matched;
+        }
+      }
+      current = record.cause;
     }
-    current = record.cause;
+  } catch {
+    return undefined;
   }
 
   return undefined;
@@ -605,17 +608,25 @@ export function logMissingToolCallBoundaryDiagnostic(
   if (!messages) {
     return undefined;
   }
-  const rejectedCallId = extractMissingToolCallId(error);
-  if (!rejectedCallId) {
+  try {
+    const rejectedCallId = extractMissingToolCallId(error);
+    if (!rejectedCallId) {
+      return undefined;
+    }
+    const diagnostic = inspectMissingToolCallAtLmBoundary(
+      messages,
+      rejectedCallId,
+      streamPartArrived,
+    );
+    logger.warn(
+      `OpenAI Responses missing tool call at VS Code LM boundary: ${JSON.stringify(diagnostic)}`,
+    );
+    return diagnostic;
+  } catch (diagnosticError) {
+    logger.debug(
+      "Failed to emit missing tool call boundary diagnostic:",
+      diagnosticError,
+    );
     return undefined;
   }
-  const diagnostic = inspectMissingToolCallAtLmBoundary(
-    messages,
-    rejectedCallId,
-    streamPartArrived,
-  );
-  logger.warn(
-    `OpenAI Responses missing tool call at VS Code LM boundary: ${JSON.stringify(diagnostic)}`,
-  );
-  return diagnostic;
 }

@@ -2616,6 +2616,27 @@ suite("Normalized history through official SDKs", () => {
       };
       cyclicError.cause = cyclicError;
       assert.strictEqual(extractMissingToolCallId(cyclicError), undefined);
+      // Structured JSON provider error with unrelated error.message must not
+      // fall back to matching echoed text in other JSON fields.
+      assert.strictEqual(
+        extractMissingToolCallId(
+          new Error(
+            'Request Failed: 400 {"error":{"message":"Invalid request body","detail":"No tool call found for function call output with call_id call_echoed_99."}}',
+          ),
+        ),
+        undefined,
+      );
+      // Error with a throwing `cause` getter must not throw from extractor.
+      const throwingCauseError = new Error("outer failure");
+      Object.defineProperty(throwingCauseError, "cause", {
+        get() {
+          throw new Error("cause getter failed");
+        },
+      });
+      assert.strictEqual(
+        extractMissingToolCallId(throwingCauseError),
+        undefined,
+      );
       assert.strictEqual(
         extractMissingToolCallId(new Error("Request Failed: 400 bad request")),
         undefined,
@@ -3452,6 +3473,61 @@ suite("Normalized history through official SDKs", () => {
         assert.strictEqual(diagnostics[0].pairedAtLmBoundary, true);
         assert.strictEqual(diagnostics[0].callPartIndex, 1);
         assert.strictEqual(diagnostics[0].resultPartIndex, 0);
+      }
+
+      // 7. A throwing `cause` getter on an upstream error must not break SSE
+      // `response.failed` delivery.
+      {
+        const outerMessage = "Upstream failure with throwing cause";
+        const throwingCauseError = new Error(outerMessage);
+        Object.defineProperty(throwingCauseError, "cause", {
+          get() {
+            throw new Error("cause getter exploded");
+          },
+        });
+        const model = {
+          id: "gpt-test",
+          name: "Test",
+          family: "gpt",
+          vendor: "copilot",
+          version: "test",
+          maxInputTokens: 200000,
+          countTokens: async () => 1,
+          sendRequest: async () => {
+            throw throwingCauseError;
+          },
+        } as unknown as vscode.LanguageModelChat;
+        const app = new OpenAPIHono();
+        registerOpenaiResponsesRoutes(app, {
+          requestTimeoutMs: 5000,
+          resolveChatModelClient: async () => ({ client: model }),
+        });
+
+        const { result, diagnostics } = await captureBoundaryDiagnostics(
+          async () => {
+            const response = await app.request("/v1/responses", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                model: "gpt-test",
+                stream: true,
+                input: [{ role: "user", content: "hello" }],
+              }),
+            });
+            return { status: response.status, sseText: await response.text() };
+          },
+        );
+        assert.strictEqual(result.status, 200);
+        const events = result.sseText
+          .split("\n")
+          .filter((line) => line.startsWith("data: "))
+          .map((line) => JSON.parse(line.slice(6)) as Record<string, any>);
+        assert.strictEqual(events.at(-1)?.type, "response.failed");
+        assert.strictEqual(
+          events.at(-1)?.response?.error?.message,
+          outerMessage,
+        );
+        assert.strictEqual(diagnostics.length, 0);
       }
     });
   });
