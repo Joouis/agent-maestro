@@ -436,11 +436,19 @@ export function toolHistoryToVSCode(
   let index = 0;
   let previousHadResults = false;
   let previousHadCalls = false;
+  let previousHadChatCompletionsReasoning = false;
   for (const message of messages) {
     const hasCalls =
       message.role === "assistant" &&
       message.parts.some((part) => part.kind === "call");
     const reasoningOnly = isReasoningOnlyAssistantMessage(message);
+    const hasChatCompletionsReasoning =
+      message.role === "assistant" &&
+      message.parts.some(
+        (part) =>
+          part.kind === "reasoning" &&
+          part.part.metadata?.vscode_thinking_origin_api === "chatCompletions",
+      );
     const hasResults =
       message.role === "user" &&
       message.parts.some((part) => part.kind === "result");
@@ -475,7 +483,8 @@ export function toolHistoryToVSCode(
       // Otherwise that text-only message can split a surviving call/result pair.
       if (
         ((hasResults && previousHadResults) ||
-          ((hasCalls || reasoningOnly) && previousHadCalls)) &&
+          ((hasCalls || reasoningOnly) &&
+            (previousHadCalls || previousHadChatCompletionsReasoning))) &&
         !message.boundary
       ) {
         const previous = output.at(-1)!;
@@ -500,6 +509,10 @@ export function toolHistoryToVSCode(
     }
     previousHadResults = hasResults && !message.boundary;
     previousHadCalls = (hasCalls || reasoningOnly) && !message.boundary;
+    previousHadChatCompletionsReasoning =
+      (hasChatCompletionsReasoning ||
+        (previousHadChatCompletionsReasoning && (hasCalls || reasoningOnly))) &&
+      !message.boundary;
   }
   const { retainedPairs: _pairs, ...recoveries } = diagnostics;
   // Copilot rejects ordinary content interleaved between parallel tool results.
