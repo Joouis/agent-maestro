@@ -1335,6 +1335,167 @@ describe("Recorded Codex questions", () => {
     ).toBe("sent");
   });
 
+  it("keeps delivery-unconfirmed warning visible and blocks resubmission when call_c arrives after an uncertain call_a+call_b reply", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const eventsAB: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_a",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI",
+      },
+      {
+        type: "tool_result",
+        callId: "call_a",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "request_user_input_async",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_b",
+        phase: "final",
+        seq: 5,
+        ts,
+        turnId: "t1",
+        text: "Format?\n- JSON\n- Text",
+      },
+      {
+        type: "tool_result",
+        callId: "call_b",
+        seq: 6,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const eventsABC: UnifiedEvent[] = [
+      ...eventsAB,
+      {
+        type: "tool_call",
+        callId: "call_c",
+        name: "request_user_input_async",
+        seq: 7,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Color?", options: ["Blue", "Green"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_c",
+        phase: "final",
+        seq: 8,
+        ts,
+        turnId: "t1",
+        text: "Color?\n- Blue\n- Green",
+      },
+      {
+        type: "tool_result",
+        callId: "call_c",
+        seq: 9,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    let rejectSend!: (err: Error) => void;
+    const onSendMessage = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectSend = reject;
+        }),
+    );
+    const managedSession = (observedRequestId: string) =>
+      makeSession({
+        controlMode: "managed",
+        status: "waiting_question",
+        observedRequestId,
+        activeTurnId: "t1",
+        capabilities: {
+          ...makeSession().capabilities,
+          steerTurn: true,
+        },
+      });
+    const { rerender } = renderPane(eventsAB, {
+      replyDrafts,
+      session: managedSession("call_b"),
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(onSendMessage).toHaveBeenCalledOnce();
+
+    // call_c arrives while call_a+call_b is still in flight — form must show
+    // Sending answer… and must not render a fresh enabled form.
+    rerender(
+      pane(eventsABC, {
+        replyDrafts,
+        session: managedSession("call_c"),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(screen.getByText(/Sending answer/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+
+    // Submission fails with an uncertain transport error.
+    await act(async () => {
+      rejectSend(new TypeError("Failed to fetch"));
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Delivery unconfirmed",
+    );
+    // Walk through the merged 3-question form — Submit must stay disabled until
+    // the user explicitly clicks "Enable retry".
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Blue$/ }));
+    const submitBtn = screen.getByRole("button", {
+      name: "Submit",
+    }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    // Explicit review clears the overlap uncertainty and unlocks Submit.
+    fireEvent.click(screen.getByRole("button", { name: "Enable retry" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+
   it("renders recorded blocking Codex request_user_input prompts and answers", () => {
     const blockingCall: UnifiedEvent = {
       seq: 2,

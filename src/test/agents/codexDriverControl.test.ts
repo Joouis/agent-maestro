@@ -536,6 +536,71 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         questionOutcome.reason instanceof AgentControlError &&
           questionOutcome.reason.code === "session_busy",
       );
+
+      // A large (>512 KiB) tool output between two async question calls in the
+      // same turn must not drop the earlier question from disk verification.
+      const largeId = "00000000-0000-4000-8000-000000000118";
+      const largeFile = await writeRollout(tmpDir, largeId);
+      const recordLarge = (type: string, payload: object) =>
+        fs.appendFile(largeFile, JSON.stringify({ type, payload }) + "\n");
+      await recordLarge("event_msg", {
+        type: "task_started",
+        turn_id: "t_large",
+      });
+      await recordLarge("event_msg", {
+        type: "item_completed",
+        turn_id: "t_large",
+        item: {
+          id: "q_large_a",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Target?", options: ["Local", "CI"] }],
+          content: [{ text: "Target?\n- Local\n- CI" }],
+        },
+      });
+      await recordLarge("response_item", {
+        type: "function_call_output",
+        call_id: "tool_big",
+        output: "x".repeat(600 * 1024),
+      });
+      await recordLarge("event_msg", {
+        type: "item_completed",
+        turn_id: "t_large",
+        item: {
+          id: "q_large_b",
+          type: "AgentMessage",
+          delivery: "async",
+          questions: [{ title: "Format?", options: ["JSON", "Text"] }],
+          content: [{ text: "Format?\n- JSON\n- Text" }],
+        },
+      });
+      await recordLarge("event_msg", {
+        type: "task_complete",
+        turn_id: "t_large",
+      });
+      await driver.listSessions();
+      const largeCombined = codexQuestionReplies([
+        {
+          callId: "q_large_a",
+          index: 0,
+          question: "Target?",
+          answer: "CI",
+        },
+        {
+          callId: "q_large_b",
+          index: 0,
+          question: "Format?",
+          answer: "JSON",
+        },
+      ]);
+      const largeResult = await driver.sendMessage(largeId, {
+        text: largeCombined,
+        mode: "start",
+      });
+      assert.deepStrictEqual(largeResult, {
+        action: "started",
+        turnId: "t2",
+      });
     } finally {
       driver.dispose();
     }

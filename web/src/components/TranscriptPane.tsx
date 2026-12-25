@@ -548,6 +548,34 @@ export function TranscriptPane({
       (session.capabilities.sendMessage && session.lockState !== "busy"),
     );
 
+  const overlappingCodexDraft = useSyncExternalStore(drafts.subscribe, () => {
+    if (
+      !session ||
+      !trailingPromptRequestId ||
+      trailingCodexPrompts.length <= 1
+    ) {
+      return undefined;
+    }
+    const match = drafts.findRequest(session.id, (id, d) => {
+      if (id === trailingPromptRequestId) return false;
+      if (!d.phase && !d.uncertain) return false;
+      return (
+        trailingPromptRequestId.startsWith(`${id}+`) ||
+        trailingCodexPrompts.some((b) => b.id === id)
+      );
+    });
+    return match ? `${match.requestId}\0${match.draft.signature}` : undefined;
+  });
+  const unresolvedOverlap = useMemo(() => {
+    if (!overlappingCodexDraft) return undefined;
+    const sep = overlappingCodexDraft.indexOf("\0");
+    if (sep === -1) return undefined;
+    return {
+      requestId: overlappingCodexDraft.slice(0, sep),
+      signature: overlappingCodexDraft.slice(sep + 1),
+    };
+  }, [overlappingCodexDraft]);
+
   useLayoutEffect(() => {
     // An idle Desktop row may still resolve to a live question after the detail probe.
     if (!session || !requestsReady || deliveryReady === false) return;
@@ -598,6 +626,7 @@ export function TranscriptPane({
     trailingPromptRequestId,
     latestPrompt,
     combinedTrailingPrompt,
+    unresolvedOverlap,
     requestsReady,
     deliveryReady,
     pendingInteractions,
@@ -965,10 +994,11 @@ export function TranscriptPane({
     !awaitingEcho
   ) {
     const callId = latestPrompt.id;
-    const draft = {
+    const draft: QuestionAction = {
       drafts,
       sessionId: session.id,
       requestId: trailingPromptRequestId,
+      ...(unresolvedOverlap ? { unresolvedOverlap } : {}),
     };
     const token =
       session.capabilities.replyToExternalSession && session.externalReplyToken;
@@ -1044,7 +1074,7 @@ export function TranscriptPane({
         trailingPromptRequestId,
         JSON.stringify(combinedTrailingPrompt.questions),
       );
-      if (prior?.phase || prior?.uncertain || prior?.error)
+      if (prior?.phase || prior?.uncertain || prior?.error || unresolvedOverlap)
         questionAction = draft;
     }
   }

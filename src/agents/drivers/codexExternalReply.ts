@@ -61,10 +61,14 @@ export function isDesktopCodexWriter(exe: string, parent: string): boolean {
   );
 }
 
+const RECENT_LINES_BYTES = 512 * 1024;
+const QUESTION_SCAN_CHUNK_BYTES = 512 * 1024;
+const QUESTION_SCAN_MAX_BYTES = 8 * 1024 * 1024;
+
 async function recentLines(file: string) {
   const { fh, size } = await openSafeRegularFile(file, Number.MAX_SAFE_INTEGER);
   try {
-    const count = Math.min(size, 512 * 1024);
+    const count = Math.min(size, RECENT_LINES_BYTES);
     const buf = Buffer.alloc(count);
     if (
       !count ||
@@ -77,6 +81,60 @@ async function recentLines(file: string) {
       lines.shift();
     }
     return lines.reverse();
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Yield complete lines newest-first in bounded chunks up to `maxBytes` from EOF. */
+async function* reverseLines(
+  file: string,
+  maxBytes: number = QUESTION_SCAN_MAX_BYTES,
+  chunkBytes: number = QUESTION_SCAN_CHUNK_BYTES,
+): AsyncGenerator<string> {
+  const { fh, size } = await openSafeRegularFile(file, Number.MAX_SAFE_INTEGER);
+  try {
+    if (!size) {
+      return;
+    }
+    const scanFloor = Math.max(0, size - maxBytes);
+    let chunkEnd = size;
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    while (chunkEnd > scanFloor) {
+      const chunkStart = Math.max(scanFloor, chunkEnd - chunkBytes);
+      const chunkLen = chunkEnd - chunkStart;
+      const chunkBuf = Buffer.allocUnsafe(chunkLen);
+      const { bytesRead } = await fh.read(chunkBuf, 0, chunkLen, chunkStart);
+      if (bytesRead !== chunkLen) {
+        return;
+      }
+      const combined = carry.length
+        ? Buffer.concat([chunkBuf, carry])
+        : chunkBuf;
+      let completeStart = 0;
+      if (chunkStart > 0) {
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl >= 0) {
+          carry = Buffer.from(combined.subarray(0, firstNl));
+          completeStart = firstNl + 1;
+        } else {
+          carry = Buffer.from(combined);
+          completeStart = combined.length;
+        }
+      } else {
+        carry = Buffer.alloc(0);
+      }
+      if (completeStart < combined.length) {
+        const lines = combined
+          .subarray(completeStart)
+          .toString("utf8")
+          .split("\n");
+        for (let i = lines.length - 1; i >= 0; i--) {
+          yield lines[i];
+        }
+      }
+      chunkEnd = chunkStart;
+    }
   } finally {
     await fh.close();
   }
@@ -110,8 +168,18 @@ export async function pendingCodexQuestions(
     const rejected = new Set<string>();
     const reversed: PendingCodexQuestionPrompt[] = [];
     let turnId: string | undefined;
-    for (const line of await recentLines(file)) {
+    // Scan backward in bounded chunks up to QUESTION_SCAN_MAX_BYTES until the
+    // trailing turn boundary so large tool outputs between async question calls
+    // in the same turn don't drop earlier prompts from the verified set.
+    for await (const line of reverseLines(file)) {
       if (!line.trim()) {
+        continue;
+      }
+      if (
+        !/"(?:message|function_call_output|task_complete|turn_aborted|task_started|user_message|UserMessage|questions)"/.test(
+          line,
+        )
+      ) {
         continue;
       }
       const record = JSON.parse(line);

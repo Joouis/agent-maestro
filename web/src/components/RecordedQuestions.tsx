@@ -25,6 +25,11 @@ export interface QuestionAction {
   drafts: ReplyDrafts;
   sessionId: string;
   requestId: string;
+  /** An earlier overlapping multi-call draft in the same turn whose submission is still in flight or unconfirmed. */
+  unresolvedOverlap?: {
+    requestId: string;
+    signature: string;
+  };
   queued?: boolean;
   send?: (answers: string[]) => Promise<void>;
 }
@@ -68,8 +73,19 @@ export function RecordedQuestions({
     action?.requestId,
     signature,
   );
+  const overlapDraft = useRequestDraft(
+    action?.drafts,
+    action?.sessionId,
+    action?.unresolvedOverlap?.requestId,
+    action?.unresolvedOverlap?.signature ?? "",
+  );
+  const activeErrorDraft =
+    overlapDraft?.uncertain || overlapDraft?.error ? overlapDraft : draft;
   const answers = draft?.answers ?? {};
-  const state = draft?.phase ?? "ready";
+  const state = overlapDraft?.phase ?? draft?.phase ?? "ready";
+  const deliveryUncertain = Boolean(
+    draft?.uncertain || overlapDraft?.uncertain,
+  );
   const send = action?.send;
   const active = Boolean(action && send && state === "ready");
   const values = prompt.questions.map((q, i) => answerValue(q, answers[i]));
@@ -126,7 +142,7 @@ export function RecordedQuestions({
     !isMulti && !prompt.questions[0]?.multiSelect;
 
   async function submitWith(nextValues: string[]) {
-    if (!action || !send || draft?.uncertain || nextValues.some((v) => !v))
+    if (!action || !send || deliveryUncertain || nextValues.some((v) => !v))
       return;
     await action.drafts.submitRequest(
       action.sessionId,
@@ -152,7 +168,7 @@ export function RecordedQuestions({
     const nextValue: QuestionAnswers[string] = { selected: [key], text: "" };
     edit(index, nextValue);
     if (isSingleChoiceAutoSubmit) {
-      if (!draft?.uncertain) {
+      if (!deliveryUncertain) {
         const optionText = question.options?.[optionIndex] ?? "";
         if (optionText.trim()) void submitWith([optionText]);
       }
@@ -199,7 +215,7 @@ export function RecordedQuestions({
       value={customText}
       onPointerDown={() => {
         if (
-          !draft?.uncertain &&
+          !deliveryUncertain &&
           !activeQuestion.multiSelect &&
           (answers[currentStep]?.selected.length ?? 0) > 0
         ) {
@@ -220,7 +236,7 @@ export function RecordedQuestions({
       onKeyDown={(e) => {
         if (e.key === "Enter" && !isImeConfirmKey(e)) {
           e.preventDefault();
-          if (!draft?.uncertain && currentAnswered) handleStepAdvance();
+          if (!deliveryUncertain && currentAnswered) handleStepAdvance();
         }
       }}
       placeholder={
@@ -295,7 +311,7 @@ export function RecordedQuestions({
                     selected={selected}
                     multiSelect={activeQuestion.multiSelect}
                     disabled={Boolean(
-                      draft?.uncertain && isSingleChoiceAutoSubmit,
+                      deliveryUncertain && isSingleChoiceAutoSubmit,
                     )}
                     onClick={() => handleOptionClick(currentStep, i)}
                     label={
@@ -318,7 +334,7 @@ export function RecordedQuestions({
               {customInput}
               <QuestionSubmitButton
                 label={submitLabel}
-                disabled={Boolean(draft?.uncertain) || !allAnswered}
+                disabled={deliveryUncertain || !allAnswered}
                 onClick={() => void submitWith(values)}
                 className="ml-auto"
               />
@@ -370,18 +386,27 @@ export function RecordedQuestions({
           )}
         </div>
       )}
-      {action && (draft?.uncertain || draft?.error) && (
+      {action && (activeErrorDraft?.uncertain || activeErrorDraft?.error) && (
         <div className="px-4 pb-2 sm:px-5">
           <RequestError
-            draft={draft}
+            draft={activeErrorDraft}
             onReview={
               send
-                ? () =>
-                    action.drafts.reviewRequest(
-                      action.sessionId,
-                      action.requestId,
-                      signature,
-                    )
+                ? () => {
+                    if (overlapDraft?.uncertain && action.unresolvedOverlap) {
+                      action.drafts.reviewRequest(
+                        action.sessionId,
+                        action.unresolvedOverlap.requestId,
+                        action.unresolvedOverlap.signature,
+                      );
+                    } else {
+                      action.drafts.reviewRequest(
+                        action.sessionId,
+                        action.requestId,
+                        signature,
+                      );
+                    }
+                  }
                 : undefined
             }
           />
@@ -409,7 +434,7 @@ export function RecordedQuestions({
               ) : (
                 <QuestionSubmitButton
                   label={submitLabel}
-                  disabled={Boolean(draft?.uncertain) || !allAnswered}
+                  disabled={deliveryUncertain || !allAnswered}
                   onClick={() => void submitWith(values)}
                 />
               )}
