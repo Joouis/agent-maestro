@@ -17,11 +17,11 @@ import {
 } from "../../../utils/chatModels";
 import { logger } from "../../../utils/logger";
 import { CommonResponseError } from "../../schemas/openai";
-import { handleErrorWithLogging } from "../../utils/errorDiagnostics";
 import {
-  prepareMessagesForLanguageModel,
-  sendLanguageModelRequest,
-} from "../../utils/languageModelRequest";
+  handleErrorWithLogging,
+  logMissingToolCallBoundaryDiagnostic,
+} from "../../utils/errorDiagnostics";
+import { sendLanguageModelRequest } from "../../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
@@ -195,6 +195,8 @@ export function registerOpenaiResponsesRoutes(
     let lmChatMessages: vscode.LanguageModelChatMessage[] | undefined;
     let requestedModelId = "";
     let inputTokens = 0;
+    let streamPartArrived = false;
+    let usesWebSearchLoop = false;
     let requestLifecycle: LanguageModelRequestLifecycle | undefined;
 
     try {
@@ -347,10 +349,7 @@ export function registerOpenaiResponsesRoutes(
       );
 
       // 6. Convert input to VSCode messages
-      const vsCodeMessages = prepareMessagesForLanguageModel(
-        client,
-        convertResponsesInputToVSCode(input, instructions),
-      );
+      const vsCodeMessages = convertResponsesInputToVSCode(input, instructions);
       lmChatMessages = vsCodeMessages;
 
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
@@ -371,6 +370,7 @@ export function registerOpenaiResponsesRoutes(
       );
 
       if (preparedTools.usesWebSearchLoop) {
+        usesWebSearchLoop = true;
         return await handleOpenAIResponsesWebSearch({
           c,
           client,
@@ -403,6 +403,9 @@ export function registerOpenaiResponsesRoutes(
           copilotConfiguration,
           lifecycle: requestLifecycle,
           resolve: resolveChatModelClient,
+          onPreparedMessages: (prepared) => {
+            lmChatMessages = prepared;
+          },
         });
         const response = sent.response;
         client = sent.client;
@@ -416,6 +419,7 @@ export function registerOpenaiResponsesRoutes(
           response.stream,
           requestLifecycle,
         )) {
+          streamPartArrived = true;
           if (chunk instanceof vscode.LanguageModelTextPart) {
             accumulatedText += chunk.value;
             parts.push(chunk);
@@ -549,6 +553,9 @@ export function registerOpenaiResponsesRoutes(
                 copilotConfiguration,
                 lifecycle: requestLifecycle!,
                 resolve: resolveChatModelClient,
+                onPreparedMessages: (prepared) => {
+                  lmChatMessages = prepared;
+                },
               });
               const response = sent.response;
               client = sent.client;
@@ -611,6 +618,7 @@ export function registerOpenaiResponsesRoutes(
                 response.stream,
                 requestLifecycle!,
               )) {
+                streamPartArrived = true;
                 if (chunk instanceof vscode.LanguageModelTextPart) {
                   if (!chunk.value) {
                     continue;
@@ -856,6 +864,11 @@ export function registerOpenaiResponsesRoutes(
             return;
           }
 
+          logMissingToolCallBoundaryDiagnostic(
+            error,
+            lmChatMessages,
+            streamPartArrived,
+          );
           logger.error("✕ /v1/responses (stream) |", error);
 
           try {
@@ -949,6 +962,13 @@ export function registerOpenaiResponsesRoutes(
         return new Response(null, { status: 499 });
       }
 
+      if (!usesWebSearchLoop) {
+        logMissingToolCallBoundaryDiagnostic(
+          error,
+          lmChatMessages,
+          streamPartArrived,
+        );
+      }
       logger.error("✕ /v1/responses |", error);
 
       const logFilePath = await handleErrorWithLogging({
