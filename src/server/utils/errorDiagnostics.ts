@@ -308,13 +308,13 @@ export async function handleErrorWithLogging(
   }
 }
 
+const MISSING_TOOL_CALL_PREFIX_PATTERN =
+  /No tool call found for function call output with call_id\s+/i;
 const MISSING_TOOL_CALL_ID_QUOTED_PATTERNS = [
-  /No tool call found for function call output with call_id\s+(?:\\?")([^"\r\n\\]+)(?:\\?")/i,
-  /No tool call found for function call output with call_id\s+(?:\\?')([^'\r\n\\]+)(?:\\?')/i,
-  /No tool call found for function call output with call_id\s+(?:\\?`)([^`\r\n\\]+)(?:\\?`)/i,
+  /No tool call found for function call output with call_id\s+"([^"\r\n]+)"/i,
+  /No tool call found for function call output with call_id\s+'([^'\r\n]+)'/i,
+  /No tool call found for function call output with call_id\s+`([^`\r\n]+)`/i,
 ];
-const MISSING_TOOL_CALL_ID_UNQUOTED_PATTERN =
-  /No tool call found for function call output with call_id\s+([^\s"'`\\}]+)/i;
 const MAX_ERROR_CAUSE_DEPTH = 4;
 
 export interface MissingToolCallBoundaryDiagnostic {
@@ -339,7 +339,31 @@ export interface MissingToolCallBoundaryDiagnostic {
   streamPartArrived: boolean;
 }
 
-const extractMissingToolCallIdFromMessage = (
+const decodeEmbeddedJsonErrorMessage = (
+  message: string,
+): string | undefined => {
+  const jsonStart = message.indexOf("{");
+  if (jsonStart === -1) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(message.slice(jsonStart)) as {
+      message?: unknown;
+      error?: { message?: unknown };
+    };
+    if (typeof parsed?.error?.message === "string") {
+      return parsed.error.message;
+    }
+    if (typeof parsed?.message === "string") {
+      return parsed.message;
+    }
+  } catch {
+    // Not valid JSON; fall back to parsing the raw message string.
+  }
+  return undefined;
+};
+
+const extractMissingToolCallIdFromPlainMessage = (
   message: string,
 ): string | undefined => {
   for (const pattern of MISSING_TOOL_CALL_ID_QUOTED_PATTERNS) {
@@ -348,14 +372,30 @@ const extractMissingToolCallIdFromMessage = (
       return quotedMatch[1];
     }
   }
-  const unquotedMatch = MISSING_TOOL_CALL_ID_UNQUOTED_PATTERN.exec(message);
-  if (!unquotedMatch?.[1]) {
+  const prefixMatch = MISSING_TOOL_CALL_PREFIX_PATTERN.exec(message);
+  if (!prefixMatch) {
     return undefined;
   }
-  const trimmed = unquotedMatch[1].endsWith(".")
-    ? unquotedMatch[1].slice(0, -1)
-    : unquotedMatch[1];
+  const tail = message.slice(prefixMatch.index + prefixMatch[0].length);
+  const token = tail.match(/^[^\s\r\n]+/)?.[0];
+  if (!token) {
+    return undefined;
+  }
+  const trimmed = token.endsWith(".") ? token.slice(0, -1) : token;
   return trimmed || undefined;
+};
+
+const extractMissingToolCallIdFromMessage = (
+  message: string,
+): string | undefined => {
+  const decoded = decodeEmbeddedJsonErrorMessage(message);
+  if (decoded !== undefined) {
+    const matchedDecoded = extractMissingToolCallIdFromPlainMessage(decoded);
+    if (matchedDecoded) {
+      return matchedDecoded;
+    }
+  }
+  return extractMissingToolCallIdFromPlainMessage(message);
 };
 
 /**

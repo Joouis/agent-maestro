@@ -2584,6 +2584,22 @@ suite("Normalized history through official SDKs", () => {
         ),
         "mcp:tool.4:",
       );
+      assert.strictEqual(
+        extractMissingToolCallId(
+          new Error(
+            'Request Failed: 400 {"error":{"message":"No tool call found for function call output with call_id mcp:tool\'s.4.","type":"invalid_request_error"}}',
+          ),
+        ),
+        "mcp:tool's.4",
+      );
+      assert.strictEqual(
+        extractMissingToolCallId(
+          new Error(
+            'Request Failed: 400 {"error":{"message":"No tool call found for function call output with call_id mcp:tool\\\\4.","type":"invalid_request_error"}}',
+          ),
+        ),
+        "mcp:tool\\4",
+      );
       // Wrapped provider error (e.g. VS Code LanguageModelError with `cause`)
       const wrappedError = new Error("Provider request failed", {
         cause: new Error(
@@ -2606,8 +2622,18 @@ suite("Normalized history through official SDKs", () => {
       );
 
       // Punctuated ID (`mcp:tool.4:`) must match `mcp:tool.4:`, not `mcp:tool.4`
+      // and bare IDs with apostrophes/backslashes (`mcp:tool's.4`, `mcp:tool\4`)
+      // must not fall back to prefix `mcp:tool`.
       const punctuatedMessages = [
         vscode.LanguageModelChatMessage.User("prompt"),
+        vscode.LanguageModelChatMessage.Assistant([
+          new vscode.LanguageModelToolCallPart("mcp:tool", "tool_prefix", {}),
+        ]),
+        vscode.LanguageModelChatMessage.User([
+          new vscode.LanguageModelToolResultPart("mcp:tool", [
+            new vscode.LanguageModelTextPart("out_prefix"),
+          ]),
+        ]),
         vscode.LanguageModelChatMessage.Assistant([
           new vscode.LanguageModelToolCallPart("mcp:tool.4", "tool_a", {}),
         ]),
@@ -2624,6 +2650,22 @@ suite("Normalized history through official SDKs", () => {
             new vscode.LanguageModelTextPart("out_b"),
           ]),
         ]),
+        vscode.LanguageModelChatMessage.Assistant([
+          new vscode.LanguageModelToolCallPart("mcp:tool's.4", "tool_c", {}),
+        ]),
+        vscode.LanguageModelChatMessage.User([
+          new vscode.LanguageModelToolResultPart("mcp:tool's.4", [
+            new vscode.LanguageModelTextPart("out_c"),
+          ]),
+        ]),
+        vscode.LanguageModelChatMessage.Assistant([
+          new vscode.LanguageModelToolCallPart("mcp:tool\\4", "tool_d", {}),
+        ]),
+        vscode.LanguageModelChatMessage.User([
+          new vscode.LanguageModelToolResultPart("mcp:tool\\4", [
+            new vscode.LanguageModelTextPart("out_d"),
+          ]),
+        ]),
       ];
       const extractedPunctuated = extractMissingToolCallId(
         new Error(
@@ -2637,9 +2679,41 @@ suite("Normalized history through official SDKs", () => {
         false,
       );
       assert.strictEqual(punctuatedDiag.pairedAtLmBoundary, true);
-      assert.strictEqual(punctuatedDiag.callOrdinal, 2);
-      assert.strictEqual(punctuatedDiag.callMessageIndex, 3);
-      assert.strictEqual(punctuatedDiag.resultMessageIndex, 4);
+      assert.strictEqual(punctuatedDiag.callOrdinal, 3);
+      assert.strictEqual(punctuatedDiag.callMessageIndex, 5);
+      assert.strictEqual(punctuatedDiag.resultMessageIndex, 6);
+
+      const extractedApostrophe = extractMissingToolCallId(
+        new Error(
+          'Request Failed: 400 {"error":{"message":"No tool call found for function call output with call_id mcp:tool\'s.4."}}',
+        ),
+      );
+      assert.strictEqual(extractedApostrophe, "mcp:tool's.4");
+      const apostropheDiag = inspectMissingToolCallAtLmBoundary(
+        punctuatedMessages,
+        extractedApostrophe,
+        false,
+      );
+      assert.strictEqual(apostropheDiag.pairedAtLmBoundary, true);
+      assert.strictEqual(apostropheDiag.callOrdinal, 4);
+      assert.strictEqual(apostropheDiag.callMessageIndex, 7);
+      assert.strictEqual(apostropheDiag.resultMessageIndex, 8);
+
+      const extractedBackslash = extractMissingToolCallId(
+        new Error(
+          'Request Failed: 400 {"error":{"message":"No tool call found for function call output with call_id mcp:tool\\\\4."}}',
+        ),
+      );
+      assert.strictEqual(extractedBackslash, "mcp:tool\\4");
+      const backslashDiag = inspectMissingToolCallAtLmBoundary(
+        punctuatedMessages,
+        extractedBackslash,
+        false,
+      );
+      assert.strictEqual(backslashDiag.pairedAtLmBoundary, true);
+      assert.strictEqual(backslashDiag.callOrdinal, 5);
+      assert.strictEqual(backslashDiag.callMessageIndex, 9);
+      assert.strictEqual(backslashDiag.resultMessageIndex, 10);
 
       // Wrong role (call in User message) must not report pairedAtLmBoundary: true
       // or count toward totalPairedCalls

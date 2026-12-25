@@ -801,7 +801,7 @@ const collectModelRound = async ({
       .join("");
     const [inputTokens, outputTokens] = await lifecycle.waitFor(
       Promise.all([
-        client.countTokens(JSON.stringify(messages), lifecycle.token),
+        client.countTokens(JSON.stringify(dispatchedMessages), lifecycle.token),
         output
           ? client.countTokens(output, lifecycle.token)
           : Promise.resolve(0),
