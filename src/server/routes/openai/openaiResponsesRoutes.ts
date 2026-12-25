@@ -21,10 +21,7 @@ import {
   handleErrorWithLogging,
   logMissingToolCallBoundaryDiagnostic,
 } from "../../utils/errorDiagnostics";
-import {
-  prepareMessagesForLanguageModel,
-  sendLanguageModelRequest,
-} from "../../utils/languageModelRequest";
+import { sendLanguageModelRequest } from "../../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
@@ -352,10 +349,7 @@ export function registerOpenaiResponsesRoutes(
       );
 
       // 6. Convert input to VSCode messages
-      const vsCodeMessages = prepareMessagesForLanguageModel(
-        client,
-        convertResponsesInputToVSCode(input, instructions),
-      );
+      const vsCodeMessages = convertResponsesInputToVSCode(input, instructions);
       lmChatMessages = vsCodeMessages;
 
       const lmRequestOptions: vscode.LanguageModelChatRequestOptions = {
@@ -409,6 +403,9 @@ export function registerOpenaiResponsesRoutes(
           copilotConfiguration,
           lifecycle: requestLifecycle,
           resolve: resolveChatModelClient,
+          onPreparedMessages: (prepared) => {
+            lmChatMessages = prepared;
+          },
         });
         const response = sent.response;
         client = sent.client;
@@ -556,6 +553,9 @@ export function registerOpenaiResponsesRoutes(
                 copilotConfiguration,
                 lifecycle: requestLifecycle!,
                 resolve: resolveChatModelClient,
+                onPreparedMessages: (prepared) => {
+                  lmChatMessages = prepared;
+                },
               });
               const response = sent.response;
               client = sent.client;

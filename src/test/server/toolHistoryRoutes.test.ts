@@ -2563,10 +2563,26 @@ suite("Normalized history through official SDKs", () => {
       assert.strictEqual(
         extractMissingToolCallId(
           new Error(
+            'Request Failed: 400 No tool call found for function call output with call_id "mcp:tool\'s.4".',
+          ),
+        ),
+        "mcp:tool's.4",
+      );
+      assert.strictEqual(
+        extractMissingToolCallId(
+          new Error(
             "Request Failed: 400 No tool call found for function call output with call_id call.4.",
           ),
         ),
         "call.4",
+      );
+      assert.strictEqual(
+        extractMissingToolCallId(
+          new Error(
+            "Request Failed: 400 No tool call found for function call output with call_id mcp:tool.4:.",
+          ),
+        ),
+        "mcp:tool.4:",
       );
       // Wrapped provider error (e.g. VS Code LanguageModelError with `cause`)
       const wrappedError = new Error("Provider request failed", {
@@ -2589,32 +2605,32 @@ suite("Normalized history through official SDKs", () => {
         undefined,
       );
 
-      // Punctuated ID (`call.4`) must match `call.4`, not prefix `call`
+      // Punctuated ID (`mcp:tool.4:`) must match `mcp:tool.4:`, not `mcp:tool.4`
       const punctuatedMessages = [
         vscode.LanguageModelChatMessage.User("prompt"),
         vscode.LanguageModelChatMessage.Assistant([
-          new vscode.LanguageModelToolCallPart("call", "tool_a", {}),
+          new vscode.LanguageModelToolCallPart("mcp:tool.4", "tool_a", {}),
         ]),
         vscode.LanguageModelChatMessage.User([
-          new vscode.LanguageModelToolResultPart("call", [
+          new vscode.LanguageModelToolResultPart("mcp:tool.4", [
             new vscode.LanguageModelTextPart("out_a"),
           ]),
         ]),
         vscode.LanguageModelChatMessage.Assistant([
-          new vscode.LanguageModelToolCallPart("call.4", "tool_b", {}),
+          new vscode.LanguageModelToolCallPart("mcp:tool.4:", "tool_b", {}),
         ]),
         vscode.LanguageModelChatMessage.User([
-          new vscode.LanguageModelToolResultPart("call.4", [
+          new vscode.LanguageModelToolResultPart("mcp:tool.4:", [
             new vscode.LanguageModelTextPart("out_b"),
           ]),
         ]),
       ];
       const extractedPunctuated = extractMissingToolCallId(
         new Error(
-          "Request Failed: 400 No tool call found for function call output with call_id call.4.",
+          "Request Failed: 400 No tool call found for function call output with call_id mcp:tool.4:.",
         ),
       );
-      assert.strictEqual(extractedPunctuated, "call.4");
+      assert.strictEqual(extractedPunctuated, "mcp:tool.4:");
       const punctuatedDiag = inspectMissingToolCallAtLmBoundary(
         punctuatedMessages,
         extractedPunctuated,
@@ -2626,6 +2642,7 @@ suite("Normalized history through official SDKs", () => {
       assert.strictEqual(punctuatedDiag.resultMessageIndex, 4);
 
       // Wrong role (call in User message) must not report pairedAtLmBoundary: true
+      // or count toward totalPairedCalls
       const wrongRoleMessages = [
         new vscode.LanguageModelChatMessage(
           vscode.LanguageModelChatMessageRole.User,
@@ -2651,6 +2668,35 @@ suite("Normalized history through official SDKs", () => {
       assert.strictEqual(wrongRoleDiag.callPresent, true);
       assert.strictEqual(wrongRoleDiag.resultPresent, true);
       assert.strictEqual(wrongRoleDiag.pairedAtLmBoundary, false);
+      assert.strictEqual(wrongRoleDiag.totalPairedCalls, 0);
+
+      // Reversed order (result before call) and duplicated calls must not count as paired
+      const invalidPairMessages = [
+        vscode.LanguageModelChatMessage.User([
+          new vscode.LanguageModelToolResultPart("call_reversed", [
+            new vscode.LanguageModelTextPart("out_rev"),
+          ]),
+        ]),
+        vscode.LanguageModelChatMessage.Assistant([
+          new vscode.LanguageModelToolCallPart("call_reversed", "tool_rev", {}),
+        ]),
+        vscode.LanguageModelChatMessage.Assistant([
+          new vscode.LanguageModelToolCallPart("call_dup", "tool_dup", {}),
+          new vscode.LanguageModelToolCallPart("call_dup", "tool_dup", {}),
+        ]),
+        vscode.LanguageModelChatMessage.User([
+          new vscode.LanguageModelToolResultPart("call_dup", [
+            new vscode.LanguageModelTextPart("out_dup"),
+          ]),
+        ]),
+      ];
+      const reversedDiag = inspectMissingToolCallAtLmBoundary(
+        invalidPairMessages,
+        "call_reversed",
+        false,
+      );
+      assert.strictEqual(reversedDiag.pairedAtLmBoundary, false);
+      assert.strictEqual(reversedDiag.totalPairedCalls, 0);
 
       // Missing call (result-only) at LM boundary
       const missingCallMessages = [
@@ -3219,6 +3265,119 @@ suite("Normalized history through official SDKs", () => {
           requests[1].messages.length,
         );
         assert.strictEqual(diagnostics[0].streamPartArrived, false);
+      }
+
+      // 6. Stale model handle retry switching model family prepares messages per attempt
+      // and inspects the exact retried payload in the diagnostic.
+      {
+        const sentBatches: Array<readonly vscode.LanguageModelChatMessage[]> =
+          [];
+        const rejectionMessage =
+          "Request Failed: 400 No tool call found for function call output with call_id call_second.";
+        const staleGeminiHandle = {
+          id: "auto",
+          name: "Auto",
+          family: "gemini-2.5",
+          vendor: "copilot",
+          version: "test",
+          maxInputTokens: 200000,
+          countTokens: async () => 1,
+          sendRequest: async (
+            messages: readonly vscode.LanguageModelChatMessage[],
+          ) => {
+            sentBatches.push(messages);
+            throw vscode.LanguageModelError.NotFound("auto");
+          },
+        } as unknown as vscode.LanguageModelChat;
+        const freshNonGeminiHandle = {
+          id: "auto",
+          name: "Auto",
+          family: "gpt-5",
+          vendor: "copilot",
+          version: "test",
+          maxInputTokens: 200000,
+          countTokens: async () => 1,
+          sendRequest: async (
+            messages: readonly vscode.LanguageModelChatMessage[],
+          ) => {
+            sentBatches.push(messages);
+            throw new Error(rejectionMessage);
+          },
+        } as unknown as vscode.LanguageModelChat;
+
+        let resolveCalls = 0;
+        const app = new OpenAPIHono();
+        registerOpenaiResponsesRoutes(app, {
+          requestTimeoutMs: 5000,
+          resolveChatModelClient: async () => ({
+            client:
+              resolveCalls++ === 0 ? staleGeminiHandle : freshNonGeminiHandle,
+          }),
+        });
+
+        const { result, diagnostics } = await captureBoundaryDiagnostics(
+          async () => {
+            const response = await app.request("/v1/responses", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                model: "auto",
+                stream: false,
+                input: [
+                  { role: "user", content: "run two tools" },
+                  {
+                    type: "custom_tool_call",
+                    call_id: "call_first",
+                    name: "read_file",
+                    input: "a.ts",
+                  },
+                  {
+                    type: "custom_tool_call",
+                    call_id: "call_second",
+                    name: "read_file",
+                    input: "b.ts",
+                  },
+                  {
+                    type: "custom_tool_call_output",
+                    call_id: "call_second",
+                    output: "B",
+                  },
+                  {
+                    type: "custom_tool_call_output",
+                    call_id: "call_first",
+                    output: "A",
+                  },
+                  { role: "user", content: "summarize" },
+                ],
+              }),
+            });
+            return { status: response.status, bodyText: await response.text() };
+          },
+        );
+        assert.strictEqual(result.status, 500);
+        assert.strictEqual(sentBatches.length, 2);
+        // Attempt 1 (Gemini) reordered results to [call_first, call_second] (resultPartIndex 1).
+        const geminiResultParts = sentBatches[0][2].content.filter(
+          (part): part is vscode.LanguageModelToolResultPart =>
+            part instanceof vscode.LanguageModelToolResultPart,
+        );
+        assert.deepStrictEqual(
+          geminiResultParts.map((part) => part.callId),
+          ["call_first", "call_second"],
+        );
+        // Attempt 2 (non-Gemini) preserved original order [call_second, call_first] (resultPartIndex 0).
+        const retryResultParts = sentBatches[1][2].content.filter(
+          (part): part is vscode.LanguageModelToolResultPart =>
+            part instanceof vscode.LanguageModelToolResultPart,
+        );
+        assert.deepStrictEqual(
+          retryResultParts.map((part) => part.callId),
+          ["call_second", "call_first"],
+        );
+        assert.strictEqual(diagnostics.length, 1);
+        assert.strictEqual(diagnostics[0].pairedAtLmBoundary, true);
+        assert.strictEqual(diagnostics[0].callPartIndex, 1);
+        assert.strictEqual(diagnostics[0].resultPartIndex, 0);
       }
     });
   });

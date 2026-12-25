@@ -308,11 +308,13 @@ export async function handleErrorWithLogging(
   }
 }
 
-const MISSING_TOOL_CALL_ID_QUOTED_PATTERN =
-  /No tool call found for function call output with call_id\s+(?:\\?["'`])([^"'`\r\n\\]+)(?:\\?["'`])/i;
+const MISSING_TOOL_CALL_ID_QUOTED_PATTERNS = [
+  /No tool call found for function call output with call_id\s+(?:\\?")([^"\r\n\\]+)(?:\\?")/i,
+  /No tool call found for function call output with call_id\s+(?:\\?')([^'\r\n\\]+)(?:\\?')/i,
+  /No tool call found for function call output with call_id\s+(?:\\?`)([^`\r\n\\]+)(?:\\?`)/i,
+];
 const MISSING_TOOL_CALL_ID_UNQUOTED_PATTERN =
   /No tool call found for function call output with call_id\s+([^\s"'`\\}]+)/i;
-const TRAILING_CALL_ID_PUNCTUATION = /[.,;:)]+$/;
 const MAX_ERROR_CAUSE_DEPTH = 4;
 
 export interface MissingToolCallBoundaryDiagnostic {
@@ -340,15 +342,19 @@ export interface MissingToolCallBoundaryDiagnostic {
 const extractMissingToolCallIdFromMessage = (
   message: string,
 ): string | undefined => {
-  const quotedMatch = MISSING_TOOL_CALL_ID_QUOTED_PATTERN.exec(message);
-  if (quotedMatch?.[1]) {
-    return quotedMatch[1];
+  for (const pattern of MISSING_TOOL_CALL_ID_QUOTED_PATTERNS) {
+    const quotedMatch = pattern.exec(message);
+    if (quotedMatch?.[1]) {
+      return quotedMatch[1];
+    }
   }
   const unquotedMatch = MISSING_TOOL_CALL_ID_UNQUOTED_PATTERN.exec(message);
   if (!unquotedMatch?.[1]) {
     return undefined;
   }
-  const trimmed = unquotedMatch[1].replace(TRAILING_CALL_ID_PUNCTUATION, "");
+  const trimmed = unquotedMatch[1].endsWith(".")
+    ? unquotedMatch[1].slice(0, -1)
+    : unquotedMatch[1];
   return trimmed || undefined;
 };
 
@@ -397,8 +403,22 @@ export function inspectMissingToolCallAtLmBoundary(
   rejectedCallId: string,
   streamPartArrived: boolean,
 ): MissingToolCallBoundaryDiagnostic {
-  const callIds = new Set<string>();
-  const resultIds = new Set<string>();
+  const callStats = new Map<
+    string,
+    {
+      count: number;
+      firstMessageIndex: number;
+      firstRole: vscode.LanguageModelChatMessageRole;
+    }
+  >();
+  const resultStats = new Map<
+    string,
+    {
+      count: number;
+      firstMessageIndex: number;
+      firstRole: vscode.LanguageModelChatMessageRole;
+    }
+  >();
   let totalCalls = 0;
   let totalResults = 0;
   let callCount = 0;
@@ -426,7 +446,16 @@ export function inspectMissingToolCallAtLmBoundary(
       if (part instanceof vscode.LanguageModelToolCallPart) {
         messageCallCount++;
         totalCalls++;
-        callIds.add(part.callId);
+        const existingCall = callStats.get(part.callId);
+        if (existingCall) {
+          existingCall.count++;
+        } else {
+          callStats.set(part.callId, {
+            count: 1,
+            firstMessageIndex: messageIndex,
+            firstRole: message.role,
+          });
+        }
         if (part.callId === rejectedCallId) {
           callCount++;
           if (callOrdinal === null) {
@@ -440,7 +469,16 @@ export function inspectMissingToolCallAtLmBoundary(
       } else if (part instanceof vscode.LanguageModelToolResultPart) {
         messageResultCount++;
         totalResults++;
-        resultIds.add(part.callId);
+        const existingResult = resultStats.get(part.callId);
+        if (existingResult) {
+          existingResult.count++;
+        } else {
+          resultStats.set(part.callId, {
+            count: 1,
+            firstMessageIndex: messageIndex,
+            firstRole: message.role,
+          });
+        }
         if (part.callId === rejectedCallId) {
           resultCount++;
           if (resultMessageIndex === null) {
@@ -462,8 +500,16 @@ export function inspectMissingToolCallAtLmBoundary(
   }
 
   let totalPairedCalls = 0;
-  for (const id of callIds) {
-    if (resultIds.has(id)) {
+  for (const [id, callStat] of callStats) {
+    const resultStat = resultStats.get(id);
+    if (
+      resultStat &&
+      callStat.count === 1 &&
+      resultStat.count === 1 &&
+      callStat.firstRole === vscode.LanguageModelChatMessageRole.Assistant &&
+      resultStat.firstRole === vscode.LanguageModelChatMessageRole.User &&
+      resultStat.firstMessageIndex > callStat.firstMessageIndex
+    ) {
       totalPairedCalls++;
     }
   }

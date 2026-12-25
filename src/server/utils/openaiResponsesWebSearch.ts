@@ -21,10 +21,7 @@ import {
 } from "../webSearch/webSearchProvider";
 import { logMissingToolCallBoundaryDiagnostic } from "./errorDiagnostics";
 import { isResponseTooLongError } from "./languageModelErrors";
-import {
-  prepareMessagesForLanguageModel,
-  sendLanguageModelRequest,
-} from "./languageModelRequest";
+import { sendLanguageModelRequest } from "./languageModelRequest";
 import {
   LanguageModelRequestLifecycle,
   interruptibleLanguageModelStream,
@@ -717,7 +714,7 @@ const collectModelRound = async ({
   requestOptions: vscode.LanguageModelChatRequestOptions;
   lifecycle: LanguageModelRequestLifecycle;
 }): Promise<CollectedModelRound> => {
-  const dispatchedMessages = prepareMessagesForLanguageModel(client, messages);
+  let dispatchedMessages = messages;
   let streamPartArrived = false;
   let sent: Awaited<ReturnType<typeof sendLanguageModelRequest>>;
   try {
@@ -725,11 +722,14 @@ const collectModelRound = async ({
     // the same model shares its context size, so they are reused as is.
     sent = await sendLanguageModelRequest({
       client,
-      messages: dispatchedMessages,
+      messages,
       options: requestOptions,
       // Already configured for this model by the caller.,
       copilotConfiguration: false,
       lifecycle,
+      onPreparedMessages: (prepared) => {
+        dispatchedMessages = prepared;
+      },
     });
   } catch (error) {
     logMissingToolCallBoundaryDiagnostic(
