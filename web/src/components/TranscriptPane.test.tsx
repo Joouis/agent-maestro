@@ -4470,11 +4470,13 @@ describe("inline turn disclosure", () => {
         turnId: "a",
       },
     ];
-    const { rerender } = renderPane(events, running);
+    const { container, rerender } = renderPane(events, running);
     expect(screen.queryByText(/Thinking|private/)).toBeNull();
     expect(screen.getByText("Working…").closest("button")).toBeNull();
+    expect(container.querySelector("[data-working-row]")).toBeTruthy();
     events.push(command(3), result(4, 3));
     rerender(pane(events.slice(), running));
+    expect(container.querySelector("[data-working-row]")).toBeNull();
     const single = screen.getByRole("button", { name: "Working… 1 command" });
     fireEvent.click(single);
     expect(screen.getByText("result 3")).toBeTruthy();
@@ -5616,5 +5618,39 @@ describe("inline turn disclosure", () => {
     expect(screen.getByRole("button", { name: "Failed" })).toBeTruthy();
     expect(screen.getAllByText("Network failed")).toHaveLength(1);
     expect(screen.queryByText("Looking at files")).toBeNull();
+  });
+
+  it("marks data-turn-continues only when a folded turn has trailing same-turn content", () => {
+    const { rerender } = renderPane([
+      ...start.slice(0, 4),
+      end("interrupted"),
+      {
+        seq: 10,
+        ts,
+        type: "user_message",
+        id: "u2",
+        turnId: "b",
+        text: "Next question",
+      },
+    ]);
+    const stopped = screen.getByRole("button", { name: /Stopped/ });
+    expect(stopped.hasAttribute("data-turn-continues")).toBe(false);
+
+    rerender(
+      pane([
+        ...start,
+        end("completed"),
+        {
+          seq: 10,
+          ts,
+          type: "user_message",
+          id: "u2",
+          turnId: "b",
+          text: "Next question",
+        },
+      ]),
+    );
+    const worked = screen.getByRole("button", { name: /Worked for/ });
+    expect(worked.hasAttribute("data-turn-continues")).toBe(true);
   });
 });

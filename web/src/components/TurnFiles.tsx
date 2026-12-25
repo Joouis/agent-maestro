@@ -21,11 +21,11 @@ export function TurnFiles({
     >
       <summary
         onClick={remember}
-        className="podium-activity-label -mx-1 flex w-fit max-w-full cursor-pointer list-none items-center gap-2 tabular-nums [&::-webkit-details-marker]:hidden"
+        className="podium-activity-label -mx-1 flex w-fit max-w-full cursor-pointer list-none items-center gap-1.5 tabular-nums [&::-webkit-details-marker]:hidden"
       >
         <Files
           aria-hidden="true"
-          className="size-4 shrink-0"
+          className="size-3.5 shrink-0"
           strokeWidth={1.75}
         />
         <span>
@@ -37,7 +37,7 @@ export function TurnFiles({
           className="size-3.5 shrink-0 group-open/files:rotate-90"
         />
       </summary>
-      <p className="pb-2 text-xs text-slate-600 dark:text-slate-400">
+      <p className="pb-1 text-xs text-slate-600 dark:text-slate-400">
         Recognized edits in this turn
         {partial ? ". Some details are missing or truncated." : ""}
       </p>
@@ -50,11 +50,11 @@ export function TurnFiles({
           <div
             key={path}
             data-changed-path={path}
-            className="flex flex-wrap items-center gap-x-3 border-t border-slate-200 py-1 dark:border-slate-800"
+            className="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-t border-slate-200 py-0.5 dark:border-slate-800"
           >
             <span
               dir="auto"
-              className="min-w-0 flex-1 basis-28 py-1 font-mono wrap-anywhere text-slate-800 dark:text-slate-200"
+              className="min-w-0 flex-1 basis-28 font-mono wrap-anywhere text-slate-800 dark:text-slate-200"
             >
               {oldPath ? oldPath + " → " : ""}
               {path}
@@ -84,7 +84,7 @@ export function TurnFiles({
                     key={i}
                     onClick={() => reveal(link)}
                     aria-label={label + " for " + path}
-                    className="min-h-11 min-w-11 rounded-md px-2 font-medium text-indigo-700 hover:bg-indigo-50 pointer-fine:min-h-8 dark:text-indigo-300 dark:hover:bg-indigo-950"
+                    className="min-h-8 min-w-10 rounded-md px-2 font-medium text-indigo-700 hover:bg-indigo-50 focus-visible:-outline-offset-2 pointer-fine:min-h-6 dark:text-indigo-300 dark:hover:bg-indigo-950"
                   >
                     {label}
                   </button>

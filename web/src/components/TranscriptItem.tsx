@@ -779,17 +779,18 @@ function ToolPayload({
       role="group"
       aria-label={label}
       className={
-        "group min-w-0 rounded-xl border px-3 pb-2.5 " +
+        "group min-w-0 rounded-lg border px-2.5 pt-0.5 pb-2 " +
         (error
           ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200"
           : "border-neutral-200 bg-neutral-100 text-neutral-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300")
       }
     >
-      <div className="flex min-h-8 items-center justify-between gap-2">
+      <div className="flex min-h-8 items-center justify-between gap-2 pointer-fine:min-h-6">
         <span className="font-medium">{label}</span>
         {text && (
           <CopyAction
-            className="-me-2"
+            className="-me-1.5"
+            compact
             label={label === "Input" ? "Copy input" : "Copy output"}
             text={text}
           />
@@ -798,7 +799,7 @@ function ToolPayload({
       {text && (
         <pre
           className={
-            "overflow-auto font-mono text-xs leading-5 wrap-anywhere whitespace-pre-wrap " +
+            "overflow-auto font-mono text-xs leading-snug wrap-anywhere whitespace-pre-wrap " +
             (label === "Input" ? "max-h-48" : "max-h-72")
           }
         >
@@ -862,7 +863,7 @@ function ToolStepDetails({
   );
 
   return (
-    <div className="min-w-0 space-y-2 text-xs text-slate-700 dark:text-slate-300">
+    <div className="min-w-0 space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
       {parsedDiff !== null && (
         <div
           data-testid="tool-diff-toggle"
@@ -876,7 +877,7 @@ function ToolStepDetails({
               type="button"
               aria-pressed={viewMode === mode}
               onClick={() => setViewMode(mode)}
-              className="-mb-px min-h-11 min-w-14 border-b-2 border-transparent px-3 text-podium-detail font-medium text-slate-600 hover:text-slate-900 aria-pressed:border-indigo-600 aria-pressed:text-indigo-700 pointer-fine:min-h-8 dark:text-slate-400 dark:hover:text-slate-100 dark:aria-pressed:border-indigo-400 dark:aria-pressed:text-indigo-300"
+              className="-mb-px min-h-8 min-w-12 border-b-2 border-transparent px-2.5 text-podium-detail font-medium text-slate-600 hover:text-slate-900 focus-visible:-outline-offset-2 aria-pressed:border-indigo-600 aria-pressed:text-indigo-700 pointer-fine:min-h-6 dark:text-slate-400 dark:hover:text-slate-100 dark:aria-pressed:border-indigo-400 dark:aria-pressed:text-indigo-300"
             >
               {mode === "diff" ? "Diff" : "Raw"}
             </button>
@@ -888,6 +889,7 @@ function ToolStepDetails({
         <DiffView
           diff={parsedDiff}
           hasRawToggle={true}
+          compact={true}
           reveal={reveal}
           choices={files}
         />
@@ -960,7 +962,7 @@ export function ActivityText({
     <span
       ref={live ? followSweep : undefined}
       className={
-        "inline-flex min-w-0 items-baseline gap-2" +
+        "inline-flex min-w-0 items-baseline gap-1.5" +
         (live ? " podium-sweep" : "")
       }
     >
@@ -979,8 +981,8 @@ function ToolLabel({ step, live }: { step: PairedToolStep; live: boolean }) {
         aria-hidden="true"
         className={
           failed
-            ? "size-4 shrink-0 text-red-700 dark:text-red-300"
-            : "size-4 shrink-0"
+            ? "size-3.5 shrink-0 text-red-700 dark:text-red-300"
+            : "size-3.5 shrink-0"
         }
         strokeWidth={1.75}
       />
@@ -1042,11 +1044,13 @@ function ToolStepRow({
         <ToolLabel step={step} live={live && !gap} />
       )}
       {gap && !hasDetails && <ActivityText live>Working…</ActivityText>}
-      {hasDetails && <Chevron aria-hidden="true" className="size-4 shrink-0" />}
+      {hasDetails && (
+        <Chevron aria-hidden="true" className="size-3.5 shrink-0" />
+      )}
     </>
   );
   const rowClass =
-    "podium-activity-label flex items-center gap-2" +
+    "podium-activity-label flex items-center gap-1.5" +
     (single && live ? "" : " podium-tool-row");
   return (
     <div
@@ -1072,11 +1076,11 @@ function ToolStepRow({
         <div className={rowClass}>{label}</div>
       )}
       {hasDetails && (
-        <div id={id} hidden={!open} className="min-w-0 px-1 pt-1 pb-2">
+        <div id={id} hidden={!open} className="min-w-0 px-1 pt-0.5 pb-1.5">
           {choice?.open && (
             <>
               {fullTarget && (
-                <pre className="mb-2 font-mono text-xs wrap-anywhere whitespace-pre-wrap">
+                <pre className="mb-1.5 font-mono text-xs leading-snug wrap-anywhere whitespace-pre-wrap">
                   {fullTarget}
                 </pre>
               )}
@@ -1197,7 +1201,7 @@ function ToolGroupLabel({
       <>
         <Layers
           aria-hidden="true"
-          className="size-4 shrink-0"
+          className="size-3.5 shrink-0"
           strokeWidth={1.75}
         />
         <ActivityText live={live && !open}>
@@ -1210,7 +1214,11 @@ function ToolGroupLabel({
   }
   return (
     <>
-      <Icon aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
+      <Icon
+        aria-hidden="true"
+        className="size-3.5 shrink-0"
+        strokeWidth={1.75}
+      />
       <span>{groupTitle(calls)}</span>
     </>
   );
@@ -1280,8 +1288,8 @@ function InlineActivity({
       i === 0
         ? ""
         : row.kind !== "commentary" && rows[i - 1].kind !== "commentary"
-          ? "mt-1"
-          : "mt-3";
+          ? ""
+          : "mt-1.5";
     if (row.kind === "commentary") {
       rendered.push(
         <div key={row.seq} className={space}>
@@ -1321,7 +1329,7 @@ function InlineActivity({
           onBlur={() => {
             focusedGroup.current = null;
           }}
-          className={"podium-activity-label flex items-center gap-2 " + space}
+          className={"podium-activity-label flex items-center gap-1.5 " + space}
           onClick={({ currentTarget }) => {
             currentTarget.focus({ preventScroll: true });
             for (const call of calls) expandedGroups.set(call.seq, !open);
@@ -1341,8 +1349,8 @@ function InlineActivity({
           hidden={!open}
           className={
             grouped
-              ? "ms-3 border-s border-neutral-200 ps-2 sm:ps-3 dark:border-neutral-800 " +
-                (j ? "pt-1" : "mt-1")
+              ? "ms-2.5 border-s border-neutral-200 ps-2 sm:ps-2.5 dark:border-neutral-800" +
+                (j ? "" : " mt-0.5")
               : space
           }
         >
@@ -1365,6 +1373,7 @@ function InlineActivity({
   return (
     <div
       className={hidden ? "mb-0!" : "min-w-0"}
+      data-reading-hidden={hidden ? "" : undefined}
       data-reading-key={hidden ? undefined : workStepReadingKey(first)}
       data-reading-seq={first.seq}
       data-reading-group={hidden ? undefined : ""}
@@ -1372,7 +1381,7 @@ function InlineActivity({
       <div
         id={rangeId}
         hidden={hidden}
-        className="min-w-0 text-sm leading-relaxed wrap-anywhere text-slate-700 dark:text-slate-300"
+        className="min-w-0 text-sm leading-snug wrap-anywhere text-slate-700 dark:text-slate-300"
       >
         {rendered}
       </div>
@@ -1419,11 +1428,13 @@ function CopyAction({
   text,
   label,
   className,
+  compact = false,
   children,
 }: {
   text: string;
   label: string;
   className: string;
+  compact?: boolean;
   children?: ReactNode;
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
@@ -1481,7 +1492,12 @@ function CopyAction({
         onClick={() => void handleCopy()}
         aria-label={label}
         title={copyTitle}
-        className="inline-flex size-11 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 pointer-fine:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+        className={
+          "inline-flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200 " +
+          (compact
+            ? "size-8 focus-visible:-outline-offset-2 pointer-fine:size-6"
+            : "size-11 pointer-fine:size-8")
+        }
       >
         {copyState === "copied" ? (
           <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
