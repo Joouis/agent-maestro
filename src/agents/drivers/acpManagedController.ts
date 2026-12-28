@@ -316,6 +316,7 @@ export class AcpManagedSessionController {
   private readonly connectingClients = new Set<AcpClient>();
   private readonly creatingSessionIds = new Set<string>();
   private readonly closingRuntimes = new Map<string, Promise<void>>();
+  private readonly closingClients = new Map<string, Set<AcpClient>>();
   private readonly closingPids = new Set<number>();
   private readonly pendingInteractions = new Map<
     string,
@@ -421,7 +422,10 @@ export class AcpManagedSessionController {
         `Session is currently starting; wait a moment before ${actionLabel}`,
       );
     }
-    if (this.closingRuntimes.has(nativeId)) {
+    if (
+      this.closingRuntimes.has(nativeId) ||
+      (this.closingClients.get(nativeId)?.size ?? 0) > 0
+    ) {
       throw new AgentControlError(
         "session_busy",
         `Previous session process is still closing; wait a moment before ${actionLabel}`,
@@ -471,8 +475,10 @@ export class AcpManagedSessionController {
       if (this.closingRuntimes.get(nativeId) === guardPromise) {
         this.closingRuntimes.delete(nativeId);
       }
+      this.releaseClosingClient(nativeId, rt.client);
       resolveGuard();
     };
+    this.trackClosingClient(nativeId, rt.client);
 
     try {
       if (!rt.client.isClosed) {
@@ -530,11 +536,18 @@ export class AcpManagedSessionController {
     return this.runtimes.has(nativeId);
   }
 
+  hasClosingRuntime(nativeId: string): boolean {
+    return (
+      this.closingRuntimes.has(nativeId) ||
+      (this.closingClients.get(nativeId)?.size ?? 0) > 0
+    );
+  }
+
   hasActiveTurn(nativeId: string): boolean {
     if (
       this.inFlightSpawns.has(nativeId) ||
       this.creatingSessionIds.has(nativeId) ||
-      this.closingRuntimes.has(nativeId)
+      this.hasClosingRuntime(nativeId)
     ) {
       return true;
     }
@@ -740,7 +753,8 @@ export class AcpManagedSessionController {
         this.runtimes.has(nativeId) ||
         this.inFlightSpawns.has(nativeId) ||
         this.creatingSessionIds.has(nativeId) ||
-        this.closingRuntimes.has(nativeId)
+        this.closingRuntimes.has(nativeId) ||
+        (this.closingClients.get(nativeId)?.size ?? 0) > 0
       ) {
         throw new AgentControlError(
           "runtime_unavailable",
@@ -1220,6 +1234,11 @@ export class AcpManagedSessionController {
     }
     this.connectingClients.clear();
     this.creatingSessionIds.clear();
+    for (const clients of this.closingClients.values()) {
+      for (const client of clients) {
+        client.close();
+      }
+    }
     for (const runtime of Array.from(this.runtimes.values())) {
       this.teardownRuntime(runtime, true, true);
     }
@@ -1635,6 +1654,26 @@ export class AcpManagedSessionController {
     }
   }
 
+  private trackClosingClient(nativeId: string, client: AcpClient): void {
+    let set = this.closingClients.get(nativeId);
+    if (!set) {
+      set = new Set();
+      this.closingClients.set(nativeId, set);
+    }
+    set.add(client);
+  }
+
+  private releaseClosingClient(nativeId: string, client: AcpClient): void {
+    const set = this.closingClients.get(nativeId);
+    if (!set) {
+      return;
+    }
+    set.delete(client);
+    if (set.size === 0) {
+      this.closingClients.delete(nativeId);
+    }
+  }
+
   private teardownRuntime(
     runtime: ManagedAcpRuntime,
     emitSessionChange: boolean,
@@ -1661,24 +1700,41 @@ export class AcpManagedSessionController {
         void this.opts.onSessionChanged(nativeId).catch(() => undefined);
       }
     };
-    if (immediate || runtime.client.isClosed) {
-      runtime.client.close();
-      notifyClosed();
-    } else {
+    const retainUntilExit = (closeGracefully: boolean) => {
       if (pid !== undefined) {
         this.closingPids.add(pid);
       }
-      const closePromise = runtime.client.closeSession(nativeId).finally(() => {
-        runtime.client.close();
+      this.trackClosingClient(nativeId, runtime.client);
+      const finalizeClose = () => {
         if (pid !== undefined) {
           this.closingPids.delete(pid);
         }
+        this.releaseClosingClient(nativeId, runtime.client);
         if (this.closingRuntimes.get(nativeId) === closePromise) {
           this.closingRuntimes.delete(nativeId);
         }
         notifyClosed();
-      });
+      };
+      const closePromise = (
+        closeGracefully
+          ? runtime.client
+              .closeSession(nativeId)
+              .catch(() => undefined)
+              .then(() => {
+                runtime.client.close();
+                return runtime.client.waitForExit().catch(() => undefined);
+              })
+          : (() => {
+              runtime.client.close();
+              return runtime.client.waitForExit().catch(() => undefined);
+            })()
+      ).finally(finalizeClose);
       this.closingRuntimes.set(nativeId, closePromise);
+    };
+    if (immediate || runtime.client.isClosed) {
+      retainUntilExit(false);
+    } else {
+      retainUntilExit(true);
     }
   }
 

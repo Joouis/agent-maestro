@@ -3200,6 +3200,12 @@ export class CopilotDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
+    if (this.managed.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous session process is still closing; wait a moment before delete",
+      );
+    }
     if (
       (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
       this.managed.hasActiveTurn(nativeId) ||

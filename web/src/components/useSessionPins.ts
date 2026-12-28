@@ -73,9 +73,38 @@ export function useSessionPins(
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<Set<string>>(new Set());
+  const [prunedIds, setPrunedIds] = useState<Set<string>>(new Set());
   const prunedIdsRef = useRef<Set<string>>(new Set());
+  const prunedPinsRef = useRef<Map<string, SessionPin>>(new Map());
   const epoch = useRef(0);
   const primary = useRef(node);
+  const endpointsRef = useRef(endpoints);
+  endpointsRef.current = endpoints;
+  const matchesPrunedPin = (
+    pin: SessionPin,
+    pruned: Set<string>,
+    eps: EndpointPublicView[],
+  ): boolean => {
+    const target = pinTarget(pin, eps);
+    if (target) return pruned.has(target);
+    for (const ref of prunedPinsRef.current.values()) {
+      if (ref.sessionId === pin.sessionId && ref.nodeId === pin.nodeId) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const filterPrunedPins = (
+    list: SessionPin[],
+    pruned: Set<string>,
+    eps: EndpointPublicView[],
+  ): SessionPin[] => {
+    if ((!pruned.size && !prunedPinsRef.current.size) || !list.length) {
+      return list;
+    }
+    const next = list.filter((p) => !matchesPrunedPin(p, pruned, eps));
+    return next.length === list.length ? list : next;
+  };
   const machines = JSON.stringify(
     endpoints.map((e) => [e.id, e.nodeId, e.enabled, e.status]).sort(),
   );
@@ -85,6 +114,8 @@ export function useSessionPins(
     if (active && !replaced) return;
     epoch.current++;
     prunedIdsRef.current.clear();
+    prunedPinsRef.current.clear();
+    setPrunedIds((prev) => (prev.size ? new Set() : prev));
     setPins(undefined);
     setExtra([]);
     setRecent([]);
@@ -117,14 +148,18 @@ export function useSessionPins(
     return () =>
       document.removeEventListener("visibilitychange", refreshOnFocus);
   }, []);
+  const activePins = useMemo(
+    () => (pins ? filterPrunedPins(pins, prunedIds, endpoints) : undefined),
+    [pins, prunedIds, endpoints],
+  );
   const byId = useMemo(() => {
     const result = new Map<string, SessionPin>();
-    for (const pin of pins ?? []) {
+    for (const pin of activePins ?? []) {
       const id = pinTarget(pin, endpoints);
       if (id) result.set(id, pin);
     }
     return result;
-  }, [pins, endpoints]);
+  }, [activePins, endpoints]);
   const primaryIds = useMemo(
     () => new Set(sessions.map((s) => s.id)),
     [sessions],
@@ -178,7 +213,7 @@ export function useSessionPins(
     [sessions, extra, byId, primaryIds, retired],
   );
   const available = new Set(visible.filter(sidebarEligible).map((s) => s.id));
-  const unavailable = (pins ?? []).filter((p) => {
+  const unavailable = (activePins ?? []).filter((p) => {
     const id = pinTarget(p, endpoints);
     return !id || (!available.has(id) && !pending.has(id));
   });
@@ -192,7 +227,7 @@ export function useSessionPins(
         (id) => retired(id) || prunedIdsRef.current.has(id),
       ),
     );
-  }, [visible, selected, node, active, retired]);
+  }, [visible, selected, node, active, retired, prunedIds]);
   const change = async (
     pin: SessionPin,
     pinned: boolean,
@@ -203,6 +238,26 @@ export function useSessionPins(
     setSaving(true);
     setError("");
     try {
+      if (pinned) {
+        const target = pinTarget(pin, endpointsRef.current);
+        const removedTarget = target
+          ? prunedIdsRef.current.delete(target)
+          : false;
+        let removedRef = false;
+        if (target && prunedPinsRef.current.delete(target)) {
+          removedRef = true;
+        }
+        for (const [id, ref] of prunedPinsRef.current.entries()) {
+          if (ref.sessionId === pin.sessionId && ref.nodeId === pin.nodeId) {
+            prunedPinsRef.current.delete(id);
+            prunedIdsRef.current.delete(id);
+            removedRef = true;
+          }
+        }
+        if (removedTarget || removedRef) {
+          setPrunedIds(new Set(prunedIdsRef.current));
+        }
+      }
       const updated = await setPin(pin, pinned, endpointId);
       if (stamp === epoch.current && Array.isArray(updated)) {
         setPins(updated);
@@ -237,19 +292,51 @@ export function useSessionPins(
     },
     unpin: (pin: SessionPin) => void change(pin, false),
     clearPrunedSessionId: (sessionId: string) => {
-      prunedIdsRef.current.delete(sessionId);
+      const deletedId = prunedIdsRef.current.delete(sessionId);
+      const deletedRef = prunedPinsRef.current.delete(sessionId);
+      if (deletedId || deletedRef) {
+        setPrunedIds(new Set(prunedIdsRef.current));
+      }
     },
     pruneDeletedPins: (sessionIds: readonly string[]) => {
       if (!sessionIds.length) return;
       const targets = new Set(sessionIds);
-      for (const id of targets) prunedIdsRef.current.add(id);
+      let added = false;
+      for (const id of targets) {
+        if (!prunedIdsRef.current.has(id)) {
+          prunedIdsRef.current.add(id);
+          added = true;
+        }
+        const existing = byId.get(id);
+        if (existing) {
+          prunedPinsRef.current.set(id, existing);
+        } else if (id.startsWith("ep:")) {
+          const secondColon = id.indexOf(":", 3);
+          if (secondColon > 3) {
+            const epId = id.slice(3, secondColon);
+            const rawSessionId = id.slice(secondColon + 1);
+            const epNodeId = endpointsRef.current.find(
+              (ep) => ep.id === epId,
+            )?.nodeId;
+            if (epNodeId && rawSessionId) {
+              prunedPinsRef.current.set(id, {
+                sessionId: rawSessionId,
+                nodeId: epNodeId,
+              });
+            }
+          }
+        }
+      }
+      if (added) {
+        setPrunedIds(new Set(prunedIdsRef.current));
+      }
       setPins((prev) => {
         if (!prev?.length) return prev;
-        const next = prev.filter((p) => {
-          const target = pinTarget(p, endpoints);
-          return !target || !targets.has(target);
-        });
-        return next.length === prev.length ? prev : next;
+        return filterPrunedPins(
+          prev,
+          prunedIdsRef.current,
+          endpointsRef.current,
+        );
       });
       setExtra((prev) => prev.filter((s) => !targets.has(s.id)));
       setRecent((prev) => prev.filter((s) => !targets.has(s.id)));

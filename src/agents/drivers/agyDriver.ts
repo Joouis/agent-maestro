@@ -2752,6 +2752,7 @@ export class AgyDriver implements AgentDriver {
   private async reconcileAgyDeleteArtifacts(
     canonicalAgyHome: string,
     nativeId: string,
+    options?: { allowCleanup?: boolean },
   ): Promise<"absent" | "present" | "inconclusive"> {
     // 1. First verify `conversations/<id>.*` is completely absent via error-propagating readdir.
     //    `ENOENT` on `conversations/` itself confirms absence (brain-only sessions).
@@ -2764,8 +2765,9 @@ export class AgyDriver implements AgentDriver {
       return convPresence;
     }
 
-    // 2. Only after `conversations/<id>.*` is confirmed absent, clean up a leftover
-    //    `brain/<id>/` directory if it contains ONLY Podium's `.podium-fork.json`.
+    // 2. Only after `conversations/<id>.*` is confirmed absent — and only when
+    //    the caller has verified a fresh `unlocked` presence-lock result — clean up
+    //    a leftover `brain/<id>/` directory if it contains ONLY Podium's `.podium-fork.json`.
     const brainDir = path.join(canonicalAgyHome, "brain");
     const sessionBrainDir = path.join(brainDir, nativeId);
     let brainStat: fs.Stats | undefined;
@@ -2781,7 +2783,7 @@ export class AgyDriver implements AgentDriver {
     if (brainStat.isSymbolicLink()) {
       return "inconclusive";
     }
-    if (brainStat.isDirectory()) {
+    if (brainStat.isDirectory() && options?.allowCleanup === true) {
       try {
         await assertSafeDescendantDir(
           canonicalAgyHome,
@@ -2870,6 +2872,12 @@ export class AgyDriver implements AgentDriver {
       throw new AgentControlError(
         "session_busy",
         "Previous Antigravity delete helper is still shutting down; try again shortly",
+      );
+    }
+    if (this.managed.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous session process is still closing; wait a moment before delete",
       );
     }
     if (
@@ -2977,17 +2985,32 @@ export class AgyDriver implements AgentDriver {
           postOpts,
         );
       }
-      const outcome = await this.reconcileAgyDeleteArtifacts(
-        canonicalAgyHome,
-        nativeId,
-      );
-      if (outcome === "absent") {
-        this.finalizeDeletedAgySession(nativeId);
-        return;
+      const timeoutLock = await this.checkPresenceLockedForDelete(nativeId);
+      if (timeoutLock === "unlocked") {
+        const outcome = await this.reconcileAgyDeleteArtifacts(
+          canonicalAgyHome,
+          nativeId,
+          { allowCleanup: true },
+        );
+        if (outcome === "absent") {
+          this.finalizeDeletedAgySession(nativeId);
+          return;
+        }
       }
       throw new AgentControlError(
         "endpoint_outcome_unknown",
         "Antigravity delete timed out before confirmation. Refresh to check whether the session was deleted.",
+        postOpts,
+      );
+    }
+
+    const postCleanLock = await this.checkPresenceLockedForDelete(nativeId);
+    if (postCleanLock !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        postCleanLock === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock after delete attempt",
         postOpts,
       );
     }
@@ -2997,16 +3020,6 @@ export class AgyDriver implements AgentDriver {
       nativeId,
     );
     if (cleanRes.code === 0 && convPresence === "absent") {
-      const postCleanLock = await this.checkPresenceLockedForDelete(nativeId);
-      if (postCleanLock === "locked" || postCleanLock === "unknown") {
-        throw new AgentControlError(
-          "session_busy",
-          postCleanLock === "locked"
-            ? BUSY_LOCK_REASON
-            : "Unable to verify Antigravity session lock after delete attempt",
-          postOpts,
-        );
-      }
       // `agy conversations clean` removes `conversations/<id>.db`, `annotations/<id>.pbtxt`,
       // and `presence/<id>.lock`, but intentionally leaves `brain/<id>/` (transcripts,
       // scratch, artifacts, `.podium-fork.json`) on disk. Once `agy` succeeds, the
@@ -3030,22 +3043,11 @@ export class AgyDriver implements AgentDriver {
     const outcome = await this.reconcileAgyDeleteArtifacts(
       canonicalAgyHome,
       nativeId,
+      { allowCleanup: cleanRes.code === 0 },
     );
     if (cleanRes.code === 0 && outcome === "absent") {
       this.finalizeDeletedAgySession(nativeId);
       return;
-    }
-
-    // Re-check lock when clean skipped or failed on a still-present session.
-    const postCheckLock = await this.checkPresenceLockedForDelete(nativeId);
-    if (postCheckLock === "locked" || postCheckLock === "unknown") {
-      throw new AgentControlError(
-        "session_busy",
-        postCheckLock === "locked"
-          ? BUSY_LOCK_REASON
-          : "Unable to verify Antigravity session lock after delete attempt",
-        postOpts,
-      );
     }
 
     const detail = cleanRes.stderr.trim();
@@ -3064,6 +3066,16 @@ export class AgyDriver implements AgentDriver {
         // `brain/<id>/` intact. Once unlocked and confirmed absent from
         // `conversations/`, safely remove the orphaned `brain/<id>/` directory.
         if (outcome === "present") {
+          const orphanLock = await this.checkPresenceLockedForDelete(nativeId);
+          if (orphanLock !== "unlocked") {
+            throw new AgentControlError(
+              "session_busy",
+              orphanLock === "locked"
+                ? BUSY_LOCK_REASON
+                : "Unable to verify Antigravity session lock after delete attempt",
+              postOpts,
+            );
+          }
           let removed = false;
           try {
             removed = await this.removeOrphanBrainOnlySession(

@@ -138,15 +138,23 @@ class MockAcpTransport implements AcpTransport {
   closed = false;
   closeAndWaitResult = true;
   closeAndWaitCalls = 0;
+  deferExitOnClose = false;
   private lineHandler?: (line: string) => void;
   private closeHandler?: (reason?: string) => void;
+  private exited = false;
+  private resolveExit!: () => void;
+  private readonly exitPromise: Promise<void>;
 
   constructor(
     private readonly onSend?: (
       msg: Record<string, unknown>,
       transport: MockAcpTransport,
     ) => void,
-  ) {}
+  ) {
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
+  }
 
   send(line: string): void {
     const parsed = JSON.parse(line) as Record<string, unknown>;
@@ -162,11 +170,22 @@ class MockAcpTransport implements AcpTransport {
     this.lineHandler?.(JSON.stringify(payload));
   }
 
+  finishExit(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit();
+  }
+
   close(): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    if (!this.deferExitOnClose) {
+      this.finishExit();
+    }
     this.closeHandler?.("closed");
   }
 
@@ -176,6 +195,10 @@ class MockAcpTransport implements AcpTransport {
       this.close();
     }
     return this.closeAndWaitResult;
+  }
+
+  waitForExit(): Promise<void> {
+    return this.exited ? Promise.resolve() : this.exitPromise;
   }
 
   onLine(handler: (line: string) => void): void {
@@ -1584,6 +1607,70 @@ suite("Session Delete Drivers", () => {
       }
     });
 
+    test("retains closing guard after ordinary idle teardown until child OS exit is confirmed", async () => {
+      const copilotHome = path.join(tmpDir, "copilot-ordinary-idle-exit");
+      const nativeId = "copilot-ordinary-idle-1";
+      const sessionDir = await seedCopilotSession(copilotHome, nativeId);
+
+      const transports: MockAcpTransport[] = [];
+      const driver = new CopilotDriver({
+        getCopilotHome: () => copilotHome,
+        idleTimeoutMs: 20,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+        createTransport: () => {
+          const t = new MockAcpTransport((msg, tr) => {
+            if (msg.method === "initialize") {
+              tr.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { protocolVersion: 1, agentCapabilities: {} },
+              });
+            } else if (msg.method === "session/load") {
+              tr.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+            } else if (msg.method === "session/prompt") {
+              tr.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { stopReason: "end_turn" },
+              });
+            } else if (msg.method === "session/close") {
+              tr.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+            }
+          });
+          t.deferExitOnClose = true;
+          transports.push(t);
+          return t;
+        },
+      });
+
+      try {
+        await driver.sendMessage(nativeId, { text: "ping" });
+        assert.strictEqual(transports.length, 1);
+
+        // Wait for ordinary idle teardown to call client.close() while OS exit is still pending.
+        for (let i = 0; i < 100 && !transports[0].closed; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.strictEqual(transports[0].closed, true);
+
+        // Delete must be rejected until the child confirms exit.
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(await exists(sessionDir), true);
+
+        // Once the child actually exits, the closing guard clears and delete succeeds.
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+        assert.strictEqual(await exists(sessionDir), false);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
+
     test("fails closed with 409 session_busy when session-state readdir fails before teardown", async () => {
       if (process.platform === "win32" || process.getuid?.() === 0) {
         return;
@@ -1927,6 +2014,68 @@ suite("Session Delete Drivers", () => {
         await assert.rejects(() => driver.deleteSession(idTimeoutPresent), {
           code: "endpoint_outcome_unknown",
         });
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("requires fresh unlocked lock before cleaning fork marker on timeout and nonzero exit", async () => {
+      const fakeHome = path.join(tmpDir, "user-home-relocked-cleanup");
+      const agyHome = path.join(fakeHome, ".gemini", "antigravity-cli");
+
+      const idTimeoutRelocked = "agy-timeout-relocked";
+      const seededTimeout = await seedAgySession(agyHome, idTimeoutRelocked, {
+        forkMarkerOnly: true,
+        withConversation: false,
+      });
+
+      const idNonZeroRelocked = "agy-nonzero-relocked";
+      const seededNonZero = await seedAgySession(agyHome, idNonZeroRelocked, {
+        forkMarkerOnly: true,
+        withConversation: false,
+      });
+
+      const lockCallsById = new Map<string, number>();
+      const driver = new AgyDriver({
+        getHomeDir: () => fakeHome,
+        getAgyHome: () => agyHome,
+        checkCliAvailable: async () => true,
+        probePresenceLockForDelete: async (id) => {
+          const n = (lockCallsById.get(id) ?? 0) + 1;
+          lockCallsById.set(id, n);
+          // Unlocked before and after runtime release, then locked once clean finishes.
+          return n >= 3 ? "locked" : "unlocked";
+        },
+        runDeleteCommand: async (id) => {
+          if (id === idTimeoutRelocked) {
+            return { code: null, timedOut: true, stderr: "" };
+          }
+          return {
+            code: 1,
+            timedOut: false,
+            stderr: `Error: conversation "${id}" not found\n`,
+          };
+        },
+      });
+
+      try {
+        // Timeout path: lock acquired after timeout -> must NOT delete fork marker or report success.
+        await assert.rejects(() => driver.deleteSession(idTimeoutRelocked), {
+          code: "endpoint_outcome_unknown",
+        });
+        assert.strictEqual(
+          await exists(path.join(seededTimeout.brainDir, ".podium-fork.json")),
+          true,
+        );
+
+        // Nonzero-exit path: lock acquired after exit -> must fail with session_busy and keep fork marker intact.
+        await assert.rejects(() => driver.deleteSession(idNonZeroRelocked), {
+          code: "session_busy",
+        });
+        assert.strictEqual(
+          await exists(path.join(seededNonZero.brainDir, ".podium-fork.json")),
+          true,
+        );
       } finally {
         driver.dispose();
       }

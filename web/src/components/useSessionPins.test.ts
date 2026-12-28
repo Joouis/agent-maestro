@@ -183,3 +183,114 @@ it("pruneDeletedPins removes only explicitly deleted IDs without clearing unrela
     get.mockRestore();
   }
 });
+
+it("keeps deleted sessions filtered across fetchPins refreshes and in-flight setPin responses until cleared", async () => {
+  const peer = {
+    id: "ep1",
+    nodeId: "peer-node",
+    enabled: true,
+    status: "connected",
+  } as EndpointPublicView;
+  const staleServerPins = [
+    { sessionId: "codex:del" },
+    { sessionId: "codex:peer-del", nodeId: "peer-node" },
+    { sessionId: "codex:keep" },
+  ];
+  const list = vi.spyOn(api, "fetchPins").mockResolvedValue(staleServerPins);
+  const get = vi
+    .spyOn(api, "fetchSession")
+    .mockRejectedValue(new api.ApiError(404, "Not found"));
+  let resolveSetPin!: (pins: api.SessionPin[]) => void;
+  const set = vi.spyOn(api, "setPin").mockImplementation(
+    () =>
+      new Promise<api.SessionPin[]>((resolve) => {
+        resolveSetPin = resolve;
+      }),
+  );
+  const initialRows = [
+    { id: "codex:del" } as UnifiedSession,
+    { id: "ep:ep1:codex:peer-del", endpointId: "ep1" } as UnifiedSession,
+    { id: "codex:keep" } as UnifiedSession,
+    { id: "codex:other" } as UnifiedSession,
+  ];
+  const endpoints = [peer];
+  const retired = () => false;
+  const { result, rerender, unmount } = renderHook(
+    ({
+      listRows,
+      revision,
+      eps,
+    }: {
+      listRows: UnifiedSession[];
+      revision: number;
+      eps: EndpointPublicView[];
+    }) =>
+      useSessionPins(
+        true,
+        "local-node",
+        eps,
+        listRows,
+        null,
+        revision,
+        retired,
+      ),
+    { initialProps: { listRows: initialRows, revision: 0, eps: endpoints } },
+  );
+  try {
+    await waitFor(() => {
+      expect(result.current.byId.has("codex:del")).toBe(true);
+      expect(result.current.byId.has("ep:ep1:codex:peer-del")).toBe(true);
+    });
+
+    // Start an in-flight setPin for another session before deletions arrive.
+    act(() => {
+      result.current.toggle({ id: "codex:other" } as UnifiedSession);
+    });
+
+    // Delete both local and remote sessions (e.g. deleted directly on paired owner).
+    act(() => {
+      result.current.pruneDeletedPins(["codex:del", "ep:ep1:codex:peer-del"]);
+    });
+    const remainingRows = [initialRows[2], initialRows[3]];
+    rerender({ listRows: remainingRows, revision: 0, eps: endpoints });
+
+    // Stale in-flight setPin resolves with the old pins still present.
+    await act(async () => {
+      resolveSetPin([...staleServerPins, { sessionId: "codex:other" }]);
+    });
+    expect(result.current.byId.has("codex:del")).toBe(false);
+    expect(result.current.byId.has("ep:ep1:codex:peer-del")).toBe(false);
+    expect(result.current.unavailable).toEqual([]);
+
+    // Subsequent fetchPins refresh (e.g. visibilitychange/SSE reconnect) still omits them.
+    rerender({ listRows: remainingRows, revision: 1, eps: endpoints });
+    await waitFor(() =>
+      expect(list.mock.calls.length).toBeGreaterThanOrEqual(2),
+    );
+    expect(result.current.byId.has("codex:del")).toBe(false);
+    expect(result.current.byId.has("ep:ep1:codex:peer-del")).toBe(false);
+    expect(result.current.unavailable).toEqual([]);
+
+    // Even if the peer temporarily disconnects, the pruned remote pin stays suppressed.
+    const offlinePeer = { ...peer, status: "unreachable" as const };
+    rerender({ listRows: remainingRows, revision: 2, eps: [offlinePeer] });
+    await waitFor(() =>
+      expect(list.mock.calls.length).toBeGreaterThanOrEqual(3),
+    );
+    expect(result.current.unavailable).toEqual([]);
+
+    // Once an authoritative session update clears the pruned ID, the pin can reappear.
+    act(() => {
+      result.current.clearPrunedSessionId("codex:del");
+    });
+    rerender({ listRows: initialRows, revision: 3, eps: endpoints });
+    await waitFor(() =>
+      expect(result.current.byId.has("codex:del")).toBe(true),
+    );
+  } finally {
+    unmount();
+    list.mockRestore();
+    get.mockRestore();
+    set.mockRestore();
+  }
+});
