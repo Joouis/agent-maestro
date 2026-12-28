@@ -81,10 +81,11 @@ export function updateClaudeDesktopMetadata(
 
 export function createClaudeDesktopGatewayConfig(
   proxyPort: number,
+  apiKey = "Powered by Agent Maestro",
 ): ClaudeDesktopGatewayConfig {
   return {
     inferenceGatewayBaseUrl: `http://127.0.0.1:${proxyPort}/api/anthropic`,
-    inferenceGatewayApiKey: "Powered by Agent Maestro",
+    inferenceGatewayApiKey: apiKey,
     inferenceProvider: "gateway",
     inferenceCredentialKind: "static",
   };

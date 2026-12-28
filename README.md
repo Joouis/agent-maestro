@@ -33,7 +33,9 @@ Install your preferred client. In VS Code, check that the model you want is avai
 
 In the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P`), run the setup command for your client. Choose a model when prompted and review the destination before saving.
 
-For example, **Agent Maestro: Configure Claude Code Settings** lets you save a model choice for this project or your user account. Keep real keys out of shared project settings. If you enabled an LLM key, follow the [Claude Code authentication steps](docs/user-guide.md#claude-code-with-authentication-enabled).
+If you set an **LLM API Key**, setup asks before saving it in plain text in the client’s user settings or environment. Run Configure again after changing or clearing the key. [See where each client stores the key](docs/user-guide.md#client-authentication).
+
+Claude Code and Gemini CLI list **User Settings** first. **Project Settings** keeps the AM key out of shared files. Supply it privately when launching the client.
 
 | Client          | Where settings change                                         | Start a new session     |
 | --------------- | ------------------------------------------------------------- | ----------------------- |

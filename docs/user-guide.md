@@ -61,7 +61,20 @@ The configurator also sets `CLAUDE_CODE_AUTO_MODE_SERVER=0`. Agent Maestro canno
 
 #### Client authentication
 
-If you have enabled AM's optional LLM API key, apply the [client authentication settings](#access-and-authentication) before the first request. Otherwise, the generated placeholder credentials are sufficient for the default local setup.
+Run the client’s Configure command after setting, changing, or clearing the **LLM API Key**. AM only updates client settings when you run the command. For user settings, a single confirmation covers the configuration update and any replacement of credentials. It identifies the destination before saving the key in plain text. Cancel to leave the configuration unchanged.
+
+| Client          | LLM key destination                                                 |
+| --------------- | ------------------------------------------------------------------- |
+| Claude Code     | `env.ANTHROPIC_API_KEY` in user settings                            |
+| Claude Desktop  | `inferenceGatewayApiKey` in the Agent Maestro gateway entry         |
+| Codex           | `experimental_bearer_token` under `[model_providers.agent-maestro]` |
+| Gemini CLI      | `GEMINI_API_KEY` in `~/.gemini/.env`                                |
+| Antigravity CLI | `GEMINI_API_KEY` in the user environment                            |
+| Grok Build      | `api_key` under `[model.agent-maestro]`                             |
+
+**User Settings** appears first for Claude Code and Gemini CLI. **Project Settings** never copies the AM key into the workspace. If authentication is enabled, provide `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` privately in the launching environment. Check for conflicting settings in the project.
+
+After you clear the key, running Configure again removes or replaces the matching key previously saved by AM. Antigravity CLI replaces its user environment value with a placeholder. Restart your client after setup. With only an Admin key, direct local model requests need no key.
 
 ### 3. Get Your First Response
 
@@ -136,7 +149,7 @@ The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. 
 
 ### Gemini Settings and Existing Overrides
 
-The configurator writes `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, and `GEMINI_TELEMETRY_ENABLED=false` to the chosen `.gemini/.env`, preserving an existing API key. It also sets `security.auth.selectedType` to `gemini-api-key` in the adjacent `settings.json`.
+The configurator writes `GOOGLE_GEMINI_BASE_URL`, `GEMINI_MODEL`, and `GEMINI_TELEMETRY_ENABLED=false` to the chosen `.gemini/.env`. Only user settings receive the [AM LLM key](#client-authentication). It also sets `security.auth.selectedType` to `gemini-api-key` in the adjacent `settings.json`.
 
 The configurator warns about a workspace-root `.env` that can override user settings. If Gemini still connects to an old endpoint, check that file and the launching environment as well as `.gemini/.env`.
 
@@ -286,7 +299,7 @@ VS Code SecretStorage holds two optional keys.
 - **Agent Maestro: Set LLM API Key** grants only the LLM routes. Choose **Generate a random key** (copied to the clipboard and not shown again), enter one manually, or clear it.
 - **Agent Maestro: Set Admin API Key** grants every route, including `/api/v1` (files, workspace, model discovery). Choose **Generate a random key** (copied to the clipboard and not shown again), enter one manually (at least 16 printable ASCII characters, no spaces), or clear it.
 
-Generated placeholder client keys do not configure the server keys. Use separate values; AM warns if both keys are identical. The Antigravity and Grok Build configurators refuse to write a model credential that matches the Admin key.
+Generated placeholder client keys do not configure the server keys. Use separate values; AM warns if both keys are identical. Client setup refuses to copy an LLM key that matches the Admin key.
 
 | Configured keys | Local model API  | Remote model API | Local Podium and control API | Remote Podium and control API |
 | --------------- | ---------------- | ---------------- | ---------------------------- | ----------------------------- |
@@ -312,9 +325,7 @@ See [complete request examples](llm-compatibility.md#request-examples).
 
 ### Claude Code with Authentication Enabled
 
-If you set an AM LLM key, provide it as `ANTHROPIC_API_KEY` in the environment of the Claude Code process you launch for AM. Confirm that `ANTHROPIC_BASE_URL` points to your AM server. **Keep real keys out of the shared project file `.claude/settings.json`.** You can save the model and endpoint there and supply the key privately at launch. See [Claude Code settings scopes](https://code.claude.com/docs/en/settings).
-
-Remove `ANTHROPIC_AUTH_TOKEN` from the selected settings file’s `env` section and the launching environment for this client. AM reads `x-api-key` on Anthropic routes. The token setting sends a bearer header and can reappear after you rerun the configurator. [Claude Code gateway authentication](https://code.claude.com/docs/en/llm-gateway-rollout)
+Choose **User Settings** to save the LLM key in `~/.claude/settings.json`. This replaces `ANTHROPIC_AUTH_TOKEN` with `ANTHROPIC_API_KEY` so Claude Code sends the `x-api-key` header. For **Project Settings**, provide the key privately at launch. Remove any conflicting `ANTHROPIC_AUTH_TOKEN` from the launching environment or project settings. See [Claude Code settings scopes](https://code.claude.com/docs/en/settings) and [gateway authentication](https://code.claude.com/docs/en/llm-gateway-rollout).
 
 ### Remote Access
 

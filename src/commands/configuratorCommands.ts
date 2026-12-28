@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { parse, stringify } from "smol-toml";
+import { isDeepStrictEqual } from "util";
 import * as vscode from "vscode";
 
 import { updateClaudeSettingsFile } from "../agents/drivers/claudeHookConfig";
@@ -17,6 +18,7 @@ import {
   getClaudeDesktopConfigDirectory,
   updateClaudeDesktopMetadata,
 } from "../utils/claudeDesktop";
+import { readClientFile, writeClientFile } from "../utils/clientConfigFile";
 import {
   GROK_BUILD_MODEL_KEY,
   GROK_BUILD_PLACEHOLDER_API_KEY,
@@ -25,7 +27,15 @@ import {
   getGrokBuildConfigPath,
 } from "../utils/grokBuildConfig";
 import { logger } from "../utils/logger";
-import { updateEnvFile } from "../utils/updateEnvFile";
+import {
+  parseDotEnv,
+  quoteEnvKey,
+  updateEnvFile,
+} from "../utils/updateEnvFile";
+import {
+  type ClientCredential,
+  confirmClientSettings,
+} from "./clientCredentials";
 import { createCommandHandler } from "./commandHandler";
 
 const LOOPBACK_HOST = "127.0.0.1";
@@ -35,6 +45,7 @@ export function buildClaudeCodeSettings(options: {
   proxyPort: number;
   defaultModelValue: string;
   autoModeModelId?: string;
+  credential?: ClientCredential;
 }): Record<string, unknown> {
   const { current, proxyPort, defaultModelValue, autoModeModelId } = options;
   const existingEnv =
@@ -43,11 +54,22 @@ export function buildClaudeCodeSettings(options: {
     !Array.isArray(current.env)
       ? { ...(current.env as Record<string, unknown>) }
       : {};
-  const currentToken =
-    typeof existingEnv.ANTHROPIC_AUTH_TOKEN === "string"
-      ? existingEnv.ANTHROPIC_AUTH_TOKEN
-      : undefined;
-  const authToken = currentToken ? currentToken : "Powered by Agent Maestro";
+  const credential = options.credential;
+  if (credential?.kind === "write") {
+    delete existingEnv.ANTHROPIC_AUTH_TOKEN;
+    existingEnv.ANTHROPIC_API_KEY = credential.value;
+  } else if (credential?.kind === "external") {
+    if (existingEnv.ANTHROPIC_AUTH_TOKEN === "Powered by Agent Maestro") {
+      delete existingEnv.ANTHROPIC_AUTH_TOKEN;
+    }
+  } else {
+    if (credential?.kind === "clear") {
+      delete existingEnv.ANTHROPIC_API_KEY;
+    }
+    if (!existingEnv.ANTHROPIC_AUTH_TOKEN && !existingEnv.ANTHROPIC_API_KEY) {
+      existingEnv.ANTHROPIC_AUTH_TOKEN = "Powered by Agent Maestro";
+    }
+  }
 
   delete existingEnv.ANTHROPIC_SMALL_FAST_MODEL;
   delete existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL;
@@ -57,7 +79,6 @@ export function buildClaudeCodeSettings(options: {
     env: {
       ...existingEnv,
       ANTHROPIC_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/anthropic`,
-      ANTHROPIC_AUTH_TOKEN: authToken,
       ANTHROPIC_MODEL: defaultModelValue,
       ...(autoModeModelId
         ? {
@@ -84,14 +105,40 @@ export function buildCodexConfig(options: {
   existingConfig: Record<string, unknown>;
   modelId: string;
   proxyPort: number;
+  credential?: ClientCredential;
 }): Record<string, unknown> {
   const { existingConfig, modelId, proxyPort } = options;
 
   const existingFeatures = asRecord(existingConfig.features);
   const existingProviders = asRecord(existingConfig.model_providers);
-  const existingAgentMaestroProvider = asRecord(
-    existingProviders["agent-maestro"],
-  );
+  const provider = { ...asRecord(existingProviders["agent-maestro"]) };
+  if (options.credential?.kind === "write") {
+    // Provider-specific auth sources can take precedence over a bearer token.
+    for (const field of [
+      "env_key",
+      "env_key_instructions",
+      "auth",
+      "aws",
+      "gateway_oauth",
+    ]) {
+      delete provider[field];
+    }
+    for (const field of ["http_headers", "env_http_headers"]) {
+      if (!provider[field]) {
+        continue;
+      }
+      const headers = { ...asRecord(provider[field]) };
+      for (const name of Object.keys(headers)) {
+        if (name.toLowerCase() === "authorization") {
+          delete headers[name];
+        }
+      }
+      provider[field] = headers;
+    }
+    provider.experimental_bearer_token = options.credential.value;
+  } else if (options.credential?.kind === "clear") {
+    delete provider.experimental_bearer_token;
+  }
 
   return {
     ...existingConfig,
@@ -105,7 +152,7 @@ export function buildCodexConfig(options: {
     model_providers: {
       ...existingProviders,
       "agent-maestro": {
-        ...existingAgentMaestroProvider,
+        ...provider,
         name: "Agent Maestro",
         base_url: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1`,
         wire_api: "responses",
@@ -115,22 +162,22 @@ export function buildCodexConfig(options: {
   };
 }
 
-function writeGrokBuildConfig(
-  configPath: string,
-  contents: string,
-  restrictToOwner: boolean,
-): void {
-  const flags =
-    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC;
-  const fd = fs.openSync(configPath, flags, restrictToOwner ? 0o600 : 0o644);
-  try {
-    if (restrictToOwner) {
-      fs.fchmodSync(fd, 0o600);
-    }
-    fs.writeFileSync(fd, contents);
-  } finally {
-    fs.closeSync(fd);
+function readSettings(file: string): Record<string, unknown> | undefined {
+  const content = readClientFile(file);
+  if (content === undefined) {
+    return undefined;
   }
+  try {
+    const data: unknown = JSON.parse(content);
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      return data as Record<string, unknown>;
+    }
+  } catch {
+    // A parser message can contain fragments of a credential.
+  }
+  throw new Error(
+    `Invalid settings in ${file}. Fix the JSON before configuring this client.`,
+  );
 }
 
 export function registerConfiguratorCommands(
@@ -151,8 +198,9 @@ export function registerConfiguratorCommands(
             },
             {
               label: "Project Settings",
-              description:
-                "Team-shared project settings in source control (.claude/settings.json)",
+              description: "Shared settings in .claude/settings.json",
+              detail:
+                "No LLM key is saved here. Supply ANTHROPIC_API_KEY privately if required.",
             },
           ],
           {
@@ -165,58 +213,19 @@ export function registerConfiguratorCommands(
           return;
         }
 
-        let claudeDir: vscode.Uri;
-        let settingsFile: vscode.Uri;
-
-        if (settingsType.label === "User Settings") {
-          // Use user's home directory
-          const homePath = os.homedir();
-          claudeDir = vscode.Uri.file(homePath).with({
-            path: homePath + "/.claude",
-          });
-          settingsFile = vscode.Uri.joinPath(claudeDir, "settings.json");
-        } else {
-          // Use project directory
-          const workspaceRoot =
-            vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!workspaceRoot) {
-            vscode.window.showErrorMessage(
-              "No workspace folder found. Please open a workspace to configure project Claude Code settings.",
-            );
-            return;
-          }
-
-          claudeDir = vscode.Uri.joinPath(
-            vscode.Uri.file(workspaceRoot),
-            ".claude",
+        const project = settingsType.label === "Project Settings";
+        const root = project
+          ? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+          : os.homedir();
+        if (!root) {
+          vscode.window.showErrorMessage(
+            "Open a workspace to configure project Claude Code settings.",
           );
-          settingsFile = vscode.Uri.joinPath(claudeDir, "settings.json");
+          return;
         }
-
-        // Check if settings file exists and confirm override
-        let existingSettings: any = {};
-        let fileExists = false;
-        try {
-          const settingsContent =
-            await vscode.workspace.fs.readFile(settingsFile);
-          existingSettings = JSON.parse(settingsContent.toString());
-          fileExists = true;
-
-          const shouldOverride = await vscode.window.showQuickPick(
-            ["Yes", "No"],
-            {
-              title: "Claude Code Settings Found",
-              placeHolder:
-                "Settings file already exists. Do you want to update it?",
-            },
-          );
-
-          if (shouldOverride !== "Yes") {
-            return;
-          }
-        } catch (error) {
-          // File doesn't exist, continue with creation
-        }
+        const settingsFile = path.join(root, ".claude", "settings.json");
+        const existingSettings = readSettings(settingsFile);
+        const existingEnv = asRecord(existingSettings?.env);
 
         const modelOptions = await getChatModelsQuickPickItems({
           priorityFamily: "claude",
@@ -241,8 +250,10 @@ export function registerConfiguratorCommands(
           return;
         }
 
-        const currentAutoModeModel: string | undefined =
-          existingSettings?.env?.CLAUDE_CODE_AUTO_MODE_MODEL;
+        const currentAutoModeModel =
+          typeof existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL === "string"
+            ? existingEnv.CLAUDE_CODE_AUTO_MODE_MODEL
+            : undefined;
         const selectedAutoModeModel = await vscode.window.showQuickPick(
           [
             ...(currentAutoModeModel
@@ -279,19 +290,43 @@ export function registerConfiguratorCommands(
           selectedDefaultModel.maxInputTokens,
         );
 
+        const plan = await confirmClientSettings(proxy, context.secrets, {
+          client: "Claude Code",
+          file: settingsFile,
+          exists: !!existingSettings,
+          existingKey: existingEnv.ANTHROPIC_API_KEY,
+          project,
+        });
+        if (!plan) {
+          return;
+        }
+
         // Re-read and merge under the shared Claude settings lock so a hook
         // installed/removed in Podium while the QuickPick was open is never lost.
-        const { existed } = await updateClaudeSettingsFile(
-          settingsFile.fsPath,
-          (current) =>
-            buildClaudeCodeSettings({
+        const { existed: fileExists } = await updateClaudeSettingsFile(
+          settingsFile,
+          (current, exists) => {
+            const env = asRecord(current.env);
+            if (
+              exists !== !!existingSettings ||
+              env.ANTHROPIC_API_KEY !== existingEnv.ANTHROPIC_API_KEY ||
+              env.ANTHROPIC_AUTH_TOKEN !== existingEnv.ANTHROPIC_AUTH_TOKEN
+            ) {
+              throw new Error(
+                "Claude Code credentials changed during setup. Run Configure again.",
+              );
+            }
+            return buildClaudeCodeSettings({
               current,
               proxyPort,
               defaultModelValue,
               autoModeModelId: selectedAutoModeModel.modelId,
-            }),
+              credential: plan.credential,
+            });
+          },
+          { restrictToOwner: plan.credential.kind === "write" },
         );
-        fileExists = existed;
+        await plan.saved();
 
         // Ensure Claude config exists with primaryApiKey for seamless compatibility
         ensureClaudeConfigExists();
@@ -304,7 +339,7 @@ export function registerConfiguratorCommands(
         );
 
         logger.info(
-          `Claude Code settings ${fileExists ? "updated" : "created"}: ${settingsFile.fsPath}`,
+          `Claude Code settings ${fileExists ? "updated" : "created"}: ${settingsFile}`,
         );
       }, "Failed to configure Claude Code settings"),
     ),
@@ -314,72 +349,56 @@ export function registerConfiguratorCommands(
       createCommandHandler(async () => {
         const configDirectory = getClaudeDesktopConfigDirectory();
         const metadataPath = path.join(configDirectory, "_meta.json");
-        let metadata: {
-          appliedId?: string;
-          entries?: Array<{ id: string; name: string }>;
-        } = {};
-
-        try {
-          metadata = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            vscode.window.showErrorMessage(
-              `Failed to read Claude Desktop metadata: ${(error as Error).message}`,
-            );
-            return;
-          }
+        const metadata = readSettings(metadataPath);
+        const updatedMetadata = updateClaudeDesktopMetadata(metadata ?? {});
+        if (!/^[a-zA-Z0-9_-]+$/.test(updatedMetadata.appliedId)) {
+          throw new Error("Invalid Claude Desktop configuration identifier.");
         }
-
-        const updatedMetadata = updateClaudeDesktopMetadata(metadata);
         const settingsPath = path.join(
           configDirectory,
           `${updatedMetadata.appliedId}.json`,
         );
-        let existingSettings: Record<string, unknown> = {};
-        let fileExists = false;
-
-        try {
-          existingSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-          fileExists = true;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            vscode.window.showErrorMessage(
-              `Failed to read Claude Desktop settings: ${(error as Error).message}`,
-            );
-            return;
-          }
+        const existingSettings = readSettings(settingsPath);
+        const fileExists = !!existingSettings;
+        const existingKey = existingSettings?.inferenceGatewayApiKey;
+        const plan = await confirmClientSettings(proxy, context.secrets, {
+          client: "Claude Desktop",
+          file: settingsPath,
+          exists: fileExists,
+          existingKey,
+        });
+        if (!plan) {
+          return;
         }
-
-        if (fileExists) {
-          const shouldOverride = await vscode.window.showQuickPick(
-            ["Yes", "No"],
-            {
-              title: "Claude Desktop Settings Found",
-              placeHolder:
-                "Settings already exist for Agent Maestro. Do you want to update them?",
-            },
+        if (
+          !isDeepStrictEqual(readSettings(settingsPath), existingSettings) ||
+          !isDeepStrictEqual(readSettings(metadataPath), metadata)
+        ) {
+          throw new Error(
+            "Claude Desktop settings changed. Run Configure again.",
           );
-
-          if (shouldOverride !== "Yes") {
-            return;
-          }
         }
-
-        const proxyPort = proxy.getStatus().port;
+        const { credential } = plan;
+        const key =
+          credential.kind === "write"
+            ? credential.value
+            : credential.kind === "preserve" && typeof existingKey === "string"
+              ? existingKey
+              : undefined;
         const updatedSettings = {
           ...existingSettings,
-          ...createClaudeDesktopGatewayConfig(proxyPort),
+          ...createClaudeDesktopGatewayConfig(proxy.getStatus().port, key),
         };
-
-        fs.mkdirSync(configDirectory, { recursive: true });
-        fs.writeFileSync(
+        writeClientFile(
           settingsPath,
           JSON.stringify(updatedSettings, null, 2),
+          !!key,
         );
         fs.writeFileSync(
           metadataPath,
           JSON.stringify(updatedMetadata, null, 2),
         );
+        await plan.saved();
 
         vscode.window.showInformationMessage(
           `Claude Desktop settings ${fileExists ? "updated" : "created"} successfully! Fully quit and reopen Claude Desktop to apply the Agent Maestro proxy configuration.`,
@@ -398,49 +417,6 @@ export function registerConfiguratorCommands(
           ".codex",
           "config.toml",
         );
-
-        // Try to read existing config
-        let existingConfig: any = {};
-        let fileExists = false;
-        let parseError = false;
-
-        try {
-          fs.accessSync(codexConfigPath);
-          fileExists = true;
-
-          try {
-            existingConfig = parse(fs.readFileSync(codexConfigPath, "utf-8"));
-          } catch (error) {
-            parseError = true;
-            logger.warn(
-              `Failed to parse existing Codex config: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
-
-          // Prompt user to confirm update
-          const prompt = parseError
-            ? "Failed to load existing config file. Do you want to create a fresh configuration?"
-            : "Config file already exists. Do you want to update it?";
-
-          const shouldOverride = await vscode.window.showQuickPick(
-            ["Yes", "No"],
-            {
-              title: "Codex Configuration Found",
-              placeHolder: prompt,
-            },
-          );
-
-          if (shouldOverride !== "Yes") {
-            return;
-          }
-
-          // Reset to empty config if parse failed
-          if (parseError) {
-            existingConfig = {};
-          }
-        } catch (error) {
-          // File doesn't exist, continue with creation
-        }
 
         const modelOptions = await getChatModelsQuickPickItems({
           recommendedModelId: "gpt-5.5",
@@ -465,24 +441,48 @@ export function registerConfiguratorCommands(
 
         const proxyPort = proxy.getStatus().port;
 
-        // Build updated config by merging with existing config
+        const source = readClientFile(codexConfigPath);
+        const fileExists = source !== undefined;
+        let existingConfig: Record<string, unknown> = {};
+        let parseError = false;
+        if (fileExists) {
+          try {
+            existingConfig = parse(source);
+          } catch {
+            parseError = true;
+          }
+        }
+        const provider = asRecord(
+          asRecord(existingConfig.model_providers)["agent-maestro"],
+        );
+        const plan = await confirmClientSettings(proxy, context.secrets, {
+          client: "Codex",
+          file: codexConfigPath,
+          exists: fileExists,
+          existingKey: provider.experimental_bearer_token,
+          detail: parseError
+            ? "The existing TOML could not be parsed. Continuing will replace the entire file with a fresh configuration."
+            : undefined,
+        });
+        if (!plan) {
+          return;
+        }
         const updatedConfig = buildCodexConfig({
           existingConfig,
           modelId: selectedModel.modelId,
           proxyPort,
+          credential: plan.credential,
         });
-
-        // Ensure .codex directory exists
-        const codexDir = path.dirname(codexConfigPath);
-
-        try {
-          fs.mkdirSync(codexDir, { recursive: true });
-        } catch (error) {
-          // Directory might already exist, ignore error
+        if (readClientFile(codexConfigPath) !== source) {
+          throw new Error("Codex configuration changed. Run Configure again.");
         }
-
-        // Write config file using smol-toml stringify
-        fs.writeFileSync(codexConfigPath, stringify(updatedConfig));
+        writeClientFile(
+          codexConfigPath,
+          stringify(updatedConfig),
+          plan.credential.kind === "write" ||
+            !!provider.experimental_bearer_token,
+        );
+        await plan.saved();
 
         vscode.window.showInformationMessage(
           `Codex configuration ${fileExists ? "updated" : "created"} successfully! The configuration points to Agent Maestro proxy server for OpenAI-compatible API.`,
@@ -510,43 +510,6 @@ export function registerConfiguratorCommands(
       createCommandHandler(async () => {
         const grokConfigPath = getGrokBuildConfigPath();
 
-        let existingConfig: GrokBuildConfig = {};
-        let fileExists = false;
-
-        try {
-          fs.accessSync(grokConfigPath);
-          fileExists = true;
-
-          try {
-            existingConfig = parse(
-              fs.readFileSync(grokConfigPath, "utf-8"),
-            ) as GrokBuildConfig;
-          } catch (error) {
-            logger.warn(
-              `Failed to parse existing Grok Build config: ${error instanceof Error ? error.message : String(error)}`,
-            );
-            vscode.window.showErrorMessage(
-              `Grok Build config at ${grokConfigPath} could not be parsed. Fix the file before configuring Agent Maestro so existing settings are preserved.`,
-            );
-            return;
-          }
-
-          const shouldOverride = await vscode.window.showQuickPick(
-            ["Yes", "No"],
-            {
-              title: "Grok Build Configuration Found",
-              placeHolder:
-                "Config file already exists. Do you want to update it?",
-            },
-          );
-
-          if (shouldOverride !== "Yes") {
-            return;
-          }
-        } catch (error) {
-          // File doesn't exist, continue with creation
-        }
-
         const modelOptions = await getChatModelsQuickPickItems({
           priorityFamily: "grok",
         });
@@ -568,44 +531,51 @@ export function registerConfiguratorCommands(
         }
 
         const proxyPort = proxy.getStatus().port;
-        const { llm, admin } = proxy.getApiKeys();
-        if (admin.status === "locked" || llm.status === "locked") {
-          vscode.window.showErrorMessage(
-            "Could not verify the stored API keys. Check VS Code secret storage before configuring Grok Build.",
-          );
+        const source = readClientFile(grokConfigPath);
+        const fileExists = source !== undefined;
+        let existingConfig: GrokBuildConfig = {};
+        if (fileExists) {
+          try {
+            existingConfig = parse(source) as GrokBuildConfig;
+          } catch {
+            throw new Error(
+              `Fix the TOML in ${grokConfigPath} before configuring Grok Build.`,
+            );
+          }
+        }
+        const plan = await confirmClientSettings(proxy, context.secrets, {
+          client: "Grok Build",
+          file: grokConfigPath,
+          exists: fileExists,
+          existingKey: existingConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key,
+        });
+        if (!plan) {
           return;
         }
+        const { credential } = plan;
         const updatedConfig = buildGrokBuildConfig({
           existingConfig,
           modelId: selectedModel.modelId,
           baseUrl: `http://${LOOPBACK_HOST}:${proxyPort}/api/openai/v1`,
-          configuredApiKey: llm.status === "set" ? llm.value : null,
+          configuredApiKey:
+            credential.kind === "write"
+              ? credential.value
+              : credential.kind === "clear"
+                ? GROK_BUILD_PLACEHOLDER_API_KEY
+                : undefined,
         });
-
-        const writtenApiKey =
-          updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key;
-        if (admin.status === "set" && writtenApiKey === admin.value) {
-          vscode.window.showErrorMessage(
-            "Grok Build cannot store the Admin API Key. Set a separate LLM API Key and try again.",
+        if (readClientFile(grokConfigPath) !== source) {
+          throw new Error(
+            "Grok Build configuration changed. Run Configure again.",
           );
-          return;
         }
-        const grokDir = path.dirname(grokConfigPath);
-
-        try {
-          fs.mkdirSync(grokDir, { recursive: true });
-        } catch (error) {
-          // Directory might already exist, ignore error
-        }
-
-        const restrictsConfigFile =
-          typeof writtenApiKey === "string" &&
-          writtenApiKey !== GROK_BUILD_PLACEHOLDER_API_KEY;
-        writeGrokBuildConfig(
+        writeClientFile(
           grokConfigPath,
           stringify(updatedConfig),
-          restrictsConfigFile,
+          updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key !==
+            GROK_BUILD_PLACEHOLDER_API_KEY,
         );
+        await plan.saved();
 
         vscode.window.showInformationMessage(
           `Grok Build configuration ${fileExists ? "updated" : "created"} successfully! Start a new Grok Build session to use the Agent Maestro model.`,
@@ -637,17 +607,18 @@ export function registerConfiguratorCommands(
         const settingsType = await vscode.window.showQuickPick(
           [
             {
-              label: "Project Settings",
-              description:
-                "Team-shared project settings in source control (.gemini/.env)",
-            },
-            {
               label: "User Settings",
               description:
                 "Personal global settings for all projects (~/.gemini/.env)",
               detail: projectEnvExists
                 ? "$(warning) Note: A .env file exists at workspace root. Gemini CLI will prioritize it over user settings."
                 : undefined,
+            },
+            {
+              label: "Project Settings",
+              description: "Shared settings in .gemini/.env",
+              detail:
+                "No LLM key is saved here. Supply GEMINI_API_KEY privately if required.",
             },
           ],
           {
@@ -660,44 +631,15 @@ export function registerConfiguratorCommands(
           return;
         }
 
-        let envFilePath: string;
-
-        if (settingsType.label === "User Settings") {
-          // Use user's home directory
-          envFilePath = path.join(os.homedir(), ".gemini", ".env");
-        } else {
-          // Use project directory
-          if (!workspaceRootUri) {
-            vscode.window.showErrorMessage(
-              "No workspace folder found. Please open a workspace to configure project Gemini CLI settings.",
-            );
-            return;
-          }
-
-          envFilePath = path.join(workspaceRootUri.fsPath, ".gemini", ".env");
-        }
-
-        // Check if .env file exists and confirm override
-        let fileExists = false;
-        try {
-          fs.accessSync(envFilePath);
-          fileExists = true;
-
-          const shouldOverride = await vscode.window.showQuickPick(
-            ["Yes", "No"],
-            {
-              title: "Gemini CLI Settings Found",
-              placeHolder:
-                ".env file already exists. Do you want to update it?",
-            },
+        const project = settingsType.label === "Project Settings";
+        const root = project ? workspaceRootUri?.fsPath : os.homedir();
+        if (!root) {
+          vscode.window.showErrorMessage(
+            "Open a workspace to configure project Gemini CLI settings.",
           );
-
-          if (shouldOverride !== "Yes") {
-            return;
-          }
-        } catch (error) {
-          // File doesn't exist, continue with creation
+          return;
         }
+        const envFilePath = path.join(root, ".gemini", ".env");
 
         const modelOptions = await getChatModelsQuickPickItems({
           recommendedModelId: "gemini-3.5-flash",
@@ -722,56 +664,65 @@ export function registerConfiguratorCommands(
 
         const proxyPort = proxy.getStatus().port;
 
-        // Update .env file with the three required variables
-        await updateEnvFile(
-          envFilePath,
-          {
-            GOOGLE_GEMINI_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/gemini`,
-            GEMINI_API_KEY: '"Powered by Agent Maestro"',
-            GEMINI_MODEL: selectedModel.modelId,
-            GEMINI_TELEMETRY_ENABLED: "false",
-          },
-          ["GEMINI_API_KEY"], // Preserve existing GEMINI_API_KEY if it exists
-        );
-
-        // Create or update settings.json to skip auth selection on first launch
-        const geminiDir = path.dirname(envFilePath);
-        const settingsJsonPath = path.join(geminiDir, "settings.json");
-
-        let settingsContent = {
+        const settingsJsonPath = path.join(root, ".gemini", "settings.json");
+        const existingSettings = readSettings(settingsJsonPath);
+        const source = readClientFile(envFilePath);
+        const fileExists = source !== undefined || !!existingSettings;
+        const existingKey = parseDotEnv(source ?? "").GEMINI_API_KEY;
+        const plan = await confirmClientSettings(proxy, context.secrets, {
+          client: "Gemini CLI",
+          file: envFilePath,
+          exists: fileExists,
+          existingKey,
+          project,
+          detail: fileExists
+            ? `This also updates ${settingsJsonPath}.`
+            : undefined,
+        });
+        if (!plan) {
+          return;
+        }
+        const { credential } = plan;
+        const security = asRecord(existingSettings?.security);
+        const settingsContent = {
+          ...existingSettings,
           security: {
+            ...security,
             auth: {
+              ...asRecord(security.auth),
               selectedType: "gemini-api-key",
             },
           },
         };
-
-        try {
-          const existingSettingsContent = fs.readFileSync(
-            settingsJsonPath,
-            "utf8",
-          );
-          const existingSettings = JSON.parse(existingSettingsContent);
-
-          // Preserve existing settings and update selectedType
-          settingsContent = {
-            ...existingSettings,
-            security: {
-              ...existingSettings?.security,
-              auth: {
-                ...existingSettings?.security?.auth,
-                selectedType: "gemini-api-key",
-              },
-            },
-          };
-        } catch (error) {
-          // File doesn't exist, use default settings
+        if (
+          readClientFile(envFilePath) !== source ||
+          !isDeepStrictEqual(readSettings(settingsJsonPath), existingSettings)
+        ) {
+          throw new Error("Gemini configuration changed. Run Configure again.");
         }
-
+        await updateEnvFile(
+          envFilePath,
+          {
+            GOOGLE_GEMINI_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/gemini`,
+            ...(credential.kind === "external"
+              ? {}
+              : {
+                  GEMINI_API_KEY:
+                    credential.kind === "write"
+                      ? quoteEnvKey(credential.value)
+                      : '"Powered by Agent Maestro"',
+                }),
+            GEMINI_MODEL: selectedModel.modelId,
+            GEMINI_TELEMETRY_ENABLED: "false",
+          },
+          credential.kind === "preserve" ? ["GEMINI_API_KEY"] : [],
+          !project,
+        );
         fs.writeFileSync(
           settingsJsonPath,
           JSON.stringify(settingsContent, null, 2),
         );
+        await plan.saved();
 
         vscode.window.showInformationMessage(
           `Gemini CLI settings ${fileExists ? "updated" : "created"} successfully! The settings point to Agent Maestro proxy server for Gemini-compatible API.`,

@@ -1,5 +1,33 @@
-import { promises as fs } from "fs";
-import { dirname } from "path";
+import { readClientFile, writeClientFile } from "./clientConfigFile";
+
+export function parseDotEnv(content: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of content.split(/\r?\n/)) {
+    const m = line.match(
+      /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/,
+    );
+    if (m) {
+      out[m[1]] = m[2].trim().replace(/^(['"`])(.*)\1$/, "$2");
+    }
+  }
+  return out;
+}
+
+// dotenv treats # as a comment and expands backslash escapes in double quotes.
+export function quoteEnvKey(value: string): string {
+  if (/^[A-Za-z0-9_./+=-]+$/.test(value)) {
+    return value;
+  }
+  if (!value.includes("'")) {
+    return `'${value}'`;
+  }
+  if (!/["`$]|\\[nr]|\\$/.test(value)) {
+    return `"${value}"`;
+  }
+  throw new Error(
+    "This key cannot be represented safely in a Gemini .env file. Generate a new LLM API key.",
+  );
+}
 
 /**
  * Updates or creates a .env file with the specified key-value pairs.
@@ -7,6 +35,7 @@ import { dirname } from "path";
  * @param path - The path to the .env file
  * @param updates - Record of key-value pairs to update or add
  * @param preserveKeys - Keys that should NOT be overwritten if they already exist in the file (their existing values will be preserved)
+ * @param privateFile - Restrict the file to its owner when it contains a user credential.
  * @returns Promise that resolves when the file has been written
  * @throws Error if file cannot be read or written (except ENOENT which creates a new file)
  *
@@ -20,26 +49,16 @@ export async function updateEnvFile(
   path: string,
   updates: Record<string, string>,
   preserveKeys?: string[],
+  privateFile = false,
 ): Promise<void> {
-  let lines: string[] = [];
-
-  // Read file if it exists
-  try {
-    const content = await fs.readFile(path, "utf8");
-    lines = content.split(/\r?\n/);
-  } catch (err: any) {
-    if (err.code !== "ENOENT") {
-      throw err;
-    }
-    // If file doesn't exist, start fresh
-  }
-
+  const content = readClientFile(path);
+  const lines = content?.split(/\r?\n/) ?? [];
   const keys = Object.keys(updates);
   const updated = new Set<string>();
 
   // Modify existing key lines
   const newLines = lines.map((line) => {
-    const match = line.match(/^([^#=\s]+)\s*=/);
+    const match = line.match(/^\s*(?:export\s+)?([^#=\s]+)\s*=/);
     if (!match) {
       return line;
     } // keep comments/blank lines
@@ -66,9 +85,5 @@ export async function updateEnvFile(
     }
   }
 
-  // Ensure parent directory exists before writing
-  const dir = dirname(path);
-  await fs.mkdir(dir, { recursive: true });
-
-  await fs.writeFile(path, newLines.join("\n"), "utf8");
+  writeClientFile(path, newLines.join("\n"), privateFile);
 }

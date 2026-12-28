@@ -3,7 +3,11 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 
-import { updateEnvFile } from "../../utils/updateEnvFile";
+import {
+  parseDotEnv,
+  quoteEnvKey,
+  updateEnvFile,
+} from "../../utils/updateEnvFile";
 
 suite("UpdateEnvFile Test Suite", () => {
   const testDir = path.join(os.tmpdir(), "updateEnvFile-tests");
@@ -48,6 +52,37 @@ suite("UpdateEnvFile Test Suite", () => {
       const content = fs.readFileSync(nestedPath, "utf8");
       assert.ok(content.includes("KEY=value"));
     });
+  });
+
+  test("replaces exported user keys, preserves comments, and restricts file permissions", async () => {
+    fs.writeFileSync(
+      testEnvFile,
+      "# kept\n export GEMINI_API_KEY = old\nOTHER=value\n",
+      { mode: 0o644 },
+    );
+    for (const key of [
+      "example-key",
+      "key#has=equals",
+      "key'with#quote",
+      "a\\nb",
+    ]) {
+      await updateEnvFile(
+        testEnvFile,
+        { GEMINI_API_KEY: quoteEnvKey(key) },
+        [],
+        true,
+      );
+      const content = fs.readFileSync(testEnvFile, "utf8");
+      assert.deepStrictEqual(parseDotEnv(content), {
+        GEMINI_API_KEY: key,
+        OTHER: "value",
+      });
+      assert.ok(content.startsWith("# kept"));
+      assert.strictEqual(content.match(/GEMINI_API_KEY/g)?.length, 1);
+      if (process.platform !== "win32") {
+        assert.strictEqual(fs.statSync(testEnvFile).mode & 0o777, 0o600);
+      }
+    }
   });
 
   suite("Updating existing .env files", () => {

@@ -71,6 +71,13 @@ suite("Claude Desktop Configuration Test Suite", () => {
     assert.strictEqual(metadata.entries, entries);
   });
 
+  test("sets the static gateway key on authenticated setup", () => {
+    assert.strictEqual(
+      createClaudeDesktopGatewayConfig(45678, "example").inferenceGatewayApiKey,
+      "example",
+    );
+  });
+
   test("creates the expected gateway settings", () => {
     assert.deepStrictEqual(createClaudeDesktopGatewayConfig(45678), {
       inferenceGatewayBaseUrl: "http://127.0.0.1:45678/api/anthropic",
