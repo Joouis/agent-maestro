@@ -73,6 +73,7 @@ export function useSessionPins(
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<Set<string>>(new Set());
+  const prunedIdsRef = useRef<Set<string>>(new Set());
   const epoch = useRef(0);
   const primary = useRef(node);
   const machines = JSON.stringify(
@@ -83,6 +84,7 @@ export function useSessionPins(
     if (!active || node) primary.current = node;
     if (active && !replaced) return;
     epoch.current++;
+    prunedIdsRef.current.clear();
     setPins(undefined);
     setExtra([]);
     setRecent([]);
@@ -182,7 +184,14 @@ export function useSessionPins(
   });
   useEffect(() => {
     if (!active) return;
-    setRecent((prev) => visits(prev, visible, selected, retired));
+    setRecent((prev) =>
+      visits(
+        prev,
+        visible,
+        selected,
+        (id) => retired(id) || prunedIdsRef.current.has(id),
+      ),
+    );
   }, [visible, selected, node, active, retired]);
   const change = async (
     pin: SessionPin,
@@ -194,7 +203,11 @@ export function useSessionPins(
     setSaving(true);
     setError("");
     try {
-      await setPin(pin, pinned, endpointId);
+      const updated = await setPin(pin, pinned, endpointId);
+      if (stamp === epoch.current && Array.isArray(updated)) {
+        setPins(updated);
+        setReadingError("");
+      }
     } catch (err) {
       if (stamp === epoch.current)
         setError(
@@ -223,6 +236,24 @@ export function useSessionPins(
       if (ref) void change(ref, !byId.has(s.id), getSessionEndpointId(s));
     },
     unpin: (pin: SessionPin) => void change(pin, false),
+    clearPrunedSessionId: (sessionId: string) => {
+      prunedIdsRef.current.delete(sessionId);
+    },
+    pruneDeletedPins: (sessionIds: readonly string[]) => {
+      if (!sessionIds.length) return;
+      const targets = new Set(sessionIds);
+      for (const id of targets) prunedIdsRef.current.add(id);
+      setPins((prev) => {
+        if (!prev?.length) return prev;
+        const next = prev.filter((p) => {
+          const target = pinTarget(p, endpoints);
+          return !target || !targets.has(target);
+        });
+        return next.length === prev.length ? prev : next;
+      });
+      setExtra((prev) => prev.filter((s) => !targets.has(s.id)));
+      setRecent((prev) => prev.filter((s) => !targets.has(s.id)));
+    },
   };
 }
 export type SessionPins = ReturnType<typeof useSessionPins>;

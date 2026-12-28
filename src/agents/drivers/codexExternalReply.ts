@@ -419,6 +419,206 @@ export async function probeRolloutCompletion(
   }
 }
 
+export type CodexWriterProbeResult =
+  | { status: "locked"; writer?: string }
+  | { status: "unlocked" }
+  | { status: "unknown" };
+
+export interface CodexWriterProbeDeps {
+  platform?: NodeJS.Platform;
+  getuid?: () => number | undefined;
+  /** PID of an idle Podium-managed child currently owned by this driver (excluded during pre-teardown check). */
+  ignorePid?: number;
+  execute?: (
+    file: string,
+    args: readonly string[],
+    options: { timeout: number; maxBuffer: number },
+  ) => Promise<{ stdout: string; stderr: string }>;
+}
+
+/**
+ * Fail-closed external writer probe for destructive Codex session deletion on macOS.
+ * Only confirmed absence of the lock file/directory (`ENOENT`) or confirmed absence of
+ * any open `codex` writer (`lsof` exit 1 with empty stdout/stderr, or empty stdout) returns
+ * `"unlocked"`. All other filesystem, `lsof`, or `ps` errors and unrecognized `lsof` output
+ * return `"unknown"`.
+ */
+export async function probeCodexWriterForDelete(
+  home: string,
+  id: string,
+  deps?: CodexWriterProbeDeps,
+): Promise<CodexWriterProbeResult> {
+  const platform = deps?.platform ?? process.platform;
+  if (platform !== "darwin") {
+    return { status: "unlocked" };
+  }
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) {
+    return { status: "unlocked" };
+  }
+  const execFn = deps?.execute ?? execute;
+  const uid = deps?.getuid ? deps.getuid() : process.getuid?.();
+  const ignorePidStr =
+    deps?.ignorePid !== undefined ? String(deps.ignorePid) : undefined;
+
+  let root: string;
+  try {
+    root = await realpath(home);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { status: "unlocked" }
+      : { status: "unknown" };
+  }
+
+  const dir = path.join(root, "thread-writer-locks");
+  try {
+    await assertSafeDescendantDir(root, dir, platform);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { status: "unlocked" }
+      : { status: "unknown" };
+  }
+
+  const lock = path.join(dir, id + ".lock");
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(lock);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { status: "unlocked" }
+      : { status: "unknown" };
+  }
+  if (!st.isFile() || (uid !== undefined && st.uid !== uid)) {
+    return { status: "unknown" };
+  }
+
+  let lsofStdout = "";
+  try {
+    const res = await execFn("/usr/sbin/lsof", ["-nP", "-Fpcfa", lock], limits);
+    lsofStdout = res.stdout;
+  } catch (error) {
+    const err = error as {
+      code?: unknown;
+      stdout?: unknown;
+      stderr?: unknown;
+      killed?: boolean;
+      signal?: unknown;
+    };
+    const stdoutStr = typeof err.stdout === "string" ? err.stdout.trim() : "";
+    const stderrStr = typeof err.stderr === "string" ? err.stderr.trim() : "";
+    // On macOS, `lsof <file>` exits 1 with empty stdout/stderr when no process holds the file open.
+    if (
+      err.code === 1 &&
+      !err.killed &&
+      !err.signal &&
+      !stdoutStr &&
+      !stderrStr
+    ) {
+      return { status: "unlocked" };
+    }
+    return { status: "unknown" };
+  }
+
+  if (!lsofStdout.trim()) {
+    return { status: "unlocked" };
+  }
+
+  // Strictly parse `-Fpcfa` field records (`p<pid>`, `c<cmd>`, `f<fd>`, `a<access>`).
+  // Track access mode per descriptor so a PID with both `f7/aw` and `f8/ar` cannot
+  // have its write descriptor masked by a later read descriptor. Any unrecognized
+  // line or descriptor without a valid access mode fails closed as `"unknown"`.
+  const holders: Array<{
+    pid: string;
+    command?: string;
+    descriptors: Array<{ fd: string; access?: string }>;
+  }> = [];
+  let current:
+    | {
+        pid: string;
+        command?: string;
+        descriptors: Array<{ fd: string; access?: string }>;
+      }
+    | undefined;
+  let currentFd: { fd: string; access?: string } | undefined;
+  for (const rawLine of lsofStdout.split(/\r?\n/)) {
+    if (!rawLine) {
+      continue;
+    }
+    const tag = rawLine[0];
+    const value = rawLine.slice(1);
+    if (tag === "p" && /^[0-9]+$/.test(value)) {
+      current = { pid: value, descriptors: [] };
+      currentFd = undefined;
+      holders.push(current);
+    } else if (tag === "c" && current) {
+      current.command = value;
+    } else if (tag === "f" && current) {
+      currentFd = { fd: value };
+      current.descriptors.push(currentFd);
+    } else if (tag === "a" && current && currentFd) {
+      currentFd.access = value;
+    } else {
+      return { status: "unknown" };
+    }
+  }
+  if (holders.length === 0) {
+    return { status: "unknown" };
+  }
+
+  const externalHolders = holders.filter((h) => h.pid !== ignorePidStr);
+  if (externalHolders.length === 0) {
+    return { status: "unlocked" };
+  }
+  // Every external holder must have at least one descriptor and every descriptor
+  // must declare a recognized access mode (`w`/`u` = writer, `r`/` ` = read-only).
+  const writeHolders: Array<{ pid: string; command?: string }> = [];
+  for (const holder of externalHolders) {
+    if (holder.descriptors.length === 0) {
+      return { status: "unknown" };
+    }
+    let hasWriteDescriptor = false;
+    for (const desc of holder.descriptors) {
+      if (!desc.access) {
+        return { status: "unknown" };
+      }
+      if (desc.access === "w" || desc.access === "u") {
+        hasWriteDescriptor = true;
+      } else if (desc.access !== "r" && desc.access !== " ") {
+        return { status: "unknown" };
+      }
+    }
+    if (hasWriteDescriptor) {
+      writeHolders.push(holder);
+    }
+  }
+  if (writeHolders.length === 0) {
+    return { status: "unlocked" };
+  }
+  if (writeHolders.length !== 1 || writeHolders[0].command !== "codex") {
+    return { status: "unknown" };
+  }
+
+  const pid = writeHolders[0].pid;
+  try {
+    const ps = await execFn(
+      "/bin/ps",
+      ["-p", pid, "-o", "ppid=,comm="],
+      limits,
+    );
+    const [, parentPid, exe] = ps.stdout.trim().match(/^(\d+)\s+(.+)$/) ?? [];
+    if (!exe || path.basename(exe) !== "codex") {
+      return { status: "unknown" };
+    }
+    // For npm/wrapper-launched Codex on macOS, Podium's spawned child (`ignorePid`)
+    // is the launcher whose direct child is the native `codex` binary holding `.lock`.
+    if (ignorePidStr !== undefined && parentPid === ignorePidStr) {
+      return { status: "unlocked" };
+    }
+    return { status: "locked" };
+  } catch {
+    return { status: "unknown" };
+  }
+}
+
 /** Only inspect the selected thread's native writer file. A stale file is not a live owner. */
 export async function codexWriter(
   home: string,

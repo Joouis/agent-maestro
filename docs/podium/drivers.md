@@ -13,7 +13,7 @@ An idle conversation can still have a live writer. Reading its history requires 
 | [GitHub Copilot](#github-copilot)   | Send, approve and cancel through CLI ACP   | An authorized CLI or Desktop connector can accept an idle reply in the original session.                                    | [Has this client reported idle and kept a poll open?](#copilot-external-replies) |
 | [Antigravity CLI](#antigravity-cli) | Send, approve and cancel through ACP       | Watch the external session. Wait for release to resume, or fork eligible history.                                           | [Is there an active owner and a usable working directory?](#antigravity-cli)     |
 
-All four support discovery, live history, New Chat and Fork when the required native storage, client and workspace are available. Codex, Claude Code and Copilot CLI support rename. Available models, effort levels and permission modes depend on the runtime. [Environment Doctor](../../web/src/components/DoctorModal.tsx) reports host capabilities. A selected session can expose fewer actions.
+All four support discovery, live history, New Chat, Fork and native Delete when the required native storage, client and workspace are available (Claude Code and Copilot CLI also allow local deletion when their CLI is absent; Antigravity CLI requires the default home directory). Codex, Claude Code and Copilot CLI support rename. Available models, effort levels and permission modes depend on the runtime. [Environment Doctor](../../web/src/components/DoctorModal.tsx) reports host capabilities. A selected session can expose fewer actions.
 
 ## Recorded interactions
 

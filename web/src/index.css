@@ -139,6 +139,17 @@
   }
 }
 
+@keyframes podium-popover-in-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @keyframes podium-popover-in {
   from {
     opacity: 0;
@@ -153,6 +164,11 @@
 .podium-popover-enter {
   animation: podium-popover-in 110ms cubic-bezier(0.16, 1, 0.3, 1);
   transform-origin: bottom;
+}
+
+.podium-popover-enter-down {
+  animation: podium-popover-in-down 110ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: top;
 }
 
 @keyframes podium-question-step-in {
@@ -172,6 +188,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .podium-popover-enter,
+  .podium-popover-enter-down,
   .podium-question-step-enter {
     animation: none;
   }
@@ -179,7 +196,11 @@
 
 @layer components {
   .podium-session-action {
-    @apply inline-flex size-11 shrink-0 items-center justify-center gap-1.5 rounded-lg text-podium-detail font-medium text-slate-600 transition-colors enabled:hover:bg-slate-100 enabled:hover:text-slate-900 disabled:opacity-50 md:w-auto md:px-2.5 md:pointer-fine:h-8 dark:text-slate-300 dark:enabled:hover:bg-slate-800 dark:enabled:hover:text-slate-100;
+    @apply inline-flex size-11 shrink-0 items-center justify-center gap-1.5 rounded-lg text-podium-detail font-medium text-slate-600 transition-colors enabled:hover:bg-slate-100 enabled:hover:text-slate-900 aria-expanded:bg-slate-100 disabled:opacity-50 md:w-auto md:px-2.5 md:pointer-fine:h-8 dark:text-slate-300 dark:enabled:hover:bg-slate-800 dark:enabled:hover:text-slate-100 dark:aria-expanded:bg-slate-800;
+  }
+
+  .podium-session-icon-action {
+    @apply grid size-11 shrink-0 place-items-center rounded-xl text-slate-600 transition-colors enabled:hover:bg-slate-100 enabled:hover:text-slate-900 aria-expanded:bg-slate-100 disabled:opacity-50 md:pointer-fine:size-8 md:pointer-fine:rounded-lg dark:text-slate-300 dark:enabled:hover:bg-slate-800 dark:enabled:hover:text-slate-100 dark:aria-expanded:bg-slate-800;
   }
 
   .podium-activity-label,

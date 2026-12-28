@@ -93,6 +93,9 @@ function capabilityPills(agent: AgentInfo): string[] {
   if (agent.capabilities.renameSession) {
     pills.push("Rename");
   }
+  if (agent.capabilities.deleteSession) {
+    pills.push("Delete");
+  }
   if (agent.capabilities.configureSession) {
     pills.push("Model / Mode");
   }

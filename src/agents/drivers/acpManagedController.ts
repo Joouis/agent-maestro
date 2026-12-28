@@ -401,19 +401,34 @@ export class AcpManagedSessionController {
 
   /**
    * Gracefully closes an idle managed ACP runtime for `nativeId` (e.g. when a
-   * CLI-flag-backed setting such as `--dangerously-skip-permissions` changes
-   * and requires a fresh child process on the next turn).
+   * CLI-flag-backed setting changes or before deleting a session).
    * Returns `false` if no live runtime is open.
    */
-  async releaseIdleRuntime(nativeId: string): Promise<boolean> {
+  async releaseIdleRuntime(
+    nativeId: string,
+    actionLabel = "changing configuration",
+    options?: { silent?: boolean; timeoutMs?: number },
+  ): Promise<boolean> {
     if (this.creatingSessionIds.has(nativeId)) {
       throw new AgentControlError(
         "turn_in_progress",
-        "Session is still initializing; wait a moment before changing configuration",
+        `Session is still initializing; wait a moment before ${actionLabel}`,
+      );
+    }
+    if (this.inFlightSpawns.has(nativeId)) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        `Session is currently starting; wait a moment before ${actionLabel}`,
+      );
+    }
+    if (this.closingRuntimes.has(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        `Previous session process is still closing; wait a moment before ${actionLabel}`,
       );
     }
     const rt = this.runtimes.get(nativeId);
-    if (!rt || rt.client.isClosed) {
+    if (!rt) {
       return false;
     }
     if (
@@ -422,15 +437,93 @@ export class AcpManagedSessionController {
     ) {
       throw new AgentControlError(
         "turn_in_progress",
-        "Cannot change configuration while a turn is running; wait for completion first",
+        `Cannot perform ${actionLabel} while a turn is running; wait for completion first`,
       );
     }
-    this.teardownRuntime(rt, false, false);
-    const closing = this.closingRuntimes.get(nativeId);
-    if (closing) {
-      await closing;
+
+    const silent = Boolean(options?.silent);
+    const timeoutMs = options?.timeoutMs ?? 5_000;
+    this.clearIdleTimer(rt);
+    if (rt.pollDebounceTimer) {
+      clearTimeout(rt.pollDebounceTimer);
+      rt.pollDebounceTimer = undefined;
     }
-    return true;
+    if (this.runtimes.get(nativeId) === rt) {
+      this.runtimes.delete(nativeId);
+    }
+    this.resolvePendingForRuntime(rt, "expired");
+
+    const pid = rt.client.pid;
+    if (pid !== undefined) {
+      this.closingPids.add(pid);
+    }
+
+    let resolveGuard!: () => void;
+    const guardPromise = new Promise<void>((resolve) => {
+      resolveGuard = resolve;
+    });
+    this.closingRuntimes.set(nativeId, guardPromise);
+
+    const finalizeGuard = () => {
+      if (pid !== undefined) {
+        this.closingPids.delete(pid);
+      }
+      if (this.closingRuntimes.get(nativeId) === guardPromise) {
+        this.closingRuntimes.delete(nativeId);
+      }
+      resolveGuard();
+    };
+
+    try {
+      if (!rt.client.isClosed) {
+        await rt.client.closeSession(nativeId);
+      }
+      const exited = await rt.client.closeAndWait(timeoutMs);
+      if (!exited) {
+        // Retain closingRuntimes and closingPids until the OS process actually
+        // exits so a subsequent Delete retry cannot bypass the guard while the
+        // child is still alive.
+        void rt.client
+          .waitForExit()
+          .catch(() => undefined)
+          .finally(() => {
+            finalizeGuard();
+            if (this.opts.onRuntimeClosed) {
+              void Promise.resolve(
+                this.opts.onRuntimeClosed(
+                  nativeId,
+                  pid,
+                  undefined,
+                  silent ? { silent: true } : undefined,
+                ),
+              ).catch(() => undefined);
+            }
+          });
+        throw new AgentControlError(
+          "session_busy",
+          `${this.opts.displayName} child process did not exit cleanly within ${timeoutMs}ms`,
+          { runtimeReleased: true },
+        );
+      }
+      finalizeGuard();
+      if (this.opts.onRuntimeClosed) {
+        await Promise.resolve(
+          this.opts.onRuntimeClosed(
+            nativeId,
+            pid,
+            undefined,
+            silent ? { silent: true } : undefined,
+          ),
+        );
+      }
+      return true;
+    } catch (err) {
+      if (err instanceof AgentControlError) {
+        throw err;
+      }
+      finalizeGuard();
+      throw err;
+    }
   }
 
   hasRuntime(nativeId: string): boolean {
@@ -814,10 +907,28 @@ export class AcpManagedSessionController {
     }
 
     // Wait for any in-flight graceful teardown of this session so we never
-    // spawn a second child while the previous child is still releasing locks.
+    // spawn a second child while the previous child is still releasing locks,
+    // bounded so a lingering hung child returns 409 instead of stalling forever.
     const closing = this.closingRuntimes.get(nativeId);
     if (closing) {
-      await closing;
+      let timer: NodeJS.Timeout | undefined;
+      const settled = await Promise.race([
+        closing.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), 5_000);
+          timer.unref();
+        }),
+      ]).finally(() => {
+        if (timer) {
+          clearTimeout(timer);
+        }
+      });
+      if (!settled) {
+        throw new AgentControlError(
+          "session_busy",
+          `Previous ${this.opts.displayName} session process is still closing; retry shortly`,
+        );
+      }
       if (this.disposed) {
         throw new AgentControlError(
           "runtime_unavailable",

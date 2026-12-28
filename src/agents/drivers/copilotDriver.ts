@@ -69,12 +69,14 @@ import {
   FORK_SOURCE_MAX_BYTES,
   O_NOFOLLOW_FLAG,
   assertSafeDescendantDir,
+  checkExactCaseEntry,
   deriveForkTitle,
   isCrossOsStorageHome,
   isPidAlive,
   isSafeNativeId,
   openSafeRegularFile,
   parseSerializedCwdIdentity,
+  probePidLiveness,
   readSafeBoundedTextFile,
   reverifyDirIdentity,
   unlinkOwnedStagingFile,
@@ -91,6 +93,7 @@ const READ_ONLY_COPILOT_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: false,
   createSession: false,
+  deleteSession: false,
 };
 
 const DISCOVERED_COPILOT_CAPABILITIES: AgentCapabilities = {
@@ -104,6 +107,7 @@ const DISCOVERED_COPILOT_CAPABILITIES: AgentCapabilities = {
   renameSession: true,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
 };
 
 const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
@@ -117,6 +121,7 @@ const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
   renameSession: true,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
 };
 
 const COPILOT_DANGEROUS_PERMISSION_VALUES = new Set(["on"]);
@@ -168,8 +173,18 @@ const CONFIG_CATALOG_FAILURE_BACKOFF_MS = 30_000;
 const MAX_TITLE_LENGTH = MAX_SESSION_TITLE_LENGTH;
 const WORKSPACE_YAML_CONFLICT_RETRIES = 3;
 const INUSE_LOCK_PATTERN = /^inuse\.(\d+)\.lock$/;
+const INUSE_LOCK_OR_HOLD_PATTERN = /^inuse\.(\d+)\.(?:lock|hold)$/i;
 const COPILOT_LOCK_FILE_PATTERN =
   /^(?:inuse\.\d+\.(?:lock|hold)|\.workspace-fork\.lock)$/i;
+const COPILOT_SQLITE_SESSION_ID_TABLES = [
+  "turns",
+  "checkpoints",
+  "session_files",
+  "session_refs",
+  "forge_trajectory_events",
+  "assistant_usage_events",
+  "search_index",
+] as const;
 const COPILOT_AUX_SUBDIRS = ["checkpoints", "files", "research"] as const;
 const COPILOT_FORK_AUX_MAX_BYTES = 32 * 1024 * 1024;
 const COPILOT_FORK_AUX_MAX_DEPTH = 8;
@@ -1132,6 +1147,8 @@ export class CopilotDriver implements AgentDriver {
     force?: boolean,
   ) => Promise<string | undefined>;
   private readonly isPidAliveFn: (pid: number) => boolean;
+  private readonly customIsPidAliveProvided: boolean;
+  private readonly deleteGeneration = new Map<string, number>();
   private readonly createTransportFn?: (
     nativeId: string,
     cwd: string,
@@ -1218,6 +1235,7 @@ export class CopilotDriver implements AgentDriver {
             probeCliVersion(this.copilotCommand, { platform: this.platform }));
     this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.isPidAliveFn = options.isPidAlive ?? isPidAlive;
+    this.customIsPidAliveProvided = Boolean(options.isPidAlive);
     this.createTransportFn = options.createTransport;
 
     this.managed = new AcpManagedSessionController({
@@ -1690,8 +1708,15 @@ export class CopilotDriver implements AgentDriver {
       storageReadable,
       sessionCount,
       capabilities: canControl
-        ? { ...DISCOVERED_COPILOT_CAPABILITIES, forkSession: true }
-        : { ...READ_ONLY_COPILOT_CAPABILITIES },
+        ? {
+            ...DISCOVERED_COPILOT_CAPABILITIES,
+            forkSession: true,
+            deleteSession: true,
+          }
+        : {
+            ...READ_ONLY_COPILOT_CAPABILITIES,
+            deleteSession: !crossOs,
+          },
       warnings,
     };
   }
@@ -2126,6 +2151,10 @@ export class CopilotDriver implements AgentDriver {
       sessionStateDir,
       this.platform,
     );
+    const caseMatch = await checkExactCaseEntry(sessionStateDir, nativeId);
+    if (caseMatch !== "exact") {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
     const sourceDir = path.join(sessionStateDir, nativeId);
     const sourceDirIdentity = await assertSafeDescendantDir(
       sessionStateIdentity.canonicalDir,
@@ -2864,6 +2893,7 @@ export class CopilotDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
 
     const session = await this.buildSessionSnapshot(nativeId);
     if (!session) {
@@ -2935,6 +2965,622 @@ export class CopilotDriver implements AgentDriver {
     }
   }
 
+  private isPidAliveForDelete(pid: number): "alive" | "dead" | "unknown" {
+    if (this.customIsPidAliveProvided) {
+      try {
+        return this.isPidAliveFn(pid) ? "alive" : "dead";
+      } catch {
+        return "unknown";
+      }
+    }
+    return probePidLiveness(pid);
+  }
+
+  private async assertNotCaseMismatchedMutation(
+    nativeId: string,
+  ): Promise<void> {
+    if (this.createdSessions.has(nativeId)) {
+      return;
+    }
+    const sessionStateDir = path.join(this.getCopilotHome(), "session-state");
+    const match = await checkExactCaseEntry(sessionStateDir, nativeId).catch(
+      () => "missing" as const,
+    );
+    if (match === "case_mismatch") {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+  }
+
+  private async inspectExternalLockForDelete(
+    nativeId: string,
+    sessionDir: string,
+  ): Promise<"locked" | "unlocked" | "unknown"> {
+    const ownedPids = this.managed.getOwnedPids();
+    const extraOwned = this.extraOwnedPidsBySession.get(nativeId);
+    if (this.connector?.owns(nativeId, ownedPids, extraOwned) === true) {
+      return "locked";
+    }
+    let names: string[];
+    try {
+      names = await fsPromises.readdir(sessionDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return "unlocked";
+      }
+      return "unknown";
+    }
+    let sawUnknown = false;
+    for (const name of names) {
+      if (!COPILOT_LOCK_FILE_PATTERN.test(name)) {
+        continue;
+      }
+      if (name.toLowerCase() === ".workspace-fork.lock") {
+        return "locked";
+      }
+      const match = INUSE_LOCK_OR_HOLD_PATTERN.exec(name);
+      if (!match) {
+        return "locked";
+      }
+      const pid = Number(match[1]);
+      if (!Number.isSafeInteger(pid) || pid <= 0) {
+        sawUnknown = true;
+        continue;
+      }
+      if (ownedPids.has(pid) || extraOwned?.has(pid)) {
+        continue;
+      }
+      const liveness = this.isPidAliveForDelete(pid);
+      if (liveness === "alive") {
+        return "locked";
+      }
+      if (liveness === "unknown") {
+        sawUnknown = true;
+      }
+    }
+    return sawUnknown ? "unknown" : "unlocked";
+  }
+
+  private async removeCopilotSubtreeSafely(
+    canonicalRoot: string,
+    targetDir: string,
+  ): Promise<void> {
+    await assertSafeDescendantDir(canonicalRoot, targetDir, this.platform);
+    const entries = await fsPromises.readdir(targetDir, {
+      withFileTypes: true,
+    });
+    for (const entry of entries) {
+      const childPath = path.join(targetDir, entry.name);
+      let lst: fs.Stats;
+      try {
+        lst = await fsPromises.lstat(childPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          continue;
+        }
+        throw error;
+      }
+      if (lst.isSymbolicLink()) {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete symlink inside Copilot session directory",
+        );
+      }
+      if (lst.isDirectory()) {
+        await this.removeCopilotSubtreeSafely(canonicalRoot, childPath);
+      } else if (lst.isFile()) {
+        await fsPromises.unlink(childPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw err;
+          }
+        });
+      } else {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete special file inside Copilot session directory",
+        );
+      }
+    }
+    await fsPromises.rmdir(targetDir).catch((err) => {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+    });
+  }
+
+  private async cleanupCopilotSqliteIndexBestEffort(
+    canonicalCopilotHome: string,
+    nativeId: string,
+  ): Promise<void> {
+    const dbPath = path.join(canonicalCopilotHome, "session-store.db");
+    let lst: fs.Stats;
+    try {
+      lst = await fsPromises.lstat(dbPath);
+    } catch {
+      return;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return;
+    }
+    try {
+      const realDb = await fsPromises.realpath(dbPath);
+      const rel = path.relative(canonicalCopilotHome, realDb);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    const getBuiltin = (
+      process as unknown as {
+        getBuiltinModule?: (id: string) => unknown;
+      }
+    ).getBuiltinModule;
+    if (typeof getBuiltin !== "function") {
+      return;
+    }
+    let sqlite:
+      | {
+          DatabaseSync?: new (location: string) => {
+            exec: (sql: string) => void;
+            prepare: (sql: string) => {
+              all: (...args: unknown[]) => Array<{ name?: unknown }>;
+              run: (...args: unknown[]) => unknown;
+            };
+            close: () => void;
+          };
+        }
+      | undefined;
+    try {
+      sqlite = getBuiltin("node:sqlite") as typeof sqlite;
+    } catch {
+      return;
+    }
+    if (typeof sqlite?.DatabaseSync !== "function") {
+      return;
+    }
+
+    let db: InstanceType<NonNullable<typeof sqlite.DatabaseSync>> | undefined;
+    try {
+      db = new sqlite.DatabaseSync(dbPath);
+      db.exec("PRAGMA busy_timeout = 500");
+      const rows = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all();
+      const tables = new Set<string>(
+        rows
+          .map((r) => (typeof r.name === "string" ? r.name : ""))
+          .filter(Boolean),
+      );
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const table of COPILOT_SQLITE_SESSION_ID_TABLES) {
+          if (tables.has(table)) {
+            db.prepare(`DELETE FROM "${table}" WHERE session_id = ?`).run(
+              nativeId,
+            );
+          }
+        }
+        if (tables.has("sessions")) {
+          db.prepare(`DELETE FROM "sessions" WHERE id = ?`).run(nativeId);
+        }
+        db.exec("COMMIT");
+      } catch (txError) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback failure.
+        }
+        throw txError;
+      }
+    } catch (error) {
+      logger.debug(
+        `Best-effort Copilot session-store.db cleanup skipped for ${nativeId}:`,
+        error,
+      );
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+
+  async deleteSession(nativeId: string): Promise<void> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Copilot driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+      );
+    }
+    if (
+      this.renameChains.has(nativeId) ||
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      throw new AgentControlError(
+        "session_busy",
+        "Another operation is currently in progress on this session",
+      );
+    }
+
+    let canonicalCopilotHome: string;
+    try {
+      canonicalCopilotHome = await fsPromises.realpath(this.getCopilotHome());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.createdSessions.has(nativeId)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted events on disk yet",
+          );
+        }
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Copilot home directory before deletion",
+      );
+    }
+
+    const sessionStateDir = path.join(canonicalCopilotHome, "session-state");
+    let sessionStateIdentity: {
+      canonicalDir: string;
+      dev: bigint;
+      ino: bigint;
+    };
+    try {
+      sessionStateIdentity = await assertSafeDescendantDir(
+        canonicalCopilotHome,
+        sessionStateDir,
+        this.platform,
+      );
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.createdSessions.has(nativeId)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted events on disk yet",
+          );
+        }
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Copilot session-state directory before deletion",
+      );
+    }
+
+    let exactMatch: "exact" | "case_mismatch" | "missing";
+    try {
+      exactMatch = await checkExactCaseEntry(sessionStateDir, nativeId);
+    } catch {
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Copilot session-state directory before deletion",
+      );
+    }
+    if (exactMatch !== "exact") {
+      if (exactMatch === "missing" && this.createdSessions.has(nativeId)) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session has no persisted events on disk yet",
+        );
+      }
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const sessionDir = path.join(sessionStateDir, nativeId);
+    let sessionDirIdentity: { canonicalDir: string; dev: bigint; ino: bigint };
+    try {
+      sessionDirIdentity = await assertSafeDescendantDir(
+        sessionStateIdentity.canonicalDir,
+        sessionDir,
+        this.platform,
+      );
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Copilot session directory before deletion",
+      );
+    }
+
+    const eventsPath = path.join(sessionDir, "events.jsonl");
+    let eventsStat: fs.Stats;
+    try {
+      eventsStat = await fsPromises.lstat(eventsPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.createdSessions.has(nativeId)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted events on disk yet",
+          );
+        }
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Copilot session events.jsonl before deletion",
+      );
+    }
+    if (eventsStat.isSymbolicLink() || !eventsStat.isFile()) {
+      throw new AgentControlError(
+        "unsupported",
+        "Refusing to delete symlinked or non-regular Copilot events.jsonl",
+      );
+    }
+
+    const lockBefore = await this.inspectExternalLockForDelete(
+      nativeId,
+      sessionDir,
+    );
+    if (lockBefore !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        lockBefore === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Copilot external session locks before deletion",
+      );
+    }
+
+    const hadRuntime = this.managed.hasRuntime(nativeId);
+    const released = await this.managed.releaseIdleRuntime(nativeId, "delete", {
+      silent: true,
+    });
+    const runtimeReleased = hadRuntime || released;
+    const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
+
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+        postOpts,
+      );
+    }
+
+    const lockAfter = await this.inspectExternalLockForDelete(
+      nativeId,
+      sessionDir,
+    );
+    if (lockAfter !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        lockAfter === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Copilot external session locks before deletion",
+        postOpts,
+      );
+    }
+
+    // Two-phase removal:
+    // (a) Remove non-critical companion entries while preserving `events.jsonl`,
+    //     `workspace.yaml`, and all `COPILOT_LOCK_FILE_PATTERN` files.
+    try {
+      await reverifyDirIdentity(
+        sessionStateIdentity.canonicalDir,
+        sessionDir,
+        sessionDirIdentity,
+        this.platform,
+      );
+      const entries = await fsPromises.readdir(sessionDir, {
+        withFileTypes: true,
+      });
+      for (const entry of entries) {
+        if (
+          entry.name === "events.jsonl" ||
+          entry.name === "workspace.yaml" ||
+          COPILOT_LOCK_FILE_PATTERN.test(entry.name)
+        ) {
+          continue;
+        }
+        const entryPath = path.join(sessionDir, entry.name);
+        let lst: fs.Stats;
+        try {
+          lst = await fsPromises.lstat(entryPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            continue;
+          }
+          throw err;
+        }
+        if (lst.isSymbolicLink()) {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to delete symlink inside Copilot session directory",
+            postOpts,
+          );
+        }
+        if (lst.isDirectory()) {
+          await this.removeCopilotSubtreeSafely(
+            sessionDirIdentity.canonicalDir,
+            entryPath,
+          );
+        } else if (lst.isFile()) {
+          await fsPromises.unlink(entryPath).catch((err) => {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+              throw err;
+            }
+          });
+        } else {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to delete special file inside Copilot session directory",
+            postOpts,
+          );
+        }
+      }
+
+      // (b) Re-read directory and abort with 409 if anything remains besides
+      //     `events.jsonl`, `workspace.yaml`, and confirmed-dead (ESRCH)
+      //     numeric `inuse.<pid>.(lock|hold)` files.
+      await reverifyDirIdentity(
+        sessionStateIdentity.canonicalDir,
+        sessionDir,
+        sessionDirIdentity,
+        this.platform,
+      );
+      const postLock = await this.inspectExternalLockForDelete(
+        nativeId,
+        sessionDir,
+      );
+      if (postLock !== "unlocked") {
+        throw new AgentControlError(
+          "session_busy",
+          postLock === "locked"
+            ? BUSY_LOCK_REASON
+            : "Unable to verify Copilot external session locks before deletion",
+          postOpts,
+        );
+      }
+      const remaining = await fsPromises.readdir(sessionDir);
+      const deadLockFiles: string[] = [];
+      for (const name of remaining) {
+        if (name === "events.jsonl" || name === "workspace.yaml") {
+          continue;
+        }
+        const match = INUSE_LOCK_OR_HOLD_PATTERN.exec(name);
+        if (!match) {
+          throw new AgentControlError(
+            "session_busy",
+            "Session directory changed during deletion; aborting",
+            postOpts,
+          );
+        }
+        const pid = Number(match[1]);
+        if (
+          !Number.isSafeInteger(pid) ||
+          pid <= 0 ||
+          this.isPidAliveForDelete(pid) !== "dead"
+        ) {
+          throw new AgentControlError(
+            "session_busy",
+            BUSY_LOCK_REASON,
+            postOpts,
+          );
+        }
+        deadLockFiles.push(name);
+      }
+
+      // (c) Unlink `events.jsonl` as the commit point.
+      const finalEventsStat = await fsPromises
+        .lstat(eventsPath)
+        .catch((err) => {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return undefined;
+          }
+          throw err;
+        });
+      if (finalEventsStat) {
+        if (finalEventsStat.isSymbolicLink() || !finalEventsStat.isFile()) {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to delete symlinked or non-regular Copilot events.jsonl",
+            postOpts,
+          );
+        }
+        await fsPromises.unlink(eventsPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw err;
+          }
+        });
+      }
+
+      // Post-commit cleanup: best-effort remove `workspace.yaml`, confirmed-dead
+      // lock/hold files, and non-recursive `rmdir` on the session directory.
+      for (const name of ["workspace.yaml", ...deadLockFiles]) {
+        const target = path.join(sessionDir, name);
+        try {
+          const lst = await fsPromises.lstat(target);
+          if (lst.isFile() && !lst.isSymbolicLink()) {
+            await fsPromises.unlink(target);
+          }
+        } catch (cleanupErr) {
+          if ((cleanupErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            logger.debug(
+              `Post-commit Copilot cleanup failed for ${target}:`,
+              cleanupErr,
+            );
+          }
+        }
+      }
+      try {
+        await fsPromises.rmdir(sessionDir);
+      } catch (rmdirErr) {
+        if ((rmdirErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          logger.debug(
+            `Post-commit Copilot rmdir failed for ${sessionDir}:`,
+            rmdirErr,
+          );
+        }
+      }
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        if (runtimeReleased && !error.runtimeReleased) {
+          throw new AgentControlError(error.code, error.message, postOpts);
+        }
+        throw error;
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        error instanceof Error
+          ? `Failed to delete Copilot session: ${error.message}`
+          : "Failed to delete Copilot session",
+        postOpts,
+      );
+    }
+
+    await this.cleanupCopilotSqliteIndexBestEffort(
+      canonicalCopilotHome,
+      nativeId,
+    );
+
+    this.deleteGeneration.set(
+      nativeId,
+      (this.deleteGeneration.get(nativeId) ?? 0) + 1,
+    );
+    this.activeTails.delete(nativeId);
+    this.pendingTails.delete(nativeId);
+    this.viewedNativeIds.delete(nativeId);
+    this.lastEmittedState.delete(nativeId);
+    this.createdSessions.delete(nativeId);
+    this.stagedCreatedSessions.delete(nativeId);
+    this.lastErrorBySession.delete(nativeId);
+    this.extraOwnedPidsBySession.delete(nativeId);
+    this.pendingConfigOverrides.delete(nativeId);
+    this.acpConfigBySession.delete(nativeId);
+  }
+
   async interruptTurn(nativeId: string): Promise<void> {
     if (!isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
@@ -2985,6 +3631,7 @@ export class CopilotDriver implements AgentDriver {
     if (!isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
 
     const prev = this.renameChains.get(nativeId) ?? Promise.resolve();
     const run = prev
@@ -3764,6 +4411,7 @@ export class CopilotDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
     if (
       patch.permissionMode !== undefined &&
       !COPILOT_VALID_PERMISSION_VALUES.has(patch.permissionMode)
@@ -4302,6 +4950,14 @@ export class CopilotDriver implements AgentDriver {
 
     const canForkBase = !crossOs && cliAvailable;
     const canFork = canForkBase && (tail?.lastSize ?? 0) > 0;
+    const isBusyOrActive =
+      externalLock.busy ||
+      status === "running" ||
+      status === "waiting_approval" ||
+      status === "waiting_question" ||
+      this.managed.hasActiveTurn(nativeId) ||
+      pendingInteractions.length > 0;
+    const canDelete = !crossOs && !isBusyOrActive;
 
     if (runtime) {
       if (externalLock.busy) {
@@ -4314,6 +4970,7 @@ export class CopilotDriver implements AgentDriver {
           // is still running or awaiting approval.
           interruptTurn: this.managed.hasActiveTurn(nativeId),
           approveInteraction: pendingInteractions.length > 0,
+          deleteSession: false,
         };
       } else {
         lockState = "available";
@@ -4324,26 +4981,37 @@ export class CopilotDriver implements AgentDriver {
           configureSession:
             !this.managed.hasActiveTurn(nativeId) &&
             pendingInteractions.length === 0,
+          deleteSession: canDelete,
         };
       }
     } else if (crossOs) {
       capabilities = { ...READ_ONLY_COPILOT_CAPABILITIES };
       lockReason = CROSS_OS_MOUNT_WARNING;
     } else if (!cliAvailable) {
-      capabilities = { ...READ_ONLY_COPILOT_CAPABILITIES };
-      lockReason = CLI_MISSING_REASON;
+      if (externalLock.busy) {
+        lockState = "busy";
+        lockReason = BUSY_LOCK_REASON;
+      } else {
+        lockReason = CLI_MISSING_REASON;
+      }
+      capabilities = {
+        ...READ_ONLY_COPILOT_CAPABILITIES,
+        deleteSession: canDelete,
+      };
     } else if (externalLock.busy) {
       lockState = "busy";
       lockReason = BUSY_LOCK_REASON;
       capabilities = {
         ...READ_ONLY_COPILOT_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: false,
       };
     } else {
       lockState = "available";
       capabilities = {
         ...DISCOVERED_COPILOT_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: canDelete,
       };
     }
 
@@ -4454,9 +5122,10 @@ export class CopilotDriver implements AgentDriver {
     if (!this.watching || !this.onSessionCb) {
       return;
     }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const wasCreatedBefore = this.createdSessions.has(nativeId);
     const session = await this.buildSessionSnapshot(nativeId);
-    if (!session) {
+    if (!session || (this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
       return;
     }
     // Guard against an in-flight snapshot racing with fileless close cleanup:

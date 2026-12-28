@@ -18,6 +18,7 @@ import {
   createSession,
   deleteEndpoint,
   deletePushSubscription,
+  deleteSession,
   fetchAgentConfigOptions,
   fetchAgents,
   fetchAuthStatus,
@@ -60,6 +61,13 @@ import {
   ResourcePreview,
   useResourcePreview,
 } from "./components/ResourcePreview";
+import {
+  DeleteSessionDialog,
+  ForkSessionDialog,
+  type ResolvedSessionOwner,
+  getSessionHostStatus,
+  resolveSessionOwner,
+} from "./components/SessionActionMenu";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptPane } from "./components/TranscriptPane";
 import { PreviewLinks } from "./components/previewLinks";
@@ -124,6 +132,7 @@ import {
   type UpdateSessionConfigInput,
   getEndpointIdFromSessionId,
   getSessionEndpointId,
+  normalizeSessionTitle,
 } from "./types";
 import { mergeEndpointSnapshot } from "./utils/endpointSnapshot";
 import {
@@ -166,6 +175,28 @@ const RemoteApprovalModal = lazy(() =>
 
 const BANNER_DISMISSED_KEY = "podium.keylessBannerDismissed";
 const AGENT_CONFIG_CACHE_TTL_MS = 60_000;
+const FORK_IDEMPOTENCY_TTL_MS = 2 * 60 * 1000;
+const STATUS_TOAST_DISMISS_MS = 3_500;
+
+interface ActiveForkDialog {
+  session: UnifiedSession;
+  primaryNodeId: string;
+  owner: ResolvedSessionOwner;
+  title: string;
+  submitting: boolean;
+  error: { message: string; sessionId?: string } | null;
+}
+
+interface ActiveDeleteDialog {
+  session: UnifiedSession;
+  primaryNodeId: string;
+  owner: ResolvedSessionOwner;
+  hasUnsentDraft: boolean;
+  submitting: boolean;
+  error: string | null;
+  focusFallbackNextId: string | null;
+  focusFallbackPrevId: string | null;
+}
 
 interface OptimisticUserMessage {
   sessionId: string;
@@ -267,6 +298,45 @@ export function App() {
     null,
   );
   const [forkingSessionId, setForkingSessionId] = useState<string | null>(null);
+  const [forkDialog, setForkDialog] = useState<ActiveForkDialog | null>(null);
+  const [deleteDialog, setDeleteDialog] = useState<ActiveDeleteDialog | null>(
+    null,
+  );
+  const [forkFallbackError, setForkFallbackError] = useState<{
+    sessionId: string;
+    message: string;
+    forkedSessionId?: string;
+  } | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const statusNoticeTimerRef = useRef<number | undefined>(undefined);
+  const forkDialogRef = useRef<ActiveForkDialog | null>(null);
+  forkDialogRef.current = forkDialog;
+  const deleteDialogRef = useRef<ActiveDeleteDialog | null>(null);
+  deleteDialogRef.current = deleteDialog;
+  const authResetVersionRef = useRef(0);
+  const forkRequestSeqRef = useRef(0);
+  const deleteRequestSeqRef = useRef(0);
+  const pruneDeletedPinsRef = useRef<(ids: readonly string[]) => void>(
+    () => undefined,
+  );
+  const clearPrunedSessionIdRef = useRef<(id: string) => void>(() => undefined);
+  const dismissSessionOsNotificationsRef = useRef<
+    (sessionId: string | null) => void
+  >(() => undefined);
+  const announceStatus = useCallback((message: string) => {
+    window.clearTimeout(statusNoticeTimerRef.current);
+    setStatusNotice(message);
+    statusNoticeTimerRef.current = window.setTimeout(() => {
+      setStatusNotice(null);
+      statusNoticeTimerRef.current = undefined;
+    }, STATUS_TOAST_DISMISS_MS);
+  }, []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(statusNoticeTimerRef.current);
+    },
+    [],
+  );
   const [drafts] = useState(() => new ReplyDrafts());
   const draftIds = useSyncExternalStore(drafts.subscribe, drafts.markers);
   const connectionVersion = useRef(0);
@@ -287,8 +357,13 @@ export function App() {
       currentPrimary.current !== localNode.nodeId
     ) {
       connectionVersion.current++;
+      authResetVersionRef.current++;
       endpointScope.current++;
       pendingForkRef.current = null;
+      removedSessionReasonsRef.current.clear();
+      setForkDialog(null);
+      setDeleteDialog(null);
+      setForkFallbackError(null);
       readingPositions.current.clear();
       activityMemory.current.clear();
       // Session IDs and sequence numbers can overlap on a replacement host.
@@ -402,14 +477,17 @@ export function App() {
   const endpointListMutationVersionRef = useRef(0);
   const remoteAgentsEpochRef = useRef<Record<string, number>>({});
   const removedSessionReasonsRef = useRef<
-    Map<string, { reason?: string; removedAt: number }>
+    Map<string, { reason?: string; removedAt: number; deleted?: boolean }>
   >(new Map());
   const createdSessionIdsRef = useRef<Set<string>>(new Set());
   const forkingSessionIdRef = useRef<string | null>(null);
   const pendingForkRef = useRef<{
     sourceSessionId: string;
+    normalizedTitle: string;
     navEpoch: number;
     clientRequestId: string;
+    createdAt: number;
+    uncertain?: boolean;
   } | null>(null);
   const optimisticUserMessageRef = useRef<OptimisticUserMessage | null>(null);
   optimisticUserMessageRef.current = optimisticUserMessage;
@@ -461,9 +539,14 @@ export function App() {
         if (authEpoch.current === epoch) {
           if (!status.authenticated) {
             pendingForkRef.current = null;
+            removedSessionReasonsRef.current.clear();
+            setForkDialog(null);
+            setDeleteDialog(null);
+            setForkFallbackError(null);
             readingPositions.current.clear();
             activityMemory.current.clear();
             connectionVersion.current++;
+            authResetVersionRef.current++;
             drafts.clear();
             verifyHosts(undefined);
           }
@@ -503,9 +586,14 @@ export function App() {
       setAuthStatus(null);
       drafts.clear();
       pendingForkRef.current = null;
+      removedSessionReasonsRef.current.clear();
+      setForkDialog(null);
+      setDeleteDialog(null);
+      setForkFallbackError(null);
       readingPositions.current.clear();
       activityMemory.current.clear();
       connectionVersion.current++;
+      authResetVersionRef.current++;
       verifyHosts(undefined);
       refreshIdentity((n) => n + 1);
       void checkAuth();
@@ -609,6 +697,12 @@ export function App() {
       setSelectedSessionId(null);
       setPeerStreamError(null);
     }
+    setForkDialog((prev) =>
+      prev && prev.owner.endpointId === endpointId ? null : prev,
+    );
+    setDeleteDialog((prev) =>
+      prev && prev.owner.endpointId === endpointId ? null : prev,
+    );
   }, []);
 
   const purgeEndpointState = useCallback(
@@ -646,17 +740,154 @@ export function App() {
     [clearDisabledEndpointSelections, drafts],
   );
 
+  const restoreDesktopFocusAfterDelete = useCallback(
+    (deletedId: string, nextId?: string | null, prevId?: string | null) => {
+      if (
+        typeof window === "undefined" ||
+        typeof document === "undefined" ||
+        (typeof window.matchMedia === "function" &&
+          window.matchMedia("(width < 48rem)").matches)
+      ) {
+        return;
+      }
+      const escapeId = (id: string) =>
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(id)
+          : id.replace(/["\\]/g, "\\$&");
+      window.requestAnimationFrame(() => {
+        for (const candidate of [nextId, prevId]) {
+          if (!candidate || candidate === deletedId) continue;
+          const row = document.querySelector<HTMLElement>(
+            `[data-session-row="${escapeId(candidate)}"]`,
+          );
+          if (row && row.isConnected) {
+            row.focus({ preventScroll: true });
+            return;
+          }
+        }
+        const firstRow =
+          document.querySelector<HTMLElement>("[data-session-row]");
+        if (firstRow && firstRow.isConnected) {
+          firstRow.focus({ preventScroll: true });
+          return;
+        }
+        const fallback =
+          document.querySelector<HTMLElement>(
+            'input[aria-label="Filter sessions"]',
+          ) ??
+          document.querySelector<HTMLElement>(
+            'button[aria-label="Search sessions"]',
+          );
+        fallback?.focus({ preventScroll: true });
+      });
+    },
+    [],
+  );
+
+  const dialogOwnerStillMatches = useCallback(
+    (
+      primaryNodeId: string,
+      owner: ResolvedSessionOwner,
+      options?: { requireApiKey?: boolean },
+    ) => {
+      if (primaryNodeId !== currentPrimary.current) {
+        return false;
+      }
+      if (!owner.isRemote) {
+        return true;
+      }
+      if (deletedEndpointsRef.current.has(owner.endpointId)) {
+        return false;
+      }
+      return endpointsRef.current.some(
+        (ep) =>
+          ep.id === owner.endpointId &&
+          ep.enabled &&
+          (!options?.requireApiKey || ep.hasApiKey) &&
+          ep.nodeId === owner.ownerNodeId,
+      );
+    },
+    [],
+  );
+
+  const retireDialogsForConfirmedDelete = useCallback(
+    (sessionId: string) => {
+      const activeDelete = deleteDialogRef.current;
+      if (
+        activeDelete &&
+        activeDelete.session.id === sessionId &&
+        dialogOwnerStillMatches(
+          activeDelete.primaryNodeId,
+          activeDelete.owner,
+          {
+            requireApiKey: true,
+          },
+        )
+      ) {
+        deleteRequestSeqRef.current += 1;
+        setDeleteDialog(null);
+        if (activeDelete.submitting) {
+          announceStatus("Session deleted");
+          restoreDesktopFocusAfterDelete(
+            activeDelete.session.id,
+            activeDelete.focusFallbackNextId,
+            activeDelete.focusFallbackPrevId,
+          );
+        }
+      }
+      const activeFork = forkDialogRef.current;
+      if (
+        activeFork &&
+        !activeFork.submitting &&
+        activeFork.session.id === sessionId &&
+        dialogOwnerStillMatches(activeFork.primaryNodeId, activeFork.owner)
+      ) {
+        setForkDialog(null);
+      }
+    },
+    [announceStatus, dialogOwnerStillMatches, restoreDesktopFocusAfterDelete],
+  );
+
   const handleDeadSelectedSession = useCallback(
-    (sessionId: string, reason?: string) => {
+    (
+      sessionId: string,
+      reason?: string,
+      options?: { explicitDelete?: boolean },
+    ) => {
+      const prevEntry = removedSessionReasonsRef.current.get(sessionId);
+      const explicitDelete =
+        options?.explicitDelete === true || prevEntry?.deleted === true;
       drafts.dropWhere((id) => id === sessionId);
       readingPositions.current.delete(sessionId);
       activityMemory.current.delete(sessionId);
       removedSessionReasonsRef.current.set(sessionId, {
         reason,
         removedAt: Date.now(),
+        ...(explicitDelete ? { deleted: true } : {}),
       });
       createdSessionIdsRef.current.delete(sessionId);
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (explicitDelete) {
+        pruneDeletedPinsRef.current([sessionId]);
+        dismissSessionOsNotificationsRef.current(sessionId);
+        setPendingTarget((prev) =>
+          prev?.sessionId === sessionId ? undefined : prev,
+        );
+        if (pendingForkRef.current?.sourceSessionId === sessionId) {
+          pendingForkRef.current = null;
+        }
+        setForkFallbackError((prev) =>
+          prev &&
+          (prev.sessionId === sessionId || prev.forkedSessionId === sessionId)
+            ? null
+            : prev,
+        );
+        // Always clear optimisticUserMessageRef on explicit delete (even for non-selected rows).
+        if (optimisticUserMessageRef.current?.sessionId === sessionId) {
+          optimisticUserMessageRef.current = null;
+          setOptimisticUserMessage(null);
+        }
+      }
 
       if (selectedSessionIdRef.current !== sessionId) {
         return;
@@ -668,7 +899,11 @@ export function App() {
       if (pendingOpt && pendingOpt.sessionId === sessionId) {
         const targetEp =
           pendingOpt.endpointId ?? getEndpointIdFromSessionId(sessionId);
+        optimisticUserMessageRef.current = null;
         setOptimisticUserMessage(null);
+        if (explicitDelete) {
+          return;
+        }
         // Never restore draft onto an endpoint that was deleted or disabled.
         if (
           targetEp !== "local" &&
@@ -759,6 +994,7 @@ export function App() {
   const loadInitialData = useCallback(async () => {
     const changes = startSessionScan();
     scan.current = changes;
+    const scanStartedAt = Date.now();
     const epoch = ++envRefreshEpochRef.current;
     const originalEndpoints = new Map(
       endpointsRef.current.map((ep) => [ep.id, ep]),
@@ -799,6 +1035,13 @@ export function App() {
         !!currentPrimary.current &&
         !!endpointsResp &&
         endpointsResp.local.nodeId !== currentPrimary.current;
+      for (const row of sessionList) {
+        const removed = removedSessionReasonsRef.current.get(row.id);
+        if (!removed || removed.removedAt < scanStartedAt) {
+          removedSessionReasonsRef.current.delete(row.id);
+          clearPrunedSessionIdRef.current(row.id);
+        }
+      }
       setSessions((prev) =>
         mergeSessionSnapshot(prev, sessionList, {
           selected: changedHost ? null : selectedSessionIdRef.current,
@@ -934,6 +1177,7 @@ export function App() {
             scan.current?.updated.add(incoming.id);
             streamObserver.current?.(incoming);
             removedSessionReasonsRef.current.delete(incoming.id);
+            clearPrunedSessionIdRef.current(incoming.id);
             const prevSession = sessionsRef.current.find(
               (s) => s.id === incoming.id,
             );
@@ -975,7 +1219,16 @@ export function App() {
                 prevRemoved,
               );
             }
-            handleDeadSelectedSession(delta.sessionId, delta.reason);
+            const explicitDelete =
+              delta.deleted === true ||
+              removedSessionReasonsRef.current.get(delta.sessionId)?.deleted ===
+                true;
+            if (explicitDelete) {
+              retireDialogsForConfirmedDelete(delta.sessionId);
+            }
+            handleDeadSelectedSession(delta.sessionId, delta.reason, {
+              explicitDelete,
+            });
           }
         } catch {
           // Ignore malformed SSE payload.
@@ -1048,6 +1301,9 @@ export function App() {
                     ...(ev.privateTunnel !== undefined
                       ? { privateTunnel: ev.privateTunnel }
                       : {}),
+                    ...(ev.hasApiKey !== undefined
+                      ? { hasApiKey: ev.hasApiKey }
+                      : {}),
                     status: ev.status,
                     lastError: ev.lastError,
                     lastErrorCode: ev.lastErrorCode,
@@ -1103,6 +1359,25 @@ export function App() {
             scan.current.synced.add(ev.endpointId);
             // A peer may confirm the selected session while its detail lookup is still in flight.
             for (const row of ev.sessions) scan.current.updated.add(row.id);
+          }
+          // Run explicit-delete cleanup BEFORE mergeSessionSnapshot so
+          // sessionList.ts never preserves a deleted selected or newly created row.
+          if (!ev.stale && ev.bufferedDeletedIds?.length) {
+            for (const deletedId of ev.bufferedDeletedIds) {
+              retireDialogsForConfirmedDelete(deletedId);
+              handleDeadSelectedSession(deletedId, undefined, {
+                explicitDelete: true,
+              });
+            }
+          }
+          // A non-stale peer snapshot is authoritative for live rows: if a
+          // deleted ID was recreated during the sync window, clear stale local
+          // removal/pin markers so mergeSessionSnapshot accepts the recreated row.
+          if (!ev.stale) {
+            for (const row of ev.sessions) {
+              removedSessionReasonsRef.current.delete(row.id);
+              clearPrunedSessionIdRef.current(row.id);
+            }
           }
           const keepTitles = new Set(inFlightTitleRenamesRef.current);
           const keepConfigs = new Set(inFlightConfigUpdatesRef.current);
@@ -1196,6 +1471,7 @@ export function App() {
     handleDeadSelectedSession,
     purgeEndpointState,
     clearDisabledEndpointSelections,
+    retireDialogsForConfirmedDelete,
   ]);
 
   // Only this stream's own identity probe may unlock a reply. Manual list
@@ -1283,6 +1559,46 @@ export function App() {
     checkAuth,
     handleDeadSelectedSession,
   ]);
+
+  const resolveOwnerForSession = useCallback(
+    (sessionId: string): ResolvedSessionOwner =>
+      resolveSessionOwner(
+        sessionId,
+        localNode,
+        endpoints,
+        verifiedPrimary,
+        verifiedHosts,
+      ),
+    [localNode, endpoints, verifiedPrimary, verifiedHosts],
+  );
+  // Retire any open dialog whose remote endpoint was replaced, disabled, or had its nodeId change.
+  useLayoutEffect(() => {
+    setForkDialog((prev) => {
+      if (!prev) return null;
+      if (prev.primaryNodeId !== localNode?.nodeId) return null;
+      if (!prev.owner.isRemote) return prev;
+      const peer = endpoints.find((ep) => ep.id === prev.owner.endpointId);
+      if (!peer || !peer.enabled || peer.nodeId !== prev.owner.ownerNodeId) {
+        return null;
+      }
+      return prev;
+    });
+    setDeleteDialog((prev) => {
+      if (!prev) return null;
+      if (prev.primaryNodeId !== localNode?.nodeId) return null;
+      if (!prev.owner.isRemote) return prev;
+      const peer = endpoints.find((ep) => ep.id === prev.owner.endpointId);
+      if (
+        !peer ||
+        !peer.enabled ||
+        !peer.hasApiKey ||
+        peer.nodeId !== prev.owner.ownerNodeId
+      ) {
+        return null;
+      }
+      return prev;
+    });
+  }, [localNode?.nodeId, endpoints]);
 
   const selectedSessionEndpointId =
     getEndpointIdFromSessionId(selectedSessionId);
@@ -2038,6 +2354,7 @@ export function App() {
     },
     [],
   );
+  dismissSessionOsNotificationsRef.current = dismissSessionOsNotifications;
 
   const handleSelectSession = useCallback(
     (sessionId: string) => {
@@ -2767,6 +3084,9 @@ export function App() {
     readingPositions.current.clear();
     activityMemory.current.clear();
     pendingForkRef.current = null;
+    setForkDialog(null);
+    setDeleteDialog(null);
+    setForkFallbackError(null);
     // Remove ONLY this browser's Podium-owned push subscription while the session cookie is still valid.
     try {
       let currentDeviceSubId =
@@ -2938,36 +3258,137 @@ export function App() {
     [selectedSessionId, handleControlError, refreshReply],
   );
 
+  const handleOpenForkDialog = useCallback(
+    (session: UnifiedSession) => {
+      if (forkingSessionIdRef.current || !localNode?.nodeId) return;
+      const owner = resolveOwnerForSession(session.id);
+      if (!owner.ready) return;
+      setForkFallbackError((prev) =>
+        prev?.sessionId === session.id ? null : prev,
+      );
+      setForkDialog({
+        session,
+        primaryNodeId: localNode.nodeId,
+        owner,
+        title: "",
+        submitting: false,
+        error: null,
+      });
+    },
+    [localNode?.nodeId, resolveOwnerForSession],
+  );
+
+  const handleOpenDeleteDialog = useCallback(
+    (session: UnifiedSession) => {
+      if (!localNode?.nodeId) return;
+      const owner = resolveOwnerForSession(session.id);
+      if (!owner.ready || !owner.ownerNodeId) return;
+      if (owner.isRemote && !owner.hasApiKey) return;
+      const visibleIds = Array.from(
+        document.querySelectorAll<HTMLElement>("[data-session-row]"),
+      )
+        .map((el) => el.getAttribute("data-session-row"))
+        .filter((id): id is string => Boolean(id));
+      const idx = visibleIds.indexOf(session.id);
+      setDeleteDialog({
+        session,
+        primaryNodeId: localNode.nodeId,
+        owner,
+        hasUnsentDraft: draftIds.has(session.id),
+        submitting: false,
+        error: null,
+        focusFallbackNextId:
+          idx >= 0 && idx + 1 < visibleIds.length ? visibleIds[idx + 1] : null,
+        focusFallbackPrevId: idx > 0 ? visibleIds[idx - 1] : null,
+      });
+    },
+    [localNode?.nodeId, resolveOwnerForSession, draftIds],
+  );
+
   const handleForkSession = useCallback(
-    async (sourceSessionId: string) => {
+    async (
+      sourceSessionId: string,
+      options?: {
+        title?: string;
+        primaryNodeId?: string;
+        owner?: ResolvedSessionOwner;
+      },
+    ) => {
       const version = connectionVersion.current;
-      if (!ownerReady || forkingSessionIdRef.current) {
+      const targetOwner =
+        options?.owner ?? resolveOwnerForSession(sourceSessionId);
+      const capturedPrimaryNodeId = options?.primaryNodeId ?? localNode?.nodeId;
+      if (!targetOwner.ready || forkingSessionIdRef.current) {
         return;
       }
+      const normalizedTitle = options?.title
+        ? normalizeSessionTitle(options.title)
+        : "";
       const navEpoch = draftNavEpochRef.current;
+      const now = Date.now();
       let clientRequestId: string;
+      const existing = pendingForkRef.current;
       if (
-        pendingForkRef.current?.sourceSessionId === sourceSessionId &&
-        pendingForkRef.current?.navEpoch === navEpoch
+        existing &&
+        existing.sourceSessionId === sourceSessionId &&
+        existing.normalizedTitle === normalizedTitle &&
+        existing.navEpoch === navEpoch
       ) {
-        clientRequestId = pendingForkRef.current.clientRequestId;
+        if (
+          existing.uncertain &&
+          now - existing.createdAt >= FORK_IDEMPOTENCY_TTL_MS
+        ) {
+          pendingForkRef.current = null;
+          throw new Error(
+            "Previous fork attempt timed out more than 2 minutes ago. Check the session list before retrying so you do not create a duplicate fork.",
+          );
+        }
+        clientRequestId = existing.clientRequestId;
       } else {
         clientRequestId = generateClientRequestId();
         pendingForkRef.current = {
           sourceSessionId,
+          normalizedTitle,
           navEpoch,
           clientRequestId,
+          createdAt: now,
         };
       }
+
+      const ownersStillMatch = () => {
+        if (
+          capturedPrimaryNodeId &&
+          capturedPrimaryNodeId !== currentPrimary.current
+        ) {
+          return false;
+        }
+        if (!targetOwner.isRemote) return true;
+        return (
+          !deletedEndpointsRef.current.has(targetOwner.endpointId) &&
+          endpointsRef.current.some(
+            (ep) =>
+              ep.id === targetOwner.endpointId &&
+              ep.enabled &&
+              ep.nodeId === targetOwner.ownerNodeId,
+          )
+        );
+      };
 
       forkingSessionIdRef.current = sourceSessionId;
       setForkingSessionId(sourceSessionId);
       try {
-        const result = await forkSession(sourceSessionId, { clientRequestId });
-        if (version !== connectionVersion.current)
+        const result = await forkSession(sourceSessionId, {
+          ...(normalizedTitle ? { title: normalizedTitle } : {}),
+          clientRequestId,
+        });
+        if (!ownersStillMatch() || version !== connectionVersion.current) {
           throw new Error("Fork confirmation needs the original connection.");
+        }
         const forked = result.session;
         pendingForkRef.current = null;
+        if (removedSessionReasonsRef.current.has(forked.id)) {
+          return;
+        }
         const forkedEpId = getSessionEndpointId(forked);
         if (
           forkedEpId !== "local" &&
@@ -2976,7 +3397,7 @@ export function App() {
               (ep) =>
                 ep.id === forkedEpId &&
                 ep.enabled &&
-                ep.nodeId === selectedPeer?.nodeId,
+                ep.nodeId === targetOwner.ownerNodeId,
             ))
         ) {
           return;
@@ -2984,33 +3405,45 @@ export function App() {
         drafts.copy(sourceSessionId, forked.id);
         createdSessionIdsRef.current.add(forked.id);
         setSessions((prev) => upsertSession(prev, forked));
-        if (
-          draftNavEpochRef.current === navEpoch &&
-          selectedSessionIdRef.current === sourceSessionId
-        ) {
+        if (draftNavEpochRef.current === navEpoch) {
           setOptimisticUserMessage(null);
           selectedSessionIdRef.current = forked.id;
           setSelectedSessionId(forked.id);
         }
       } catch (err) {
-        if (version !== connectionVersion.current) {
-          // Preserve the pending request ID for an explicit idempotent retry.
-          if (pendingForkRef.current?.clientRequestId === clientRequestId)
+        if (!ownersStillMatch() || version !== connectionVersion.current) {
+          if (pendingForkRef.current?.clientRequestId === clientRequestId) {
+            pendingForkRef.current = {
+              ...pendingForkRef.current,
+              uncertain: true,
+            };
             throw new Error(
               "Connection changed. Retry Fork on the original machine to recover the result.",
             );
+          }
           return;
         }
         if (isAuthOrOriginError(err)) {
           void checkAuth();
         } else if (err instanceof ApiError) {
-          if (
+          const isDeterministicNonReplay =
             err.status === 400 ||
             err.status === 403 ||
             err.status === 404 ||
-            err.status === 409
-          ) {
+            (err.status === 409 &&
+              (err.code === "turn_in_progress" ||
+                err.code === "session_busy" ||
+                err.code === "idempotency_conflict" ||
+                !err.sessionId));
+          if (isDeterministicNonReplay) {
             pendingForkRef.current = null;
+          } else if (
+            pendingForkRef.current?.clientRequestId === clientRequestId
+          ) {
+            pendingForkRef.current = {
+              ...pendingForkRef.current,
+              uncertain: true,
+            };
           }
           // When an uncertain 503 or 409 reports a child `sessionId`, refresh
           // the session list and preserve the child ID so the user can open it
@@ -3019,6 +3452,13 @@ export function App() {
             createdSessionIdsRef.current.add(err.sessionId);
             void loadInitialData();
           }
+        } else if (
+          pendingForkRef.current?.clientRequestId === clientRequestId
+        ) {
+          pendingForkRef.current = {
+            ...pendingForkRef.current,
+            uncertain: true,
+          };
         }
         throw err;
       } finally {
@@ -3026,8 +3466,164 @@ export function App() {
         setForkingSessionId(null);
       }
     },
-    [checkAuth, loadInitialData, drafts, ownerReady, selectedPeer?.nodeId],
+    [
+      checkAuth,
+      loadInitialData,
+      drafts,
+      localNode?.nodeId,
+      resolveOwnerForSession,
+    ],
   );
+
+  const handleConfirmForkDialog = useCallback(async () => {
+    const dialog = forkDialogRef.current;
+    if (!dialog || dialog.submitting) return;
+    const liveOwner = resolveOwnerForSession(dialog.session.id);
+    if (
+      !liveOwner.ready ||
+      liveOwner.ownerNodeId !== dialog.owner.ownerNodeId
+    ) {
+      return;
+    }
+    const startAuthResetVersion = authResetVersionRef.current;
+    const requestSeq = ++forkRequestSeqRef.current;
+    const submittingDialog: ActiveForkDialog = {
+      ...dialog,
+      submitting: true,
+      error: null,
+    };
+    setForkDialog((prev) => (prev === dialog ? submittingDialog : prev));
+    try {
+      await handleForkSession(dialog.session.id, {
+        title: dialog.title,
+        primaryNodeId: dialog.primaryNodeId,
+        owner: liveOwner,
+      });
+      if (
+        authResetVersionRef.current !== startAuthResetVersion ||
+        forkRequestSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
+      setForkDialog((prev) => (prev === submittingDialog ? null : prev));
+      setForkFallbackError((prev) =>
+        prev?.sessionId === dialog.session.id ? null : prev,
+      );
+    } catch (err) {
+      if (
+        authResetVersionRef.current !== startAuthResetVersion ||
+        forkRequestSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
+      if (!dialogOwnerStillMatches(dialog.primaryNodeId, dialog.owner)) {
+        setForkDialog((prev) => (prev === submittingDialog ? null : prev));
+        return;
+      }
+      const errorPayload = {
+        message: err instanceof Error ? err.message : "Failed to fork session",
+        sessionId: err instanceof ApiError ? err.sessionId : undefined,
+      };
+      setForkDialog((prev) =>
+        prev === submittingDialog
+          ? { ...prev, submitting: false, error: errorPayload }
+          : prev,
+      );
+    }
+  }, [dialogOwnerStillMatches, handleForkSession, resolveOwnerForSession]);
+
+  const handleConfirmDeleteDialog = useCallback(async () => {
+    const dialog = deleteDialogRef.current;
+    if (!dialog || dialog.submitting || !dialog.owner.ownerNodeId) return;
+    const liveOwner = resolveOwnerForSession(dialog.session.id);
+    if (
+      !liveOwner.ready ||
+      liveOwner.ownerNodeId !== dialog.owner.ownerNodeId ||
+      (liveOwner.isRemote && !liveOwner.hasApiKey)
+    ) {
+      return;
+    }
+    const targetId = dialog.session.id;
+    const startAuthResetVersion = authResetVersionRef.current;
+    const requestSeq = ++deleteRequestSeqRef.current;
+    const capturedOwnerNodeId = dialog.owner.ownerNodeId;
+
+    const ownersStillMatch = () =>
+      dialogOwnerStillMatches(dialog.primaryNodeId, dialog.owner, {
+        requireApiKey: true,
+      });
+
+    const submittingDialog: ActiveDeleteDialog = {
+      ...dialog,
+      submitting: true,
+      error: null,
+    };
+    setDeleteDialog((prev) => (prev === dialog ? submittingDialog : prev));
+    try {
+      await deleteSession(targetId, capturedOwnerNodeId);
+      if (
+        authResetVersionRef.current !== startAuthResetVersion ||
+        deleteRequestSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
+      if (!ownersStillMatch()) {
+        setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
+        return;
+      }
+      const stillOpen = deleteDialogRef.current === submittingDialog;
+      setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
+      handleDeadSelectedSession(targetId, undefined, { explicitDelete: true });
+      if (stillOpen) {
+        announceStatus("Session deleted");
+        restoreDesktopFocusAfterDelete(
+          targetId,
+          dialog.focusFallbackNextId,
+          dialog.focusFallbackPrevId,
+        );
+      }
+    } catch (err) {
+      if (
+        authResetVersionRef.current !== startAuthResetVersion ||
+        deleteRequestSeqRef.current !== requestSeq
+      ) {
+        return;
+      }
+      if (!ownersStillMatch()) {
+        setDeleteDialog((prev) => (prev === submittingDialog ? null : prev));
+        return;
+      }
+      // If a matching confirmed `session_removed` (`deleted: true`) SSE or
+      // `bufferedDeletedIds` already closed the dialog and removed the session,
+      // treat as succeeded.
+      if (
+        deleteDialogRef.current !== submittingDialog &&
+        removedSessionReasonsRef.current.get(targetId)?.deleted === true
+      ) {
+        return;
+      }
+      if (isAuthOrOriginError(err)) {
+        void checkAuth();
+      } else if (err instanceof ApiError && err.status === 409) {
+        void loadInitialData();
+      }
+      const message =
+        err instanceof Error ? err.message : "Failed to delete session";
+      setDeleteDialog((prev) =>
+        prev === submittingDialog
+          ? { ...prev, submitting: false, error: message }
+          : prev,
+      );
+    }
+  }, [
+    announceStatus,
+    checkAuth,
+    dialogOwnerStillMatches,
+    handleDeadSelectedSession,
+    loadInitialData,
+    resolveOwnerForSession,
+    restoreDesktopFocusAfterDelete,
+  ]);
 
   const handleRenameSession = useCallback(
     async (sessionId: string, title: string) => {
@@ -3143,6 +3739,19 @@ export function App() {
     pinRevision,
     retired,
   );
+  pruneDeletedPinsRef.current = pins.pruneDeletedPins;
+  clearPrunedSessionIdRef.current = pins.clearPrunedSessionId;
+  const lastPinErrorRef = useRef("");
+  useEffect(() => {
+    if (
+      pins.error &&
+      pins.error !== lastPinErrorRef.current &&
+      selectedSessionId
+    ) {
+      announceStatus(pins.error);
+    }
+    lastPinErrorRef.current = pins.error;
+  }, [pins.error, selectedSessionId, announceStatus]);
   const selectedSessionConfigurable = Boolean(
     selectedRow?.capabilities.configureSession,
   );
@@ -3585,6 +4194,11 @@ export function App() {
             theme={theme}
             onSelectSession={handleSelectSession}
             onRenameSession={handleRenameSession}
+            onForkSession={handleOpenForkDialog}
+            onDeleteSession={handleOpenDeleteDialog}
+            forkingSessionId={forkingSessionId}
+            forkInFlight={forkingSessionId !== null}
+            resolveOwner={resolveOwnerForSession}
             onRefresh={() => {
               reloadPins((n) => n + 1);
               void loadInitialData();
@@ -3766,7 +4380,31 @@ export function App() {
                 }
                 forkDisabled={forkingSessionId !== null || !ownerReady}
                 ownerReady={ownerReady}
-                onForkSession={handleForkSession}
+                sessionOwner={
+                  selectedSession
+                    ? resolveOwnerForSession(selectedSession.id)
+                    : undefined
+                }
+                isPinned={
+                  selectedSession ? pins.byId.has(selectedSession.id) : false
+                }
+                canPin={selectedSession ? pins.canPin(selectedSession) : false}
+                pinSaving={pins.saving}
+                onTogglePin={
+                  pins.enabled ? (session) => pins.toggle(session) : undefined
+                }
+                onForkSession={handleOpenForkDialog}
+                onDeleteSession={handleOpenDeleteDialog}
+                forkError={
+                  forkFallbackError &&
+                  forkFallbackError.sessionId === selectedSessionId
+                    ? {
+                        message: forkFallbackError.message,
+                        sessionId: forkFallbackError.forkedSessionId,
+                      }
+                    : null
+                }
+                onDismissForkError={() => setForkFallbackError(null)}
                 replyDrafts={drafts}
                 onRetryReply={retryReply}
                 onRefreshLiveSession={
@@ -3886,6 +4524,74 @@ export function App() {
           />
         </Suspense>
       )}
+
+      {forkDialog && (
+        <ForkSessionDialog
+          session={forkDialog.session}
+          ownerName={forkDialog.owner.ownerName}
+          title={forkDialog.title}
+          submitting={forkDialog.submitting}
+          hostStatus={getSessionHostStatus(
+            resolveOwnerForSession(forkDialog.session.id),
+            globalConn,
+          )}
+          error={forkDialog.error}
+          onTitleChange={(next) => {
+            setForkDialog((prev) =>
+              prev ? { ...prev, title: next, error: null } : null,
+            );
+          }}
+          onCancel={() => {
+            if (forkDialog.error?.sessionId) {
+              setForkFallbackError({
+                sessionId: forkDialog.session.id,
+                message: forkDialog.error.message,
+                forkedSessionId: forkDialog.error.sessionId,
+              });
+            }
+            setForkDialog(null);
+          }}
+          onConfirm={() => {
+            void handleConfirmForkDialog();
+          }}
+          onOpenUncertainFork={(targetId) => {
+            setForkDialog(null);
+            setForkFallbackError(null);
+            handleSelectSession(targetId);
+          }}
+        />
+      )}
+
+      {deleteDialog && (
+        <DeleteSessionDialog
+          session={deleteDialog.session}
+          ownerName={deleteDialog.owner.ownerName}
+          hasUnsentDraft={deleteDialog.hasUnsentDraft}
+          submitting={deleteDialog.submitting}
+          hostStatus={getSessionHostStatus(
+            resolveOwnerForSession(deleteDialog.session.id),
+            globalConn,
+          )}
+          error={deleteDialog.error}
+          onCancel={() => setDeleteDialog(null)}
+          onConfirm={() => {
+            void handleConfirmDeleteDialog();
+          }}
+        />
+      )}
+
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="pointer-events-none fixed inset-x-0 bottom-5 z-50 flex justify-center px-4"
+      >
+        {statusNotice && (
+          <div className="rounded-xl border border-slate-200/90 bg-slate-900 px-3.5 py-2 text-xs font-medium text-white shadow-lg dark:border-slate-700 dark:bg-slate-100 dark:text-slate-900">
+            {statusNotice}
+          </div>
+        )}
+      </div>
 
       {remoteModalOpen && (
         <Suspense fallback={null}>

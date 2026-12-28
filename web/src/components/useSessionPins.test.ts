@@ -112,3 +112,74 @@ it("lets fast pins resolve past a slow peer and reports errors while learning pr
     set.mockRestore();
   }
 });
+
+it("pruneDeletedPins removes only explicitly deleted IDs without clearing unrelated unavailable pins", async () => {
+  const peer = {
+    id: "ep1",
+    nodeId: "peer-node",
+    enabled: false,
+    status: "unreachable",
+  } as EndpointPublicView;
+  const list = vi
+    .spyOn(api, "fetchPins")
+    .mockResolvedValue([
+      { sessionId: "codex:del" },
+      { sessionId: "codex:keep" },
+      { sessionId: "codex:peer-offline", nodeId: "peer-node" },
+    ]);
+  const get = vi
+    .spyOn(api, "fetchSession")
+    .mockImplementation(async (id) => ({ id }) as UnifiedSession);
+  const rows = [
+    { id: "codex:del" } as UnifiedSession,
+    { id: "codex:keep" } as UnifiedSession,
+  ];
+  const endpoints = [peer];
+  const retired = () => false;
+  const { result, rerender, unmount } = renderHook(
+    ({
+      selected,
+      listRows,
+    }: {
+      selected: string | null;
+      listRows: UnifiedSession[];
+    }) =>
+      useSessionPins(
+        true,
+        "local-node",
+        endpoints,
+        listRows,
+        selected,
+        0,
+        retired,
+      ),
+    {
+      initialProps: { selected: "codex:del" as string | null, listRows: rows },
+    },
+  );
+  try {
+    await waitFor(() =>
+      expect(result.current.byId.has("codex:del")).toBe(true),
+    );
+    expect(result.current.recent.some((s) => s.id === "codex:del")).toBe(true);
+    expect(result.current.unavailable.length).toBe(1);
+
+    act(() => {
+      result.current.pruneDeletedPins(["codex:del"]);
+    });
+    // Selected session and rows update as App clears the deleted session.
+    rerender({ selected: null, listRows: [rows[1]] });
+
+    expect(result.current.byId.has("codex:del")).toBe(false);
+    expect(result.current.byId.has("codex:keep")).toBe(true);
+    expect(result.current.recent.some((s) => s.id === "codex:del")).toBe(false);
+    // Disabled/offline peer pin remains intact in unavailable pins.
+    expect(result.current.unavailable).toEqual([
+      { sessionId: "codex:peer-offline", nodeId: "peer-node" },
+    ]);
+  } finally {
+    unmount();
+    list.mockRestore();
+    get.mockRestore();
+  }
+});

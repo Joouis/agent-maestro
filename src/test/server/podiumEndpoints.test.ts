@@ -243,6 +243,13 @@ function createMockDriver(options: {
       });
       return forked;
     },
+    async deleteSession(nativeId) {
+      if (!sessions.has(nativeId)) {
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      sessions.delete(nativeId);
+      eventsByNative.delete(nativeId);
+    },
     startWatching(onDelta, onEvent) {
       watching = true;
       onGlobalDelta = onDelta;
@@ -4095,6 +4102,368 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
             c.abort();
           }
           await Promise.all(openPromises);
+        }
+      });
+
+      test("federated DELETE requires matching ownerNodeId, forwards to peer, preserves deleted: true SSE, and evicts cache", async () => {
+        const addB = await fetch(`http://127.0.0.1:${portA}/api/v1/endpoints`, {
+          method: "POST",
+          headers: authHeadersA(),
+          body: JSON.stringify({
+            name: "Host B",
+            baseUrl: `http://127.0.0.1:${portB}`,
+            apiKey: PEER_B_KEY,
+          }),
+        });
+        assert.strictEqual(addB.status, 201);
+        const epB = (await addB.json()) as { id: string; nodeId?: string };
+
+        // Wait for Host B sessions to appear in unified list and discover peer nodeId.
+        const ownerNodeId = epB.nodeId!;
+        assert.ok(ownerNodeId);
+        let fedSession: UnifiedSession | undefined;
+        for (let attempt = 0; attempt < 40; attempt++) {
+          const res = await fetch(`http://127.0.0.1:${portA}/api/v1/sessions`, {
+            headers: authHeadersA(),
+          });
+          const list = (await res.json()) as UnifiedSession[];
+          fedSession = list.find((s) => s.endpointId === epB.id);
+          if (fedSession) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        assert.ok(fedSession);
+        const fedId = fedSession.id;
+
+        // 1. Missing ownerNodeId -> 400 invalid_request.
+        const missingOwner = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(fedId)}`,
+          { method: "DELETE", headers: authHeadersA() },
+        );
+        assert.strictEqual(missingOwner.status, 400);
+
+        // 2. Wrong ownerNodeId -> 409 endpoint_modified.
+        const wrongOwner = await fetch(
+          `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(fedId)}?ownerNodeId=99999999-9999-4999-8999-999999999999`,
+          { method: "DELETE", headers: authHeadersA() },
+        );
+        assert.strictEqual(wrongOwner.status, 409);
+        assert.strictEqual(
+          ((await wrongOwner.json()) as { code?: string }).code,
+          "endpoint_modified",
+        );
+
+        // 3. Subscribe to Primary global SSE and verify deleted: true propagates.
+        const sseCtrl = new AbortController();
+        const receivedRemoved: Array<{
+          sessionId?: string;
+          deleted?: boolean;
+        }> = [];
+        let sseOpen = false;
+        const sseTask = safePeerSseRequest({
+          baseUrl: `http://127.0.0.1:${portA}`,
+          path: "/api/v1/events",
+          headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+          connectTimeoutMs: 3_000,
+          idleTimeoutMs: 5_000,
+          maxFrameBytes: 64 * 1024,
+          signal: sseCtrl.signal,
+          onOpen: () => {
+            sseOpen = true;
+          },
+          onFrame: (f) => {
+            if (f.event === "session_removed") {
+              try {
+                receivedRemoved.push(
+                  JSON.parse(f.data) as {
+                    sessionId?: string;
+                    deleted?: boolean;
+                  },
+                );
+              } catch {
+                // ignore
+              }
+            }
+          },
+        }).catch(() => undefined);
+
+        try {
+          await waitForCondition(() => sseOpen);
+
+          // 4. Valid DELETE with matching ownerNodeId succeeds with 200 and evicts session.
+          const delRes = await fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(fedId)}?ownerNodeId=${encodeURIComponent(ownerNodeId)}`,
+            { method: "DELETE", headers: authHeadersA() },
+          );
+          assert.strictEqual(delRes.status, 200);
+          assert.deepStrictEqual(await delRes.json(), {
+            deleted: true,
+            sessionId: fedId,
+          });
+
+          await waitForCondition(() =>
+            receivedRemoved.some(
+              (r) => r.sessionId === fedId && r.deleted === true,
+            ),
+          );
+
+          // Unified session list no longer returns the deleted federated session.
+          const afterList = (await (
+            await fetch(`http://127.0.0.1:${portA}/api/v1/sessions`, {
+              headers: authHeadersA(),
+            })
+          ).json()) as UnifiedSession[];
+          assert.strictEqual(
+            afterList.some((s) => s.id === fedId),
+            false,
+          );
+        } finally {
+          sseCtrl.abort();
+          await sseTask;
+        }
+      });
+
+      test("proxyDeleteSession broadcasts immediately during syncingSnapshot, survives snapshot retry, and returns 504 without retrying on timeout", async () => {
+        const peerNodeId = "77777777-7777-4777-8777-777777777777";
+        const targetRemote = makeBaseSession(
+          "sync-del-1",
+          "Delete during sync",
+          wsB,
+        );
+        const timeoutRemote = makeBaseSession(
+          "timeout-del-1",
+          "Timeout delete",
+          wsB,
+        );
+        const survivorRemote = makeBaseSession("survivor-1", "Survivor", wsB);
+
+        let snapshotCalls = 0;
+        let firstSnapshotEntered: (() => void) | undefined;
+        const firstSnapshotEnteredPromise = new Promise<void>((r) => {
+          firstSnapshotEntered = r;
+        });
+        let failFirstSnapshot: (() => void) | undefined;
+        let deleteTimeoutHits = 0;
+        let releaseTimedOutDelete: (() => void) | undefined;
+
+        const customPort = await findFreePort();
+        const customPeer = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: "Agent Maestro" }));
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                nodeId: peerNodeId,
+                hostname: "sync-del-peer",
+                version: "3.0.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              }),
+            );
+            return;
+          }
+          if (req.url?.startsWith("/api/v1/events")) {
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream; charset=utf-8",
+            });
+            res.write(": connected\n\n");
+            return;
+          }
+          if (req.method === "GET" && req.url?.startsWith("/api/v1/sessions")) {
+            snapshotCalls += 1;
+            if (snapshotCalls === 1) {
+              firstSnapshotEntered?.();
+              failFirstSnapshot = () => {
+                if (!res.writableEnded) {
+                  res.writeHead(500, { "Content-Type": "application/json" });
+                  res.end(
+                    JSON.stringify({ message: "transient snapshot error" }),
+                  );
+                }
+              };
+              return;
+            }
+            // Retry snapshot still includes targetRemote (simulating stale peer read);
+            // syncDeletedIds must filter it out and include it in bufferedDeletedIds.
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify([targetRemote, timeoutRemote, survivorRemote]),
+            );
+            return;
+          }
+          if (
+            req.method === "DELETE" &&
+            req.url?.startsWith(
+              `/api/v1/sessions/${encodeURIComponent(targetRemote.id)}`,
+            )
+          ) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({ deleted: true, sessionId: targetRemote.id }),
+            );
+            return;
+          }
+          if (
+            req.method === "DELETE" &&
+            req.url?.startsWith(
+              `/api/v1/sessions/${encodeURIComponent(timeoutRemote.id)}`,
+            )
+          ) {
+            deleteTimeoutHits += 1;
+            releaseTimedOutDelete = () => {
+              if (!res.writableEnded) {
+                res.destroy();
+              }
+            };
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        await new Promise<void>((r) =>
+          customPeer.listen(customPort, "127.0.0.1", r),
+        );
+
+        const pPort = await findFreePort();
+        const pFake = createFakeContext("88888888-8888-4888-8888-888888888888");
+        const pHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const pProxy = new ProxyServer(pPort, pFake.context, {
+          sessionHub: pHub,
+          webDistDir: tmpDir,
+          podiumSseKeepAliveMs: 250,
+          getMultiEndpoint: () => true,
+          endpointManagerOptions: {
+            hostname: "sync-del-primary",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            reconnectBackoffBaseMs: 60,
+            jsonTimeoutMs: 200,
+            mutationTimeoutMs: 200,
+          },
+        });
+        pProxy.setAdminApiKey(PRIMARY_KEY);
+        await pProxy.start();
+
+        const sseCtrl = new AbortController();
+        const removedEvents: Array<{ sessionId?: string; deleted?: boolean }> =
+          [];
+        const syncEvents: Array<{
+          sessions?: Array<{ id: string }>;
+          bufferedDeletedIds?: string[];
+        }> = [];
+        let sseOpen = false;
+        let sseTask: Promise<void> | undefined;
+
+        try {
+          const addRes = await fetch(
+            `http://127.0.0.1:${pPort}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Sync Del Peer",
+                baseUrl: `http://127.0.0.1:${customPort}`,
+                apiKey: "sync-del-key",
+              }),
+            },
+          );
+          assert.strictEqual(addRes.status, 201);
+          const ep = (await addRes.json()) as { id: string };
+          const fedTargetId = `ep:${ep.id}:${targetRemote.id}`;
+          const fedTimeoutId = `ep:${ep.id}:${timeoutRemote.id}`;
+
+          sseTask = safePeerSseRequest({
+            baseUrl: `http://127.0.0.1:${pPort}`,
+            path: "/api/v1/events",
+            headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            connectTimeoutMs: 3_000,
+            idleTimeoutMs: 5_000,
+            maxFrameBytes: 128 * 1024,
+            signal: sseCtrl.signal,
+            onOpen: () => {
+              sseOpen = true;
+            },
+            onFrame: (f) => {
+              if (f.event === "session_removed") {
+                removedEvents.push(
+                  JSON.parse(f.data) as {
+                    sessionId?: string;
+                    deleted?: boolean;
+                  },
+                );
+              } else if (f.event === "endpoint_sessions_sync") {
+                syncEvents.push(
+                  JSON.parse(f.data) as {
+                    sessions?: Array<{ id: string }>;
+                    bufferedDeletedIds?: string[];
+                  },
+                );
+              }
+            },
+          }).catch(() => undefined);
+
+          await waitForCondition(() => sseOpen);
+          await firstSnapshotEnteredPromise;
+
+          // 1. Delete while first snapshot GET is still in flight -> immediate broadcast.
+          const delRes = await fetch(
+            `http://127.0.0.1:${pPort}/api/v1/sessions/${encodeURIComponent(fedTargetId)}?ownerNodeId=${encodeURIComponent(peerNodeId)}`,
+            { method: "DELETE", headers: authHeadersA() },
+          );
+          assert.strictEqual(delRes.status, 200);
+          await waitForCondition(() =>
+            removedEvents.some(
+              (ev) => ev.sessionId === fedTargetId && ev.deleted === true,
+            ),
+          );
+
+          // 2. Fail first snapshot -> retry snapshot reconciles without resurrecting fedTargetId.
+          failFirstSnapshot?.();
+          await waitForCondition(() =>
+            syncEvents.some(
+              (ev) =>
+                ev.sessions?.some(
+                  (s) => s.id === `ep:${ep.id}:${survivorRemote.id}`,
+                ) && ev.bufferedDeletedIds?.includes(fedTargetId),
+            ),
+          );
+          const finalSync = syncEvents.find((ev) =>
+            ev.sessions?.some(
+              (s) => s.id === `ep:${ep.id}:${survivorRemote.id}`,
+            ),
+          );
+          assert.strictEqual(
+            finalSync?.sessions?.some((s) => s.id === fedTargetId),
+            false,
+          );
+
+          // 3. Timed-out DELETE returns 504 endpoint_outcome_unknown and NEVER retries.
+          const timeoutRes = await fetch(
+            `http://127.0.0.1:${pPort}/api/v1/sessions/${encodeURIComponent(fedTimeoutId)}?ownerNodeId=${encodeURIComponent(peerNodeId)}`,
+            { method: "DELETE", headers: authHeadersA() },
+          );
+          assert.strictEqual(timeoutRes.status, 504);
+          assert.strictEqual(
+            ((await timeoutRes.json()) as { code?: string }).code,
+            "endpoint_outcome_unknown",
+          );
+          assert.strictEqual(deleteTimeoutHits, 1);
+        } finally {
+          releaseTimedOutDelete?.();
+          sseCtrl.abort();
+          if (sseTask) {
+            await sseTask;
+          }
+          await pProxy.stop().catch(() => undefined);
+          customPeer.closeAllConnections?.();
+          await new Promise<void>((r) => customPeer.close(() => r()));
         }
       });
     },

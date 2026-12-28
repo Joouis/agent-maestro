@@ -84,7 +84,11 @@ export class ExternalReplies {
       ...(offer.questionId ? { status: "waiting_question" as const } : {}),
       externalReplyContext: this.context(session, offer),
       externalReplyToken: offer.token,
-      capabilities: { ...session.capabilities, replyToExternalSession: true },
+      capabilities: {
+        ...session.capabilities,
+        replyToExternalSession: true,
+        deleteSession: false,
+      },
     };
   }
 
@@ -127,6 +131,7 @@ export class ExternalReplies {
         approveInteraction: false,
         configureSession: false,
         renameSession: false,
+        deleteSession: false,
       },
     };
     if (current?.until === Infinity) {
@@ -208,6 +213,24 @@ export class ExternalReplies {
     this.prune();
     const current = this.offers.get(id);
     return !!current?.pending && current.until > this.now();
+  }
+
+  clearSession(id: string): void {
+    this.offers.delete(id);
+    const prefix = `${JSON.stringify([id, ""])}`;
+    // Remove attempts belonging to this session id.
+    for (const key of Array.from(this.attempts.keys())) {
+      try {
+        const parsed = JSON.parse(key) as unknown;
+        if (Array.isArray(parsed) && parsed[0] === id) {
+          this.attempts.delete(key);
+        }
+      } catch {
+        if (key.startsWith(prefix)) {
+          this.attempts.delete(key);
+        }
+      }
+    }
   }
 
   async status(

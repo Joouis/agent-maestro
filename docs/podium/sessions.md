@@ -81,6 +81,17 @@ The December 11 experiments identified a different persistence boundary for each
 
 A native operation can succeed before naming, permission reconciliation or metadata publication finishes. Preserve a known child ID when reporting an uncertain outcome. A browser should check the list before asking to create another child.
 
+## Delete
+
+`DELETE /api/v1/sessions/{id}` permanently removes an idle session using each agent's native delete mechanism or verified disk contract. The request requires Admin authentication when enabled and verifies `ownerNodeId` on paired endpoints before forwarding.
+
+- Active turns, pending interactions, externally attached or locked sessions, unknown lock probes, queued replies, and concurrent mutations fail closed with `409`.
+- **Codex** runs `thread/queue/list` and `thread/delete` over a short-lived private app-server (`experimentalApi: true`) and cleans `.podium-forks/<id>.json`.
+- **Claude Code** validates a single exact-case transcript, writes SHA-256 tombstones under `state/deleted-transcripts/`, removes companion files/directories while preserving `file-history/`, and unlinks `<id>.jsonl` last.
+- **GitHub Copilot CLI** rechecks external locks and `.workspace-fork.lock`, removes companion entries, unlinks `events.jsonl` as the commit point, cleans dead lock files, and best-effort prunes `session-store.db`.
+- **Antigravity CLI** runs `agy conversations clean --yes <id>` on the default Antigravity home directory and reconciles `conversations/` and `brain/` artifacts.
+- Confirmed deletion emits `session_removed` with `deleted: true` and cleans up primary pins best-effort. Uncertain timeouts return `504 endpoint_outcome_unknown` without retrying automatically.
+
 ## Retries and duplicate creation
 
 [SessionHub](../../src/agents/sessionHub.ts) keeps a bounded, in-memory record keyed separately for creation and fork. A request ID denotes one intentional operation. The creation fingerprint includes the agent, directory, trimmed text and normalized configuration. A fork uses the source ID and normalized optional title.

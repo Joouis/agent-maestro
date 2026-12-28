@@ -16,7 +16,7 @@ The [user guide](../../README.md#podium-remote-companion-ui) describes gestures 
 
 On narrow screens, pulling down from the top of the sessions list runs the same refresh as the toolbar button. The list follows the finger with increasing resistance. Three dots brighten at the release threshold and pulse while refreshing. Screen readers announce the gesture state. Preserve the current view, filters, pins and drafts.
 
-A list refresh can omit an open session. Keep the conversation and unsent text through a partial response, temporary disconnect or delayed detail request. Retire state on confirmed deletion, endpoint replacement, sign-out or a change of primary identity. A reload loses in-memory state. [Updating an installed app](notifications.md#updates-and-caching) explains the reload warning.
+A list refresh can omit an open session. Keep the conversation and unsent text through a partial response, temporary disconnect or delayed detail request. Retire state on confirmed deletion (`session_removed` with `deleted: true`), endpoint replacement, sign-out or a change of primary identity. Secondary session actions (**Rename**, **Pin / Unpin**, **Fork** and **Delete**) live in a shared overflow menu (`…`) on sidebar rows (with right-click on fine-pointer desktops) and in the conversation header, with explicit native confirmation dialogs for Fork and Delete. A reload loses in-memory state. [Updating an installed app](notifications.md#updates-and-caching) explains the reload warning.
 
 ## Finding sessions
 

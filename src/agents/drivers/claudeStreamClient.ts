@@ -13,6 +13,8 @@ export interface ClaudeStreamTransport {
   readonly pid?: number;
   send(line: string): void;
   close(): void;
+  closeAndWait?(timeoutMs?: number): Promise<boolean>;
+  waitForExit?(): Promise<void>;
   onLine(handler: (line: string) => void): void;
   onClose(handler: (reason?: string) => void): void;
 }
@@ -185,10 +187,16 @@ class ClaudeStdioTransport implements ClaudeStreamTransport {
   private readonly stderrDecoder = new StringDecoder("utf8");
   private stderrTail = "";
   private closed = false;
+  private exited = false;
+  private readonly exitPromise: Promise<void>;
+  private resolveExit!: () => void;
   private killTimer?: NodeJS.Timeout;
 
   constructor(spec: ResolvedSpawnSpec) {
     this.usesWindowsCmdWrapper = Boolean(spec.usesWindowsCmdWrapper);
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
     this.child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,
@@ -222,15 +230,25 @@ class ClaudeStdioTransport implements ClaudeStreamTransport {
     });
 
     this.child.once("error", (err) => {
+      if (this.child.pid === undefined) {
+        this.markExited();
+      }
       this.emitClose(`spawn error: ${err.message}`);
     });
 
     this.child.once("exit", (code, signal) => {
+      this.markExited();
       const detail = this.stderrTail.trim();
       const suffix = detail ? ` (${detail.split("\n").pop()})` : "";
       this.emitClose(
         `exited with code=${code ?? "null"} signal=${signal ?? "null"}${suffix}`,
       );
+    });
+
+    this.child.once("close", () => {
+      if (this.child.pid === undefined) {
+        this.markExited();
+      }
     });
   }
 
@@ -247,6 +265,16 @@ class ClaudeStdioTransport implements ClaudeStreamTransport {
 
   close(): void {
     if (this.closed) {
+      if (!this.exited) {
+        if (this.killTimer) {
+          clearTimeout(this.killTimer);
+          this.killTimer = undefined;
+        }
+        this.killTimer = terminateChildProcess(this.child, {
+          usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
+          graceMs: 250,
+        });
+      }
       return;
     }
     this.closed = true;
@@ -254,6 +282,69 @@ class ClaudeStdioTransport implements ClaudeStreamTransport {
       usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
       graceMs: CHILD_KILL_GRACE_MS,
     });
+  }
+
+  async closeAndWait(timeoutMs = CHILD_KILL_GRACE_MS): Promise<boolean> {
+    const budget = Math.max(50, timeoutMs);
+    const graceMs = Math.max(25, Math.floor(budget / 2));
+    if (!this.closed) {
+      this.closed = true;
+      this.killTimer = terminateChildProcess(this.child, {
+        usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
+        graceMs,
+      });
+    } else if (!this.exited) {
+      if (this.killTimer) {
+        clearTimeout(this.killTimer);
+        this.killTimer = undefined;
+      }
+      this.killTimer = terminateChildProcess(this.child, {
+        usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
+        graceMs,
+      });
+    }
+    if (
+      this.exited ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    ) {
+      this.markExited();
+      return true;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.exitPromise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), budget);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  waitForExit(): Promise<void> {
+    if (
+      this.exited ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    ) {
+      this.markExited();
+      return Promise.resolve();
+    }
+    return this.exitPromise;
+  }
+
+  private markExited(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit();
   }
 
   private closeWithReason(reason: string): void {
@@ -503,13 +594,38 @@ export class ClaudeStreamClient {
 
   close(): void {
     if (this.closed) {
+      this.transport?.close();
       return;
     }
     this.closed = true;
     this.connected = false;
     this.rejectAllPending(this.sessionMismatchError ?? "closed by client");
     this.transport?.close();
-    this.transport = undefined;
+  }
+
+  async closeAndWait(timeoutMs = CHILD_KILL_GRACE_MS): Promise<boolean> {
+    if (!this.closed) {
+      this.closed = true;
+      this.connected = false;
+      this.rejectAllPending(this.sessionMismatchError ?? "closed by client");
+    }
+    const transport = this.transport;
+    if (!transport) {
+      return true;
+    }
+    if (transport.closeAndWait) {
+      return transport.closeAndWait(timeoutMs);
+    }
+    transport.close();
+    return true;
+  }
+
+  waitForExit(): Promise<void> {
+    const transport = this.transport;
+    if (transport?.waitForExit) {
+      return transport.waitForExit();
+    }
+    return Promise.resolve();
   }
 
   private createDefaultStdioTransport(): ClaudeStreamTransport {

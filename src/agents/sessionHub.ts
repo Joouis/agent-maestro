@@ -127,6 +127,9 @@ export class SessionHub {
     string,
     MutationIdempotencyEntry<CreateSessionResult | ForkSessionResult>
   >();
+  private readonly inFlightDeletes = new Set<string>();
+  private readonly activeMutations = new Map<string, number>();
+  private readonly suppressedDeleteDeltas = new Map<string, SessionDelta>();
   private readonly idleGraceMs: number;
   private readonly createIdempotencyTtlMs: number;
   private readonly now: () => number;
@@ -217,6 +220,7 @@ export class SessionHub {
               renameSession: false,
               configureSession: false,
               createSession: false,
+              deleteSession: false,
             },
             warnings: [error instanceof Error ? error.message : String(error)],
           };
@@ -319,37 +323,68 @@ export class SessionHub {
     return this.externalReplies.status(driver, sessionId, nativeId, input);
   }
 
+  private enterSessionMutation(sessionId: string): () => void {
+    if (this.inFlightDeletes.has(sessionId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Session deletion is currently in progress",
+      );
+    }
+    this.activeMutations.set(
+      sessionId,
+      (this.activeMutations.get(sessionId) ?? 0) + 1,
+    );
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const next = (this.activeMutations.get(sessionId) ?? 1) - 1;
+      if (next <= 0) {
+        this.activeMutations.delete(sessionId);
+      } else {
+        this.activeMutations.set(sessionId, next);
+      }
+    };
+  }
+
   async sendMessage(
     sessionId: string,
     input: SendMessageInput,
   ): Promise<SendMessageResult> {
-    if (input.mode === "externalReply") {
-      const parsed = parseSessionId(sessionId);
-      const driver = parsed && this.drivers.get(parsed.agentId);
-      if (!parsed || !driver) {
-        throw new AgentControlError("session_not_found", "Session not found");
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      if (input.mode === "externalReply") {
+        const parsed = parseSessionId(sessionId);
+        const driver = parsed && this.drivers.get(parsed.agentId);
+        if (!parsed || !driver) {
+          throw new AgentControlError("session_not_found", "Session not found");
+        }
+        return await this.externalReplies.send(
+          driver,
+          sessionId,
+          parsed.nativeId,
+          input,
+        );
       }
-      return this.externalReplies.send(
-        driver,
-        sessionId,
-        parsed.nativeId,
-        input,
-      );
+      if (this.externalReplies.pending(sessionId)) {
+        throw new AgentControlError(
+          "session_busy",
+          "Waiting for the external client to pick up the previous message",
+        );
+      }
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.sendMessage) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support sending messages`,
+        );
+      }
+      return await driver.sendMessage(nativeId, input);
+    } finally {
+      releaseMutation();
     }
-    if (this.externalReplies.pending(sessionId)) {
-      throw new AgentControlError(
-        "session_busy",
-        "Waiting for the external client to pick up the previous message",
-      );
-    }
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.sendMessage) {
-      throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support sending messages`,
-      );
-    }
-    return driver.sendMessage(nativeId, input);
   }
 
   async createSession(input: CreateSessionInput): Promise<CreateSessionResult> {
@@ -636,22 +671,27 @@ export class SessionHub {
     const clientRequestId = input.clientRequestId?.trim() || undefined;
 
     const executeFork = async (): Promise<ForkSessionResult> => {
-      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-      if (!driver.forkSession) {
-        throw new AgentControlError(
-          "unsupported",
-          `Agent "${driver.id}" does not support forking sessions`,
-        );
+      const releaseMutation = this.enterSessionMutation(sessionId);
+      try {
+        const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+        if (!driver.forkSession) {
+          throw new AgentControlError(
+            "unsupported",
+            `Agent "${driver.id}" does not support forking sessions`,
+          );
+        }
+        const forkedSession = await driver.forkSession(nativeId, {
+          ...(normalizedTitle ? { title: normalizedTitle } : {}),
+          canonicalCwd: input.canonicalCwd,
+          cwdIdentity: input.cwdIdentity,
+        });
+        return {
+          session: forkedSession,
+          forkedFrom: sessionId,
+        };
+      } finally {
+        releaseMutation();
       }
-      const forkedSession = await driver.forkSession(nativeId, {
-        ...(normalizedTitle ? { title: normalizedTitle } : {}),
-        canonicalCwd: input.canonicalCwd,
-        cwdIdentity: input.cwdIdentity,
-      });
-      return {
-        session: forkedSession,
-        forkedFrom: sessionId,
-      };
     };
 
     if (!clientRequestId) {
@@ -723,14 +763,19 @@ export class SessionHub {
   }
 
   async interruptTurn(sessionId: string): Promise<void> {
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.interruptTurn) {
-      throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support interrupting turns`,
-      );
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.interruptTurn) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support interrupting turns`,
+        );
+      }
+      return await driver.interruptTurn(nativeId);
+    } finally {
+      releaseMutation();
     }
-    return driver.interruptTurn(nativeId);
   }
 
   async respondInteraction(
@@ -738,41 +783,157 @@ export class SessionHub {
     requestId: string,
     reply: InteractionReply,
   ): Promise<void> {
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.respondInteraction) {
-      throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support responding to interactions`,
-      );
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.respondInteraction) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support responding to interactions`,
+        );
+      }
+      return await driver.respondInteraction(nativeId, requestId, reply);
+    } finally {
+      releaseMutation();
     }
-    return driver.respondInteraction(nativeId, requestId, reply);
   }
 
   async renameSession(
     sessionId: string,
     title: string,
   ): Promise<UnifiedSession> {
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.renameSession) {
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.renameSession) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support renaming sessions`,
+        );
+      }
+      const normalized = normalizeSessionTitle(title);
+      if (!normalized) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session title cannot be empty",
+        );
+      }
+      if (normalized.length > MAX_SESSION_TITLE_LENGTH) {
+        throw new AgentControlError(
+          "unsupported",
+          `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+        );
+      }
+      return await driver.renameSession(nativeId, normalized);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    if (this.disposed) {
       throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support renaming sessions`,
+        "runtime_unavailable",
+        "Session hub has been disposed",
       );
     }
-    const normalized = normalizeSessionTitle(title);
-    if (!normalized) {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (!driver) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (!driver.deleteSession) {
       throw new AgentControlError(
         "unsupported",
-        "Session title cannot be empty",
+        `Agent "${driver.id}" does not support deleting sessions`,
       );
     }
-    if (normalized.length > MAX_SESSION_TITLE_LENGTH) {
+    // Perform all preflight checks and reserve `inFlightDeletes` strictly
+    // BEFORE entering `try / finally`, so a rejected concurrent Delete never
+    // clears the first caller's reservation.
+    if (
+      this.inFlightDeletes.has(sessionId) ||
+      (this.activeMutations.get(sessionId) ?? 0) > 0
+    ) {
       throw new AgentControlError(
-        "unsupported",
-        `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+        "session_busy",
+        "Another operation is currently in progress for this session",
       );
     }
-    return driver.renameSession(nativeId, normalized);
+    if (this.externalReplies.pending(sessionId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Waiting for the external client to pick up the previous message",
+      );
+    }
+
+    this.inFlightDeletes.add(sessionId);
+    this.suppressedDeleteDeltas.delete(sessionId);
+
+    let succeeded = false;
+    let caughtError: unknown;
+    let hasError = false;
+    let recovered: UnifiedSession | undefined;
+    let bufferedDelta: SessionDelta | undefined;
+
+    try {
+      try {
+        await driver.deleteSession(parsed.nativeId);
+        succeeded = true;
+        this.externalReplies.clearSession(sessionId);
+        this.suppressedDeleteDeltas.delete(sessionId);
+      } catch (error: unknown) {
+        caughtError = error;
+        hasError = true;
+        const shouldRecover =
+          !(error instanceof AgentControlError) ||
+          error.runtimeReleased === true;
+        if (shouldRecover) {
+          try {
+            recovered = await driver.getSession(parsed.nativeId);
+          } catch (recoverErr) {
+            logger.warn(
+              `SessionHub deleteSession recovery getSession failed for ${sessionId}:`,
+              recoverErr,
+            );
+          }
+        }
+        bufferedDelta = this.suppressedDeleteDeltas.get(sessionId);
+        this.suppressedDeleteDeltas.delete(sessionId);
+      }
+    } finally {
+      this.inFlightDeletes.delete(sessionId);
+      this.suppressedDeleteDeltas.delete(sessionId);
+    }
+
+    // Emit strictly AFTER `try / finally` releases `inFlightDeletes` once, so
+    // synchronous globalListeners starting another Delete cannot have their
+    // new reservation cleared by an outer `finally`.
+    if (succeeded) {
+      this.emitGlobal({
+        type: "session_removed",
+        sessionId,
+        deleted: true,
+      });
+      return;
+    }
+
+    if (recovered && recovered.id === sessionId) {
+      this.emitGlobal({
+        type: "session_upsert",
+        sessionId,
+        session: recovered,
+      });
+    } else if (bufferedDelta) {
+      this.emitGlobal(bufferedDelta);
+    }
+
+    if (hasError) {
+      throw caughtError;
+    }
   }
 
   async getAgentConfigOptions(agentId: AgentId): Promise<SessionConfigOptions> {
@@ -810,24 +971,29 @@ export class SessionHub {
     sessionId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.updateSessionConfig) {
-      throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support changing session configuration`,
-      );
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.updateSessionConfig) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support changing session configuration`,
+        );
+      }
+      if (
+        patch.model === undefined &&
+        patch.effort === undefined &&
+        patch.permissionMode === undefined
+      ) {
+        throw new AgentControlError(
+          "unsupported",
+          "At least one configuration field (model, effort, or permissionMode) must be provided",
+        );
+      }
+      return await driver.updateSessionConfig(nativeId, patch);
+    } finally {
+      releaseMutation();
     }
-    if (
-      patch.model === undefined &&
-      patch.effort === undefined &&
-      patch.permissionMode === undefined
-    ) {
-      throw new AgentControlError(
-        "unsupported",
-        "At least one configuration field (model, effort, or permissionMode) must be provided",
-      );
-    }
-    return driver.updateSessionConfig(nativeId, patch);
   }
 
   private async requireSessionDriver(
@@ -1149,6 +1315,15 @@ export class SessionHub {
   }
 
   private emitGlobal(delta: SessionDelta): void {
+    if (
+      this.inFlightDeletes.has(delta.sessionId) &&
+      !(delta.type === "session_removed" && delta.deleted === true)
+    ) {
+      // Buffer only the latest suppressed frame while delete is in flight so
+      // concurrent approvals / external removals can be replayed if delete fails.
+      this.suppressedDeleteDeltas.set(delta.sessionId, delta);
+      return;
+    }
     if (delta.type === "session_removed") {
       for (const entry of this.mutationIdempotency.values()) {
         if (

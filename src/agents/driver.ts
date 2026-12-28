@@ -79,6 +79,7 @@ export interface AgentDriver {
     reply: InteractionReply,
   ): Promise<void>;
   renameSession?(nativeId: string, title: string): Promise<UnifiedSession>;
+  deleteSession?(nativeId: string): Promise<void>;
   /**
    * Returns selectable models, efforts, and permission modes for this agent
    * (optionally scoped to a specific session). Used by Podium session switchers

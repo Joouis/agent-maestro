@@ -6,6 +6,24 @@ export function normalizeSessionTitle(raw: string): string {
   return raw.replace(/\s+/g, " ").trim();
 }
 
+export function deriveForkTitle(
+  sourceTitle: string | undefined,
+  explicitTitle?: string,
+): string {
+  if (explicitTitle) {
+    const normalized = normalizeSessionTitle(explicitTitle);
+    if (normalized.length > 0) {
+      return normalized.slice(0, MAX_SESSION_TITLE_LENGTH);
+    }
+  }
+  const base = normalizeSessionTitle(sourceTitle ?? "") || "Untitled session";
+  const suffix = " (fork)";
+  const maxBaseLen = Math.max(1, MAX_SESSION_TITLE_LENGTH - suffix.length);
+  const clipped =
+    base.length > maxBaseLen ? base.slice(0, maxBaseLen).trimEnd() : base;
+  return `${clipped || "Session"}${suffix}`;
+}
+
 export interface AgentCapabilities {
   discoverSessions: boolean;
   liveTail: boolean;
@@ -16,6 +34,7 @@ export interface AgentCapabilities {
   interruptTurn: boolean;
   forkSession: boolean;
   renameSession: boolean;
+  deleteSession?: boolean;
   configureSession: boolean;
   createSession: boolean;
 }
@@ -333,6 +352,7 @@ export interface SessionDelta {
   session?: UnifiedSession;
   sessionId: string;
   reason?: string;
+  deleted?: true;
 }
 
 export interface AuthStatus {
@@ -512,6 +532,7 @@ export interface UpdateEndpointInput {
 
 export interface EndpointStatusEvent {
   privateTunnel?: boolean;
+  hasApiKey?: boolean;
   endpointId: string;
   status: EndpointStatus;
   latencyMs?: number;
@@ -523,6 +544,7 @@ export interface EndpointStatusEvent {
 export interface EndpointSessionsSyncEvent {
   stale?: boolean;
   liveRequestKeys?: string[];
+  bufferedDeletedIds?: string[];
   endpointId: string;
   generation: number;
   sessions: UnifiedSession[];

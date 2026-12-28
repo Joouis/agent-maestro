@@ -69,6 +69,7 @@ import {
   FORK_SIDECAR_MAX_BYTES,
   type SerializedCwdIdentity,
   assertSafeDescendantDir,
+  checkExactCaseEntry,
   deriveForkTitle,
   isCrossOsStorageHome,
   isSafeNativeId,
@@ -89,6 +90,7 @@ const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: false,
   createSession: false,
+  deleteSession: false,
 };
 
 const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -102,6 +104,7 @@ const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
 };
 
 const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -115,6 +118,7 @@ const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
 };
 
 const AGY_BYPASS_PERMISSION_MODE = "bypassPermissions";
@@ -238,6 +242,8 @@ const CLI_MODELS_FAILURE_BACKOFF_MS = 30_000;
 const MAX_TITLE_LENGTH = 140;
 const AGY_FORK_MARKER_FILENAME = ".podium-fork.json";
 const AGY_FORK_CLOSE_TIMEOUT_MS = 2_000;
+const AGY_CLEAN_TIMEOUT_MS = 30_000;
+const AGY_CLEAN_KILL_GRACE_MS = 2_000;
 
 interface AgyForkMarker {
   forkedFrom: string;
@@ -313,6 +319,8 @@ const ANNOTATION_TITLE_PATTERN = /^title:\s*"((?:[^"\\]|\\.)*)"/m;
 export interface AgyDriverOptions {
   /** Resolves the Antigravity CLI data dir (defaults to `~/.gemini/antigravity-cli`). */
   getAgyHome?: () => string;
+  /** Override home directory used to detect default Antigravity home (for tests). */
+  getHomeDir?: () => string;
   /** Override `agy` binary path/name (default `"agy"`). */
   agyCommand?: string;
   /** Override fallback poll interval (ms) while watching. */
@@ -335,6 +343,31 @@ export interface AgyDriverOptions {
     cwd: string,
     options?: { bypassPermissions?: boolean },
   ) => AcpTransport;
+  /** Override `agy conversations clean` timeout (ms) for tests. */
+  deleteTimeoutMs?: number;
+  /** Injectable `agy conversations clean` runner for unit tests. */
+  runDeleteCommand?: (
+    nativeId: string,
+    timeoutMs: number,
+  ) => Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }>;
+  /** Injectable fail-closed presence lock probe for unit tests. */
+  probePresenceLockForDelete?: (
+    lockPath: string,
+    nativeId: string,
+  ) => Promise<"locked" | "unlocked" | "unknown">;
+  /** Injectable `flock` availability check for tests. */
+  flockAvailable?: boolean;
+  /** Injectable `execFile` runner for tests (used by flock / conversations list). */
+  execFileFn?: (
+    command: string,
+    args: string[],
+    timeoutMs: number,
+  ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 }
 
 interface AgySharedCatalog {
@@ -925,19 +958,75 @@ function runExecFile(
   });
 }
 
-function parseAgyConversationsListActiveIds(stdout: string): Set<string> {
+function parseAgyConversationsListActiveIds(stdout: string): {
+  active: Set<string>;
+  complete: boolean;
+} {
   const active = new Set<string>();
-  for (const rawLine of stdout.split(/\r?\n/)) {
+  const nonEmptyLines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (nonEmptyLines.length === 0) {
+    // Empty stdout from `agy conversations list` is not a confirmed empty listing.
+    return { active, complete: false };
+  }
+  let parsedRows = 0;
+  let declaredCount: number | undefined;
+  let explicitEmpty = false;
+  let complete = true;
+  for (const line of nonEmptyLines) {
     // Format: `<uuid>  <size>  <YYYY-MM-DD HH:MM>  <status>  <title>`
     const match =
       /^([A-Za-z0-9._-]{8,})\s+\S+(?:\s+\S+)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(\S+)/.exec(
-        rawLine.trim(),
+        line,
       );
-    if (match && match[2].toLowerCase() === "active") {
-      active.add(match[1]);
+    if (match) {
+      const status = match[2].toLowerCase();
+      if (status === "active") {
+        parsedRows += 1;
+        active.add(match[1]);
+      } else if (status === "idle") {
+        parsedRows += 1;
+      } else {
+        complete = false;
+      }
+      continue;
     }
+    if (/^no conversations(?:\s+found)?\.?$/i.test(line)) {
+      explicitEmpty = true;
+      continue;
+    }
+    const savedMatch = /^saved conversations:\s*(\d+)\b/i.exec(line);
+    if (savedMatch) {
+      const nextCount = Number.parseInt(savedMatch[1], 10);
+      if (declaredCount !== undefined && declaredCount !== nextCount) {
+        complete = false;
+      }
+      declaredCount = nextCount;
+      continue;
+    }
+    if (
+      /^id\s+size\s+modified\s+status\b/i.test(line) ||
+      /^[-=─\s]{3,}$/.test(line)
+    ) {
+      continue;
+    }
+    // Any unrecognized non-empty line marks the listing incomplete (delete fails closed
+    // while ordinary mutations still retain any active IDs we did parse).
+    complete = false;
   }
-  return active;
+  if (explicitEmpty && (parsedRows > 0 || (declaredCount ?? 0) > 0)) {
+    complete = false;
+  } else if (declaredCount !== undefined) {
+    if (parsedRows !== declaredCount) {
+      complete = false;
+    }
+  } else if (parsedRows === 0 && !explicitEmpty) {
+    // Header-only or separator-only output without an explicit zero-conversation confirmation.
+    complete = false;
+  }
+  return { active, complete };
 }
 
 /**
@@ -951,6 +1040,7 @@ export class AgyDriver implements AgentDriver {
   readonly id = "antigravity" as const;
 
   private readonly getAgyHome: () => string;
+  private readonly getHomeDir: () => string;
   private readonly agyCommand: string;
   private readonly pollIntervalMs: number;
   private readonly platform: NodeJS.Platform;
@@ -962,6 +1052,27 @@ export class AgyDriver implements AgentDriver {
     lockPath: string,
     nativeId: string,
   ) => Promise<boolean>;
+  private readonly probePresenceLockForDeleteOverride?: (
+    lockPath: string,
+    nativeId: string,
+  ) => Promise<"locked" | "unlocked" | "unknown">;
+  private readonly runDeleteCommandOverride?: (
+    nativeId: string,
+    timeoutMs: number,
+  ) => Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }>;
+  private readonly execFileFn: (
+    command: string,
+    args: string[],
+    timeoutMs: number,
+  ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+  private readonly deleteTimeoutMs: number;
+  private readonly deleteGeneration = new Map<string, number>();
+  private readonly closingDeleteHelpers = new Map<string, Set<Promise<void>>>();
   private readonly fetchAcpSessionListOverride?: () => Promise<
     AcpSessionSummary[]
   >;
@@ -1058,9 +1169,10 @@ export class AgyDriver implements AgentDriver {
   private rescanInFlight?: Promise<void>;
 
   constructor(options: AgyDriverOptions = {}) {
+    this.getHomeDir = options.getHomeDir ?? os.homedir;
     this.getAgyHome =
       options.getAgyHome ??
-      (() => path.join(os.homedir(), ".gemini", "antigravity-cli"));
+      (() => path.join(this.getHomeDir(), ".gemini", "antigravity-cli"));
     this.agyCommand = options.agyCommand ?? "agy";
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.platform = options.platform ?? process.platform;
@@ -1075,6 +1187,14 @@ export class AgyDriver implements AgentDriver {
         : () => probeCliVersion(this.agyCommand, { platform: this.platform }));
     this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.isPresenceLockedOverride = options.isPresenceLocked;
+    this.probePresenceLockForDeleteOverride =
+      options.probePresenceLockForDelete;
+    this.runDeleteCommandOverride = options.runDeleteCommand;
+    this.execFileFn = options.execFileFn ?? runExecFile;
+    this.deleteTimeoutMs = options.deleteTimeoutMs ?? AGY_CLEAN_TIMEOUT_MS;
+    if (options.flockAvailable !== undefined) {
+      this.flockAvailableCache = options.flockAvailable;
+    }
     this.fetchAcpSessionListOverride = options.fetchAcpSessionList;
     this.createTransportFn = options.createTransport;
 
@@ -1499,7 +1619,7 @@ export class AgyDriver implements AgentDriver {
     const cliVersionPromise = cliAvailable
       ? this.getCliVersionCached(Boolean(options?.refresh))
       : Promise.resolve(undefined);
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
 
     const warnings: string[] = [];
     let storageReadable = false;
@@ -1566,7 +1686,11 @@ export class AgyDriver implements AgentDriver {
       storageReadable,
       sessionCount,
       capabilities: canControl
-        ? { ...DISCOVERED_AGY_CAPABILITIES, forkSession: true }
+        ? {
+            ...DISCOVERED_AGY_CAPABILITIES,
+            forkSession: true,
+            deleteSession: homeFlags.isDefault,
+          }
         : { ...READ_ONLY_AGY_CAPABILITIES },
       warnings,
     };
@@ -1786,7 +1910,7 @@ export class AgyDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     if (!this.createTransportFn && !homeFlags.supported) {
       throw new AgentControlError(
         "unsupported",
@@ -1796,6 +1920,7 @@ export class AgyDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
 
     const verifiedCwd = await verifyAuthorizedDirectoryIdentity(
       input.canonicalCwd,
@@ -2027,7 +2152,7 @@ export class AgyDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     if (!this.createTransportFn && !homeFlags.supported) {
       throw new AgentControlError(
         "unsupported",
@@ -2129,7 +2254,7 @@ export class AgyDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     if (!this.createTransportFn && !homeFlags.supported) {
       throw new AgentControlError(
         "unsupported",
@@ -2139,6 +2264,7 @@ export class AgyDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
 
     let session = await this.buildSessionSnapshot(nativeId, true);
     if (!session) {
@@ -2210,6 +2336,584 @@ export class AgyDriver implements AgentDriver {
         this.sendAdmissions.set(nativeId, remaining);
       }
     }
+  }
+
+  private retainClosingDeleteHelper(
+    nativeId: string,
+    waitPromise: Promise<void>,
+  ): void {
+    let set = this.closingDeleteHelpers.get(nativeId);
+    if (!set) {
+      set = new Set();
+      this.closingDeleteHelpers.set(nativeId, set);
+    }
+    set.add(waitPromise);
+    void waitPromise
+      .catch(() => undefined)
+      .finally(() => {
+        const current = this.closingDeleteHelpers.get(nativeId);
+        if (!current) {
+          return;
+        }
+        current.delete(waitPromise);
+        if (current.size === 0) {
+          this.closingDeleteHelpers.delete(nativeId);
+        }
+      });
+  }
+
+  private async inspectAgyExactCasePresence(
+    nativeId: string,
+    options?: { strict?: boolean },
+  ): Promise<{
+    hasExact: boolean;
+    hasCaseMismatch: boolean;
+  }> {
+    const agyHome = this.getAgyHome();
+    const brainDir = path.join(agyHome, "brain");
+    const convDir = path.join(agyHome, "conversations");
+    let hasExact = false;
+    let hasCaseMismatch = false;
+
+    try {
+      const brainMatch = await checkExactCaseEntry(brainDir, nativeId);
+      if (brainMatch === "exact") {
+        hasExact = true;
+      } else if (brainMatch === "case_mismatch") {
+        hasCaseMismatch = true;
+      }
+    } catch (error) {
+      if (
+        options?.strict &&
+        (error as NodeJS.ErrnoException)?.code !== "ENOENT"
+      ) {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to inspect Antigravity brain directory before deletion",
+        );
+      }
+    }
+
+    try {
+      const names = await fsPromises.readdir(convDir);
+      const exactPrefix = `${nativeId}.`;
+      const lowerPrefix = exactPrefix.toLowerCase();
+      for (const name of names) {
+        if (name.startsWith(exactPrefix)) {
+          hasExact = true;
+        } else if (name.toLowerCase().startsWith(lowerPrefix)) {
+          hasCaseMismatch = true;
+        }
+      }
+    } catch (error) {
+      if (
+        options?.strict &&
+        (error as NodeJS.ErrnoException)?.code !== "ENOENT"
+      ) {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to inspect Antigravity conversations directory before deletion",
+        );
+      }
+    }
+
+    return { hasExact, hasCaseMismatch };
+  }
+
+  private async assertNotCaseMismatchedMutation(
+    nativeId: string,
+  ): Promise<void> {
+    if (this.createdSessions.has(nativeId)) {
+      return;
+    }
+    const { hasExact, hasCaseMismatch } =
+      await this.inspectAgyExactCasePresence(nativeId);
+    if (!hasExact && hasCaseMismatch) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+  }
+
+  private async checkPresenceLockedForDelete(
+    nativeId: string,
+  ): Promise<"locked" | "unlocked" | "unknown"> {
+    const lockPath = path.join(
+      this.getAgyHome(),
+      "presence",
+      `${nativeId}.lock`,
+    );
+
+    if (this.probePresenceLockForDeleteOverride) {
+      try {
+        return await this.probePresenceLockForDeleteOverride(
+          lockPath,
+          nativeId,
+        );
+      } catch {
+        return "unknown";
+      }
+    }
+
+    if (this.isPresenceLockedOverride) {
+      try {
+        return (await this.isPresenceLockedOverride(lockPath, nativeId))
+          ? "locked"
+          : "unlocked";
+      } catch {
+        return "unknown";
+      }
+    }
+
+    let lockExists = false;
+    try {
+      const st = await fsPromises.lstat(lockPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return "unknown";
+      }
+      lockExists = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        lockExists = false;
+      } else {
+        return "unknown";
+      }
+    }
+
+    if (!lockExists) {
+      return "unlocked";
+    }
+
+    if (this.platform !== "win32") {
+      if (this.flockAvailableCache === undefined) {
+        this.flockAvailableCache = await isCliAvailable(
+          "flock",
+          this.platform,
+        ).catch(() => false);
+      }
+      if (this.flockAvailableCache) {
+        const res = await this.execFileFn(
+          "flock",
+          ["-n", lockPath, "true"],
+          LOCK_PROBE_TIMEOUT_MS,
+        );
+        if (res.code === 0) {
+          return "unlocked";
+        }
+        if (res.code === 1) {
+          return "locked";
+        }
+        return "unknown";
+      }
+    }
+
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
+    if (homeFlags.isDefault && (await this.isCliAvailableCached())) {
+      const res = await this.execFileFn(
+        this.agyCommand,
+        ["conversations", "list", "--limit", "0"],
+        CONVERSATIONS_LIST_TIMEOUT_MS,
+      );
+      if (res.code !== 0) {
+        return "unknown";
+      }
+      const parsed = parseAgyConversationsListActiveIds(res.stdout);
+      if (parsed.active.has(nativeId)) {
+        return "locked";
+      }
+      if (!parsed.complete) {
+        return "unknown";
+      }
+      return "unlocked";
+    }
+
+    return "unknown";
+  }
+
+  private runAgyCleanCommand(
+    nativeId: string,
+    timeoutMs: number,
+  ): Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }> {
+    if (this.runDeleteCommandOverride) {
+      return this.runDeleteCommandOverride(nativeId, timeoutMs);
+    }
+    return new Promise((resolve) => {
+      const spawnSpec = buildCliSpawnSpec(
+        this.agyCommand,
+        ["conversations", "clean", "--yes", nativeId],
+        { cwd: os.homedir(), platform: this.platform },
+      );
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: spawnSpec.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        ...(spawnSpec.windowsVerbatimArguments
+          ? { windowsVerbatimArguments: true }
+          : {}),
+      });
+
+      let stderr = "";
+      let exited = false;
+      let settled = false;
+      let exitResolve: (() => void) | undefined;
+      const exitPromise = new Promise<void>((res) => {
+        exitResolve = res;
+      });
+
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        if (stderr.length < 16_384) {
+          stderr += String(chunk);
+        }
+      });
+
+      const finishExit = (code: number | null) => {
+        if (!exited) {
+          exited = true;
+          exitResolve?.();
+        }
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ code, timedOut: false, stderr });
+        }
+      };
+
+      child.once("error", (err) => {
+        stderr = stderr || err.message;
+        finishExit(-1);
+      });
+      child.once("close", (code) => {
+        finishExit(code);
+      });
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        terminateChildProcess(child, {
+          platform: this.platform,
+          usesWindowsCmdWrapper: spawnSpec.usesWindowsCmdWrapper,
+        });
+        const waitGrace = Promise.race([
+          exitPromise.then(() => true),
+          new Promise<boolean>((r) => {
+            const g = setTimeout(() => r(false), AGY_CLEAN_KILL_GRACE_MS);
+            g.unref();
+          }),
+        ]);
+        void waitGrace.then((didExit) => {
+          resolve({
+            code: null,
+            timedOut: true,
+            stderr,
+            ...(didExit ? {} : { waitForExit: () => exitPromise }),
+          });
+        });
+      }, timeoutMs);
+      timer.unref();
+    });
+  }
+
+  private async reconcileAgyDeleteArtifacts(
+    canonicalAgyHome: string,
+    nativeId: string,
+  ): Promise<"absent" | "present" | "inconclusive"> {
+    // 1. First verify `conversations/<id>.*` is completely absent via error-propagating readdir.
+    //    `ENOENT` on `conversations/` itself confirms absence (brain-only sessions).
+    const convDir = path.join(canonicalAgyHome, "conversations");
+    const exactPrefix = `${nativeId}.`;
+    try {
+      const convEntries = await fsPromises.readdir(convDir);
+      if (convEntries.some((name) => name.startsWith(exactPrefix))) {
+        // Preserve `brain/<id>/.podium-fork.json` untouched while conversation files survive!
+        return "present";
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        return "inconclusive";
+      }
+    }
+
+    // 2. Only after `conversations/<id>.*` is confirmed absent, clean up a leftover
+    //    `brain/<id>/` directory if it contains ONLY Podium's `.podium-fork.json`.
+    const brainDir = path.join(canonicalAgyHome, "brain");
+    const sessionBrainDir = path.join(brainDir, nativeId);
+    let brainStat: fs.Stats | undefined;
+    try {
+      brainStat = await fsPromises.lstat(sessionBrainDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return "absent";
+      }
+      return "inconclusive";
+    }
+
+    if (brainStat.isSymbolicLink()) {
+      return "inconclusive";
+    }
+    if (brainStat.isDirectory()) {
+      try {
+        await assertSafeDescendantDir(
+          canonicalAgyHome,
+          sessionBrainDir,
+          this.platform,
+        );
+        const entries = await fsPromises.readdir(sessionBrainDir);
+        if (entries.length === 1 && entries[0] === AGY_FORK_MARKER_FILENAME) {
+          const markerPath = path.join(
+            sessionBrainDir,
+            AGY_FORK_MARKER_FILENAME,
+          );
+          const markerStat = await fsPromises.lstat(markerPath);
+          if (markerStat.isFile() && !markerStat.isSymbolicLink()) {
+            await fsPromises.unlink(markerPath);
+            await fsPromises.rmdir(sessionBrainDir);
+          }
+        }
+      } catch {
+        // Fall through to authoritative absence verification below.
+      }
+    }
+
+    // 3. Verify `brain/<id>` is absent.
+    try {
+      await fsPromises.lstat(sessionBrainDir);
+      return "present";
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return "absent";
+      }
+      return "inconclusive";
+    }
+  }
+
+  private finalizeDeletedAgySession(nativeId: string): void {
+    this.deleteGeneration.set(
+      nativeId,
+      (this.deleteGeneration.get(nativeId) ?? 0) + 1,
+    );
+    this.activeTails.delete(nativeId);
+    this.pendingTails.delete(nativeId);
+    this.viewedNativeIds.delete(nativeId);
+    this.lastEmittedState.delete(nativeId);
+    this.lockProbeCache.delete(nativeId);
+    this.createdSessions.delete(nativeId);
+    this.stagedCreatedSessions.delete(nativeId);
+    this.createdCwdBySession.delete(nativeId);
+    this.sessionBypassEnabled.delete(nativeId);
+    this.runtimeBypassFlag.delete(nativeId);
+    this.pendingConfigOverrides.delete(nativeId);
+    this.acpConfigBySession.delete(nativeId);
+    this.lastErrorBySession.delete(nativeId);
+    this.idleConfigs.forget(nativeId);
+    this.acpListCache = undefined;
+  }
+
+  async deleteSession(nativeId: string): Promise<void> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const agyHome = this.getAgyHome();
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    if (!homeFlags.isDefault) {
+      throw new AgentControlError(
+        "unsupported",
+        "Antigravity session deletion is only supported for the default Antigravity home directory",
+      );
+    }
+    if (
+      !this.runDeleteCommandOverride &&
+      !(await this.isCliAvailableCached())
+    ) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if ((this.closingDeleteHelpers.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous Antigravity delete helper is still shutting down; try again shortly",
+      );
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+      );
+    }
+    if (
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      throw new AgentControlError(
+        "session_busy",
+        "Another operation is currently in progress on this session",
+      );
+    }
+
+    let canonicalAgyHome: string;
+    try {
+      canonicalAgyHome = await fsPromises.realpath(agyHome);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.createdSessions.has(nativeId)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted history on disk yet",
+          );
+        }
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Antigravity home directory before deletion",
+      );
+    }
+
+    const { hasExact, hasCaseMismatch } =
+      await this.inspectAgyExactCasePresence(nativeId, { strict: true });
+    if (!hasExact) {
+      if (!hasCaseMismatch && this.createdSessions.has(nativeId)) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session has no persisted history on disk yet",
+        );
+      }
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const lockBefore = await this.checkPresenceLockedForDelete(nativeId);
+    if (lockBefore !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        lockBefore === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock before deletion",
+      );
+    }
+
+    const hadRuntime = this.managed.hasRuntime(nativeId);
+    const released = await this.managed.releaseIdleRuntime(nativeId, "delete", {
+      silent: true,
+    });
+    const runtimeReleased = hadRuntime || released;
+    const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
+
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+        postOpts,
+      );
+    }
+
+    const lockAfter = await this.checkPresenceLockedForDelete(nativeId);
+    if (lockAfter !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        lockAfter === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock before deletion",
+        postOpts,
+      );
+    }
+
+    const cleanRes = await this.runAgyCleanCommand(
+      nativeId,
+      this.deleteTimeoutMs,
+    );
+
+    if (cleanRes.timedOut) {
+      if (cleanRes.waitForExit) {
+        this.retainClosingDeleteHelper(nativeId, cleanRes.waitForExit());
+        throw new AgentControlError(
+          "endpoint_outcome_unknown",
+          "Antigravity delete timed out and the helper process is still running. Refresh to check whether the session was deleted.",
+          postOpts,
+        );
+      }
+      const outcome = await this.reconcileAgyDeleteArtifacts(
+        canonicalAgyHome,
+        nativeId,
+      );
+      if (outcome === "absent") {
+        this.finalizeDeletedAgySession(nativeId);
+        return;
+      }
+      throw new AgentControlError(
+        "endpoint_outcome_unknown",
+        "Antigravity delete timed out before confirmation. Refresh to check whether the session was deleted.",
+        postOpts,
+      );
+    }
+
+    const outcome = await this.reconcileAgyDeleteArtifacts(
+      canonicalAgyHome,
+      nativeId,
+    );
+    if (cleanRes.code === 0 && outcome === "absent") {
+      this.finalizeDeletedAgySession(nativeId);
+      return;
+    }
+
+    // Re-check lock when clean skipped or failed on a still-present session.
+    const postCheckLock = await this.checkPresenceLockedForDelete(nativeId);
+    if (postCheckLock === "locked" || postCheckLock === "unknown") {
+      throw new AgentControlError(
+        "session_busy",
+        postCheckLock === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock after delete attempt",
+        postOpts,
+      );
+    }
+
+    const detail = cleanRes.stderr.trim();
+    if (cleanRes.code !== 0) {
+      if (/not found|does not exist/i.test(detail) && outcome === "absent") {
+        this.finalizeDeletedAgySession(nativeId);
+        throw new AgentControlError(
+          "session_not_found",
+          "Session not found",
+          postOpts,
+        );
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        detail
+          ? `Antigravity delete failed: ${detail}`
+          : `Antigravity delete exited with code ${String(cleanRes.code)}`,
+        postOpts,
+      );
+    }
+
+    // Exit 0, unlocked, yet session artifacts remain on disk -> internal failure.
+    throw new Error(
+      `Antigravity delete exited 0 but session artifacts for ${nativeId} still remain on disk`,
+    );
   }
 
   async interruptTurn(nativeId: string): Promise<void> {
@@ -2523,7 +3227,10 @@ export class AgyDriver implements AgentDriver {
       if (this.createTransportFn || this.disposed) {
         return [];
       }
-      const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+      const homeFlags = resolveAgyHomeCliFlags(
+        this.getAgyHome(),
+        this.getHomeDir(),
+      );
       if (!homeFlags.supported) {
         return [];
       }
@@ -2655,7 +3362,7 @@ export class AgyDriver implements AgentDriver {
   async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
     const agyHome = this.getAgyHome();
     const crossOs = await this.isCrossOsHomeCanonical();
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     const cliAvailable =
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     let session: UnifiedSession | undefined;
@@ -2814,7 +3521,7 @@ export class AgyDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     if (!homeFlags.supported && !this.createTransportFn) {
       throw new AgentControlError(
         "unsupported",
@@ -2824,6 +3531,7 @@ export class AgyDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
     if (
       patch.permissionMode !== undefined &&
       !AGY_VALID_MODES.has(patch.permissionMode)
@@ -3076,7 +3784,10 @@ export class AgyDriver implements AgentDriver {
         ...callbacks,
       });
     }
-    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
     const args = [
       "acp",
       "--stdio",
@@ -3368,7 +4079,10 @@ export class AgyDriver implements AgentDriver {
 
     // Never spawn `agy acp --stdio` for discovery metadata when `agyHome` is
     // overridden to any non-default directory (unless a test injected a loader).
-    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
     if (!this.fetchAcpSessionListOverride && !homeFlags.isDefault) {
       return this.acpListCache?.byId ?? new Map();
     }
@@ -3491,7 +4205,7 @@ export class AgyDriver implements AgentDriver {
         ).catch(() => false);
       }
       if (this.flockAvailableCache) {
-        const res = await runExecFile(
+        const res = await this.execFileFn(
           "flock",
           ["-n", lockPath, "true"],
           LOCK_PROBE_TIMEOUT_MS,
@@ -3504,7 +4218,10 @@ export class AgyDriver implements AgentDriver {
 
     // Fallback when `flock` binary is unavailable (e.g. macOS without GNU flock / Windows):
     // query `agy conversations list --limit 0` (throttled & single-flight) if default home.
-    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
     if (homeFlags.isDefault && (await this.isCliAvailableCached())) {
       const activeIds = await this.getActiveIdsViaConversationsList(fresh);
       const locked = activeIds.has(nativeId);
@@ -3531,14 +4248,14 @@ export class AgyDriver implements AgentDriver {
       return this.activeIdsFallbackInFlight;
     }
     const run = async (): Promise<Set<string>> => {
-      const res = await runExecFile(
+      const res = await this.execFileFn(
         this.agyCommand,
         ["conversations", "list", "--limit", "0"],
         CONVERSATIONS_LIST_TIMEOUT_MS,
       );
       const activeIds =
         res.code === 0
-          ? parseAgyConversationsListActiveIds(res.stdout)
+          ? parseAgyConversationsListActiveIds(res.stdout).active
           : new Set<string>();
       this.activeIdsFallbackCache = { fetchedAt: Date.now(), activeIds };
       return activeIds;
@@ -3850,7 +4567,7 @@ export class AgyDriver implements AgentDriver {
 
     const agyHome = this.getAgyHome();
     const crossOs = await this.isCrossOsHomeCanonical();
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     const cliAvailable =
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     const runtime = this.managed.getRuntime(nativeId);
@@ -3906,6 +4623,15 @@ export class AgyDriver implements AgentDriver {
       transcriptMtimeMs !== undefined ||
       (await this.hasNonEmptyConversationDb(nativeId));
     const canFork = canForkBase && hasPersistedHistory;
+    const isBusyOrActive =
+      externallyLocked ||
+      status === "running" ||
+      status === "waiting_approval" ||
+      status === "waiting_question" ||
+      this.managed.hasActiveTurn(nativeId) ||
+      pendingInteractions.length > 0;
+    const canDelete =
+      !crossOs && cliAvailable && homeFlags.isDefault && !isBusyOrActive;
 
     if (runtime) {
       if (externallyLocked) {
@@ -3916,6 +4642,7 @@ export class AgyDriver implements AgentDriver {
           forkSession: canFork,
           interruptTurn: this.managed.hasActiveTurn(nativeId),
           approveInteraction: pendingInteractions.length > 0,
+          deleteSession: false,
         };
       } else {
         lockState = "available";
@@ -3925,6 +4652,7 @@ export class AgyDriver implements AgentDriver {
           configureSession:
             !this.managed.hasActiveTurn(nativeId) &&
             pendingInteractions.length === 0,
+          deleteSession: canDelete,
         };
       }
     } else if (crossOs) {
@@ -3942,12 +4670,14 @@ export class AgyDriver implements AgentDriver {
       capabilities = {
         ...READ_ONLY_AGY_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: false,
       };
     } else {
       lockState = "available";
       capabilities = {
         ...DISCOVERED_AGY_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: canDelete,
       };
     }
 
@@ -4051,9 +4781,10 @@ export class AgyDriver implements AgentDriver {
     if (!this.watching || !this.onSessionCb) {
       return;
     }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const wasCreatedBefore = this.createdSessions.has(nativeId);
     const session = await this.buildSessionSnapshot(nativeId, false);
-    if (!session) {
+    if (!session || (this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
       return;
     }
     // Guard against an in-flight snapshot racing with fileless close cleanup:

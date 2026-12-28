@@ -79,6 +79,7 @@ export const AgentCapabilitiesSchema = z.object({
   renameSession: z.boolean(),
   configureSession: z.boolean(),
   createSession: z.boolean(),
+  deleteSession: z.boolean().optional(),
 });
 
 export const SessionConfigOptionSchema = z
@@ -829,11 +830,23 @@ export const InteractionResolutionSchema = z.object({
   ]),
 });
 
+export const DeleteSessionQuerySchema = z.object({
+  ownerNodeId: z.string().min(1).max(128).optional(),
+});
+
+export const DeleteSessionResponseSchema = z
+  .object({
+    deleted: z.literal(true),
+    sessionId: z.string(),
+  })
+  .openapi("DeleteSessionResponse");
+
 export const SessionDeltaSchema = z.object({
   type: z.enum(["session_upsert", "session_removed"]),
   session: UnifiedSessionSchema.optional(),
   sessionId: z.string(),
   reason: z.string().optional(),
+  deleted: z.literal(true).optional(),
 });
 
 // ============================================================================

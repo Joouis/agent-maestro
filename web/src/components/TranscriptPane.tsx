@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   Check,
   Ellipsis,
-  GitFork,
   ListChecks,
   Loader2,
   RotateCcw,
@@ -26,7 +25,6 @@ import {
 
 import { codexQuestionReplies } from "../../../src/agents/codexQuestionReply";
 import { formatAgentSourceBadge } from "../agentMeta";
-import { ApiError } from "../api";
 import type { ResolvedTheme } from "../theme";
 import {
   type ConnectionState,
@@ -47,13 +45,22 @@ import { Composer } from "./Composer";
 import { InteractionTray } from "./InteractionTray";
 import type { QuestionAction } from "./RecordedQuestions";
 import {
+  type ResolvedSessionOwner,
+  type SessionActionMenuModel,
+  SessionActionMenuSurface,
+  getSessionDeleteActionState,
+  getSessionForkDisabledReason,
+  getSessionHostStatus,
+  hasAnySessionMenuAction,
+} from "./SessionActionMenu";
+import {
   ActivityText,
   TranscriptBlockView,
   UserMessageBubble,
   buildTranscriptBlocks,
 } from "./TranscriptItem";
 import { TurnFiles } from "./TurnFiles";
-import { TurnNavigator } from "./TurnNavigator";
+import { TurnNavigator, type TurnNavigatorHandle } from "./TurnNavigator";
 import { promptIndex } from "./promptIndex";
 import type { RecordedPrompt } from "./recordedInteractions";
 import { ReplyDrafts, requestSignature } from "./replyDrafts";
@@ -100,7 +107,16 @@ interface TranscriptPaneProps {
   onBackMobile: () => void;
   forking?: boolean;
   forkDisabled?: boolean;
-  onForkSession?: (sessionId: string) => Promise<void>;
+  forkDisabledReason?: string;
+  sessionOwner?: ResolvedSessionOwner;
+  isPinned?: boolean;
+  canPin?: boolean;
+  pinSaving?: boolean;
+  onTogglePin?: (session: UnifiedSession) => void;
+  onForkSession?: (session: UnifiedSession) => void;
+  onDeleteSession?: (session: UnifiedSession) => void;
+  forkError?: { message: string; sessionId?: string } | null;
+  onDismissForkError?: () => void;
   onSelectSession?: (sessionId: string) => void;
   replyDrafts?: ReplyDrafts;
   deliveryReady?: boolean;
@@ -185,7 +201,16 @@ export function TranscriptPane({
   onNextPending,
   forking = false,
   forkDisabled = false,
+  forkDisabledReason,
+  sessionOwner,
+  isPinned = false,
+  canPin = false,
+  pinSaving = false,
+  onTogglePin,
   onForkSession,
+  onDeleteSession,
+  forkError = null,
+  onDismissForkError,
   onSelectSession,
   replyDrafts,
   deliveryReady,
@@ -202,7 +227,28 @@ export function TranscriptPane({
   onOpenRemoteApprovalModal,
 }: TranscriptPaneProps) {
   const narrow = useNarrowLayout();
-  const [expandedTools, setExpandedTools] = useState<string>();
+  const [narrowSheet, setNarrowSheet] = useState(
+    () => window.matchMedia("(width < 48rem)").matches,
+  );
+  const [finePointer, setFinePointer] = useState(
+    () => !window.matchMedia("(pointer: coarse)").matches,
+  );
+  useLayoutEffect(() => {
+    const sheetMedia = window.matchMedia("(width < 48rem)");
+    const coarseMedia = window.matchMedia("(pointer: coarse)");
+    const syncSheet = () => setNarrowSheet(sheetMedia.matches);
+    const syncPointer = () => setFinePointer(!coarseMedia.matches);
+    sheetMedia.addEventListener("change", syncSheet);
+    coarseMedia.addEventListener("change", syncPointer);
+    return () => {
+      sheetMedia.removeEventListener("change", syncSheet);
+      coarseMedia.removeEventListener("change", syncPointer);
+    };
+  }, []);
+  const menuMode: "sheet" | "popover" = narrowSheet ? "sheet" : "popover";
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const actionsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const turnNavigatorRef = useRef<TurnNavigatorHandle | null>(null);
   const [approvalHost, setApprovalHost] = useState<HTMLDivElement | null>(null);
   const [localDrafts] = useState(() => new ReplyDrafts());
   const drafts = replyDrafts ?? localDrafts;
@@ -257,15 +303,10 @@ export function TranscriptPane({
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
-  const [forkError, setForkError] = useState<{
-    message: string;
-    sessionId?: string;
-  } | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const renameTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusOnCloseRef = useRef(false);
   const renameEpochRef = useRef(0);
-  const forkEpochRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -293,11 +334,10 @@ export function TranscriptPane({
   useEffect(() => {
     restoreFocusOnCloseRef.current = false;
     renameEpochRef.current += 1;
-    forkEpochRef.current += 1;
     setEditingTitle(false);
     setTitleSaving(false);
     setTitleError(null);
-    setForkError(null);
+    setActionsMenuOpen(false);
   }, [session?.id]);
 
   useEffect(() => {
@@ -1027,7 +1067,7 @@ export function TranscriptPane({
     pendingInteractions.some((p) => p.kind !== "user_input");
   const compactRequest = narrow && pendingInteractions.length > 0;
   const inlineApproval = compactRequest && waitingForApproval;
-  const toolsVisible = !compactRequest || expandedTools === session.id;
+  const hasTurns = prompts.length > 0 || !!earlierTurns;
   const waitingForQuestion =
     !waitingForApproval &&
     (session.status === "waiting_question" || pendingInteractions.length > 0);
@@ -1171,11 +1211,16 @@ export function TranscriptPane({
           Boolean(session.externalReplyBlockedReason))))
       ? (session.externalReplyBlockedReason ?? "Answer in the original client.")
       : undefined;
+  const hostStatus = getSessionHostStatus(sessionOwner, globalConnectionState);
+  const hostBlocked = Boolean(hostStatus);
   const canRename = Boolean(
     onRenameSession && session.capabilities.renameSession,
   );
+  const canClickTitleToRename =
+    canRename && !hostBlocked && finePointer && !narrowSheet;
 
   const startHeaderRename = () => {
+    if (hostBlocked) return;
     renameEpochRef.current += 1;
     setEditingTitle(true);
     setTitleDraft(session.title);
@@ -1236,6 +1281,70 @@ export function TranscriptPane({
     }
   };
 
+  const deleteState = getSessionDeleteActionState(
+    session,
+    sessionOwner,
+    globalConnectionState,
+  );
+  const forkState = getSessionForkDisabledReason({
+    sessionId: session.id,
+    forking,
+    forkDisabled,
+    forkDisabledReason,
+    hostBlocked,
+  });
+  const showPinInMenu = Boolean(
+    onTogglePin &&
+    (isPinned || canPin || (hostBlocked && Boolean(sessionOwner))),
+  );
+  const openTurnsFromActionsSheet = () => {
+    // Close the actions sheet first to avoid stacked showModal() dialogs, then
+    // open TurnNavigator on the next frame with focus restoring to `…`.
+    setActionsMenuOpen(false);
+    const triggerEl = actionsTriggerRef.current;
+    window.requestAnimationFrame(() => {
+      turnNavigatorRef.current?.open(triggerEl);
+    });
+  };
+  const headerMenuModel: SessionActionMenuModel = {
+    session,
+    ownerName: sessionOwner?.ownerName,
+    hostStatus,
+    canRename,
+    renameDisabled: hostBlocked,
+    onRename: canRename ? startHeaderRename : undefined,
+    showPin: showPinInMenu,
+    isPinned,
+    pinDisabled: pinSaving || hostBlocked,
+    onTogglePin: showPinInMenu ? () => onTogglePin?.(session) : undefined,
+    canFork: Boolean(session.capabilities.forkSession && onForkSession),
+    forkDisabled: forkState.disabled,
+    forkDisabledReason: forkState.reason,
+    onFork:
+      session.capabilities.forkSession && onForkSession
+        ? () => onForkSession(session)
+        : undefined,
+    deleteState,
+    onDelete:
+      deleteState.visible && onDeleteSession
+        ? () => onDeleteSession(session)
+        : undefined,
+    compactTurns:
+      compactRequest && hasTurns
+        ? { onOpen: openTurnsFromActionsSheet }
+        : undefined,
+    compactNextPending:
+      compactRequest && onNextPending ? { onNext: onNextPending } : undefined,
+  };
+  const showHeaderMenu = hasAnySessionMenuAction(headerMenuModel);
+
+  const closeActionsMenu = (restoreFocus = false) => {
+    setActionsMenuOpen(false);
+    if (restoreFocus) {
+      actionsTriggerRef.current?.focus({ preventScroll: true });
+    }
+  };
+
   return (
     <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-white dark:bg-slate-950">
       <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-1 p-1.5 md:gap-x-2 md:py-2 md:pr-3 md:pl-6">
@@ -1286,12 +1395,12 @@ export function TranscriptPane({
                   disabled={titleSaving || !session.capabilities.renameSession}
                   aria-label="Save title"
                   title="Save title"
-                  className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+                  className="grid size-11 shrink-0 place-items-center rounded-lg text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 md:size-8 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
                 >
                   {titleSaving ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="size-4 animate-spin" />
                   ) : (
-                    <Check className="h-3.5 w-3.5" />
+                    <Check className="size-4" />
                   )}
                 </button>
                 <button
@@ -1300,15 +1409,15 @@ export function TranscriptPane({
                   disabled={titleSaving}
                   aria-label="Cancel rename"
                   title="Cancel rename"
-                  className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 md:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="size-4" />
                 </button>
               </form>
               {titleError && (
                 <p
                   role="alert"
-                  className="mt-0.5 text-[11px] text-red-600 dark:text-red-400"
+                  className="mt-0.5 text-xs text-red-600 dark:text-red-400"
                 >
                   {titleError}
                 </p>
@@ -1316,36 +1425,36 @@ export function TranscriptPane({
             </div>
           ) : (
             <div className="flex min-w-0 items-center text-[15px] leading-5 font-semibold text-slate-900 dark:text-slate-100">
-              {canRename ? (
-                <button
-                  ref={renameTriggerRef}
-                  type="button"
-                  onClick={startHeaderRename}
-                  aria-label={`Rename session: ${session.title}`}
-                  title="Rename session"
-                  className="-ml-1.5 inline-flex min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
-                >
-                  <h2
-                    className={
-                      waitingForApproval || waitingForQuestion
-                        ? "line-clamp-2 wrap-anywhere"
-                        : "truncate"
-                    }
+              <h2
+                className={
+                  waitingForApproval || waitingForQuestion
+                    ? "min-w-0 line-clamp-2 wrap-anywhere"
+                    : "min-w-0 truncate"
+                }
+              >
+                {canClickTitleToRename ? (
+                  <button
+                    ref={renameTriggerRef}
+                    type="button"
+                    onClick={startHeaderRename}
+                    title="Rename session"
+                    aria-label={`Rename session: ${session.title}`}
+                    className="-ml-1.5 inline-flex max-w-full min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
                   >
-                    {session.title}
-                  </h2>
-                </button>
-              ) : (
-                <h2
-                  className={
-                    waitingForApproval || waitingForQuestion
-                      ? "line-clamp-2 wrap-anywhere"
-                      : "truncate"
-                  }
-                >
-                  {session.title}
-                </h2>
-              )}
+                    <span
+                      className={
+                        waitingForApproval || waitingForQuestion
+                          ? "line-clamp-2 wrap-anywhere"
+                          : "truncate"
+                      }
+                    >
+                      {session.title}
+                    </span>
+                  </button>
+                ) : (
+                  session.title
+                )}
+              </h2>
             </div>
           )}
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-xs leading-tight text-slate-500 dark:text-slate-400">
@@ -1385,23 +1494,40 @@ export function TranscriptPane({
           </div>
         </div>
 
-        {compactRequest && (
+        {compactRequest && showHeaderMenu && (
           <button
+            ref={actionsTriggerRef}
             type="button"
             aria-label="Session actions"
-            aria-expanded={toolsVisible}
-            aria-controls="session-actions"
-            onClick={() =>
-              setExpandedTools(toolsVisible ? undefined : session.id)
-            }
-            className="grid size-10 shrink-0 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 aria-expanded:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:bg-slate-800"
+            title="Session actions"
+            aria-haspopup={menuMode === "sheet" ? "dialog" : "menu"}
+            aria-expanded={actionsMenuOpen}
+            data-testid="session-actions-button"
+            onClick={() => setActionsMenuOpen((open) => !open)}
+            className="podium-session-icon-action"
           >
-            <Ellipsis className="size-5" />
+            <Ellipsis className="size-4" strokeWidth={1.75} />
           </button>
+        )}
+        {/* Render TurnNavigator outside the collapsed compactRequest container so
+            its native <dialog> can open cleanly when launched from the compact sheet. */}
+        {compactRequest && hasTurns && (
+          <TurnNavigator
+            key={session.id}
+            prompts={prompts}
+            current={currentPrompt}
+            jump={jumpToPrompt}
+            earlier={earlierTurns}
+            hideTrigger
+            navigatorRef={turnNavigatorRef}
+            remember={() => {
+              if (!readingPositions?.has(session.id)) rememberPosition();
+            }}
+          />
         )}
         <div
           id="session-actions"
-          className={`${toolsVisible ? "flex" : "hidden"} shrink-0 flex-wrap items-center gap-0.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
+          className={`${compactRequest ? "hidden" : "flex"} shrink-0 flex-wrap items-center gap-0.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
         >
           {!compactRequest && (waitingForApproval || waitingForQuestion) && (
             <span className="mr-auto inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium leading-tight text-podium-status ring-1 ring-sky-200/80 dark:bg-indigo-400/10 dark:ring-indigo-400/30">
@@ -1409,65 +1535,55 @@ export function TranscriptPane({
               {waitingForApproval ? "Approval needed" : "Input needed"}
             </span>
           )}
-          <TurnNavigator
-            key={session.id}
-            prompts={prompts}
-            current={currentPrompt}
-            jump={jumpToPrompt}
-            earlier={earlierTurns}
-            remember={() => {
-              if (!readingPositions?.has(session.id)) rememberPosition();
-            }}
-          />
-          {onNextPending && (
+          {!compactRequest && (
+            <TurnNavigator
+              key={session.id}
+              prompts={prompts}
+              current={currentPrompt}
+              jump={jumpToPrompt}
+              earlier={earlierTurns}
+              navigatorRef={turnNavigatorRef}
+              remember={() => {
+                if (!readingPositions?.has(session.id)) rememberPosition();
+              }}
+            />
+          )}
+          {!compactRequest && onNextPending && (
             <button
               type="button"
               onClick={onNextPending}
               aria-label="Next pending request"
               title="Next pending request"
-              className="grid size-11 place-items-center rounded-xl hover:bg-sky-50 sm:size-8 sm:rounded-lg dark:hover:bg-indigo-400/10"
+              className="podium-session-icon-action hover:bg-sky-50 dark:hover:bg-indigo-400/10"
             >
               <ListChecks className="podium-pending-icon size-4" />
             </button>
           )}
-
-          {session.capabilities.forkSession && onForkSession && (
+          {!compactRequest && showHeaderMenu && (
             <button
+              ref={actionsTriggerRef}
               type="button"
-              disabled={forking || forkDisabled}
-              onClick={() => {
-                const startForkEpoch = forkEpochRef.current;
-                setForkError(null);
-                void onForkSession(session.id).catch((err) => {
-                  if (
-                    mountedRef.current &&
-                    forkEpochRef.current === startForkEpoch
-                  ) {
-                    setForkError({
-                      message:
-                        err instanceof Error
-                          ? err.message
-                          : "Failed to fork session",
-                      sessionId:
-                        err instanceof ApiError ? err.sessionId : undefined,
-                    });
-                  }
-                });
-              }}
-              aria-label="Fork session"
-              title="Fork conversation into a new independent session"
-              data-testid="fork-session-button"
-              className="podium-session-action"
+              aria-label="Session actions"
+              title="Session actions"
+              aria-haspopup={menuMode === "sheet" ? "dialog" : "menu"}
+              aria-expanded={actionsMenuOpen}
+              data-testid="session-actions-button"
+              onClick={() => setActionsMenuOpen((open) => !open)}
+              className="podium-session-icon-action"
             >
-              {forking ? (
-                <Loader2 className="size-4 animate-spin" />
-              ) : (
-                <GitFork className="size-4" strokeWidth={1.75} />
-              )}
-              <span className="hidden md:inline">Fork</span>
+              <Ellipsis className="size-4" strokeWidth={1.75} />
             </button>
           )}
         </div>
+        {showHeaderMenu && (
+          <SessionActionMenuSurface
+            open={actionsMenuOpen}
+            mode={menuMode}
+            triggerElement={actionsTriggerRef.current}
+            model={headerMenuModel}
+            onClose={closeActionsMenu}
+          />
+        )}
       </header>
 
       {!questionAction &&
@@ -1544,7 +1660,7 @@ export function TranscriptPane({
                 data-testid="open-uncertain-fork-button"
                 onClick={() => {
                   const targetId = forkError.sessionId!;
-                  setForkError(null);
+                  onDismissForkError?.();
                   onSelectSession(targetId);
                 }}
                 className="ml-1 shrink-0 rounded-md border border-red-300 bg-white px-2 py-0.5 text-[11px] font-medium text-red-800 transition hover:bg-red-100 dark:border-red-700 dark:bg-red-950 dark:text-red-200 dark:hover:bg-red-900/70"
@@ -1555,7 +1671,7 @@ export function TranscriptPane({
           </div>
           <button
             type="button"
-            onClick={() => setForkError(null)}
+            onClick={() => onDismissForkError?.()}
             aria-label="Dismiss fork error"
             className="shrink-0 rounded p-0.5 hover:bg-red-100 dark:hover:bg-red-900/60"
           >

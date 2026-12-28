@@ -634,6 +634,66 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+export type PidLivenessState = "alive" | "dead" | "unknown";
+
+/**
+ * Tri-state PID liveness probe for destructive preflight checks:
+ * - `"dead"` ONLY when `process.kill(pid, 0)` fails with `ESRCH`
+ * - `"alive"` when signal 0 succeeds or fails with `EPERM`
+ * - `"unknown"` on invalid PIDs or any other indeterminate OS error
+ */
+export function probePidLiveness(pid: number): PidLivenessState {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return "unknown";
+  }
+  try {
+    process.kill(pid, 0);
+    return "alive";
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") {
+      return "dead";
+    }
+    if (code === "EPERM") {
+      return "alive";
+    }
+    return "unknown";
+  }
+}
+
+export type ExactCaseMatchResult = "exact" | "case_mismatch" | "missing";
+
+/**
+ * Verifies whether `entryName` exists inside `parentDir` with byte-for-byte
+ * exact case via `readdir`. Returns `"missing"` if `parentDir` does not exist
+ * (`ENOENT`) or has no matching entry; returns `"case_mismatch"` if a
+ * case-variant entry exists without an exact match; propagates non-`ENOENT`
+ * `readdir` errors so callers can fail closed.
+ */
+export async function checkExactCaseEntry(
+  parentDir: string,
+  entryName: string,
+): Promise<ExactCaseMatchResult> {
+  let entries: string[];
+  try {
+    entries = await fsPromises.readdir(parentDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return "missing";
+    }
+    throw err;
+  }
+  if (entries.includes(entryName)) {
+    return "exact";
+  }
+  const lower = entryName.toLowerCase();
+  if (entries.some((e) => e.toLowerCase() === lower)) {
+    return "case_mismatch";
+  }
+  return "missing";
+}
+
 /**
  * Detects cross-OS filesystem mounts where local PID / flock checks cannot
  * observe processes running on the other OS (e.g. WSL `/mnt/<drive>/...` on
