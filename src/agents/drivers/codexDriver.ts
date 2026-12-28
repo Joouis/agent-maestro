@@ -6741,6 +6741,9 @@ export class CodexDriver implements AgentDriver {
         }
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        if (runtime.mode === "managed") {
+          this.retainClosingGuard(nativeId, client);
+        }
         affectedThreads.add(nativeId);
       }
     }
@@ -6751,6 +6754,9 @@ export class CodexDriver implements AgentDriver {
       if (entry.client === client) {
         this.pendingInteractions.delete(reqId);
         this.emitInteractionResolved(entry.nativeId, reqId, "expired");
+        if (client.mode === "managed") {
+          this.retainClosingGuard(entry.nativeId, client);
+        }
         affectedThreads.add(entry.nativeId);
       }
     }
@@ -7348,9 +7354,14 @@ export class CodexDriver implements AgentDriver {
       emitInitial: Boolean(options?.emitInitial),
     };
 
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const task = (async (): Promise<ActiveTailState | undefined> => {
       const filePath = await this.resolveFilePath(nativeId);
-      if (!filePath) {
+      if (
+        !filePath ||
+        this.disposed ||
+        (this.deleteGeneration.get(nativeId) ?? 0) !== gen
+      ) {
         return undefined;
       }
       const already = this.activeTails.get(nativeId);
@@ -7381,7 +7392,7 @@ export class CodexDriver implements AgentDriver {
         state,
         holder.emitInitial || this.viewedNativeIds.has(nativeId),
       );
-      return state;
+      return this.activeTails.get(nativeId) === state ? state : undefined;
     })().finally(() => {
       if (this.pendingActiveTails.get(nativeId) === holder) {
         this.pendingActiveTails.delete(nativeId);

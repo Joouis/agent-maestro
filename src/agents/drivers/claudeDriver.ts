@@ -7416,6 +7416,7 @@ export class ClaudeDriver implements AgentDriver {
         this.clearIdleTimer(runtime);
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        this.retainClosingClient(nativeId, client);
         affectedThreads.add(nativeId);
         if (runtime.status === "running" && !runtime.interruptRequested) {
           const detail =
@@ -7440,6 +7441,7 @@ export class ClaudeDriver implements AgentDriver {
       if (entry.source === "managed" && entry.client === client) {
         this.pendingInteractions.delete(reqId);
         this.emitInteractionResolved(entry.nativeId, reqId, "expired");
+        this.retainClosingClient(entry.nativeId, client);
         affectedThreads.add(entry.nativeId);
       }
     }
@@ -7909,10 +7911,19 @@ export class ClaudeDriver implements AgentDriver {
       emitInitial: Boolean(options.emitInitial),
     };
 
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     holder.promise = (async () => {
       const filePath = await this.resolveFilePath(nativeId);
-      if (!filePath) {
+      if (
+        !filePath ||
+        this.disposed ||
+        (this.deleteGeneration.get(nativeId) ?? 0) !== gen
+      ) {
         return undefined;
+      }
+      const already = this.activeTails.get(nativeId);
+      if (already) {
+        return already;
       }
 
       const nowIso = new Date(this.now()).toISOString();
@@ -7935,7 +7946,7 @@ export class ClaudeDriver implements AgentDriver {
       this.activeTails.set(nativeId, state);
       this.transientSessions.delete(nativeId);
       await this.pollActiveTail(state, holder.emitInitial);
-      return state;
+      return this.activeTails.get(nativeId) === state ? state : undefined;
     })().finally(() => {
       if (this.pendingActiveTails.get(nativeId) === holder) {
         this.pendingActiveTails.delete(nativeId);

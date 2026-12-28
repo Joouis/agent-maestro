@@ -59,6 +59,16 @@ class MockCodexTransport implements CodexRpcTransport {
     this.lineHandler?.(JSON.stringify(payload));
   }
 
+  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    const cb = this.closeHandler;
+    this.closeHandler = undefined;
+    cb?.(reason);
+  }
+
   finishExit(): void {
     if (this.exited) {
       return;
@@ -130,6 +140,16 @@ class MockClaudeTransport implements ClaudeStreamTransport {
 
   emit(payload: Record<string, unknown>): void {
     this.lineHandler?.(JSON.stringify(payload));
+  }
+
+  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    const cb = this.closeHandler;
+    this.closeHandler = undefined;
+    cb?.(reason);
   }
 
   finishExit(): void {
@@ -207,6 +227,16 @@ class MockAcpTransport implements AcpTransport {
 
   emit(payload: Record<string, unknown>): void {
     this.lineHandler?.(JSON.stringify(payload));
+  }
+
+  emitCloseBeforeExit(reason = "stdin error: EPIPE"): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    const cb = this.closeHandler;
+    this.closeHandler = undefined;
+    cb?.(reason);
   }
 
   finishExit(): void {
@@ -1014,6 +1044,65 @@ suite("Session Delete Drivers", () => {
         driver.dispose();
       }
     });
+
+    test("retains closing guard when transport closes before OS exit until Codex child exits", async () => {
+      const codexHome = path.join(tmpDir, "codex-unexpected-close-before-exit");
+      const nativeId = "codex-stdin-err-1";
+      await seedCodexRollout(codexHome, nativeId);
+
+      const transports: MockCodexTransport[] = [];
+      const driver = new CodexDriver({
+        getCodexHome: () => codexHome,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const t = new MockCodexTransport((msg, tr) => {
+            if (msg.method === "initialize") {
+              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
+            } else if (msg.method === "thread/resume") {
+              tr.emit({
+                id: msg.id,
+                result: { thread: { id: nativeId } },
+              });
+            } else if (msg.method === "turn/start") {
+              tr.emit({ id: msg.id, result: { turnId: "t1" } });
+              setTimeout(() => {
+                tr.emit({
+                  method: "turn/completed",
+                  params: { threadId: nativeId, turn: { id: "t1" } },
+                });
+              }, 5);
+            } else if (msg.method === "thread/queue/list") {
+              tr.emit({ id: msg.id, result: { data: [] } });
+            } else if (msg.method === "thread/delete") {
+              tr.emit({ id: msg.id, result: {} });
+            }
+          });
+          transports.push(t);
+          return new CodexAppServerClient({ ...opts, transport: t });
+        },
+      });
+
+      try {
+        await driver.sendMessage(nativeId, { text: "hello" });
+        await new Promise((r) => setTimeout(r, 25));
+        assert.strictEqual(transports.length, 1);
+
+        // Simulate `StdioChildTransport.closeWithReason()` firing on stdin error before OS exit.
+        transports[0].emitCloseBeforeExit("stdin error: EPIPE");
+
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
   });
 
   suite("ClaudeDriver.deleteSession", () => {
@@ -1336,6 +1425,70 @@ suite("Session Delete Drivers", () => {
           await new Promise((r) => setTimeout(r, 10));
         }
         assert.strictEqual(transports[0]?.closed, true);
+
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(await exists(filePath), true);
+
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+        assert.strictEqual(await exists(filePath), false);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
+
+    test("retains closing guard when transport closes before OS exit until Claude child exits", async () => {
+      const claudeHome = path.join(
+        tmpDir,
+        "claude-unexpected-close-before-exit",
+      );
+      const nativeId = "claude-stdin-err-1";
+      const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
+
+      const transports: MockClaudeTransport[] = [];
+      const driver = new ClaudeDriver({
+        getClaudeHome: () => claudeHome,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+        createStreamClient: (opts) => {
+          const t = new MockClaudeTransport((msg, tr) => {
+            if (msg.type === "control_request") {
+              const req = msg.request as Record<string, unknown>;
+              if (req.subtype === "initialize") {
+                tr.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: msg.request_id,
+                    response: { current_permission_mode: "default" },
+                  },
+                });
+              }
+            } else if (msg.type === "user") {
+              tr.emit({
+                type: "result",
+                subtype: "success",
+                is_error: false,
+                session_id: nativeId,
+              });
+            }
+          });
+          transports.push(t);
+          return new ClaudeStreamClient({ ...opts, transport: t });
+        },
+      });
+
+      try {
+        await driver.sendMessage(nativeId, { text: "hello" });
+        await new Promise((r) => setTimeout(r, 25));
+        assert.strictEqual(transports.length, 1);
+
+        // Simulate `ClaudeStdioTransport.closeWithReason()` firing on stdin error before OS exit.
+        transports[0].emitCloseBeforeExit("stdin error: EPIPE");
 
         await assert.rejects(() => driver.deleteSession(nativeId), {
           code: "session_busy",
@@ -2356,6 +2509,97 @@ suite("Session Delete Drivers", () => {
       } finally {
         await fsPromises.chmod(brainDir, 0o755).catch(() => undefined);
         driverEio.dispose();
+      }
+    });
+
+    test("prevents stale in-flight ensureTail lookup from repopulating activeTails or restoring a deleted session", async () => {
+      const fakeHome = path.join(tmpDir, "user-home-stale-tail");
+      const agyHome = path.join(fakeHome, ".gemini", "antigravity-cli");
+      const nativeId = "agy-stale-tail-1";
+      const seeded = await seedAgySession(agyHome, nativeId, {
+        withConversation: true,
+      });
+      await fsPromises.writeFile(
+        path.join(agyHome, "history.jsonl"),
+        `${JSON.stringify({
+          sessionId: nativeId,
+          display: "Surviving History Entry",
+          workspace: projectDir,
+          timestamp: Date.now(),
+        })}\n`,
+      );
+
+      const driver = new AgyDriver({
+        getHomeDir: () => fakeHome,
+        getAgyHome: () => agyHome,
+        checkCliAvailable: async () => true,
+        probePresenceLockForDelete: async () => "unlocked",
+        runDeleteCommand: async () => {
+          await fsPromises.rm(seeded.convFile, { force: true });
+          await fsPromises.rm(seeded.brainDir, {
+            recursive: true,
+            force: true,
+          });
+          return { code: 0, timedOut: false, stderr: "" };
+        },
+      });
+
+      const internals = driver as unknown as {
+        watching: boolean;
+        onSessionCb?: (delta: { type: string; sessionId: string }) => void;
+        activeTails: Map<string, unknown>;
+        resolveTranscript: (nativeId: string) => Promise<unknown>;
+        ensureTail: (nativeId: string) => Promise<unknown>;
+        emitSessionUpdate: (nativeId: string) => Promise<void>;
+      };
+      const emittedDeltas: Array<{ type: string; sessionId: string }> = [];
+      internals.watching = true;
+      internals.onSessionCb = (d) => emittedDeltas.push(d);
+
+      const origResolve = internals.resolveTranscript.bind(driver);
+      let entered!: () => void;
+      let release!: () => void;
+      const enteredPromise = new Promise<void>((r) => {
+        entered = r;
+      });
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      let intercepted = false;
+      internals.resolveTranscript = async (id: string) => {
+        const res = await origResolve(id);
+        if (id === nativeId && !intercepted) {
+          intercepted = true;
+          entered();
+          await gate;
+        }
+        return res;
+      };
+
+      try {
+        const staleAttach = internals.ensureTail(nativeId);
+        await enteredPromise;
+
+        await driver.deleteSession(nativeId);
+
+        release();
+        const returnedTail = await staleAttach;
+        assert.strictEqual(returnedTail, undefined);
+        assert.strictEqual(internals.activeTails.has(nativeId), false);
+
+        // Even with a surviving history.jsonl entry, a follow-up update must not
+        // resurrect the deleted row.
+        await internals.emitSessionUpdate(nativeId);
+        assert.strictEqual(
+          emittedDeltas.some(
+            (d) =>
+              d.type === "session_upsert" && d.sessionId === `agy:${nativeId}`,
+          ),
+          false,
+        );
+      } finally {
+        release();
+        driver.dispose();
       }
     });
   });

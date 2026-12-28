@@ -4766,6 +4766,7 @@ export class CopilotDriver implements AgentDriver {
     if (pending) {
       return pending;
     }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const task = (async (): Promise<CopilotSessionTail | undefined> => {
       const sessionDir = this.getSessionDir(nativeId);
       const eventsPath = path.join(sessionDir, "events.jsonl");
@@ -4775,6 +4776,9 @@ export class CopilotDriver implements AgentDriver {
           return undefined;
         }
       } catch {
+        return undefined;
+      }
+      if (this.disposed || (this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
         return undefined;
       }
 

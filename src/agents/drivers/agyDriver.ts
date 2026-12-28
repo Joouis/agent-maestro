@@ -4485,9 +4485,14 @@ export class AgyDriver implements AgentDriver {
     if (pending) {
       return pending;
     }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const task = (async (): Promise<AgySessionTail | undefined> => {
       const transcript = await this.resolveTranscript(nativeId);
-      if (!transcript) {
+      if (
+        !transcript ||
+        this.disposed ||
+        (this.deleteGeneration.get(nativeId) ?? 0) !== gen
+      ) {
         return undefined;
       }
 

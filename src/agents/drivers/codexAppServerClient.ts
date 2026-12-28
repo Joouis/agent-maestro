@@ -1001,6 +1001,11 @@ export class CodexAppServerClient {
     this.closed = true;
     this.connected = false;
     this.closeReason = reason;
+    const transport = this.transport;
+    this.transport = undefined;
+    if (transport) {
+      this.closingTransport = transport;
+    }
     this.rejectAllPending(reason ?? "transport closed");
     this.options.onClose?.(reason);
   }

@@ -1638,6 +1638,21 @@ export class AcpManagedSessionController {
     }
     this.runtimes.delete(runtime.nativeId);
     this.resolvePendingForRuntime(runtime, "expired");
+    const pid = runtime.client.pid;
+    const nativeId = runtime.nativeId;
+    if (pid !== undefined) {
+      this.closingPids.add(pid);
+    }
+    this.trackClosingClient(nativeId, runtime.client);
+    void runtime.client
+      .waitForExit()
+      .catch(() => undefined)
+      .finally(() => {
+        if (pid !== undefined) {
+          this.closingPids.delete(pid);
+        }
+        this.releaseClosingClient(nativeId, runtime.client);
+      });
     // Let `onRuntimeClosed` own the post-close notification (`session_removed`
     // for fileless sessions or `session_upsert` for persisted sessions) so a
     // concurrent `onSessionChanged` never resurrects a removed fileless row.
