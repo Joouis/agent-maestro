@@ -720,7 +720,7 @@ export function SessionActionMenuSurface({
         >
           <GitFork className={iconClass(forkDisabled)} />
           <span className="min-w-0 flex-1">
-            <span className="block">Fork…</span>
+            <span className="block">Fork</span>
             {forkReason && (
               <span className="mt-0.5 block text-xs font-normal text-slate-600 dark:text-slate-400">
                 {forkReason}
@@ -748,7 +748,7 @@ export function SessionActionMenuSurface({
         >
           <Trash2 className="size-4 shrink-0" />
           <span className="min-w-0 flex-1">
-            <span className="block">Delete…</span>
+            <span className="block">Delete</span>
             {deleteReason && (
               <span className="mt-0.5 block text-xs font-normal text-slate-600 dark:text-slate-400">
                 {deleteReason}
@@ -778,8 +778,8 @@ export function SessionActionMenuSurface({
         className="fixed inset-x-0 top-auto bottom-0 m-0 w-full max-w-none rounded-t-2xl bg-white px-3 pt-2 pb-[calc(1rem+env(safe-area-inset-bottom))] text-slate-900 shadow-xl ring-1 ring-slate-200 backdrop:bg-slate-950/45 dark:bg-slate-900 dark:text-slate-100 dark:ring-slate-700"
       >
         <div className="flex max-h-[min(76dvh,36rem)] flex-col">
-          <div className="mb-1.5 flex shrink-0 items-start justify-between gap-2 px-1">
-            <div className="min-w-0 flex-1 pt-1">
+          <div className="mb-1.5 flex shrink-0 items-start justify-between gap-2 pl-3">
+            <div className="min-w-0 flex-1 pt-2">
               <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {model.session.title}
               </p>
@@ -941,18 +941,13 @@ export function ForkSessionDialog({
           }
         }}
       >
-        <div className="flex items-start justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300">
-              <GitFork className="size-4" />
-            </span>
-            <h2
-              id="fork-session-dialog-title"
-              className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100"
-            >
-              Fork session
-            </h2>
-          </div>
+        <div className="flex items-center justify-between gap-2">
+          <h2
+            id="fork-session-dialog-title"
+            className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100"
+          >
+            Fork session
+          </h2>
           <button
             type="button"
             disabled={submitting}
@@ -1165,18 +1160,13 @@ export function DeleteSessionDialog({
       }}
       className="fixed inset-x-0 top-auto bottom-0 m-0 w-full max-w-none rounded-t-2xl bg-white p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] text-slate-900 shadow-xl ring-1 ring-slate-200 backdrop:bg-slate-950/50 md:inset-0 md:m-auto md:max-w-md md:rounded-2xl md:p-5 dark:bg-slate-900 dark:text-slate-100 dark:ring-slate-700"
     >
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-red-50 text-red-600 dark:bg-red-500/15 dark:text-red-400">
-            <Trash2 className="size-4" />
-          </span>
-          <h2
-            id="delete-session-dialog-title"
-            className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100"
-          >
-            Delete session
-          </h2>
-        </div>
+      <div className="flex items-center justify-between gap-2">
+        <h2
+          id="delete-session-dialog-title"
+          className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100"
+        >
+          Delete session
+        </h2>
         <button
           type="button"
           disabled={submitting}

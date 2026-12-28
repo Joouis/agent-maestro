@@ -1233,23 +1233,23 @@ describe("SessionSidebar", () => {
     );
     expect(agyRow?.className).toContain("md:pr-10");
 
-    // Open menu via right-click on fine-pointer desktop and invoke Fork….
+    // Open menu via right-click on fine-pointer desktop and invoke Fork.
     fireEvent.contextMenu(agyRow!.parentElement!, {
       clientX: 120,
       clientY: 160,
     });
-    fireEvent.click(screen.getByRole("menuitem", { name: "Fork…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
     expect(onForkSession).toHaveBeenCalledWith(agySession);
 
-    // Open menu via trigger button and invoke Delete….
+    // Open menu via trigger button and invoke Delete.
     openRowMenuFor("Agy Workspace Task");
-    fireEvent.click(screen.getByRole("menuitem", { name: "Delete…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
     expect(onDeleteSession).toHaveBeenCalledWith(agySession);
 
-    // Remote row without Admin API key keeps Delete… visible but disabled with explanation.
+    // Remote row without Admin API key keeps Delete visible but disabled with explanation.
     openRowMenuFor("Remote Task");
     const remoteDeleteItem = screen.getByRole("menuitem", {
-      name: /Delete…/,
+      name: /Delete/,
     }) as HTMLButtonElement;
     expect(remoteDeleteItem.getAttribute("aria-disabled")).toBe("true");
     expect(remoteDeleteItem.textContent).toContain(

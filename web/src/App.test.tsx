@@ -2773,7 +2773,7 @@ it("runs Fork and Delete dialogs with default Cancel focus, in-flight Escape pro
     target: { value: "unsent draft text" },
   });
   fireEvent.click(screen.getByTestId("session-actions-button"));
-  const forkMenuItem = await screen.findByRole("menuitem", { name: "Fork…" });
+  const forkMenuItem = await screen.findByRole("menuitem", { name: "Fork" });
   await waitFor(() =>
     expect(forkMenuItem.getAttribute("aria-disabled")).not.toBe("true"),
   );
@@ -2810,7 +2810,7 @@ it("runs Fork and Delete dialogs with default Cancel focus, in-flight Escape pro
   // Escape blocked while submitting, error kept inside dialog, then success closes dialog
   // and announces "Session deleted".
   fireEvent.click(screen.getByTestId("session-actions-button"));
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete…" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
   const cancelBtn = await screen.findByRole("button", { name: "Cancel" });
   expect(document.activeElement).toBe(cancelBtn);
   expect(
@@ -2877,7 +2877,7 @@ it("applies endpoint_sessions_sync bufferedDeletedIds before mergeSessionSnapsho
   // Open Delete dialog, then peer changes identity (node_mismatch) -> dialog retires cleanly.
   fireEvent.click(screen.getByTestId("session-actions-button"));
   const deleteMenuItem = await screen.findByRole("menuitem", {
-    name: "Delete…",
+    name: "Delete",
   });
   await waitFor(() =>
     expect(deleteMenuItem.getAttribute("aria-disabled")).not.toBe("true"),
@@ -2928,7 +2928,7 @@ it("does not misclassify non-delete session_removed while DELETE is in flight, a
   // 1. Open Delete dialog and start submitting; an ordinary session_removed (without deleted: true)
   // must NOT swallow the HTTP DELETE failure or announce "Session deleted".
   fireEvent.click(screen.getByTestId("session-actions-button"));
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete…" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
 
   let rejectDelete!: (err: unknown) => void;
   vi.spyOn(api, "deleteSession").mockImplementationOnce(
@@ -2992,7 +2992,7 @@ it("ignores a delayed DELETE rejection after cross-tab sign-out on the same host
   });
 
   fireEvent.click(screen.getByTestId("session-actions-button"));
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete…" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
 
   let rejectDelete!: (err: unknown) => void;
   vi.spyOn(api, "deleteSession").mockImplementationOnce(
@@ -3030,7 +3030,7 @@ it("does not trap a submitting Delete dialog across an ordinary SSE reconnect an
   // 1. Start Delete submit, trigger an ordinary SSE error + reconnect, then reject DELETE.
   // Dialog must exit submitting state and surface the error instead of staying trapped.
   fireEvent.click(screen.getByTestId("session-actions-button"));
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete…" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
 
   let rejectDelete!: (err: unknown) => void;
   vi.spyOn(api, "deleteSession").mockImplementationOnce(
@@ -3069,7 +3069,7 @@ it("does not trap a submitting Delete dialog across an ordinary SSE reconnect an
 
   // 2. Open Fork dialog (non-submitting); cross-tab explicit delete closes it silently.
   fireEvent.click(screen.getByTestId("session-actions-button"));
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork…" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork" }));
   expect(screen.getByRole("dialog", { name: "Fork session" })).toBeTruthy();
 
   await act(async () => {
@@ -3093,7 +3093,7 @@ it("retires an open remote DeleteSessionDialog when endpoint_status SSE clears h
 
   fireEvent.click(screen.getByTestId("session-actions-button"));
   const deleteMenuItem = await screen.findByRole("menuitem", {
-    name: "Delete…",
+    name: "Delete",
   });
   await waitFor(() =>
     expect(deleteMenuItem.getAttribute("aria-disabled")).not.toBe("true"),

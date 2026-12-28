@@ -2622,24 +2622,146 @@ export class AgyDriver implements AgentDriver {
     });
   }
 
+  private async removeSafeDescendantTree(
+    canonicalRoot: string,
+    targetDir: string,
+  ): Promise<void> {
+    try {
+      await fsPromises.lstat(targetDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    await assertSafeDescendantDir(canonicalRoot, targetDir, this.platform);
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(targetDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    for (const entry of entries) {
+      const childPath = path.join(targetDir, entry.name);
+      let lst: fs.Stats;
+      try {
+        lst = await fsPromises.lstat(childPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          continue;
+        }
+        throw error;
+      }
+      if (lst.isSymbolicLink()) {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete symlink inside Antigravity session directory",
+        );
+      }
+      if (lst.isDirectory()) {
+        await this.removeSafeDescendantTree(canonicalRoot, childPath);
+      } else if (lst.isFile()) {
+        try {
+          await fsPromises.unlink(childPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      } else {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete special file inside Antigravity session directory",
+        );
+      }
+    }
+    try {
+      await fsPromises.rmdir(targetDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+
+  private async hasAgyConversationFiles(
+    canonicalAgyHome: string,
+    nativeId: string,
+  ): Promise<"present" | "absent" | "inconclusive"> {
+    const convDir = path.join(canonicalAgyHome, "conversations");
+    const exactPrefix = `${nativeId}.`;
+    try {
+      const convEntries = await fsPromises.readdir(convDir);
+      return convEntries.some((name) => name.startsWith(exactPrefix))
+        ? "present"
+        : "absent";
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+        ? "absent"
+        : "inconclusive";
+    }
+  }
+
+  private async removeOrphanBrainOnlySession(
+    canonicalAgyHome: string,
+    nativeId: string,
+  ): Promise<boolean> {
+    if (
+      (await this.hasAgyConversationFiles(canonicalAgyHome, nativeId)) !==
+      "absent"
+    ) {
+      return false;
+    }
+    const brainDir = path.join(canonicalAgyHome, "brain", nativeId);
+    let brainStat: fs.Stats;
+    try {
+      brainStat = await fsPromises.lstat(brainDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return false;
+      }
+      throw error;
+    }
+    if (brainStat.isSymbolicLink() || !brainStat.isDirectory()) {
+      return false;
+    }
+    await this.removeSafeDescendantTree(canonicalAgyHome, brainDir);
+
+    // Best-effort cleanup of optional orphan annotation file when regular & safe.
+    const annotationsDir = path.join(canonicalAgyHome, "annotations");
+    const annotationFile = path.join(annotationsDir, `${nativeId}.pbtxt`);
+    try {
+      await assertSafeDescendantDir(
+        canonicalAgyHome,
+        annotationsDir,
+        this.platform,
+      );
+      const st = await fsPromises.lstat(annotationFile);
+      if (st.isFile() && !st.isSymbolicLink()) {
+        await fsPromises.unlink(annotationFile);
+      }
+    } catch {
+      // Ignore absent or inaccessible optional annotation file.
+    }
+    return true;
+  }
+
   private async reconcileAgyDeleteArtifacts(
     canonicalAgyHome: string,
     nativeId: string,
   ): Promise<"absent" | "present" | "inconclusive"> {
     // 1. First verify `conversations/<id>.*` is completely absent via error-propagating readdir.
     //    `ENOENT` on `conversations/` itself confirms absence (brain-only sessions).
-    const convDir = path.join(canonicalAgyHome, "conversations");
-    const exactPrefix = `${nativeId}.`;
-    try {
-      const convEntries = await fsPromises.readdir(convDir);
-      if (convEntries.some((name) => name.startsWith(exactPrefix))) {
-        // Preserve `brain/<id>/.podium-fork.json` untouched while conversation files survive!
-        return "present";
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        return "inconclusive";
-      }
+    const convPresence = await this.hasAgyConversationFiles(
+      canonicalAgyHome,
+      nativeId,
+    );
+    if (convPresence !== "absent") {
+      // Preserve `brain/<id>/.podium-fork.json` untouched while conversation files survive!
+      return convPresence;
     }
 
     // 2. Only after `conversations/<id>.*` is confirmed absent, clean up a leftover
@@ -2870,6 +2992,41 @@ export class AgyDriver implements AgentDriver {
       );
     }
 
+    const convPresence = await this.hasAgyConversationFiles(
+      canonicalAgyHome,
+      nativeId,
+    );
+    if (cleanRes.code === 0 && convPresence === "absent") {
+      const postCleanLock = await this.checkPresenceLockedForDelete(nativeId);
+      if (postCleanLock === "locked" || postCleanLock === "unknown") {
+        throw new AgentControlError(
+          "session_busy",
+          postCleanLock === "locked"
+            ? BUSY_LOCK_REASON
+            : "Unable to verify Antigravity session lock after delete attempt",
+          postOpts,
+        );
+      }
+      // `agy conversations clean` removes `conversations/<id>.db`, `annotations/<id>.pbtxt`,
+      // and `presence/<id>.lock`, but intentionally leaves `brain/<id>/` (transcripts,
+      // scratch, artifacts, `.podium-fork.json`) on disk. Once `agy` succeeds, the
+      // session is still unlocked, and `conversations/<id>.*` is confirmed absent,
+      // safely remove `brain/<id>/` so the session is actually gone from Podium and disk.
+      try {
+        await this.removeOrphanBrainOnlySession(canonicalAgyHome, nativeId);
+      } catch (err) {
+        if (err instanceof AgentControlError) {
+          throw new AgentControlError(err.code, err.message, postOpts);
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Antigravity conversation deleted, but removing session files under brain/ failed: ${detail}`,
+          postOpts,
+        );
+      }
+    }
+
     const outcome = await this.reconcileAgyDeleteArtifacts(
       canonicalAgyHome,
       nativeId,
@@ -2893,13 +3050,48 @@ export class AgyDriver implements AgentDriver {
 
     const detail = cleanRes.stderr.trim();
     if (cleanRes.code !== 0) {
-      if (/not found|does not exist/i.test(detail) && outcome === "absent") {
-        this.finalizeDeletedAgySession(nativeId);
-        throw new AgentControlError(
-          "session_not_found",
-          "Session not found",
-          postOpts,
-        );
+      if (/not found|does not exist/i.test(detail)) {
+        if (outcome === "absent") {
+          this.finalizeDeletedAgySession(nativeId);
+          throw new AgentControlError(
+            "session_not_found",
+            "Session not found",
+            postOpts,
+          );
+        }
+        // Historical brain-only Antigravity sessions have no `conversations/<id>.*`
+        // entry, so `agy conversations clean` reports "not found" while leaving
+        // `brain/<id>/` intact. Once unlocked and confirmed absent from
+        // `conversations/`, safely remove the orphaned `brain/<id>/` directory.
+        if (outcome === "present") {
+          let removed = false;
+          try {
+            removed = await this.removeOrphanBrainOnlySession(
+              canonicalAgyHome,
+              nativeId,
+            );
+          } catch (err) {
+            if (err instanceof AgentControlError) {
+              throw new AgentControlError(err.code, err.message, postOpts);
+            }
+            const errDetail = err instanceof Error ? err.message : String(err);
+            throw new AgentControlError(
+              "runtime_unavailable",
+              `Failed to remove orphaned Antigravity session files under brain/: ${errDetail}`,
+              postOpts,
+            );
+          }
+          if (removed) {
+            const afterOrphanCleanup = await this.reconcileAgyDeleteArtifacts(
+              canonicalAgyHome,
+              nativeId,
+            );
+            if (afterOrphanCleanup === "absent") {
+              this.finalizeDeletedAgySession(nativeId);
+              return;
+            }
+          }
+        }
       }
       throw new AgentControlError(
         "runtime_unavailable",
@@ -2910,9 +3102,13 @@ export class AgyDriver implements AgentDriver {
       );
     }
 
-    // Exit 0, unlocked, yet session artifacts remain on disk -> internal failure.
-    throw new Error(
-      `Antigravity delete exited 0 but session artifacts for ${nativeId} still remain on disk`,
+    // Exit 0, unlocked, yet session artifacts remain on disk -> surface explicit reason.
+    throw new AgentControlError(
+      "runtime_unavailable",
+      convPresence === "present"
+        ? "Antigravity delete exited 0, but conversation files still remain on disk"
+        : "Antigravity delete completed, but session files under brain/ could not be fully removed",
+      postOpts,
     );
   }
 

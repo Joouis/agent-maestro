@@ -1744,15 +1744,124 @@ suite("Session Delete Drivers", () => {
         await driver.deleteSession(idForkCleanup);
         assert.strictEqual(await exists(seeded1.brainDir), false);
 
-        // When conversations/<id>.* survives exit 0 unlocked -> throws 500 Error and preserves .podium-fork.json.
-        await assert.rejects(
-          () => driver.deleteSession(idSurvivingConv),
-          /still remain on disk/,
-        );
+        // When conversations/<id>.* survives exit 0 unlocked -> throws AgentControlError
+        // with an explicit reason and preserves .podium-fork.json.
+        await assert.rejects(() => driver.deleteSession(idSurvivingConv), {
+          code: "runtime_unavailable",
+          message: /still remain on disk/,
+        });
         assert.strictEqual(
           await exists(path.join(seeded2.brainDir, ".podium-fork.json")),
           true,
         );
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("removes leftover brain/<id>/ after agy conversations clean exits 0 and removes conversations/<id>.db", async () => {
+      const fakeHome = path.join(tmpDir, "user-home-clean-leaves-brain");
+      const agyHome = path.join(fakeHome, ".gemini", "antigravity-cli");
+
+      const id = "agy-clean-leaves-brain-1";
+      const seeded = await seedAgySession(agyHome, id, {
+        withConversation: true,
+      });
+
+      const driver = new AgyDriver({
+        getHomeDir: () => fakeHome,
+        getAgyHome: () => agyHome,
+        checkCliAvailable: async () => true,
+        probePresenceLockForDelete: async () => "unlocked",
+        // Real `agy conversations clean --yes <id>` deletes `conversations/<id>.*`
+        // and exits 0 while leaving `brain/<id>/` intact on disk.
+        runDeleteCommand: async () => {
+          await fsPromises.rm(seeded.convFile, { force: true });
+          return { code: 0, timedOut: false, stderr: "" };
+        },
+      });
+
+      try {
+        await driver.deleteSession(id);
+        assert.strictEqual(await exists(seeded.convFile), false);
+        assert.strictEqual(await exists(seeded.brainDir), false);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("refuses to clean leftover brain/<id>/ when lock becomes held after agy conversations clean exits 0", async () => {
+      const fakeHome = path.join(tmpDir, "user-home-clean-relocked");
+      const agyHome = path.join(fakeHome, ".gemini", "antigravity-cli");
+
+      const id = "agy-clean-relocked-1";
+      const seeded = await seedAgySession(agyHome, id, {
+        withConversation: true,
+      });
+
+      let lockCalls = 0;
+      const driver = new AgyDriver({
+        getHomeDir: () => fakeHome,
+        getAgyHome: () => agyHome,
+        checkCliAvailable: async () => true,
+        probePresenceLockForDelete: async () => {
+          lockCalls += 1;
+          // Unlocked before and after runtime release, then locked after clean exits.
+          return lockCalls >= 3 ? "locked" : "unlocked";
+        },
+        runDeleteCommand: async () => {
+          await fsPromises.rm(seeded.convFile, { force: true });
+          return { code: 0, timedOut: false, stderr: "" };
+        },
+      });
+
+      try {
+        await assert.rejects(() => driver.deleteSession(id), {
+          code: "session_busy",
+        });
+        assert.strictEqual(await exists(seeded.brainDir), true);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("safely deletes orphaned brain-only session when agy conversations clean reports not found and conversations/<id>.* is absent", async () => {
+      const fakeHome = path.join(tmpDir, "user-home-orphan-brain");
+      const agyHome = path.join(fakeHome, ".gemini", "antigravity-cli");
+
+      const idOrphan = "agy-orphan-brain-1";
+      const seededOrphan = await seedAgySession(agyHome, idOrphan, {
+        withConversation: false,
+      });
+
+      const idWithConv = "agy-with-conv-not-found";
+      const seededWithConv = await seedAgySession(agyHome, idWithConv, {
+        withConversation: true,
+      });
+
+      const driver = new AgyDriver({
+        getHomeDir: () => fakeHome,
+        getAgyHome: () => agyHome,
+        checkCliAvailable: async () => true,
+        probePresenceLockForDelete: async () => "unlocked",
+        runDeleteCommand: async (id) => ({
+          code: 1,
+          timedOut: false,
+          stderr: `Error: conversation "${id}" not found\n`,
+        }),
+      });
+
+      try {
+        // Orphaned brain-only session (no conversations/<id>.*) is safely deleted.
+        await driver.deleteSession(idOrphan);
+        assert.strictEqual(await exists(seededOrphan.brainDir), false);
+
+        // If conversations/<id>.* still exists, do NOT fall back to manual brain deletion.
+        await assert.rejects(() => driver.deleteSession(idWithConv), {
+          code: "runtime_unavailable",
+        });
+        assert.strictEqual(await exists(seededWithConv.brainDir), true);
+        assert.strictEqual(await exists(seededWithConv.convFile), true);
       } finally {
         driver.dispose();
       }

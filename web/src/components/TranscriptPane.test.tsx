@@ -3853,7 +3853,7 @@ describe("TranscriptPane", () => {
     expect(onRestore).toHaveBeenCalledTimes(1);
   });
 
-  it("exposes Fork… inside the header Session actions menu when capabilities.forkSession is true, shows Antigravity forkedFrom empty banner, and displays controlled fallback forkError", () => {
+  it("exposes Fork inside the header Session actions menu when capabilities.forkSession is true, shows Antigravity forkedFrom empty banner, and displays controlled fallback forkError", () => {
     const onFork = vi.fn();
     const onDismissForkError = vi.fn();
     const forkSession = makeSession({
@@ -3912,9 +3912,9 @@ describe("TranscriptPane", () => {
       "Workspace not trusted",
     );
 
-    // Opening Session actions menu exposes Fork… and invokes onForkSession(session).
+    // Opening Session actions menu exposes Fork and invokes onForkSession(session).
     fireEvent.click(actionsBtn);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Fork…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
     expect(onFork).toHaveBeenCalledWith(forkSession);
 
     // Hidden when no menu actions remain (capabilities.forkSession is false, no rename/pin/delete).
@@ -4000,7 +4000,7 @@ describe("TranscriptPane", () => {
     expect(onSelect).toHaveBeenCalledWith("codex:child-99");
   });
 
-  it("disables Fork… inside Session actions via forkDisabled without showing a busy header button", () => {
+  it("disables Fork inside Session actions via forkDisabled without showing a busy header button", () => {
     render(
       <TranscriptPane
         session={makeSession({
@@ -4041,7 +4041,7 @@ describe("TranscriptPane", () => {
     fireEvent.click(screen.getByTestId("session-actions-button"));
     expect(
       screen
-        .getByRole("menuitem", { name: /Fork…/ })
+        .getByRole("menuitem", { name: /Fork/ })
         .getAttribute("aria-disabled"),
     ).toBe("true");
     expect(screen.queryByTestId("busy-fork-button")).toBeNull();
@@ -4095,7 +4095,7 @@ describe("TranscriptPane", () => {
     ) as HTMLTextAreaElement;
     fireEvent.change(textarea1, { target: { value: "Initial draft" } });
     fireEvent.click(screen.getByTestId("session-actions-button"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Fork…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
     expect(onFork1).toHaveBeenCalledWith(s1);
     // The fork receives the most recent unsent text at completion.
     fireEvent.change(textarea1, {
@@ -4113,14 +4113,14 @@ describe("TranscriptPane", () => {
     expect(textarea2.value).toBe("Initial draft + in-flight edit");
 
     fireEvent.click(screen.getByTestId("session-actions-button"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Fork…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
     expect(onFork2).toHaveBeenCalledWith(s2);
     expect(replyDrafts.read("codex:s1").text).toEqual(
       "Initial draft + in-flight edit",
     );
   });
 
-  it("enforces three-state Delete… precedence and launches TurnNavigator from compact mobile sheet", () => {
+  it("enforces three-state Delete precedence and launches TurnNavigator from compact mobile sheet", () => {
     // 1. deleteSession: undefined -> omitted from menu.
     const onDelete = vi.fn();
     const { rerender } = render(
@@ -4158,7 +4158,7 @@ describe("TranscriptPane", () => {
       />,
     );
     fireEvent.click(screen.getByTestId("session-actions-button"));
-    expect(screen.queryByRole("menuitem", { name: /Delete…/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Delete/ })).toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
 
     // 1b. Clicking Pin in the popover restores focus to the trigger button.
@@ -4251,7 +4251,7 @@ describe("TranscriptPane", () => {
     );
     fireEvent.click(screen.getByTestId("session-actions-button"));
     const busyDelete = screen.getByRole("menuitem", {
-      name: /Delete…/,
+      name: /Delete/,
     }) as HTMLButtonElement;
     expect(busyDelete.getAttribute("aria-disabled")).toBe("true");
     expect(busyDelete.textContent).toContain("Open in another Codex terminal");
@@ -4313,7 +4313,7 @@ describe("TranscriptPane", () => {
     fireEvent.click(screen.getByTestId("session-actions-button"));
     const offlineStrip = screen.getByTestId("session-actions-host-status");
     expect(offlineStrip.textContent).toContain("Host offline");
-    for (const pattern of [/^Rename$/, /^Pin$/, /^Fork…$/, /^Delete…$/]) {
+    for (const pattern of [/^Rename$/, /^Pin$/, /^Fork$/, /^Delete$/]) {
       const item = screen.getByRole("menuitem", { name: pattern });
       expect(item.getAttribute("aria-disabled")).toBe("true");
       expect(item.textContent).not.toContain("Host offline");
@@ -4376,10 +4376,10 @@ describe("TranscriptPane", () => {
     const reconnectingStrip = screen.getByTestId("session-actions-host-status");
     expect(reconnectingStrip.textContent).toContain("Reconnecting…");
     expect(
-      screen.getByRole("menuitem", { name: /^Fork…$/ }).textContent,
+      screen.getByRole("menuitem", { name: /^Fork$/ }).textContent,
     ).not.toContain("Reconnecting…");
     expect(
-      screen.getByRole("menuitem", { name: /^Delete…$/ }).textContent,
+      screen.getByRole("menuitem", { name: /^Delete$/ }).textContent,
     ).not.toContain("Reconnecting…");
     // Keyboard arrow navigation still traverses aria-disabled items.
     const menuEl = screen.getByRole("menu", { name: "Session actions" });
@@ -4448,12 +4448,12 @@ describe("TranscriptPane", () => {
     ).toContain("Mac Studio offline");
     expect(
       screen
-        .getByRole("menuitem", { name: /^Delete…$/ })
+        .getByRole("menuitem", { name: /^Delete$/ })
         .getAttribute("aria-disabled"),
     ).toBe("true");
     expect(
       screen
-        .getByRole("menuitem", { name: /^Fork…$/ })
+        .getByRole("menuitem", { name: /^Fork$/ })
         .getAttribute("aria-disabled"),
     ).toBe("true");
     expect(
