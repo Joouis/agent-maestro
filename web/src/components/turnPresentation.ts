@@ -383,14 +383,24 @@ export function activityGroups(
       (block.kind !== "assistant_final" || block.prompt || block.approval)
     )
       continue;
-    const seq = block.kind === "work_log" ? block.steps[0].seq : block.seq;
-    const turn = index.owners.get(seq);
+    // A handoff can be the first of several calls. Unpaired batches keep
+    // their own disclosure independently of the turn outcome.
+    const first =
+      block.kind === "work_log"
+        ? block.steps.find((step) => !index.exposed.has(step.seq))
+        : block;
+    if (
+      !first ||
+      index.exposed.has(first.seq) ||
+      (first.kind === "tool" && first.agyBatch)
+    )
+      continue;
+    const turn = index.owners.get(first.seq);
     if (
       !turn ||
       turn.uncertain ||
       turn.active ||
-      (turn.reconciling && !displayed?.has(turn.key)) ||
-      index.exposed.has(seq)
+      (turn.reconciling && !displayed?.has(turn.key))
     )
       continue;
     let group = groups.get(turn);
