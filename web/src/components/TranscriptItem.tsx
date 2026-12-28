@@ -67,6 +67,7 @@ export interface PairedToolStep {
   backgrounded?: boolean;
   orphan?: boolean;
   agyBatch?: boolean;
+  startsGroup?: boolean;
   unavailable?: "Status unknown" | "No result recorded";
 }
 
@@ -256,17 +257,17 @@ export function buildTranscriptBlocks(
     const last = currentWorkLog?.steps.at(-1);
     const batch = batches?.get(seq);
     const prior = last && batches?.get(last.seq);
-    // A single input may already share a log with earlier matched calls.
-    // Split its summary on anonymous output without moving the focused row.
+    // The second call or an anonymous result can reveal a batch after its
+    // first input has mounted. Split the summary without moving that input.
     const splitBatch =
       prior !== batch &&
-      (prior !== undefined || batch?.parallel || last?.kind !== "tool");
+      (prior !== undefined || last?.kind !== "tool" || exposed.has(last.seq));
     if (
       !currentWorkLog ||
       // A new planner step after a missing result can later acquire its own
       // anonymous output. Give it a stable parent before that output arrives.
       (batches &&
-        !batch?.parallel &&
+        (!batch || batch !== prior) &&
         !commentary.has(seq) &&
         last?.kind === "tool" &&
         last.status === "running" &&
@@ -538,8 +539,10 @@ export function buildTranscriptBlocks(
           break;
         }
         const log = ensureWorkLog(event.seq, event.turnId);
+        const batch = batches?.get(event.seq);
         const step: PairedToolStep = {
-          agyBatch: batches?.get(event.seq)?.unpaired,
+          agyBatch: batch?.unpaired,
+          startsGroup: batch?.first === event.seq,
           kind: "tool",
           seq: event.seq,
           ts: event.ts,
@@ -1238,6 +1241,7 @@ function groupTools(
     calls = [];
   };
   for (const step of steps) {
+    if (step.kind === "tool" && step.startsGroup) flush();
     if (
       step.kind === "tool" &&
       (!previous || previous.has(step.seq)) &&

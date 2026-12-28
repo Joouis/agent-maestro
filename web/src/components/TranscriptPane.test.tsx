@@ -5205,6 +5205,38 @@ describe("inline turn disclosure", () => {
     expect(screen.queryByText("Unpaired result")).toBeNull();
     expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
   });
+  it.each(["streaming", "partial replay"])(
+    "keeps the first Agy input focused as its planner step becomes parallel during %s",
+    (mode) => {
+      const events = [
+        start[0],
+        agyCall(2, 9, 0),
+        agyOutput(3, "agy-step-9-0"),
+        agyCall(4, 12, 0),
+      ];
+      const options = { ...agyLive, replayComplete: mode === "streaming" };
+      const { rerender } = renderPane(events, options);
+      if (options.replayComplete)
+        fireEvent.click(screen.getByRole("button", { name: /2 calls/ }));
+      const input = screen.getByRole("button", { name: "Running check 4" });
+      fireEvent.click(input);
+      input.focus();
+
+      const parallel = [...events, agyCall(5, 12, 1)];
+      rerender(pane(parallel, options));
+      if (!options.replayComplete) {
+        expect(document.activeElement === input).toBe(true);
+        rerender(pane(parallel, agyLive));
+      }
+      expect(document.activeElement === input).toBe(true);
+      expect(screen.getByText(/"command": "check 4"/)).toBeTruthy();
+      const summary = screen.getByRole("button", { name: "2 tool calls" });
+      expect(summary.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(summary);
+      expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+      expect(input.isConnected).toBe(false);
+    },
+  );
   it("keeps the Agy input mounted when a native handoff arrives before the unpaired result", () => {
     const events = [
       start[0],
