@@ -44,6 +44,7 @@ export interface AcpManagedControllerOptions {
   displayName: string;
   busyLockReason: string;
   idleTimeoutMs?: number;
+  closingWaitTimeoutMs?: number;
   platform?: NodeJS.Platform;
   /** Create an AcpClient bound to callbacks for a specific session and working directory. */
   createClient: (
@@ -185,6 +186,7 @@ interface ManagedAcpRuntime {
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+const DEFAULT_CLOSING_WAIT_TIMEOUT_MS = 5_000;
 const DISK_POLL_DEBOUNCE_MS = 120;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -308,6 +310,7 @@ function pickPermissionOption(
 export class AcpManagedSessionController {
   private readonly opts: AcpManagedControllerOptions;
   private readonly idleTimeoutMs: number;
+  private readonly closingWaitTimeoutMs: number;
   private readonly runtimes = new Map<string, ManagedAcpRuntime>();
   private readonly inFlightSpawns = new Map<
     string,
@@ -316,7 +319,10 @@ export class AcpManagedSessionController {
   private readonly connectingClients = new Set<AcpClient>();
   private readonly creatingSessionIds = new Set<string>();
   private readonly closingRuntimes = new Map<string, Promise<void>>();
-  private readonly closingClients = new Map<string, Set<AcpClient>>();
+  private readonly closingClients = new Map<
+    string,
+    Map<AcpClient, Promise<void>>
+  >();
   private readonly closingPids = new Set<number>();
   private readonly pendingInteractions = new Map<
     string,
@@ -329,6 +335,8 @@ export class AcpManagedSessionController {
   constructor(options: AcpManagedControllerOptions) {
     this.opts = options;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.closingWaitTimeoutMs =
+      options.closingWaitTimeoutMs ?? DEFAULT_CLOSING_WAIT_TIMEOUT_MS;
     this.onPendingChangedCb = options.onPendingInteractionsChanged;
   }
 
@@ -478,7 +486,7 @@ export class AcpManagedSessionController {
       this.releaseClosingClient(nativeId, rt.client);
       resolveGuard();
     };
-    this.trackClosingClient(nativeId, rt.client);
+    this.trackClosingClient(nativeId, rt.client, guardPromise);
 
     try {
       if (!rt.client.isClosed) {
@@ -924,16 +932,35 @@ export class AcpManagedSessionController {
       );
     }
 
-    // Wait for any in-flight graceful teardown of this session so we never
-    // spawn a second child while the previous child is still releasing locks,
-    // bounded so a lingering hung child returns 409 instead of stalling forever.
-    const closing = this.closingRuntimes.get(nativeId);
-    if (closing) {
+    // Wait for any closing runtime or still-exiting failed-start/crashed client
+    // so we never spawn a second child while the previous child is still alive
+    // (especially because `getOwnedPids()` exempts `closingPids` from external
+    // lock checks). Bounded so a hung child returns 409 instead of stalling.
+    const deadlineMs = Date.now() + this.closingWaitTimeoutMs;
+    while (this.hasClosingRuntime(nativeId)) {
+      const waits: Promise<void>[] = [];
+      const closing = this.closingRuntimes.get(nativeId);
+      if (closing) {
+        waits.push(closing.catch(() => undefined));
+      }
+      const clients = this.closingClients.get(nativeId);
+      if (clients) {
+        for (const exitDone of clients.values()) {
+          waits.push(exitDone);
+        }
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new AgentControlError(
+          "session_busy",
+          `Previous ${this.opts.displayName} session process is still closing; retry shortly`,
+        );
+      }
       let timer: NodeJS.Timeout | undefined;
       const settled = await Promise.race([
-        closing.then(() => true),
+        Promise.all(waits).then(() => true),
         new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), 5_000);
+          timer = setTimeout(() => resolve(false), remainingMs);
           timer.unref();
         }),
       ]).finally(() => {
@@ -1088,6 +1115,7 @@ export class AcpManagedSessionController {
         if (this.runtimes.get(nativeId) === runtime) {
           if (runtime.client.isClosed) {
             this.runtimes.delete(nativeId);
+            this.retainClosingClient(nativeId, runtime.client);
             this.opts.onRuntimeClosed?.(
               nativeId,
               runtime.client.pid,
@@ -1239,7 +1267,7 @@ export class AcpManagedSessionController {
     this.connectingClients.clear();
     this.creatingSessionIds.clear();
     for (const clients of this.closingClients.values()) {
-      for (const client of clients) {
+      for (const client of clients.keys()) {
         client.close();
       }
     }
@@ -1263,6 +1291,13 @@ export class AcpManagedSessionController {
     const existing = this.runtimes.get(nativeId);
     if (existing && !existing.client.isClosed) {
       return existing;
+    }
+
+    if (this.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        `Previous ${this.opts.displayName} session process is still closing; retry shortly`,
+      );
     }
 
     const pendingSpawn = this.inFlightSpawns.get(nativeId);
@@ -1665,8 +1700,7 @@ export class AcpManagedSessionController {
     if (pid !== undefined) {
       this.closingPids.add(pid);
     }
-    this.trackClosingClient(nativeId, client);
-    void client
+    const exitDone = client
       .waitForExit()
       .catch(() => undefined)
       .finally(() => {
@@ -1674,25 +1708,33 @@ export class AcpManagedSessionController {
           this.closingPids.delete(pid);
         }
         this.releaseClosingClient(nativeId, client);
+        if (!this.disposed && !this.hasClosingRuntime(nativeId)) {
+          void this.opts.onSessionChanged(nativeId).catch(() => undefined);
+        }
       });
+    this.trackClosingClient(nativeId, client, exitDone);
   }
 
-  private trackClosingClient(nativeId: string, client: AcpClient): void {
-    let set = this.closingClients.get(nativeId);
-    if (!set) {
-      set = new Set();
-      this.closingClients.set(nativeId, set);
+  private trackClosingClient(
+    nativeId: string,
+    client: AcpClient,
+    done?: Promise<void>,
+  ): void {
+    let map = this.closingClients.get(nativeId);
+    if (!map) {
+      map = new Map();
+      this.closingClients.set(nativeId, map);
     }
-    set.add(client);
+    map.set(client, done ?? client.waitForExit().catch(() => undefined));
   }
 
   private releaseClosingClient(nativeId: string, client: AcpClient): void {
-    const set = this.closingClients.get(nativeId);
-    if (!set) {
+    const map = this.closingClients.get(nativeId);
+    if (!map) {
       return;
     }
-    set.delete(client);
-    if (set.size === 0) {
+    map.delete(client);
+    if (map.size === 0) {
       this.closingClients.delete(nativeId);
     }
   }
@@ -1727,7 +1769,6 @@ export class AcpManagedSessionController {
       if (pid !== undefined) {
         this.closingPids.add(pid);
       }
-      this.trackClosingClient(nativeId, runtime.client);
       const finalizeClose = () => {
         if (pid !== undefined) {
           this.closingPids.delete(pid);
@@ -1752,6 +1793,7 @@ export class AcpManagedSessionController {
               return runtime.client.waitForExit().catch(() => undefined);
             })()
       ).finally(finalizeClose);
+      this.trackClosingClient(nativeId, runtime.client, closePromise);
       this.closingRuntimes.set(nativeId, closePromise);
     };
     if (immediate || runtime.client.isClosed) {

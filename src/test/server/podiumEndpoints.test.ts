@@ -4466,6 +4466,238 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           await new Promise<void>((r) => customPeer.close(() => r()));
         }
       });
+
+      test("SSE session_removed(deleted: true) during syncingSnapshot advances syncVersion so an overlapping stale HTTP GET cannot resurrect the row after SSE drops", async () => {
+        const peerNodeId = "99999999-9999-4999-8999-999999999999";
+        const deletedRemote = makeBaseSession(
+          "sse-del-race-1",
+          "Deleted via SSE during sync",
+          wsB,
+        );
+        const survivorRemote = makeBaseSession(
+          "sse-survivor-1",
+          "Survivor",
+          wsB,
+        );
+
+        let sseResponse: http.ServerResponse | undefined;
+        let sseConnected!: () => void;
+        const sseConnectedPromise = new Promise<void>((r) => {
+          sseConnected = r;
+        });
+        let snapshotGetEntered!: () => void;
+        const snapshotGetEnteredPromise = new Promise<void>((r) => {
+          snapshotGetEntered = r;
+        });
+        let staleHttpGetEntered!: () => void;
+        const staleHttpGetEnteredPromise = new Promise<void>((r) => {
+          staleHttpGetEntered = r;
+        });
+        let releaseStaleHttpGet: (() => void) | undefined;
+        let sessionsGetCount = 0;
+
+        const customPort = await findFreePort();
+        const customPeer = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ name: "Agent Maestro" }));
+            return;
+          }
+          if (req.url === "/api/v1/podium/node") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                nodeId: peerNodeId,
+                hostname: "sse-race-peer",
+                version: "3.0.0",
+                platform: "linux",
+                pathSeparator: "/",
+                protocolVersion: 1,
+                authRequired: true,
+              }),
+            );
+            return;
+          }
+          if (req.url?.startsWith("/api/v1/events")) {
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream; charset=utf-8",
+            });
+            res.write(": connected\n\n");
+            sseResponse = res;
+            sseConnected();
+            return;
+          }
+          if (req.method === "GET" && req.url?.startsWith("/api/v1/sessions")) {
+            sessionsGetCount += 1;
+            if (sessionsGetCount === 1) {
+              // Dedicated SSE snapshot sync GET — hold open until SSE drops.
+              snapshotGetEntered();
+              return;
+            }
+            if (sessionsGetCount === 2) {
+              // Overlapping non-SSE HTTP refresh started during syncingSnapshot
+              // that captured pre-delete rows and settles AFTER SSE drops.
+              staleHttpGetEntered();
+              releaseStaleHttpGet = () => {
+                if (!res.writableEnded) {
+                  res.writeHead(200, { "Content-Type": "application/json" });
+                  res.end(JSON.stringify([deletedRemote, survivorRemote]));
+                }
+              };
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify([survivorRemote]));
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        await new Promise<void>((r) =>
+          customPeer.listen(customPort, "127.0.0.1", r),
+        );
+
+        const pPort = await findFreePort();
+        const pFake = createFakeContext("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        const pHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const pProxy = new ProxyServer(pPort, pFake.context, {
+          sessionHub: pHub,
+          webDistDir: tmpDir,
+          podiumSseKeepAliveMs: 250,
+          getMultiEndpoint: () => true,
+          endpointManagerOptions: {
+            hostname: "sse-race-primary",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            reconnectBackoffBaseMs: 10_000,
+            jsonTimeoutMs: 2_000,
+          },
+        });
+        pProxy.setAdminApiKey(PRIMARY_KEY);
+        await pProxy.start();
+
+        const sseCtrl = new AbortController();
+        const removedEvents: Array<{ sessionId?: string; deleted?: boolean }> =
+          [];
+        let sseOpen = false;
+        let sseTask: Promise<void> | undefined;
+
+        try {
+          const addRes = await fetch(
+            `http://127.0.0.1:${pPort}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "SSE Race Peer",
+                baseUrl: `http://127.0.0.1:${customPort}`,
+                apiKey: "sse-race-key",
+              }),
+            },
+          );
+          assert.strictEqual(addRes.status, 201);
+          const ep = (await addRes.json()) as { id: string };
+          const fedDeletedId = `ep:${ep.id}:${deletedRemote.id}`;
+
+          // Seed sessionsCache with the pre-delete session before cold snapshot sync.
+          const epManager = pProxy.getEndpointManager() as unknown as {
+            endpoints: Map<
+              string,
+              {
+                sessionsCache: Array<{ id: string }>;
+                syncingSnapshot: boolean;
+                sseConnected: boolean;
+                syncVersion: number;
+              }
+            >;
+            fetchUnfilteredPeerSessions: (
+              state: unknown,
+            ) => Promise<Array<{ id: string }>>;
+          };
+          const state = epManager.endpoints.get(ep.id);
+          assert.ok(state);
+          state.sessionsCache = [
+            { id: fedDeletedId },
+            { id: `ep:${ep.id}:${survivorRemote.id}` },
+          ];
+
+          sseTask = safePeerSseRequest({
+            baseUrl: `http://127.0.0.1:${pPort}`,
+            path: "/api/v1/events",
+            headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            connectTimeoutMs: 3_000,
+            idleTimeoutMs: 5_000,
+            maxFrameBytes: 128 * 1024,
+            signal: sseCtrl.signal,
+            onOpen: () => {
+              sseOpen = true;
+            },
+            onFrame: (f) => {
+              if (f.event === "session_removed") {
+                removedEvents.push(
+                  JSON.parse(f.data) as {
+                    sessionId?: string;
+                    deleted?: boolean;
+                  },
+                );
+              }
+            },
+          }).catch(() => undefined);
+
+          await waitForCondition(() => sseOpen);
+          await sseConnectedPromise;
+          await snapshotGetEnteredPromise;
+          assert.strictEqual(state.syncingSnapshot, true);
+
+          // Start an overlapping non-SSE HTTP refresh while syncingSnapshot is true.
+          const versionBeforeDelete = state.syncVersion;
+          const staleRefresh = epManager.fetchUnfilteredPeerSessions(state);
+          await staleHttpGetEnteredPromise;
+
+          // Peer emits confirmed SSE deletion during syncingSnapshot.
+          sseResponse?.write(
+            `event: session_removed\ndata: ${JSON.stringify({
+              type: "session_removed",
+              sessionId: deletedRemote.id,
+              deleted: true,
+            })}\n\n`,
+          );
+          await waitForCondition(() =>
+            removedEvents.some(
+              (ev) => ev.sessionId === fedDeletedId && ev.deleted === true,
+            ),
+          );
+          assert.ok(state.syncVersion > versionBeforeDelete);
+          assert.strictEqual(
+            state.sessionsCache.some((s) => s.id === fedDeletedId),
+            false,
+          );
+
+          // Drop upstream SSE so sseConnected & syncingSnapshot both become false.
+          sseResponse?.destroy();
+          await waitForCondition(
+            () => !state.sseConnected && !state.syncingSnapshot,
+          );
+
+          // Now let the pre-delete HTTP GET finish. Because syncVersion advanced,
+          // fetchUnfilteredPeerSessions must NOT overwrite sessionsCache with fedDeletedId.
+          releaseStaleHttpGet?.();
+          await staleRefresh;
+          assert.strictEqual(
+            state.sessionsCache.some((s) => s.id === fedDeletedId),
+            false,
+          );
+        } finally {
+          releaseStaleHttpGet?.();
+          sseCtrl.abort();
+          if (sseTask) {
+            await sseTask;
+          }
+          await pProxy.stop().catch(() => undefined);
+          customPeer.closeAllConnections?.();
+          await new Promise<void>((r) => customPeer.close(() => r()));
+        }
+      });
     },
   );
 });

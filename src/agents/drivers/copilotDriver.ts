@@ -5123,6 +5123,7 @@ export class CopilotDriver implements AgentDriver {
       session.status,
       session.controlMode,
       session.lockState,
+      session.capabilities.deleteSession,
       this.connector?.state(session.nativeId),
       session.lastError,
       session.updatedAt,

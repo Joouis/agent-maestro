@@ -2268,12 +2268,13 @@ suite("Session Delete Drivers", () => {
       }
     });
 
-    test("retains closing guard after failed ACP session/load until child OS exit is confirmed", async () => {
+    test("retains closing guard after failed ACP session/load until child OS exit is confirmed, blocks retry sends, and re-enables deleteSession via fingerprint", async () => {
       const copilotHome = path.join(tmpDir, "copilot-failed-load-exit");
       const nativeId = "copilot-failed-load-1";
       const sessionDir = await seedCopilotSession(copilotHome, nativeId);
 
       const transports: MockAcpTransport[] = [];
+      let failLoad = true;
       const driver = new CopilotDriver({
         getCopilotHome: () => copilotHome,
         checkCliAvailable: async () => true,
@@ -2287,10 +2288,20 @@ suite("Session Delete Drivers", () => {
                 result: { protocolVersion: 1, agentCapabilities: {} },
               });
             } else if (msg.method === "session/load") {
+              if (failLoad) {
+                tr.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  error: { code: -32000, message: "load failed" },
+                });
+              } else {
+                tr.emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+              }
+            } else if (msg.method === "session/prompt") {
               tr.emit({
                 jsonrpc: "2.0",
                 id: msg.id,
-                error: { code: -32000, message: "load failed" },
+                result: { stopReason: "end_turn" },
               });
             }
           });
@@ -2300,6 +2311,25 @@ suite("Session Delete Drivers", () => {
         },
       });
 
+      const internals = driver as unknown as {
+        watching: boolean;
+        onSessionCb?: (delta: {
+          type: string;
+          sessionId: string;
+          session?: { capabilities?: { deleteSession?: boolean } };
+        }) => void;
+        managed: { closingWaitTimeoutMs: number };
+        emitSessionUpdate: (id: string) => Promise<void>;
+      };
+      const emittedDeltas: Array<{
+        type: string;
+        sessionId: string;
+        session?: { capabilities?: { deleteSession?: boolean } };
+      }> = [];
+      internals.watching = true;
+      internals.onSessionCb = (d) => emittedDeltas.push(d);
+      internals.managed.closingWaitTimeoutMs = 40;
+
       try {
         await assert.rejects(
           () => driver.sendMessage(nativeId, { text: "ping" }),
@@ -2308,13 +2338,67 @@ suite("Session Delete Drivers", () => {
         assert.strictEqual(transports.length, 1);
         assert.strictEqual(transports[0].closed, true);
 
+        // Wait for onRuntimeClosed to emit the busy snapshot (deleteSession: false).
+        for (
+          let i = 0;
+          i < 50 &&
+          !emittedDeltas.some(
+            (d) =>
+              d.type === "session_upsert" &&
+              d.session?.capabilities?.deleteSession === false,
+          );
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.strictEqual(
+          emittedDeltas.some(
+            (d) =>
+              d.type === "session_upsert" &&
+              d.session?.capabilities?.deleteSession === false,
+          ),
+          true,
+        );
+
+        // Retried sendMessage must NOT spawn a second child while the failed
+        // child is still exiting; it must reject with 409 session_busy.
+        failLoad = false;
+        await assert.rejects(
+          () => driver.sendMessage(nativeId, { text: "retry" }),
+          { code: "session_busy" },
+        );
+        assert.strictEqual(transports.length, 1);
+
         await assert.rejects(() => driver.deleteSession(nativeId), {
           code: "session_busy",
         });
         assert.strictEqual(await exists(sessionDir), true);
 
+        // Once the failed child finishes exiting, the fingerprint includes
+        // `capabilities.deleteSession` so a recovery `session_upsert` with
+        // `deleteSession: true` is published and deletion succeeds.
         transports[0].finishExit();
-        await new Promise((r) => setTimeout(r, 10));
+        for (
+          let i = 0;
+          i < 50 &&
+          !emittedDeltas.some(
+            (d) =>
+              d.type === "session_upsert" &&
+              d.session?.capabilities?.deleteSession === true,
+          );
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.strictEqual(
+          emittedDeltas.some(
+            (d) =>
+              d.type === "session_upsert" &&
+              d.session?.capabilities?.deleteSession === true,
+          ),
+          true,
+        );
+
         await driver.deleteSession(nativeId);
         assert.strictEqual(await exists(sessionDir), false);
       } finally {

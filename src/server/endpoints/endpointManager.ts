@@ -4357,6 +4357,7 @@ export class EndpointManager {
         state.sessionsCache = state.sessionsCache.filter(
           (s) => s.id !== delta.sessionId,
         );
+        state.syncVersion++;
         if (!alreadyRecorded) {
           this.broadcast({
             event: "session_removed",

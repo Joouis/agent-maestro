@@ -5023,6 +5023,7 @@ export class AgyDriver implements AgentDriver {
       session.status,
       session.controlMode,
       session.lockState,
+      session.capabilities.deleteSession,
       session.lastError,
       session.updatedAt,
       session.config?.model,
