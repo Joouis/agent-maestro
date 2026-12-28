@@ -2948,6 +2948,13 @@ export class AgyDriver implements AgentDriver {
     const runtimeReleased = hadRuntime || released;
     const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
 
+    if (this.managed.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous session process is still closing; wait a moment before delete",
+        postOpts,
+      );
+    }
     if (
       (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
       this.managed.hasActiveTurn(nativeId) ||

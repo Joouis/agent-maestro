@@ -5326,6 +5326,7 @@ export class CodexDriver implements AgentDriver {
     }
 
     let runtimeReleased = false;
+    this.assertCanDeleteThreadState(nativeId, false);
     const currentRuntime = this.runtimes.get(nativeId);
     if (currentRuntime) {
       if (currentRuntime.mode === "attached") {

@@ -5979,6 +5979,12 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     let runtimeReleased = false;
+    if ((this.closingClientsBySession.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Claude Code process is still shutting down; try again shortly",
+      );
+    }
     const runtime = this.runtimes.get(nativeId);
     if (runtime) {
       if (
@@ -6009,6 +6015,13 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
+    if ((this.closingClientsBySession.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Claude Code process is still shutting down; try again shortly",
+        postOpts,
+      );
+    }
     try {
       this.assertSafeForMutation(nativeId, "delete");
     } catch (error) {
@@ -6025,6 +6038,13 @@ export class ClaudeDriver implements AgentDriver {
         ownerAfter === "locked"
           ? BUSY_LOCK_REASON
           : "Unable to verify whether Claude Code is open in another terminal",
+        postOpts,
+      );
+    }
+    if ((this.closingClientsBySession.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Claude Code process is still shutting down; try again shortly",
         postOpts,
       );
     }

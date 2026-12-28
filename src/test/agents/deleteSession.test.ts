@@ -1505,6 +1505,90 @@ suite("Session Delete Drivers", () => {
       }
     });
 
+    test("rechecks closing guard when idle teardown fires during deleteSession preflight", async () => {
+      const claudeHome = path.join(tmpDir, "claude-preflight-idle-race");
+      const nativeId = "claude-preflight-idle-1";
+      const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
+
+      const transports: MockClaudeTransport[] = [];
+      const driver = new ClaudeDriver({
+        getClaudeHome: () => claudeHome,
+        managedIdleTimeoutMs: 40,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+        createStreamClient: (opts) => {
+          const t = new MockClaudeTransport((msg, tr) => {
+            if (msg.type === "control_request") {
+              const req = msg.request as Record<string, unknown>;
+              if (req.subtype === "initialize") {
+                tr.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: msg.request_id,
+                    response: { current_permission_mode: "default" },
+                  },
+                });
+              }
+            } else if (msg.type === "user") {
+              tr.emit({
+                type: "result",
+                subtype: "success",
+                is_error: false,
+                session_id: nativeId,
+              });
+            }
+          });
+          t.deferExitOnClose = true;
+          transports.push(t);
+          return new ClaudeStreamClient({ ...opts, transport: t });
+        },
+      });
+
+      const internals = driver as unknown as {
+        scanExternalSessionOwnersForDelete: (
+          id: string,
+        ) => Promise<"locked" | "unlocked" | "unknown">;
+      };
+      const origScan =
+        internals.scanExternalSessionOwnersForDelete.bind(driver);
+      let delayedOnce = false;
+      internals.scanExternalSessionOwnersForDelete = async (id: string) => {
+        if (!delayedOnce && id === nativeId) {
+          delayedOnce = true;
+          // Hold preflight open until the idle timer tears down the runtime
+          // while the child process has not yet exited at the OS level.
+          for (let i = 0; i < 100 && !transports[0]?.closed; i++) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+        }
+        return origScan(id);
+      };
+
+      try {
+        await driver.sendMessage(nativeId, { text: "hello" });
+        assert.strictEqual(transports.length, 1);
+        assert.strictEqual(transports[0].closed, false);
+
+        // Delete enters while runtime is still live (closingClientsBySession empty),
+        // then idle teardown fires during preflight leaving a closing child alive.
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(transports[0].closed, true);
+        assert.strictEqual(await exists(filePath), true);
+
+        // Once the child confirms OS exit, delete succeeds.
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+        assert.strictEqual(await exists(filePath), false);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
+
     test("fails closed without hanging when a FIFO occupies the tombstone path", async () => {
       if (process.platform === "win32") {
         return;
