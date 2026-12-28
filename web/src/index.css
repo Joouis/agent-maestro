@@ -19,6 +19,17 @@
   }
 }
 
+/* Keep the gutter stable on platforms with classic scrollbars. */
+@utility scrollbar-auto-hide {
+  &:not([data-scrolling]) {
+    scrollbar-color: transparent transparent;
+
+    @variant motion-safe {
+      transition: scrollbar-color 150ms ease-out;
+    }
+  }
+}
+
 @theme {
   --font-sans: var(--maestro-sans);
   --font-mono: var(--maestro-mono);
@@ -55,17 +66,6 @@
 
   .dark * {
     scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
-  }
-
-  /* Keep the gutter stable on platforms with classic scrollbars. */
-  .podium-transcript:not([data-scrolling]) {
-    scrollbar-color: transparent transparent;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    .podium-transcript:not([data-scrolling]) {
-      transition: scrollbar-color 150ms ease-out;
-    }
   }
 
   html,

@@ -3118,6 +3118,7 @@ describe("Transcript reading position", () => {
     vi.useFakeTimers();
     const page = fixture().open();
     page.load(10, true);
+    expect(page.view.classList.contains("scrollbar-auto-hide")).toBe(true);
     fireEvent.scroll(page.view);
     expect(page.view.hasAttribute("data-scrolling")).toBe(false);
 
@@ -4803,6 +4804,32 @@ describe("inline turn disclosure", () => {
   const running = {
     session: makeSession({ status: "running", activeTurnId: "a" }),
   };
+
+  it("shows tool input and output scrollbars independently of each other and the transcript", () => {
+    vi.useFakeTimers();
+    const { container } = renderPane(start, running);
+    fireEvent.click(screen.getByRole("button", { name: "Ran pnpm test" }));
+    const input = screen
+      .getByRole("group", { name: "Input" })
+      .querySelector("pre")!;
+    const output = screen
+      .getByRole("group", { name: "Output" })
+      .querySelector("pre")!;
+    expect(input.classList.contains("scrollbar-auto-hide")).toBe(true);
+    expect(output.classList.contains("scrollbar-auto-hide")).toBe(true);
+    const scrolling = () =>
+      Array.from(container.querySelectorAll("[data-scrolling]"));
+    expect(scrolling()).toEqual([]);
+    fireEvent.scroll(input);
+    expect(scrolling()).toEqual([input]);
+    vi.advanceTimersByTime(300);
+    fireEvent.scroll(output);
+    expect(scrolling()).toEqual([input, output]);
+    vi.advanceTimersByTime(300);
+    expect(scrolling()).toEqual([output]);
+    vi.advanceTimersByTime(300);
+    expect(scrolling()).toEqual([]);
+  });
 
   it.each(["failed", "interrupted"] as const)(
     "preserves the focused tool when Claude promotes a partial reply on %s",
