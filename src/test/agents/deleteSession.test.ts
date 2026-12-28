@@ -1103,6 +1103,113 @@ suite("Session Delete Drivers", () => {
         driver.dispose();
       }
     });
+
+    test("retains closing guard after failed cold resume until Codex child exits", async () => {
+      const codexHome = path.join(tmpDir, "codex-failed-resume-exit");
+      const nativeId = "11111111-1111-4111-8111-111111111111";
+      await seedCodexRollout(codexHome, nativeId);
+
+      const transports: MockCodexTransport[] = [];
+      const driver = new CodexDriver({
+        getCodexHome: () => codexHome,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const t = new MockCodexTransport((msg, tr) => {
+            if (msg.method === "initialize") {
+              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
+            } else if (msg.method === "thread/resume") {
+              tr.emit({
+                id: msg.id,
+                error: { code: -32000, message: "resume failed" },
+              });
+            } else if (msg.method === "thread/queue/list") {
+              tr.emit({ id: msg.id, result: { data: [] } });
+            } else if (msg.method === "thread/delete") {
+              tr.emit({ id: msg.id, result: {} });
+            }
+          });
+          if (transports.length === 0) {
+            t.deferExitOnClose = true;
+          }
+          transports.push(t);
+          return new CodexAppServerClient({ ...opts, transport: t });
+        },
+      });
+
+      try {
+        await assert.rejects(
+          () => driver.sendMessage(nativeId, { text: "hello" }),
+          AgentControlError,
+        );
+        assert.strictEqual(transports.length, 1);
+        assert.strictEqual(transports[0].closed, true);
+
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
+
+    test("rejects noncanonical UUID aliases before spawning a delete client while allowing canonical lowercase UUID", async () => {
+      const codexHome = path.join(tmpDir, "codex-noncanonical-uuid");
+      const canonicalId = "550e8400-e29b-41d4-a716-446655440000";
+      const uppercaseId = canonicalId.toUpperCase();
+      const mixedCaseId = "550E8400-e29b-41d4-a716-446655440000";
+      const unhyphenatedId = canonicalId.replace(/-/g, "");
+      const unhyphenatedUpperId = uppercaseId.replace(/-/g, "");
+      const rolloutPath = await seedCodexRollout(codexHome, canonicalId);
+
+      let clientSpawnCount = 0;
+      const driver = new CodexDriver({
+        getCodexHome: () => codexHome,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          clientSpawnCount += 1;
+          const t = new MockCodexTransport((msg, tr) => {
+            if (msg.method === "initialize") {
+              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
+            } else if (msg.method === "thread/queue/list") {
+              tr.emit({ id: msg.id, result: { data: [] } });
+            } else if (msg.method === "thread/delete") {
+              void fsPromises
+                .rm(rolloutPath, { force: true })
+                .finally(() => tr.emit({ id: msg.id, result: {} }));
+            }
+          });
+          return new CodexAppServerClient({ ...opts, transport: t });
+        },
+      });
+
+      try {
+        for (const alias of [
+          uppercaseId,
+          mixedCaseId,
+          unhyphenatedId,
+          unhyphenatedUpperId,
+        ]) {
+          await assert.rejects(() => driver.deleteSession(alias), {
+            code: "session_not_found",
+          });
+        }
+        assert.strictEqual(clientSpawnCount, 0);
+        assert.strictEqual(await exists(rolloutPath), true);
+
+        await driver.deleteSession(canonicalId);
+        assert.strictEqual(clientSpawnCount, 1);
+        assert.strictEqual(await exists(rolloutPath), false);
+      } finally {
+        driver.dispose();
+      }
+    });
   });
 
   suite("ClaudeDriver.deleteSession", () => {
@@ -1579,6 +1686,61 @@ suite("Session Delete Drivers", () => {
         assert.strictEqual(await exists(filePath), true);
 
         // Once the child confirms OS exit, delete succeeds.
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+        assert.strictEqual(await exists(filePath), false);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
+
+    test("retains closing guard after failed cold resume until Claude child exits", async () => {
+      const claudeHome = path.join(tmpDir, "claude-failed-resume-exit");
+      const nativeId = "claude-failed-resume-1";
+      const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
+
+      const transports: MockClaudeTransport[] = [];
+      const driver = new ClaudeDriver({
+        getClaudeHome: () => claudeHome,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+        createStreamClient: (opts) => {
+          const t = new MockClaudeTransport((msg, tr) => {
+            if (msg.type === "control_request") {
+              const req = msg.request as Record<string, unknown>;
+              if (req.subtype === "initialize") {
+                tr.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "error",
+                    request_id: msg.request_id,
+                    error: "initialize failed",
+                  },
+                });
+              }
+            }
+          });
+          t.deferExitOnClose = true;
+          transports.push(t);
+          return new ClaudeStreamClient({ ...opts, transport: t });
+        },
+      });
+
+      try {
+        await assert.rejects(
+          () => driver.sendMessage(nativeId, { text: "hello" }),
+          AgentControlError,
+        );
+        assert.strictEqual(transports.length, 1);
+        assert.strictEqual(transports[0].closed, true);
+
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(await exists(filePath), true);
+
         transports[0].finishExit();
         await new Promise((r) => setTimeout(r, 10));
         await driver.deleteSession(nativeId);
@@ -2096,6 +2258,61 @@ suite("Session Delete Drivers", () => {
         assert.strictEqual(await exists(sessionDir), true);
 
         // Once the child actually exits, the closing guard clears and delete succeeds.
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+        assert.strictEqual(await exists(sessionDir), false);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
+
+    test("retains closing guard after failed ACP session/load until child OS exit is confirmed", async () => {
+      const copilotHome = path.join(tmpDir, "copilot-failed-load-exit");
+      const nativeId = "copilot-failed-load-1";
+      const sessionDir = await seedCopilotSession(copilotHome, nativeId);
+
+      const transports: MockAcpTransport[] = [];
+      const driver = new CopilotDriver({
+        getCopilotHome: () => copilotHome,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+        createTransport: () => {
+          const t = new MockAcpTransport((msg, tr) => {
+            if (msg.method === "initialize") {
+              tr.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { protocolVersion: 1, agentCapabilities: {} },
+              });
+            } else if (msg.method === "session/load") {
+              tr.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32000, message: "load failed" },
+              });
+            }
+          });
+          t.deferExitOnClose = true;
+          transports.push(t);
+          return t;
+        },
+      });
+
+      try {
+        await assert.rejects(
+          () => driver.sendMessage(nativeId, { text: "ping" }),
+          AgentControlError,
+        );
+        assert.strictEqual(transports.length, 1);
+        assert.strictEqual(transports[0].closed, true);
+
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(await exists(sessionDir), true);
+
         transports[0].finishExit();
         await new Promise((r) => setTimeout(r, 10));
         await driver.deleteSession(nativeId);

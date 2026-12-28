@@ -3921,6 +3921,7 @@ export class ClaudeDriver implements AgentDriver {
         const initRes = await c.connect();
         return { client: c, initRaw: initRes.raw };
       } catch (error) {
+        this.retainClosingClient(nativeId, c);
         c.close();
         throw error;
       } finally {
@@ -3965,6 +3966,7 @@ export class ClaudeDriver implements AgentDriver {
       this.captureClaudeInitCatalog(initRaw, false);
 
       if (this.disposed || !client.isOpen) {
+        this.retainClosingClient(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -3989,6 +3991,7 @@ export class ClaudeDriver implements AgentDriver {
           }
           effectivePermissionMode = resolvedMode;
         } catch (error) {
+          this.retainClosingClient(nativeId, client);
           client.close();
           if (this.disposed) {
             throw new AgentControlError(
@@ -4008,6 +4011,7 @@ export class ClaudeDriver implements AgentDriver {
       }
 
       if (this.disposed || !client.isOpen) {
+        this.retainClosingClient(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -4065,6 +4069,7 @@ export class ClaudeDriver implements AgentDriver {
         this.runtimes.delete(nativeId);
         this.createdSessions.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        this.retainClosingClient(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -6988,6 +6993,7 @@ export class ClaudeDriver implements AgentDriver {
         const initRes = await c.connect();
         return { client: c, initRaw: initRes.raw };
       } catch (error) {
+        this.retainClosingClient(nativeId, c);
         c.close();
         throw error;
       } finally {
@@ -7052,6 +7058,7 @@ export class ClaudeDriver implements AgentDriver {
       this.captureClaudeInitCatalog(initRaw, false);
 
       if (this.disposed || !client.isOpen) {
+        this.retainClosingClient(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -7081,6 +7088,7 @@ export class ClaudeDriver implements AgentDriver {
           }
           effectivePermissionMode = resolvedMode;
         } catch (error) {
+          this.retainClosingClient(nativeId, client);
           client.close();
           if (this.disposed) {
             throw new AgentControlError(
@@ -7126,7 +7134,10 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     if (this.disposed || !client || !client.isOpen) {
-      client?.close();
+      if (client) {
+        this.retainClosingClient(nativeId, client);
+        client.close();
+      }
       throw new AgentControlError(
         "runtime_unavailable",
         "Claude driver has been disposed",

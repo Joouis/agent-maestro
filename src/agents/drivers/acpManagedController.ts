@@ -829,6 +829,7 @@ export class AcpManagedSessionController {
           this.runtimes.delete(nativeId);
         }
         runtimeRef = undefined;
+        this.retainClosingClient(nativeId, client);
         client.close();
         runtimeClosedNotified = true;
         await this.opts.onRuntimeClosed?.(nativeId, client.pid, errMsg, {
@@ -871,6 +872,9 @@ export class AcpManagedSessionController {
         } catch {
           // Best-effort cleanup.
         } finally {
+          if (resolvedNativeId) {
+            this.retainClosingClient(resolvedNativeId, client);
+          }
           client.close();
           this.connectingClients.delete(client);
           if (resolvedNativeId) {
@@ -1458,6 +1462,7 @@ export class AcpManagedSessionController {
       this.runtimes.set(nativeId, runtime);
       return runtime;
     } catch (err) {
+      this.retainClosingClient(nativeId, client);
       client.close();
       this.connectingClients.delete(client);
       this.opts.onRuntimeClosed?.(nativeId, client.pid);
@@ -1638,21 +1643,7 @@ export class AcpManagedSessionController {
     }
     this.runtimes.delete(runtime.nativeId);
     this.resolvePendingForRuntime(runtime, "expired");
-    const pid = runtime.client.pid;
-    const nativeId = runtime.nativeId;
-    if (pid !== undefined) {
-      this.closingPids.add(pid);
-    }
-    this.trackClosingClient(nativeId, runtime.client);
-    void runtime.client
-      .waitForExit()
-      .catch(() => undefined)
-      .finally(() => {
-        if (pid !== undefined) {
-          this.closingPids.delete(pid);
-        }
-        this.releaseClosingClient(nativeId, runtime.client);
-      });
+    this.retainClosingClient(runtime.nativeId, runtime.client);
     // Let `onRuntimeClosed` own the post-close notification (`session_removed`
     // for fileless sessions or `session_upsert` for persisted sessions) so a
     // concurrent `onSessionChanged` never resurrects a removed fileless row.
@@ -1667,6 +1658,23 @@ export class AcpManagedSessionController {
     } else {
       void this.opts.onSessionChanged(runtime.nativeId).catch(() => undefined);
     }
+  }
+
+  private retainClosingClient(nativeId: string, client: AcpClient): void {
+    const pid = client.pid;
+    if (pid !== undefined) {
+      this.closingPids.add(pid);
+    }
+    this.trackClosingClient(nativeId, client);
+    void client
+      .waitForExit()
+      .catch(() => undefined)
+      .finally(() => {
+        if (pid !== undefined) {
+          this.closingPids.delete(pid);
+        }
+        this.releaseClosingClient(nativeId, client);
+      });
   }
 
   private trackClosingClient(nativeId: string, client: AcpClient): void {

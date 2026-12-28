@@ -133,6 +133,31 @@ const INTERACTIVE_CODEX_CAPABILITIES: AgentCapabilities = {
 
 const CODEX_CONFIG_CATALOG_TTL_MS = 60_000;
 
+/**
+ * Matches Codex's canonical lowercase hyphenated UUID `ThreadId`.
+ * Rust's `uuid::Uuid::parse_str` also accepts uppercase hyphenated and 32-hex
+ * unhyphenated aliases; rejecting noncanonical forms prevents native
+ * `thread/delete` from resolving an alias to a different key than Podium's
+ * lock/runtime guards, cache cleanup, pin removal, and `session_removed` event.
+ */
+const CANONICAL_CODEX_THREAD_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const NON_CANONICAL_UUID_ALIAS_RE =
+  /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+
+function isCanonicalCodexDeleteId(nativeId: string): boolean {
+  if (!isSafeNativeId(nativeId)) {
+    return false;
+  }
+  if (
+    NON_CANONICAL_UUID_ALIAS_RE.test(nativeId) &&
+    !CANONICAL_CODEX_THREAD_ID_RE.test(nativeId)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 const CODEX_PERMISSION_MODES: readonly SessionConfigOption[] = [
   {
     value: "read-only",
@@ -3587,6 +3612,7 @@ export class CodexDriver implements AgentDriver {
         }
         this.createdSessions.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        this.retainClosingGuard(nativeId, client);
         client.close();
         throw this.translateRpcError(error);
       }
@@ -3598,6 +3624,7 @@ export class CodexDriver implements AgentDriver {
         }
         this.createdSessions.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        this.retainClosingGuard(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -3652,6 +3679,9 @@ export class CodexDriver implements AgentDriver {
     } catch (error) {
       if (this.ephemeralClients.has(client)) {
         this.ephemeralClients.delete(client);
+        if (resolvedNativeId) {
+          this.retainClosingGuard(resolvedNativeId, client);
+        }
         client.close();
       }
       throw this.translateRpcError(error);
@@ -5289,7 +5319,7 @@ export class CodexDriver implements AgentDriver {
         "Codex driver has been disposed",
       );
     }
-    if (!isSafeNativeId(nativeId)) {
+    if (!isCanonicalCodexDeleteId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
     if (await this.isCrossOsHomeCanonical()) {
@@ -6139,6 +6169,7 @@ export class CodexDriver implements AgentDriver {
     try {
       await client.connect();
     } catch (error) {
+      this.retainClosingGuard(nativeId, client);
       client.close();
       throw new AgentControlError(
         "runtime_unavailable",
@@ -6149,6 +6180,7 @@ export class CodexDriver implements AgentDriver {
     }
 
     if (this.disposed) {
+      this.retainClosingGuard(nativeId, client);
       client.close();
       throw new AgentControlError(
         "runtime_unavailable",
@@ -6160,6 +6192,7 @@ export class CodexDriver implements AgentDriver {
     try {
       resumeRes = await this.resumeThread(client, nativeId, resumeOverrides);
     } catch (error) {
+      this.retainClosingGuard(nativeId, client);
       client.close();
       if (isActiveWriterError(error)) {
         this.lockStates.set(nativeId, {
@@ -6173,6 +6206,7 @@ export class CodexDriver implements AgentDriver {
     }
 
     if (this.disposed) {
+      this.retainClosingGuard(nativeId, client);
       client.close();
       throw new AgentControlError(
         "runtime_unavailable",
