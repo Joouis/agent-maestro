@@ -29,7 +29,7 @@ Start each reviewer in a fresh session by default. The Chair supplies the same r
 
 ## Run independent reviewers
 
-Write a shared brief with the target files, spec, standards, history and questions. Launch all available members **in parallel** and wait for completion. Use a sensible timeout per invocation (typically five minutes). For Antigravity (agy), set both the outer process timeout and `--print-timeout` to **360 seconds** per attempt and allow the full interval when waiting for the group. Keep reviewers read-only. Ask for static inspection only, with no edits, builds, tests, unrelated tools or further delegation. Only the Chair may edit and validate.
+Write a shared brief with the target files, spec, standards, history and questions. When the scope touches very large files (e.g. multi-thousand-line drivers), pre-extract the exact diff or focused code excerpts into the scratch directory so reviewers spend their budget on reasoning rather than repeated file reads. Launch all available members **in parallel** and wait for completion. Use a sensible timeout per invocation (typically five minutes; raise to **600 seconds** when running `claude-opus-5.6` with `--effort xhigh` on broad design or concurrency reviews). For Antigravity (agy), set both the outer process timeout and `--print-timeout` to **360 seconds** per attempt and allow the full interval when waiting for the group. Keep reviewers read-only. Ask for static inspection only, with no edits, builds, tests, unrelated tools or further delegation. Only the Chair may edit and validate.
 
 ### Questions for reviewers and Chair
 
@@ -53,12 +53,12 @@ Use the named model and effort when available. Only drop unavailable options. Th
 
 ```bash
 env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT \
-  claude -p --model claude-opus-5.5 --effort xhigh \
+  claude -p --model claude-opus-5.6 --effort high \
   --no-session-persistence --strict-mcp-config \
   --tools "Read,Glob,Grep" --permission-mode dontAsk -- "<PROMPT>"
 ```
 
-Use `--` before the Claude prompt because `--tools` is variadic. Use `codex exec` for custom briefs and output capture. Keep Codex ephemeral and disable unrelated integrations when supported.
+Use `--effort high` as the default for routine and incremental rounds so reviews finish reliably within 3–5 minutes; escalate to `--effort xhigh` (with a **600s** outer timeout and pre-extracted scratch excerpts for large files) for complex design, concurrency, or security-boundary reviews. Use `--` before the Claude prompt because `--tools` is variadic. Use `codex exec` for custom briefs and output capture. Keep Codex ephemeral and disable unrelated integrations when supported.
 
 ```bash
 codex exec --ephemeral --sandbox read-only \
