@@ -114,20 +114,28 @@ export function useTurnActivity(
   const groups = activityGroups(blocks, index, choices.displayed);
   const headers = new Map<TranscriptBlock, React.ReactNode>();
   const hidden = new Set<WorkLogBlock>();
+  const collapsed = new Map<TranscriptBlock, WorkLogBlock>();
   const review = new Map<WorkLogBlock, GroupChoices>();
   const liveGroups = new Map<string, GroupChoices>();
   const blockIndex = new Map(blocks.map((block, i) => [block, i]));
   let liveTool: PairedToolStep | undefined;
-  if (index.current?.active) {
+  if (index.current?.active || index.agent === "antigravity") {
     for (const block of blocks) {
       if (block.kind !== "work_log") continue;
-      const first = block.steps[0].seq;
-      const owner = index.owners.get(first);
+      const first = block.steps[0];
+      const owner = index.owners.get(first.seq);
+      const batch = block.steps.some(
+        (step) => step.kind === "tool" && step.agyBatch,
+      );
+      if (!owner || owner.uncertain) continue;
+      // Agy can have a handoff and ordinary calls in the same log. Keep
+      // their tool summaries when replay has no confirmed turn outcome.
       if (
-        !owner?.active ||
-        owner.uncertain ||
-        owner.reconciling ||
-        index.exposed.has(first)
+        !batch &&
+        (owner.reconciling ||
+          (!owner.active &&
+            !block.steps.some((step) => index.exposed.has(step.seq))) ||
+          block.steps.every((step) => index.exposed.has(step.seq)))
       )
         continue;
       const expanded =
@@ -136,6 +144,11 @@ export function useTurnActivity(
         new Map<number, boolean>();
       liveGroups.set(owner.key, expanded);
       review.set(block, expanded);
+      if (!owner.active) continue;
+      if (batch) {
+        liveTool = undefined;
+        continue;
+      }
       for (const step of block.steps) {
         if (
           step.kind !== "tool" ||
@@ -151,11 +164,17 @@ export function useTurnActivity(
     // A result can arrive together with the call (notably Codex shell commands).
     // Reuse only the trailing tool row, never a range above newer prose.
     const last = blocks.at(-1);
-    if (!liveTool && last?.kind === "work_log" && review.has(last)) {
+    if (
+      index.current?.active &&
+      !liveTool &&
+      last?.kind === "work_log" &&
+      review.has(last)
+    ) {
       const tail = last.steps.at(-1);
       if (
         tail?.kind === "tool" &&
         tail.status === "done" &&
+        !tail.unavailable &&
         !tail.orphan &&
         !tail.backgrounded
       )
@@ -168,15 +187,22 @@ export function useTurnActivity(
   const displayed = new Map<string, boolean>();
   for (const { turn, first, ranges } of groups.values()) {
     const chosen = choices.open.get(turn.key);
+    // The top edge of a folded log can carry the key of its hidden first
+    // call even when the reader is between visible handoffs.
+    const readingKey =
+      position?.groupHeader && choices.displayed.get(turn.key) === false
+        ? undefined
+        : position?.key;
     const inspecting =
       chosen === undefined &&
       ranges.some((b) =>
         b.steps.some(
           (s) =>
-            position?.key === workStepReadingKey(s) ||
-            (s.kind === "tool" && position?.key === "tools:" + s.callId) ||
-            choices.tools.get(s.seq)?.open ||
-            choices.review.get(turn.key)?.get(s.seq),
+            !index.exposed.has(s.seq) &&
+            (readingKey === workStepReadingKey(s) ||
+              (s.kind === "tool" && readingKey === "tools:" + s.callId) ||
+              choices.tools.get(s.seq)?.open ||
+              choices.review.get(turn.key)?.get(s.seq)),
         ),
       );
     if (inspecting) protectedTurns.push(turn.key);
@@ -194,9 +220,24 @@ export function useTurnActivity(
     displayed.set(turn.key, open);
     const controls = ranges.map(rangeId);
     if (!open) {
-      for (const b of ranges) hidden.add(b);
+      // A mixed log keeps its reading anchor even if its first tool folds.
+      // The visible rows must stay mounted under the original React key.
+      for (const b of ranges) {
+        const steps = b.steps.filter(
+          (step) =>
+            index.exposed.has(step.seq) ||
+            (step.kind === "tool" && step.agyBatch),
+        );
+        if (steps.length)
+          collapsed.set(b, {
+            ...b,
+            steps,
+            readingKey: workStepReadingKey(b.steps[0]),
+          });
+        else hidden.add(b);
+      }
     } else {
-      const expanded = choices.review.get(turn.key);
+      const expanded = liveGroups.get(turn.key) ?? choices.review.get(turn.key);
       if (expanded) for (const b of ranges) review.set(b, expanded);
     }
     const Icon = open ? ChevronDown : ChevronRight;
@@ -263,9 +304,15 @@ export function useTurnActivity(
       )?.closest<HTMLElement>("[data-reading-step]");
       if (!row || !root.contains(row)) return;
       const seq = Number(row.dataset.readingSeq);
-      const t = index.owners.get(seq);
-      if (!t) return;
-      if (row.dataset.readingStep?.startsWith("tool:")) {
+      // An unpaired result has no event owner. Preserve focus via its containing
+      // work log without assigning the result to a call or a turn.
+      const result = row.dataset.readingStep?.startsWith("result:");
+      const anchor = result
+        ? row.closest<HTMLElement>("[data-reading-group]")?.dataset.readingSeq
+        : undefined;
+      const t = index.owners.get(anchor ? Number(anchor) : seq);
+      if (!t || (!result && index.exposed.has(seq))) return;
+      if (result || row.dataset.readingStep?.startsWith("tool:")) {
         let group = choices.review.get(t.key);
         if (!group) choices.review.set(t.key, (group = new Map()));
         group.set(seq, true);
@@ -296,6 +343,7 @@ export function useTurnActivity(
     renderKey: choices.renderKey,
     headers,
     hidden,
+    collapsed,
     review,
     liveTool,
     rangeId,

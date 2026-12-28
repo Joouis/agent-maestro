@@ -67,6 +67,8 @@ export interface PairedToolStep {
   isError?: boolean;
   backgrounded?: boolean;
   orphan?: boolean;
+  agyBatch?: boolean;
+  startsGroup?: boolean;
   unavailable?: "Status unknown" | "No result recorded";
 }
 
@@ -83,6 +85,7 @@ export type WorkStep = PairedToolStep | CommentaryStep;
 export interface WorkLogBlock {
   kind: "work_log";
   key: string;
+  readingKey?: string;
   steps: WorkStep[];
 }
 
@@ -159,6 +162,63 @@ function formatDividerTimestamp(d: Date, now: Date): string {
   return formatFullShortTimestamp(d);
 }
 
+// Keep parallel calls under one render parent from the start. A native
+// handoff and an unpaired result can arrive in either order while a reader
+// is inspecting another input.
+function agyBatches(
+  events: UnifiedEvent[],
+  { questions, owners, paired }: TurnIndex,
+) {
+  type Batch = {
+    id: string;
+    first: number;
+    parallel?: boolean;
+    unpaired: boolean;
+  };
+  const batches = new Map<number, Batch>();
+  let batch: Batch | undefined;
+  for (const event of events) {
+    if (
+      (event.type !== "tool_call" && event.type !== "tool_result") ||
+      questions?.has(event.callId)
+    ) {
+      batch = undefined;
+      continue;
+    }
+    if (event.type === "tool_call") {
+      const id = /^agy-step-(\d+)-\d+$/.exec(event.callId)?.[1];
+      if (!id || paired.has(event.seq)) batch = undefined;
+      else if (
+        batch?.id !== id ||
+        owners.get(batch.first) !== owners.get(event.seq)
+      )
+        batch = { id, first: event.seq, unpaired: false };
+      else {
+        batch.parallel = true;
+        batches.set(batch.first, batch);
+        batches.set(event.seq, batch);
+      }
+      continue;
+    }
+    if (!batch) continue;
+    if (event.turnId && owners.get(batch.first)?.id !== event.turnId) {
+      batch = undefined;
+      continue;
+    }
+    if (
+      event.backgrounded !== false ||
+      event.isError ||
+      event.exitCode ||
+      /^agy-batch-(\d+)-result-\d+$/.exec(event.callId)?.[1] !== batch.id
+    )
+      continue;
+    batch.unpaired = true;
+    batches.set(batch.first, batch);
+    batches.set(event.seq, batch);
+  }
+  return batches;
+}
+
 /**
  * Groups raw normalized events into clean conversation blocks:
  * - User prompts
@@ -189,18 +249,37 @@ export function buildTranscriptBlocks(
       label: string;
     }
   >();
+  const batches =
+    agentId === "antigravity" ? agyBatches(events, index) : undefined;
   let currentWorkLog: WorkLogBlock | null = null;
 
   const ensureWorkLog = (seq: number, turnId?: string): WorkLogBlock => {
     const first = currentWorkLog?.steps[0]?.seq;
+    const last = currentWorkLog?.steps.at(-1);
+    const batch = batches?.get(seq);
+    const prior = last && batches?.get(last.seq);
+    // The second call or an anonymous result can reveal a batch after its
+    // first input has mounted. Split the summary without moving that input.
+    const splitBatch =
+      prior !== batch &&
+      (prior !== undefined || last?.kind !== "tool" || exposed.has(last.seq));
     if (
       !currentWorkLog ||
+      // A new planner step after a missing result can later acquire its own
+      // anonymous output. Give it a stable parent before that output arrives.
+      (batches &&
+        (!batch || batch !== prior) &&
+        !commentary.has(seq) &&
+        last?.kind === "tool" &&
+        last.status === "running" &&
+        last.callId.startsWith("agy-step-")) ||
       (!commentary.has(seq) &&
-        currentWorkLog.steps.at(-1)?.kind === "commentary" &&
+        last?.kind === "commentary" &&
         currentWorkLog.steps.some((step) => step.kind === "tool")) ||
       (first !== undefined &&
         (owners.get(first) !== owners.get(seq) ||
-          exposed.has(first) !== exposed.has(seq)))
+          splitBatch ||
+          (!batch?.parallel && exposed.has(first) !== exposed.has(seq))))
     ) {
       currentWorkLog = {
         kind: "work_log",
@@ -461,7 +540,10 @@ export function buildTranscriptBlocks(
           break;
         }
         const log = ensureWorkLog(event.seq, event.turnId);
+        const batch = batches?.get(event.seq);
         const step: PairedToolStep = {
+          agyBatch: batch?.unpaired,
+          startsGroup: batch?.first === event.seq,
           kind: "tool",
           seq: event.seq,
           ts: event.ts,
@@ -519,8 +601,9 @@ export function buildTranscriptBlocks(
             });
           }
         } else {
-          const log = ensureWorkLog(event.seq, event.turnId);
+          const batch = batches?.get(event.seq);
           const orphan: PairedToolStep = {
+            agyBatch: batch !== undefined,
             orphan: true,
             backgrounded: event.backgrounded,
             kind: "tool",
@@ -534,6 +617,10 @@ export function buildTranscriptBlocks(
             exitCode: event.exitCode,
             isError: event.isError,
           };
+          const log =
+            batch === undefined
+              ? ensureWorkLog(event.seq, event.turnId)
+              : toolLocations.get(batch.first)!.log;
           const stepIndex = log.steps.length;
           log.steps.push(orphan);
           toolLocations.set(event.seq, { log, stepIndex });
@@ -707,9 +794,13 @@ const verbs: Record<ToolKind, [string, string]> = {
   other: ["Using", "Used"],
 };
 function toolTitle(step: PairedToolStep) {
+  if (step.agyBatch && step.orphan)
+    return { verb: "Unpaired result", summary: step.callId.split("-").at(-1)! };
+  const status =
+    step.agyBatch && step.status === "running" ? "Input" : step.unavailable;
   const verb = step.backgrounded
     ? "Started in background"
-    : (step.unavailable ??
+    : (status ??
       (step.status === "error"
         ? "Failed"
         : step.orphan
@@ -1118,6 +1209,32 @@ function groupTools(
   steps: WorkStep[],
   previous?: ReadonlySet<number>,
 ): (WorkStep | ToolGroup)[] {
+  const start = steps.findIndex(
+    (step) => step.kind === "tool" && step.agyBatch,
+  );
+  if (start > 0) {
+    return [
+      ...groupTools(steps.slice(0, start), previous),
+      ...groupTools(steps.slice(start), previous),
+    ];
+  }
+  if (start === 0) {
+    const calls: PairedToolStep[] = [];
+    const separate: WorkStep[] = [];
+    for (const step of steps) {
+      if (
+        step.kind === "tool" &&
+        (!previous || previous.has(step.seq) || step.orphan) &&
+        step.status !== "error" &&
+        !step.backgrounded &&
+        !(step.status === "done" && step.unavailable)
+      )
+        calls.push(step);
+      else separate.push(step);
+    }
+    if (calls.length < 2 || calls[0].orphan) return steps;
+    return [{ kind: "group", seq: steps[0].seq, calls }, ...separate];
+  }
   const rows: (WorkStep | ToolGroup)[] = [];
   let calls: PairedToolStep[] = [];
   const flush = () => {
@@ -1127,6 +1244,7 @@ function groupTools(
     calls = [];
   };
   for (const step of steps) {
+    if (step.kind === "tool" && step.startsGroup) flush();
     if (
       step.kind === "tool" &&
       (!previous || previous.has(step.seq)) &&
@@ -1181,6 +1299,23 @@ function ToolGroupLabel({
   open: boolean;
   liveTool?: PairedToolStep;
 }) {
+  if (calls[0].agyBatch) {
+    const inputs = calls.filter((step) => !step.orphan).length;
+    const results = calls.filter((step) => step.output !== undefined).length;
+    return (
+      <>
+        <Layers
+          aria-hidden="true"
+          className="size-3.5 shrink-0"
+          strokeWidth={1.75}
+        />
+        <span>
+          {inputs} tool {inputs === 1 ? "call" : "calls"} · {results}{" "}
+          {results === 1 ? "result" : "results"}
+        </span>
+      </>
+    );
+  }
   const pending = calls.filter((call) => call.status === "running");
   const live = !!liveTool && calls.includes(liveTool);
   const gap = live && !pending.length;
@@ -1377,7 +1512,9 @@ function InlineActivity({
     <div
       className={hidden ? "mb-0!" : "min-w-0"}
       data-reading-hidden={hidden ? "" : undefined}
-      data-reading-key={hidden ? undefined : workStepReadingKey(first)}
+      data-reading-key={
+        hidden ? undefined : (block.readingKey ?? workStepReadingKey(first))
+      }
       data-reading-seq={first.seq}
       data-reading-group={hidden ? undefined : ""}
     >

@@ -371,6 +371,130 @@ describe("turn presentation", () => {
       expect(r.groups).toHaveLength(0);
     }
   });
+  it("uses Agy batch IDs for display only and still accepts a late native match", () => {
+    const events: UnifiedEvent[] = [
+      user(1),
+      { ...call(2), callId: "agy-step-12-0" },
+      { ...call(3), callId: "agy-step-12-1" },
+      {
+        type: "tool_result",
+        ts,
+        seq: 4,
+        callId: "agy-batch-12-result-13",
+        output: "unknown",
+        backgrounded: false,
+      },
+      {
+        type: "tool_result",
+        ts,
+        seq: 5,
+        callId: "agy-step-12-0",
+        output: "matched",
+        backgrounded: false,
+      },
+    ];
+    const { index, blocks } = view(events, "antigravity");
+    expect(index.paired.has(4)).toBe(false);
+    expect(index.owners.has(4)).toBe(false);
+    expect(index.current?.pending).toEqual(new Set([3]));
+    expect(blocks[1]).toMatchObject({
+      steps: [
+        { seq: 2, output: "matched" },
+        { seq: 3, status: "running" },
+        { seq: 4, orphan: true, output: "unknown" },
+      ],
+    });
+  });
+  it("does not move unpaired Agy output above a recorded answer", () => {
+    const { blocks } = view(
+      [
+        user(1),
+        {
+          ...call(2),
+          name: "ask_question",
+          kind: "other",
+          callId: "agy-step-8-0",
+          input: {
+            questions: [
+              {
+                question: "Pick?",
+                options: ["Blue", "Orange"],
+                is_multi_select: false,
+              },
+            ],
+          },
+        },
+        { ...call(3), callId: "agy-step-12-0" },
+        {
+          type: "tool_result",
+          seq: 4,
+          ts,
+          callId: "agy-step-8-0",
+          output: "A1: Blue",
+          backgrounded: false,
+        },
+        {
+          type: "tool_result",
+          seq: 5,
+          ts,
+          callId: "agy-batch-12-result-13",
+          output: "later",
+          backgrounded: false,
+        },
+      ],
+      "antigravity",
+    );
+    expect(blocks.slice(-2)).toMatchObject([
+      { kind: "question_answer" },
+      { kind: "work_log", steps: [{ seq: 5, orphan: true }] },
+    ]);
+  });
+  it("keeps unrelated, failed, background and unknown Agy results outside a batch", () => {
+    const input = { ...call(2), callId: "agy-step-12-0" };
+    const output = {
+      type: "tool_result" as const,
+      ts,
+      seq: 4,
+      callId: "agy-batch-12-result-13",
+      output: "text",
+      backgrounded: false,
+    };
+    const cases: UnifiedEvent[][] = [
+      [user(3), output],
+      [text(3, "commentary"), output],
+      [{ ...output, turnId: "different" }],
+      [{ ...output, callId: "agy-batch-1-result-13" }],
+      [{ ...output, callId: "agy-result-13" }],
+      [{ ...output, isError: true }],
+      [{ ...output, exitCode: 1 }],
+      [{ ...output, backgrounded: true }],
+      [{ ...output, backgrounded: undefined }],
+    ];
+    for (const tail of cases) {
+      const { blocks } = view([user(1), input, ...tail], "antigravity");
+      expect(blocks.at(-1)).toMatchObject({
+        steps: [{ seq: 4, orphan: true }],
+      });
+    }
+    const { blocks } = view([user(1), input, output], "codex");
+    expect(blocks.at(-1)).toMatchObject({ steps: [{ seq: 4, orphan: true }] });
+    const mixed = view(
+      [
+        user(1),
+        input,
+        { ...input, seq: 3, callId: "agy-step-12-1" },
+        { ...output, isError: true },
+        { ...output, seq: 5, callId: "agy-batch-12-result-14" },
+      ],
+      "antigravity",
+    );
+    expect(mixed.blocks[1]).toMatchObject({
+      steps: [{ seq: 2 }, { seq: 3 }, { seq: 5, orphan: true }],
+    });
+    expect(mixed.blocks[2]).toMatchObject({
+      steps: [{ seq: 4, isError: true }],
+    });
+  });
   it("does not let a late result or stop settle the newer request", () => {
     const r = view([
       user(1, "a"),

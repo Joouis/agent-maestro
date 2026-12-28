@@ -5431,6 +5431,550 @@ describe("inline turn disclosure", () => {
       "Runningcheck 4",
     );
   });
+  const agyLive = {
+    session: makeSession({
+      agentId: "antigravity",
+      id: "antigravity:s1",
+      status: "running",
+    }),
+    history: { generation: "g" },
+  };
+  const agyCall = (
+    seq: number,
+    batch: number,
+    idx: number,
+  ): Extract<UnifiedEvent, { type: "tool_call" }> => ({
+    type: "tool_call",
+    seq,
+    ts,
+    name: "run_command",
+    kind: "command",
+    status: "running",
+    input: { command: "check " + seq },
+    callId: "agy-step-" + batch + "-" + idx,
+  });
+  const agyOutput = (
+    seq: number,
+    callId: string,
+  ): Extract<UnifiedEvent, { type: "tool_result" }> => ({
+    type: "tool_result",
+    seq,
+    ts,
+    callId,
+    output: "output " + seq,
+    backgrounded: false,
+  });
+  for (const index of [0, 1, 2]) {
+    it.each([
+      [{ isError: true }, "Failed"],
+      [{ backgrounded: true }, "Started in background"],
+      [{ backgrounded: undefined }, "Status unknown"],
+    ] as const)(
+      `keeps the inspected Agy result grouped when call ${index} receives %j`,
+      (flags, label) => {
+        const events = [
+          start[0],
+          agyCall(2, 12, 0),
+          agyCall(3, 12, 1),
+          agyCall(4, 12, 2),
+          agyOutput(5, "agy-batch-12-result-13"),
+        ];
+        const { rerender } = renderPane(events, agyLive);
+        fireEvent.click(
+          screen.getByRole("button", { name: "3 tool calls · 1 result" }),
+        );
+        const row = screen.getByRole("button", { name: "Unpaired result 13" });
+        fireEvent.click(row);
+        row.focus();
+        rerender(
+          pane(
+            [...events, { ...agyOutput(6, "agy-step-12-" + index), ...flags }],
+            agyLive,
+          ),
+        );
+        expect(
+          screen.getByRole("button", { name: label + " check " + (index + 2) }),
+        ).toBeTruthy();
+        const toggle = screen.getByRole("button", {
+          name: "2 tool calls · 1 result",
+        });
+        expect(document.activeElement).toBe(row);
+        expect(screen.getByText("output 5")).toBeTruthy();
+        fireEvent.click(toggle);
+        expect(screen.queryByText("Unpaired result")).toBeNull();
+      },
+    );
+  }
+  it("preserves normal grouping for consecutive single Agy calls with exact results", () => {
+    renderPane(
+      [
+        start[0],
+        agyCall(2, 9, 0),
+        agyOutput(3, "agy-step-9-0"),
+        agyCall(4, 12, 0),
+        agyOutput(5, "agy-step-12-0"),
+      ],
+      agyLive,
+    );
+    const group = screen.getByRole("button", { name: /2 (calls|tools)/ });
+    fireEvent.click(group);
+    expect(screen.queryByText(/Unpaired result/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Ran check 4" })).toBeTruthy();
+  });
+  it.each(["complete", "reopen", "unconfirmed replay"])(
+    "folds matched Agy calls around a background handoff on %s",
+    (mode) => {
+      const calls = Array.from({ length: 5 }, (_, i) => agyCall(i + 2, 12, i));
+      const events = [
+        start[0],
+        ...calls,
+        ...calls.map((c, i) => ({
+          ...agyOutput(i + 7, c.callId),
+          backgrounded: i === 2,
+        })),
+      ];
+      const done = [
+        ...events,
+        { ...start[4], seq: 12 },
+        {
+          ...end("completed"),
+          seq: 13,
+          ...(mode === "unconfirmed replay" ? { completion: undefined } : {}),
+        },
+      ];
+      const idle = {
+        ...agyLive,
+        session: { ...agyLive.session, status: "idle" as const },
+      };
+      const { container, rerender } =
+        mode === "complete"
+          ? renderPane(events, agyLive)
+          : renderPane(done, idle);
+      if (mode === "complete") rerender(pane(done, idle));
+      const handoff = screen.getByRole("button", {
+        name: "Started in background check 4",
+      });
+      if (mode === "unconfirmed replay") {
+        expect(
+          screen.getAllByRole("button", { name: "Ran 2 commands" }),
+        ).toHaveLength(2);
+        fireEvent.click(screen.getByRole("button", { name: "Hide activity" }));
+      }
+      expect(
+        container.querySelectorAll('[data-reading-step^="tool:"]'),
+      ).toHaveLength(1);
+      const turn = screen.getByRole("button", {
+        name: /Worked for|View activity/,
+      });
+      expect(turn.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(handoff);
+      fireEvent.click(turn);
+      expect(screen.getByText("output 9")).toBeTruthy();
+      expect(
+        screen.getAllByRole("button", { name: "Ran 2 commands" }),
+      ).toHaveLength(2);
+      fireEvent.click(turn);
+      expect(handoff.isConnected).toBe(true);
+      expect(screen.getByText("output 9")).toBeTruthy();
+    },
+  );
+  it("keeps the unknown status of a trailing Agy result alongside the live cue", () => {
+    renderPane(
+      [
+        start[0],
+        agyCall(2, 12, 0),
+        agyCall(3, 12, 1),
+        agyOutput(4, "agy-step-12-0"),
+        { ...agyOutput(5, "agy-step-12-1"), backgrounded: undefined },
+      ],
+      agyLive,
+    );
+    expect(
+      screen.getByRole("button", { name: "Status unknown check 3" }),
+    ).toBeTruthy();
+    expect(screen.getByText("Working…")).toBeTruthy();
+  });
+  it.each([1, 2])(
+    "keeps a focused Agy input when an adjacent step gets its first unpaired result (call count %i)",
+    (count) => {
+      const events = [
+        start[0],
+        agyCall(2, 9, 0),
+        agyCall(3, 12, 0),
+        ...(count === 2 ? [agyCall(4, 12, 1)] : []),
+      ];
+      const { rerender } = renderPane(events, agyLive);
+      if (count === 2)
+        fireEvent.click(
+          screen.getByRole("button", { name: "Running 2 tools" }),
+        );
+      const input = screen.getByRole("button", { name: "Running check 3" });
+      fireEvent.click(input);
+      input.focus();
+      rerender(
+        pane([...events, agyOutput(5, "agy-batch-12-result-13")], agyLive),
+      );
+      expect(screen.getByText(/"command": "check 3"/)).toBeTruthy();
+      expect(document.activeElement === input).toBe(true);
+    },
+  );
+  it("keeps the reading position at the second Agy handoff when the turn folds", () => {
+    const calls = [agyCall(2, 12, 0), agyCall(3, 12, 1), agyCall(4, 12, 2)];
+    const events = [
+      start[0],
+      ...calls,
+      ...calls.map((c, i) => ({
+        ...agyOutput(i + 5, c.callId),
+        backgrounded: i > 0,
+      })),
+    ];
+    const readingPositions = new Map<string, ReadingPosition>();
+    const options = { ...agyLive, readingPositions };
+    const { container, rerender } = renderPane(events, options);
+    const view = container.querySelector("main .overflow-y-auto")!;
+    Object.defineProperty(view, "clientHeight", { value: 200 });
+    const handoff = screen.getByRole("button", {
+      name: "Started in background check 4",
+    });
+    fireEvent.click(handoff);
+    expect(readingPositions.get(agyLive.session.id)?.seq).toBe(4);
+    const done = [
+      ...events,
+      { ...start[4], seq: 8 },
+      { ...end("completed"), seq: 9 },
+    ];
+    const idle = {
+      ...options,
+      session: { ...agyLive.session, status: "idle" as const },
+    };
+    rerender(pane(done, idle));
+    const turn = screen.getByRole("button", { name: /Worked for/ });
+    expect(turn.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("output 7")).toBeTruthy();
+    const position = readingPositions.get(agyLive.session.id)!;
+    expect(position.seq).toBe(4);
+
+    // The viewport edge is in the gap above the first visible handoff.
+    const log = handoff.closest<HTMLElement>("[data-reading-group]")!;
+    readingPositions.set(agyLive.session.id, {
+      ...position,
+      key: log.dataset.readingKey!,
+      seq: Number(log.dataset.readingSeq),
+      groupHeader: true,
+    });
+    rerender(pane([...done], idle));
+    expect(turn.getAttribute("aria-expanded")).toBe("false");
+  });
+  it("groups all Agy steps consistently on the first unconfirmed replay with a handoff", () => {
+    const calls = Array.from({ length: 4 }, (_, i) => agyCall(i + 2, 9, i));
+    const events = [
+      start[0],
+      ...calls,
+      ...calls.map((c, i) => agyOutput(i + 6, c.callId)),
+      agyCall(10, 15, 0),
+      agyCall(11, 15, 1),
+      agyOutput(12, "agy-step-15-0"),
+      { ...agyOutput(13, "agy-step-15-1"), backgrounded: true },
+      { ...start[4], seq: 14 },
+      { ...end("completed"), seq: 15, completion: undefined },
+    ];
+    const options = {
+      ...agyLive,
+      session: { ...agyLive.session, status: "idle" as const },
+    };
+    const { rerender } = renderPane(events, options);
+    const group = screen.queryByRole("button", { name: "Ran 4 commands" });
+    rerender(pane([...events], options));
+    expect(
+      screen.getByRole("button", { name: "Ran 4 commands" }) === group,
+    ).toBe(true);
+  });
+  it("keeps a focused Agy input when only the preceding call has an exact match", () => {
+    const events = [
+      start[0],
+      agyCall(2, 9, 0),
+      agyOutput(3, "agy-step-9-0"),
+      agyCall(4, 12, 0),
+    ];
+    const { rerender } = renderPane(events, agyLive);
+    fireEvent.click(screen.getByRole("button", { name: /2 calls/ }));
+    const input = screen.getByRole("button", { name: "Running check 4" });
+    fireEvent.click(input);
+    input.focus();
+    rerender(
+      pane([...events, agyOutput(5, "agy-batch-12-result-13")], agyLive),
+    );
+    expect(document.activeElement === input).toBe(true);
+    expect(screen.getByText(/"command": "check 4"/)).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "1 tool call · 1 result" }),
+    );
+    expect(screen.queryByText("Unpaired result")).toBeNull();
+    expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+  });
+  it.each(["streaming", "partial replay"])(
+    "keeps the first Agy input focused as its planner step becomes parallel during %s",
+    (mode) => {
+      const events = [
+        start[0],
+        agyCall(2, 9, 0),
+        agyOutput(3, "agy-step-9-0"),
+        agyCall(4, 12, 0),
+      ];
+      const options = { ...agyLive, replayComplete: mode === "streaming" };
+      const { rerender } = renderPane(events, options);
+      if (options.replayComplete)
+        fireEvent.click(screen.getByRole("button", { name: /2 calls/ }));
+      const input = screen.getByRole("button", { name: "Running check 4" });
+      fireEvent.click(input);
+      input.focus();
+
+      const parallel = [...events, agyCall(5, 12, 1)];
+      rerender(pane(parallel, options));
+      if (!options.replayComplete) {
+        expect(document.activeElement === input).toBe(true);
+        rerender(pane(parallel, agyLive));
+      }
+      expect(document.activeElement === input).toBe(true);
+      expect(screen.getByText(/"command": "check 4"/)).toBeTruthy();
+      const summary = screen.getByRole("button", { name: "2 tool calls" });
+      expect(summary.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(summary);
+      expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+      expect(input.isConnected).toBe(false);
+    },
+  );
+  it("keeps the Agy input mounted when a native handoff arrives before the unpaired result", () => {
+    const events = [
+      start[0],
+      agyCall(2, 12, 0),
+      agyCall(3, 12, 1),
+      { ...agyOutput(4, "agy-step-12-0"), backgrounded: true },
+    ];
+    const { rerender } = renderPane(events, agyLive);
+    const input = screen.getByRole("button", { name: "Running check 3" });
+    fireEvent.click(input);
+    input.focus();
+    rerender(
+      pane([...events, agyOutput(5, "agy-batch-12-result-13")], agyLive),
+    );
+    expect(
+      screen
+        .getByRole("button", { name: "1 tool call · 1 result" })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(document.activeElement === input).toBe(true);
+    expect(screen.getByText(/"command": "check 3"/)).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Started in background check 2" }),
+    ).toBeTruthy();
+  });
+  it("keeps an Agy batch folded while a managed stop is reconciling", () => {
+    const events = [
+      start[0],
+      agyCall(2, 12, 0),
+      agyCall(3, 12, 1),
+      agyOutput(4, "agy-batch-12-result-13"),
+    ];
+    const { rerender } = renderPane(events, agyLive);
+    const group = screen.getByRole("button", {
+      name: "2 tool calls · 1 result",
+    });
+    rerender(
+      pane(events, {
+        session: { ...agyLive.session, status: "idle", controlMode: "managed" },
+        history: {
+          generation: "g",
+          outcomes: [
+            {
+              generation: "g",
+              opener: { seq: 1, id: "u" },
+              phase: "reconciling",
+              completion: { outcome: "interrupted" },
+              reason: "Stopped by user",
+            },
+          ],
+        },
+      }),
+    );
+    expect(group.isConnected).toBe(true);
+    expect(screen.queryByText("Unpaired result")).toBeNull();
+    expect(screen.getByText("Stopped by user")).toBeTruthy();
+    fireEvent.click(group);
+    expect(
+      screen.getByRole("button", { name: "Unpaired result 13" }),
+    ).toBeTruthy();
+  });
+  it("keeps new unpaired output in an existing Agy disclosure during partial replay", () => {
+    const events = [start[0], agyCall(2, 12, 0), agyCall(3, 12, 1)];
+    const { rerender } = renderPane(events, agyLive);
+    const group = screen.getByRole("button", { name: "Running 2 tools" });
+    rerender(
+      pane([...events, agyOutput(4, "agy-batch-12-result-13")], {
+        ...agyLive,
+        replayComplete: false,
+      }),
+    );
+    expect(group.textContent).toContain("2 tool calls · 1 result");
+    expect(screen.queryByText("Unpaired result")).toBeNull();
+    fireEvent.click(group);
+    expect(
+      screen.getByRole("button", { name: "Unpaired result 13" }),
+    ).toBeTruthy();
+  });
+  it("keeps a scroll-only Agy result anchor in the second batch as replay completes", () => {
+    const events = [
+      start[0],
+      agyCall(2, 9, 0),
+      agyOutput(3, "agy-batch-9-result-10"),
+      agyCall(4, 12, 0),
+      agyCall(5, 12, 1),
+      agyOutput(6, "agy-batch-12-result-13"),
+    ];
+    const readingPositions = new Map<string, ReadingPosition>();
+    const options = { ...agyLive, readingPositions };
+    const { rerender, container } = renderPane(events, {
+      ...options,
+      replayComplete: false,
+    });
+    const view = container.querySelector("main .overflow-y-auto")!;
+    Object.defineProperty(view, "clientHeight", { value: 200 });
+    const row = screen
+      .getByRole("button", { name: "Unpaired result 13" })
+      .closest("[data-reading-group]")!;
+    readingPositions.set(agyLive.session.id, {
+      key: "result:agy-batch-12-result-13",
+      seq: 6,
+      offset: 0,
+      groupHeader: false,
+      row: {
+        key: row.getAttribute("data-reading-key")!,
+        index: Array.from(row.parentElement!.children).indexOf(row),
+      },
+    });
+    rerender(pane(events, options));
+    const summary = screen.getByRole("button", {
+      name: "2 tool calls · 1 result",
+    });
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    expect(readingPositions.get(agyLive.session.id)?.seq).toBe(4);
+  });
+  it("keeps an interrupted Agy batch and its handoff visible outside finished activity", () => {
+    const events = [
+      start[0],
+      start[1],
+      agyCall(3, 12, 0),
+      agyCall(4, 12, 1),
+      agyOutput(5, "agy-batch-12-result-13"),
+      { ...agyOutput(6, "agy-step-12-1"), backgrounded: true },
+    ];
+    const options = {
+      ...agyLive,
+      session: { ...agyLive.session, status: "idle" as const },
+    };
+    const { rerender } = renderPane([...events, end("interrupted")], options);
+    expect(
+      screen.getByRole("button", { name: "1 tool call · 1 result" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Started in background check 4" }),
+    ).toBeTruthy();
+    rerender(
+      pane(
+        [
+          ...events,
+          { ...agyOutput(7, "agy-step-12-0"), isError: true },
+          end("interrupted"),
+        ],
+        options,
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "Unpaired result 13" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Failed check 3" })).toBeTruthy();
+    expect(screen.queryByText(/tool calls? ·/)).toBeNull();
+  });
+  it("keeps focus on a partially replayed Agy result and leaves older unresolved tools inactive", () => {
+    const events = [
+      start[0],
+      agyCall(2, 9, 0),
+      agyCall(3, 12, 0),
+      agyCall(4, 12, 1),
+      agyOutput(5, "agy-batch-12-result-13"),
+    ];
+    const { rerender, container } = renderPane(events, {
+      ...agyLive,
+      replayComplete: false,
+    });
+    const row = screen.getByRole("button", { name: "Unpaired result 13" });
+    row.focus();
+    rerender(pane(events, agyLive));
+    expect(document.activeElement).toBe(row);
+    expect(container.querySelector(".podium-sweep")?.textContent).toBe(
+      "Working…",
+    );
+  });
+  it("keeps unpaired Agy results inside their own tool batch during live updates and replay", () => {
+    const session = makeSession({
+      id: "antigravity:s1",
+      agentId: "antigravity",
+    });
+    const events: UnifiedEvent[] = [start[0]];
+    function batch(step: number, count: number) {
+      for (let i = 0; i < count; i++)
+        events.push(agyCall(events.length + 1, step, i));
+      return Array.from({ length: count }, (_, i) => ({
+        ...agyOutput(
+          events.length + 1 + i,
+          "agy-batch-" + step + "-result-" + (step + 1 + i),
+        ),
+        output: "output " + (step + 1 + i),
+      }));
+    }
+    const outputs = batch(4269, 10);
+    const { rerender, container } = renderPane(events.slice(), agyLive);
+    const toggle = screen.getByRole("button", { name: "Running 10 tools" });
+    events.push(outputs[0]);
+    rerender(pane(events.slice(), agyLive));
+    expect(screen.queryByText(/agy-batch-/)).toBeNull();
+    expect(toggle.textContent).toContain("10 tool calls");
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: /Input check 2$/ }));
+    expect(screen.getByText(/"command": "check 2"/)).toBeTruthy();
+    expect(screen.queryByText("output 4270")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Unpaired result 4270" }),
+    );
+    events.push(...outputs.slice(1));
+    const next = batch(4280, 6);
+    events.push(...next);
+    rerender(pane(events.slice(), agyLive));
+    expect(screen.getByText("output 4270")).toBeTruthy();
+    expect(
+      container.querySelectorAll('[data-reading-step^="result:"]'),
+    ).toHaveLength(10);
+    fireEvent.click(toggle);
+    rerender(pane(events.slice(), { session, history: agyLive.history }));
+    expect(
+      container.querySelectorAll('[data-reading-step^="result:"]'),
+    ).toHaveLength(0);
+    expect(
+      screen.getByRole("button", { name: "10 tool calls · 10 results" }),
+    ).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "6 tool calls · 6 results" }),
+    );
+    expect(
+      container.querySelectorAll('[data-reading-step^="result:"]'),
+    ).toHaveLength(6);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Unpaired result 4286" }),
+    );
+    expect(screen.getByText("output 4286")).toBeTruthy();
+    expect(screen.queryByText(/agy-batch-/)).toBeNull();
+  });
   it("never labels Agy output as successful if the handoff flag is missing", () => {
     const records: UnifiedEvent[] = [
       start[0],

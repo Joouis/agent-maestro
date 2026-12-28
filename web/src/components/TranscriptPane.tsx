@@ -1802,7 +1802,7 @@ export function TranscriptPane({
                   >
                     {activity.headers.get(block)}
                     <TranscriptBlockView
-                      block={block}
+                      block={activity.collapsed.get(block) ?? block}
                       hidden={
                         block.kind === "work_log" && activity.hidden.has(block)
                       }
