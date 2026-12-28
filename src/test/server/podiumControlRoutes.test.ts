@@ -22,6 +22,7 @@ import {
 import { ProxyServer } from "../../server/ProxyServer";
 import { SESSION_COOKIE_NAME } from "../../server/middleware/authMiddleware";
 import { createCorsMiddleware } from "../../server/middleware/originMiddleware";
+import { registerPodiumRoutes } from "../../server/routes/podiumRoutes";
 import { localRequest } from "./localRequest";
 
 const ADMIN = "admin-key-control-0123456789";
@@ -1999,6 +2000,137 @@ suite(
         );
         assert.strictEqual(outsideNowAllowed.status, 201);
         nowMs += 1000;
+      } finally {
+        hub.dispose();
+        await fs.rm(tmpBase, { recursive: true, force: true });
+      }
+    });
+
+    test("DELETE /api/v1/sessions/:id validates auth, maps control errors (404/409/504), enforces ownerNodeId on peer-scoped deletes, and cleans up pins best-effort", async () => {
+      const tmpBase = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-podium-delete-route-"),
+      );
+      const { hub } = createControllableHub();
+      const driver = hub.getDriver("codex")!;
+      let deleteError: Error | undefined;
+      let deleted = false;
+      const deletedIds: string[] = [];
+
+      const origGetSession = driver.getSession.bind(driver);
+      driver.getSession = async (nativeId: string) =>
+        deleted ? undefined : origGetSession(nativeId);
+      driver.deleteSession = async (nativeId: string) => {
+        if (deleteError) {
+          throw deleteError;
+        }
+        if (nativeId !== "demo" || deleted) {
+          throw new AgentControlError("session_not_found", "Session not found");
+        }
+        deleted = true;
+        deletedIds.push(nativeId);
+      };
+
+      const { proxy, app } = createServer(webDir, hub);
+      proxy.setAdminApiKey(ADMIN);
+      const adminHeaders = {
+        Authorization: `Bearer ${ADMIN}`,
+      };
+
+      try {
+        // 1. Unauthenticated DELETE returns 401.
+        const unauth = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          { method: "DELETE" },
+        );
+        assert.strictEqual(unauth.status, 401);
+
+        // 2. Peer-scoped DELETE without ownerNodeId fails closed with 400 invalid_request.
+        const peerMissingOwner = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          {
+            method: "DELETE",
+            headers: { ...adminHeaders, "X-AM-Peer-Hop": "1" },
+          },
+        );
+        assert.strictEqual(peerMissingOwner.status, 400);
+        assert.strictEqual(
+          ((await peerMissingOwner.json()) as { code?: string }).code,
+          "invalid_request",
+        );
+
+        // 3. Error code mappings: 409 session_busy, 409 turn_in_progress, 504 endpoint_outcome_unknown, 404 session_not_found.
+        deleteError = new AgentControlError("session_busy", "Open elsewhere");
+        const busy = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          { method: "DELETE", headers: adminHeaders },
+        );
+        assert.strictEqual(busy.status, 409);
+
+        deleteError = new AgentControlError("turn_in_progress", "Running");
+        const running = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          { method: "DELETE", headers: adminHeaders },
+        );
+        assert.strictEqual(running.status, 409);
+
+        deleteError = new AgentControlError(
+          "endpoint_outcome_unknown",
+          "Timed out",
+        );
+        const uncertain = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          { method: "DELETE", headers: adminHeaders },
+        );
+        assert.strictEqual(uncertain.status, 504);
+        assert.strictEqual(
+          ((await uncertain.json()) as { code?: string }).code,
+          "endpoint_outcome_unknown",
+        );
+
+        deleteError = undefined;
+        const notFound = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Amissing",
+          { method: "DELETE", headers: adminHeaders },
+        );
+        assert.strictEqual(notFound.status, 404);
+
+        // 4. Local DELETE succeeds with 200 and emits deleted: true on global SSE.
+        const ok = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Ademo",
+          { method: "DELETE", headers: adminHeaders },
+        );
+        assert.strictEqual(ok.status, 200);
+        assert.deepStrictEqual(await ok.json(), {
+          deleted: true,
+          sessionId: "codex:demo",
+        });
+        assert.deepStrictEqual(deletedIds, ["demo"]);
+
+        // 5. Unwritable/corrupt podium.json must not turn a committed local DELETE into an error.
+        const corruptHome = path.join(tmpBase, "corrupt-prefs-home");
+        await fs.mkdir(path.join(corruptHome, ".agent-maestro"), {
+          recursive: true,
+        });
+        await fs.writeFile(
+          path.join(corruptHome, ".agent-maestro", "podium.json"),
+          "{corrupt-json",
+          "utf8",
+        );
+        deleted = false;
+        const isolatedApp = new OpenAPIHono();
+        registerPodiumRoutes(isolatedApp, {
+          hub,
+          getHomedir: () => corruptHome,
+        });
+        const okDespitePrefsFailure = await isolatedApp.request(
+          "http://localhost:23333/sessions/codex%3Ademo",
+          { method: "DELETE" },
+        );
+        assert.strictEqual(okDespitePrefsFailure.status, 200);
+        assert.deepStrictEqual(await okDespitePrefsFailure.json(), {
+          deleted: true,
+          sessionId: "codex:demo",
+        });
       } finally {
         hub.dispose();
         await fs.rm(tmpBase, { recursive: true, force: true });

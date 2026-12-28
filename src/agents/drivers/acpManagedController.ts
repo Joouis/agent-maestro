@@ -44,6 +44,7 @@ export interface AcpManagedControllerOptions {
   displayName: string;
   busyLockReason: string;
   idleTimeoutMs?: number;
+  closingWaitTimeoutMs?: number;
   platform?: NodeJS.Platform;
   /** Create an AcpClient bound to callbacks for a specific session and working directory. */
   createClient: (
@@ -185,6 +186,7 @@ interface ManagedAcpRuntime {
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+const DEFAULT_CLOSING_WAIT_TIMEOUT_MS = 5_000;
 const DISK_POLL_DEBOUNCE_MS = 120;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -308,6 +310,7 @@ function pickPermissionOption(
 export class AcpManagedSessionController {
   private readonly opts: AcpManagedControllerOptions;
   private readonly idleTimeoutMs: number;
+  private readonly closingWaitTimeoutMs: number;
   private readonly runtimes = new Map<string, ManagedAcpRuntime>();
   private readonly inFlightSpawns = new Map<
     string,
@@ -316,6 +319,10 @@ export class AcpManagedSessionController {
   private readonly connectingClients = new Set<AcpClient>();
   private readonly creatingSessionIds = new Set<string>();
   private readonly closingRuntimes = new Map<string, Promise<void>>();
+  private readonly closingClients = new Map<
+    string,
+    Map<AcpClient, Promise<void>>
+  >();
   private readonly closingPids = new Set<number>();
   private readonly pendingInteractions = new Map<
     string,
@@ -328,6 +335,8 @@ export class AcpManagedSessionController {
   constructor(options: AcpManagedControllerOptions) {
     this.opts = options;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.closingWaitTimeoutMs =
+      options.closingWaitTimeoutMs ?? DEFAULT_CLOSING_WAIT_TIMEOUT_MS;
     this.onPendingChangedCb = options.onPendingInteractionsChanged;
   }
 
@@ -401,19 +410,37 @@ export class AcpManagedSessionController {
 
   /**
    * Gracefully closes an idle managed ACP runtime for `nativeId` (e.g. when a
-   * CLI-flag-backed setting such as `--dangerously-skip-permissions` changes
-   * and requires a fresh child process on the next turn).
+   * CLI-flag-backed setting changes or before deleting a session).
    * Returns `false` if no live runtime is open.
    */
-  async releaseIdleRuntime(nativeId: string): Promise<boolean> {
+  async releaseIdleRuntime(
+    nativeId: string,
+    actionLabel = "changing configuration",
+    options?: { silent?: boolean; timeoutMs?: number },
+  ): Promise<boolean> {
     if (this.creatingSessionIds.has(nativeId)) {
       throw new AgentControlError(
         "turn_in_progress",
-        "Session is still initializing; wait a moment before changing configuration",
+        `Session is still initializing; wait a moment before ${actionLabel}`,
+      );
+    }
+    if (this.inFlightSpawns.has(nativeId)) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        `Session is currently starting; wait a moment before ${actionLabel}`,
+      );
+    }
+    if (
+      this.closingRuntimes.has(nativeId) ||
+      (this.closingClients.get(nativeId)?.size ?? 0) > 0
+    ) {
+      throw new AgentControlError(
+        "session_busy",
+        `Previous session process is still closing; wait a moment before ${actionLabel}`,
       );
     }
     const rt = this.runtimes.get(nativeId);
-    if (!rt || rt.client.isClosed) {
+    if (!rt) {
       return false;
     }
     if (
@@ -422,26 +449,113 @@ export class AcpManagedSessionController {
     ) {
       throw new AgentControlError(
         "turn_in_progress",
-        "Cannot change configuration while a turn is running; wait for completion first",
+        `Cannot perform ${actionLabel} while a turn is running; wait for completion first`,
       );
     }
-    this.teardownRuntime(rt, false, false);
-    const closing = this.closingRuntimes.get(nativeId);
-    if (closing) {
-      await closing;
+
+    const silent = Boolean(options?.silent);
+    const timeoutMs = options?.timeoutMs ?? 5_000;
+    this.clearIdleTimer(rt);
+    if (rt.pollDebounceTimer) {
+      clearTimeout(rt.pollDebounceTimer);
+      rt.pollDebounceTimer = undefined;
     }
-    return true;
+    if (this.runtimes.get(nativeId) === rt) {
+      this.runtimes.delete(nativeId);
+    }
+    this.resolvePendingForRuntime(rt, "expired");
+
+    const pid = rt.client.pid;
+    if (pid !== undefined) {
+      this.closingPids.add(pid);
+    }
+
+    let resolveGuard!: () => void;
+    const guardPromise = new Promise<void>((resolve) => {
+      resolveGuard = resolve;
+    });
+    this.closingRuntimes.set(nativeId, guardPromise);
+
+    const finalizeGuard = () => {
+      if (pid !== undefined) {
+        this.closingPids.delete(pid);
+      }
+      if (this.closingRuntimes.get(nativeId) === guardPromise) {
+        this.closingRuntimes.delete(nativeId);
+      }
+      this.releaseClosingClient(nativeId, rt.client);
+      resolveGuard();
+    };
+    this.trackClosingClient(nativeId, rt.client, guardPromise);
+
+    try {
+      if (!rt.client.isClosed) {
+        await rt.client.closeSession(nativeId);
+      }
+      const exited = await rt.client.closeAndWait(timeoutMs);
+      if (!exited) {
+        // Retain closingRuntimes and closingPids until the OS process actually
+        // exits so a subsequent Delete retry cannot bypass the guard while the
+        // child is still alive.
+        void rt.client
+          .waitForExit()
+          .catch(() => undefined)
+          .finally(() => {
+            finalizeGuard();
+            if (this.opts.onRuntimeClosed) {
+              void Promise.resolve(
+                this.opts.onRuntimeClosed(
+                  nativeId,
+                  pid,
+                  undefined,
+                  silent ? { silent: true } : undefined,
+                ),
+              ).catch(() => undefined);
+            }
+          });
+        throw new AgentControlError(
+          "session_busy",
+          `${this.opts.displayName} child process did not exit cleanly within ${timeoutMs}ms`,
+          { runtimeReleased: true },
+        );
+      }
+      finalizeGuard();
+      if (this.opts.onRuntimeClosed) {
+        await Promise.resolve(
+          this.opts.onRuntimeClosed(
+            nativeId,
+            pid,
+            undefined,
+            silent ? { silent: true } : undefined,
+          ),
+        );
+      }
+      return true;
+    } catch (err) {
+      if (err instanceof AgentControlError) {
+        throw err;
+      }
+      finalizeGuard();
+      throw err;
+    }
   }
 
   hasRuntime(nativeId: string): boolean {
     return this.runtimes.has(nativeId);
   }
 
+  hasClosingRuntime(nativeId: string): boolean {
+    return (
+      this.closingRuntimes.has(nativeId) ||
+      (this.closingClients.get(nativeId)?.size ?? 0) > 0
+    );
+  }
+
   hasActiveTurn(nativeId: string): boolean {
     if (
       this.inFlightSpawns.has(nativeId) ||
       this.creatingSessionIds.has(nativeId) ||
-      this.closingRuntimes.has(nativeId)
+      this.hasClosingRuntime(nativeId)
     ) {
       return true;
     }
@@ -647,7 +761,8 @@ export class AcpManagedSessionController {
         this.runtimes.has(nativeId) ||
         this.inFlightSpawns.has(nativeId) ||
         this.creatingSessionIds.has(nativeId) ||
-        this.closingRuntimes.has(nativeId)
+        this.closingRuntimes.has(nativeId) ||
+        (this.closingClients.get(nativeId)?.size ?? 0) > 0
       ) {
         throw new AgentControlError(
           "runtime_unavailable",
@@ -722,6 +837,7 @@ export class AcpManagedSessionController {
           this.runtimes.delete(nativeId);
         }
         runtimeRef = undefined;
+        this.retainClosingClient(nativeId, client);
         client.close();
         runtimeClosedNotified = true;
         await this.opts.onRuntimeClosed?.(nativeId, client.pid, errMsg, {
@@ -764,6 +880,9 @@ export class AcpManagedSessionController {
         } catch {
           // Best-effort cleanup.
         } finally {
+          if (resolvedNativeId) {
+            this.retainClosingClient(resolvedNativeId, client);
+          }
           client.close();
           this.connectingClients.delete(client);
           if (resolvedNativeId) {
@@ -813,11 +932,48 @@ export class AcpManagedSessionController {
       );
     }
 
-    // Wait for any in-flight graceful teardown of this session so we never
-    // spawn a second child while the previous child is still releasing locks.
-    const closing = this.closingRuntimes.get(nativeId);
-    if (closing) {
-      await closing;
+    // Wait for any closing runtime or still-exiting failed-start/crashed client
+    // so we never spawn a second child while the previous child is still alive
+    // (especially because `getOwnedPids()` exempts `closingPids` from external
+    // lock checks). Bounded so a hung child returns 409 instead of stalling.
+    const deadlineMs = Date.now() + this.closingWaitTimeoutMs;
+    while (this.hasClosingRuntime(nativeId)) {
+      const waits: Promise<void>[] = [];
+      const closing = this.closingRuntimes.get(nativeId);
+      if (closing) {
+        waits.push(closing.catch(() => undefined));
+      }
+      const clients = this.closingClients.get(nativeId);
+      if (clients) {
+        for (const exitDone of clients.values()) {
+          waits.push(exitDone);
+        }
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new AgentControlError(
+          "session_busy",
+          `Previous ${this.opts.displayName} session process is still closing; retry shortly`,
+        );
+      }
+      let timer: NodeJS.Timeout | undefined;
+      const settled = await Promise.race([
+        Promise.all(waits).then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), remainingMs);
+          timer.unref();
+        }),
+      ]).finally(() => {
+        if (timer) {
+          clearTimeout(timer);
+        }
+      });
+      if (!settled) {
+        throw new AgentControlError(
+          "session_busy",
+          `Previous ${this.opts.displayName} session process is still closing; retry shortly`,
+        );
+      }
       if (this.disposed) {
         throw new AgentControlError(
           "runtime_unavailable",
@@ -959,6 +1115,7 @@ export class AcpManagedSessionController {
         if (this.runtimes.get(nativeId) === runtime) {
           if (runtime.client.isClosed) {
             this.runtimes.delete(nativeId);
+            this.retainClosingClient(nativeId, runtime.client);
             this.opts.onRuntimeClosed?.(
               nativeId,
               runtime.client.pid,
@@ -1109,6 +1266,11 @@ export class AcpManagedSessionController {
     }
     this.connectingClients.clear();
     this.creatingSessionIds.clear();
+    for (const clients of this.closingClients.values()) {
+      for (const client of clients.keys()) {
+        client.close();
+      }
+    }
     for (const runtime of Array.from(this.runtimes.values())) {
       this.teardownRuntime(runtime, true, true);
     }
@@ -1129,6 +1291,13 @@ export class AcpManagedSessionController {
     const existing = this.runtimes.get(nativeId);
     if (existing && !existing.client.isClosed) {
       return existing;
+    }
+
+    if (this.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        `Previous ${this.opts.displayName} session process is still closing; retry shortly`,
+      );
     }
 
     const pendingSpawn = this.inFlightSpawns.get(nativeId);
@@ -1328,6 +1497,7 @@ export class AcpManagedSessionController {
       this.runtimes.set(nativeId, runtime);
       return runtime;
     } catch (err) {
+      this.retainClosingClient(nativeId, client);
       client.close();
       this.connectingClients.delete(client);
       this.opts.onRuntimeClosed?.(nativeId, client.pid);
@@ -1508,6 +1678,7 @@ export class AcpManagedSessionController {
     }
     this.runtimes.delete(runtime.nativeId);
     this.resolvePendingForRuntime(runtime, "expired");
+    this.retainClosingClient(runtime.nativeId, runtime.client);
     // Let `onRuntimeClosed` own the post-close notification (`session_removed`
     // for fileless sessions or `session_upsert` for persisted sessions) so a
     // concurrent `onSessionChanged` never resurrects a removed fileless row.
@@ -1521,6 +1692,50 @@ export class AcpManagedSessionController {
       ).catch(() => undefined);
     } else {
       void this.opts.onSessionChanged(runtime.nativeId).catch(() => undefined);
+    }
+  }
+
+  private retainClosingClient(nativeId: string, client: AcpClient): void {
+    const pid = client.pid;
+    if (pid !== undefined) {
+      this.closingPids.add(pid);
+    }
+    const exitDone = client
+      .waitForExit()
+      .catch(() => undefined)
+      .finally(() => {
+        if (pid !== undefined) {
+          this.closingPids.delete(pid);
+        }
+        this.releaseClosingClient(nativeId, client);
+        if (!this.disposed && !this.hasClosingRuntime(nativeId)) {
+          void this.opts.onSessionChanged(nativeId).catch(() => undefined);
+        }
+      });
+    this.trackClosingClient(nativeId, client, exitDone);
+  }
+
+  private trackClosingClient(
+    nativeId: string,
+    client: AcpClient,
+    done?: Promise<void>,
+  ): void {
+    let map = this.closingClients.get(nativeId);
+    if (!map) {
+      map = new Map();
+      this.closingClients.set(nativeId, map);
+    }
+    map.set(client, done ?? client.waitForExit().catch(() => undefined));
+  }
+
+  private releaseClosingClient(nativeId: string, client: AcpClient): void {
+    const map = this.closingClients.get(nativeId);
+    if (!map) {
+      return;
+    }
+    map.delete(client);
+    if (map.size === 0) {
+      this.closingClients.delete(nativeId);
     }
   }
 
@@ -1550,24 +1765,41 @@ export class AcpManagedSessionController {
         void this.opts.onSessionChanged(nativeId).catch(() => undefined);
       }
     };
-    if (immediate || runtime.client.isClosed) {
-      runtime.client.close();
-      notifyClosed();
-    } else {
+    const retainUntilExit = (closeGracefully: boolean) => {
       if (pid !== undefined) {
         this.closingPids.add(pid);
       }
-      const closePromise = runtime.client.closeSession(nativeId).finally(() => {
-        runtime.client.close();
+      const finalizeClose = () => {
         if (pid !== undefined) {
           this.closingPids.delete(pid);
         }
+        this.releaseClosingClient(nativeId, runtime.client);
         if (this.closingRuntimes.get(nativeId) === closePromise) {
           this.closingRuntimes.delete(nativeId);
         }
         notifyClosed();
-      });
+      };
+      const closePromise = (
+        closeGracefully
+          ? runtime.client
+              .closeSession(nativeId)
+              .catch(() => undefined)
+              .then(() => {
+                runtime.client.close();
+                return runtime.client.waitForExit().catch(() => undefined);
+              })
+          : (() => {
+              runtime.client.close();
+              return runtime.client.waitForExit().catch(() => undefined);
+            })()
+      ).finally(finalizeClose);
+      this.trackClosingClient(nativeId, runtime.client, closePromise);
       this.closingRuntimes.set(nativeId, closePromise);
+    };
+    if (immediate || runtime.client.isClosed) {
+      retainUntilExit(false);
+    } else {
+      retainUntilExit(true);
     }
   }
 

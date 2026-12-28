@@ -68,11 +68,13 @@ import {
   isCodexCliAvailable,
 } from "./codexAppServerClient";
 import {
+  type CodexWriterProbeResult,
   codexWriter,
   completedThreadState,
   lookupCodexReply,
   matchesCodexReply,
   pendingCodexQuestions,
+  probeCodexWriterForDelete,
   probeRolloutCompletion,
   submitCodexReply,
 } from "./codexExternalReply";
@@ -112,6 +114,7 @@ const READ_ONLY_CODEX_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: false,
   createSession: false,
+  deleteSession: false,
 };
 
 const INTERACTIVE_CODEX_CAPABILITIES: AgentCapabilities = {
@@ -125,9 +128,35 @@ const INTERACTIVE_CODEX_CAPABILITIES: AgentCapabilities = {
   renameSession: true,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
 };
 
 const CODEX_CONFIG_CATALOG_TTL_MS = 60_000;
+
+/**
+ * Matches Codex's canonical lowercase hyphenated UUID `ThreadId`.
+ * Rust's `uuid::Uuid::parse_str` also accepts uppercase hyphenated and 32-hex
+ * unhyphenated aliases; rejecting noncanonical forms prevents native
+ * `thread/delete` from resolving an alias to a different key than Podium's
+ * lock/runtime guards, cache cleanup, pin removal, and `session_removed` event.
+ */
+const CANONICAL_CODEX_THREAD_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const NON_CANONICAL_UUID_ALIAS_RE =
+  /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+
+function isCanonicalCodexDeleteId(nativeId: string): boolean {
+  if (!isSafeNativeId(nativeId)) {
+    return false;
+  }
+  if (
+    NON_CANONICAL_UUID_ALIAS_RE.test(nativeId) &&
+    !CANONICAL_CODEX_THREAD_ID_RE.test(nativeId)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 const CODEX_PERMISSION_MODES: readonly SessionConfigOption[] = [
   {
@@ -171,6 +200,8 @@ const CODEX_VALID_EFFORTS = new Set([
 
 const CODEX_FORK_SIDECAR_DIR = ".podium-forks";
 const CODEX_FORK_CLOSE_TIMEOUT_MS = 2_000;
+const CODEX_DELETE_RPC_TIMEOUT_MS = 30_000;
+const CODEX_DELETE_CLOSE_TIMEOUT_MS = 5_000;
 const CODEX_SAFE_FORK_MODES = new Set(["read-only", "workspace-write"]);
 const CODEX_ALL_PERMISSION_MODES = new Set([
   "read-only",
@@ -456,6 +487,12 @@ export interface CodexDriverOptions {
   getCliVersion?: () => Promise<string | undefined>;
   /** Override the platform-specific external writer probe in tests. */
   checkExternalWriter?: typeof codexWriter;
+  /** Override the fail-closed delete writer probe in tests. */
+  probeExternalWriterForDelete?: (
+    home: string,
+    id: string,
+    options?: { ignorePid?: number },
+  ) => Promise<CodexWriterProbeResult>;
   /** Override daemon socket existence probe (primarily for deterministic unit tests). */
   checkDaemonSocket?: (codexHome: string) => Promise<boolean>;
   /** Factory override for creating CodexAppServerClient instances (for unit tests). */
@@ -2116,6 +2153,69 @@ function isUnsupportedMethodError(error: unknown): boolean {
   );
 }
 
+function isCodexThreadNotFoundError(
+  error: unknown,
+  expectedThreadId?: string,
+): boolean {
+  if (!(error instanceof CodexRpcError)) {
+    return false;
+  }
+  const msg = error.message.trim();
+  const matchesExpectedId = (supplied: string) =>
+    expectedThreadId
+      ? supplied === expectedThreadId
+      : /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(supplied);
+
+  if (/^no rollout found for thread id\b/i.test(msg)) {
+    const rest = msg.replace(/^no rollout found for thread id/i, "").trim();
+    if (!rest) {
+      return true;
+    }
+    const idMatch = /^(?:[:=]\s*)?["'`]?([^\s"'`,;:()]+)["'`]?\.?$/i.exec(rest);
+    return Boolean(idMatch && matchesExpectedId(idMatch[1]));
+  }
+  if (/^thread not found\b/i.test(msg)) {
+    const rest = msg.replace(/^thread not found/i, "").trim();
+    if (!rest || /^\(\s*\)$/.test(rest)) {
+      return true;
+    }
+    const idMatch = /^(?:[:(]\s*)["'`]?([^\s"'`,;:()]+)["'`]?\s*\)?\.?$/i.exec(
+      rest,
+    );
+    return Boolean(idMatch && matchesExpectedId(idMatch[1]));
+  }
+  const threadIdNotFound =
+    /^thread(?:\s+id)?\s+["'`]?([^\s"'`,;:()]+)["'`]?\s+not found\.?$/i.exec(
+      msg,
+    );
+  if (threadIdNotFound) {
+    return matchesExpectedId(threadIdNotFound[1]);
+  }
+  return false;
+}
+
+function isCodexDeleteConflictError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    isActiveWriterError(error) ||
+    /locked/i.test(msg) ||
+    /descendant/i.test(msg) ||
+    /subagent/i.test(msg) ||
+    /fork/i.test(msg) ||
+    /in use/i.test(msg) ||
+    /busy/i.test(msg) ||
+    /active turn/i.test(msg)
+  );
+}
+
+function isCodexUncertainTransportError(error: unknown): boolean {
+  return (
+    error instanceof CodexRpcError &&
+    (error.code === JSON_RPC_ERROR_TIMEOUT ||
+      error.code === JSON_RPC_ERROR_TRANSPORT_CLOSED)
+  );
+}
+
 function extractFilePathsFromChanges(changes: unknown): string[] {
   if (!Array.isArray(changes)) {
     return [];
@@ -2221,6 +2321,11 @@ export class CodexDriver implements AgentDriver {
     force?: boolean,
   ) => Promise<string | undefined>;
   private readonly checkExternalWriter: typeof codexWriter;
+  private readonly probeExternalWriterForDeleteFn: (
+    home: string,
+    id: string,
+    options?: { ignorePid?: number },
+  ) => Promise<CodexWriterProbeResult>;
   private readonly checkDaemonSocketFn: (codexHome: string) => Promise<boolean>;
   private readonly createClientFn: (
     options: CodexAppServerClientOptions,
@@ -2314,6 +2419,18 @@ export class CodexDriver implements AgentDriver {
   }>;
   /** Cached CLI availability (refreshed on probe or first write). */
   private cliAvailable: boolean | undefined;
+  /** Per-session monotonic generation bumped on confirmed delete to discard stale async snapshots. */
+  private readonly deleteGeneration = new Map<string, number>();
+  /** Global monotonic delete epoch and per-session last-deleted epoch for exact uncached-read invalidation. */
+  private deleteEpoch = 0;
+  private readonly lastDeletedEpoch = new Map<string, number>();
+  /** Managed or helper clients currently being torn down per session, retained until OS exit. */
+  private readonly closingSessionGuards = new Map<
+    string,
+    Set<CodexAppServerClient>
+  >();
+  /** Clients being silently closed for delete so `handleClientClosed` skips `session_upsert` broadcasts. */
+  private readonly silentClosingClients = new WeakSet<CodexAppServerClient>();
   /** Cached canonical cross-OS home check (fail-closed for symlinked cross-OS aliases). */
   private canonicalCrossOsCache?: { home: string; crossOs: boolean };
   private disposed = false;
@@ -2351,6 +2468,26 @@ export class CodexDriver implements AgentDriver {
             probeCliVersion(this.codexCommand, { platform: this.platform }));
     this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.checkExternalWriter = options.checkExternalWriter ?? codexWriter;
+    this.probeExternalWriterForDeleteFn =
+      options.probeExternalWriterForDelete ??
+      (options.checkExternalWriter
+        ? async (home, id) => {
+            try {
+              const writer = await options.checkExternalWriter!(home, id);
+              return writer
+                ? { status: "locked", writer }
+                : { status: "unlocked" };
+            } catch {
+              return { status: "unknown" };
+            }
+          }
+        : (home, id, probeOpts) =>
+            probeCodexWriterForDelete(home, id, {
+              platform: this.platform,
+              ...(probeOpts?.ignorePid !== undefined
+                ? { ignorePid: probeOpts.ignorePid }
+                : {}),
+            }));
     this.checkDaemonSocketFn =
       options.checkDaemonSocket ?? ((home) => hasCodexDaemonSocket(home));
     this.createClientFn =
@@ -2912,6 +3049,7 @@ export class CodexDriver implements AgentDriver {
           renameSession: true,
           configureSession: !isBusyWithTurn,
           createSession: true,
+          deleteSession: !isBusyWithTurn && controlMode !== "attached",
         }
       : {
           ...READ_ONLY_CODEX_CAPABILITIES,
@@ -2974,6 +3112,7 @@ export class CodexDriver implements AgentDriver {
     if (!this.onSessionCb) {
       return;
     }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const active = this.activeTails.get(nativeId);
     let base = active?.session;
     if (!base) {
@@ -2984,6 +3123,9 @@ export class CodexDriver implements AgentDriver {
     }
     if (!base) {
       base = await this.getSession(nativeId);
+    }
+    if ((this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
+      return;
     }
     if (!base) {
       base = this.createdSessions.get(nativeId)?.session;
@@ -3073,7 +3215,11 @@ export class CodexDriver implements AgentDriver {
       ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities:
         this.cliAvailable && !crossOs
-          ? { ...INTERACTIVE_CODEX_CAPABILITIES, forkSession: true }
+          ? {
+              ...INTERACTIVE_CODEX_CAPABILITIES,
+              forkSession: true,
+              deleteSession: true,
+            }
           : { ...READ_ONLY_CODEX_CAPABILITIES },
       warnings,
     };
@@ -3466,6 +3612,7 @@ export class CodexDriver implements AgentDriver {
         }
         this.createdSessions.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        this.retainClosingGuard(nativeId, client);
         client.close();
         throw this.translateRpcError(error);
       }
@@ -3477,6 +3624,7 @@ export class CodexDriver implements AgentDriver {
         }
         this.createdSessions.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        this.retainClosingGuard(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -3531,6 +3679,9 @@ export class CodexDriver implements AgentDriver {
     } catch (error) {
       if (this.ephemeralClients.has(client)) {
         this.ephemeralClients.delete(client);
+        if (resolvedNativeId) {
+          this.retainClosingGuard(resolvedNativeId, client);
+        }
         client.close();
       }
       throw this.translateRpcError(error);
@@ -3592,6 +3743,7 @@ export class CodexDriver implements AgentDriver {
           this.createdSessions.delete(nativeId);
           this.activeTails.delete(nativeId);
           this.idToPath.delete(nativeId);
+          this.retainClosingGuard(nativeId, runtime.client);
           runtime.client.close();
           this.onSessionCb?.({
             type: "session_removed",
@@ -3608,6 +3760,7 @@ export class CodexDriver implements AgentDriver {
       this.clearIdleTimer(runtime);
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
+      this.retainClosingGuard(nativeId, runtime.client);
       runtime.client.close();
       if (hasDisk) {
         void this.emitSessionUpdateForThread(nativeId);
@@ -4988,6 +5141,432 @@ export class CodexDriver implements AgentDriver {
     return updated;
   }
 
+  private retainClosingGuard(
+    nativeId: string,
+    client: CodexAppServerClient,
+  ): void {
+    let guards = this.closingSessionGuards.get(nativeId);
+    if (!guards) {
+      guards = new Set();
+      this.closingSessionGuards.set(nativeId, guards);
+    }
+    guards.add(client);
+    void client
+      .waitForExit()
+      .catch(() => undefined)
+      .finally(() => {
+        const current = this.closingSessionGuards.get(nativeId);
+        if (!current) {
+          return;
+        }
+        current.delete(client);
+        if (current.size === 0) {
+          this.closingSessionGuards.delete(nativeId);
+        }
+      });
+  }
+
+  private createDeleteClient(home: string): CodexAppServerClient {
+    const client = this.createClientFn({
+      mode: "managed",
+      codexHome: home,
+      codexCommand: this.codexCommand,
+      experimentalApi: true,
+      requestTimeoutMs: CODEX_DELETE_RPC_TIMEOUT_MS,
+    });
+    this.ephemeralClients.add(client);
+    return client;
+  }
+
+  private async verifyThreadAbsentForDelete(
+    home: string,
+    nativeId: string,
+  ): Promise<boolean> {
+    if (this.disposed) {
+      return false;
+    }
+    const probeClient = this.createDeleteClient(home);
+    try {
+      try {
+        await probeClient.connect();
+      } catch {
+        // Connection / initialize failure never confirms thread absence.
+        return false;
+      }
+      await probeClient.request("thread/read", { threadId: nativeId });
+      // Thread still readable -> not deleted.
+      return false;
+    } catch (error) {
+      if (isUnsupportedMethodError(error)) {
+        return false;
+      }
+      if (isCodexThreadNotFoundError(error, nativeId)) {
+        return true;
+      }
+      return false;
+    } finally {
+      this.ephemeralClients.delete(probeClient);
+      const exited = await probeClient
+        .closeAndWait(CODEX_DELETE_CLOSE_TIMEOUT_MS)
+        .catch(() => false);
+      if (!exited) {
+        this.retainClosingGuard(nativeId, probeClient);
+      }
+    }
+  }
+
+  private async finalizeDeletedThread(nativeId: string): Promise<void> {
+    this.deleteEpoch += 1;
+    this.lastDeletedEpoch.set(nativeId, this.deleteEpoch);
+    const nextGen = (this.deleteGeneration.get(nativeId) ?? 0) + 1;
+    this.deleteGeneration.set(nativeId, nextGen);
+
+    await this.removeForkSidecar(nativeId);
+
+    this.runtimeTitleOverrides.delete(nativeId);
+    this.pendingIndexTitleBroadcasts.delete(nativeId);
+    this.lockStates.delete(nativeId);
+    this.lastErrorBySession.delete(nativeId);
+    this.pendingConfigOverrides.delete(nativeId);
+    this.runtimeConfigSnapshots.delete(nativeId);
+    this.forkSidecars.delete(nativeId);
+    this.forkSidecarMissing.delete(nativeId);
+    this.unguardedForkIds.delete(nativeId);
+    this.activeTails.delete(nativeId);
+    this.pendingActiveTails.delete(nativeId);
+    this.createdSessions.delete(nativeId);
+    this.revisedThreads.delete(nativeId);
+    this.viewedNativeIds.delete(nativeId);
+    const timer = this.reconcileTimers.get(nativeId);
+    if (timer) {
+      clearTimeout(timer);
+      this.reconcileTimers.delete(nativeId);
+    }
+
+    const mapped = this.idToPath.get(nativeId);
+    if (mapped) {
+      this.metaCache.delete(mapped);
+      this.idToPath.delete(nativeId);
+    }
+    for (const [fp, entry] of Array.from(this.metaCache.entries())) {
+      if (entry.nativeId === nativeId) {
+        this.metaCache.delete(fp);
+      }
+    }
+  }
+
+  private assertCanDeleteThreadState(
+    nativeId: string,
+    runtimeReleased: boolean,
+  ): void {
+    const opts = runtimeReleased ? { runtimeReleased: true } : undefined;
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+        opts,
+      );
+    }
+    if ((this.closingSessionGuards.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Codex session process is still shutting down; try again shortly",
+        opts,
+      );
+    }
+    if (
+      this.pendingRuntimes.has(nativeId) ||
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.inFlightQuestionReplies.has(nativeId) ||
+      this.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+        opts,
+      );
+    }
+    if (
+      this.renameChains.has(nativeId) ||
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      throw new AgentControlError(
+        "session_busy",
+        "Another operation is currently in progress on this session",
+        opts,
+      );
+    }
+    const rt = this.runtimes.get(nativeId);
+    if (rt) {
+      if (rt.mode === "attached") {
+        throw new AgentControlError("session_busy", BUSY_LOCK_REASON, opts);
+      }
+      if (rt.status === "running" || rt.activeTurnId) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "Cannot delete a session while a turn is running",
+          opts,
+        );
+      }
+    }
+  }
+
+  async deleteSession(nativeId: string): Promise<void> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    if (!isCanonicalCodexDeleteId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_REASON);
+    }
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+
+    this.assertCanDeleteThreadState(nativeId, false);
+
+    const codexHome = this.getCodexHome();
+    const existingRuntime = this.runtimes.get(nativeId);
+    const ownedIdlePid =
+      existingRuntime?.mode === "managed"
+        ? existingRuntime.client.pid
+        : undefined;
+    if (this.platform === "darwin") {
+      const probe = await this.probeExternalWriterForDeleteFn(
+        codexHome,
+        nativeId,
+        ownedIdlePid !== undefined ? { ignorePid: ownedIdlePid } : undefined,
+      ).catch((): CodexWriterProbeResult => ({ status: "unknown" }));
+      if (probe.status === "locked") {
+        throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+      }
+      if (probe.status === "unknown") {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to verify whether Codex is open in another terminal",
+        );
+      }
+    }
+
+    let runtimeReleased = false;
+    this.assertCanDeleteThreadState(nativeId, false);
+    const currentRuntime = this.runtimes.get(nativeId);
+    if (currentRuntime) {
+      if (currentRuntime.mode === "attached") {
+        throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+      }
+      if (
+        currentRuntime.status === "running" ||
+        currentRuntime.activeTurnId ||
+        this.getPendingInteractions(nativeId).length > 0
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "Cannot delete a session while a turn or pending request is active",
+        );
+      }
+      runtimeReleased = true;
+      this.clearIdleTimer(currentRuntime);
+      this.runtimes.delete(nativeId);
+      this.runtimeConfigSnapshots.delete(nativeId);
+      this.silentClosingClients.add(currentRuntime.client);
+      const exited = await currentRuntime.client
+        .closeAndWait(CODEX_DELETE_CLOSE_TIMEOUT_MS)
+        .catch(() => false);
+      if (!exited) {
+        this.retainClosingGuard(nativeId, currentRuntime.client);
+        throw new AgentControlError(
+          "session_busy",
+          "Managed Codex runtime did not exit in time for deletion",
+          { runtimeReleased: true },
+        );
+      }
+    }
+
+    // Re-verify state and external writer after releasing any idle managed child.
+    this.assertCanDeleteThreadState(nativeId, runtimeReleased);
+    if (this.platform === "darwin") {
+      const probe = await this.probeExternalWriterForDeleteFn(
+        codexHome,
+        nativeId,
+      ).catch((): CodexWriterProbeResult => ({ status: "unknown" }));
+      if (probe.status === "locked") {
+        throw new AgentControlError(
+          "session_busy",
+          BUSY_LOCK_REASON,
+          runtimeReleased ? { runtimeReleased: true } : undefined,
+        );
+      }
+      if (probe.status === "unknown") {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to verify whether Codex is open in another terminal",
+          runtimeReleased ? { runtimeReleased: true } : undefined,
+        );
+      }
+    }
+
+    const opts = runtimeReleased ? { runtimeReleased: true } : undefined;
+    const client = this.createDeleteClient(codexHome);
+    let deleteSucceeded = false;
+    let deleteDispatched = false;
+    let helperClosed = false;
+
+    try {
+      try {
+        await client.connect();
+      } catch (error) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          error instanceof Error
+            ? error.message
+            : "Failed to start codex app-server",
+          opts,
+        );
+      }
+
+      if (this.disposed) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Codex driver has been disposed",
+          opts,
+        );
+      }
+
+      // Fail closed unless `thread/queue/list` positively confirms no queued replies.
+      let queueRes: unknown;
+      try {
+        queueRes = await client.request("thread/queue/list", {
+          threadId: nativeId,
+          limit: 1,
+        });
+      } catch (error) {
+        if (isUnsupportedMethodError(error)) {
+          throw new AgentControlError(
+            "unsupported",
+            "This Codex CLI version does not support thread/queue/list required for safe deletion. Update Codex CLI to delete sessions.",
+            opts,
+          );
+        }
+        if (isCodexThreadNotFoundError(error, nativeId)) {
+          throw new AgentControlError(
+            "session_not_found",
+            "Session not found",
+            opts,
+          );
+        }
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to verify Codex message queue is empty before deletion",
+          opts,
+        );
+      }
+
+      const queueRec = asRecord(queueRes);
+      if (
+        !queueRec ||
+        !Array.isArray(queueRec.data) ||
+        queueRec.data.length > 0 ||
+        Boolean(queueRec.nextCursor)
+      ) {
+        throw new AgentControlError(
+          "session_busy",
+          "Codex has queued messages for this session. Wait for them to finish before deleting.",
+          opts,
+        );
+      }
+
+      deleteDispatched = true;
+      await client.request("thread/delete", { threadId: nativeId });
+      deleteSucceeded = true;
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      if (isUnsupportedMethodError(error)) {
+        throw new AgentControlError(
+          "unsupported",
+          "This Codex CLI version does not support native session deletion (thread/delete). Update Codex CLI to delete sessions.",
+          opts,
+        );
+      }
+      if (isCodexThreadNotFoundError(error, nativeId)) {
+        throw new AgentControlError(
+          "session_not_found",
+          "Session not found",
+          opts,
+        );
+      }
+      if (isCodexDeleteConflictError(error)) {
+        if (isActiveWriterError(error)) {
+          this.lockStates.set(nativeId, {
+            state: "busy",
+            reason: BUSY_LOCK_REASON,
+          });
+        }
+        throw new AgentControlError(
+          "session_busy",
+          error instanceof Error ? error.message : BUSY_LOCK_REASON,
+          opts,
+        );
+      }
+      if (deleteDispatched && isCodexUncertainTransportError(error)) {
+        this.ephemeralClients.delete(client);
+        helperClosed = true;
+        const exited = await client
+          .closeAndWait(CODEX_DELETE_CLOSE_TIMEOUT_MS)
+          .catch(() => false);
+        if (!exited) {
+          this.retainClosingGuard(nativeId, client);
+          throw new AgentControlError(
+            "endpoint_outcome_unknown",
+            "Codex delete timed out and the helper process is still exiting. Refresh to verify whether the session was deleted.",
+            opts,
+          );
+        }
+        const confirmedAbsent = await this.verifyThreadAbsentForDelete(
+          codexHome,
+          nativeId,
+        );
+        if (confirmedAbsent) {
+          await this.finalizeDeletedThread(nativeId);
+          return;
+        }
+        throw new AgentControlError(
+          "endpoint_outcome_unknown",
+          "Codex delete timed out before confirmation. Refresh to check whether the session was deleted.",
+          opts,
+        );
+      }
+      const translated = this.translateRpcError(error);
+      throw new AgentControlError(translated.code, translated.message, opts);
+    } finally {
+      if (!helperClosed) {
+        this.ephemeralClients.delete(client);
+        const exited = await client
+          .closeAndWait(CODEX_DELETE_CLOSE_TIMEOUT_MS)
+          .catch(() => false);
+        if (!exited) {
+          this.retainClosingGuard(nativeId, client);
+          if (deleteSucceeded) {
+            logger.warn(
+              `Codex delete helper for ${nativeId} did not exit promptly after thread/delete succeeded`,
+            );
+          }
+        }
+      }
+    }
+
+    await this.finalizeDeletedThread(nativeId);
+  }
+
   /**
    * Stops file watchers only. Intentionally does NOT close active managed or
    * attached app-server runtimes so in-flight turns and pending approvals stay
@@ -5028,6 +5607,11 @@ export class CodexDriver implements AgentDriver {
     this.disposed = true;
     this.stopWatching();
 
+    for (const guards of this.closingSessionGuards.values()) {
+      for (const client of guards) {
+        client.close();
+      }
+    }
     for (const runtime of Array.from(this.runtimes.values())) {
       this.clearIdleTimer(runtime);
       if (runtime.mode === "managed") {
@@ -5585,6 +6169,7 @@ export class CodexDriver implements AgentDriver {
     try {
       await client.connect();
     } catch (error) {
+      this.retainClosingGuard(nativeId, client);
       client.close();
       throw new AgentControlError(
         "runtime_unavailable",
@@ -5595,6 +6180,7 @@ export class CodexDriver implements AgentDriver {
     }
 
     if (this.disposed) {
+      this.retainClosingGuard(nativeId, client);
       client.close();
       throw new AgentControlError(
         "runtime_unavailable",
@@ -5606,6 +6192,7 @@ export class CodexDriver implements AgentDriver {
     try {
       resumeRes = await this.resumeThread(client, nativeId, resumeOverrides);
     } catch (error) {
+      this.retainClosingGuard(nativeId, client);
       client.close();
       if (isActiveWriterError(error)) {
         this.lockStates.set(nativeId, {
@@ -5619,6 +6206,7 @@ export class CodexDriver implements AgentDriver {
     }
 
     if (this.disposed) {
+      this.retainClosingGuard(nativeId, client);
       client.close();
       throw new AgentControlError(
         "runtime_unavailable",
@@ -6188,6 +6776,9 @@ export class CodexDriver implements AgentDriver {
         }
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        if (runtime.mode === "managed") {
+          this.retainClosingGuard(nativeId, client);
+        }
         affectedThreads.add(nativeId);
       }
     }
@@ -6198,8 +6789,15 @@ export class CodexDriver implements AgentDriver {
       if (entry.client === client) {
         this.pendingInteractions.delete(reqId);
         this.emitInteractionResolved(entry.nativeId, reqId, "expired");
+        if (client.mode === "managed") {
+          this.retainClosingGuard(entry.nativeId, client);
+        }
         affectedThreads.add(entry.nativeId);
       }
+    }
+
+    if (this.silentClosingClients.has(client)) {
+      return;
     }
 
     for (const nativeId of affectedThreads) {
@@ -6234,6 +6832,7 @@ export class CodexDriver implements AgentDriver {
       this.clearIdleTimer(runtime);
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
+      this.retainClosingGuard(nativeId, runtime.client);
       runtime.client.close();
       await this.handlePostRuntimeClose(nativeId, failureReason);
       return;
@@ -6337,6 +6936,7 @@ export class CodexDriver implements AgentDriver {
       );
       this.runtimes.delete(runtime.nativeId);
       this.runtimeConfigSnapshots.delete(runtime.nativeId);
+      this.retainClosingGuard(runtime.nativeId, runtime.client);
       runtime.client.close();
       void this.handlePostRuntimeClose(runtime.nativeId);
     };
@@ -6509,11 +7109,18 @@ export class CodexDriver implements AgentDriver {
     filePath: string,
     dayRevisions?: DayRevisions,
   ): Promise<IndexedFile | undefined> {
+    const startDeleteEpoch = this.deleteEpoch;
     let indexed = await this.readFileMetadata(filePath);
     if (!indexed) {
       return;
     }
     const { nativeId } = indexed;
+    if ((this.lastDeletedEpoch.get(nativeId) ?? 0) > startDeleteEpoch) {
+      if (this.metaCache.get(filePath) === indexed) {
+        this.metaCache.delete(filePath);
+      }
+      return;
+    }
     // Native selection wins even when its replacement is not yet readable.
     const selected = selectedRolloutName(this.getCodexHome(), nativeId);
     if (selected) {
@@ -6538,6 +7145,13 @@ export class CodexDriver implements AgentDriver {
           dayRevisions?.get(nativeId),
         );
       }
+      if ((this.lastDeletedEpoch.get(nativeId) ?? 0) > startDeleteEpoch) {
+        // Do not update `revisedThreads` or evict `indexed.filePath` here:
+        // `latestRevisionInDay` may have returned a replacement entry created
+        // after deletion, whereas stale disk reads started before deletion are
+        // discarded inside `readFileMetadata`.
+        return;
+      }
       if (rolloutRevision(indexed.filePath)) {
         this.revisedThreads.add(nativeId);
       } else if (current && rolloutRevision(current)) {
@@ -6551,6 +7165,7 @@ export class CodexDriver implements AgentDriver {
   private async readFileMetadata(
     filePath: string,
   ): Promise<IndexedFile | undefined> {
+    const startDeleteEpoch = this.deleteEpoch;
     let stat;
     try {
       stat = await fsPromises.lstat(filePath);
@@ -6603,12 +7218,18 @@ export class CodexDriver implements AgentDriver {
 
     try {
       const meta = await scanRolloutMetadata(filePath, stat, nowMs);
+      if ((this.lastDeletedEpoch.get(meta.nativeId) ?? 0) > startDeleteEpoch) {
+        return undefined;
+      }
       if (meta.hasTurnContext) {
         if (this.forkSidecars.has(meta.nativeId)) {
           void this.removeForkSidecar(meta.nativeId);
         }
       } else {
         await this.loadForkSidecar(meta.nativeId);
+      }
+      if ((this.lastDeletedEpoch.get(meta.nativeId) ?? 0) > startDeleteEpoch) {
+        return undefined;
       }
       const status = inferSessionStatus(
         meta.lastTurnSignal,
@@ -6768,9 +7389,14 @@ export class CodexDriver implements AgentDriver {
       emitInitial: Boolean(options?.emitInitial),
     };
 
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const task = (async (): Promise<ActiveTailState | undefined> => {
       const filePath = await this.resolveFilePath(nativeId);
-      if (!filePath) {
+      if (
+        !filePath ||
+        this.disposed ||
+        (this.deleteGeneration.get(nativeId) ?? 0) !== gen
+      ) {
         return undefined;
       }
       const already = this.activeTails.get(nativeId);
@@ -6801,7 +7427,7 @@ export class CodexDriver implements AgentDriver {
         state,
         holder.emitInitial || this.viewedNativeIds.has(nativeId),
       );
-      return state;
+      return this.activeTails.get(nativeId) === state ? state : undefined;
     })().finally(() => {
       if (this.pendingActiveTails.get(nativeId) === holder) {
         this.pendingActiveTails.delete(nativeId);
@@ -6876,6 +7502,7 @@ export class CodexDriver implements AgentDriver {
           shouldEmit = true;
           state.pendingEmit = false;
         }
+        const pollStartGen = this.deleteGeneration.get(state.nativeId) ?? 0;
         const filePath = this.idToPath.get(state.nativeId) ?? state.filePath;
         const switched = state.filePath !== filePath;
         if (switched) {
@@ -7005,6 +7632,12 @@ export class CodexDriver implements AgentDriver {
           }
         } else {
           await this.loadForkSidecar(nextSession.nativeId);
+        }
+        if (
+          this.activeTails.get(state.nativeId) !== state ||
+          (this.deleteGeneration.get(state.nativeId) ?? 0) !== pollStartGen
+        ) {
+          return;
         }
         if (state.lastSize > 0) {
           this.metaCache.set(state.filePath, {
@@ -7293,6 +7926,7 @@ export class CodexDriver implements AgentDriver {
       return;
     }
 
+    const preDeleteEpoch = this.deleteEpoch;
     const indexed = await this.indexFileMetadata(filePath, dayRevisions);
     if (!indexed) {
       const owner = this.metaCache.get(filePath)?.nativeId;
@@ -7303,6 +7937,18 @@ export class CodexDriver implements AgentDriver {
       }
       return;
     }
+    if ((this.lastDeletedEpoch.get(indexed.nativeId) ?? 0) > preDeleteEpoch) {
+      // Only evict if the cache still holds this exact stale object; never
+      // clobber a newer entry from a recreated session at the same path.
+      if (this.metaCache.get(filePath) === indexed) {
+        this.metaCache.delete(filePath);
+        if (this.idToPath.get(indexed.nativeId) === filePath) {
+          this.idToPath.delete(indexed.nativeId);
+        }
+      }
+      return;
+    }
+    const gen = this.deleteGeneration.get(indexed.nativeId) ?? 0;
 
     const active = this.activeTails.get(indexed.nativeId);
     if (active) {
@@ -7318,6 +7964,9 @@ export class CodexDriver implements AgentDriver {
       return;
     }
 
+    if ((this.deleteGeneration.get(indexed.nativeId) ?? 0) !== gen) {
+      return;
+    }
     const decorated = this.decorateSession(indexed.session);
     this.onSessionCb?.({
       type: "session_upsert",

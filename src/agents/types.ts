@@ -19,6 +19,7 @@ export interface AgentCapabilities {
   renameSession: boolean;
   configureSession: boolean;
   createSession: boolean;
+  deleteSession?: boolean;
 }
 
 export interface SessionConfigOption {
@@ -264,7 +265,8 @@ export type AgentControlErrorCode =
   | "turn_in_progress"
   | "interaction_not_found"
   | "turn_not_running"
-  | "runtime_unavailable";
+  | "runtime_unavailable"
+  | "endpoint_outcome_unknown";
 
 export interface AgentControlErrorOptions {
   /**
@@ -275,12 +277,19 @@ export interface AgentControlErrorOptions {
   uncertainDispatch?: boolean;
   /** Known session ID (`${agentId}:${nativeId}`) when an uncertain error occurred post-init. */
   sessionId?: string;
+  /**
+   * True when a destructive operation (e.g. `deleteSession`) already began
+   * tearing down an idle managed runtime before failing, so SessionHub should
+   * run a best-effort recovery `getSession` upsert rather than skipping it.
+   */
+  runtimeReleased?: boolean;
 }
 
 export class AgentControlError extends Error {
   readonly code: AgentControlErrorCode;
   readonly uncertainDispatch?: boolean;
   readonly sessionId?: string;
+  readonly runtimeReleased?: boolean;
 
   constructor(
     code: AgentControlErrorCode,
@@ -292,6 +301,7 @@ export class AgentControlError extends Error {
     this.code = code;
     this.uncertainDispatch = options?.uncertainDispatch;
     this.sessionId = options?.sessionId;
+    this.runtimeReleased = options?.runtimeReleased;
   }
 }
 
@@ -441,6 +451,8 @@ export interface SessionDelta {
   sessionId: string;
   /** Optional human-readable reason when a fileless session is removed after a terminal failure. */
   reason?: string;
+  /** True when the session was explicitly deleted by the user (disables startup-failure recovery in other tabs). */
+  deleted?: true;
 }
 
 export type SessionStreamEvent =
@@ -581,6 +593,7 @@ export interface EndpointPublicView {
 export interface EndpointStatusEvent {
   privateTunnel?: boolean;
   endpointId: string;
+  hasApiKey?: boolean;
   status: EndpointStatus;
   latencyMs?: number;
   lastError?: string;
@@ -615,6 +628,11 @@ export interface EndpointSessionsSyncEvent {
    * Stripped before serializing browser SSE frames.
    */
   bufferedRemovedErrors?: Array<{ sessionId: string; reason: string }>;
+  /**
+   * Explicitly deleted federated session IDs folded from `syncBuffer` during a
+   * live reconnect snapshot sync so browser tabs clear selected/created rows.
+   */
+  bufferedDeletedIds?: string[];
 }
 
 export interface EndpointRemovedEvent {

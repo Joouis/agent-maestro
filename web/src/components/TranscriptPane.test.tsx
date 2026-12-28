@@ -2733,11 +2733,13 @@ it("keeps mobile approval details in the conversation, and actions and stop in t
       },
     ],
   });
-  const { container, rerender } = render(pane([]));
+  const { container, rerender } = render(
+    pane([], { onRenameSession: vi.fn() }),
+  );
   fireEvent.change(screen.getByLabelText("Message input"), {
     target: { value: "keep this" },
   });
-  rerender(pane([], { session }));
+  rerender(pane([], { session, onRenameSession: vi.fn() }));
   const transcript = container.querySelector(".podium-transcript")!;
   expect(transcript.contains(screen.getByText("pnpm lint"))).toBe(true);
   const allow = screen.getByRole("button", { name: "Allow once" });
@@ -2837,7 +2839,7 @@ it("keeps the answer in place when a phone user expands session actions", () => 
       },
     ],
   });
-  renderPane([], { session });
+  renderPane([], { session, onRenameSession: vi.fn() });
   const actions = screen.getByRole("button", { name: "Session actions" });
   expect(actions.getAttribute("aria-expanded")).toBe("false");
   fireEvent.change(screen.getByLabelText("Which view?"), {
@@ -3851,32 +3853,31 @@ describe("TranscriptPane", () => {
     expect(onRestore).toHaveBeenCalledTimes(1);
   });
 
-  it("renders header Fork button when capabilities.forkSession is true, shows Antigravity forkedFrom empty banner, and displays inline error on rejection", async () => {
-    const onFork = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("Workspace not trusted"))
-      .mockResolvedValueOnce(undefined);
+  it("exposes Fork inside the header Session actions menu when capabilities.forkSession is true, shows Antigravity forkedFrom empty banner, and displays controlled fallback forkError", () => {
+    const onFork = vi.fn();
+    const onDismissForkError = vi.fn();
+    const forkSession = makeSession({
+      id: "antigravity:fork-1",
+      agentId: "antigravity",
+      nativeId: "fork-1",
+      forkedFrom: "antigravity:src-1",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: true,
+        renameSession: false,
+        configureSession: true,
+        createSession: true,
+      },
+    });
 
     const { rerender } = render(
       <TranscriptPane
-        session={makeSession({
-          id: "antigravity:fork-1",
-          agentId: "antigravity",
-          nativeId: "fork-1",
-          forkedFrom: "antigravity:src-1",
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: true,
-            renameSession: false,
-            configureSession: true,
-            createSession: true,
-          },
-        })}
+        session={forkSession}
         events={[]}
         pendingInteractions={[]}
         loading={false}
@@ -3885,6 +3886,8 @@ describe("TranscriptPane", () => {
         podiumSettings={null}
         onBackMobile={vi.fn()}
         onForkSession={onFork}
+        forkError={{ message: "Workspace not trusted" }}
+        onDismissForkError={onDismissForkError}
         onRefreshSession={vi.fn()}
         onSendMessage={vi.fn()}
         onInterruptTurn={vi.fn()}
@@ -3894,27 +3897,27 @@ describe("TranscriptPane", () => {
       />,
     );
 
-    const forkBtn = screen.getByTestId("fork-session-button");
-    expect(forkBtn).toBeTruthy();
-    expect(forkBtn.getAttribute("aria-label")).toBe("Fork session");
-    // Button must NOT sit inside a `hidden sm:flex` container (must stay visible on mobile).
-    expect(forkBtn.closest(".hidden")).toBeNull();
+    // Fork is no longer a standalone header button; it lives inside Session actions.
+    expect(screen.queryByTestId("fork-session-button")).toBeNull();
+    const actionsBtn = screen.getByTestId("session-actions-button");
+    expect(actionsBtn.closest(".hidden")).toBeNull();
 
     // Pre-first-turn forked empty state banner
     expect(screen.getByTestId("forked-empty-banner").textContent).toContain(
       "prior context is preserved in memory",
     );
 
-    // Clicking Fork when rejected displays inline error banner
-    fireEvent.click(forkBtn);
-    await waitFor(() => {
-      expect(screen.getByTestId("fork-error-banner").textContent).toContain(
-        "Workspace not trusted",
-      );
-    });
-    expect(onFork).toHaveBeenCalledWith("antigravity:fork-1");
+    // Fallback fork error banner renders when supplied by App.
+    expect(screen.getByTestId("fork-error-banner").textContent).toContain(
+      "Workspace not trusted",
+    );
 
-    // Disabled when capabilities.forkSession is false
+    // Opening Session actions menu exposes Fork and invokes onForkSession(session).
+    fireEvent.click(actionsBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
+    expect(onFork).toHaveBeenCalledWith(forkSession);
+
+    // Hidden when no menu actions remain (capabilities.forkSession is false, no rename/pin/delete).
     rerender(
       <TranscriptPane
         session={makeSession({
@@ -3947,48 +3950,42 @@ describe("TranscriptPane", () => {
         onOpenRemoteApprovalModal={vi.fn()}
       />,
     );
-    expect(screen.queryByTestId("fork-session-button")).toBeNull();
+    expect(screen.queryByTestId("session-actions-button")).toBeNull();
   });
 
-  it("scopes Fork errors to the active session epoch and offers Open fork action when ApiError carries a sessionId", async () => {
-    let rejectPending!: (err: unknown) => void;
-    const onFork = vi.fn(
-      () =>
-        new Promise<void>((_res, rej) => {
-          rejectPending = rej;
-        }),
-    );
+  it("renders Open fork action when forkError carries an uncertain sessionId", () => {
     const onSelect = vi.fn();
-
-    const makeForkable = (id: string) =>
-      makeSession({
-        id,
-        nativeId: id,
-        capabilities: {
-          discoverSessions: true,
-          liveTail: true,
-          sendMessage: true,
-          steerTurn: false,
-          approveInteraction: true,
-          interruptTurn: true,
-          forkSession: true,
-          renameSession: false,
-          configureSession: true,
-          createSession: true,
-        },
-      });
-
-    const { rerender } = render(
+    render(
       <TranscriptPane
-        session={makeForkable("codex:sess-A")}
+        session={makeSession({
+          id: "codex:sess-B",
+          nativeId: "sess-B",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: false,
+            configureSession: true,
+            createSession: true,
+          },
+        })}
         events={[]}
         pendingInteractions={[]}
         loading={false}
         connectionState="connected"
         globalConnectionState="connected"
         podiumSettings={null}
+        forkError={{
+          message: "Fork did not settle cleanly",
+          sessionId: "codex:child-99",
+        }}
+        onDismissForkError={vi.fn()}
         onBackMobile={vi.fn()}
-        onForkSession={onFork}
+        onForkSession={vi.fn()}
         onSelectSession={onSelect}
         onRefreshSession={vi.fn()}
         onSendMessage={vi.fn()}
@@ -3999,51 +3996,11 @@ describe("TranscriptPane", () => {
       />,
     );
 
-    // Click Fork on session A, then switch to session B before rejection arrives.
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-    rerender(
-      <TranscriptPane
-        session={makeForkable("codex:sess-B")}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onForkSession={onFork}
-        onSelectSession={onSelect}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
-
-    rejectPending(new Error("Stale error from session A"));
-    await Promise.resolve();
-    expect(screen.queryByTestId("fork-error-banner")).toBeNull();
-
-    // Now fail on session B with ApiError carrying an uncertain child sessionId.
-    onFork.mockRejectedValueOnce(
-      new ApiError(
-        503,
-        "Fork did not settle cleanly",
-        "runtime_unavailable",
-        "codex:child-99",
-      ),
-    );
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("open-uncertain-fork-button")).toBeTruthy();
-    });
     fireEvent.click(screen.getByTestId("open-uncertain-fork-button"));
     expect(onSelect).toHaveBeenCalledWith("codex:child-99");
   });
 
-  it("disables Fork triggers globally via forkDisabled without showing a spinner on an unrelated session", () => {
+  it("disables Fork inside Session actions via forkDisabled without showing a busy header button", () => {
     render(
       <TranscriptPane
         session={makeSession({
@@ -4081,15 +4038,18 @@ describe("TranscriptPane", () => {
       />,
     );
 
+    fireEvent.click(screen.getByTestId("session-actions-button"));
     expect(
-      (screen.getByTestId("fork-session-button") as HTMLButtonElement).disabled,
-    ).toBe(true);
+      screen
+        .getByRole("menuitem", { name: /Fork/ })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
     expect(screen.queryByTestId("busy-fork-button")).toBeNull();
   });
 
-  it("retains the latest edit when copying an unsent draft to a fork", async () => {
+  it("retains the latest edit when copying an unsent draft to a fork", () => {
     const replyDrafts = new ReplyDrafts();
-    const onFork1 = vi.fn().mockResolvedValue(undefined);
+    const onFork1 = vi.fn();
     const makeForkable = (id: string) =>
       makeSession({
         id,
@@ -4108,6 +4068,8 @@ describe("TranscriptPane", () => {
         },
       });
 
+    const s1 = makeForkable("codex:s1");
+    const s2 = makeForkable("codex:s2");
     const baseProps = {
       events: [],
       pendingInteractions: [],
@@ -4126,30 +4088,23 @@ describe("TranscriptPane", () => {
       onOpenRemoteApprovalModal: vi.fn(),
     };
 
-    const { rerender } = render(
-      <TranscriptPane {...baseProps} session={makeForkable("codex:s1")} />,
-    );
+    const { rerender } = render(<TranscriptPane {...baseProps} session={s1} />);
 
     const textarea1 = screen.getByLabelText(
       "Message input",
     ) as HTMLTextAreaElement;
     fireEvent.change(textarea1, { target: { value: "Initial draft" } });
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-    await waitFor(() => {
-      expect(onFork1).toHaveBeenCalledWith("codex:s1");
-    });
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
+    expect(onFork1).toHaveBeenCalledWith(s1);
     // The fork receives the most recent unsent text at completion.
     fireEvent.change(textarea1, {
       target: { value: "Initial draft + in-flight edit" },
     });
     replyDrafts.copy("codex:s1", "codex:s2");
-    const onFork2 = vi.fn().mockResolvedValue(undefined);
+    const onFork2 = vi.fn();
     rerender(
-      <TranscriptPane
-        {...baseProps}
-        session={makeForkable("codex:s2")}
-        onForkSession={onFork2}
-      />,
+      <TranscriptPane {...baseProps} session={s2} onForkSession={onFork2} />,
     );
 
     const textarea2 = screen.getByLabelText(
@@ -4157,13 +4112,539 @@ describe("TranscriptPane", () => {
     ) as HTMLTextAreaElement;
     expect(textarea2.value).toBe("Initial draft + in-flight edit");
 
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-    await waitFor(() => {
-      expect(onFork2).toHaveBeenCalledWith("codex:s2");
-      expect(replyDrafts.read("codex:s1").text).toEqual(
-        "Initial draft + in-flight edit",
-      );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
+    expect(onFork2).toHaveBeenCalledWith(s2);
+    expect(replyDrafts.read("codex:s1").text).toEqual(
+      "Initial draft + in-flight edit",
+    );
+  });
+
+  it("enforces three-state Delete precedence and launches TurnNavigator from compact mobile sheet", () => {
+    // 1. deleteSession: undefined -> omitted from menu.
+    const onDelete = vi.fn();
+    const { rerender } = render(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: false,
+            deleteSession: undefined,
+            configureSession: true,
+            createSession: true,
+          },
+        })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onForkSession={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    expect(screen.queryByRole("menuitem", { name: /Delete/ })).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 1b. Clicking Pin in the popover restores focus to the trigger button.
+    const onTogglePinReady = vi.fn();
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: false,
+            renameSession: false,
+            deleteSession: false,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: "node-1",
+          ownerName: "Local",
+          ready: true,
+          primaryReady: true,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onTogglePin={onTogglePinReady}
+        canPin
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    const triggerBtn = screen.getByTestId("session-actions-button");
+    fireEvent.click(triggerBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Pin$/ }));
+    expect(onTogglePinReady).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(triggerBtn);
+
+    // 2. deleteSession: false + attached + running -> attached reason wins over running.
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          controlMode: "attached",
+          status: "running",
+          lockReason: "Open in another Codex terminal",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: false,
+            steerTurn: false,
+            approveInteraction: false,
+            interruptTurn: false,
+            forkSession: false,
+            renameSession: false,
+            deleteSession: false,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const busyDelete = screen.getByRole("menuitem", {
+      name: /Delete/,
+    }) as HTMLButtonElement;
+    expect(busyDelete.getAttribute("aria-disabled")).toBe("true");
+    expect(busyDelete.textContent).toContain("Open in another Codex terminal");
+    fireEvent.click(busyDelete);
+    expect(onDelete).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3. Host offline -> single unified status strip, all session actions disabled without repeated subtext.
+    const onRenameOffline = vi.fn();
+    const onTogglePinOffline = vi.fn();
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: true,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: undefined,
+          ownerName: "Local",
+          ready: false,
+          primaryReady: false,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="offline"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={onRenameOffline}
+        onTogglePin={onTogglePinOffline}
+        canPin
+        onForkSession={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    // Title-click rename is disabled while host is offline.
+    expect(screen.queryByRole("button", { name: /Rename session/ })).toBeNull();
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const offlineStrip = screen.getByTestId("session-actions-host-status");
+    expect(offlineStrip.textContent).toContain("Host offline");
+    for (const pattern of [/^Rename$/, /^Pin$/, /^Fork$/, /^Delete$/]) {
+      const item = screen.getByRole("menuitem", { name: pattern });
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+      expect(item.textContent).not.toContain("Host offline");
+    }
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Rename$/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Pin$/ }));
+    expect(onRenameOffline).not.toHaveBeenCalled();
+    expect(onTogglePinOffline).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3b. Reconnecting -> single "Reconnecting…" strip, no duplicate per-row subtext.
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: true,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: undefined,
+          ownerName: "Local",
+          ready: false,
+          primaryReady: false,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="reconnecting"
+        globalConnectionState="reconnecting"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={onRenameOffline}
+        onTogglePin={onTogglePinOffline}
+        canPin
+        onForkSession={vi.fn()}
+        forkDisabled
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const reconnectingStrip = screen.getByTestId("session-actions-host-status");
+    expect(reconnectingStrip.textContent).toContain("Reconnecting…");
+    expect(
+      screen.getByRole("menuitem", { name: /^Fork$/ }).textContent,
+    ).not.toContain("Reconnecting…");
+    expect(
+      screen.getByRole("menuitem", { name: /^Delete$/ }).textContent,
+    ).not.toContain("Reconnecting…");
+    // Keyboard arrow navigation still traverses aria-disabled items.
+    const menuEl = screen.getByRole("menu", { name: "Session actions" });
+    expect(document.activeElement).toBe(
+      screen.getByRole("menuitem", { name: /^Rename$/ }),
+    );
+    fireEvent.keyDown(menuEl, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(
+      screen.getByRole("menuitem", { name: /^Pin$/ }),
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3c. Remote machine offline -> single strip names the remote machine, all actions disabled.
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          id: "ep:peer1:codex:s1",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: true,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "peer1",
+          isRemote: true,
+          ownerNodeId: "node-peer-1",
+          ownerName: "Mac Studio",
+          ready: false,
+          primaryReady: true,
+          peerStatus: "unreachable",
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={onRenameOffline}
+        onTogglePin={onTogglePinOffline}
+        canPin={false}
+        onForkSession={vi.fn()}
+        forkDisabled
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    expect(
+      screen.getByTestId("session-actions-host-status").textContent,
+    ).toContain("Mac Studio offline");
+    expect(
+      screen
+        .getByRole("menuitem", { name: /^Delete$/ })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
+    expect(
+      screen
+        .getByRole("menuitem", { name: /^Fork$/ })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
+    expect(
+      screen
+        .getByRole("menuitem", { name: /^Pin$/ })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3d. Connected while primary identity verification is still pending -> "Checking connection…".
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: false,
+            renameSession: false,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: "node-1",
+          ownerName: "Local",
+          ready: false,
+          primaryReady: false,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    expect(
+      screen.getByTestId("session-actions-host-status").textContent,
+    ).toContain("Checking connection…");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 4. Compact mobile sheet exposes Turns above the divider and opens TurnNavigator.
+    const media = window.matchMedia("(width < 64rem)");
+    vi.spyOn(media, "matches", "get").mockReturnValue(true);
+    vi.spyOn(window, "matchMedia").mockReturnValue(media);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
     });
+    const pendingSession = makeSession({
+      status: "waiting_approval",
+      pendingInteractions: [
+        {
+          requestId: "req-1",
+          sessionId: "codex:s1",
+          ts: "2026-12-15T12:00:00Z",
+          kind: "command_approval",
+          title: "Run tests",
+          actions: ["accept", "decline"],
+        },
+      ],
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: false,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+        renameSession: false,
+        deleteSession: false,
+        configureSession: false,
+        createSession: false,
+      },
+    });
+    cleanup();
+    render(
+      <TranscriptPane
+        session={pendingSession}
+        events={[
+          {
+            seq: 1,
+            ts: "2026-12-15T12:00:00Z",
+            id: "u1",
+            type: "user_message",
+            text: "First prompt",
+          },
+        ]}
+        pendingInteractions={pendingSession.pendingInteractions!}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const sheetDialog = screen.getByRole("dialog", { name: "Session actions" });
+    expect(sheetDialog.textContent).toContain(pendingSession.title);
+    const turnsBtn = screen.getByRole("button", { name: "Turns" });
+    fireEvent.click(turnsBtn);
+    expect(
+      screen.getByRole("dialog", { name: "Turn navigation" }),
+    ).toBeTruthy();
+
+    // 5. Coarse-pointer / narrow header disables direct title-tap rename (menu Rename remains available).
+    cleanup();
+    render(
+      <TranscriptPane
+        session={makeSession({
+          title: "Touch Session",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: false,
+            renameSession: true,
+            deleteSession: false,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: "node-1",
+          ownerName: "Local",
+          ready: true,
+          primaryReady: true,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Rename session/ })).toBeNull();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Touch Session" }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const renameBtn = screen.getByRole("button", { name: "Rename" });
+    expect(renameBtn).toBeTruthy();
+
+    // Choosing Rename from the menu on a narrow/coarse header and cancelling
+    // must restore focus to the overflow actions trigger instead of document.body.
+    fireEvent.click(renameBtn);
+    const renameInput = screen.getByLabelText("Session title");
+    expect(document.activeElement).toBe(renameInput);
+    fireEvent.keyDown(renameInput, { key: "Escape" });
+    expect(document.activeElement).toBe(
+      screen.getByTestId("session-actions-button"),
+    );
   });
 
   it("clips approval card dock horizontally and wraps long titles/commands without page overflow", () => {

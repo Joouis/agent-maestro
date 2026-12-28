@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   ApiError,
+  deleteSession,
+  forkSession,
   generateClientRequestId,
   isAuthOrOriginError,
   updateWorkspaceAccess,
@@ -90,6 +92,61 @@ describe("api error and idempotency helpers", () => {
       expect(token.length).toBe(32);
     } finally {
       vi.stubGlobal("crypto", origCrypto);
+    }
+  });
+
+  it("sends DELETE with ownerNodeId for deleteSession and reports session list on bounded timeout", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({ deleted: true, sessionId: "codex:abc" }),
+      );
+      const res = await deleteSession("codex:abc", "node-1");
+      expect(res).toEqual({ deleted: true, sessionId: "codex:abc" });
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "/api/v1/sessions/codex%3Aabc?ownerNodeId=node-1",
+        expect.objectContaining({
+          method: "DELETE",
+          credentials: "same-origin",
+        }),
+      );
+
+      // Timeout error on deleteSession and forkSession must point user to "session list".
+      vi.useFakeTimers();
+      try {
+        fetchSpy.mockImplementationOnce(
+          (_url, init) =>
+            new Promise<Response>((_, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                reject(new DOMException("Aborted", "AbortError"));
+              });
+            }),
+        );
+        const deletePromise = deleteSession("codex:abc", "node-1");
+        deletePromise.catch(() => {});
+        await vi.advanceTimersByTimeAsync(90_000);
+        await expect(deletePromise).rejects.toThrow(/check the session list/i);
+
+        fetchSpy.mockImplementationOnce(
+          (_url, init) =>
+            new Promise<Response>((_, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                reject(new DOMException("Aborted", "AbortError"));
+              });
+            }),
+        );
+        const forkPromise = forkSession("codex:abc", {
+          clientRequestId: "req-12345678",
+          title: "Copy",
+        });
+        forkPromise.catch(() => {});
+        await vi.advanceTimersByTimeAsync(90_000);
+        await expect(forkPromise).rejects.toThrow(/check the session list/i);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

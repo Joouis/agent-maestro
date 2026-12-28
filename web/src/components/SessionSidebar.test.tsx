@@ -370,6 +370,8 @@ describe("SessionSidebar", () => {
       canPin: () => true,
       toggle: vi.fn(),
       unpin: vi.fn(),
+      clearPrunedSessionId: vi.fn(),
+      pruneDeletedPins: vi.fn(),
     };
     const { container } = renderSidebar({
       sessions,
@@ -523,6 +525,8 @@ describe("SessionSidebar", () => {
       canPin: () => true,
       toggle: vi.fn(),
       unpin: vi.fn(),
+      clearPrunedSessionId: vi.fn(),
+      pruneDeletedPins: vi.fn(),
     };
     const { container, rerenderWith } = renderSidebar({
       sessions: [c, b, a],
@@ -578,6 +582,8 @@ describe("SessionSidebar", () => {
       canPin: () => true,
       toggle: vi.fn(),
       unpin: vi.fn(),
+      clearPrunedSessionId: vi.fn(),
+      pruneDeletedPins: vi.fn(),
     };
     const { container } = renderSidebar({ sessions: [a, a], pins });
     expect(container.querySelectorAll("[data-session-row]")).toHaveLength(1);
@@ -875,6 +881,12 @@ describe("SessionSidebar", () => {
     expect(flagged.textContent).toContain("Warnings");
   });
 
+  const openRowMenuFor = (title: string) => {
+    fireEvent.click(
+      screen.getByRole("button", { name: `Session actions for ${title}` }),
+    );
+  };
+
   it("gates inline rename controls by capabilities.renameSession, submits trimmed title, cancels on Escape, and surfaces errors", async () => {
     const codexSession = makeSession({
       id: "codex:1",
@@ -921,28 +933,30 @@ describe("SessionSidebar", () => {
       onRenameSession,
     });
 
-    // Only Codex exposes rename button; Antigravity does not.
-    const renameBtn = screen.getByRole("button", {
-      name: "Rename Original Codex Title",
+    // Only Codex exposes row overflow actions here (Rename); Antigravity has none.
+    const actionsBtn = screen.getByRole("button", {
+      name: "Session actions for Original Codex Title",
     });
     expect(
-      screen.queryByRole("button", { name: "Rename Antigravity Session" }),
+      screen.queryByRole("button", {
+        name: "Session actions for Antigravity Session",
+      }),
     ).toBeNull();
-    // Ensure rename button is NOT nested inside another <button>.
-    expect(renameBtn.parentElement?.closest("button")).toBeNull();
+    // Ensure overflow button is NOT nested inside another <button>.
+    expect(actionsBtn.parentElement?.closest("button")).toBeNull();
     expect(container.querySelector("button button")).toBeNull();
 
-    // Open inline edit -> Escape cancels without submitting.
-    fireEvent.click(renameBtn);
+    // Open row menu -> Rename -> Escape cancels without submitting.
+    fireEvent.click(actionsBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     const input = screen.getByLabelText("Session title") as HTMLInputElement;
     expect(input.value).toBe("Original Codex Title");
     fireEvent.keyDown(input, { key: "Escape" });
     expect(screen.queryByLabelText("Session title")).toBeNull();
 
     // Re-open -> blank title shows inline validation error without API call.
-    fireEvent.click(
-      screen.getByRole("button", { name: "Rename Original Codex Title" }),
-    );
+    openRowMenuFor("Original Codex Title");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     const editInput = screen.getByLabelText("Session title");
     fireEvent.change(editInput, { target: { value: "   " } });
     fireEvent.click(screen.getByRole("button", { name: "Save title" }));
@@ -961,7 +975,7 @@ describe("SessionSidebar", () => {
     });
     expect(screen.getByLabelText("Session title")).toBeTruthy();
 
-    // Second attempt succeeds -> editor closes and focus restores to rename button.
+    // Second attempt succeeds -> editor closes and focus restores to overflow trigger.
     fireEvent.click(screen.getByRole("button", { name: "Save title" }));
     await waitFor(() => {
       expect(screen.queryByLabelText("Session title")).toBeNull();
@@ -971,13 +985,14 @@ describe("SessionSidebar", () => {
       "Updated Codex Title",
     );
     expect(document.activeElement).toBe(
-      screen.getByRole("button", { name: "Rename Original Codex Title" }),
+      screen.getByRole("button", {
+        name: "Session actions for Original Codex Title",
+      }),
     );
 
     // Filtering out an edited session exits edit mode cleanly so clearing the filter does not reopen it.
-    fireEvent.click(
-      screen.getByRole("button", { name: "Rename Original Codex Title" }),
-    );
+    openRowMenuFor("Original Codex Title");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     expect(screen.getByLabelText("Session title")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Filter sessions"), {
       target: { value: "Antigravity" },
@@ -989,17 +1004,16 @@ describe("SessionSidebar", () => {
     expect(screen.queryByLabelText("Session title")).toBeNull();
   });
 
-  it("restores focus to the row if the pencil becomes hidden during rename", () => {
+  it("restores focus to the row if the overflow trigger becomes hidden during rename", () => {
     const { container } = renderSidebar({ sessions: [makeSession({})] });
-    fireEvent.click(
-      screen.getByRole("button", { name: "Rename Refactor proxy" }),
-    );
+    openRowMenuFor("Refactor proxy");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     // happy-dom does not apply the responsive rules that make focus() a no-op.
     const focus = HTMLButtonElement.prototype.focus;
     vi.spyOn(HTMLButtonElement.prototype, "focus").mockImplementation(function (
       this: HTMLButtonElement,
     ) {
-      if (!this.hasAttribute("data-rename-trigger")) focus.call(this);
+      if (!this.hasAttribute("data-session-actions-trigger")) focus.call(this);
     });
     fireEvent.keyDown(screen.getByLabelText("Session title"), {
       key: "Escape",
@@ -1024,9 +1038,8 @@ describe("SessionSidebar", () => {
       onRenameSession,
     });
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Rename Race Session" }),
-    );
+    openRowMenuFor("Race Session");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     fireEvent.change(screen.getByLabelText("Session title"), {
       target: { value: "New Name" },
     });
@@ -1086,9 +1099,8 @@ describe("SessionSidebar", () => {
       onRenameSession,
     });
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Rename SSE First Session" }),
-    );
+    openRowMenuFor("SSE First Session");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     fireEvent.change(screen.getByLabelText("Session title"), {
       target: { value: "Concurrent Rename" },
     });
@@ -1129,6 +1141,122 @@ describe("SessionSidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel rename" }));
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("opens row overflow menu via click or fine-pointer contextmenu, reserves pr-10 on non-renameable rows with Delete, and forwards row Fork/Delete", () => {
+    const media = window.matchMedia("(pointer: fine)");
+    vi.spyOn(media, "matches", "get").mockReturnValue(true);
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => {
+      if (query === "(pointer: fine)") return media;
+      return {
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      } as unknown as MediaQueryList;
+    });
+
+    const agySession = makeSession({
+      id: "antigravity:row-1",
+      agentId: "antigravity",
+      title: "Agy Workspace Task",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: true,
+        renameSession: false,
+        deleteSession: true,
+        configureSession: true,
+        createSession: true,
+      },
+    });
+    const remoteReadOnly = makeSession({
+      id: "ep:peer1234:codex:r1",
+      agentId: "codex",
+      nativeId: "r1",
+      endpointId: "peer1234",
+      endpointName: "Laptop",
+      title: "Remote Task",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: false,
+        steerTurn: false,
+        approveInteraction: false,
+        interruptTurn: false,
+        forkSession: false,
+        renameSession: false,
+        deleteSession: true,
+        configureSession: false,
+        createSession: false,
+      },
+    });
+    const onForkSession = vi.fn();
+    const onDeleteSession = vi.fn();
+    const resolveOwner = (sessionId: string) =>
+      sessionId.startsWith("ep:peer1234:")
+        ? {
+            endpointId: "peer1234",
+            isRemote: true,
+            ownerNodeId: "node-peer",
+            ownerName: "Laptop",
+            ready: true,
+            hasApiKey: false,
+          }
+        : {
+            endpointId: "local",
+            isRemote: false,
+            ownerNodeId: "node-local",
+            ownerName: "Local",
+            ready: true,
+            hasApiKey: true,
+          };
+
+    const { container } = renderSidebar({
+      sessions: [agySession, remoteReadOnly],
+      onForkSession,
+      onDeleteSession,
+      resolveOwner,
+    });
+
+    // Antigravity row lacks renameSession but has Fork/Delete -> must reserve md:pr-10.
+    const agyRow = container.querySelector(
+      '[data-session-row="antigravity:row-1"]',
+    );
+    expect(agyRow?.className).toContain("md:pr-10");
+
+    // Open menu via right-click on fine-pointer desktop and invoke Fork.
+    fireEvent.contextMenu(agyRow!.parentElement!, {
+      clientX: 120,
+      clientY: 160,
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
+    expect(onForkSession).toHaveBeenCalledWith(agySession);
+
+    // Open menu via trigger button and invoke Delete.
+    openRowMenuFor("Agy Workspace Task");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(onDeleteSession).toHaveBeenCalledWith(agySession);
+
+    // Remote row without Admin API key keeps Delete visible but disabled with explanation.
+    openRowMenuFor("Remote Task");
+    const remoteDeleteItem = screen.getByRole("menuitem", {
+      name: /Delete/,
+    }) as HTMLButtonElement;
+    expect(remoteDeleteItem.getAttribute("aria-disabled")).toBe("true");
+    expect(remoteDeleteItem.textContent).toContain(
+      "Add Laptop's Admin API Key in Endpoints",
+    );
+    fireEvent.click(remoteDeleteItem);
+    expect(onDeleteSession).toHaveBeenCalledTimes(1);
   });
 
   it("hides machine filter strip and badges when no remote endpoints exist, and renders them cleanly when endpoints exist", () => {

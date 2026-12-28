@@ -37,6 +37,8 @@ async function renderLiveConversation({
   pendingMetadata = false,
   hostPage,
   hostVersion = version,
+  forkable = false,
+  deletable,
 }: {
   agentId?: "codex" | "copilot";
   steerable?: boolean;
@@ -48,6 +50,8 @@ async function renderLiveConversation({
   pendingMetadata?: boolean;
   hostPage?: () => Response | Promise<Response>;
   hostVersion?: string;
+  forkable?: boolean;
+  deletable?: boolean;
 } = {}) {
   if (hostPage) {
     const meta = document.createElement("meta");
@@ -85,8 +89,9 @@ async function renderLiveConversation({
       approveInteraction: false,
       interruptTurn: false,
       configureSession: false,
-      forkSession: false,
+      forkSession: forkable,
       renameSession: mode === "idle",
+      ...(deletable !== undefined ? { deleteSession: deletable } : {}),
       createSession: false,
     },
   };
@@ -155,7 +160,7 @@ async function renderLiveConversation({
     close = vi.fn();
     constructor(readonly url: string) {
       super();
-      if (url.endsWith("/events")) global = this;
+      if (url.split("?")[0].endsWith("/api/v1/events")) global = this;
       else stream = this;
     }
     send(type: string, data: unknown) {
@@ -1161,7 +1166,7 @@ it("shows the confirmed rename in the header without waiting for the next idle p
     ...row,
     title: "Revised title",
   });
-  fireEvent.click(screen.getByRole("heading", { name: row.title }));
+  fireEvent.click(screen.getByRole("button", { name: /Rename session/ }));
   fireEvent.change(screen.getByLabelText("Session title"), {
     target: { value: "Revised title" },
   });
@@ -2754,4 +2759,388 @@ it("shows the neutral reconnecting notice on peer stream_dropped and probes degr
     });
   });
   expect(screen.queryByTestId("peer-stream-error-banner")).toBeNull();
+});
+
+it("runs Fork and Delete dialogs with default Cancel focus, in-flight Escape protection, error retention, SSE deleted cleanup, and bufferedDeletedIds handling", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  // 1. Fork dialog: optional title, submitting, uncertain fork Open fork button.
+  fireEvent.change(screen.getByLabelText("Message input"), {
+    target: { value: "unsent draft text" },
+  });
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  const forkMenuItem = await screen.findByRole("menuitem", { name: "Fork" });
+  await waitFor(() =>
+    expect(forkMenuItem.getAttribute("aria-disabled")).not.toBe("true"),
+  );
+  fireEvent.click(forkMenuItem);
+  const forkTitleInput = (await screen.findByLabelText(
+    /New session title/i,
+  )) as HTMLInputElement;
+  expect(forkTitleInput.placeholder).toContain("Live conversation");
+  fireEvent.change(forkTitleInput, { target: { value: "  My branch  " } });
+
+  const forkSpy = vi
+    .spyOn(api, "forkSession")
+    .mockRejectedValueOnce(
+      new api.ApiError(
+        503,
+        "Fork timed out",
+        "runtime_unavailable",
+        "codex:uncertain-child",
+      ),
+    );
+  fireEvent.click(screen.getByRole("button", { name: "Fork session" }));
+  await waitFor(() => {
+    expect(
+      screen.getByTestId("open-uncertain-fork-dialog-button"),
+    ).toBeTruthy();
+  });
+  expect(forkSpy).toHaveBeenCalledWith(view.row.id, {
+    clientRequestId: expect.any(String),
+    title: "My branch",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+  // 2. Delete dialog: default focus on Cancel, Codex + unsent draft warnings,
+  // Escape blocked while submitting, error kept inside dialog, then success closes dialog
+  // and announces "Session deleted".
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  const cancelBtn = await screen.findByRole("button", { name: "Cancel" });
+  expect(document.activeElement).toBe(cancelBtn);
+  expect(
+    screen.getByText(/unsent reply draft in this tab will also be discarded/i),
+  ).toBeTruthy();
+  expect(screen.getByText(/spawned subagent threads/i)).toBeTruthy();
+
+  let rejectDelete!: (err: unknown) => void;
+  const deleteSpy = vi.spyOn(api, "deleteSession").mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  const deleteDialog = screen.getByRole("dialog", { name: "Delete session" });
+  fireEvent.keyDown(deleteDialog, { key: "Escape" });
+  // Still open while submitting.
+  expect(screen.getByRole("dialog", { name: "Delete session" })).toBeTruthy();
+
+  await act(async () => {
+    rejectDelete(
+      new api.ApiError(409, "Open in another Codex terminal", "session_busy"),
+    );
+  });
+  await waitFor(() => {
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((el) =>
+          el.textContent?.includes("Open in another Codex terminal"),
+        ),
+    ).toBe(true);
+  });
+
+  // Now succeed -> dialog closes, session removed, live status announces "Session deleted".
+  deleteSpy.mockResolvedValueOnce({
+    deleted: true,
+    sessionId: view.row.id,
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+  expect(deleteSpy).toHaveBeenLastCalledWith(view.row.id, "first");
+  await waitFor(() => {
+    expect(
+      screen
+        .getAllByRole("status")
+        .some((el) => el.textContent?.includes("Session deleted")),
+    ).toBe(true);
+  });
+  // Deleted session is cleared from view (no draft leaked back).
+  expect(screen.queryByLabelText("Message input")).toBeNull();
+});
+
+it("applies endpoint_sessions_sync bufferedDeletedIds before mergeSessionSnapshot and retires Delete dialog on peer identity change", async () => {
+  const view = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+    deletable: true,
+  });
+
+  // Open Delete dialog, then peer changes identity (node_mismatch) -> dialog retires cleanly.
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  const deleteMenuItem = await screen.findByRole("menuitem", {
+    name: "Delete",
+  });
+  await waitFor(() =>
+    expect(deleteMenuItem.getAttribute("aria-disabled")).not.toBe("true"),
+  );
+  fireEvent.click(deleteMenuItem);
+  expect(
+    await screen.findByRole("dialog", { name: "Delete session" }),
+  ).toBeTruthy();
+
+  await act(async () => {
+    view.currentGlobal().send("endpoint_status", {
+      endpointId: view.machine.id,
+      status: "node_mismatch",
+      lastError: "Peer identity changed",
+      node: { nodeId: "different-node" },
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+
+  // Reconnect peer and send endpoint_sessions_sync carrying bufferedDeletedIds for
+  // the currently selected session -> selected session is evicted cleanly.
+  await act(async () => {
+    view.currentGlobal().send("endpoint_status", {
+      endpointId: view.machine.id,
+      status: "connected",
+      node: { nodeId: view.machine.nodeId },
+    });
+    view.currentGlobal().send("endpoint_sessions_sync", {
+      endpointId: view.machine.id,
+      sessions: [],
+      bufferedDeletedIds: [view.row.id],
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByLabelText("Message input")).toBeNull();
+  });
+});
+
+it("does not misclassify non-delete session_removed while DELETE is in flight, and closes non-submitting Delete/Fork dialogs on cross-tab delete", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  // 1. Open Delete dialog and start submitting; an ordinary session_removed (without deleted: true)
+  // must NOT swallow the HTTP DELETE failure or announce "Session deleted".
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+  let rejectDelete!: (err: unknown) => void;
+  vi.spyOn(api, "deleteSession").mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      reason: "Turn 1 failed",
+    });
+  });
+
+  // Delete dialog stays open (submitting) until HTTP settles; no false "Session deleted".
+  expect(screen.getByRole("dialog", { name: "Delete session" })).toBeTruthy();
+  expect(
+    screen
+      .queryAllByRole("status")
+      .some((el) => el.textContent?.includes("Session deleted")),
+  ).toBe(false);
+
+  await act(async () => {
+    rejectDelete(
+      new api.ApiError(
+        504,
+        "Delete outcome unknown",
+        "endpoint_outcome_unknown",
+      ),
+    );
+  });
+  await waitFor(() => {
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((el) => el.textContent?.includes("Delete outcome unknown")),
+    ).toBe(true);
+  });
+
+  // 2. While Delete dialog is open (not submitting), a cross-tab explicit deleted: true closes it silently.
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      deleted: true,
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+});
+
+it("ignores a delayed DELETE rejection after cross-tab sign-out on the same host", async () => {
+  await renderLiveConversation({
+    mode: "idle",
+    deletable: true,
+  });
+
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+  let rejectDelete!: (err: unknown) => void;
+  vi.spyOn(api, "deleteSession").mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+  // Simulate cross-tab sign-out broadcast, then resolve auth back on the same host.
+  const signOutBc = new BroadcastChannel("podium:sign-out");
+  await act(async () => {
+    signOutBc.postMessage({ type: "sign-out" });
+  });
+  signOutBc.close();
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+
+  await act(async () => {
+    rejectDelete(new api.ApiError(500, "Late stale failure", "internal_error"));
+  });
+  // Stale rejection must NOT reopen the retired Delete dialog.
+  expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+});
+
+it("does not trap a submitting Delete dialog across an ordinary SSE reconnect and retires Fork dialog on cross-tab delete", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  // 1. Start Delete submit, trigger an ordinary SSE error + reconnect, then reject DELETE.
+  // Dialog must exit submitting state and surface the error instead of staying trapped.
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+  let rejectDelete!: (err: unknown) => void;
+  vi.spyOn(api, "deleteSession").mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+  await act(async () => {
+    view.currentGlobal().onerror?.();
+    view.currentGlobal().onopen?.();
+  });
+
+  await act(async () => {
+    rejectDelete(
+      new api.ApiError(504, "Reconnect test error", "endpoint_outcome_unknown"),
+    );
+  });
+  await waitFor(() => {
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((el) => el.textContent?.includes("Reconnect test error")),
+    ).toBe(true);
+  });
+  expect(
+    (screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+
+  // 2. Open Fork dialog (non-submitting); cross-tab explicit delete closes it silently.
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork" }));
+  expect(screen.getByRole("dialog", { name: "Fork session" })).toBeTruthy();
+
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      deleted: true,
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Fork session" })).toBeNull();
+  });
+});
+
+it("retires an open remote DeleteSessionDialog when endpoint_status SSE clears hasApiKey", async () => {
+  const view = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+    deletable: true,
+  });
+
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  const deleteMenuItem = await screen.findByRole("menuitem", {
+    name: "Delete",
+  });
+  await waitFor(() =>
+    expect(deleteMenuItem.getAttribute("aria-disabled")).not.toBe("true"),
+  );
+  fireEvent.click(deleteMenuItem);
+  expect(
+    await screen.findByRole("dialog", { name: "Delete session" }),
+  ).toBeTruthy();
+
+  await act(async () => {
+    view.currentGlobal().send("endpoint_status", {
+      endpointId: view.machine.id,
+      hasApiKey: false,
+      status: "connected",
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+});
+
+it("restores focus to the actions trigger when cancelling Fork or Delete opened from the desktop popover", async () => {
+  await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  const actionsTrigger = screen.getByTestId("session-actions-button");
+
+  // Fork dialog Cancel restores focus to the header overflow trigger.
+  fireEvent.click(actionsTrigger);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork" }));
+  expect(screen.getByRole("dialog", { name: "Fork session" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Fork session" })).toBeNull();
+  });
+  expect(document.activeElement).toBe(actionsTrigger);
+
+  // Delete dialog Cancel restores focus to the header overflow trigger.
+  fireEvent.click(actionsTrigger);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  expect(screen.getByRole("dialog", { name: "Delete session" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+  expect(document.activeElement).toBe(actionsTrigger);
 });

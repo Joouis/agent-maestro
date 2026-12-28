@@ -59,6 +59,8 @@ import {
   CreateSessionResponseSchema,
   DeleteEndpointResponseSchema,
   DeletePushSubscriptionResponseSchema,
+  DeleteSessionQuerySchema,
+  DeleteSessionResponseSchema,
   EndpointPublicViewSchema,
   EndpointTestResponseSchema,
   EndpointsListResponseSchema,
@@ -867,6 +869,30 @@ const renameSessionRoute = createRoute({
   },
 });
 
+const deleteSessionRoute = createRoute({
+  method: "delete",
+  path: "/sessions/{id}",
+  tags: ["Podium"],
+  summary: "Permanently delete an agent session from its native storage",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    query: DeleteSessionQuerySchema,
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: DeleteSessionResponseSchema,
+        },
+      },
+      description: "Session permanently deleted",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
 const getSessionConfigOptionsRoute = createRoute({
   method: "get",
   path: "/sessions/{id}/config-options",
@@ -1286,7 +1312,7 @@ const uninstallClaudeHookRoute = createRoute({
 
 function controlErrorStatus(
   code: AgentControlErrorCode,
-): 400 | 403 | 404 | 409 | 503 {
+): 400 | 403 | 404 | 409 | 503 | 504 {
   switch (code) {
     case "session_not_found":
       return 404;
@@ -1304,6 +1330,8 @@ function controlErrorStatus(
     case "delivery_unconfirmed":
     case "runtime_unavailable":
       return 503;
+    case "endpoint_outcome_unknown":
+      return 504;
   }
 }
 
@@ -1458,7 +1486,7 @@ function toHookConfigErrorResponse(
   if (error instanceof AgentControlError) {
     const status = controlErrorStatus(error.code);
     return {
-      status: status === 403 || status === 404 ? 500 : status,
+      status: status === 403 || status === 404 || status === 504 ? 500 : status,
       body: { message: error.message, code: error.code },
     };
   }
@@ -2947,6 +2975,81 @@ export function registerPodiumRoutes(
         error,
         `Failed to rename session ${id}`,
         "Failed to rename session",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(deleteSessionRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const { ownerNodeId } = c.req.valid("query");
+    const peerScoped = isPeerScopedRequest(c);
+    try {
+      const target = resolveSessionTarget(c, id);
+      if ((target.scope === "remote" || peerScoped) && !ownerNodeId) {
+        return c.json(
+          {
+            message: "ownerNodeId query parameter is required",
+            code: "invalid_request",
+          },
+          400,
+        );
+      }
+
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyDeleteSession(
+          target.endpointId,
+          target.remoteSessionId,
+          ownerNodeId!,
+        );
+        try {
+          await preferences.setPin(
+            { sessionId: target.remoteSessionId, nodeId: result.ownerNodeId },
+            false,
+          );
+        } catch (err) {
+          logger.warn(
+            `Failed to clear pin after remote session delete (${result.sessionId}):`,
+            err,
+          );
+        }
+        return c.json(
+          { deleted: true as const, sessionId: result.sessionId },
+          200,
+        );
+      }
+
+      if (ownerNodeId !== undefined) {
+        const localNodeId = endpointManager?.getLocalNodeInfo()?.nodeId;
+        if (!localNodeId || localNodeId !== ownerNodeId) {
+          return c.json(
+            {
+              message: "The session owner changed. Refresh the session list.",
+              code: "endpoint_modified",
+            },
+            409,
+          );
+        }
+      }
+
+      await resolveHub().deleteSession(target.localSessionId);
+      try {
+        await preferences.setPin({ sessionId: target.localSessionId }, false);
+      } catch (err) {
+        logger.warn(
+          `Failed to clear pin after local session delete (${target.localSessionId}):`,
+          err,
+        );
+      }
+      return c.json(
+        { deleted: true as const, sessionId: target.localSessionId },
+        200,
+      );
+    } catch (error) {
+      const err = toMutationErrorResponse(
+        error,
+        `Failed to delete session ${id}`,
+        "Failed to delete session",
       );
       return c.json(err.body, err.status);
     }

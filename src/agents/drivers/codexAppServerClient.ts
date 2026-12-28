@@ -40,8 +40,12 @@ export interface CodexRpcTransport {
   connect?(): Promise<void>;
   send(line: string): void;
   close(): void;
+  /** Underlying child OS process ID when backed by a local stdio child process. */
+  readonly pid?: number;
   /** Closes the transport and awaits confirmed child process exit (returns true if exited within timeoutMs). */
   closeAndWait?(timeoutMs?: number): Promise<boolean>;
+  /** Resolves once the underlying OS process actually exits (even after `closeAndWait` times out). */
+  waitForExit?(): Promise<void>;
   onLine(handler: (line: string) => void): void;
   onClose(handler: (reason?: string) => void): void;
 }
@@ -154,6 +158,10 @@ class StdioChildTransport implements CodexRpcTransport {
   private readonly exitPromise: Promise<void>;
   private resolveExit!: () => void;
   private killTimer?: NodeJS.Timeout;
+
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
 
   constructor(spec: ResolvedSpawnSpec) {
     this.usesWindowsCmdWrapper = Boolean(spec.usesWindowsCmdWrapper);
@@ -286,6 +294,18 @@ class StdioChildTransport implements CodexRpcTransport {
         clearTimeout(timer);
       }
     }
+  }
+
+  waitForExit(): Promise<void> {
+    if (
+      this.exited ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    ) {
+      this.markExited();
+      return Promise.resolve();
+    }
+    return this.exitPromise;
   }
 
   private markExited(): void {
@@ -688,6 +708,10 @@ export class CodexAppServerClient {
     return this.connected && !this.closed;
   }
 
+  get pid(): number | undefined {
+    return this.transport?.pid;
+  }
+
   async connect(): Promise<unknown> {
     if (this.closed) {
       throw new CodexRpcError(
@@ -855,6 +879,14 @@ export class CodexAppServerClient {
     return true;
   }
 
+  waitForExit(): Promise<void> {
+    const transport = this.transport ?? this.closingTransport;
+    if (transport?.waitForExit) {
+      return transport.waitForExit();
+    }
+    return Promise.resolve();
+  }
+
   private createDefaultTransport(): CodexRpcTransport {
     if (this.mode === "daemon") {
       const socketPath =
@@ -969,6 +1001,11 @@ export class CodexAppServerClient {
     this.closed = true;
     this.connected = false;
     this.closeReason = reason;
+    const transport = this.transport;
+    this.transport = undefined;
+    if (transport) {
+      this.closingTransport = transport;
+    }
     this.rejectAllPending(reason ?? "transport closed");
     this.options.onClose?.(reason);
   }

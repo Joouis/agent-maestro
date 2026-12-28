@@ -545,4 +545,128 @@ suite("Idle external replies", () => {
       hub.dispose();
     }
   });
+
+  test("deleteSession serializes against concurrent deletes/mutations/external replies, suppresses mid-delete deltas, recovers post-teardown, and emits deleted: true once", async () => {
+    const { driver, emitSession } = createFakeDriver("codex", "s1");
+    let present = true;
+    let getSessionCalls = 0;
+    const baseSession = (await driver.getSession("s1"))!;
+    baseSession.capabilities.deleteSession = true;
+
+    driver.getSession = async (id: string) => {
+      getSessionCalls += 1;
+      return id === "s1" && present ? { ...baseSession } : undefined;
+    };
+
+    let releaseFirstDelete!: () => void;
+    let failFirstDelete!: (err: unknown) => void;
+    let deleteStarted!: () => void;
+    const waitDeleteStart = () =>
+      new Promise<void>((r) => {
+        deleteStarted = r;
+      });
+    let deleteMode: "hold" | "succeed" | "pre_teardown_err" = "hold";
+
+    driver.deleteSession = async (nativeId: string) => {
+      assert.strictEqual(nativeId, "s1");
+      if (deleteMode === "succeed") {
+        present = false;
+        return;
+      }
+      if (deleteMode === "pre_teardown_err") {
+        emitSession({
+          type: "session_upsert",
+          sessionId: "codex:s1",
+          session: { ...baseSession, title: "Buffered During Pre-Teardown" },
+        });
+        throw new AgentControlError("session_busy", "Locked before teardown");
+      }
+      deleteStarted();
+      return new Promise<void>((resolve, reject) => {
+        releaseFirstDelete = resolve;
+        failFirstDelete = reject;
+      });
+    };
+
+    const hub = new SessionHub([driver]);
+    const deltas: SessionDelta[] = [];
+    const unsub = hub.subscribeGlobal((d) => deltas.push(d));
+    try {
+      // 1. Pre-teardown AgentControlError skips getSession recovery and replays buffered delta.
+      deleteMode = "pre_teardown_err";
+      const callsBeforePre = getSessionCalls;
+      await assert.rejects(() => hub.deleteSession("codex:s1"), {
+        code: "session_busy",
+      });
+      assert.strictEqual(getSessionCalls, callsBeforePre);
+      assert.strictEqual(deltas.length, 1);
+      assert.strictEqual(deltas[0].type, "session_upsert");
+      if (deltas[0].type === "session_upsert") {
+        assert.strictEqual(
+          deltas[0].session?.title,
+          "Buffered During Pre-Teardown",
+        );
+      }
+      deltas.length = 0;
+
+      // 2. Concurrent second delete rejects without clearing first guard; post-teardown error runs getSession recovery.
+      deleteMode = "hold";
+      const started = waitDeleteStart();
+      const first = hub.deleteSession("codex:s1");
+      await started;
+
+      // Suppress deltas during active delete.
+      emitSession({
+        type: "session_upsert",
+        sessionId: "codex:s1",
+        session: { ...baseSession, title: "Should Be Suppressed" },
+      });
+      assert.strictEqual(deltas.length, 0);
+
+      // Second concurrent delete rejected with 409 session_busy and must NOT clear first guard.
+      await assert.rejects(() => hub.deleteSession("codex:s1"), {
+        code: "session_busy",
+      });
+      // Concurrent sendMessage is also rejected while delete is in flight.
+      await assert.rejects(() => hub.sendMessage("codex:s1", { text: "hi" }), {
+        code: "session_busy",
+      });
+
+      // Fail first delete with runtimeReleased: true -> best-effort getSession recovery fires.
+      const callsBeforePost = getSessionCalls;
+      failFirstDelete(
+        new AgentControlError("session_busy", "Post teardown busy", {
+          runtimeReleased: true,
+        }),
+      );
+      await assert.rejects(first, { code: "session_busy" });
+      assert.ok(getSessionCalls > callsBeforePost);
+      assert.strictEqual(deltas.length, 1);
+      assert.strictEqual(deltas[0].type, "session_upsert");
+      deltas.length = 0;
+
+      // 3. ExternalReply detail sets deleteSession: false.
+      driver.externalReplyState = async () => "ext-writer";
+      driver.sendExternalReply = async () => "rcpt-1";
+      const detail = await hub.getSessionDetail("codex:s1");
+      assert.strictEqual(detail?.capabilities.replyToExternalSession, true);
+      assert.strictEqual(detail?.capabilities.deleteSession, false);
+      driver.externalReplyState = undefined;
+      driver.sendExternalReply = undefined;
+
+      // 4. Successful delete emits single session_removed with deleted: true and no reason.
+      deleteMode = "succeed";
+      await hub.deleteSession("codex:s1");
+      assert.strictEqual(deltas.length, 1);
+      assert.deepStrictEqual(deltas[0], {
+        type: "session_removed",
+        sessionId: "codex:s1",
+        deleted: true,
+      });
+      assert.strictEqual("reason" in deltas[0], false);
+    } finally {
+      unsub();
+      hub.dispose();
+    }
+  });
 });

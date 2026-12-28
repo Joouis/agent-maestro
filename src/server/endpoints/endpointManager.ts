@@ -41,6 +41,7 @@ import { logger } from "../../utils/logger";
 import {
   AgentInfoSchema,
   CreateSessionResponseSchema,
+  DeleteSessionResponseSchema,
   ForkSessionResponseSchema,
   InteractionReplyResponseSchema,
   InteractionResolutionSchema,
@@ -215,6 +216,8 @@ interface EndpointRuntimeState {
   syncingSnapshot: boolean;
   syncBuffer: Array<{ delta: SessionDelta; bytes: number }>;
   syncBufferBytes: number;
+  /** Confirmed federated deletions that occurred while an upstream snapshot GET was in flight. */
+  syncDeletedIds: Set<string>;
   activeSessionStreams: number;
   sessionStreamControllers: Set<AbortController>;
 }
@@ -572,6 +575,7 @@ export class EndpointManager {
           syncingSnapshot: false,
           syncBuffer: [],
           syncBufferBytes: 0,
+          syncDeletedIds: new Set(),
           activeSessionStreams: 0,
           sessionStreamControllers: new Set(),
         });
@@ -883,6 +887,7 @@ export class EndpointManager {
     const r = state.record;
     return {
       endpointId: r.id,
+      hasApiKey: r.hasApiKey,
       privateTunnel: !!r.privateTunnelId,
       status: r.enabled ? state.status : "disabled",
       ...(state.latencyMs !== undefined ? { latencyMs: state.latencyMs } : {}),
@@ -1937,6 +1942,7 @@ export class EndpointManager {
         syncingSnapshot: false,
         syncBuffer: [],
         syncBufferBytes: 0,
+        syncDeletedIds: new Set(),
         activeSessionStreams: 0,
         sessionStreamControllers: new Set(),
       };
@@ -2175,6 +2181,7 @@ export class EndpointManager {
           syncingSnapshot: false,
           syncBuffer: [],
           syncBufferBytes: 0,
+          syncDeletedIds: new Set(),
           activeSessionStreams: 0,
           sessionStreamControllers: new Set(),
         };
@@ -2338,6 +2345,11 @@ export class EndpointManager {
         existing.generation++;
         if (verifiedNode) {
           this.setEndpointStatus(existing, "connected", { latencyMs });
+        } else if (keyChanged) {
+          this.broadcast({
+            event: "endpoint_status",
+            data: this.buildStatusEvent(existing),
+          });
         }
         if (this.federatedListeners.size > 0 && !this.stopped) {
           this.restartUpstreamSse(existing);
@@ -3262,6 +3274,89 @@ export class EndpointManager {
     }
   }
 
+  async proxyDeleteSession(
+    endpointId: string,
+    remoteSessionId: string,
+    ownerNodeId: string,
+  ): Promise<{ deleted: true; sessionId: string; ownerNodeId: string }> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const generation = state.generation;
+    if (!ownerNodeId || !this.matchesVerifiedOwner(endpointId, ownerNodeId)) {
+      throw new EndpointOperationError(
+        409,
+        "endpoint_modified",
+        "The session owner changed. Refresh the session list.",
+      );
+    }
+    await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}?ownerNodeId=${encodeURIComponent(ownerNodeId)}`,
+      method: "DELETE",
+      schema: DeleteSessionResponseSchema,
+      requireAdmin: true,
+      isMutation: true,
+    });
+    const federatedId = makeFederatedSessionId(endpointId, remoteSessionId);
+    if (
+      this.endpoints.get(endpointId) === state &&
+      state.generation === generation
+    ) {
+      state.sessionsCache = state.sessionsCache.filter(
+        (s) => s.id !== federatedId,
+      );
+      state.syncVersion++;
+      const delta: SessionDelta = {
+        type: "session_removed",
+        sessionId: federatedId,
+        deleted: true,
+      };
+      if (state.syncingSnapshot) {
+        // Retain for snapshot reconciliation even if the sync buffer is full or
+        // the snapshot retries, AND broadcast immediately so connected tabs
+        // never wait on (or lose to) an in-flight snapshot sync.
+        const alreadyRecorded = state.syncDeletedIds.has(federatedId);
+        state.syncDeletedIds.add(federatedId);
+        if (state.syncBuffer.length > 0) {
+          let removedBytes = 0;
+          state.syncBuffer = state.syncBuffer.filter((item) => {
+            if (item.delta.sessionId === federatedId) {
+              removedBytes += item.bytes;
+              return false;
+            }
+            return true;
+          });
+          state.syncBufferBytes = Math.max(
+            0,
+            state.syncBufferBytes - removedBytes,
+          );
+        }
+        const approxBytes = Buffer.byteLength(JSON.stringify(delta), "utf8");
+        if (
+          state.syncBuffer.length < MAX_SYNC_BUFFER_FRAMES &&
+          state.syncBufferBytes + approxBytes <= MAX_SYNC_BUFFER_BYTES
+        ) {
+          state.syncBuffer.push({ delta, bytes: approxBytes });
+          state.syncBufferBytes += approxBytes;
+        }
+        if (!alreadyRecorded) {
+          this.broadcast({
+            event: "session_removed",
+            data: delta,
+          });
+        }
+      } else {
+        this.broadcast({
+          event: "session_removed",
+          data: delta,
+        });
+      }
+    }
+    return {
+      deleted: true,
+      sessionId: federatedId,
+      ownerNodeId,
+    };
+  }
+
   async proxyRenameSession(
     endpointId: string,
     remoteSessionId: string,
@@ -3842,6 +3937,7 @@ export class EndpointManager {
     state.syncingSnapshot = false;
     state.syncBuffer = [];
     state.syncBufferBytes = 0;
+    state.syncDeletedIds.clear();
   }
 
   private restartUpstreamSse(state: EndpointRuntimeState): void {
@@ -3884,6 +3980,9 @@ export class EndpointManager {
     state.syncingSnapshot = false;
     state.syncBuffer = [];
     state.syncBufferBytes = 0;
+    if (!automaticRetry) {
+      state.syncDeletedIds.clear();
+    }
 
     // A retry timer firing does not mean that the peer has recovered.
     if (!automaticRetry && state.status !== "connected") {
@@ -3939,6 +4038,7 @@ export class EndpointManager {
         code === "self_endpoint" ||
         code === "remote_auth_recommended"
       ) {
+        state.syncDeletedIds.clear();
         return;
       }
       this.scheduleReconnect(state, gen);
@@ -3946,9 +4046,11 @@ export class EndpointManager {
     }
 
     let snapshotPromise: Promise<void> | undefined;
+    let snapshotAbort: AbortController | undefined;
     let retryRequested = false;
     const requestRetry = () => {
       retryRequested = true;
+      snapshotAbort?.abort();
       ctrl.abort();
     };
 
@@ -3975,10 +4077,14 @@ export class EndpointManager {
 
           // Buffer incoming deltas while taking the fresh unfiltered snapshot,
           // then atomically swap cache + apply buffered deltas in order.
+          snapshotAbort = new AbortController();
+          ctrl.signal.addEventListener("abort", () => snapshotAbort?.abort(), {
+            once: true,
+          });
           snapshotPromise = this.syncSnapshotAfterOpen(
             state,
             gen,
-            ctrl,
+            snapshotAbort,
             requestRetry,
           );
         },
@@ -3990,6 +4096,9 @@ export class EndpointManager {
         },
       });
     } catch (err) {
+      // Abort any still-running snapshot GET immediately on stream failure so
+      // it cannot commit without the discarded syncBuffer or clear syncDeletedIds.
+      snapshotAbort?.abort();
       if (isStale()) {
         if (!retryRequested) {
           return;
@@ -4061,6 +4170,7 @@ export class EndpointManager {
         }
       }
     } finally {
+      snapshotAbort?.abort();
       if (snapshotPromise) {
         await snapshotPromise.catch(() => undefined);
       }
@@ -4084,6 +4194,11 @@ export class EndpointManager {
       (!ctrl.signal.aborted || retryRequested);
     if (canReconnect) {
       this.scheduleReconnect(state, gen);
+    } else if (state.generation !== gen || !state.sseAbort) {
+      // Preserve confirmed syncDeletedIds across all same-generation reconnect
+      // retries (snapshot GET failure, buffer overflow, or mid-sync SSE drop)
+      // until reconciliation succeeds or the upstream is explicitly retired.
+      state.syncDeletedIds.clear();
     }
   }
 
@@ -4114,13 +4229,21 @@ export class EndpointManager {
       // snapshot GET are never resurrected or lost, and record any live pending
       // interaction keys and terminal failure removals for NotificationManager.
       const liveRequestKeySet = new Set<string>();
+      const bufferedDeletedIdSet = new Set<string>();
       const bufferedRemovedErrors: Array<{
         sessionId: string;
         reason: string;
       }> = [];
+      for (const deletedId of state.syncDeletedIds) {
+        merged.delete(deletedId);
+        bufferedDeletedIdSet.add(deletedId);
+      }
       for (const item of state.syncBuffer) {
         if (item.delta.type === "session_removed") {
           merged.delete(item.delta.sessionId);
+          if (item.delta.deleted === true) {
+            bufferedDeletedIdSet.add(item.delta.sessionId);
+          }
           if (item.delta.reason && item.delta.reason.trim().length > 0) {
             bufferedRemovedErrors.push({
               sessionId: item.delta.sessionId,
@@ -4129,6 +4252,7 @@ export class EndpointManager {
           }
         } else if (item.delta.session) {
           merged.set(item.delta.session.id, item.delta.session);
+          bufferedDeletedIdSet.delete(item.delta.session.id);
           for (const interaction of notificationRequests(item.delta.session)) {
             liveRequestKeySet.add(
               `${item.delta.session.id}:${interaction.requestId}`,
@@ -4138,6 +4262,10 @@ export class EndpointManager {
       }
       const liveRequestKeys =
         liveRequestKeySet.size > 0 ? Array.from(liveRequestKeySet) : undefined;
+      const bufferedDeletedIds =
+        bufferedDeletedIdSet.size > 0
+          ? Array.from(bufferedDeletedIdSet)
+          : undefined;
 
       const sorted = Array.from(merged.values()).sort((a, b) =>
         b.updatedAt.localeCompare(a.updatedAt),
@@ -4148,6 +4276,7 @@ export class EndpointManager {
       state.reconnectAttempt = 0;
       state.syncBuffer = [];
       state.syncBufferBytes = 0;
+      state.syncDeletedIds.clear();
       state.syncingSnapshot = false;
 
       this.broadcast({
@@ -4157,6 +4286,7 @@ export class EndpointManager {
           generation: gen,
           sessions: sorted,
           ...(liveRequestKeys ? { liveRequestKeys } : {}),
+          ...(bufferedDeletedIds ? { bufferedDeletedIds } : {}),
           ...(bufferedRemovedErrors.length > 0
             ? { bufferedRemovedErrors }
             : {}),
@@ -4213,6 +4343,7 @@ export class EndpointManager {
       sessionId: rewrittenId,
       ...(federatedSession ? { session: federatedSession } : {}),
       ...(parsed.data.reason ? { reason: parsed.data.reason } : {}),
+      ...(parsed.data.deleted ? { deleted: true } : {}),
     };
 
     if (state.generation !== gen) {
@@ -4220,6 +4351,20 @@ export class EndpointManager {
     }
 
     if (state.syncingSnapshot) {
+      if (delta.type === "session_removed" && delta.deleted === true) {
+        const alreadyRecorded = state.syncDeletedIds.has(delta.sessionId);
+        state.syncDeletedIds.add(delta.sessionId);
+        state.sessionsCache = state.sessionsCache.filter(
+          (s) => s.id !== delta.sessionId,
+        );
+        state.syncVersion++;
+        if (!alreadyRecorded) {
+          this.broadcast({
+            event: "session_removed",
+            data: delta,
+          });
+        }
+      }
       const approxBytes = Buffer.byteLength(frame.data, "utf8");
       if (
         state.syncBuffer.length >= MAX_SYNC_BUFFER_FRAMES ||

@@ -384,12 +384,19 @@ export function getSessionEventsStreamUrl(
 
 // Leave time for a peer's 75s mutation deadline. Aborting the wait cannot
 // establish whether the host already acted, so never replay the request.
-async function requestTurnAction<T>(path: string, body?: object): Promise<T> {
+async function requestTurnAction<T>(
+  path: string,
+  body?: object,
+  options?: {
+    method?: "POST" | "DELETE";
+    timeoutTarget?: "conversation" | "session list";
+  },
+): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 90_000);
   try {
     return await requestJson<T>(path, {
-      method: "POST",
+      method: options?.method ?? "POST",
       signal: controller.signal,
       ...(body
         ? {
@@ -401,7 +408,8 @@ async function requestTurnAction<T>(path: string, body?: object): Promise<T> {
   } catch (error) {
     if (controller.signal.aborted) {
       const where =
-        path === "/api/v1/sessions" ? "session list" : "conversation";
+        options?.timeoutTarget ??
+        (path === "/api/v1/sessions" ? "session list" : "conversation");
       throw new Error(`Request timed out. Check the ${where} before retrying.`);
     }
     throw error;
@@ -614,11 +622,24 @@ export function forkSession(
     ...(input?.title !== undefined ? { title: input.title } : {}),
     clientRequestId: input?.clientRequestId ?? generateClientRequestId(),
   };
-  return requestJson<ForkSessionResult>(`/api/v1/sessions/${encodedId}/fork`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  return requestTurnAction<ForkSessionResult>(
+    `/api/v1/sessions/${encodedId}/fork`,
+    body,
+    { method: "POST", timeoutTarget: "session list" },
+  );
+}
+
+export function deleteSession(
+  sessionId: string,
+  ownerNodeId: string,
+): Promise<{ deleted: true; sessionId: string }> {
+  const encodedId = encodeURIComponent(sessionId);
+  const params = new URLSearchParams({ ownerNodeId });
+  return requestTurnAction<{ deleted: true; sessionId: string }>(
+    `/api/v1/sessions/${encodedId}?${params.toString()}`,
+    undefined,
+    { method: "DELETE", timeoutTarget: "session list" },
+  );
 }
 
 export function fetchPodiumWorkspaces(options?: {
