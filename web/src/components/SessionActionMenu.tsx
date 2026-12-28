@@ -715,7 +715,7 @@ export function SessionActionMenuSurface({
           role={mode === "popover" ? "menuitem" : undefined}
           tabIndex={mode === "popover" ? -1 : undefined}
           aria-disabled={forkDisabled || undefined}
-          onClick={() => runAction(model.onFork!, forkDisabled)}
+          onClick={() => runAction(model.onFork!, forkDisabled, true)}
           className={itemClass(forkDisabled)}
         >
           <GitFork className={iconClass(forkDisabled)} />
@@ -743,7 +743,7 @@ export function SessionActionMenuSurface({
           role={mode === "popover" ? "menuitem" : undefined}
           tabIndex={mode === "popover" ? -1 : undefined}
           aria-disabled={deleteDisabled || undefined}
-          onClick={() => runAction(model.onDelete!, deleteDisabled)}
+          onClick={() => runAction(model.onDelete!, deleteDisabled, true)}
           className={destructiveClass(deleteDisabled)}
         >
           <Trash2 className="size-4 shrink-0" />
@@ -880,6 +880,7 @@ export function ForkSessionDialog({
 }: ForkDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const defaultTitle = deriveForkTitle(session.title);
   const agentLabel = AGENT_DISPLAY[session.agentId]?.label ?? session.agentId;
   const normalizedTitle = normalizeSessionTitle(title);
@@ -888,6 +889,13 @@ export function ForkSessionDialog({
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
+    const prev =
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body &&
+      !dialog.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    returnFocusRef.current = prev;
     if (dialog.showModal) {
       if (!dialog.open) dialog.showModal();
     } else {
@@ -896,6 +904,16 @@ export function ForkSessionDialog({
     inputRef.current?.focus({ preventScroll: true });
     return () => {
       dialog.close?.();
+      const target = returnFocusRef.current;
+      returnFocusRef.current = null;
+      if (
+        target?.isConnected &&
+        (document.activeElement === null ||
+          document.activeElement === document.body ||
+          dialog.contains(document.activeElement))
+      ) {
+        target.focus({ preventScroll: true });
+      }
     };
   }, []);
 
@@ -1108,6 +1126,7 @@ export function DeleteSessionDialog({
 }: DeleteDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const agentLabel = AGENT_DISPLAY[session.agentId]?.label ?? session.agentId;
   const hostProse = formatDialogHostProse(ownerName);
   const confirmBlocked = submitting || Boolean(hostStatus);
@@ -1115,6 +1134,13 @@ export function DeleteSessionDialog({
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
+    const prev =
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body &&
+      !dialog.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    returnFocusRef.current = prev;
     if (dialog.showModal) {
       if (!dialog.open) dialog.showModal();
     } else {
@@ -1124,6 +1150,16 @@ export function DeleteSessionDialog({
     cancelButtonRef.current?.focus({ preventScroll: true });
     return () => {
       dialog.close?.();
+      const target = returnFocusRef.current;
+      returnFocusRef.current = null;
+      if (
+        target?.isConnected &&
+        (document.activeElement === null ||
+          document.activeElement === document.body ||
+          dialog.contains(document.activeElement))
+      ) {
+        target.focus({ preventScroll: true });
+      }
     };
   }, []);
 

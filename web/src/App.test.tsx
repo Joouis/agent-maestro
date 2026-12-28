@@ -3114,3 +3114,33 @@ it("retires an open remote DeleteSessionDialog when endpoint_status SSE clears h
     expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
   });
 });
+
+it("restores focus to the actions trigger when cancelling Fork or Delete opened from the desktop popover", async () => {
+  await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  const actionsTrigger = screen.getByTestId("session-actions-button");
+
+  // Fork dialog Cancel restores focus to the header overflow trigger.
+  fireEvent.click(actionsTrigger);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork" }));
+  expect(screen.getByRole("dialog", { name: "Fork session" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Fork session" })).toBeNull();
+  });
+  expect(document.activeElement).toBe(actionsTrigger);
+
+  // Delete dialog Cancel restores focus to the header overflow trigger.
+  fireEvent.click(actionsTrigger);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  expect(screen.getByRole("dialog", { name: "Delete session" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+  expect(document.activeElement).toBe(actionsTrigger);
+});

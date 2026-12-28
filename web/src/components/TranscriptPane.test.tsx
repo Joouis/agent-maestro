@@ -4633,7 +4633,18 @@ describe("TranscriptPane", () => {
       screen.getByRole("heading", { level: 2, name: "Touch Session" }),
     ).toBeTruthy();
     fireEvent.click(screen.getByTestId("session-actions-button"));
-    expect(screen.getByRole("button", { name: "Rename" })).toBeTruthy();
+    const renameBtn = screen.getByRole("button", { name: "Rename" });
+    expect(renameBtn).toBeTruthy();
+
+    // Choosing Rename from the menu on a narrow/coarse header and cancelling
+    // must restore focus to the overflow actions trigger instead of document.body.
+    fireEvent.click(renameBtn);
+    const renameInput = screen.getByLabelText("Session title");
+    expect(document.activeElement).toBe(renameInput);
+    fireEvent.keyDown(renameInput, { key: "Escape" });
+    expect(document.activeElement).toBe(
+      screen.getByTestId("session-actions-button"),
+    );
   });
 
   it("clips approval card dock horizontally and wraps long titles/commands without page overflow", () => {

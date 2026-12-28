@@ -3713,6 +3713,7 @@ export class CodexDriver implements AgentDriver {
           this.createdSessions.delete(nativeId);
           this.activeTails.delete(nativeId);
           this.idToPath.delete(nativeId);
+          this.retainClosingGuard(nativeId, runtime.client);
           runtime.client.close();
           this.onSessionCb?.({
             type: "session_removed",
@@ -3729,6 +3730,7 @@ export class CodexDriver implements AgentDriver {
       this.clearIdleTimer(runtime);
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
+      this.retainClosingGuard(nativeId, runtime.client);
       runtime.client.close();
       if (hasDisk) {
         void this.emitSessionUpdateForThread(nativeId);
@@ -5574,6 +5576,11 @@ export class CodexDriver implements AgentDriver {
     this.disposed = true;
     this.stopWatching();
 
+    for (const guards of this.closingSessionGuards.values()) {
+      for (const client of guards) {
+        client.close();
+      }
+    }
     for (const runtime of Array.from(this.runtimes.values())) {
       this.clearIdleTimer(runtime);
       if (runtime.mode === "managed") {
@@ -6784,6 +6791,7 @@ export class CodexDriver implements AgentDriver {
       this.clearIdleTimer(runtime);
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
+      this.retainClosingGuard(nativeId, runtime.client);
       runtime.client.close();
       await this.handlePostRuntimeClose(nativeId, failureReason);
       return;
@@ -6887,6 +6895,7 @@ export class CodexDriver implements AgentDriver {
       );
       this.runtimes.delete(runtime.nativeId);
       this.runtimeConfigSnapshots.delete(runtime.nativeId);
+      this.retainClosingGuard(runtime.nativeId, runtime.client);
       runtime.client.close();
       void this.handlePostRuntimeClose(runtime.nativeId);
     };

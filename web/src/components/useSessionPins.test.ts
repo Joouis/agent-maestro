@@ -279,14 +279,40 @@ it("keeps deleted sessions filtered across fetchPins refreshes and in-flight set
     );
     expect(result.current.unavailable).toEqual([]);
 
-    // Once an authoritative session update clears the pruned ID, the pin can reappear.
+    // Re-adding the same peer (same nodeId) with a brand-new endpoint ID must keep
+    // the deleted remote pin suppressed across refreshes until cleared under the new ID.
+    const readdedPeer = {
+      id: "ep2",
+      nodeId: "peer-node",
+      enabled: true,
+      status: "connected",
+    } as EndpointPublicView;
+    rerender({ listRows: remainingRows, revision: 3, eps: [readdedPeer] });
+    await waitFor(() =>
+      expect(list.mock.calls.length).toBeGreaterThanOrEqual(4),
+    );
+    expect(result.current.byId.has("ep:ep2:codex:peer-del")).toBe(false);
+    expect(result.current.unavailable).toEqual([]);
+
+    // Clearing via the new federated ID clears the old stable-reference marker too.
     act(() => {
       result.current.clearPrunedSessionId("codex:del");
+      result.current.clearPrunedSessionId("ep:ep2:codex:peer-del");
     });
-    rerender({ listRows: initialRows, revision: 3, eps: endpoints });
-    await waitFor(() =>
-      expect(result.current.byId.has("codex:del")).toBe(true),
-    );
+    rerender({
+      listRows: [
+        initialRows[0],
+        { id: "ep:ep2:codex:peer-del", endpointId: "ep2" } as UnifiedSession,
+        initialRows[2],
+        initialRows[3],
+      ],
+      revision: 4,
+      eps: [readdedPeer],
+    });
+    await waitFor(() => {
+      expect(result.current.byId.has("codex:del")).toBe(true);
+      expect(result.current.byId.has("ep:ep2:codex:peer-del")).toBe(true);
+    });
   } finally {
     unmount();
     list.mockRestore();

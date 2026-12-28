@@ -1,8 +1,10 @@
 import * as assert from "assert";
+import { execFile } from "child_process";
 import { createHash } from "crypto";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { promisify } from "util";
 
 import { type AcpTransport } from "../../agents/drivers/acpClient";
 import { AgyDriver } from "../../agents/drivers/agyDriver";
@@ -22,13 +24,17 @@ import { probeCodexWriterForDelete } from "../../agents/drivers/codexExternalRep
 import { CopilotDriver } from "../../agents/drivers/copilotDriver";
 import { AgentControlError } from "../../agents/types";
 
+const execFileAsync = promisify(execFile);
+
 class MockCodexTransport implements CodexRpcTransport {
   sent: Array<Record<string, unknown>> = [];
   closed = false;
   closeAndWaitResult = true;
   closeAndWaitCalls = 0;
+  deferExitOnClose = false;
   private lineHandler?: (line: string) => void;
   private closeHandler?: (reason?: string) => void;
+  private exited = false;
   private resolveExit?: () => void;
   private readonly exitPromise: Promise<void>;
 
@@ -53,12 +59,22 @@ class MockCodexTransport implements CodexRpcTransport {
     this.lineHandler?.(JSON.stringify(payload));
   }
 
+  finishExit(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit?.();
+  }
+
   close(): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
-    this.resolveExit?.();
+    if (!this.deferExitOnClose) {
+      this.finishExit();
+    }
     this.closeHandler?.("closed");
   }
 
@@ -71,7 +87,7 @@ class MockCodexTransport implements CodexRpcTransport {
   }
 
   waitForExit(): Promise<void> {
-    return this.closed ? Promise.resolve() : this.exitPromise;
+    return this.exited ? Promise.resolve() : this.exitPromise;
   }
 
   onLine(handler: (line: string) => void): void {
@@ -88,15 +104,23 @@ class MockClaudeTransport implements ClaudeStreamTransport {
   closed = false;
   closeAndWaitResult = true;
   closeAndWaitCalls = 0;
+  deferExitOnClose = false;
   private lineHandler?: (line: string) => void;
   private closeHandler?: (reason?: string) => void;
+  private exited = false;
+  private resolveExit!: () => void;
+  private readonly exitPromise: Promise<void>;
 
   constructor(
     private readonly onSend?: (
       msg: Record<string, unknown>,
       transport: MockClaudeTransport,
     ) => void,
-  ) {}
+  ) {
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
+  }
 
   send(line: string): void {
     const parsed = JSON.parse(line) as Record<string, unknown>;
@@ -108,11 +132,22 @@ class MockClaudeTransport implements ClaudeStreamTransport {
     this.lineHandler?.(JSON.stringify(payload));
   }
 
+  finishExit(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit();
+  }
+
   close(): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    if (!this.deferExitOnClose) {
+      this.finishExit();
+    }
     this.closeHandler?.("closed");
   }
 
@@ -122,6 +157,10 @@ class MockClaudeTransport implements ClaudeStreamTransport {
       this.close();
     }
     return this.closeAndWaitResult;
+  }
+
+  waitForExit(): Promise<void> {
+    return this.exited ? Promise.resolve() : this.exitPromise;
   }
 
   onLine(handler: (line: string) => void): void {
@@ -913,6 +952,68 @@ suite("Session Delete Drivers", () => {
         driver.dispose();
       }
     });
+
+    test("retains closing guard after ordinary idle teardown until Codex child exits", async () => {
+      const codexHome = path.join(tmpDir, "codex-ordinary-idle-exit");
+      const nativeId = "codex-ordinary-idle-1";
+      await seedCodexRollout(codexHome, nativeId);
+
+      const transports: MockCodexTransport[] = [];
+      const driver = new CodexDriver({
+        getCodexHome: () => codexHome,
+        managedIdleTimeoutMs: 20,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const t = new MockCodexTransport((msg, tr) => {
+            if (msg.method === "initialize") {
+              tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
+            } else if (msg.method === "thread/resume") {
+              tr.emit({
+                id: msg.id,
+                result: { thread: { id: nativeId } },
+              });
+            } else if (msg.method === "turn/start") {
+              tr.emit({ id: msg.id, result: { turnId: "t1" } });
+              setTimeout(() => {
+                tr.emit({
+                  method: "turn/completed",
+                  params: { threadId: nativeId, turn: { id: "t1" } },
+                });
+              }, 5);
+            } else if (msg.method === "thread/queue/list") {
+              tr.emit({ id: msg.id, result: { data: [] } });
+            } else if (msg.method === "thread/delete") {
+              tr.emit({ id: msg.id, result: {} });
+            }
+          });
+          if (transports.length === 0) {
+            t.deferExitOnClose = true;
+          }
+          transports.push(t);
+          return new CodexAppServerClient({ ...opts, transport: t });
+        },
+      });
+
+      try {
+        await driver.sendMessage(nativeId, { text: "hello" });
+        for (let i = 0; i < 100 && !transports[0]?.closed; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.strictEqual(transports[0]?.closed, true);
+
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
   });
 
   suite("ClaudeDriver.deleteSession", () => {
@@ -1184,6 +1285,103 @@ suite("Session Delete Drivers", () => {
         await driver.deleteSession(nativeId);
         assert.strictEqual(transports[0].closeAndWaitCalls, 1);
         assert.strictEqual(await driver.getSession(nativeId), undefined);
+      } finally {
+        driver.dispose();
+      }
+    });
+
+    test("retains closing guard after ordinary idle teardown until Claude child exits", async () => {
+      const claudeHome = path.join(tmpDir, "claude-ordinary-idle-exit");
+      const nativeId = "claude-ordinary-idle-1";
+      const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
+
+      const transports: MockClaudeTransport[] = [];
+      const driver = new ClaudeDriver({
+        getClaudeHome: () => claudeHome,
+        managedIdleTimeoutMs: 20,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+        createStreamClient: (opts) => {
+          const t = new MockClaudeTransport((msg, tr) => {
+            if (msg.type === "control_request") {
+              const req = msg.request as Record<string, unknown>;
+              if (req.subtype === "initialize") {
+                tr.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: msg.request_id,
+                    response: { current_permission_mode: "default" },
+                  },
+                });
+              }
+            } else if (msg.type === "user") {
+              tr.emit({
+                type: "result",
+                subtype: "success",
+                is_error: false,
+                session_id: nativeId,
+              });
+            }
+          });
+          t.deferExitOnClose = true;
+          transports.push(t);
+          return new ClaudeStreamClient({ ...opts, transport: t });
+        },
+      });
+
+      try {
+        await driver.sendMessage(nativeId, { text: "hello" });
+        for (let i = 0; i < 100 && !transports[0]?.closed; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.strictEqual(transports[0]?.closed, true);
+
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(await exists(filePath), true);
+
+        transports[0].finishExit();
+        await new Promise((r) => setTimeout(r, 10));
+        await driver.deleteSession(nativeId);
+        assert.strictEqual(await exists(filePath), false);
+      } finally {
+        transports[0]?.finishExit();
+        driver.dispose();
+      }
+    });
+
+    test("fails closed without hanging when a FIFO occupies the tombstone path", async () => {
+      if (process.platform === "win32") {
+        return;
+      }
+      const claudeHome = path.join(tmpDir, "claude-fifo-tombstone");
+      const nativeId = "claude-fifo-1";
+      const filePath = await seedClaudeSession(claudeHome, "proj-a", nativeId);
+      const tombstoneDir = path.join(
+        claudeHome,
+        "state",
+        "deleted-transcripts",
+      );
+      await fsPromises.mkdir(tombstoneDir, { recursive: true });
+      const hash = createHash("sha256")
+        .update(`proj-a/${nativeId}.jsonl`.toLowerCase(), "utf8")
+        .digest("hex");
+      const fifoPath = path.join(tombstoneDir, hash);
+      await execFileAsync("mkfifo", [fifoPath]);
+
+      const driver = new ClaudeDriver({
+        getClaudeHome: () => claudeHome,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+      });
+
+      try {
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "unsupported",
+        });
+        assert.strictEqual(await exists(filePath), true);
       } finally {
         driver.dispose();
       }

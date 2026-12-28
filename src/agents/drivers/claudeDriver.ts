@@ -75,6 +75,7 @@ import {
 import {
   FORK_SOURCE_MAX_BYTES,
   O_NOFOLLOW_FLAG,
+  O_NONBLOCK_FLAG,
   SAFE_NATIVE_ID_PATTERN,
   type SerializedCwdIdentity,
   assertSafeDescendantDir,
@@ -4251,6 +4252,7 @@ export class ClaudeDriver implements AgentDriver {
       if (owners.has(nativeId)) {
         this.clearIdleTimer(currentRuntime);
         this.runtimes.delete(nativeId);
+        this.retainClosingClient(nativeId, currentRuntime.client);
         currentRuntime.client.close();
         void this.emitSessionUpdateForThread(nativeId);
         throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
@@ -5490,7 +5492,10 @@ export class ClaudeDriver implements AgentDriver {
       .digest("hex");
     const targetPath = path.join(dirPath, hash);
     const flags =
-      fs.constants.O_CREAT | fs.constants.O_WRONLY | O_NOFOLLOW_FLAG;
+      fs.constants.O_CREAT |
+      fs.constants.O_WRONLY |
+      O_NOFOLLOW_FLAG |
+      O_NONBLOCK_FLAG;
     let fh: fsPromises.FileHandle | undefined;
     try {
       fh = await fsPromises.open(targetPath, flags, 0o600);
@@ -5508,10 +5513,12 @@ export class ClaudeDriver implements AgentDriver {
         throw error;
       }
       const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === "ELOOP" || code === "EISDIR") {
+      if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO") {
         throw new AgentControlError(
           "unsupported",
-          "Refusing to write Claude deletion tombstone to symlink or directory",
+          code === "ENXIO"
+            ? "Refusing to write Claude deletion tombstone to special file"
+            : "Refusing to write Claude deletion tombstone to symlink or directory",
         );
       }
       throw error;
@@ -6310,6 +6317,11 @@ export class ClaudeDriver implements AgentDriver {
     }
     this.connectingClients.clear();
 
+    for (const clients of this.closingClientsBySession.values()) {
+      for (const client of clients) {
+        client.close();
+      }
+    }
     for (const runtime of Array.from(this.runtimes.values())) {
       this.clearIdleTimer(runtime);
       runtime.client.close();
@@ -7382,6 +7394,7 @@ export class ClaudeDriver implements AgentDriver {
       this.clearIdleTimer(runtime);
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
+      this.retainClosingClient(nativeId, runtime.client);
       runtime.client.close();
       await this.handlePostRuntimeClose(nativeId);
       return;
@@ -7519,6 +7532,7 @@ export class ClaudeDriver implements AgentDriver {
       );
       this.runtimes.delete(runtime.nativeId);
       this.runtimeConfigSnapshots.delete(runtime.nativeId);
+      this.retainClosingClient(runtime.nativeId, runtime.client);
       runtime.client.close();
       void this.handlePostRuntimeClose(runtime.nativeId);
     };

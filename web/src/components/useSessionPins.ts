@@ -80,17 +80,50 @@ export function useSessionPins(
   const primary = useRef(node);
   const endpointsRef = useRef(endpoints);
   endpointsRef.current = endpoints;
+  const resolvePrunedPinRef = (
+    sessionId: string,
+    eps: EndpointPublicView[],
+  ): SessionPin | undefined => {
+    if (sessionId.startsWith("ep:")) {
+      const secondColon = sessionId.indexOf(":", 3);
+      if (secondColon > 3) {
+        const epId = sessionId.slice(3, secondColon);
+        const rawSessionId = sessionId.slice(secondColon + 1);
+        const epNodeId = eps.find((ep) => ep.id === epId)?.nodeId;
+        if (epNodeId && rawSessionId) {
+          return { sessionId: rawSessionId, nodeId: epNodeId };
+        }
+      }
+      return undefined;
+    }
+    return { sessionId };
+  };
+  const samePinRef = (a: SessionPin, b: SessionPin): boolean =>
+    a.sessionId === b.sessionId &&
+    (a.nodeId ?? undefined) === (b.nodeId ?? undefined);
   const matchesPrunedPin = (
     pin: SessionPin,
     pruned: Set<string>,
     eps: EndpointPublicView[],
   ): boolean => {
     const target = pinTarget(pin, eps);
-    if (target) return pruned.has(target);
+    if (target && pruned.has(target)) return true;
     for (const ref of prunedPinsRef.current.values()) {
-      if (ref.sessionId === pin.sessionId && ref.nodeId === pin.nodeId) {
+      if (samePinRef(ref, pin)) {
         return true;
       }
+    }
+    return false;
+  };
+  const isSessionIdPruned = (
+    sessionId: string,
+    eps: EndpointPublicView[],
+  ): boolean => {
+    if (prunedIdsRef.current.has(sessionId)) return true;
+    const resolved = resolvePrunedPinRef(sessionId, eps);
+    if (!resolved) return false;
+    for (const ref of prunedPinsRef.current.values()) {
+      if (samePinRef(ref, resolved)) return true;
     }
     return false;
   };
@@ -224,7 +257,7 @@ export function useSessionPins(
         prev,
         visible,
         selected,
-        (id) => retired(id) || prunedIdsRef.current.has(id),
+        (id) => retired(id) || isSessionIdPruned(id, endpointsRef.current),
       ),
     );
   }, [visible, selected, node, active, retired, prunedIds]);
@@ -248,7 +281,7 @@ export function useSessionPins(
           removedRef = true;
         }
         for (const [id, ref] of prunedPinsRef.current.entries()) {
-          if (ref.sessionId === pin.sessionId && ref.nodeId === pin.nodeId) {
+          if (samePinRef(ref, pin)) {
             prunedPinsRef.current.delete(id);
             prunedIdsRef.current.delete(id);
             removedRef = true;
@@ -292,42 +325,46 @@ export function useSessionPins(
     },
     unpin: (pin: SessionPin) => void change(pin, false),
     clearPrunedSessionId: (sessionId: string) => {
-      const deletedId = prunedIdsRef.current.delete(sessionId);
-      const deletedRef = prunedPinsRef.current.delete(sessionId);
-      if (deletedId || deletedRef) {
+      let changed = prunedIdsRef.current.delete(sessionId);
+      const savedRef = prunedPinsRef.current.get(sessionId);
+      if (prunedPinsRef.current.delete(sessionId)) {
+        changed = true;
+      }
+      const matchRef =
+        savedRef ?? resolvePrunedPinRef(sessionId, endpointsRef.current);
+      if (matchRef) {
+        for (const [id, ref] of prunedPinsRef.current.entries()) {
+          if (samePinRef(ref, matchRef)) {
+            prunedPinsRef.current.delete(id);
+            prunedIdsRef.current.delete(id);
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
         setPrunedIds(new Set(prunedIdsRef.current));
       }
     },
     pruneDeletedPins: (sessionIds: readonly string[]) => {
       if (!sessionIds.length) return;
       const targets = new Set(sessionIds);
-      let added = false;
+      let changed = false;
       for (const id of targets) {
         if (!prunedIdsRef.current.has(id)) {
           prunedIdsRef.current.add(id);
-          added = true;
+          changed = true;
         }
-        const existing = byId.get(id);
-        if (existing) {
-          prunedPinsRef.current.set(id, existing);
-        } else if (id.startsWith("ep:")) {
-          const secondColon = id.indexOf(":", 3);
-          if (secondColon > 3) {
-            const epId = id.slice(3, secondColon);
-            const rawSessionId = id.slice(secondColon + 1);
-            const epNodeId = endpointsRef.current.find(
-              (ep) => ep.id === epId,
-            )?.nodeId;
-            if (epNodeId && rawSessionId) {
-              prunedPinsRef.current.set(id, {
-                sessionId: rawSessionId,
-                nodeId: epNodeId,
-              });
-            }
+        const ref =
+          byId.get(id) ?? resolvePrunedPinRef(id, endpointsRef.current);
+        if (ref) {
+          const prevRef = prunedPinsRef.current.get(id);
+          if (!prevRef || !samePinRef(prevRef, ref)) {
+            prunedPinsRef.current.set(id, ref);
+            changed = true;
           }
         }
       }
-      if (added) {
+      if (changed) {
         setPrunedIds(new Set(prunedIdsRef.current));
       }
       setPins((prev) => {
@@ -338,8 +375,12 @@ export function useSessionPins(
           endpointsRef.current,
         );
       });
-      setExtra((prev) => prev.filter((s) => !targets.has(s.id)));
-      setRecent((prev) => prev.filter((s) => !targets.has(s.id)));
+      setExtra((prev) =>
+        prev.filter((s) => !isSessionIdPruned(s.id, endpointsRef.current)),
+      );
+      setRecent((prev) =>
+        prev.filter((s) => !isSessionIdPruned(s.id, endpointsRef.current)),
+      );
     },
   };
 }

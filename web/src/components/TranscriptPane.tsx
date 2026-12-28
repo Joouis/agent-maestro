@@ -320,7 +320,7 @@ export function TranscriptPane({
     if (!editingTitle) {
       if (restoreFocusOnCloseRef.current) {
         restoreFocusOnCloseRef.current = false;
-        renameTriggerRef.current?.focus();
+        (renameTriggerRef.current ?? actionsTriggerRef.current)?.focus();
       }
       return;
     }

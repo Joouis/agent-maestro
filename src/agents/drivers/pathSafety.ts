@@ -19,6 +19,8 @@ export const FORK_SIDECAR_MAX_BYTES = 16 * 1024;
 export const FORK_SOURCE_MAX_BYTES = 128 * 1024 * 1024;
 export const O_NOFOLLOW_FLAG =
   typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+export const O_NONBLOCK_FLAG =
+  typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
 
 export interface SerializedCwdIdentity {
   canonicalPath: string;
