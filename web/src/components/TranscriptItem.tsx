@@ -48,6 +48,7 @@ import {
   indexTurns,
   visibleProse,
 } from "./turnPresentation";
+import { useAutoHideScrollbar } from "./useAutoHideScrollbar";
 import type { GroupChoices, ToolChoices } from "./useTurnActivity";
 import { type QuestionReply, presentUserMessage } from "./userMessage";
 
@@ -774,6 +775,7 @@ function ToolPayload({
   footer?: ReactNode;
 }) {
   const error = label === "Error output";
+  const showScrollbar = useAutoHideScrollbar();
   return (
     <div
       role="group"
@@ -798,8 +800,9 @@ function ToolPayload({
       </div>
       {text && (
         <pre
+          onScroll={(event) => showScrollbar(event.currentTarget)}
           className={
-            "overflow-auto font-mono text-xs leading-snug wrap-anywhere whitespace-pre-wrap " +
+            "scrollbar-auto-hide overflow-auto font-mono text-xs leading-snug wrap-anywhere whitespace-pre-wrap " +
             (label === "Input" ? "max-h-48" : "max-h-72")
           }
         >

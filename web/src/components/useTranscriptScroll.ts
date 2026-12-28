@@ -9,9 +9,9 @@ import {
 
 import { type TranscriptBlock, workStepReadingKey } from "./TranscriptItem";
 import type { Prompt } from "./promptIndex";
+import { useAutoHideScrollbar } from "./useAutoHideScrollbar";
 
 const LOAD_EARLIER_DISTANCE_PX = 300;
-const SCROLLBAR_HIDE_DELAY_MS = 600;
 
 // A missing entry means follow the live end. A group shares its first step's key.
 export interface ReadingPosition {
@@ -160,7 +160,7 @@ export function useTranscriptScroll({
   const localPositions = useRef(new Map<string, ReadingPosition>());
   const memory = positions ?? localPositions.current;
   const lastTop = useRef(0);
-  const hideScrollbar = useRef<number | undefined>(undefined);
+  const showScrollbar = useAutoHideScrollbar(sessionId);
   const [showJumpButton, setShowJumpButton] = useState(false);
 
   const jumpToLatest = useCallback(() => {
@@ -296,11 +296,7 @@ export function useTranscriptScroll({
     lastTop.current = top;
     if (clamped) return;
     // Only reader movement reaches here. Keep scroll feedback out of React renders.
-    view.toggleAttribute("data-scrolling", true);
-    window.clearTimeout(hideScrollbar.current);
-    hideScrollbar.current = window.setTimeout(() => {
-      view.removeAttribute("data-scrolling");
-    }, SCROLLBAR_HIDE_DELAY_MS);
+    showScrollbar(view);
 
     if (end - top <= 2) {
       memory.delete(sessionId);
@@ -310,7 +306,7 @@ export function useTranscriptScroll({
     rememberPosition();
     setShowJumpButton(true);
     if (movingUp && top <= LOAD_EARLIER_DISTANCE_PX) onNearTop?.();
-  }, [memory, sessionId, rememberPosition, onNearTop]);
+  }, [memory, sessionId, rememberPosition, onNearTop, showScrollbar]);
 
   const align = useCallback(
     (rendered?: TranscriptBlock[]) => {
@@ -355,7 +351,6 @@ export function useTranscriptScroll({
   useLayoutEffect(() => {
     lastTop.current = 0;
     setShowJumpButton(false);
-    return () => window.clearTimeout(hideScrollbar.current);
   }, [sessionId]);
 
   useLayoutEffect(

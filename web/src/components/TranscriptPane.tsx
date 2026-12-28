@@ -1590,7 +1590,7 @@ export function TranscriptPane({
                 focused.bottom - bottom,
               );
           }}
-          className="podium-transcript flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
+          className="podium-transcript scrollbar-auto-hide flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
         >
           {earlierTurns && (
             <div className="mb-3 flex justify-center">

@@ -69,6 +69,7 @@ import {
   useUnreadResults,
   waiting,
 } from "./sessionViews";
+import { useAutoHideScrollbar } from "./useAutoHideScrollbar";
 import { useNarrowLayout } from "./useNarrowLayout";
 import { type SessionPins, sidebarEligible } from "./useSessionPins";
 
@@ -162,6 +163,7 @@ function SessionList({
   onRefresh: () => void;
 }) {
   const list = useRef<HTMLDivElement>(null);
+  const showScrollbar = useAutoHideScrollbar();
   const [pull, setPull] = useState<number | "released">(0);
   const refresh = useEffectEvent(onRefresh);
   useEffect(() => {
@@ -238,14 +240,15 @@ function SessionList({
   const offset = refreshing ? 36 : 112 * (1 - Math.exp(-distance / 140));
   const settle = distance
     ? ""
-    : "motion-safe:transition-transform motion-safe:duration-300 motion-safe:ease-out";
+    : "max-md:motion-safe:transition-transform max-md:motion-safe:duration-300 max-md:motion-safe:ease-out";
   return (
     <div className="relative min-h-0 flex-1 overflow-hidden">
       <div
         ref={list}
         role="region"
         aria-label="Session list"
-        className={`h-full overflow-x-hidden overflow-y-auto p-2 max-md:overscroll-y-none ${settle}`}
+        onScroll={(event) => showScrollbar(event.currentTarget)}
+        className={`h-full overflow-x-hidden overflow-y-auto p-2 max-md:overscroll-y-none md:scrollbar-auto-hide ${settle}`}
         style={{ transform: `translateY(${offset}px)` }}
       >
         {children}

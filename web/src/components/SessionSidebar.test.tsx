@@ -21,6 +21,7 @@ import {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -152,6 +153,18 @@ function renderSidebar(overrides: Partial<SidebarProps> = {}) {
 }
 
 describe("SessionSidebar", () => {
+  it("auto-hides the session list scrollbar in the two-pane layout", () => {
+    vi.useFakeTimers();
+    renderSidebar({ sessions: [makeSession({})] });
+    const list = screen.getByRole("region", { name: "Session list" });
+    expect(list.classList.contains("md:scrollbar-auto-hide")).toBe(true);
+    expect(list.hasAttribute("data-scrolling")).toBe(false);
+    fireEvent.scroll(list);
+    expect(list.hasAttribute("data-scrolling")).toBe(true);
+    vi.advanceTimersByTime(600);
+    expect(list.hasAttribute("data-scrolling")).toBe(false);
+  });
+
   it("offers diagnostics when none of the agents can create a chat", () => {
     const onOpenDoctorModal = vi.fn();
     renderSidebar({
