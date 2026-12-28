@@ -70,9 +70,9 @@ When you open Podium directly on the session computer via localhost, you can [pr
 
 You start a Claude Code chat in Podium to fix a login redirect loop. By the time you step away, Claude has a patch ready and needs permission to test it.
 
-On your phone, inspect `login.ts` and check the project and command. Tap **Allow once** to run `pnpm test login.test.ts`. When the tests pass, ask Claude to cover expired sessions too.
+On your phone, inspect `login.ts` and confirm that Claude wants to run `pnpm test login.test.ts` in `/studio/web`. Choose **Allow for session** for matching `pnpm test` commands or **Allow once** for this run. When the tests pass, ask Claude to cover expired sessions too.
 
-![On the desktop, Claude asks to run the regression test. On the phone, the same conversation shows all four tests passing after the follow-up.](assets/demo/handoff.png)
+![Desktop and phone show the same Claude session waiting for approval to run pnpm test login.test.ts in /studio/web. Both offer Allow for session, Allow once, and Decline.](assets/demo/handoff.png)
 
 [Step through the demo](https://agent-maestro.joouis.dev/#demo) · [Read `login.ts` on desktop](website/public/demo/desktop.png) · [See the diff and redirect flow](assets/demo/review.png)
 

@@ -14,17 +14,17 @@ const steps = [
     label: "File",
     title: "Read the change",
     detail:
-      "Tap login.ts in the conversation. The redirect now waits for the session to load.",
+      "Tap login.ts in the conversation. The redirect now waits for the session to be saved.",
     image: "inspect",
-    alt: "The source preview highlights the line that waits for session.refresh() in login.ts.",
+    alt: "Line 15 of login.ts highlights await saveSession(user) just before the redirect.",
   },
   {
     label: "Test",
-    title: "Approve one test run",
+    title: "Approve the tests",
     detail:
-      "Check the folder and command, then choose Allow once. The tests run on your computer.",
+      "Check the folder and command. Tap “Allow for session” to approve matching pnpm test commands.",
     image: "approve",
-    alt: "Claude requests permission to run pnpm test login.test.ts in /studio/web. The choices include Allow once and Decline.",
+    alt: "Claude asks to run pnpm test login.test.ts in /studio/web. The options are Allow for session, Allow once and Decline.",
   },
   {
     label: "Reply",
