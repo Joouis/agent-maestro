@@ -4111,6 +4111,147 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       } finally {
         dlDriver.dispose();
       }
+
+      // 4. Permission downgrade started while enqueueSessionMessage is waiting
+      //    for `queueChains` MUST complete (applying `thread/settings/update`)
+      //    before `enqueueSessionMessage` reserves admission and sends `thread/queue/add`.
+      const raceId = "00000000-0000-4000-8000-000000000994";
+      await fs.writeFile(
+        path.join(
+          sessionsDayDir,
+          `rollout-2026-12-29T10-15-00-${raceId}.jsonl`,
+        ),
+        JSON.stringify({
+          timestamp: "2026-12-29T10:15:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: raceId,
+            timestamp: "2026-12-29T10:15:00.000Z",
+            cwd: tmpDir,
+            source: "cli",
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      let holdBlockerList = false;
+      let releaseBlockerList: (() => void) | undefined;
+      let markBlockerListStarted!: () => void;
+      const blockerListStarted = new Promise<void>((resolve) => {
+        markBlockerListStarted = resolve;
+      });
+      let holdSettingsRpc = false;
+      let releaseSettingsRpc: (() => void) | undefined;
+      let markSettingsRpcStarted!: () => void;
+      const settingsRpcStarted = new Promise<void>((resolve) => {
+        markSettingsRpcStarted = resolve;
+      });
+      const raceRpcs: string[] = [];
+
+      const raceDriver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const transport = new ScriptedTransport(async (method, params) => {
+            raceRpcs.push(method);
+            if (method === "thread/resume") {
+              return {
+                result: {
+                  approvalPolicy: "never",
+                  sandbox: { type: "dangerFullAccess" },
+                  thread: { id: raceId, status: { type: "idle" }, turns: [] },
+                },
+              };
+            }
+            if (method === "thread/queue/start") {
+              return { result: { started: true } };
+            }
+            if (method === "thread/queue/list") {
+              if (holdBlockerList) {
+                holdBlockerList = false;
+                markBlockerListStarted();
+                await new Promise<void>((resolve) => {
+                  releaseBlockerList = resolve;
+                });
+              }
+              return { result: { data: [], nextCursor: null } };
+            }
+            if (method === "thread/settings/update") {
+              if (holdSettingsRpc) {
+                holdSettingsRpc = false;
+                markSettingsRpcStarted();
+                await new Promise<void>((resolve) => {
+                  releaseSettingsRpc = resolve;
+                });
+              }
+              return { result: {} };
+            }
+            if (method === "thread/queue/add") {
+              const p = params as {
+                input?: Array<{ text?: string }>;
+                clientUserMessageId?: string;
+              };
+              return {
+                result: {
+                  queuedSubmission: {
+                    id: "cx-race-1",
+                    clientUserMessageId: p.clientUserMessageId,
+                    input: p.input ?? [],
+                  },
+                },
+              };
+            }
+            return { result: {} };
+          });
+          return new CodexAppServerClient({ ...opts, transport });
+        },
+      });
+      try {
+        // Load an idle runtime with full-access permissions.
+        await raceDriver.resumeSessionQueue(raceId);
+        raceRpcs.length = 0;
+
+        // Hold `queueChains` with an in-flight queue read so enqueue waits on the chain.
+        holdBlockerList = true;
+        const blockerReadP = raceDriver.getSessionQueue(raceId);
+        await blockerListStarted;
+
+        const enqueueP = raceDriver.enqueueSessionMessage(raceId, {
+          text: "Must wait for downgrade started while queued",
+        });
+        // Yield so enqueue passes its outer `awaitPendingConfigUpdates` and parks on `queueChains`.
+        await new Promise((r) => setTimeout(r, 15));
+
+        // Now start a permission downgrade while enqueue is parked on `queueChains`
+        // (and hold `thread/settings/update` so it is actively suspended when the blocker releases).
+        holdSettingsRpc = true;
+        const downgradeP = raceDriver.updateSessionConfig(raceId, {
+          permissionMode: "read-only",
+        });
+        await settingsRpcStarted;
+
+        // Release the queue-chain blocker while `thread/settings/update` is still in flight.
+        releaseBlockerList?.();
+        await blockerReadP;
+        await new Promise((r) => setTimeout(r, 15));
+        assert.strictEqual(
+          raceRpcs.includes("thread/queue/add"),
+          false,
+          "enqueueSessionMessage must wait for active config update inside serializeQueueOp before thread/queue/add",
+        );
+
+        releaseSettingsRpc?.();
+        await Promise.all([downgradeP, enqueueP]);
+        const settingsIdx = raceRpcs.indexOf("thread/settings/update");
+        const addIdx = raceRpcs.indexOf("thread/queue/add");
+        assert.ok(
+          settingsIdx >= 0 && addIdx > settingsIdx,
+          `expected thread/settings/update before thread/queue/add, got: ${raceRpcs.join(", ")}`,
+        );
+      } finally {
+        raceDriver.dispose();
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

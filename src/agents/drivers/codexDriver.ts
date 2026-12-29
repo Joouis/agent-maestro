@@ -6114,7 +6114,19 @@ export class CodexDriver implements AgentDriver {
       "queueing",
     );
     return this.serializeQueueOp(nativeId, async () => {
+      // Capture any config updates started while waiting for `queueChains`
+      // before any await inside the callback, then re-await them right before
+      // reserving send admission so an in-flight permission downgrade cannot
+      // slip past `sendAdmissions` and suspend before publishing its override.
+      const pendingConfigsInQueue = Array.from(
+        this.activeConfigUpdates.get(nativeId) ?? [],
+      );
       await this.ensureCodexQueueReady(nativeId);
+      await this.awaitPendingConfigUpdates(
+        nativeId,
+        pendingConfigsInQueue,
+        "queueing",
+      );
       const releaseAdmission = this.reserveSendAdmission(nativeId);
       try {
         // Native `thread/queue/add` requires an already-loaded runtime (or attaching
