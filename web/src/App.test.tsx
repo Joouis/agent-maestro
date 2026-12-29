@@ -1260,9 +1260,19 @@ it("opens a Codex visualization only on demand and retires it for Raw and close"
   ).toContain(content);
   fireEvent.click(screen.getByText("Preview"));
   expect(screen.getByTitle("Interactive visualization")).not.toBe(frame);
-  fireEvent.click(screen.getByLabelText("Back to conversation"));
+  fireEvent.keyDown(screen.getByLabelText("Back to conversation"), {
+    key: "Escape",
+  });
   expect(screen.queryByTitle("Interactive visualization")).toBeNull();
+  expect(screen.queryByLabelText("Resource preview")).toBeNull();
   expect(load).toHaveBeenCalledOnce();
+
+  load.mockRejectedValueOnce(new api.ApiError(400, "Unknown preview type"));
+  fireEvent.click(card);
+  await screen.findByText(/Update Agent Maestro on the session computer/);
+  expect(screen.queryByText("Review access")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Back to conversation"));
+  expect(screen.queryByLabelText("Resource preview")).toBeNull();
 });
 
 it.each(["sign-out", "node_mismatch", "auth_error"])(

@@ -1,3 +1,4 @@
+import { codexVisibleProse } from "../../../src/agents/codexVisualization";
 import type {
   AgentId,
   PendingInteraction,
@@ -39,12 +40,7 @@ export function requestId(agent: AgentId | undefined, id?: string) {
     : undefined;
 }
 export function visibleProse(text: string, agent?: AgentId) {
-  return agent === "codex"
-    ? text.replace(
-        /^::browser-complete\{title="[^"\r\n]+"\}[ \t]*(?:[\r\n]+|$)/,
-        "",
-      )
-    : text;
+  return agent === "codex" ? codexVisibleProse(text) : text;
 }
 
 /** Attribute calls before classifying prose. A paired result never opens a new range. */

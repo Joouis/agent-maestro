@@ -3,6 +3,7 @@ import { lstat } from "node:fs/promises";
 import * as path from "node:path";
 
 import {
+  codexVisibleProse,
   codexVisualizations,
   isVisualizationMessage,
 } from "../../agents/codexVisualization";
@@ -119,18 +120,20 @@ export async function readCodexVisualization(
   }
   const events = await getEvents();
   const message = events?.find(
-    (event) => event.type === "assistant_text" && event.id === messageId,
+    (event) =>
+      event.type === "assistant_text" &&
+      event.id === messageId &&
+      isVisualizationMessage(event),
   );
   if (
     message?.type !== "assistant_text" ||
-    !isVisualizationMessage(message) ||
     events?.some(
       (event) =>
         event.type === "tool_call" &&
         event.callId === messageId &&
         event.name === "request_user_input_async",
     ) ||
-    ![...codexVisualizations(message.text).values()].some(
+    ![...codexVisualizations(codexVisibleProse(message.text)).values()].some(
       (ref) => ref.path === target,
     )
   ) {

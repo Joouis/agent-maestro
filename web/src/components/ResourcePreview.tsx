@@ -424,6 +424,7 @@ export function ResourcePreview({
   const { link } = entry;
   const path = link.kind === "localServer" ? "" : link.path;
   const interactive = link.kind === "visualization";
+  const dismissPreview = interactive ? preview.close : preview.back;
   const fileName = path.split(/[\\/]/).pop() || "Local server";
   const view = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLButtonElement>(null);
@@ -526,7 +527,7 @@ export function ResourcePreview({
         !document.querySelector("dialog[open]")
       ) {
         event.preventDefault();
-        preview.back();
+        dismissPreview();
       }
     };
     document.addEventListener("keydown", dismiss);
@@ -582,7 +583,7 @@ export function ResourcePreview({
           type="button"
           className={control}
           aria-label={nested ? "Back to previous file" : "Back to conversation"}
-          onClick={interactive ? preview.close : preview.back}
+          onClick={dismissPreview}
         >
           <ArrowLeft className="size-4" />
         </button>
@@ -721,11 +722,7 @@ export function ResourcePreview({
             endLine={link.kind === "file" ? link.endLine : undefined}
           />
         ) : file.kind === "visualization" && interactive ? (
-          <VisualizationFrame
-            key={theme}
-            content={file.content}
-            theme={theme}
-          />
+          <VisualizationFrame content={file.content} theme={theme} />
         ) : html?.needsScripts ? (
           <div className="mx-auto max-w-sm px-6 py-16 text-center">
             <h3 className="text-sm font-semibold">

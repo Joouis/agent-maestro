@@ -10,6 +10,8 @@ export function VisualizationFrame({
   theme: ResolvedTheme;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  // A theme change must not restart scripts or repeat the one-shot transfer.
+  const [initialTheme] = useState(theme);
   const [failed, setFailed] = useState(false);
   useLayoutEffect(() => {
     // The isolated document gives us a private port. Never resend the file on
@@ -25,7 +27,7 @@ export function VisualizationFrame({
         return;
       cleanup();
       const port = event.ports[0];
-      port.postMessage({ content, theme });
+      port.postMessage({ content, theme: initialTheme });
       port.close();
     };
     const timeout = window.setTimeout(() => {
@@ -38,7 +40,7 @@ export function VisualizationFrame({
     }
     window.addEventListener("message", ready);
     return cleanup;
-  }, [content, theme]);
+  }, [content, initialTheme]);
   if (failed)
     return (
       <p role="alert" className="p-5 text-sm">

@@ -23,7 +23,14 @@ if (parent !== window && window.origin === "null") {
     if (typeof data.content !== "string") return;
     const scheme = data.theme === "dark" ? "dark" : "light";
     document.open();
-    document.write(\`<!doctype html>
+    // A fragment needs a body for its first script. A complete document owns its head and body.
+    let start = data.content.trimStart();
+    while (start.startsWith("<!--")) {
+      const end = start.indexOf("-->", 4);
+      if (end < 0) break;
+      start = start.slice(end + 3).trimStart();
+    }
+    const prefix = /^<(?:!doctype\\s+html|html|head)\\b/i.test(start) ? "" : \`<!doctype html>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       <style>
@@ -37,7 +44,8 @@ if (parent !== window && window.origin === "null") {
         .viz-controls, .visualize-controls { display: flex; flex-wrap: wrap; gap: 6px }
         .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
       </style>
-      <body>\` + data.content);
+      <body>\`;
+    document.write(prefix + data.content);
     document.close();
   };
   parent.postMessage("podium-visualization-ready", location.origin, [channel.port2]);

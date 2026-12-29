@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -18,6 +19,7 @@ import { staticPreview } from "./staticPreview";
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 it("interprets paths on the owner without turning them into browser URLs", () => {
@@ -117,7 +119,12 @@ it("leaves incomplete, quoted and streaming visualization markers as text", () =
     ),
   );
   expect(screen.queryByRole("button")).toBeNull();
-  page.rerender(view(marker));
+  page.rerender(view(`Intro\n2. ~~~\n   ~~~\n${marker}\n~~~`));
+  expect(page.container.querySelector("pre code")?.textContent).toContain(
+    marker,
+  );
+  expect(screen.queryByRole("button")).toBeNull();
+  page.rerender(view("```foo```\n\n## Chart\n" + marker));
   fireEvent.click(
     screen.getByRole("button", { name: /Interactive preview demo.html/ }),
   );
@@ -127,6 +134,30 @@ it("leaves incomplete, quoted and streaming visualization markers as text", () =
     messageId: "answer",
   });
 });
+
+it.each(["- ", "10. "])(
+  "recognizes a visualization after a fenced list item starting with %s",
+  (prefix) => {
+    const indent = " ".repeat(prefix.length);
+    const text = [
+      prefix + "```sh",
+      indent + "echo hi",
+      indent + "```",
+      '\uE200visualize\uE202{"path":"/demo.html"}\uE201',
+      "- ~~~js",
+      "  example",
+      "  ~~~",
+    ].join("\n");
+    render(
+      <PreviewLinks.Provider value={vi.fn()}>
+        <MarkdownContent text={text} visualizationMessageId="answer" />
+      </PreviewLinks.Provider>,
+    );
+    expect(
+      screen.getByRole("button", { name: /Interactive preview demo.html/ }),
+    ).toBeTruthy();
+  },
+);
 
 function Demo({
   scope = "first",
@@ -316,7 +347,7 @@ it("shows only a local server notice and cancels a pending file on owner change"
   expect(screen.queryByLabelText("Resource preview")).toBeNull();
 });
 it("delivers the file once to the active sandbox's private port", () => {
-  const { container } = render(
+  const { container, rerender } = render(
     <VisualizationFrame content="chart" theme="dark" />,
   );
   const frame = container.querySelector("iframe")!;
@@ -338,12 +369,23 @@ it("delivers the file once to the active sandbox's private port", () => {
   ready(child, location.origin);
   expect(send).not.toHaveBeenCalled();
   ready(child);
+  rerender(<VisualizationFrame content="chart" theme="light" />);
   ready(child);
   expect(send).toHaveBeenCalledExactlyOnceWith({
     content: "chart",
     theme: "dark",
   });
   port2.close();
+});
+
+it("offers Raw if the visualization fails to start", () => {
+  vi.useFakeTimers();
+  render(<VisualizationFrame content="chart" theme="light" />);
+  act(() => {
+    vi.advanceTimersByTime(10000);
+  });
+  expect(screen.getByRole("alert").textContent).toContain("open Raw");
+  expect(screen.queryByTitle("Interactive visualization")).toBeNull();
 });
 
 it("rejects an interactive response for an ordinary HTML link", async () => {

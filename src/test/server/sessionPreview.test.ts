@@ -186,7 +186,11 @@ suite("Workspace file previews", () => {
       phase: "final",
       text: marker(file),
     } as const;
-    const read = (event: UnifiedEvent, target = file, nativeId = "thread") =>
+    const read = (
+      event: UnifiedEvent | UnifiedEvent[],
+      target = file,
+      nativeId = "thread",
+    ) =>
       readCodexVisualization(
         base,
         { agentId: "codex", nativeId },
@@ -196,7 +200,7 @@ suite("Workspace file previews", () => {
           path: target,
           ownerNodeId: "owner",
         },
-        async () => [event],
+        async () => (Array.isArray(event) ? event : [event]),
       );
     const forbidden = { code: "workspace_forbidden" };
     for (const event of [
@@ -206,9 +210,25 @@ suite("Workspace file previews", () => {
       { ...answer, delta: true },
       { ...answer, text: `~~~\n\n${answer.text}\n\n~~~` },
       { ...answer, text: `Example\n${answer.text}` },
+      { ...answer, text: `Intro\n2. ~~~\n   ~~~\n${answer.text}\n~~~` },
+      { ...answer, text: `<!--\n\n${answer.text}\n\n-->` },
+      { ...answer, text: `<pre>\n\n${answer.text}\n\n</pre>` },
     ] as const) {
       await assert.rejects(read(event), forbidden);
     }
+    const shared = await read([
+      { ...answer, delta: true },
+      {
+        ...answer,
+        seq: 2,
+        text: '::browser-complete{title="Checked"}\n' + answer.text,
+      },
+    ]);
+    assert.strictEqual(shared.kind, "visualization");
+    await read({
+      ...answer,
+      text: "~~~text\nexample\n~~~\n" + answer.text + "\n- ~~~js\n  ~~~",
+    });
     await assert.rejects(read(answer, file, "fork"), forbidden);
     await assert.rejects(
       read(answer, path.join(dir, "private.html")),
