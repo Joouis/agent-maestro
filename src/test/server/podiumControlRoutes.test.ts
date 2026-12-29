@@ -2254,6 +2254,12 @@ suite(
         createdAt: "2026-12-09T00:00:00.000Z",
         updatedAt: "2026-12-09T00:01:00.000Z",
       };
+      let emitCodexStreamEvent:
+        | ((
+            nativeId: string,
+            streamEvent: import("../../agents/types").SessionStreamEvent,
+          ) => void)
+        | undefined;
       const codexDriver: AgentDriver = {
         id: "codex",
         async probe() {
@@ -2310,8 +2316,12 @@ suite(
             canEnqueue: false,
           };
         },
-        startWatching() {},
-        stopWatching() {},
+        startWatching(_onSession, onEvent) {
+          emitCodexStreamEvent = onEvent;
+        },
+        stopWatching() {
+          emitCodexStreamEvent = undefined;
+        },
       };
 
       const hub = new SessionHub([claudeDriver, codexDriver], {
@@ -2780,6 +2790,140 @@ suite(
           replayIdx >= 0 && freshIdx > replayIdx,
           `Host SSE reconnect must emit async disk-refreshed queue_state after replay_complete:\n${refreshText}`,
         );
+
+        //    (c) Async native `queue_state` arriving while `drainBuffer()` is slicing
+        //        an oversized (>2 MiB) live event must be buffered rather than interleaved
+        //        inside unfinished JSON slices!
+        const origCodexGetEvents = codexDriver.getEvents;
+        const origCodexGetQueue = codexDriver.getSessionQueue;
+        const oversizedText = "X".repeat(2_200_000);
+        codexDriver.getEvents = async (nativeId, afterSeq = 0) => {
+          if (nativeId !== "q-native" || afterSeq !== 0) {
+            return [];
+          }
+          // Emit a >2 MiB live event during snapshot read so it lands in `liveBuffer`
+          // and must be sliced across multiple async writes inside `drainBuffer()`.
+          emitCodexStreamEvent?.("q-native", {
+            kind: "event",
+            event: {
+              seq: 2,
+              ts: "2026-12-29T00:00:02.000Z",
+              type: "assistant_text",
+              id: "ca-big",
+              text: oversizedText,
+            },
+          });
+          return [
+            {
+              seq: 1,
+              ts: "2026-12-29T00:00:01.000Z",
+              type: "user_message",
+              id: "cu1",
+              text: "Codex prompt",
+            },
+          ];
+        };
+        // Resolve `getSessionQueue` immediately (microtask) so it races the sliced
+        // `writeChunkWithBackpressure` loop inside `drainBuffer()`.
+        codexDriver.getSessionQueue = async () => ({
+          sessionId: "codex:q-native",
+          backend: "native",
+          generation: "gen-codex",
+          revision: 9,
+          items: [
+            {
+              id: "cx-no-corrupt",
+              text: "Queued without corrupting sliced SSE frame",
+              status: "queued",
+              createdAt: "2026-12-29T00:00:03.000Z",
+              updatedAt: "2026-12-29T00:00:03.000Z",
+              editable: true,
+            },
+          ],
+          paused: false,
+          canResume: true,
+          writable: true,
+          canEnqueue: true,
+        });
+        try {
+          const sliceAbort = new AbortController();
+          const sliceRes = await app.request(
+            "http://localhost:23333/api/v1/sessions/codex%3Aq-native/events?stream=1",
+            {
+              headers: {
+                Authorization: `Bearer ${ADMIN}`,
+                Accept: "text/event-stream",
+              },
+              signal: sliceAbort.signal,
+            },
+          );
+          assert.strictEqual(sliceRes.status, 200);
+          const sliceReader = sliceRes.body!.getReader();
+          const sliceDecoder = new TextDecoder();
+          let sliceText = "";
+          const sliceDeadline = Date.now() + 5000;
+          while (
+            (!sliceText.includes("cx-no-corrupt") ||
+              !sliceText.includes("ca-big")) &&
+            Date.now() < sliceDeadline
+          ) {
+            const chunk = await sliceReader.read();
+            if (chunk.done) {
+              break;
+            }
+            sliceText += sliceDecoder.decode(chunk.value, { stream: true });
+          }
+          sliceAbort.abort();
+          await sliceReader.cancel().catch(() => undefined);
+
+          const frames = sliceText
+            .split("\n\n")
+            .map((f) => f.trim())
+            .filter((f) => f && !f.startsWith(":"));
+          let parsedBig = false;
+          let parsedQueue = false;
+          for (const frame of frames) {
+            const eventLine = frame
+              .split("\n")
+              .find((l) => l.startsWith("event: "));
+            const dataLine = frame
+              .split("\n")
+              .find((l) => l.startsWith("data: "));
+            assert.ok(
+              eventLine && dataLine,
+              `Malformed SSE frame: ${frame.slice(0, 120)}`,
+            );
+            const parsed = JSON.parse(
+              dataLine!.slice("data: ".length),
+            ) as Record<string, unknown>;
+            if (eventLine === "event: event" && parsed.id === "ca-big") {
+              assert.strictEqual(
+                (parsed.text as string).length,
+                oversizedText.length,
+              );
+              parsedBig = true;
+            }
+            if (eventLine === "event: queue_state") {
+              const items = parsed.items as Array<{ id: string }>;
+              if (items.some((i) => i.id === "cx-no-corrupt")) {
+                parsedQueue = true;
+              }
+            }
+          }
+          assert.strictEqual(
+            parsedBig,
+            true,
+            "oversized sliced SSE event must parse cleanly",
+          );
+          assert.strictEqual(
+            parsedQueue,
+            true,
+            "async queue_state frame must arrive intact after sliced drain",
+          );
+        } finally {
+          codexDriver.getEvents = origCodexGetEvents;
+          codexDriver.getSessionQueue = origCodexGetQueue;
+        }
       } finally {
         await proxy.stop();
         await fs.rm(tmpQueueHome, { recursive: true, force: true });

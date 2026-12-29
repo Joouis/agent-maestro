@@ -30,6 +30,7 @@ import {
   type AgentControlErrorCode,
   type PodiumSettings,
   type SessionDelta,
+  type SessionQueueSnapshot,
   type SessionStreamEvent,
   isValidEndpointId,
   parseFederatedSessionId,
@@ -4498,13 +4499,35 @@ export function registerPodiumRoutes(
         }
 
         if (!closed) {
+          const emitOrBufferQueueState = (
+            queueSnapshot: SessionQueueSnapshot,
+          ): void => {
+            if (closed) {
+              return;
+            }
+            const item: SessionStreamEvent = {
+              kind: "queue_state",
+              queue: queueSnapshot,
+            };
+            if (buffering) {
+              const bytes = estimateStreamItemBytes(item);
+              if (liveBufferBytes + bytes > MAX_LOCAL_LIVE_BUFFER_BYTES) {
+                evictClient("after exceeding live replay buffer limit");
+                return;
+              }
+              liveBuffer.push({ item, bytes });
+              liveBufferBytes += bytes;
+              enforceGlobalSseMemoryBudget();
+            } else {
+              emitStreamEvent(item);
+            }
+          };
+
           if (nativeQueueDriver) {
             void hub
               .getSessionQueue(localId)
               .then((queueSnapshot) => {
-                if (!closed) {
-                  enqueue(formatSseFrame("queue_state", queueSnapshot));
-                }
+                emitOrBufferQueueState(queueSnapshot);
               })
               .catch((err) => {
                 logger.debug(
@@ -4536,7 +4559,7 @@ export function registerPodiumRoutes(
                   JSON.stringify(replayedCachedHostQueue.items) ===
                     JSON.stringify(freshQueue.items);
                 if (!sameAsCached) {
-                  enqueue(formatSseFrame("queue_state", freshQueue));
+                  emitOrBufferQueueState(freshQueue);
                 }
               })
               .catch((err) => {
