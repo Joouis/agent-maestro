@@ -3992,6 +3992,7 @@ export class CodexDriver implements AgentDriver {
         sessionId: session.id,
         session,
       });
+      this.scheduleQueueStateRefresh(nativeId, { onlyIfViewed: true });
       return { session, ...(turnId ? { turnId } : {}) };
     } catch (error) {
       if (this.ephemeralClients.has(client)) {
@@ -5155,6 +5156,7 @@ export class CodexDriver implements AgentDriver {
           runtime.activeTurnId = turnId;
         }
         void this.emitSessionUpdateForThread(nativeId);
+        this.scheduleQueueStateRefresh(nativeId, { onlyIfViewed: true });
         return { action: "started", ...(turnId ? { turnId } : {}) };
       } catch (error) {
         if (!runtime.activeTurnId) {
@@ -5880,8 +5882,14 @@ export class CodexDriver implements AgentDriver {
     };
   }
 
-  private scheduleQueueStateRefresh(nativeId: string): void {
+  private scheduleQueueStateRefresh(
+    nativeId: string,
+    options?: { onlyIfViewed?: boolean },
+  ): void {
     if (this.disposed || !this.onQueueStateChangedCb) {
+      return;
+    }
+    if (options?.onlyIfViewed && !this.viewedNativeIds.has(nativeId)) {
       return;
     }
     const existing = this.queueChangedTimers.get(nativeId);
@@ -5891,6 +5899,9 @@ export class CodexDriver implements AgentDriver {
     const timer = setTimeout(() => {
       this.queueChangedTimers.delete(nativeId);
       if (this.disposed) {
+        return;
+      }
+      if (options?.onlyIfViewed && !this.viewedNativeIds.has(nativeId)) {
         return;
       }
       void this.getSessionQueue(nativeId, { bumpRevision: true })
@@ -7924,6 +7935,7 @@ export class CodexDriver implements AgentDriver {
     };
     this.runtimes.set(nativeId, runtime);
     void this.emitSessionUpdateForThread(nativeId);
+    this.scheduleQueueStateRefresh(nativeId, { onlyIfViewed: true });
     return runtime;
   }
 
@@ -8043,6 +8055,7 @@ export class CodexDriver implements AgentDriver {
       };
       this.runtimes.set(nativeId, runtime);
       void this.emitSessionUpdateForThread(nativeId);
+      this.scheduleQueueStateRefresh(nativeId, { onlyIfViewed: true });
       return runtime;
     } catch (error) {
       logger.debug(
@@ -8225,6 +8238,7 @@ export class CodexDriver implements AgentDriver {
         this.interruptedQueueThreads.delete(threadId);
         this.clearIdleTimer(runtime);
         void this.emitSessionUpdateForThread(threadId);
+        this.scheduleQueueStateRefresh(threadId, { onlyIfViewed: true });
         break;
       }
 
@@ -8239,6 +8253,7 @@ export class CodexDriver implements AgentDriver {
           this.scheduleQueueStateRefresh(threadId);
         } else {
           this.interruptedQueueThreads.delete(threadId);
+          this.scheduleQueueStateRefresh(threadId, { onlyIfViewed: true });
         }
         if (turnStatus === "failed") {
           const failureReason = turnErrorMsg || "Codex turn failed";
@@ -8592,6 +8607,7 @@ export class CodexDriver implements AgentDriver {
       this.lastErrorBySession.set(nativeId, effectiveError);
     }
     await this.emitSessionUpdateForThread(nativeId);
+    this.scheduleQueueStateRefresh(nativeId, { onlyIfViewed: true });
   }
 
   private emitInteractionResolved(

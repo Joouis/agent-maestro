@@ -21,6 +21,7 @@ import {
 import {
   AgentControlError,
   type SessionDelta,
+  type SessionQueueSnapshot,
   type SessionStreamEvent,
 } from "../../agents/types";
 
@@ -2667,6 +2668,65 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       const cleared = await driver.clearSessionQueue(threadId);
       assert.strictEqual(cleared.items.length, 0);
       assert.strictEqual(cleared.paused, false);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver emits refreshed queue_state (canEnqueue: true) when a viewed cold thread starts a managed turn", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000989";
+    await writeRollout(
+      tmpDir,
+      threadId,
+      "Codex viewed cold-to-running queue refresh",
+    );
+
+    const queueSnapshots: SessionQueueSnapshot[] = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/queue/list") {
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "thread/resume") {
+            return { result: { thread: { status: { type: "idle" } } } };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_live_1" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    driver.setOnQueueStateChanged((_nativeId, snapshot) => {
+      queueSnapshots.push(snapshot);
+    });
+
+    try {
+      driver.watchSession(threadId);
+      const coldSnap = await driver.getSessionQueue(threadId);
+      assert.strictEqual(coldSnap.canEnqueue, false);
+
+      await driver.sendMessage(threadId, { text: "Start turn on cold thread" });
+
+      const deadline = Date.now() + 1_000;
+      while (
+        !queueSnapshots.some((snap) => snap.canEnqueue === true) &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const latest = queueSnapshots.at(-1);
+      assert.ok(
+        latest &&
+          latest.canEnqueue === true &&
+          latest.revision > coldSnap.revision,
+        `expected viewed thread to emit refreshed queue_state with canEnqueue=true, got ${JSON.stringify(latest)}`,
+      );
     } finally {
       driver.dispose();
     }
