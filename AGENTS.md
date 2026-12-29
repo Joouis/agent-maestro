@@ -91,13 +91,15 @@ Pre-commit runs ESLint and Prettier via Husky + lint-staged. Do not bypass with 
 - Commit message style follows Conventional Commits (`fix(scope): …`, `feat(scope): …`, `refactor: …`). See `git log` for examples.
 - **Every user-visible change needs a changeset.** User-visible includes anything users can see or feel (UI text/behavior, API behavior, bug fixes, performance improvements). Developer-only internal changes (e.g., tests-only updates or refactors/tooling changes with no user-facing effect) generally do not need a changeset. Run `pnpm changeset`, pick `patch` / `minor` / `major`, and commit the generated file in `.changeset/`.
 - Release flow: a maintainer runs `pnpm changeset:version` (bumps `package.json`, regenerates `CHANGELOG.md`, deletes consumed changesets) and opens a release PR. Agents should not bump versions or edit `CHANGELOG.md` directly unless explicitly asked to cut a release.
-- Never force-push, never push directly to `main`, and confirm before pushing any branch.
+- Never force-push or push directly to `main`.
+- When the user explicitly asks to open a PR, you may push the task's feature branch without further confirmation. For an open PR, you may push requested follow-up changes to its source branch without further confirmation.
 
 ## Risky actions — confirm first
 
 Ask before doing any of these, even if a prior similar action was approved:
 
-- `git push`, force-push, branch deletion, tag creation.
+- Any other permitted `git push`.
+- Branch deletion or tag creation.
 - Editing CI workflows in `.github/`.
 - Publishing to VS Code Marketplace / Open VSX (`publish:vs-marketplace`, `publish:open-vsx`).
 - Deleting or rewriting `.changeset/` entries, `CHANGELOG.md`, or version fields.
