@@ -1894,6 +1894,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
 
         proxyB = new ProxyServer(portB, fakeB.context, {
           sessionHub: hubB,
+          getCodexHome: () => path.join(tmpDir, "codex-home"),
           getAllowOutsideWorkspaceAccess: () => outsideB,
           setAllowOutsideWorkspaceAccess: async (enabled) => {
             outsideB = enabled;
@@ -2210,6 +2211,75 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         );
         assert.strictEqual((await preview()).status, 403);
         assert.strictEqual(outsideB, false);
+      });
+
+      test("paired owners share the referenced Codex visualization without granting general access", async function () {
+        this.timeout(10000);
+        const manager = proxyA.getEndpointManager();
+        const peer = await manager.createEndpoint({
+          name: "Preview peer",
+          baseUrl: `http://127.0.0.1:${portB}`,
+          apiKey: PEER_B_KEY,
+        });
+        assert.ok(peer.nodeId);
+        await waitForCondition(() =>
+          manager.matchesVerifiedOwner(peer.id, peer.nodeId),
+        );
+        const id = makeFederatedSessionId(peer.id, "codex:remote-1");
+        const dir = path.join(
+          tmpDir,
+          "codex-home",
+          "visualizations",
+          "2026",
+          "12",
+          "23",
+          "remote-1",
+        );
+        const file = path.join(dir, "chart.html");
+        await fs.mkdir(dir, { recursive: true });
+        const content = "<button>Chart</button><script>init()</script>";
+        await fs.writeFile(file, content);
+        driverB.emitSessionEvent("remote-1", {
+          kind: "event",
+          event: {
+            seq: 2,
+            ts: new Date().toISOString(),
+            type: "assistant_text",
+            phase: "final",
+            id: "answer",
+            text: `Here it is.\n\n\uE200visualize\uE202${JSON.stringify({ path: file, mode: "wide" })}\uE201`,
+          },
+        });
+        const preview = (extra: object) =>
+          fetch(
+            `http://127.0.0.1:${portA}/api/v1/sessions/${encodeURIComponent(id)}/preview`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                ownerNodeId: peer.nodeId,
+                path: file,
+                ...extra,
+              }),
+            },
+          );
+        const request = { kind: "visualization", messageId: "answer" };
+        const result = await preview(request);
+        assert.strictEqual(result.status, 200);
+        assert.match(result.headers.get("cache-control") ?? "", /no-store/);
+        const page = (await result.json()) as { kind: string; content: string };
+        assert.strictEqual(page.kind, "visualization");
+        assert.strictEqual(page.content, content);
+        assert.strictEqual((await preview({})).status, 403);
+        assert.strictEqual(
+          (await preview({ kind: "visualization" })).status,
+          400,
+        );
+        outsideB = true;
+        assert.strictEqual(
+          (await preview({ ...request, messageId: "different" })).status,
+          403,
+        );
       });
 
       test("cancelling a preview in flight leaves the shared peer verified", async function () {

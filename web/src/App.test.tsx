@@ -1208,9 +1208,7 @@ it("opens current files on the conversation owner and keeps the composer and eve
   await screen.findByText("Open plan");
   expect(load).toHaveBeenCalledWith(
     row.id,
-    "second",
-    "plan.md",
-    undefined,
+    { ownerNodeId: "second", path: "plan.md" },
     expect.any(AbortSignal),
   );
   expect(location.href).not.toContain("plan.md");
@@ -1220,6 +1218,116 @@ it("opens current files on the conversation owner and keeps the composer and eve
   expect(input).toHaveProperty("value", "keep draft");
   expect(stream.close).not.toHaveBeenCalled();
 });
+
+it("opens a Codex visualization only on demand and retires it for Raw and close", async () => {
+  const { emit, row } = await renderLiveConversation({
+    mode: "idle",
+    peer: true,
+  });
+  const path = String.raw`C:\Codex\visualizations\2026\12\23\one\chart_1.html`;
+  const marker = `\uE200visualize\uE202${JSON.stringify({ path, title: "Turn flow", mode: "wide" })}\uE201`;
+  const content = "<button>Demo</button>";
+  const load = vi
+    .spyOn(api, "fetchPreview")
+    .mockResolvedValue({ kind: "visualization", path, content });
+  act(() => {
+    emit({ type: "user_message", id: "prompt", text: marker });
+    emit({
+      type: "assistant_text",
+      phase: "final",
+      id: "answer",
+      text: `Summary\n\n${marker}\n\n~~~\n\n${marker}\n\n~~~`,
+    });
+  });
+  const card = await screen.findByRole("button", {
+    name: /Interactive preview Turn flow/,
+  });
+  expect(load).not.toHaveBeenCalled();
+  fireEvent.click(card);
+  const frame = await screen.findByTitle("Interactive visualization");
+  expect(load).toHaveBeenCalledWith(
+    row.id,
+    { ownerNodeId: "second", path, kind: "visualization", messageId: "answer" },
+    expect.any(AbortSignal),
+  );
+  expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+  expect(frame.getAttribute("src")).toBe("/podium/visualization");
+  expect(frame.hasAttribute("srcdoc")).toBe(false);
+  fireEvent.click(screen.getByText("Raw"));
+  expect(frame.isConnected).toBe(false);
+  expect(
+    document.querySelector("[data-preview-body] pre")?.textContent,
+  ).toContain(content);
+  fireEvent.click(screen.getByText("Preview"));
+  expect(screen.getByTitle("Interactive visualization")).not.toBe(frame);
+  fireEvent.keyDown(screen.getByLabelText("Back to conversation"), {
+    key: "Escape",
+  });
+  expect(screen.queryByTitle("Interactive visualization")).toBeNull();
+  expect(screen.queryByLabelText("Resource preview")).toBeNull();
+  expect(load).toHaveBeenCalledOnce();
+
+  load.mockRejectedValueOnce(new api.ApiError(400, "Unknown preview type"));
+  fireEvent.click(card);
+  await screen.findByText(/Update Agent Maestro on the session computer/);
+  expect(screen.queryByText("Review access")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Back to conversation"));
+  expect(screen.queryByLabelText("Resource preview")).toBeNull();
+});
+
+it.each(["<p>Chart</p>", ""])(
+  "keeps the visualization readable without running scripts when isolation is unavailable (%s)",
+  async (markup) => {
+    const { emit } = await renderLiveConversation({ mode: "idle", peer: true });
+    const path = "/chart.html";
+    const content = markup + "<script>render()</script>";
+    vi.spyOn(api, "fetchPreview").mockResolvedValue({
+      kind: "visualization",
+      path,
+      content,
+    });
+    act(() => {
+      emit({
+        type: "assistant_text",
+        phase: "final",
+        id: "answer",
+        text: '\uE200visualize\uE202{"path":"/chart.html"}\uE201',
+      });
+    });
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /Interactive preview chart.html/,
+      }),
+    );
+    const frame = (await screen.findByTitle(
+      "Interactive visualization",
+    )) as HTMLIFrameElement;
+    const child = {} as Window;
+    vi.spyOn(frame, "contentWindow", "get").mockReturnValue(child);
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: child,
+          origin: "null",
+          data: "podium-visualization-static",
+        }),
+      );
+    });
+    expect(frame.isConnected).toBe(false);
+    expect(
+      screen.getByText(/could not confirm network isolation/),
+    ).toBeTruthy();
+    if (markup) {
+      const preview = screen.getByTitle("Static HTML preview");
+      expect(preview.getAttribute("sandbox")).toBe("");
+      expect(preview.getAttribute("srcdoc")).not.toContain("<script>");
+      fireEvent.click(screen.getByText("Raw"));
+    }
+    expect(
+      document.querySelector("[data-preview-body] pre")?.textContent,
+    ).toContain(content);
+  },
+);
 
 it.each(["sign-out", "node_mismatch", "auth_error"])(
   "retires an open document immediately on %s",
@@ -1306,12 +1414,11 @@ it("preserves the preview through a disconnect and waits for the same computer b
   vi.useRealTimers();
   await screen.findByText("Next report");
   expect(load).toHaveBeenCalledTimes(2);
-  expect(load.mock.calls[1].slice(0, 4)).toEqual([
+  expect(load).toHaveBeenLastCalledWith(
     view.row.id,
-    "second",
-    "more.md",
-    "/project/doc.md",
-  ]);
+    { ownerNodeId: "second", path: "more.md", relativeTo: "/project/doc.md" },
+    expect.any(AbortSignal),
+  );
   expect(screen.getByLabelText("Back to previous file")).toBeTruthy();
 });
 

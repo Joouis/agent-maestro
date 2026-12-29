@@ -1,7 +1,15 @@
 import { imageSize } from "image-size";
 import { lstat } from "node:fs/promises";
 import * as path from "node:path";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 
+import {
+  codexVisibleProse,
+  isVisualizationMessage,
+  visualizationFromParagraph,
+} from "../../agents/codexVisualization";
 import {
   isSafeLinkTargetSyntax,
   isValidAbsoluteLocalSyntax,
@@ -15,6 +23,7 @@ import {
   openSafeRegularFile,
   reverifyDirIdentity,
 } from "../../agents/drivers/pathSafety";
+import type { UnifiedEvent, UnifiedSession } from "../../agents/types";
 import { EndpointOperationError } from "../endpoints/endpointManager";
 import {
   MAX_PREVIEW_HTML_BYTES,
@@ -71,10 +80,95 @@ function checkPath(value: string) {
   }
 }
 
+// Match react-markdown with the same GFM extensions used in MarkdownContent.
+const markdown = unified().use(remarkParse).use(remarkGfm);
+
+function referencesVisualization(text: string, target: string): boolean {
+  const source = codexVisibleProse(text);
+  return markdown
+    .parse(source)
+    .children.some(
+      (node) =>
+        node.type === "paragraph" &&
+        visualizationFromParagraph(source, node.position)?.path === target,
+    );
+}
+
+// Interactive previews never inherit the broader local/workspace file grants.
+export async function readCodexVisualization(
+  home: string | undefined,
+  session: Pick<UnifiedSession, "agentId" | "nativeId">,
+  request: Extract<SessionPreviewRequest, { kind: "visualization" }>,
+  getEvents: () => Promise<UnifiedEvent[] | undefined>,
+): Promise<SessionPreview> {
+  const { path: target, messageId } = request;
+  checkPath(target);
+  if (
+    !home ||
+    session.agentId !== "codex" ||
+    !isValidAbsoluteLocalSyntax(target) ||
+    target.split(/[\\/]/).some((part) => part === ".." || part === ".")
+  ) {
+    throw denied();
+  }
+  const root = await resolveLocalRealpath(home).catch(() => undefined);
+  if (
+    !root ||
+    !(isPathWithinRoot(home, target) || isPathWithinRoot(root, target))
+  ) {
+    throw denied();
+  }
+  const file = mapDescendantToCanonicalRoot(home, root, target);
+  const parts = path.relative(root, file).split(path.sep);
+  if (
+    parts.length !== 6 ||
+    parts[0] !== "visualizations" ||
+    !/^\d{4}$/.test(parts[1]) ||
+    !/^\d{2}$/.test(parts[2]) ||
+    !/^\d{2}$/.test(parts[3]) ||
+    parts[4] !== session.nativeId ||
+    !/^.+\.html$/i.test(parts[5])
+  ) {
+    throw new EndpointOperationError(
+      403,
+      "workspace_forbidden",
+      "Only visualizations in this Codex thread can be opened. For a fork, open the original conversation.",
+    );
+  }
+  const events = await getEvents();
+  const message = events?.find(
+    (event) =>
+      event.type === "assistant_text" &&
+      event.id === messageId &&
+      isVisualizationMessage(event),
+  );
+  if (
+    message?.type !== "assistant_text" ||
+    events?.some(
+      (event) =>
+        event.type === "tool_call" &&
+        event.callId === messageId &&
+        event.name === "request_user_input_async",
+    ) ||
+    !referencesVisualization(message.text, target)
+  ) {
+    throw new EndpointOperationError(
+      403,
+      "workspace_forbidden",
+      "This answer no longer references the visualization. Refresh the conversation.",
+    );
+  }
+  const preview = await previewFile(root, file);
+  if (preview.kind !== "html") {
+    throw denied();
+  }
+  return { ...preview, kind: "visualization" };
+}
+
 /** The owner controls outside access. The session CWD alone never grants it. */
 export async function readSessionPreview(
   cwd: string,
-  request: SessionPreviewRequest,
+  request: Exclude<SessionPreviewRequest, { kind: "visualization" }>,
   workspaces: readonly { path: string }[],
   access?: { allowOutside: boolean; directLocal?: boolean; host: string },
 ): Promise<SessionPreview> {

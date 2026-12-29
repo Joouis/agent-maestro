@@ -1,5 +1,9 @@
 import type { ReplyStatus } from "../../src/agents/types";
 import type {
+  SessionPreview,
+  SessionPreviewRequest,
+} from "../../src/server/schemas/podium";
+import type {
   AgentId,
   AgentInfo,
   AuthStatus,
@@ -557,20 +561,11 @@ export function fetchAgentConfigOptions(
   );
 }
 
-export type FilePreview =
-  | { kind: "markdown" | "html" | "text"; path: string; content: string }
-  | {
-      kind: "image";
-      path: string;
-      mime: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-      content: string;
-    };
+export type FilePreview = SessionPreview;
 
 export function fetchPreview(
   sessionId: string,
-  ownerNodeId: string,
-  path: string,
-  relativeTo: string | undefined,
+  request: SessionPreviewRequest,
   signal: AbortSignal,
 ): Promise<FilePreview> {
   return requestJson<FilePreview>(
@@ -580,7 +575,7 @@ export function fetchPreview(
       cache: "no-store",
       signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ownerNodeId, path, relativeTo }),
+      body: JSON.stringify(request),
     },
   );
 }

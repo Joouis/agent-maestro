@@ -1269,6 +1269,7 @@ export class ProxyServer {
       getWorkspaceFolders: () => this.getOpenLocalWorkspaceFolders(),
       getAllowOutsideWorkspaceAccess: () =>
         this.getAllowOutsideWorkspaceAccess(),
+      getCodexHome: () => this.resolveCodexHome(),
       getAgentHomes: () => [
         this.resolveCodexHome(),
         this.resolveClaudeHome(),

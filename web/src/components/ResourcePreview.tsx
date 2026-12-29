@@ -39,6 +39,7 @@ import { getEndpointIdFromSessionId } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { MarkdownContent } from "./MarkdownContent";
 import { PreviewSource } from "./PreviewSource";
+import { VisualizationFrame } from "./VisualizationFrame";
 import { type PreviewLink, PreviewLinks } from "./previewLinks";
 import { staticPreview } from "./staticPreview";
 import { useNarrowLayout } from "./useNarrowLayout";
@@ -421,7 +422,9 @@ export function ResourcePreview({
   canUpdateAccess?: boolean;
 }) {
   const { link } = entry;
-  const path = link.kind === "file" ? link.path : "";
+  const path = link.kind === "localServer" ? "" : link.path;
+  const interactive = link.kind === "visualization";
+  const dismissPreview = interactive ? preview.close : preview.back;
   const fileName = path.split(/[\\/]/).pop() || "Local server";
   const view = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLButtonElement>(null);
@@ -432,7 +435,9 @@ export function ResourcePreview({
     entry.scroll === undefined && link.kind === "file" && !!link.line,
   );
   const [zoom, setZoom] = useState(false);
+  const [staticOnly, setStaticOnly] = useState(false);
   const reload = () => {
+    setStaticOnly(false);
     setFile(undefined);
     setError("");
   };
@@ -455,23 +460,46 @@ export function ResourcePreview({
   };
   useEffect(() => {
     // A reconnect pauses reads. Keep a loaded preview mounted for the same owner.
-    if (link.kind !== "file" || !ownerReady || file || error) return;
+    if (link.kind === "localServer" || !ownerReady || file || error) return;
     const controller = new AbortController();
     let closed = false;
     const timer = window.setTimeout(() => controller.abort(), 30000);
     void fetchPreview(
       sessionId,
-      ownerNodeId,
-      link.path,
-      link.relativeTo,
+      interactive
+        ? {
+            ownerNodeId,
+            path,
+            kind: "visualization",
+            messageId: link.messageId,
+          }
+        : { ownerNodeId, path, relativeTo: link.relativeTo },
       controller.signal,
     )
       .then((result) => {
-        if (!closed) setFile(result);
+        if (closed) return;
+        if (interactive !== (result.kind === "visualization")) {
+          setError(
+            "Unexpected preview type from the session computer. Update Agent Maestro and try again.",
+          );
+          return;
+        }
+        setFile(result);
       })
       .catch((err) => {
         if (closed) return;
         if (isAuthOrOriginError(err)) onAuthError(err);
+        if (
+          interactive &&
+          err instanceof ApiError &&
+          ((err.status === 400 && err.code !== "preview_unsupported") ||
+            err.code === "preview_outside_workspace")
+        ) {
+          setError(
+            "Interactive preview unavailable. Update Agent Maestro on the session computer.",
+          );
+          return;
+        }
         setError(
           controller.signal.aborted
             ? "Preview timed out. Try again."
@@ -491,26 +519,32 @@ export function ResourcePreview({
       window.clearTimeout(timer);
     };
   }, [sessionId, ownerNodeId, link, ownerReady, file, error, onAuthError]);
+  const dismissOnEscape = (event?: KeyboardEvent) => {
+    if (
+      !event?.defaultPrevented &&
+      !document.getElementById("root")?.inert &&
+      !document.querySelector("dialog[open]")
+    ) {
+      event?.preventDefault();
+      dismissPreview();
+    }
+  };
   useLayoutEffect(() => {
     heading.current?.focus({ preventScroll: true });
     const dismiss = (event: KeyboardEvent) => {
-      if (
-        event.key === "Escape" &&
-        !event.defaultPrevented &&
-        !document.getElementById("root")?.inert &&
-        !document.querySelector("dialog[open]")
-      ) {
-        event.preventDefault();
-        preview.back();
-      }
+      if (event.key === "Escape") dismissOnEscape(event);
     };
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
   }, [entry.id]);
   const html = useMemo(
-    () => (file?.kind === "html" ? staticPreview(file.content) : undefined),
-    [file],
+    () =>
+      file?.kind === "html" || (staticOnly && file?.kind === "visualization")
+        ? staticPreview(file.content)
+        : undefined,
+    [file, staticOnly],
   );
+  const sourceOnly = staticOnly && html?.needsScripts;
   useLayoutEffect(() => {
     const el = view.current;
     if (!el || !file || link.kind !== "file") return;
@@ -537,7 +571,7 @@ export function ResourcePreview({
   };
   const nested = preview.depth > 1;
   const icon =
-    link.kind === "localServer" || html ? (
+    link.kind === "localServer" || interactive || html ? (
       <Globe className="size-4" />
     ) : file?.kind === "image" ? (
       <ImageIcon className="size-4" />
@@ -557,7 +591,7 @@ export function ResourcePreview({
           type="button"
           className={control}
           aria-label={nested ? "Back to previous file" : "Back to conversation"}
-          onClick={preview.back}
+          onClick={dismissPreview}
         >
           <ArrowLeft className="size-4" />
         </button>
@@ -570,18 +604,30 @@ export function ResourcePreview({
             {fileName}
           </h2>
           <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-            {host} · {path ? "Current file" : "Local server"}
+            {host} ·{" "}
+            {staticOnly
+              ? sourceOnly
+                ? "HTML source"
+                : "Static preview"
+              : interactive
+                ? "Interactive preview"
+                : path
+                  ? "Current file"
+                  : "Local server"}
           </div>
         </div>
-        {(file?.kind === "markdown" || html) && (
-          <button
-            type="button"
-            className={control + " px-2 text-indigo-600 dark:text-indigo-300"}
-            onClick={() => setRaw((v) => !v)}
-          >
-            {raw ? "Preview" : "Raw"}
-          </button>
-        )}
+        {!sourceOnly &&
+          (file?.kind === "markdown" ||
+            file?.kind === "visualization" ||
+            html) && (
+            <button
+              type="button"
+              className={control + " px-2 text-indigo-600 dark:text-indigo-300"}
+              onClick={() => setRaw((v) => !v)}
+            >
+              {raw ? "Preview" : "Raw"}
+            </button>
+          )}
         {file?.kind === "image" && (
           <button
             type="button"
@@ -618,9 +664,11 @@ export function ResourcePreview({
           </button>
         )}
       </header>
-      {!raw && html?.scripts && !html.needsScripts && (
+      {!raw && (staticOnly || (html?.scripts && !html.needsScripts)) && (
         <div className="border-b border-slate-200 px-4 py-2 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-          Scripts are off. Some content may only appear in Raw.
+          {staticOnly
+            ? "Scripts are off because this browser could not confirm network isolation."
+            : "Scripts are off. Some content may only appear in Raw."}
         </div>
       )}
       <div
@@ -631,6 +679,7 @@ export function ResourcePreview({
         {link.kind === "localServer" ? (
           <ServerNotice address={link.address} host={host} />
         ) : error instanceof ApiError &&
+          !interactive &&
           error.code === "preview_outside_workspace" ? (
           <WorkspaceNotice
             host={host}
@@ -681,11 +730,18 @@ export function ResourcePreview({
               src={`data:${file.mime};base64,${file.content}`}
             />
           </button>
-        ) : raw || file.kind === "text" ? (
+        ) : raw || sourceOnly || file.kind === "text" ? (
           <PreviewSource
             text={file.content}
-            line={link.line}
-            endLine={link.endLine}
+            line={link.kind === "file" ? link.line : undefined}
+            endLine={link.kind === "file" ? link.endLine : undefined}
+          />
+        ) : file.kind === "visualization" && interactive && !staticOnly ? (
+          <VisualizationFrame
+            content={file.content}
+            theme={theme}
+            onEscape={dismissOnEscape}
+            onStatic={() => setStaticOnly(true)}
           />
         ) : html?.needsScripts ? (
           <div className="mx-auto max-w-sm px-6 py-16 text-center">
@@ -693,7 +749,7 @@ export function ResourcePreview({
               This page needs JavaScript
             </h3>
             <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
-              Scripts are off in Podium. Open Raw to read the source.
+              Scripts are off for HTML links. Open Raw to read the source.
             </p>
             <button
               type="button"
