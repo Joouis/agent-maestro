@@ -2059,4 +2059,58 @@ describe("External client idle replies", () => {
     }) as HTMLButtonElement;
     expect(blockedSend.disabled).toBe(true);
   });
+
+  it("allows retrying an edited uncertain queue draft via Send again with a fresh clientRequestId", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    const onEnqueueMessage = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const claudeRunning = makeSession({
+      id: "claude:q-uncertain-edit",
+      agentId: "claude",
+      status: "running",
+      controlMode: "managed",
+      capabilities: {
+        ...makeSession().capabilities,
+        steerTurn: false,
+        queueMessage: true,
+        interruptTurn: true,
+      },
+    });
+
+    renderComposer(claudeRunning, { onEnqueueMessage });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Original follow-up" } });
+    fireEvent.click(screen.getByRole("button", { name: "Queue message" }));
+    await waitFor(() => expect(onEnqueueMessage).toHaveBeenCalledTimes(1));
+    const firstClientReqId = onEnqueueMessage.mock.calls[0][1] as string;
+
+    await act(async () => {
+      rejectFirst(new TypeError("Failed to fetch"));
+    });
+    await screen.findByText(
+      /Delivery uncertain|Queue request outcome was uncertain/,
+    );
+
+    // Edit the uncertain draft -> clears `revision.attempt` while keeping `revision.uncertain`.
+    fireEvent.change(input, { target: { value: "Edited follow-up" } });
+    const sendAgainBtn = screen.getByRole("button", { name: "Send again" });
+    fireEvent.click(sendAgainBtn);
+
+    await waitFor(() => expect(onEnqueueMessage).toHaveBeenCalledTimes(2));
+    const [secondText, secondClientReqId] = onEnqueueMessage.mock.calls[1] as [
+      string,
+      string,
+    ];
+    expect(secondText).toBe("Edited follow-up");
+    expect(secondClientReqId).toBeTruthy();
+    expect(secondClientReqId).not.toBe(firstClientReqId);
+  });
 });

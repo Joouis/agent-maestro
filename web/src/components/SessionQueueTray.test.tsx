@@ -551,4 +551,50 @@ describe("SessionQueueTray", () => {
       ).value,
     ).toBe("Session B unsaved draft");
   });
+
+  it("disables the inline edit textarea while Save is in flight so keystrokes cannot be lost", async () => {
+    let resolveUpdate!: () => void;
+    const onUpdateItem = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+
+    render(
+      <SessionQueueTray
+        queue={makeQueue([makeItem("q1", "Original prompt")])}
+        onUpdateItem={onUpdateItem}
+        onDeleteItem={vi.fn().mockResolvedValue(undefined)}
+        onReorderItems={vi.fn().mockResolvedValue(undefined)}
+        onResumeQueue={vi.fn().mockResolvedValue(undefined)}
+        onClearQueue={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit queued message 1" }),
+    );
+    const editBox = screen.getByRole("textbox", {
+      name: "Edit queued message 1",
+    }) as HTMLTextAreaElement;
+    fireEvent.change(editBox, { target: { value: "Updated prompt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(onUpdateItem).toHaveBeenCalledWith("q1", "Updated prompt"),
+    );
+    expect(editBox.disabled).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      resolveUpdate();
+    });
+    expect(
+      screen.queryByRole("textbox", { name: "Edit queued message 1" }),
+    ).toBeNull();
+  });
 });

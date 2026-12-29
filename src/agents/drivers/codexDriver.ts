@@ -2658,6 +2658,8 @@ export class CodexDriver implements AgentDriver {
   private queueRpcSupported?: boolean;
   private readonly queueGeneration = randomUUID();
   private readonly queueRevisions = new Map<string, number>();
+  /** Per-thread serialization chain for native queue reads and mutations so stale reads never publish higher revisions. */
+  private readonly queueChains = new Map<string, Promise<unknown>>();
   private readonly queueChangedTimers = new Map<string, NodeJS.Timeout>();
   /** Threads observed interrupted in this process so idle/cold queue snapshot reports `pauseReason: "interrupted"`. */
   private readonly interruptedQueueThreads = new Set<string>();
@@ -5324,6 +5326,22 @@ export class CodexDriver implements AgentDriver {
     return next;
   }
 
+  private async serializeQueueOp<T>(
+    nativeId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.queueChains.get(nativeId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    this.queueChains.set(nativeId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.queueChains.get(nativeId) === run) {
+        this.queueChains.delete(nativeId);
+      }
+    }
+  }
+
   private latchQueueUnsupported(nativeId?: string): void {
     const wasSupported = this.queueRpcSupported !== false;
     this.queueRpcSupported = false;
@@ -5499,8 +5517,12 @@ export class CodexDriver implements AgentDriver {
     if (this.unguardedForkIds.has(nativeId)) {
       return undefined;
     }
+    const resolvedRolloutPath = await this.resolveFilePath(nativeId);
+    if (resolvedRolloutPath) {
+      await this.indexFileMetadata(resolvedRolloutPath);
+    }
     const preTurnSidecar = !this.hasRolloutTurnContext(nativeId)
-      ? await this.loadForkSidecar(nativeId, { fresh: true, strict: false })
+      ? await this.loadForkSidecar(nativeId, { fresh: true, strict: true })
       : undefined;
     if (preTurnSidecar) {
       return undefined;
@@ -5547,15 +5569,17 @@ export class CodexDriver implements AgentDriver {
       // Emit a refreshed queue_state snapshot before throwing 409 so open
       // browser tabs immediately display the queue tray (Start next / Clear).
       try {
-        const items = await this.fetchAllCodexQueuedItems(client, nativeId);
-        const session = await this.getSession(nativeId);
-        const snapshot = this.buildCodexQueueSnapshot(
-          nativeId,
-          items,
-          session,
-          { bumpRevision: true },
-        );
-        this.onQueueStateChangedCb?.(nativeId, snapshot);
+        await this.serializeQueueOp(nativeId, async () => {
+          const items = await this.fetchAllCodexQueuedItems(client, nativeId);
+          const session = await this.getSession(nativeId);
+          const snapshot = this.buildCodexQueueSnapshot(
+            nativeId,
+            items,
+            session,
+            { bumpRevision: true },
+          );
+          this.onQueueStateChangedCb?.(nativeId, snapshot);
+        });
       } catch {
         this.scheduleQueueStateRefresh(nativeId);
       }
@@ -5904,16 +5928,23 @@ export class CodexDriver implements AgentDriver {
       if (options?.onlyIfViewed && !this.viewedNativeIds.has(nativeId)) {
         return;
       }
-      void this.getSessionQueue(nativeId, { bumpRevision: true })
-        .then((snapshot) => {
-          this.onQueueStateChangedCb?.(nativeId, snapshot);
-        })
-        .catch((error) => {
-          logger.debug(
-            `Codex queue refresh after thread/queue/changed failed for ${nativeId}:`,
-            error,
-          );
+      void this.serializeQueueOp(nativeId, async () => {
+        if (this.disposed) {
+          return;
+        }
+        if (options?.onlyIfViewed && !this.viewedNativeIds.has(nativeId)) {
+          return;
+        }
+        const snapshot = await this.getSessionQueueUnlocked(nativeId, {
+          bumpRevision: true,
         });
+        this.onQueueStateChangedCb?.(nativeId, snapshot);
+      }).catch((error) => {
+        logger.debug(
+          `Codex queue refresh after thread/queue/changed failed for ${nativeId}:`,
+          error,
+        );
+      });
     }, CODEX_QUEUE_CHANGED_DEBOUNCE_MS);
     timer.unref();
     this.queueChangedTimers.set(nativeId, timer);
@@ -5952,6 +5983,24 @@ export class CodexDriver implements AgentDriver {
   }
 
   async getSessionQueue(
+    nativeId: string,
+    options?: { bumpRevision?: boolean },
+  ): Promise<SessionQueueSnapshot> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Codex driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    return this.serializeQueueOp(nativeId, () =>
+      this.getSessionQueueUnlocked(nativeId, options),
+    );
+  }
+
+  private async getSessionQueueUnlocked(
     nativeId: string,
     options?: { bumpRevision?: boolean },
   ): Promise<SessionQueueSnapshot> {
@@ -6026,101 +6075,112 @@ export class CodexDriver implements AgentDriver {
       pendingConfigsOnEntry,
       "queueing",
     );
-    const releaseAdmission = this.reserveSendAdmission(nativeId);
-    try {
-      // Native `thread/queue/add` requires an already-loaded runtime (or attaching
-      // to a thread already loaded in the shared daemon). Cold threads must use
-      // normal Send or Start next rather than implicitly waking persisted queues.
-      let runtime = this.runtimes.get(nativeId);
-      if (!runtime || !runtime.client.isOpen) {
-        const inflight = this.pendingRuntimes.get(nativeId);
-        if (inflight) {
-          runtime = await inflight.promise.catch(() => undefined);
-        }
-      }
-      if (!runtime || !runtime.client.isOpen) {
-        runtime = await this.tryAttachDaemonThreadIfSafe(nativeId);
-      }
-      if (!runtime || !runtime.client.isOpen) {
-        throw new AgentControlError(
-          "queue_conflict",
-          "Cannot queue a message while this Codex session is not loaded. Send normally or click Start next to resume existing queued items.",
-        );
-      }
-
-      // Adding to an idle loaded thread triggers immediate turn execution via
-      // Codex's `wake_if_loaded`. Apply any pending config/permission overrides
-      // strictly BEFORE `thread/queue/add` (fail closed on error).
-      await this.applyPendingConfigOverridesToLoadedRuntime(runtime, nativeId, {
-        strict: true,
-      });
-
-      const clientUserMessageId = input.clientRequestId?.trim() || randomUUID();
-
+    return this.serializeQueueOp(nativeId, async () => {
+      await this.ensureCodexQueueReady(nativeId);
+      const releaseAdmission = this.reserveSendAdmission(nativeId);
       try {
-        // Reconcile retries against Codex's persisted queue & recent turns so a
-        // retry after a cache miss or post-add list error never enqueues twice.
-        if (input.clientRequestId?.trim()) {
-          const reconciled = await this.reconcileCodexEnqueueClientRequestId(
-            runtime.client,
-            nativeId,
-            clientUserMessageId,
-            text,
-          );
-          if (reconciled) {
-            return reconciled;
+        // Native `thread/queue/add` requires an already-loaded runtime (or attaching
+        // to a thread already loaded in the shared daemon). Cold threads must use
+        // normal Send or Start next rather than implicitly waking persisted queues.
+        let runtime = this.runtimes.get(nativeId);
+        if (!runtime || !runtime.client.isOpen) {
+          const inflight = this.pendingRuntimes.get(nativeId);
+          if (inflight) {
+            runtime = await inflight.promise.catch(() => undefined);
           }
         }
-
-        const res = asRecord(
-          await runtime.client.request("thread/queue/add", {
-            threadId: nativeId,
-            clientUserMessageId,
-            input: [{ type: "text", text, text_elements: [] }],
-          }),
-        );
-        if (this.queueRpcSupported === undefined) {
-          this.queueRpcSupported = true;
+        if (!runtime || !runtime.client.isOpen) {
+          runtime = await this.tryAttachDaemonThreadIfSafe(nativeId);
         }
-        const rawItem =
-          res?.queuedSubmission ?? res?.message ?? res?.item ?? res;
-        const addedItem = parseCodexQueuedMessageItem(rawItem);
-        if (!addedItem) {
+        if (!runtime || !runtime.client.isOpen) {
           throw new AgentControlError(
-            "runtime_unavailable",
-            "Codex returned an invalid response to thread/queue/add (missing queuedSubmission.id).",
+            "queue_conflict",
+            "Cannot queue a message while this Codex session is not loaded. Send normally or click Start next to resume existing queued items.",
           );
         }
 
-        let items: QueuedMessageItem[];
+        // Adding to an idle loaded thread triggers immediate turn execution via
+        // Codex's `wake_if_loaded`. Apply any pending config/permission overrides
+        // strictly BEFORE `thread/queue/add` (fail closed on error).
+        await this.applyPendingConfigOverridesToLoadedRuntime(
+          runtime,
+          nativeId,
+          {
+            strict: true,
+          },
+        );
+
+        const clientUserMessageId =
+          input.clientRequestId?.trim() || randomUUID();
+
         try {
-          items = await this.fetchAllCodexQueuedItems(runtime.client, nativeId);
-        } catch (listErr) {
-          // `thread/queue/add` already committed in Codex; return the confirmed
-          // item with a fallback snapshot and trigger an async refresh rather
-          // than surfacing a failure that would drop idempotency tracking.
-          logger.debug(
-            `Post-add thread/queue/list failed for ${nativeId}; scheduling refresh:`,
-            listErr,
+          // Reconcile retries against Codex's persisted queue & recent turns so a
+          // retry after a cache miss or post-add list error never enqueues twice.
+          if (input.clientRequestId?.trim()) {
+            const reconciled = await this.reconcileCodexEnqueueClientRequestId(
+              runtime.client,
+              nativeId,
+              clientUserMessageId,
+              text,
+            );
+            if (reconciled) {
+              return reconciled;
+            }
+          }
+
+          const res = asRecord(
+            await runtime.client.request("thread/queue/add", {
+              threadId: nativeId,
+              clientUserMessageId,
+              input: [{ type: "text", text, text_elements: [] }],
+            }),
           );
-          items = enforceCodexQueueDisplayBudget([addedItem]);
-          this.scheduleQueueStateRefresh(nativeId);
+          if (this.queueRpcSupported === undefined) {
+            this.queueRpcSupported = true;
+          }
+          const rawItem =
+            res?.queuedSubmission ?? res?.message ?? res?.item ?? res;
+          const addedItem = parseCodexQueuedMessageItem(rawItem);
+          if (!addedItem) {
+            throw new AgentControlError(
+              "runtime_unavailable",
+              "Codex returned an invalid response to thread/queue/add (missing queuedSubmission.id).",
+            );
+          }
+
+          let items: QueuedMessageItem[];
+          try {
+            items = await this.fetchAllCodexQueuedItems(
+              runtime.client,
+              nativeId,
+            );
+          } catch (listErr) {
+            // `thread/queue/add` already committed in Codex; return the confirmed
+            // item with a fallback snapshot and trigger an async refresh rather
+            // than surfacing a failure that would drop idempotency tracking.
+            logger.debug(
+              `Post-add thread/queue/list failed for ${nativeId}; scheduling refresh:`,
+              listErr,
+            );
+            items = enforceCodexQueueDisplayBudget([addedItem]);
+            this.scheduleQueueStateRefresh(nativeId);
+          }
+          const session = await this.getSession(nativeId);
+          const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
+            bumpRevision: true,
+          });
+          this.onQueueStateChangedCb?.(nativeId, queue);
+          const boundedAdded =
+            items.find((i) => i.id === addedItem.id) ??
+            enforceCodexQueueDisplayBudget([addedItem])[0];
+          return { item: boundedAdded, queue };
+        } catch (error) {
+          throw this.translateCodexQueueError(error, nativeId);
         }
-        const session = await this.getSession(nativeId);
-        const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
-          bumpRevision: true,
-        });
-        this.onQueueStateChangedCb?.(nativeId, queue);
-        const boundedAdded =
-          items.find((i) => i.id === addedItem.id) ??
-          enforceCodexQueueDisplayBudget([addedItem])[0];
-        return { item: boundedAdded, queue };
-      } catch (error) {
-        throw this.translateCodexQueueError(error, nativeId);
+      } finally {
+        releaseAdmission();
       }
-    } finally {
-      releaseAdmission();
-    }
+    });
   }
 
   async updateSessionQueueItem(
@@ -6136,48 +6196,51 @@ export class CodexDriver implements AgentDriver {
         "Message text cannot be empty",
       );
     }
-    try {
-      const { client } = await this.getQueueRpcClient(nativeId);
-      // Verify the target item is plain-text editable before overwriting it.
-      const before = await this.fetchAllCodexQueuedItems(client, nativeId);
-      const existing = before.find((i) => i.id === itemId);
-      if (!existing) {
-        throw new AgentControlError(
-          "queue_item_not_found",
-          "Queued message not found",
-        );
-      }
-      if (!existing.editable) {
-        throw new AgentControlError(
-          "queue_conflict",
-          "This queued message contains attachments, structured mentions, or was truncated for display and cannot be edited in Podium.",
-        );
-      }
+    return this.serializeQueueOp(nativeId, async () => {
+      await this.ensureCodexQueueReady(nativeId);
+      try {
+        const { client } = await this.getQueueRpcClient(nativeId);
+        // Verify the target item is plain-text editable before overwriting it.
+        const before = await this.fetchAllCodexQueuedItems(client, nativeId);
+        const existing = before.find((i) => i.id === itemId);
+        if (!existing) {
+          throw new AgentControlError(
+            "queue_item_not_found",
+            "Queued message not found",
+          );
+        }
+        if (!existing.editable) {
+          throw new AgentControlError(
+            "queue_conflict",
+            "This queued message contains attachments, structured mentions, or was truncated for display and cannot be edited in Podium.",
+          );
+        }
 
-      const res = asRecord(
-        await client.request("thread/queue/update", {
-          threadId: nativeId,
-          queuedSubmissionId: itemId,
-          input: [{ type: "text", text: trimmed, text_elements: [] }],
-        }),
-      );
-      const updatedItem = parseCodexQueuedMessageItem(
-        res?.queuedSubmission ?? res?.message ?? res?.item ?? res,
-      ) ?? {
-        ...existing,
-        text: trimmed,
-        updatedAt: new Date(this.now()).toISOString(),
-      };
-      const items = await this.fetchAllCodexQueuedItems(client, nativeId);
-      const session = await this.getSession(nativeId);
-      const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
-        bumpRevision: true,
-      });
-      this.onQueueStateChangedCb?.(nativeId, queue);
-      return { item: updatedItem, queue };
-    } catch (error) {
-      throw this.translateCodexQueueError(error, nativeId);
-    }
+        const res = asRecord(
+          await client.request("thread/queue/update", {
+            threadId: nativeId,
+            queuedSubmissionId: itemId,
+            input: [{ type: "text", text: trimmed, text_elements: [] }],
+          }),
+        );
+        const updatedItem = parseCodexQueuedMessageItem(
+          res?.queuedSubmission ?? res?.message ?? res?.item ?? res,
+        ) ?? {
+          ...existing,
+          text: trimmed,
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+        const items = await this.fetchAllCodexQueuedItems(client, nativeId);
+        const session = await this.getSession(nativeId);
+        const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
+          bumpRevision: true,
+        });
+        this.onQueueStateChangedCb?.(nativeId, queue);
+        return { item: updatedItem, queue };
+      } catch (error) {
+        throw this.translateCodexQueueError(error, nativeId);
+      }
+    });
   }
 
   async deleteSessionQueueItem(
@@ -6185,30 +6248,33 @@ export class CodexDriver implements AgentDriver {
     itemId: string,
   ): Promise<SessionQueueSnapshot> {
     await this.ensureCodexQueueReady(nativeId);
-    try {
-      const { client } = await this.getQueueRpcClient(nativeId);
-      const res = asRecord(
-        await client.request("thread/queue/delete", {
-          threadId: nativeId,
-          queuedSubmissionId: itemId,
-        }),
-      );
-      if (res && typeof res.deleted === "boolean" && !res.deleted) {
-        throw new AgentControlError(
-          "queue_item_not_found",
-          "Queued message not found",
+    return this.serializeQueueOp(nativeId, async () => {
+      await this.ensureCodexQueueReady(nativeId);
+      try {
+        const { client } = await this.getQueueRpcClient(nativeId);
+        const res = asRecord(
+          await client.request("thread/queue/delete", {
+            threadId: nativeId,
+            queuedSubmissionId: itemId,
+          }),
         );
+        if (res && typeof res.deleted === "boolean" && !res.deleted) {
+          throw new AgentControlError(
+            "queue_item_not_found",
+            "Queued message not found",
+          );
+        }
+        const items = await this.fetchAllCodexQueuedItems(client, nativeId);
+        const session = await this.getSession(nativeId);
+        const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
+          bumpRevision: true,
+        });
+        this.onQueueStateChangedCb?.(nativeId, queue);
+        return queue;
+      } catch (error) {
+        throw this.translateCodexQueueError(error, nativeId);
       }
-      const items = await this.fetchAllCodexQueuedItems(client, nativeId);
-      const session = await this.getSession(nativeId);
-      const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
-        bumpRevision: true,
-      });
-      this.onQueueStateChangedCb?.(nativeId, queue);
-      return queue;
-    } catch (error) {
-      throw this.translateCodexQueueError(error, nativeId);
-    }
+    });
   }
 
   async reorderSessionQueue(
@@ -6216,22 +6282,25 @@ export class CodexDriver implements AgentDriver {
     itemIds: string[],
   ): Promise<SessionQueueSnapshot> {
     await this.ensureCodexQueueReady(nativeId);
-    try {
-      const { client } = await this.getQueueRpcClient(nativeId);
-      await client.request("thread/queue/reorder", {
-        threadId: nativeId,
-        queuedSubmissionIds: itemIds,
-      });
-      const items = await this.fetchAllCodexQueuedItems(client, nativeId);
-      const session = await this.getSession(nativeId);
-      const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
-        bumpRevision: true,
-      });
-      this.onQueueStateChangedCb?.(nativeId, queue);
-      return queue;
-    } catch (error) {
-      throw this.translateCodexQueueError(error, nativeId);
-    }
+    return this.serializeQueueOp(nativeId, async () => {
+      await this.ensureCodexQueueReady(nativeId);
+      try {
+        const { client } = await this.getQueueRpcClient(nativeId);
+        await client.request("thread/queue/reorder", {
+          threadId: nativeId,
+          queuedSubmissionIds: itemIds,
+        });
+        const items = await this.fetchAllCodexQueuedItems(client, nativeId);
+        const session = await this.getSession(nativeId);
+        const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
+          bumpRevision: true,
+        });
+        this.onQueueStateChangedCb?.(nativeId, queue);
+        return queue;
+      } catch (error) {
+        throw this.translateCodexQueueError(error, nativeId);
+      }
+    });
   }
 
   async resumeSessionQueue(
@@ -6262,192 +6331,201 @@ export class CodexDriver implements AgentDriver {
     this.inFlightQueueStarts.add(nativeId);
     let runtime: ThreadRuntimeState | undefined;
     try {
-      const wasCold = !this.runtimes.get(nativeId)?.client.isOpen;
-      let coldOriginalHead:
-        { id: string; text: string; clientMessageId?: string } | undefined;
-      if (wasCold) {
+      return await this.serializeQueueOp(nativeId, async () => {
+        await this.ensureCodexQueueReady(nativeId);
+        const wasCold = !this.runtimes.get(nativeId)?.client.isOpen;
+        let coldOriginalHead:
+          { id: string; text: string; clientMessageId?: string } | undefined;
+        if (wasCold) {
+          try {
+            const { client: preClient } =
+              await this.getQueueRpcClient(nativeId);
+            const preList = asRecord(
+              await preClient.request("thread/queue/list", {
+                threadId: nativeId,
+                limit: 1,
+              }),
+            );
+            const preData = Array.isArray(preList?.data) ? preList.data : [];
+            const firstRaw = asRecord(preData[0]);
+            const parsedHead = firstRaw
+              ? parseCodexQueuedMessageItem(firstRaw)
+              : undefined;
+            if (parsedHead && firstRaw) {
+              coldOriginalHead = {
+                id: parsedHead.id,
+                text: parsedHead.text,
+                clientMessageId: extractCodexQueuedClientMessageId(firstRaw),
+              };
+            }
+          } catch {
+            // Best-effort pre-resume probe; `thread/resume` + `thread/queue/start` remain authoritative.
+          }
+        }
+        runtime = await this.ensureThreadRuntime(nativeId, {
+          skipColdQueueCheck: true,
+        });
+
+        // Apply any pending config/permission overrides strictly BEFORE starting
+        // the next queued item (critical for daemon-attached threads where
+        // `thread/resume` ignores permission/config overrides).
+        await this.applyPendingConfigOverridesToLoadedRuntime(
+          runtime,
+          nativeId,
+          {
+            strict: true,
+          },
+        );
+
+        this.clearIdleTimer(runtime);
+        void this.ensureActiveTail(nativeId);
+
         try {
-          const { client: preClient } = await this.getQueueRpcClient(nativeId);
-          const preList = asRecord(
-            await preClient.request("thread/queue/list", {
+          const startRes = asRecord(
+            await runtime.client.request("thread/queue/start", {
               threadId: nativeId,
-              limit: 1,
             }),
           );
-          const preData = Array.isArray(preList?.data) ? preList.data : [];
-          const firstRaw = asRecord(preData[0]);
-          const parsedHead = firstRaw
-            ? parseCodexQueuedMessageItem(firstRaw)
-            : undefined;
-          if (parsedHead && firstRaw) {
-            coldOriginalHead = {
-              id: parsedHead.id,
-              text: parsedHead.text,
-              clientMessageId: extractCodexQueuedClientMessageId(firstRaw),
-            };
-          }
-        } catch {
-          // Best-effort pre-resume probe; `thread/resume` + `thread/queue/start` remain authoritative.
-        }
-      }
-      runtime = await this.ensureThreadRuntime(nativeId, {
-        skipColdQueueCheck: true,
-      });
-
-      // Apply any pending config/permission overrides strictly BEFORE starting
-      // the next queued item (critical for daemon-attached threads where
-      // `thread/resume` ignores permission/config overrides).
-      await this.applyPendingConfigOverridesToLoadedRuntime(runtime, nativeId, {
-        strict: true,
-      });
-
-      this.clearIdleTimer(runtime);
-      void this.ensureActiveTail(nativeId);
-
-      try {
-        const startRes = asRecord(
-          await runtime.client.request("thread/queue/start", {
-            threadId: nativeId,
-          }),
-        );
-        const startedTurn = asRecord(startRes?.turn);
-        const startedTurnId = asString(startedTurn?.id);
-        if (startedTurnId) {
-          runtime.status = "running";
-          runtime.activeTurnId = startedTurnId;
-        }
-        this.interruptedQueueThreads.delete(nativeId);
-      } catch (error) {
-        // Cold `thread/resume` may have already started (and even consumed the
-        // sole queued item) right before `thread/queue/start` arrived; confirm
-        // whether a turn is now active or the pre-existing head actually ran.
-        const canReconcileColdEmpty =
-          wasCold &&
-          Boolean(coldOriginalHead) &&
-          isCodexQueueEmptyStartError(error);
-        if (
-          wasCold &&
-          (isCodexAlreadyActiveQueueStartError(error) || canReconcileColdEmpty)
-        ) {
-          const latestTurn = await this.inspectLatestTurn(
-            runtime.client,
-            nativeId,
-          );
-          if (!canReconcileColdEmpty && latestTurn.kind === "in_progress") {
-            this.interruptedQueueThreads.delete(nativeId);
+          const startedTurn = asRecord(startRes?.turn);
+          const startedTurnId = asString(startedTurn?.id);
+          if (startedTurnId) {
             runtime.status = "running";
-            runtime.activeTurnId = latestTurn.turnId;
-          } else {
-            let headConfirmedInHistory = !canReconcileColdEmpty;
-            let matchedInProgressTurnId: string | undefined;
-            if (canReconcileColdEmpty && coldOriginalHead) {
-              try {
-                const turns = asRecord(
-                  await runtime.client.request("thread/turns/list", {
-                    threadId: nativeId,
-                    limit: 5,
-                    sortDirection: "desc",
-                    itemsView: "full",
-                  }),
-                );
-                const turnData = Array.isArray(turns?.data) ? turns.data : [];
-                for (const turn of turnData) {
-                  const turnRec = asRecord(turn);
-                  const turnItems = Array.isArray(turnRec?.items)
-                    ? turnRec.items
-                    : [];
-                  for (const entry of turnItems) {
-                    const itemRec = asRecord(entry);
-                    if (itemRec?.type !== "userMessage") {
-                      continue;
-                    }
-                    // When `clientMessageId` is known, require an exact `clientId`
-                    // match (never fall back to text matching, which could match
-                    // an unrelated older prompt with identical text like "continue").
-                    const matchedHead = coldOriginalHead.clientMessageId
-                      ? asString(itemRec.clientId) ===
-                        coldOriginalHead.clientMessageId
-                      : matchesCodexReply(
-                          itemRec.content,
-                          coldOriginalHead.text,
-                        );
-                    if (matchedHead) {
-                      headConfirmedInHistory = true;
-                      if (
-                        asString(turnRec?.status) === "inProgress" ||
-                        asString(turnRec?.status) === "in_progress"
-                      ) {
-                        matchedInProgressTurnId = asString(turnRec?.id);
+            runtime.activeTurnId = startedTurnId;
+          }
+          this.interruptedQueueThreads.delete(nativeId);
+        } catch (error) {
+          // Cold `thread/resume` may have already started (and even consumed the
+          // sole queued item) right before `thread/queue/start` arrived; confirm
+          // whether a turn is now active or the pre-existing head actually ran.
+          const canReconcileColdEmpty =
+            wasCold &&
+            Boolean(coldOriginalHead) &&
+            isCodexQueueEmptyStartError(error);
+          if (
+            wasCold &&
+            (isCodexAlreadyActiveQueueStartError(error) ||
+              canReconcileColdEmpty)
+          ) {
+            const latestTurn = await this.inspectLatestTurn(
+              runtime.client,
+              nativeId,
+            );
+            if (!canReconcileColdEmpty && latestTurn.kind === "in_progress") {
+              this.interruptedQueueThreads.delete(nativeId);
+              runtime.status = "running";
+              runtime.activeTurnId = latestTurn.turnId;
+            } else {
+              let headConfirmedInHistory = !canReconcileColdEmpty;
+              let matchedInProgressTurnId: string | undefined;
+              if (canReconcileColdEmpty && coldOriginalHead) {
+                try {
+                  const turns = asRecord(
+                    await runtime.client.request("thread/turns/list", {
+                      threadId: nativeId,
+                      limit: 5,
+                      sortDirection: "desc",
+                      itemsView: "full",
+                    }),
+                  );
+                  const turnData = Array.isArray(turns?.data) ? turns.data : [];
+                  for (const turn of turnData) {
+                    const turnRec = asRecord(turn);
+                    const turnItems = Array.isArray(turnRec?.items)
+                      ? turnRec.items
+                      : [];
+                    for (const entry of turnItems) {
+                      const itemRec = asRecord(entry);
+                      if (itemRec?.type !== "userMessage") {
+                        continue;
                       }
+                      // When `clientMessageId` is known, require an exact `clientId`
+                      // match (never fall back to text matching, which could match
+                      // an unrelated older prompt with identical text like "continue").
+                      const matchedHead = coldOriginalHead.clientMessageId
+                        ? asString(itemRec.clientId) ===
+                          coldOriginalHead.clientMessageId
+                        : matchesCodexReply(
+                            itemRec.content,
+                            coldOriginalHead.text,
+                          );
+                      if (matchedHead) {
+                        headConfirmedInHistory = true;
+                        if (
+                          asString(turnRec?.status) === "inProgress" ||
+                          asString(turnRec?.status) === "in_progress"
+                        ) {
+                          matchedInProgressTurnId = asString(turnRec?.id);
+                        }
+                        break;
+                      }
+                    }
+                    if (headConfirmedInHistory) {
                       break;
                     }
                   }
-                  if (headConfirmedInHistory) {
-                    break;
-                  }
+                } catch {
+                  headConfirmedInHistory = false;
                 }
-              } catch {
-                headConfirmedInHistory = false;
               }
-            }
-            if (!headConfirmedInHistory) {
-              // Queue was cleared/deleted concurrently rather than dispatched;
-              // refresh snapshot and surface `409 queue_conflict`.
-              try {
+              if (!headConfirmedInHistory) {
+                // Queue was cleared/deleted concurrently rather than dispatched;
+                // refresh snapshot and surface `409 queue_conflict`.
+                try {
+                  const remaining = await this.fetchAllCodexQueuedItems(
+                    runtime.client,
+                    nativeId,
+                  );
+                  const session = await this.getSession(nativeId);
+                  const snapshot = this.buildCodexQueueSnapshot(
+                    nativeId,
+                    remaining,
+                    session,
+                    { bumpRevision: true },
+                  );
+                  this.onQueueStateChangedCb?.(nativeId, snapshot);
+                } catch {
+                  this.scheduleQueueStateRefresh(nativeId);
+                }
+                throw this.translateCodexQueueError(error, nativeId);
+              }
+              this.interruptedQueueThreads.delete(nativeId);
+              if (matchedInProgressTurnId) {
+                runtime.status = "running";
+                runtime.activeTurnId = matchedInProgressTurnId;
+              } else {
                 const remaining = await this.fetchAllCodexQueuedItems(
                   runtime.client,
                   nativeId,
                 );
                 const session = await this.getSession(nativeId);
-                const snapshot = this.buildCodexQueueSnapshot(
+                const queue = this.buildCodexQueueSnapshot(
                   nativeId,
                   remaining,
                   session,
                   { bumpRevision: true },
                 );
-                this.onQueueStateChangedCb?.(nativeId, snapshot);
-              } catch {
-                this.scheduleQueueStateRefresh(nativeId);
+                this.onQueueStateChangedCb?.(nativeId, queue);
+                void this.emitSessionUpdateForThread(nativeId);
+                return queue;
               }
-              throw this.translateCodexQueueError(error, nativeId);
             }
-            this.interruptedQueueThreads.delete(nativeId);
-            if (matchedInProgressTurnId) {
-              runtime.status = "running";
-              runtime.activeTurnId = matchedInProgressTurnId;
-            } else {
-              const remaining = await this.fetchAllCodexQueuedItems(
-                runtime.client,
-                nativeId,
-              );
-              const session = await this.getSession(nativeId);
-              const queue = this.buildCodexQueueSnapshot(
-                nativeId,
-                remaining,
-                session,
-                { bumpRevision: true },
-              );
-              this.onQueueStateChangedCb?.(nativeId, queue);
-              void this.emitSessionUpdateForThread(nativeId);
-              return queue;
-            }
+          } else {
+            throw this.translateCodexQueueError(error, nativeId);
           }
-        } else {
-          throw this.translateCodexQueueError(error, nativeId);
         }
-      }
 
-      const items = await this.fetchAllCodexQueuedItems(
-        runtime.client,
-        nativeId,
-      );
-      const session = await this.getSession(nativeId);
-      const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
-        bumpRevision: true,
+        const items = await this.fetchAllCodexQueuedItems(
+          runtime.client,
+          nativeId,
+        );
+        const session = await this.getSession(nativeId);
+        const queue = this.buildCodexQueueSnapshot(nativeId, items, session, {
+          bumpRevision: true,
+        });
+        this.onQueueStateChangedCb?.(nativeId, queue);
+        void this.emitSessionUpdateForThread(nativeId);
+        return queue;
       });
-      this.onQueueStateChangedCb?.(nativeId, queue);
-      void this.emitSessionUpdateForThread(nativeId);
-      return queue;
     } finally {
       this.inFlightQueueStarts.delete(nativeId);
       if (
@@ -6465,31 +6543,39 @@ export class CodexDriver implements AgentDriver {
 
   async clearSessionQueue(nativeId: string): Promise<SessionQueueSnapshot> {
     await this.ensureCodexQueueReady(nativeId);
-    try {
-      const { client } = await this.getQueueRpcClient(nativeId);
-      const current = await this.fetchAllCodexQueuedItems(client, nativeId);
-      for (const item of current) {
-        try {
-          await client.request("thread/queue/delete", {
-            threadId: nativeId,
-            queuedSubmissionId: item.id,
-          });
-        } catch (err) {
-          if (!isCodexQueueItemNotFoundError(err)) {
-            throw err;
+    return this.serializeQueueOp(nativeId, async () => {
+      await this.ensureCodexQueueReady(nativeId);
+      try {
+        const { client } = await this.getQueueRpcClient(nativeId);
+        const current = await this.fetchAllCodexQueuedItems(client, nativeId);
+        for (const item of current) {
+          try {
+            await client.request("thread/queue/delete", {
+              threadId: nativeId,
+              queuedSubmissionId: item.id,
+            });
+          } catch (err) {
+            if (!isCodexQueueItemNotFoundError(err)) {
+              throw err;
+            }
           }
         }
+        const remaining = await this.fetchAllCodexQueuedItems(client, nativeId);
+        const session = await this.getSession(nativeId);
+        const queue = this.buildCodexQueueSnapshot(
+          nativeId,
+          remaining,
+          session,
+          {
+            bumpRevision: true,
+          },
+        );
+        this.onQueueStateChangedCb?.(nativeId, queue);
+        return queue;
+      } catch (error) {
+        throw this.translateCodexQueueError(error, nativeId);
       }
-      const remaining = await this.fetchAllCodexQueuedItems(client, nativeId);
-      const session = await this.getSession(nativeId);
-      const queue = this.buildCodexQueueSnapshot(nativeId, remaining, session, {
-        bumpRevision: true,
-      });
-      this.onQueueStateChangedCb?.(nativeId, queue);
-      return queue;
-    } catch (error) {
-      throw this.translateCodexQueueError(error, nativeId);
-    }
+    });
   }
 
   async renameSession(
@@ -7171,6 +7257,7 @@ export class CodexDriver implements AgentDriver {
       clearTimeout(timer);
     }
     this.queueChangedTimers.clear();
+    this.queueChains.clear();
     this.queueRevisions.clear();
     this.interruptedQueueThreads.clear();
 

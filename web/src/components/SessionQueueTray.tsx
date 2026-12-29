@@ -672,10 +672,14 @@ export function SessionQueueTray({
                       <textarea
                         ref={editInputRef}
                         rows={2}
+                        disabled={isBusy}
                         aria-label={`Edit queued message ${index + 1}`}
                         value={editDraft}
                         onChange={(e) => setEditDraft(e.target.value)}
                         onKeyDown={(e) => {
+                          if (isBusy) {
+                            return;
+                          }
                           if (e.key === "Escape") {
                             e.preventDefault();
                             setEditingId(null);
@@ -688,7 +692,7 @@ export function SessionQueueTray({
                             void handleSaveEdit(item);
                           }
                         }}
-                        className="w-full resize-y rounded-lg border border-indigo-400 bg-white px-2.5 py-1.5 text-xs leading-5 text-slate-900 outline-none dark:border-indigo-500/70 dark:bg-slate-950 dark:text-slate-100"
+                        className="w-full resize-y rounded-lg border border-indigo-400 bg-white px-2.5 py-1.5 text-xs leading-5 text-slate-900 outline-none disabled:cursor-not-allowed disabled:opacity-60 dark:border-indigo-500/70 dark:bg-slate-950 dark:text-slate-100"
                       />
                       <div className="flex items-center justify-end gap-1.5">
                         <button

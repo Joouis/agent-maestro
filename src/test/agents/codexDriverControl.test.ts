@@ -3809,4 +3809,180 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       r3Driver.dispose();
     }
   });
+
+  test("Copilot PR review fixes: strict fork sidecar check on enqueue & serialized native queue reads/mutations", async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-codex-queue-copilot-"),
+    );
+    try {
+      const sessionsDayDir = path.join(tmpDir, "sessions", "2026", "12", "29");
+      await fs.mkdir(sessionsDayDir, { recursive: true });
+
+      // 1. Malformed pre-turn fork sidecar MUST fail closed on enqueueSessionMessage
+      //    instead of attaching to the shared daemon!
+      const badForkId = "00000000-0000-4000-8000-000000000991";
+      await fs.writeFile(
+        path.join(
+          sessionsDayDir,
+          `rollout-2026-12-29T10-00-00-${badForkId}.jsonl`,
+        ),
+        JSON.stringify({
+          timestamp: "2026-12-29T10:00:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: badForkId,
+            timestamp: "2026-12-29T10:00:00.000Z",
+            cwd: tmpDir,
+            source: "cli",
+            forked_from_id: "00000000-0000-4000-8000-000000000990",
+          },
+        }) + "\n",
+        "utf8",
+      );
+      const sidecarDir = path.join(tmpDir, ".podium-forks");
+      await fs.mkdir(sidecarDir, { recursive: true });
+      await fs.writeFile(
+        path.join(sidecarDir, `${badForkId}.json`),
+        "{ malformed json",
+        "utf8",
+      );
+
+      let daemonRequests = 0;
+      const badForkDriver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => true,
+        createAppServerClient: (opts) => {
+          const transport = new ScriptedTransport(() => {
+            if (opts.mode === "daemon") {
+              daemonRequests += 1;
+            }
+            return { result: {} };
+          });
+          return new CodexAppServerClient({ ...opts, transport });
+        },
+      });
+      try {
+        await assert.rejects(
+          badForkDriver.enqueueSessionMessage(badForkId, {
+            text: "Must not attach to daemon with corrupt sidecar",
+          }),
+          (err: unknown) =>
+            err instanceof AgentControlError &&
+            err.code === "workspace_forbidden",
+        );
+        assert.strictEqual(
+          daemonRequests,
+          0,
+          "enqueueSessionMessage must never attach to daemon when fork sidecar is malformed",
+        );
+      } finally {
+        badForkDriver.dispose();
+      }
+
+      // 2. Overlapping getSessionQueue read and deleteSessionQueueItem mutation
+      //    are serialized per thread so a slower read never overwrites a newer
+      //    mutation with an obsolete item list at a higher revision.
+      const serId = "00000000-0000-4000-8000-000000000992";
+      await fs.writeFile(
+        path.join(sessionsDayDir, `rollout-2026-12-29T10-05-00-${serId}.jsonl`),
+        JSON.stringify({
+          timestamp: "2026-12-29T10:05:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: serId,
+            timestamp: "2026-12-29T10:05:00.000Z",
+            cwd: tmpDir,
+            source: "cli",
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      let queuedItems = [
+        {
+          id: "cx-ser-1",
+          input: [{ type: "text", text: "Queued before delete" }],
+          createdAt: "2026-12-29T10:05:01.000Z",
+          updatedAt: "2026-12-29T10:05:01.000Z",
+        },
+      ];
+      let releaseFirstList: (() => void) | undefined;
+      let listCallCount = 0;
+      let markFirstListStarted!: () => void;
+      const firstListReady = new Promise<void>((resolve) => {
+        markFirstListStarted = resolve;
+      });
+
+      const emittedSnapshots: Array<{ revision: number; ids: string[] }> = [];
+      const serDriver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const transport = new ScriptedTransport(async (method, params) => {
+            if (method === "thread/queue/list") {
+              listCallCount += 1;
+              if (listCallCount === 1) {
+                markFirstListStarted();
+                await new Promise<void>((resolve) => {
+                  releaseFirstList = resolve;
+                });
+              }
+              return { result: { data: queuedItems.map((i) => ({ ...i })) } };
+            }
+            if (method === "thread/queue/delete") {
+              const id = (params as { queuedSubmissionId?: string })
+                ?.queuedSubmissionId;
+              queuedItems = queuedItems.filter((i) => i.id !== id);
+              return { result: { deleted: true } };
+            }
+            return { result: {} };
+          });
+          return new CodexAppServerClient({ ...opts, transport });
+        },
+      });
+      serDriver.setOnQueueStateChanged((nativeId, snapshot) => {
+        if (nativeId === serId) {
+          emittedSnapshots.push({
+            revision: snapshot.revision,
+            ids: snapshot.items.map((i) => i.id),
+          });
+        }
+      });
+      try {
+        const readP = serDriver.getSessionQueue(serId, { bumpRevision: true });
+        await firstListReady;
+        // Start delete while the read is still blocked on thread/queue/list.
+        const deleteP = serDriver.deleteSessionQueueItem(serId, "cx-ser-1");
+        // Yield a tick to verify delete waits behind the serialized read chain.
+        await new Promise((r) => setTimeout(r, 15));
+        assert.strictEqual(
+          queuedItems.length,
+          1,
+          "delete must wait behind in-flight read on the same thread",
+        );
+
+        releaseFirstList?.();
+        const [readSnap, deleteSnap] = await Promise.all([readP, deleteP]);
+        assert.deepStrictEqual(
+          readSnap.items.map((i) => i.id),
+          ["cx-ser-1"],
+        );
+        assert.deepStrictEqual(deleteSnap.items, []);
+        assert.ok(
+          deleteSnap.revision > readSnap.revision,
+          `delete revision (${deleteSnap.revision}) must be strictly greater than earlier read revision (${readSnap.revision})`,
+        );
+        assert.deepStrictEqual(emittedSnapshots.at(-1), {
+          revision: deleteSnap.revision,
+          ids: [],
+        });
+      } finally {
+        serDriver.dispose();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

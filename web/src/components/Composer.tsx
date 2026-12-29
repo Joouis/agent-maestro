@@ -333,7 +333,7 @@ export function Composer({
       return;
     }
     const allowed = retry
-      ? canResend && state.uncertainQueueRetry
+      ? canResend && (state.uncertainQueueRetry || mode === "queue")
       : rebindToRoute
         ? Boolean(
             secondaryAction?.kind === "queue" && secondaryAction.canSubmit,

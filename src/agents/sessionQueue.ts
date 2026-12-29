@@ -211,6 +211,12 @@ export class SessionQueueManager {
    * so this process never resends an already-dispatched prompt.
    */
   private readonly sentPendingRemoval = new Map<string, Set<string>>();
+  /**
+   * Item IDs proven to have been aborted BEFORE calling `sendMessage` whose
+   * disk rollback write failed. Only these IDs may clear a stale `dispatching`
+   * flag without requiring uncertain-delivery confirmation.
+   */
+  private readonly provenPreSendAborts = new Map<string, Set<string>>();
   private readonly recentClientRequests = new Map<string, CachedEnqueueEntry>();
   /** Per-session async serialization queue for in-process mutations. */
   private readonly sessionChains = new Map<string, Promise<void>>();
@@ -802,7 +808,13 @@ export class SessionQueueManager {
     probedDeadOwnerKey?: string;
     readOnlyOwnerPort?: number;
   }> {
-    if (!entry?.owner || this.isOwnedByThisInstance(entry.owner)) {
+    if (!entry || entry.items.length === 0) {
+      return { takeOver: false };
+    }
+    if (!entry.owner) {
+      return { takeOver: true };
+    }
+    if (this.isOwnedByThisInstance(entry.owner)) {
       return { takeOver: false };
     }
     const alive = await this.isOtherOwnerAlive(entry.owner).catch(() => false);
@@ -903,6 +915,7 @@ export class SessionQueueManager {
 
       const nowIso = new Date(this.now()).toISOString();
       let appliedPendingIds: string[] = [];
+      let clearedPreSendAbortIds: string[] = [];
       let outcome:
         { status: "ok"; value: T } | { status: "retry"; ownerPort: number };
       try {
@@ -910,10 +923,21 @@ export class SessionQueueManager {
           { status: "ok"; value: T } | { status: "retry"; ownerPort: number }
         >((state) => {
           appliedPendingIds = [];
+          clearedPreSendAbortIds = [];
           const entry = state.sessions[sessionId];
           let tookOver = false;
           if (entry && entry.items.length > 0) {
-            if (entry.owner && !this.isOwnedByThisInstance(entry.owner)) {
+            if (!entry.owner) {
+              // Apply pending removals first so an item we already sent is
+              // pruned instead of marked `deliveryUncertain` during takeover.
+              appliedPendingIds = this.applyPendingRemovalsToEntry(
+                sessionId,
+                entry,
+              );
+              if (entry.items.length > 0) {
+                tookOver = this.applyTakeoverRecovery(entry, nowIso);
+              }
+            } else if (!this.isOwnedByThisInstance(entry.owner)) {
               const currentKey = ownerKey(entry.owner);
               if (
                 !ownership.takeOver ||
@@ -929,11 +953,30 @@ export class SessionQueueManager {
               }
               this.applyTakeoverRecovery(entry, nowIso);
               tookOver = true;
+              appliedPendingIds = this.applyPendingRemovalsToEntry(
+                sessionId,
+                entry,
+              );
+            } else {
+              appliedPendingIds = this.applyPendingRemovalsToEntry(
+                sessionId,
+                entry,
+              );
             }
-            appliedPendingIds = this.applyPendingRemovalsToEntry(
-              sessionId,
-              entry,
-            );
+            if (
+              entry.items.length > 0 &&
+              !this.inFlightDispatches.has(sessionId)
+            ) {
+              const recovered = this.recoverStaleDispatchingInEntry(
+                sessionId,
+                entry,
+                nowIso,
+              );
+              if (recovered.changed) {
+                tookOver = true;
+              }
+              clearedPreSendAbortIds = recovered.clearedPreSendAbortIds;
+            }
           }
 
           const mutated = mutate({ state, entry, nowIso, tookOver });
@@ -967,6 +1010,9 @@ export class SessionQueueManager {
 
       if (appliedPendingIds.length > 0) {
         this.clearAppliedPendingRemovals(sessionId, appliedPendingIds);
+      }
+      if (clearedPreSendAbortIds.length > 0) {
+        this.clearProvenPreSendAborts(sessionId, clearedPreSendAbortIds);
       }
       return outcome.value;
     }
@@ -1067,25 +1113,39 @@ export class SessionQueueManager {
             readOnlyOwnerPort: ownership.readOnlyOwnerPort,
           });
         }
-        if (ownership.takeOver) {
-          // Previous owner died after startup -> lazily recover as paused,
-          // verifying under lock that the owner did not switch to a live host.
+        if (
+          ownership.takeOver ||
+          (!this.inFlightDispatches.has(sessionId) &&
+            diskEntry.items.some((item) => item.status === "dispatching"))
+        ) {
+          // Previous owner died/released (or a failed failure-write left a stale
+          // `dispatching` head) -> lazily recover under lock, verifying that
+          // ownership did not switch to a live host.
           const recovered = await this.serializeSessionChain(
             sessionId,
-            async () =>
-              this.store.update<{
+            async () => {
+              let appliedPendingIds: string[] = [];
+              let clearedPreSendAbortIds: string[] = [];
+              const res = await this.store.update<{
                 entry: PersistedSessionQueue | undefined;
                 readOnlyOwnerPort?: number;
+                changed: boolean;
               }>((state) => {
+                appliedPendingIds = [];
+                clearedPreSendAbortIds = [];
                 const current = state.sessions[sessionId];
                 if (!current || current.items.length === 0) {
                   this.sessions.delete(sessionId);
-                  return { changed: false, result: { entry: undefined } };
+                  return {
+                    changed: false,
+                    result: { entry: undefined, changed: false },
+                  };
                 }
                 if (
                   current.owner &&
                   !this.isOwnedByThisInstance(current.owner) &&
-                  ownerKey(current.owner) !== ownership.probedDeadOwnerKey
+                  (!ownership.takeOver ||
+                    ownerKey(current.owner) !== ownership.probedDeadOwnerKey)
                 ) {
                   const copy = cloneEntry(current);
                   this.sessions.set(sessionId, copy);
@@ -1094,20 +1154,64 @@ export class SessionQueueManager {
                     result: {
                       entry: copy,
                       readOnlyOwnerPort: current.owner.port,
+                      changed: false,
                     },
                   };
                 }
-                const changed = this.applyTakeoverRecovery(
+                const nowIso = new Date(this.now()).toISOString();
+                let changed = false;
+                appliedPendingIds = this.applyPendingRemovalsToEntry(
+                  sessionId,
                   current,
-                  new Date(this.now()).toISOString(),
                 );
+                if (appliedPendingIds.length > 0) {
+                  changed = true;
+                }
+                if (current.items.length === 0) {
+                  delete state.sessions[sessionId];
+                  this.sessions.delete(sessionId);
+                  return {
+                    changed: true,
+                    result: { entry: undefined, changed: true },
+                  };
+                }
+                if (
+                  !current.owner ||
+                  !this.isOwnedByThisInstance(current.owner)
+                ) {
+                  changed =
+                    this.applyTakeoverRecovery(current, nowIso) || changed;
+                }
+                if (!this.inFlightDispatches.has(sessionId)) {
+                  const staleRecovered = this.recoverStaleDispatchingInEntry(
+                    sessionId,
+                    current,
+                    nowIso,
+                  );
+                  if (staleRecovered.changed) {
+                    changed = true;
+                  }
+                  clearedPreSendAbortIds =
+                    staleRecovered.clearedPreSendAbortIds;
+                }
                 const copy = cloneEntry(current);
                 this.sessions.set(sessionId, copy);
-                return { changed, result: { entry: copy } };
-              }),
+                return { changed, result: { entry: copy, changed } };
+              });
+              if (appliedPendingIds.length > 0) {
+                this.clearAppliedPendingRemovals(sessionId, appliedPendingIds);
+              }
+              if (clearedPreSendAbortIds.length > 0) {
+                this.clearProvenPreSendAborts(
+                  sessionId,
+                  clearedPreSendAbortIds,
+                );
+              }
+              return res;
+            },
           );
           return this.buildSnapshot(sessionId, session, recovered.entry, {
-            bumpRevision: true,
+            bumpRevision: recovered.changed || diskChangedVsCache,
             readOnlyOwnerPort: recovered.readOnlyOwnerPort,
           });
         }
@@ -1663,9 +1767,13 @@ export class SessionQueueManager {
           );
         }
 
+        let rejectedUncertain:
+          | { entry: PersistedSessionQueue; error: AgentControlError }
+          | undefined;
         const nextEntry = await this.runOwnedStoreMutation<
           PersistedSessionQueue | undefined
-        >(sessionId, ({ state, entry, nowIso }) => {
+        >(sessionId, ({ state, entry, nowIso, tookOver }) => {
+          rejectedUncertain = undefined;
           if (!entry || entry.items.length === 0) {
             if (hasUncertainConfirmation) {
               throw new AgentControlError(
@@ -1681,34 +1789,29 @@ export class SessionQueueManager {
           }
 
           const head = entry.items[0];
-          const wasStaleDispatching = head.status === "dispatching";
-          if (wasStaleDispatching) {
-            // Recover a leftover `dispatching` flag from a prior rollback write
-            // failure (`inFlightDispatches` is empty and `applyPendingRemovalsToEntry`
-            // already removed any already-sent head).
-            head.status = "queued";
-            head.updatedAt = nowIso;
-          }
           if (head.deliveryUncertain) {
             if (
               input?.confirmUncertainHead !== true ||
               input.expectedUncertainItemId !== head.id
             ) {
-              throw new AgentControlError(
+              const conflictErr = new AgentControlError(
                 "queue_conflict",
                 "Resolve the uncertain head message first: dismiss it or explicitly confirm sending it again.",
               );
+              if (tookOver) {
+                // Persist the newly recovered uncertain state so disk & SSE
+                // reflect `deliveryUncertain: true` before rejecting with 409.
+                rejectedUncertain = {
+                  entry: cloneEntry(entry),
+                  error: conflictErr,
+                };
+                return { changed: true, result: cloneEntry(entry) };
+              }
+              throw conflictErr;
             }
             head.deliveryUncertain = undefined;
             head.updatedAt = nowIso;
-          } else if (
-            hasUncertainConfirmation &&
-            !(
-              wasStaleDispatching &&
-              input?.confirmUncertainHead === true &&
-              input.expectedUncertainItemId === head.id
-            )
-          ) {
+          } else if (hasUncertainConfirmation) {
             // Reject stale "Send again" clicks when another tab already
             // dismissed/replaced the uncertain head with an ordinary item.
             throw new AgentControlError(
@@ -1726,6 +1829,21 @@ export class SessionQueueManager {
           }
           return { changed: true, result: cloneEntry(entry) };
         });
+
+        if (rejectedUncertain) {
+          this.sessions.set(sessionId, rejectedUncertain.entry);
+          const freshSession =
+            (await this.deps.getSession(sessionId).catch(() => undefined)) ??
+            session;
+          const snap = this.buildSnapshot(
+            sessionId,
+            freshSession,
+            rejectedUncertain.entry,
+            { bumpRevision: true },
+          );
+          this.deps.emitQueueState(sessionId, snap);
+          throw rejectedUncertain.error;
+        }
 
         if (nextEntry) {
           this.sessions.set(sessionId, nextEntry);
@@ -1839,6 +1957,7 @@ export class SessionQueueManager {
         return { changed: true, result: undefined };
       });
       this.sentPendingRemoval.delete(sessionId);
+      this.provenPreSendAborts.delete(sessionId);
       this.pendingDrainAfterInteraction.delete(sessionId);
 
       const snapshot = this.buildSnapshot(sessionId, session, undefined, {
@@ -1992,6 +2111,7 @@ export class SessionQueueManager {
   async clearSessionOnDelete(sessionId: string): Promise<void> {
     this.pendingDrainAfterInteraction.delete(sessionId);
     this.sentPendingRemoval.delete(sessionId);
+    this.provenPreSendAborts.delete(sessionId);
     this.deferredMutationFinishes.delete(sessionId);
     if (!isHostQueueSessionId(sessionId)) {
       return;
@@ -2090,288 +2210,354 @@ export class SessionQueueManager {
     };
 
     let deferredFinish: TurnFinishedEvent | undefined;
-    let settledEmit: { entry: PersistedSessionQueue | undefined } | undefined;
+    let shouldEmitSettled = false;
 
     try {
-      await this.waitForReady();
-      if (!this.armed || this.disarmed || dispatch.cancelRequested) {
-        return;
-      }
-
-      const session = await this.deps.getSession(sessionId);
-      if (
-        !this.armed ||
-        this.disarmed ||
-        dispatch.cancelRequested ||
-        !session ||
-        session.lockState === "busy" ||
-        !session.capabilities.queueMessage ||
-        !session.capabilities.sendMessage
-      ) {
-        return;
-      }
-      if (
-        this.deps.getPendingInteractions(sessionId).length > 0 ||
-        session.status === "waiting_approval" ||
-        session.status === "waiting_question"
-      ) {
-        this.pendingDrainAfterInteraction.add(sessionId);
-        return;
-      }
-      if (
-        this.deps.hasActiveManagedTurn(sessionId) ||
-        session.status === "running"
-      ) {
-        return;
-      }
-
-      // Step A (under store lock): mark head item `dispatching` before calling sendMessage.
-      let headToSend: PersistedQueueItem | undefined;
-      try {
-        let stepAAppliedPendingIds: string[] = [];
-        const stepA = await this.store.update<{
-          head?: PersistedQueueItem;
-          entry?: PersistedSessionQueue;
-        }>((state) => {
-          stepAAppliedPendingIds = [];
-          const entry = state.sessions[sessionId];
-          if (!entry || entry.items.length === 0) {
-            this.sessions.delete(sessionId);
-            return { changed: false, result: {} };
-          }
-          if (entry.owner && !this.isOwnedByThisInstance(entry.owner)) {
-            return { changed: false, result: {} };
-          }
-          stepAAppliedPendingIds = this.applyPendingRemovalsToEntry(
-            sessionId,
-            entry,
-          );
-          if (entry.items.length === 0) {
-            delete state.sessions[sessionId];
-            this.sessions.delete(sessionId);
-            return { changed: true, result: {} };
-          }
-          if (entry.paused) {
-            this.sessions.set(sessionId, cloneEntry(entry));
-            return {
-              changed: stepAAppliedPendingIds.length > 0,
-              result: {},
-            };
-          }
-          const head = entry.items[0];
-          if (head.deliveryUncertain || head.status === "dispatching") {
-            this.sessions.set(sessionId, cloneEntry(entry));
-            return {
-              changed: stepAAppliedPendingIds.length > 0,
-              result: {},
-            };
-          }
-
-          const nowIso = new Date(this.now()).toISOString();
-          head.status = "dispatching";
-          head.updatedAt = nowIso;
-          entry.updatedAt = nowIso;
-          if (this.getCurrentOwner()) {
-            entry.owner = this.getCurrentOwner();
-          }
-          const copy = cloneEntry(entry);
-          this.sessions.set(sessionId, copy);
-          return {
-            changed: true,
-            result: { head: { ...head }, entry: copy },
-          };
-        });
-        this.storeError = undefined;
-        if (stepAAppliedPendingIds.length > 0) {
-          this.clearAppliedPendingRemovals(sessionId, stepAAppliedPendingIds);
+      drainAttempt: {
+        await this.waitForReady();
+        if (!this.armed || this.disarmed || dispatch.cancelRequested) {
+          break drainAttempt;
         }
-        headToSend = stepA.head;
-        if (headToSend && stepA.entry) {
-          dispatch.itemId = headToSend.id;
-          const snap = this.buildSnapshot(sessionId, session, stepA.entry, {
-            bumpRevision: true,
-          });
-          this.deps.emitQueueState(sessionId, snap);
-        }
-      } catch (error) {
-        // Storage write failed in Step A -> NEVER call sendMessage!
-        const msg =
-          error instanceof Error
-            ? error.message
-            : "Failed to persist dispatching state";
-        if (error instanceof QueueStoreError) {
-          this.storeError = msg;
-        }
-        logger.warn(
-          `Aborting queued dispatch for ${sessionId} because dispatching write failed:`,
-          error,
-        );
-        const cached = this.sessions.get(sessionId);
-        if (cached) {
-          cached.paused = true;
-          cached.pauseReason = "dispatch_failed";
-          cached.lastError = truncateError(msg);
-          settledEmit = { entry: cloneEntry(cached) };
-        }
-        headToSend = undefined;
-      }
 
-      if (headToSend) {
-        // If Stop arrived while Step A was persisting, abort BEFORE calling sendMessage!
-        if (dispatch.cancelRequested || this.disarmed) {
-          const pauseReason: QueuePauseReason = dispatch.cancelRequested
-            ? "interrupted"
-            : "restarted";
-          const pauseMessage = dispatch.cancelRequested
-            ? "Paused because the turn was stopped."
-            : "Queue paused after Agent Maestro stopped.";
-          const revertOutcome = await this.revertHeadAfterPreSendAbort(
-            sessionId,
-            headToSend.id,
-            pauseReason,
-            pauseMessage,
-          );
-          if (revertOutcome.status === "ok") {
-            settledEmit = { entry: revertOutcome.entry };
-          } else if (revertOutcome.status === "store_error") {
-            // Surface the storage error and reflect the paused queued state in
-            // the emitted snapshot rather than leaving subscribers stuck on a
-            // misleading `dispatching` banner.
-            this.storeError = revertOutcome.message;
-            const cached = this.sessions.get(sessionId);
-            if (cached) {
-              const nowIso = new Date(this.now()).toISOString();
-              const target = cached.items.find((i) => i.id === headToSend.id);
-              if (target && target.status === "dispatching") {
-                target.status = "queued";
-                target.updatedAt = nowIso;
-              }
-              cached.paused = true;
-              cached.pauseReason = pauseReason;
-              cached.lastError = truncateError(pauseMessage);
-              cached.updatedAt = nowIso;
-              settledEmit = { entry: cloneEntry(cached) };
-            }
-          }
-          // When `status === "ownership_lost"` or `"missing"`, skip emitting
-          // stale local cache (matching Step C's ownership-loss handling).
-        } else {
-          // Step B (outside store lock): dispatch via SessionHub.sendMessage.
-          let sendError: unknown;
-          let sendSucceeded = false;
+        const session = await this.deps.getSession(sessionId);
+        if (
+          !this.armed ||
+          this.disarmed ||
+          dispatch.cancelRequested ||
+          !session ||
+          !session.capabilities.queueMessage ||
+          !session.capabilities.sendMessage
+        ) {
+          break drainAttempt;
+        }
+        if (session.lockState === "busy") {
+          // Persist and publish a `session_busy` pause when the session becomes
+          // externally locked before Step A so the UI surfaces Continue and a
+          // subsequent manual turn cannot silently auto-drain without confirmation.
+          const busyMessage =
+            session.lockReason ?? "Session is currently busy in another window";
           try {
-            await this.deps.sendMessage(sessionId, {
-              text: headToSend.text,
-              mode: "start",
-            });
-            sendSucceeded = true;
-          } catch (error) {
-            sendError = error;
-          }
-
-          // Step C (under store lock): re-verify ownership before updating disk!
-          if (sendSucceeded) {
-            let updatedEntry: PersistedSessionQueue | undefined;
-            let ownershipLost = false;
-            try {
-              let stepCAppliedPendingIds: string[] = [];
-              const result = await this.store.update<{
-                entry?: PersistedSessionQueue;
-                ownershipLost: boolean;
-              }>((state) => {
-                stepCAppliedPendingIds = [];
-                const entry = state.sessions[sessionId];
-                if (!entry) {
-                  this.sessions.delete(sessionId);
-                  return { changed: false, result: { ownershipLost: false } };
-                }
-                // Recheck ownership before writing post-send update.
-                if (entry.owner && !this.isOwnedByThisInstance(entry.owner)) {
-                  return { changed: false, result: { ownershipLost: true } };
-                }
-                const nowIso = new Date(this.now()).toISOString();
-                entry.items = entry.items.filter((i) => i.id !== headToSend.id);
-                stepCAppliedPendingIds = this.applyPendingRemovalsToEntry(
-                  sessionId,
-                  entry,
-                );
-                entry.updatedAt = nowIso;
-
-                if (entry.items.length === 0) {
-                  delete state.sessions[sessionId];
-                  this.sessions.delete(sessionId);
-                  return { changed: true, result: { ownershipLost: false } };
-                }
-                if (dispatch.cancelRequested) {
-                  entry.paused = true;
-                  entry.pauseReason = "interrupted";
-                  entry.lastError = "Paused because the turn was stopped.";
-                } else {
-                  delete entry.pauseReason;
-                  delete entry.lastError;
-                }
+            const pausedEntry = await this.store.update<
+              PersistedSessionQueue | undefined
+            >((state) => {
+              const entry = state.sessions[sessionId];
+              if (!entry || entry.items.length === 0) {
+                this.sessions.delete(sessionId);
+                return { changed: false, result: undefined };
+              }
+              if (entry.owner && !this.isOwnedByThisInstance(entry.owner)) {
+                return { changed: false, result: undefined };
+              }
+              const nextError = truncateError(busyMessage);
+              if (
+                entry.paused &&
+                entry.pauseReason === "session_busy" &&
+                entry.lastError === nextError
+              ) {
                 const copy = cloneEntry(entry);
                 this.sessions.set(sessionId, copy);
-                return {
-                  changed: true,
-                  result: { entry: copy, ownershipLost: false },
-                };
-              });
-              if (stepCAppliedPendingIds.length > 0) {
-                this.clearAppliedPendingRemovals(
-                  sessionId,
-                  stepCAppliedPendingIds,
-                );
+                return { changed: false, result: undefined };
               }
-              updatedEntry = result.entry;
-              ownershipLost = result.ownershipLost;
-            } catch (storeErr) {
-              // Post-send removal write failed -> record in memory so we NEVER resend!
-              let set = this.sentPendingRemoval.get(sessionId);
-              if (!set) {
-                set = new Set();
-                this.sentPendingRemoval.set(sessionId, set);
-              }
-              set.add(headToSend.id);
-              const msg =
-                storeErr instanceof Error
-                  ? storeErr.message
-                  : "Failed to remove dispatched item from disk";
-              this.storeError = msg;
-              logger.warn(
-                `Queued message ${headToSend.id} was sent for ${sessionId}, but disk removal failed:`,
-                storeErr,
-              );
-              updatedEntry = this.sessions.get(sessionId);
+              const nowIso = new Date(this.now()).toISOString();
+              entry.paused = true;
+              entry.pauseReason = "session_busy";
+              entry.lastError = nextError;
+              entry.updatedAt = nowIso;
+              const copy = cloneEntry(entry);
+              this.sessions.set(sessionId, copy);
+              return { changed: true, result: copy };
+            });
+            if (pausedEntry) {
+              shouldEmitSettled = true;
+            }
+          } catch (error) {
+            logger.warn(
+              `Failed to persist session_busy pause for ${sessionId}:`,
+              error,
+            );
+            if (error instanceof QueueStoreError) {
+              this.storeError = error.message;
+            }
+            const cached = this.sessions.get(sessionId);
+            if (cached && cached.items.length > 0) {
+              cached.paused = true;
+              cached.pauseReason = "session_busy";
+              cached.lastError = truncateError(busyMessage);
+              cached.updatedAt = new Date(this.now()).toISOString();
+              shouldEmitSettled = true;
+            }
+          }
+          break drainAttempt;
+        }
+        if (
+          this.deps.getPendingInteractions(sessionId).length > 0 ||
+          session.status === "waiting_approval" ||
+          session.status === "waiting_question"
+        ) {
+          this.pendingDrainAfterInteraction.add(sessionId);
+          break drainAttempt;
+        }
+        if (
+          this.deps.hasActiveManagedTurn(sessionId) ||
+          session.status === "running"
+        ) {
+          break drainAttempt;
+        }
+
+        // Step A (under store lock): mark head item `dispatching` before calling sendMessage.
+        let headToSend: PersistedQueueItem | undefined;
+        try {
+          let stepAAppliedPendingIds: string[] = [];
+          const stepA = await this.store.update<{
+            head?: PersistedQueueItem;
+            entry?: PersistedSessionQueue;
+          }>((state) => {
+            stepAAppliedPendingIds = [];
+            const entry = state.sessions[sessionId];
+            if (!entry || entry.items.length === 0) {
+              this.sessions.delete(sessionId);
+              return { changed: false, result: {} };
+            }
+            if (entry.owner && !this.isOwnedByThisInstance(entry.owner)) {
+              return { changed: false, result: {} };
+            }
+            stepAAppliedPendingIds = this.applyPendingRemovalsToEntry(
+              sessionId,
+              entry,
+            );
+            if (entry.items.length === 0) {
+              delete state.sessions[sessionId];
+              this.sessions.delete(sessionId);
+              return { changed: true, result: {} };
+            }
+            if (entry.paused) {
+              this.sessions.set(sessionId, cloneEntry(entry));
+              return {
+                changed: stepAAppliedPendingIds.length > 0,
+                result: {},
+              };
+            }
+            const head = entry.items[0];
+            if (head.deliveryUncertain || head.status === "dispatching") {
+              this.sessions.set(sessionId, cloneEntry(entry));
+              return {
+                changed: stepAAppliedPendingIds.length > 0,
+                result: {},
+              };
             }
 
-            if (dispatch.cancelRequested) {
-              // Stop raced mid-dispatch -> immediately interrupt the newly started turn!
-              await this.deps.interruptTurnDriver(sessionId).catch((err) => {
-                if (
-                  !(err instanceof AgentControlError) ||
-                  err.code !== "turn_not_running"
-                ) {
-                  logger.debug(
-                    `Post-dispatch interrupt failed for ${sessionId}:`,
-                    err,
-                  );
-                }
-              });
+            const nowIso = new Date(this.now()).toISOString();
+            head.status = "dispatching";
+            head.updatedAt = nowIso;
+            entry.updatedAt = nowIso;
+            if (this.getCurrentOwner()) {
+              entry.owner = this.getCurrentOwner();
             }
+            const copy = cloneEntry(entry);
+            this.sessions.set(sessionId, copy);
+            return {
+              changed: true,
+              result: { head: { ...head }, entry: copy },
+            };
+          });
+          this.storeError = undefined;
+          if (stepAAppliedPendingIds.length > 0) {
+            this.clearAppliedPendingRemovals(sessionId, stepAAppliedPendingIds);
+          }
+          headToSend = stepA.head;
+          if (headToSend && stepA.entry) {
+            dispatch.itemId = headToSend.id;
+            const snap = this.buildSnapshot(sessionId, session, stepA.entry, {
+              bumpRevision: true,
+            });
+            this.deps.emitQueueState(sessionId, snap);
+          }
+        } catch (error) {
+          // Storage write failed in Step A -> NEVER call sendMessage!
+          const msg =
+            error instanceof Error
+              ? error.message
+              : "Failed to persist dispatching state";
+          if (error instanceof QueueStoreError) {
+            this.storeError = msg;
+          }
+          logger.warn(
+            `Aborting queued dispatch for ${sessionId} because dispatching write failed:`,
+            error,
+          );
+          const cached = this.sessions.get(sessionId);
+          if (cached) {
+            cached.paused = true;
+            cached.pauseReason = "dispatch_failed";
+            cached.lastError = truncateError(msg);
+            shouldEmitSettled = true;
+          }
+          headToSend = undefined;
+        }
 
-            if (!ownershipLost) {
-              settledEmit = { entry: updatedEntry };
-            }
-          } else {
-            const failedEntry = await this.handleStepBFailure(
+        if (headToSend) {
+          // If Stop arrived while Step A was persisting, abort BEFORE calling sendMessage!
+          if (dispatch.cancelRequested || this.disarmed) {
+            const pauseReason: QueuePauseReason = dispatch.cancelRequested
+              ? "interrupted"
+              : "restarted";
+            const pauseMessage = dispatch.cancelRequested
+              ? "Paused because the turn was stopped."
+              : "Queue paused after Agent Maestro stopped.";
+            const revertOutcome = await this.revertHeadAfterPreSendAbort(
               sessionId,
               headToSend.id,
-              sendError,
-              dispatch.cancelRequested,
+              pauseReason,
+              pauseMessage,
             );
-            if (failedEntry) {
-              settledEmit = { entry: failedEntry };
+            if (revertOutcome.status === "ok") {
+              shouldEmitSettled = true;
+            } else if (revertOutcome.status === "store_error") {
+              // Record in memory that this item was proven aborted BEFORE calling
+              // `sendMessage` so a later recovery once storage is healthy does
+              // not falsely escalate it to `deliveryUncertain`.
+              this.recordProvenPreSendAbort(sessionId, headToSend.id);
+              // Surface the storage error and reflect the paused queued state in
+              // the emitted snapshot rather than leaving subscribers stuck on a
+              // misleading `dispatching` banner.
+              this.storeError = revertOutcome.message;
+              const cached = this.sessions.get(sessionId);
+              if (cached) {
+                const nowIso = new Date(this.now()).toISOString();
+                const target = cached.items.find((i) => i.id === headToSend.id);
+                if (target && target.status === "dispatching") {
+                  target.status = "queued";
+                  target.updatedAt = nowIso;
+                }
+                cached.paused = true;
+                cached.pauseReason = pauseReason;
+                cached.lastError = truncateError(pauseMessage);
+                cached.updatedAt = nowIso;
+                shouldEmitSettled = true;
+              }
+            }
+            // When `status === "ownership_lost"` or `"missing"`, skip emitting
+            // stale local cache (matching Step C's ownership-loss handling).
+          } else {
+            // Step B (outside store lock): dispatch via SessionHub.sendMessage.
+            let sendError: unknown;
+            let sendSucceeded = false;
+            try {
+              await this.deps.sendMessage(sessionId, {
+                text: headToSend.text,
+                mode: "start",
+              });
+              sendSucceeded = true;
+            } catch (error) {
+              sendError = error;
+            }
+
+            // Step C (under store lock): re-verify ownership before updating disk!
+            if (sendSucceeded) {
+              let ownershipLost = false;
+              try {
+                let stepCAppliedPendingIds: string[] = [];
+                const result = await this.store.update<{
+                  entry?: PersistedSessionQueue;
+                  ownershipLost: boolean;
+                }>((state) => {
+                  stepCAppliedPendingIds = [];
+                  const entry = state.sessions[sessionId];
+                  if (!entry) {
+                    this.sessions.delete(sessionId);
+                    return {
+                      changed: false,
+                      result: { ownershipLost: false },
+                    };
+                  }
+                  // Recheck ownership before writing post-send update.
+                  if (entry.owner && !this.isOwnedByThisInstance(entry.owner)) {
+                    return { changed: false, result: { ownershipLost: true } };
+                  }
+                  const nowIso = new Date(this.now()).toISOString();
+                  entry.items = entry.items.filter(
+                    (i) => i.id !== headToSend.id,
+                  );
+                  stepCAppliedPendingIds = this.applyPendingRemovalsToEntry(
+                    sessionId,
+                    entry,
+                  );
+                  entry.updatedAt = nowIso;
+
+                  if (entry.items.length === 0) {
+                    delete state.sessions[sessionId];
+                    this.sessions.delete(sessionId);
+                    return { changed: true, result: { ownershipLost: false } };
+                  }
+                  if (dispatch.cancelRequested) {
+                    entry.paused = true;
+                    entry.pauseReason = "interrupted";
+                    entry.lastError = "Paused because the turn was stopped.";
+                  } else {
+                    delete entry.pauseReason;
+                    delete entry.lastError;
+                  }
+                  const copy = cloneEntry(entry);
+                  this.sessions.set(sessionId, copy);
+                  return {
+                    changed: true,
+                    result: { entry: copy, ownershipLost: false },
+                  };
+                });
+                if (stepCAppliedPendingIds.length > 0) {
+                  this.clearAppliedPendingRemovals(
+                    sessionId,
+                    stepCAppliedPendingIds,
+                  );
+                }
+                ownershipLost = result.ownershipLost;
+              } catch (storeErr) {
+                // Post-send removal write failed -> record in memory so we NEVER resend!
+                let set = this.sentPendingRemoval.get(sessionId);
+                if (!set) {
+                  set = new Set();
+                  this.sentPendingRemoval.set(sessionId, set);
+                }
+                set.add(headToSend.id);
+                const msg =
+                  storeErr instanceof Error
+                    ? storeErr.message
+                    : "Failed to remove dispatched item from disk";
+                this.storeError = msg;
+                logger.warn(
+                  `Queued message ${headToSend.id} was sent for ${sessionId}, but disk removal failed:`,
+                  storeErr,
+                );
+              }
+
+              if (dispatch.cancelRequested) {
+                // Stop raced mid-dispatch -> immediately interrupt the newly started turn!
+                await this.deps.interruptTurnDriver(sessionId).catch((err) => {
+                  if (
+                    !(err instanceof AgentControlError) ||
+                    err.code !== "turn_not_running"
+                  ) {
+                    logger.debug(
+                      `Post-dispatch interrupt failed for ${sessionId}:`,
+                      err,
+                    );
+                  }
+                });
+              }
+
+              if (!ownershipLost) {
+                shouldEmitSettled = true;
+              }
+            } else {
+              const failedEntry = await this.handleStepBFailure(
+                sessionId,
+                headToSend.id,
+                sendError,
+                dispatch.cancelRequested,
+              );
+              if (failedEntry) {
+                shouldEmitSettled = true;
+              }
             }
           }
         }
@@ -2386,25 +2572,28 @@ export class SessionQueueManager {
       // `buildSnapshot` computes `isDispatching: false` and `canResume: true`
       // on paused/failed queues (restoring the Continue button immediately).
       releaseDispatchSlot();
-      // Early `return`s inside `try` bypass statements after `finally`; replay
-      // any deferred finish here when there is no settled snapshot to emit first.
-      if (deferredFinish && !settledEmit) {
-        this.handleTurnFinished(sessionId, deferredFinish);
-        deferredFinish = undefined;
-      }
     }
 
-    if (settledEmit) {
-      const freshSession = await this.deps
-        .getSession(sessionId)
-        .catch(() => undefined);
-      const snap = this.buildSnapshot(
-        sessionId,
-        freshSession,
-        settledEmit.entry,
-        { bumpRevision: true },
-      );
-      this.deps.emitQueueState(sessionId, snap);
+    if (shouldEmitSettled) {
+      // Serialize settled snapshot publication on `sessionChains` and read the
+      // latest cached entry so a concurrent enqueue/edit/delete that ran right
+      // after `releaseDispatchSlot()` is never overwritten by an older Step C
+      // capture with a higher revision.
+      await this.serializeSessionChain(sessionId, async () => {
+        const freshSession = await this.deps
+          .getSession(sessionId)
+          .catch(() => undefined);
+        const latestEntry = this.sessions.get(sessionId);
+        const readOnlyOwnerPort =
+          latestEntry?.owner && !this.isOwnedByThisInstance(latestEntry.owner)
+            ? latestEntry.owner.port
+            : undefined;
+        const snap = this.buildSnapshot(sessionId, freshSession, latestEntry, {
+          bumpRevision: true,
+          readOnlyOwnerPort,
+        });
+        this.deps.emitQueueState(sessionId, snap);
+      });
     }
 
     if (deferredFinish) {
@@ -2565,6 +2754,71 @@ export class SessionQueueManager {
     const ids = Array.from(pending);
     entry.items = entry.items.filter((item) => !pending.has(item.id));
     return ids;
+  }
+
+  private recordProvenPreSendAbort(sessionId: string, itemId: string): void {
+    let set = this.provenPreSendAborts.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.provenPreSendAborts.set(sessionId, set);
+    }
+    set.add(itemId);
+  }
+
+  private clearProvenPreSendAborts(sessionId: string, ids: string[]): void {
+    const set = this.provenPreSendAborts.get(sessionId);
+    if (!set) {
+      return;
+    }
+    for (const id of ids) {
+      set.delete(id);
+    }
+    if (set.size === 0) {
+      this.provenPreSendAborts.delete(sessionId);
+    }
+  }
+
+  /**
+   * Recovers any stale `status === "dispatching"` items on disk when no
+   * dispatch is in flight in this process. Items proven aborted BEFORE
+   * `sendMessage` revert cleanly to `"queued"`; all other stale `dispatching`
+   * items (e.g. Step B threw `uncertainDispatch` AND failure persistence also
+   * failed) fail closed by marking `deliveryUncertain: true` and pausing the
+   * queue so plain `/queue/resume` can never resend without explicit confirmation.
+   */
+  private recoverStaleDispatchingInEntry(
+    sessionId: string,
+    entry: PersistedSessionQueue,
+    nowIso: string,
+  ): { changed: boolean; clearedPreSendAbortIds: string[] } {
+    const preSendSet = this.provenPreSendAborts.get(sessionId);
+    let changed = false;
+    let sawUncertain = false;
+    const clearedPreSendAbortIds: string[] = [];
+
+    for (const item of entry.items) {
+      if (item.status !== "dispatching") {
+        continue;
+      }
+      item.status = "queued";
+      item.updatedAt = nowIso;
+      changed = true;
+      if (preSendSet?.has(item.id)) {
+        clearedPreSendAbortIds.push(item.id);
+      } else {
+        item.deliveryUncertain = true;
+        sawUncertain = true;
+      }
+    }
+
+    if (sawUncertain) {
+      entry.paused = true;
+      entry.pauseReason = "delivery_uncertain";
+      entry.lastError =
+        "Queue delivery outcome could not be confirmed after a storage error. Check the transcript before sending again.";
+      entry.updatedAt = nowIso;
+    }
+    return { changed, clearedPreSendAbortIds };
   }
 
   private clearAppliedPendingRemovals(sessionId: string, ids: string[]): void {

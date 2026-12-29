@@ -1338,4 +1338,290 @@ suite("SessionQueueManager Test Suite", () => {
       await fs.rm(raceHome, { recursive: true, force: true });
     }
   });
+
+  test("Copilot PR review fixes: settled emit serialization, unowned & compound-failure dispatching recovery, and busy-lock pause", async () => {
+    const fixHome = await fs.mkdtemp(
+      path.join(os.tmpdir(), "am-queue-copilot-fixes-"),
+    );
+    try {
+      // 1. tryDrain settled snapshot does not overwrite a newer concurrent enqueue
+      //    with a stale Step-C snapshot at a higher revision.
+      {
+        const sid = "claude:fix-settled-race";
+        const h = createHarness(fixHome, { instanceId: "inst-fix-1" });
+        h.sessions.set(sid, makeSession(sid, { status: "running" }));
+        h.activeTurns.add(sid);
+        await h.manager.arm(23333);
+        await h.manager.enqueueMessage(sid, { text: "Head item" });
+
+        // Intercept getSession inside the settled emit window to enqueue a new
+        // item concurrently right after `releaseDispatchSlot()`.
+        const deps = (
+          h.manager as unknown as {
+            deps: {
+              getSession: (id: string) => Promise<UnifiedSession | undefined>;
+            };
+          }
+        ).deps;
+        const origGetSession = deps.getSession;
+        let getSessionCalls = 0;
+        let concurrentEnqueue: Promise<unknown> | undefined;
+        deps.getSession = async (id: string) => {
+          getSessionCalls += 1;
+          const s = await origGetSession(id);
+          // Call 1 = tryDrain initial check; call 2 = settled emit getSession.
+          if (id === sid && getSessionCalls === 2) {
+            concurrentEnqueue = h.manager.enqueueMessage(sid, {
+              text: "Newly enqueued item",
+            });
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          return s;
+        };
+
+        h.activeTurns.delete(sid);
+        h.sessions.get(sid)!.status = "idle";
+        h.emitted.length = 0;
+        await h.manager.tryDrain(sid);
+        await concurrentEnqueue;
+        await h.manager.waitForIdle();
+
+        const lastEmit = h.emitted.filter((e) => e.sessionId === sid).at(-1);
+        assert.ok(lastEmit, "expected queue_state emissions");
+        assert.deepStrictEqual(
+          lastEmit.snapshot.items.map((i) => i.text),
+          ["Newly enqueued item"],
+          "final emitted snapshot must include the newly enqueued item rather than a stale empty Step C capture",
+        );
+      }
+
+      // 2. Compound failure: Step B throws uncertainDispatch AND failure persistence
+      //    fails, leaving `status: "dispatching"` without `deliveryUncertain` on disk.
+      //    After disk recovers, plain resumeQueue MUST fail closed with 409, persist
+      //    & emit `deliveryUncertain: true`, and only resend on explicit confirmation.
+      {
+        const sid = "claude:fix-compound-uncertain";
+        const h = createHarness(fixHome, { instanceId: "inst-fix-2" });
+        h.sessions.set(sid, makeSession(sid, { status: "running" }));
+        h.activeTurns.add(sid);
+        await h.manager.arm(23334);
+        const added = await h.manager.enqueueMessage(sid, {
+          text: "Maybe accepted prompt",
+        });
+
+        h.setSendHandler(async () => {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Transport dropped after write",
+            { uncertainDispatch: true },
+          );
+        });
+
+        const origUpdate = h.store.update.bind(h.store);
+        let updateCount = 0;
+        h.store.update = (async (mutator) => {
+          updateCount += 1;
+          if (updateCount === 2) {
+            // Fail handleStepBFailure's disk write after Step A succeeded!
+            throw new QueueStoreError("disk full during failure write");
+          }
+          return origUpdate(mutator);
+        }) as typeof h.store.update;
+
+        h.activeTurns.delete(sid);
+        h.sessions.get(sid)!.status = "idle";
+        await h.manager.tryDrain(sid);
+
+        // Verify disk still has raw `dispatching` without `deliveryUncertain`.
+        const rawDisk = await h.store.readAll();
+        assert.strictEqual(
+          rawDisk.sessions[sid]?.items[0]?.status,
+          "dispatching",
+        );
+        assert.strictEqual(
+          rawDisk.sessions[sid]?.items[0]?.deliveryUncertain,
+          undefined,
+        );
+
+        // Storage recovers -> plain resumeQueue MUST reject with 409 and persist uncertain state!
+        h.store.update = origUpdate;
+        h.emitted.length = 0;
+        let sendCallsAfterRecovery = 0;
+        h.setSendHandler(async (id, input) => {
+          sendCallsAfterRecovery += 1;
+          h.sent.push({ sessionId: id, input });
+          h.activeTurns.add(id);
+          h.sessions.get(id)!.status = "running";
+          return { action: "started", turnId: "t_confirmed" };
+        });
+
+        await assert.rejects(
+          () => h.manager.resumeQueue(sid),
+          (err: unknown) =>
+            err instanceof AgentControlError && err.code === "queue_conflict",
+        );
+        assert.strictEqual(
+          sendCallsAfterRecovery,
+          0,
+          "plain resumeQueue must NOT resend an unconfirmed stale dispatching head",
+        );
+        const persistedUncertain = (await h.store.readAll()).sessions[sid];
+        assert.strictEqual(persistedUncertain?.items[0]?.status, "queued");
+        assert.strictEqual(
+          persistedUncertain?.items[0]?.deliveryUncertain,
+          true,
+        );
+        assert.strictEqual(persistedUncertain?.paused, true);
+        assert.strictEqual(
+          persistedUncertain?.pauseReason,
+          "delivery_uncertain",
+        );
+        const emittedUncertain = h.emitted
+          .filter((e) => e.sessionId === sid)
+          .at(-1);
+        assert.strictEqual(
+          emittedUncertain?.snapshot.items[0]?.deliveryUncertain,
+          true,
+        );
+
+        // Explicit confirmation with matching itemId resends cleanly.
+        const confirmed = await h.manager.resumeQueue(sid, {
+          confirmUncertainHead: true,
+          expectedUncertainItemId: added.item.id,
+        });
+        assert.strictEqual(confirmed.items.length, 0);
+        assert.strictEqual(sendCallsAfterRecovery, 1);
+      }
+
+      // 3. Already-running peer lazily reads or mutates an unowned entry left behind
+      //    when another instance shut down with a timed-out dispatch: must recover
+      //    `dispatching` -> `deliveryUncertain: true` and claim ownership.
+      {
+        const sid = "claude:fix-unowned-lazy";
+        const peerHome = await fs.mkdtemp(
+          path.join(os.tmpdir(), "am-queue-unowned-peer-"),
+        );
+        try {
+          const hA = createHarness(peerHome, {
+            instanceId: "inst-owner-a",
+            shutdownWaitMs: 20,
+          });
+          const hB = createHarness(peerHome, { instanceId: "inst-peer-b" });
+          hA.sessions.set(sid, makeSession(sid, { status: "running" }));
+          hA.activeTurns.add(sid);
+          hB.sessions.set(sid, makeSession(sid, { status: "idle" }));
+          await hA.manager.arm(23335);
+          // Peer B is ALREADY armed before A shuts down!
+          await hB.manager.arm(23336);
+
+          const item = await hA.manager.enqueueMessage(sid, {
+            text: "Timed-out dispatch item",
+          });
+          let releaseHungSend!: () => void;
+          const sendStarted = new Promise<void>((resolve) => {
+            hA.setSendHandler(async () => {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseHungSend = r;
+              });
+              return { action: "started", turnId: "t_late" };
+            });
+          });
+          hA.activeTurns.delete(sid);
+          hA.sessions.get(sid)!.status = "idle";
+          const drainP = hA.manager.tryDrain(sid);
+          await sendStarted;
+
+          // Instance A shuts down after timeout -> leaves unowned `dispatching` head on disk.
+          await hA.manager.waitForIdleAndRelease();
+          const diskAfterA = await hA.store.readAll();
+          assert.strictEqual(diskAfterA.sessions[sid]?.owner, undefined);
+          assert.strictEqual(
+            diskAfterA.sessions[sid]?.items[0]?.status,
+            "dispatching",
+          );
+
+          // Already-running Instance B lazily calls getSessionQueue -> recovers uncertain & claims owner!
+          const snapB = await hB.manager.getSessionQueue(sid);
+          assert.strictEqual(snapB.items[0]?.status, "queued");
+          assert.strictEqual(snapB.items[0]?.deliveryUncertain, true);
+          assert.strictEqual(snapB.paused, true);
+          assert.strictEqual(snapB.pauseReason, "delivery_uncertain");
+          const diskAfterB = await hB.store.readAll();
+          assert.strictEqual(
+            diskAfterB.sessions[sid]?.owner?.instanceId,
+            "inst-peer-b",
+          );
+
+          // Plain resumeQueue on B fails closed; editing or dismissing works now that it's recovered.
+          await assert.rejects(
+            () => hB.manager.resumeQueue(sid),
+            (err: unknown) =>
+              err instanceof AgentControlError && err.code === "queue_conflict",
+          );
+          const dismissed = await hB.manager.deleteQueueItem(sid, item.item.id);
+          assert.strictEqual(dismissed.items.length, 0);
+
+          releaseHungSend();
+          await drainP;
+        } finally {
+          await fs.rm(peerHome, { recursive: true, force: true });
+        }
+      }
+
+      // 4. tryDrain hitting an externally locked session (`lockState === "busy"`)
+      //    persists and publishes a `session_busy` pause instead of silently returning.
+      {
+        const sid = "claude:fix-busy-lock-pause";
+        const h = createHarness(fixHome, { instanceId: "inst-fix-4" });
+        h.sessions.set(sid, makeSession(sid, { status: "running" }));
+        h.activeTurns.add(sid);
+        await h.manager.arm(23338);
+        await h.manager.enqueueMessage(sid, { text: "Wait for unlock" });
+
+        // Turn completes, but session is now locked in another window!
+        h.activeTurns.delete(sid);
+        h.sessions.set(
+          sid,
+          makeSession(sid, {
+            status: "idle",
+            lockState: "busy",
+            lockReason: "Open in another VS Code window",
+          }),
+        );
+        h.emitted.length = 0;
+        h.manager.handleTurnFinished(sid, {
+          nativeId: "fix-busy-lock-pause",
+          outcome: "completed",
+        });
+        await h.manager.waitForIdle();
+
+        assert.strictEqual(h.sent.length, 0);
+        const busyEmit = h.emitted.filter((e) => e.sessionId === sid).at(-1);
+        assert.ok(busyEmit, "must emit settled session_busy pause snapshot");
+        assert.strictEqual(busyEmit.snapshot.paused, true);
+        assert.strictEqual(busyEmit.snapshot.pauseReason, "session_busy");
+        assert.strictEqual(
+          busyEmit.snapshot.lastError,
+          "Open in another VS Code window",
+        );
+
+        // Even after unlock + another manual turn completing, queue MUST stay
+        // paused until user explicitly clicks Continue!
+        h.sessions.set(sid, makeSession(sid, { status: "idle" }));
+        h.manager.handleTurnFinished(sid, {
+          nativeId: "fix-busy-lock-pause",
+          outcome: "completed",
+        });
+        await h.manager.waitForIdle();
+        assert.strictEqual(h.sent.length, 0);
+        const afterUnlockSnap = await h.manager.getSessionQueue(sid);
+        assert.strictEqual(afterUnlockSnap.paused, true);
+        assert.strictEqual(afterUnlockSnap.pauseReason, "session_busy");
+        assert.strictEqual(afterUnlockSnap.canResume, true);
+      }
+    } finally {
+      await fs.rm(fixHome, { recursive: true, force: true });
+    }
+  });
 });
