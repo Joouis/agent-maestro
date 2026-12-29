@@ -4473,6 +4473,129 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       } finally {
         cfgIdleDriver.dispose();
       }
+
+      // 7. Reusing an already-loaded idle pre-turn fork runtime in `enqueueSessionMessage`
+      //    or `resumeSessionQueue` must reload & strictly validate the fork sidecar fresh
+      //    from disk before deciding whether `thread/settings/update` is needed.
+      const reloadForkId = "00000000-0000-4000-8000-000000000997";
+      const reloadForkPath = path.join(
+        sessionsDayDir,
+        `rollout-2026-12-29T10-30-00-${reloadForkId}.jsonl`,
+      );
+      await fs.writeFile(
+        reloadForkPath,
+        JSON.stringify({
+          timestamp: "2026-12-29T10:30:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: reloadForkId,
+            timestamp: "2026-12-29T10:30:00.000Z",
+            cwd: tmpDir,
+            source: "cli",
+            forked_from_id: "00000000-0000-4000-8000-000000000990",
+          },
+        }) + "\n",
+        "utf8",
+      );
+      const canonicalTmpDir = await fs.realpath(tmpDir);
+      const tmpDirStat = await fs.stat(canonicalTmpDir);
+      const reloadSidecarPath = path.join(sidecarDir, `${reloadForkId}.json`);
+      const makeSidecar = (explicitPermissionMode: string) =>
+        JSON.stringify({
+          safePermissionMode: "read-only",
+          explicitPermissionMode,
+          baseSize: 100,
+          forkedFrom: "codex:00000000-0000-4000-8000-000000000990",
+          canonicalCwd: canonicalTmpDir,
+          rolloutPath: reloadForkPath,
+          cwdIdentity: {
+            canonicalPath: canonicalTmpDir,
+            dev: tmpDirStat.dev,
+            ino: tmpDirStat.ino,
+          },
+          createdAt: "2026-12-29T10:30:00.000Z",
+        });
+      await fs.writeFile(reloadSidecarPath, makeSidecar("full-access"), "utf8");
+
+      const settingsUpdates: Array<Record<string, unknown>> = [];
+      const reloadForkDriver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const transport = new ScriptedTransport((method, params) => {
+            if (method === "thread/resume") {
+              return {
+                result: {
+                  approvalPolicy: "never",
+                  sandbox: { type: "dangerFullAccess" },
+                  thread: {
+                    id: reloadForkId,
+                    status: { type: "idle" },
+                    turns: [],
+                  },
+                },
+              };
+            }
+            if (method === "thread/settings/update") {
+              settingsUpdates.push((params ?? {}) as Record<string, unknown>);
+              return { result: {} };
+            }
+            if (method === "thread/queue/start") {
+              return { result: { started: true } };
+            }
+            if (method === "thread/queue/list") {
+              return { result: { data: [], nextCursor: null } };
+            }
+            if (method === "thread/queue/add") {
+              const p = params as {
+                input?: Array<{ text?: string }>;
+                clientUserMessageId?: string;
+              };
+              return {
+                result: {
+                  queuedSubmission: {
+                    id: "cx-reload-1",
+                    clientUserMessageId: p.clientUserMessageId,
+                    input: p.input ?? [],
+                  },
+                },
+              };
+            }
+            return { result: {} };
+          });
+          return new CodexAppServerClient({ ...opts, transport });
+        },
+      });
+      try {
+        // Load idle pre-turn fork runtime at full-access.
+        await reloadForkDriver.resumeSessionQueue(reloadForkId);
+        assert.strictEqual(settingsUpdates.length, 0);
+
+        // Simulate another instance downgrading the sidecar on disk to read-only.
+        await fs.writeFile(reloadSidecarPath, makeSidecar("read-only"), "utf8");
+
+        // Enqueueing against the already-loaded idle fork must reload the sidecar
+        // fresh and push the read-only downgrade via `thread/settings/update` before `thread/queue/add`.
+        await reloadForkDriver.enqueueSessionMessage(reloadForkId, {
+          text: "Must run with downgraded read-only permissions",
+        });
+        assert.strictEqual(settingsUpdates.length, 1);
+        assert.deepStrictEqual(settingsUpdates[0].sandboxPolicy, {
+          type: "readOnly",
+        });
+
+        // Simulate a corrupted sidecar on disk: Start next on the loaded fork must fail closed.
+        await fs.writeFile(reloadSidecarPath, "{ corrupt", "utf8");
+        await assert.rejects(
+          reloadForkDriver.resumeSessionQueue(reloadForkId),
+          (err: unknown) =>
+            err instanceof AgentControlError &&
+            err.code === "workspace_forbidden",
+        );
+      } finally {
+        reloadForkDriver.dispose();
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

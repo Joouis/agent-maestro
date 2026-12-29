@@ -5644,6 +5644,18 @@ export class CodexDriver implements AgentDriver {
     nativeId: string,
     options: { strict: boolean; explicitPermissionMode?: string },
   ): Promise<void> {
+    if (
+      !options.explicitPermissionMode &&
+      !this.hasRolloutTurnContext(nativeId)
+    ) {
+      if (this.unguardedForkIds.has(nativeId)) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          "Forked Codex session is missing its safety sidecar — cannot safely resume",
+        );
+      }
+      await this.loadForkSidecar(nativeId, { fresh: true, strict: true });
+    }
     const pendingOverride = this.pendingConfigOverrides.get(nativeId);
     const effectiveForkPermMode =
       this.resolveEffectiveForkPermissionMode(nativeId);
