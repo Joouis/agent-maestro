@@ -892,6 +892,16 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     assert.match(spaCsp, /object-src 'none'/);
     assert.strictEqual(spa.headers.get("x-content-type-options"), "nosniff");
 
+    const frame = await app.request("/podium/visualization");
+    assert.strictEqual(frame.status, 200);
+    const frameCsp = frame.headers.get("content-security-policy") ?? "";
+    assert.match(frameCsp, /sandbox allow-scripts;/);
+    assert.match(frameCsp, /default-src 'none'/);
+    assert.match(frameCsp, /connect-src 'none'/);
+    assert.match(frameCsp, /form-action 'none'/);
+    assert.match(frameCsp, /frame-ancestors 'self'/);
+    assert.match(await frame.text(), /podium-visualization-ready/);
+
     const deep = await app.request("/podium/sessions/codex:demo");
     assert.strictEqual(deep.status, 200);
     assert.match(await deep.text(), /Podium SPA/);

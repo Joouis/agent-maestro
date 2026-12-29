@@ -66,7 +66,7 @@ Approval choices depend on the agent. **Allow once** applies to one request. Rev
 
 Follow progress in the conversation. Expand a live tool summary to inspect individual calls. After a confirmed turn, choose **Worked for**, **Failed** or **Stopped** to revisit its activity. [Review a conversation](docs/user-guide.md#review-a-conversation)
 
-When you open Podium directly on the session computer via localhost, you can [preview supported files](docs/podium/experience.md#local-file-previews) outside open folders without changing any settings. Remote connections and paired sessions still follow the workspace limits on the session computer.
+When you open Podium directly on the session computer via localhost, you can [preview supported files](docs/podium/experience.md#local-file-previews) outside open folders without changing any settings. Remote connections and paired sessions follow the workspace limits on the session computer. [Codex interactive previews](docs/podium/experience.md#codex-interactive-previews) have a narrow read-only exception for visualizations shared in that conversation.
 
 ### From desk to phone
 

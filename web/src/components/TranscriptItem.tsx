@@ -27,6 +27,7 @@ import {
   useState,
 } from "react";
 
+import { isVisualizationMessage } from "../../../src/agents/codexVisualization";
 import type { ResolvedTheme } from "../theme";
 import type {
   AgentId,
@@ -115,6 +116,7 @@ export type TranscriptBlock =
       kind: "assistant_final";
       prompt?: RecordedPrompt;
       approval?: boolean;
+      visualizationMessageId?: string;
       failure?: boolean;
       readingKey?: string;
       seq: number;
@@ -645,6 +647,9 @@ export function buildTranscriptBlocks(
           closeWorkLog();
           blocks.push({
             kind: "assistant_final",
+            ...(agentId === "codex" && isVisualizationMessage(event)
+              ? { visualizationMessageId: event.id }
+              : {}),
             prompt:
               agentId === "codex" &&
               questions?.get(event.id)?.tool === "request_user_input_async"
@@ -1855,6 +1860,7 @@ export function TranscriptBlockView({
             <div className="podium-markdown text-slate-900 dark:text-slate-100">
               <MarkdownContent
                 text={block.text}
+                visualizationMessageId={block.visualizationMessageId}
                 resolvedTheme={resolvedTheme}
                 isStreaming={isStreaming}
               />

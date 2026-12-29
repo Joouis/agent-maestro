@@ -1,4 +1,4 @@
-import { Image as ImageIcon } from "lucide-react";
+import { AppWindow, ChevronRight, Image as ImageIcon } from "lucide-react";
 import { createContext, memo, useContext, useMemo } from "react";
 import Markdown, {
   type Components,
@@ -8,6 +8,7 @@ import Markdown, {
 } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { codexVisualizations } from "../../../src/agents/codexVisualization";
 import type { ResolvedTheme } from "../theme";
 import { parseFencedDiff } from "../utils/diff";
 import { DiffView } from "./DiffView";
@@ -17,6 +18,10 @@ import { PreviewLinks, parsePreviewLink } from "./previewLinks";
 interface MarkdownRenderContextValue {
   resolvedTheme: ResolvedTheme;
   isStreaming: boolean;
+  visualization?: {
+    messageId: string;
+    refs: ReturnType<typeof codexVisualizations>;
+  };
 }
 
 const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
@@ -169,9 +174,54 @@ function ResourceLink({
   return <>{children}</>;
 }
 
+function Paragraph({
+  node,
+  children,
+  ...props
+}: React.ComponentPropsWithoutRef<"p"> & ExtraProps) {
+  const { visualization } = useContext(MarkdownRenderContext);
+  const open = useContext(PreviewLinks);
+  const pos = node?.position;
+  const ref =
+    pos &&
+    pos.start.line === pos.end.line &&
+    visualization?.refs.get(pos.start.line);
+  if (!open || !visualization || !ref) return <p {...props}>{children}</p>;
+  return (
+    <button
+      type="button"
+      className="flex w-full max-w-md items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-left transition hover:border-indigo-400 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:border-slate-700 dark:bg-slate-900 dark:hover:border-indigo-500"
+      onClick={() =>
+        open({
+          kind: "visualization",
+          messageId: visualization.messageId,
+          path: ref.path,
+        })
+      }
+    >
+      <span className="rounded-lg bg-indigo-100 p-2 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
+        <AppWindow className="size-5" aria-hidden="true" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-xs font-medium text-indigo-700 dark:text-indigo-300">
+          Interactive preview
+        </span>
+        <span className="block truncate text-sm font-semibold">
+          {ref.title || ref.path.split(/[\\/]/).pop()}
+        </span>
+      </span>
+      <ChevronRight
+        className="size-4 shrink-0 text-slate-500"
+        aria-hidden="true"
+      />
+    </button>
+  );
+}
+
 // Module-level constant keeps `react-markdown` component identities strictly
 // stable across re-renders so Mermaid/Diff cards never remount mid-stream.
 const MARKDOWN_COMPONENTS: Components = {
+  p: Paragraph,
   pre: PreRenderer,
   a: ({ href, children, title, node }) => {
     const image = node?.children.find(
@@ -219,6 +269,7 @@ export interface MarkdownContentProps {
   resolvedTheme?: ResolvedTheme;
   isStreaming?: boolean;
   nonInteractive?: boolean;
+  visualizationMessageId?: string;
 }
 
 export const MarkdownContent = memo(function MarkdownContent({
@@ -226,10 +277,21 @@ export const MarkdownContent = memo(function MarkdownContent({
   resolvedTheme = "light",
   isStreaming = false,
   nonInteractive = false,
+  visualizationMessageId,
 }: MarkdownContentProps) {
   const ctxValue = useMemo<MarkdownRenderContextValue>(
-    () => ({ resolvedTheme, isStreaming }),
-    [resolvedTheme, isStreaming],
+    () => ({
+      resolvedTheme,
+      isStreaming,
+      visualization:
+        visualizationMessageId && !isStreaming
+          ? {
+              messageId: visualizationMessageId,
+              refs: codexVisualizations(text),
+            }
+          : undefined,
+    }),
+    [resolvedTheme, isStreaming, text, visualizationMessageId],
   );
 
   return (

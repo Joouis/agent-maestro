@@ -61,6 +61,7 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      "/podium/visualization": proxyTarget,
       "/api": {
         target: proxyTarget,
         changeOrigin: true,

@@ -3,13 +3,17 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import type { UnifiedEvent } from "../../agents/types";
 import {
   MAX_PREVIEW_HTML_BYTES,
   MAX_PREVIEW_IMAGE_BYTES,
   MAX_PREVIEW_TEXT_BYTES,
   SessionPreviewSchema,
 } from "../../server/schemas/podium";
-import { readSessionPreview } from "../../server/utils/sessionPreview";
+import {
+  readCodexVisualization,
+  readSessionPreview,
+} from "../../server/utils/sessionPreview";
 
 suite("Workspace file previews", () => {
   let base: string, root: string, cwd: string;
@@ -167,6 +171,62 @@ suite("Workspace file previews", () => {
       code: "workspace_forbidden",
     });
   });
+  test("requires a standalone visualization shared in the same thread's final answer", async () => {
+    const dir = path.join(base, "visualizations", "2026", "12", "23", "thread");
+    const file = path.join(dir, "chart.html");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(file, "<button>Chart</button>");
+    const marker = (path: string) =>
+      `\uE200visualize\uE202${JSON.stringify({ path })}\uE201`;
+    const answer = {
+      type: "assistant_text",
+      id: "answer",
+      seq: 1,
+      ts: "",
+      phase: "final",
+      text: marker(file),
+    } as const;
+    const read = (event: UnifiedEvent, target = file, nativeId = "thread") =>
+      readCodexVisualization(
+        base,
+        { agentId: "codex", nativeId },
+        {
+          kind: "visualization",
+          messageId: answer.id,
+          path: target,
+          ownerNodeId: "owner",
+        },
+        async () => [event],
+      );
+    const forbidden = { code: "workspace_forbidden" };
+    for (const event of [
+      { ...answer, id: "other" },
+      { ...answer, type: "user_message" },
+      { ...answer, phase: "commentary" },
+      { ...answer, delta: true },
+      { ...answer, text: `~~~\n\n${answer.text}\n\n~~~` },
+      { ...answer, text: `Example\n${answer.text}` },
+    ] as const) {
+      await assert.rejects(read(event), forbidden);
+    }
+    await assert.rejects(read(answer, file, "fork"), forbidden);
+    await assert.rejects(
+      read(answer, path.join(dir, "private.html")),
+      forbidden,
+    );
+    const outside = path.join(root, "chart.html");
+    await fs.writeFile(outside, "unrelated");
+    await assert.rejects(
+      read({ ...answer, text: marker(outside) }, outside),
+      forbidden,
+    );
+    await fs.link(file, path.join(dir, "alias.html"));
+    await assert.rejects(read(answer), {
+      ...forbidden,
+      message: /hard-linked/,
+    });
+  });
+
   test("allows complete HTML reports up to 4 MiB without raising other text limits", async () => {
     const content =
       '<img src="data:image/png;base64,' +

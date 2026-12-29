@@ -11,6 +11,7 @@ import * as api from "../api";
 import * as clipboard from "../utils/clipboard";
 import { MarkdownContent } from "./MarkdownContent";
 import { ResourcePreview, useResourcePreview } from "./ResourcePreview";
+import { VisualizationFrame } from "./VisualizationFrame";
 import { PreviewLinks, parsePreviewLink } from "./previewLinks";
 import { staticPreview } from "./staticPreview";
 
@@ -91,6 +92,42 @@ it("keeps clickable local links across agent Markdown and makes images opt-in", 
   });
 });
 
+it("leaves incomplete, quoted and streaming visualization markers as text", () => {
+  const marker = '\uE200visualize\uE202{"path":"/demo.html"}\uE201';
+  const open = vi.fn();
+  const view = (text: string, isStreaming = false) => (
+    <PreviewLinks.Provider value={open}>
+      <MarkdownContent
+        text={text}
+        visualizationMessageId="answer"
+        isStreaming={isStreaming}
+      />
+    </PreviewLinks.Provider>
+  );
+  const page = render(view(marker, true));
+  expect(screen.queryByRole("button")).toBeNull();
+  page.rerender(
+    view(
+      [
+        marker.slice(0, -1),
+        `> ${marker}`,
+        `Example: ${marker}`,
+        marker.replace("/demo.html", "https://example.com/demo.html"),
+      ].join("\n\n"),
+    ),
+  );
+  expect(screen.queryByRole("button")).toBeNull();
+  page.rerender(view(marker));
+  fireEvent.click(
+    screen.getByRole("button", { name: /Interactive preview demo.html/ }),
+  );
+  expect(open).toHaveBeenCalledWith({
+    kind: "visualization",
+    path: "/demo.html",
+    messageId: "answer",
+  });
+});
+
 function Demo({
   scope = "first",
   admin = false,
@@ -153,9 +190,11 @@ it("shows nested documents and lines, restores the parent position, supports Raw
   await screen.findByText("const");
   expect(load).toHaveBeenLastCalledWith(
     "codex:one",
-    "first",
-    "../main.ts",
-    "/repo/docs/notes.md",
+    {
+      ownerNodeId: "first",
+      path: "../main.ts",
+      relativeTo: "/repo/docs/notes.md",
+    },
     expect.any(AbortSignal),
   );
   expect(
@@ -207,7 +246,7 @@ it("opens same-document line fragments in source and restores the Markdown posit
   container.querySelector("[data-preview-body]")!.scrollTop = 135;
   fireEvent.click(jump);
   await screen.findByRole("button", { name: "Preview" });
-  expect(load.mock.calls[1][2]).toBe("/repo/docs/notes.md");
+  expect(load.mock.calls[1][1].path).toBe("/repo/docs/notes.md");
   expect(
     container.querySelector("[data-preview-target]")?.textContent,
   ).toContain("first");
@@ -270,11 +309,55 @@ it("shows only a local server notice and cancels a pending file on owner change"
   expect(screen.getByText("Available on Mac only")).toBeTruthy();
   expect(load).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Doc"));
-  const signal = load.mock.calls[0][4];
+  const signal = load.mock.calls[0][2];
   page.rerender(<Demo scope="second" />);
   expect(signal.aborted).toBe(true);
   expect(load).toHaveBeenCalledOnce();
   expect(screen.queryByLabelText("Resource preview")).toBeNull();
+});
+it("delivers the file once to the active sandbox's private port", () => {
+  const { container } = render(
+    <VisualizationFrame content="chart" theme="dark" />,
+  );
+  const frame = container.querySelector("iframe")!;
+  // happy-dom disables iframe loading, so supply a stand-in for its WindowProxy.
+  const child = {} as Window;
+  vi.spyOn(frame, "contentWindow", "get").mockReturnValue(child);
+  const { port1, port2 } = new MessageChannel();
+  const send = vi.spyOn(port1, "postMessage");
+  const ready = (source: Window, origin = "null") =>
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source,
+        origin,
+        data: "podium-visualization-ready",
+        ports: [port1],
+      }),
+    );
+  ready(window);
+  ready(child, location.origin);
+  expect(send).not.toHaveBeenCalled();
+  ready(child);
+  ready(child);
+  expect(send).toHaveBeenCalledExactlyOnceWith({
+    content: "chart",
+    theme: "dark",
+  });
+  port2.close();
+});
+
+it("rejects an interactive response for an ordinary HTML link", async () => {
+  vi.spyOn(api, "fetchPreview").mockResolvedValue({
+    kind: "visualization",
+    path: "/repo/page.html",
+    content: "<button>Chart</button>",
+  });
+  render(<Demo />);
+  fireEvent.click(screen.getByText("Site"));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Unexpected preview type",
+  );
+  expect(document.querySelector("iframe")).toBeNull();
 });
 it("permits local CSS controls in static HTML, removes active content and offers raw source", async () => {
   const content =

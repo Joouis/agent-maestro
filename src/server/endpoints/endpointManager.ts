@@ -3151,6 +3151,14 @@ export class EndpointManager {
         "The session owner changed. Refresh the session list.",
       );
     }
+    const interactive = "kind" in input;
+    if (interactive !== (result.kind === "visualization")) {
+      throw new EndpointOperationError(
+        502,
+        "preview_unsupported",
+        "Unexpected preview type from the session computer.",
+      );
+    }
     return result;
   }
 

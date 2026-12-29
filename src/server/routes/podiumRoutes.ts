@@ -108,7 +108,10 @@ import {
   modelPreferencesSchema,
   pinSchema,
 } from "../utils/podiumPreferences";
-import { readSessionPreview } from "../utils/sessionPreview";
+import {
+  readCodexVisualization,
+  readSessionPreview,
+} from "../utils/sessionPreview";
 import { sessionProjects } from "../utils/sessionProjects";
 import { transcriptWindow } from "../utils/transcriptWindow";
 
@@ -207,6 +210,7 @@ export interface PodiumRoutesOptions {
   setAllowOutsideWorkspaceAccess?: (enabled: boolean) => Promise<void>;
   /** Returns resolved agent storage homes (excluded from eligible recent dirs). */
   getAgentHomes?: () => string[];
+  getCodexHome?: () => string;
   /** Optional platform override for deterministic cross-platform tests. */
   platform?: NodeJS.Platform;
   /** Optional homedir override for deterministic tests. */
@@ -2697,6 +2701,15 @@ export function registerPodiumRoutes(
           { message: "Session not found", code: "session_not_found" },
           404,
         );
+      }
+      if ("kind" in input) {
+        const preview = await readCodexVisualization(
+          options.getCodexHome?.(),
+          row,
+          input,
+          () => resolveHub().getEvents(target.localSessionId),
+        );
+        return c.json(preview, 200);
       }
       const preview = await readSessionPreview(
         row.cwd,

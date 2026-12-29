@@ -33,13 +33,17 @@ export const UpdateWorkspaceAccessSchema = WorkspaceAccessSchema.extend({
 }).strict();
 export type WorkspaceAccess = z.infer<typeof WorkspaceAccessSchema>;
 
-export const SessionPreviewRequestSchema = z
-  .object({
-    ownerNodeId: z.string().min(1).max(128),
-    path: previewPath,
-    relativeTo: previewPath.optional(),
-  })
-  .strict();
+const previewRequest = z.strictObject({
+  ownerNodeId: z.string().min(1).max(128),
+  path: previewPath,
+});
+export const SessionPreviewRequestSchema = z.union([
+  previewRequest.extend({ relativeTo: previewPath.optional() }),
+  previewRequest.extend({
+    kind: z.literal("visualization"),
+    messageId: z.string().min(1).max(512),
+  }),
+]);
 export type SessionPreviewRequest = z.infer<typeof SessionPreviewRequestSchema>;
 const previewText = (maxBytes: number) =>
   z
@@ -54,7 +58,7 @@ export const SessionPreviewSchema = z.discriminatedUnion("kind", [
     content: previewText(MAX_PREVIEW_TEXT_BYTES),
   }),
   z.object({
-    kind: z.literal("html"),
+    kind: z.enum(["html", "visualization"]),
     path: previewPath,
     content: previewText(MAX_PREVIEW_HTML_BYTES),
   }),

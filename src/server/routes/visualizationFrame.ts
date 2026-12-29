@@ -1,0 +1,58 @@
+// The SPA forbids inline scripts. Serve a fixed document with its own policy
+// instead of weakening that policy for srcdoc or serving a user file as HTML.
+const policy = [
+  "sandbox allow-scripts",
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline'",
+  "img-src data:",
+  "font-src data:",
+  "connect-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'self'",
+].join("; ");
+
+const page = `<!doctype html>
+<meta charset="utf-8">
+<script>
+if (parent !== window && window.origin === "null") {
+  const channel = new MessageChannel();
+  channel.port1.onmessage = ({data}) => {
+    channel.port1.close();
+    if (typeof data.content !== "string") return;
+    const scheme = data.theme === "dark" ? "dark" : "light";
+    document.open();
+    document.write(\`<!doctype html>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <style>
+        :root { color-scheme: \${scheme}; font: 14px/1.5 system-ui, sans-serif }
+        body { margin: 12px; overflow-wrap: anywhere }
+        * { box-sizing: border-box }
+        button, input, select { font: inherit }
+        button { cursor: pointer }
+        .btn { padding: 6px 12px; border: 1px solid GrayText; border-radius: 8px; background: Canvas; color: CanvasText }
+        .btn[aria-pressed=true] { background: Highlight; color: HighlightText }
+        .viz-controls, .visualize-controls { display: flex; flex-wrap: wrap; gap: 6px }
+        .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+      </style>
+      <body>\` + data.content);
+    document.close();
+  };
+  parent.postMessage("podium-visualization-ready", location.origin, [channel.port2]);
+}
+</script>`;
+
+export function visualizationFrame(): Response {
+  return new Response(page, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": policy,
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "X-DNS-Prefetch-Control": "off",
+    },
+  });
+}

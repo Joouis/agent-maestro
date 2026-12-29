@@ -3,6 +3,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 
 import { getMimeType } from "../utils/mimeTypes";
+import { visualizationFrame } from "./visualizationFrame";
 
 export interface StaticRoutesOptions {
   /** Absolute path to the built SPA directory (typically `<extensionPath>/dist/web`). */
@@ -43,6 +44,7 @@ const PODIUM_HTML_CSP = [
   "form-action 'self'",
   "object-src 'none'",
   "base-uri 'self'",
+  "frame-src 'self'",
   "frame-ancestors 'self'",
 ].join("; ");
 
@@ -138,6 +140,7 @@ export function registerStaticRoutes(
   };
 
   app.get("/podium", () => servePodium(""));
+  app.get("/podium/visualization", visualizationFrame);
   app.get("/podium/sw.js", async () => {
     const swPath = path.join(resolvedRoot, "sw.js");
     try {

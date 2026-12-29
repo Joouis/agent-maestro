@@ -1208,9 +1208,7 @@ it("opens current files on the conversation owner and keeps the composer and eve
   await screen.findByText("Open plan");
   expect(load).toHaveBeenCalledWith(
     row.id,
-    "second",
-    "plan.md",
-    undefined,
+    { ownerNodeId: "second", path: "plan.md" },
     expect.any(AbortSignal),
   );
   expect(location.href).not.toContain("plan.md");
@@ -1219,6 +1217,52 @@ it("opens current files on the conversation owner and keeps the composer and eve
   expect(screen.getByLabelText("Message input")).toBe(input);
   expect(input).toHaveProperty("value", "keep draft");
   expect(stream.close).not.toHaveBeenCalled();
+});
+
+it("opens a Codex visualization only on demand and retires it for Raw and close", async () => {
+  const { emit, row } = await renderLiveConversation({
+    mode: "idle",
+    peer: true,
+  });
+  const path = String.raw`C:\Codex\visualizations\2026\12\23\one\chart_1.html`;
+  const marker = `\uE200visualize\uE202${JSON.stringify({ path, title: "Turn flow", mode: "wide" })}\uE201`;
+  const content = "<button>Demo</button>";
+  const load = vi
+    .spyOn(api, "fetchPreview")
+    .mockResolvedValue({ kind: "visualization", path, content });
+  act(() => {
+    emit({ type: "user_message", id: "prompt", text: marker });
+    emit({
+      type: "assistant_text",
+      phase: "final",
+      id: "answer",
+      text: `Summary\n\n${marker}\n\n~~~\n\n${marker}\n\n~~~`,
+    });
+  });
+  const card = await screen.findByRole("button", {
+    name: /Interactive preview Turn flow/,
+  });
+  expect(load).not.toHaveBeenCalled();
+  fireEvent.click(card);
+  const frame = await screen.findByTitle("Interactive visualization");
+  expect(load).toHaveBeenCalledWith(
+    row.id,
+    { ownerNodeId: "second", path, kind: "visualization", messageId: "answer" },
+    expect.any(AbortSignal),
+  );
+  expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+  expect(frame.getAttribute("src")).toBe("/podium/visualization");
+  expect(frame.hasAttribute("srcdoc")).toBe(false);
+  fireEvent.click(screen.getByText("Raw"));
+  expect(frame.isConnected).toBe(false);
+  expect(
+    document.querySelector("[data-preview-body] pre")?.textContent,
+  ).toContain(content);
+  fireEvent.click(screen.getByText("Preview"));
+  expect(screen.getByTitle("Interactive visualization")).not.toBe(frame);
+  fireEvent.click(screen.getByLabelText("Back to conversation"));
+  expect(screen.queryByTitle("Interactive visualization")).toBeNull();
+  expect(load).toHaveBeenCalledOnce();
 });
 
 it.each(["sign-out", "node_mismatch", "auth_error"])(
@@ -1306,12 +1350,11 @@ it("preserves the preview through a disconnect and waits for the same computer b
   vi.useRealTimers();
   await screen.findByText("Next report");
   expect(load).toHaveBeenCalledTimes(2);
-  expect(load.mock.calls[1].slice(0, 4)).toEqual([
+  expect(load).toHaveBeenLastCalledWith(
     view.row.id,
-    "second",
-    "more.md",
-    "/project/doc.md",
-  ]);
+    { ownerNodeId: "second", path: "more.md", relativeTo: "/project/doc.md" },
+    expect.any(AbortSignal),
+  );
   expect(screen.getByLabelText("Back to previous file")).toBeTruthy();
 });
 
