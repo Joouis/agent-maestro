@@ -4,20 +4,18 @@
 
 ### Podium
 
-- Queue follow-up messages while Claude Code, Codex, GitHub Copilot or Antigravity CLI is working, including on updated paired machines. Edit plain-text items, reorder, remove or clear them above the composer. You can still steer Codex mid-turn. Codex queues require a CLI version with native queue support.
-- Keep Claude Code, Copilot and Antigravity CLI queues across restarts. They pause after a failure, stop or restart, or when another client is using the session. Choose **Continue** to resume, or **Dismiss** or **Send again** if delivery is uncertain. For Codex, choose **Start next** to run a waiting message.
-- Permanently delete sessions across all four agents from the **Session actions** (`…`) menu in the conversation header or desktop session list. The menu also includes **Rename**, **Pin** and **Fork** when available. **Fork** and **Delete** ask for confirmation first. Deleted sessions can’t be resumed from the agent’s CLI. Antigravity CLI deletion requires its default home directory. For Codex, deletion requires a CLI version with native thread deletion and queue support, removes the session’s idle subagent sessions, and may delete the synced ChatGPT copy if cloud sync deletion is enabled.
-- Open interactive Codex visualizations from final replies in an isolated preview without expanding workspace access. If the browser can’t confirm that network access is blocked, Podium shows a static preview or the HTML source.
-- Step through multi-question prompts one at a time. Answer Codex async questions left open after a turn finishes, and see past blocking Codex questions with their answers in the conversation.
-- Make tool calls and activity more compact. Scrollbars in tool details and the wide-screen session list now appear only while scrolling.
-- Prevent accidental zoom on touch devices when you double-tap or focus an input. Pinch-to-zoom still works in the browser but not in the installed app.
+- Queue follow-up messages across all four agents (including updated paired machines), with plain-text editing, reordering and clearing above the composer, while keeping mid-turn Codex steering. Claude Code, Copilot and Antigravity CLI queues persist across restarts and pause on errors, stops or external locks for manual resume or retry; Codex queues require a CLI with native queue support.
+- Permanently delete sessions across all four agents from **Session actions** (`…`). Deleted sessions can’t be resumed from the agent’s CLI. Antigravity CLI requires its default home directory; Codex requires native thread deletion and queue support, removes idle subagent sessions, and may delete the synced ChatGPT copy if cloud sync deletion is enabled.
+- Open interactive Codex visualizations from final replies in an isolated preview without expanding workspace access, falling back to a static preview or HTML source if network isolation can’t be confirmed.
+- Step through multi-question prompts one at a time, answer Codex async questions left open after a turn finishes, and view past blocking Codex questions with their answers.
+- Make tool calls and activity more compact, show tool-detail and desktop session-list scrollbars only while scrolling, and prevent accidental double-tap or input-focus zoom on touch devices (pinch-to-zoom still works in the browser, not the installed app).
 - Group unmatched Antigravity CLI tool results with calls from the same batch after an interruption.
-- Keep new Claude Code chats started from Podium and resumed sessions originally recorded as CLI visible in the session list by default instead of hiding them under **Show SDK & Exec**. Existing Claude chats previously created from Podium remain under **Show SDK & Exec**.
+- Keep new Claude Code chats started from Podium and resumed CLI sessions visible by default instead of hiding them under **Show SDK & Exec** (existing Podium-created Claude chats stay under **Show SDK & Exec**).
 
 ### Client setup and proxy
 
-- Save your **LLM API Key** to personal client settings or environment variables during setup, after confirming plain-text storage. Project settings never receive the key. Run the client’s Configure command again after setting, changing or clearing it.
-- Log a warning without conversation content when Copilot rejects an OpenAI Responses tool result for a missing tool call, to help diagnose the error.
+- Save your **LLM API Key** to personal client settings or environment variables during setup after confirming plain-text storage (never project settings). Re-run the client’s Configure command after changing or clearing it.
+- Log a warning without conversation content when Copilot rejects an OpenAI Responses tool result for a missing tool call.
 
 ## v3.1.0 - 2026.12.24
 
