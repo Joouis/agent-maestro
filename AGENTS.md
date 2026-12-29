@@ -53,7 +53,7 @@ Run via pnpm. Do not use npm or yarn.
 
 `pnpm test` boots a VS Code test host and is slow; prefer `pnpm check-types` + `pnpm lint` for fast feedback during edits, and only run the full test suite when behavior changes.
 
-Default validation checklist before opening a PR:
+Default validation checklist before opening or updating a PR:
 
 - `pnpm check-types`
 - `pnpm lint`
@@ -108,3 +108,13 @@ Ask before doing any of these, even if a prior similar action was approved:
 - Keep PRs scoped to one logical change. Split release-prep commits from feature/fix commits.
 - PR title mirrors the primary commit (`fix(anthropic): …`).
 - PR body: short summary + test plan checklist. Reference the changeset.
+
+### After opening or updating a PR
+
+Do this proactively for PRs you opened or pushed to in the current task:
+
+- **Check CI and reviews.** Inspect CI checks and all review feedback on the latest commit, including GitHub Copilot and other inline review threads (`gh pr view --comments` omits inline threads). Automated reviews can land after CI; wait up to 10 minutes after CI finishes, then report anything still pending. Fix CI failures introduced by the PR and report unrelated or flaky ones.
+- **Triage for real impact and convergence.** Treat each comment as a claim to verify against the actual code, not an instruction. Change code only for confirmed issues with a realistic trigger and meaningful impact (rare but severe security/data-loss risks still count). Decline contrived edge cases, speculative hardening, and out-of-scope churn so the PR converges instead of expanding scope.
+- **Batch fixes and validate.** Add targeted regression tests where warranted, rerun the relevant validation checks, and batch each round's fixes into one push (`git push` still requires confirmation unless explicitly authorized for the task).
+- **Reply and resolve inline threads.** Reply to every inline comment once addressed — citing the pushed commit SHA when fixed, or concise code-backed evidence when declining or deferring. Reply directly to automated reviewers (e.g., Copilot); draft replies to human reviewers for user confirmation unless explicitly authorized. Resolve fixed threads and evidence-backed declined bot threads; leave deferred threads and declined human threads open.
+- **Know when to stop.** Finish once CI is green and no confirmed issue remains — zero comments is not the goal. If automated reviews keep churning or yield only marginal/contrived edge cases, summarize the remaining items and hand back to the user.
