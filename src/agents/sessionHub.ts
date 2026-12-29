@@ -22,6 +22,7 @@ import {
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type PodiumSettings,
+  type QueuedMessageItem,
   type ReplyLookup,
   type ReplyStatus,
   type ResumeSessionQueueInput,
@@ -56,6 +57,15 @@ interface MutationIdempotencyEntry<
   terminalError?: string;
   removed?: boolean;
   expiresAt?: number;
+}
+
+interface NativeQueueIdempotencyEntry {
+  fingerprint: string;
+  status: "in_flight" | "succeeded";
+  promise?: Promise<EnqueueSessionMessageResult>;
+  item?: QueuedMessageItem;
+  expiresAt?: number;
+  timer?: NodeJS.Timeout;
 }
 
 export interface SessionHubOptions {
@@ -131,13 +141,7 @@ export class SessionHub {
   private readonly queueManager: SessionQueueManager;
   private readonly nativeQueueIdempotency = new Map<
     string,
-    {
-      fingerprint: string;
-      status: "in_flight" | "succeeded";
-      promise?: Promise<EnqueueSessionMessageResult>;
-      result?: EnqueueSessionMessageResult;
-      expiresAt?: number;
-    }
+    NativeQueueIdempotencyEntry
   >();
   private readonly drivers = new Map<AgentId, AgentDriver>();
   private readonly globalListeners = new Map<
@@ -1200,12 +1204,12 @@ export class SessionHub {
             const joined = await existing.promise;
             return { ...joined, deduplicated: true };
           }
-          if (existing.status === "succeeded" && existing.result) {
+          if (existing.status === "succeeded" && existing.item) {
             const latest = driver.getSessionQueue
               ? await driver.getSessionQueue(nativeId)
-              : existing.result.queue;
+              : await this.queueManager.getSessionQueue(sessionId);
             return {
-              item: existing.result.item,
+              item: existing.item,
               queue: latest,
               deduplicated: true,
             };
@@ -1219,13 +1223,10 @@ export class SessionHub {
             "Too many concurrent or recently settled queue requests; please retry shortly",
           );
         }
-        const entry: {
-          fingerprint: string;
-          status: "in_flight" | "succeeded";
-          promise?: Promise<EnqueueSessionMessageResult>;
-          result?: EnqueueSessionMessageResult;
-          expiresAt?: number;
-        } = { fingerprint, status: "in_flight" };
+        const entry: NativeQueueIdempotencyEntry = {
+          fingerprint,
+          status: "in_flight",
+        };
         const promise = driver
           .enqueueSessionMessage(nativeId, {
             text: trimmedText,
@@ -1233,17 +1234,24 @@ export class SessionHub {
           })
           .then((result) => {
             if (this.nativeQueueIdempotency.get(key) === entry) {
-              entry.status = "succeeded";
-              entry.result = result;
-              entry.promise = undefined;
-              entry.expiresAt = this.now() + this.createIdempotencyTtlMs;
+              if (this.disposed || this.createIdempotencyTtlMs <= 0) {
+                this.deleteNativeQueueIdempotencyEntry(key, entry);
+              } else {
+                entry.status = "succeeded";
+                entry.item = result.item;
+                entry.promise = undefined;
+                entry.expiresAt = this.now() + this.createIdempotencyTtlMs;
+                const timer = setTimeout(() => {
+                  this.deleteNativeQueueIdempotencyEntry(key, entry);
+                }, this.createIdempotencyTtlMs);
+                timer.unref?.();
+                entry.timer = timer;
+              }
             }
             return result;
           })
           .catch((error: unknown) => {
-            if (this.nativeQueueIdempotency.get(key) === entry) {
-              this.nativeQueueIdempotency.delete(key);
-            }
+            this.deleteNativeQueueIdempotencyEntry(key, entry);
             throw error;
           });
         entry.promise = promise;
@@ -1364,6 +1372,21 @@ export class SessionHub {
     }
   }
 
+  private deleteNativeQueueIdempotencyEntry(
+    key: string,
+    entry?: NativeQueueIdempotencyEntry,
+  ): void {
+    const current = this.nativeQueueIdempotency.get(key);
+    if (!current || (entry && current !== entry)) {
+      return;
+    }
+    if (current.timer) {
+      clearTimeout(current.timer);
+      current.timer = undefined;
+    }
+    this.nativeQueueIdempotency.delete(key);
+  }
+
   private pruneExpiredNativeQueueIdempotency(): void {
     const now = this.now();
     for (const [key, entry] of this.nativeQueueIdempotency.entries()) {
@@ -1372,7 +1395,7 @@ export class SessionHub {
         entry.expiresAt !== undefined &&
         entry.expiresAt <= now
       ) {
-        this.nativeQueueIdempotency.delete(key);
+        this.deleteNativeQueueIdempotencyEntry(key, entry);
       }
     }
   }
@@ -1581,7 +1604,9 @@ export class SessionHub {
     this.sessionListeners.clear();
     this.externalReplies.dispose();
     this.mutationIdempotency.clear();
-    this.nativeQueueIdempotency.clear();
+    for (const key of Array.from(this.nativeQueueIdempotency.keys())) {
+      this.deleteNativeQueueIdempotencyEntry(key);
+    }
     for (const cb of Array.from(this.disposeListeners)) {
       this.disposeListeners.delete(cb);
       try {

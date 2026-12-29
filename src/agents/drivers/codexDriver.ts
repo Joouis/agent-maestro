@@ -6431,6 +6431,11 @@ export class CodexDriver implements AgentDriver {
           skipColdQueueCheck: true,
         });
 
+        // Disarm the managed idle-release timer BEFORE applying pending config
+        // overrides or calling `thread/queue/start` so an already-loaded idle
+        // runtime cannot be closed mid-RPC.
+        this.clearIdleTimer(runtime);
+
         // Apply any pending config/permission overrides strictly BEFORE starting
         // the next queued item (critical for daemon-attached threads where
         // `thread/resume` ignores permission/config overrides).
@@ -6442,7 +6447,6 @@ export class CodexDriver implements AgentDriver {
           },
         );
 
-        this.clearIdleTimer(runtime);
         void this.ensureActiveTail(nativeId);
 
         try {
@@ -7722,76 +7726,92 @@ export class CodexDriver implements AgentDriver {
     );
 
     if (hasIdleLiveRuntime && liveRuntime && nextOverride) {
-      // Eagerly push overrides to the idle loaded runtime BEFORE persisting a
-      // pre-turn fork sidecar permission upgrade, so a rejected RPC or mid-RPC
-      // crash can NEVER leave an unapproved mode durable on disk.
-      // For pre-turn fork permission updates, require `thread/settings/update`
-      // strictly (`strict: true`) so an older CLI returning `-32601` cannot
-      // write an unapplied upgrade to disk while the idle runtime stays open.
-      this.pendingConfigOverrides.set(nativeId, nextOverride);
+      // Disarm the managed idle-release timer across `thread/settings/update`
+      // and pre-turn fork sidecar persistence so the idle client cannot be
+      // closed mid-RPC, then restore it in `finally` if still idle and current.
+      this.clearIdleTimer(liveRuntime);
       try {
-        await this.applyPendingConfigOverridesToLoadedRuntime(
-          liveRuntime,
-          nativeId,
-          {
-            strict: Boolean(pendingForkSidecarUpdate),
-            explicitPermissionMode: patch.permissionMode,
-          },
-        );
-      } catch (error) {
-        if (previousPending) {
-          this.pendingConfigOverrides.set(nativeId, previousPending);
-        } else {
-          this.pendingConfigOverrides.delete(nativeId);
-        }
-        // If the `thread/settings/update` outcome was ambiguous (timeout / transport
-        // disconnect where Codex may have already applied a broader permission mode),
-        // evict the idle managed runtime + cached settings snapshot so the next turn
-        // reloads strictly from durable disk state instead of running with diverged access.
-        const isAmbiguousSettingsWrite =
-          !(error instanceof AgentControlError) ||
-          error.code === "runtime_unavailable" ||
-          error.code === "endpoint_outcome_unknown" ||
-          Boolean(error.uncertainDispatch);
-        if (isAmbiguousSettingsWrite) {
-          this.runtimeConfigSnapshots.delete(nativeId);
-          if (
-            this.runtimes.get(nativeId) === liveRuntime &&
-            liveRuntime.mode === "managed"
-          ) {
-            this.clearIdleTimer(liveRuntime);
-            this.runtimes.delete(nativeId);
-            this.retainClosingGuard(nativeId, liveRuntime.client);
-            liveRuntime.client.close();
-          }
-        }
-        throw error;
-      }
-
-      // Now commit the pre-turn fork sidecar durably. If disk persistence fails
-      // after Codex already accepted the live update, close the diverged idle
-      // runtime so subsequent turns reload strictly from disk rather than
-      // dispatching with an unpersisted/diverged runtime mode.
-      if (pendingForkSidecarUpdate) {
+        // Eagerly push overrides to the idle loaded runtime BEFORE persisting a
+        // pre-turn fork sidecar permission upgrade, so a rejected RPC or mid-RPC
+        // crash can NEVER leave an unapproved mode durable on disk.
+        // For pre-turn fork permission updates, require `thread/settings/update`
+        // strictly (`strict: true`) so an older CLI returning `-32601` cannot
+        // write an unapplied upgrade to disk while the idle runtime stays open.
+        this.pendingConfigOverrides.set(nativeId, nextOverride);
         try {
-          await this.persistForkSidecar(nativeId, pendingForkSidecarUpdate);
-        } catch (err) {
+          await this.applyPendingConfigOverridesToLoadedRuntime(
+            liveRuntime,
+            nativeId,
+            {
+              strict: Boolean(pendingForkSidecarUpdate),
+              explicitPermissionMode: patch.permissionMode,
+            },
+          );
+        } catch (error) {
           if (previousPending) {
             this.pendingConfigOverrides.set(nativeId, previousPending);
           } else {
             this.pendingConfigOverrides.delete(nativeId);
           }
-          this.runtimeConfigSnapshots.delete(nativeId);
-          if (this.runtimes.get(nativeId) === liveRuntime) {
-            this.clearIdleTimer(liveRuntime);
-            this.runtimes.delete(nativeId);
-            this.retainClosingGuard(nativeId, liveRuntime.client);
-            liveRuntime.client.close();
+          // If the `thread/settings/update` outcome was ambiguous (timeout / transport
+          // disconnect where Codex may have already applied a broader permission mode),
+          // evict the idle managed runtime + cached settings snapshot so the next turn
+          // reloads strictly from durable disk state instead of running with diverged access.
+          const isAmbiguousSettingsWrite =
+            !(error instanceof AgentControlError) ||
+            error.code === "runtime_unavailable" ||
+            error.code === "endpoint_outcome_unknown" ||
+            Boolean(error.uncertainDispatch);
+          if (isAmbiguousSettingsWrite) {
+            this.runtimeConfigSnapshots.delete(nativeId);
+            if (
+              this.runtimes.get(nativeId) === liveRuntime &&
+              liveRuntime.mode === "managed"
+            ) {
+              this.clearIdleTimer(liveRuntime);
+              this.runtimes.delete(nativeId);
+              this.retainClosingGuard(nativeId, liveRuntime.client);
+              liveRuntime.client.close();
+            }
           }
-          throw new AgentControlError(
-            "runtime_unavailable",
-            `Failed to persist Codex fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          throw error;
+        }
+
+        // Now commit the pre-turn fork sidecar durably. If disk persistence fails
+        // after Codex already accepted the live update, close the diverged idle
+        // runtime so subsequent turns reload strictly from disk rather than
+        // dispatching with an unpersisted/diverged runtime mode.
+        if (pendingForkSidecarUpdate) {
+          try {
+            await this.persistForkSidecar(nativeId, pendingForkSidecarUpdate);
+          } catch (err) {
+            if (previousPending) {
+              this.pendingConfigOverrides.set(nativeId, previousPending);
+            } else {
+              this.pendingConfigOverrides.delete(nativeId);
+            }
+            this.runtimeConfigSnapshots.delete(nativeId);
+            if (this.runtimes.get(nativeId) === liveRuntime) {
+              this.clearIdleTimer(liveRuntime);
+              this.runtimes.delete(nativeId);
+              this.retainClosingGuard(nativeId, liveRuntime.client);
+              liveRuntime.client.close();
+            }
+            throw new AgentControlError(
+              "runtime_unavailable",
+              `Failed to persist Codex fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      } finally {
+        if (
+          this.runtimes.get(nativeId) === liveRuntime &&
+          liveRuntime.client.isOpen &&
+          liveRuntime.status !== "running" &&
+          !liveRuntime.activeTurnId &&
+          this.getPendingInteractions(nativeId).length === 0
+        ) {
+          this.scheduleIdleRelease(liveRuntime);
         }
       }
     } else {

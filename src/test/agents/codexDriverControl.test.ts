@@ -4352,6 +4352,127 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       } finally {
         idleDriver.dispose();
       }
+
+      // 6. `resumeSessionQueue` and `updateSessionConfig` on an already-loaded
+      //    idle managed thread must both disarm `idleTimer` BEFORE awaiting
+      //    `thread/settings/update` (so a slow settings RPC cannot let the idle
+      //    timer close the client mid-flight) and restore idle release afterward.
+      const cfgIdleId = "00000000-0000-4000-8000-000000000996";
+      await fs.writeFile(
+        path.join(
+          sessionsDayDir,
+          `rollout-2026-12-29T10-25-00-${cfgIdleId}.jsonl`,
+        ),
+        JSON.stringify({
+          timestamp: "2026-12-29T10:25:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: cfgIdleId,
+            timestamp: "2026-12-29T10:25:00.000Z",
+            cwd: tmpDir,
+            source: "cli",
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      let cfgSettingsCalls = 0;
+      let cfgQueueStartCalls = 0;
+      const cfgIdleDriver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        managedIdleTimeoutMs: 40,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const transport = new ScriptedTransport(async (method) => {
+            if (method === "thread/resume") {
+              return {
+                result: {
+                  approvalPolicy: "on-request",
+                  sandbox: { type: "workspaceWrite" },
+                  thread: {
+                    id: cfgIdleId,
+                    status: { type: "idle" },
+                    turns: [],
+                  },
+                },
+              };
+            }
+            if (method === "thread/settings/update") {
+              cfgSettingsCalls += 1;
+              // Exceed `managedIdleTimeoutMs` (40ms) while settings RPC is in flight.
+              await new Promise((r) => setTimeout(r, 70));
+              return { result: {} };
+            }
+            if (method === "thread/queue/start") {
+              cfgQueueStartCalls += 1;
+              return { result: { started: true } };
+            }
+            if (method === "thread/queue/list") {
+              return { result: { data: [], nextCursor: null } };
+            }
+            return { result: {} };
+          });
+          return new CodexAppServerClient({ ...opts, transport });
+        },
+      });
+      try {
+        // Load an idle managed runtime (arms 40ms idle-release timer).
+        await cfgIdleDriver.resumeSessionQueue(cfgIdleId);
+        assert.strictEqual(cfgQueueStartCalls, 1);
+
+        // (a) `updateSessionConfig` awaits slow `thread/settings/update` (70ms > 40ms).
+        await cfgIdleDriver.updateSessionConfig(cfgIdleId, {
+          effort: "high",
+        });
+        assert.strictEqual(cfgSettingsCalls, 1);
+        const cfgRuntimes = (
+          cfgIdleDriver as unknown as {
+            runtimes: Map<string, { client: { isOpen: boolean } }>;
+            pendingConfigOverrides: Map<string, { effort?: string }>;
+          }
+        ).runtimes;
+        assert.strictEqual(
+          cfgRuntimes.get(cfgIdleId)?.client.isOpen,
+          true,
+          "updateSessionConfig must disarm idleTimer during thread/settings/update",
+        );
+
+        // (b) `resumeSessionQueue` with a pending override on an already-loaded
+        //     idle runtime must disarm idleTimer BEFORE awaiting `thread/settings/update`.
+        (
+          cfgIdleDriver as unknown as {
+            pendingConfigOverrides: Map<string, { effort?: string }>;
+          }
+        ).pendingConfigOverrides.set(cfgIdleId, { effort: "low" });
+        await cfgIdleDriver.resumeSessionQueue(cfgIdleId);
+        assert.strictEqual(cfgSettingsCalls, 2);
+        assert.strictEqual(cfgQueueStartCalls, 2);
+
+        // Once idle again, the restored idle-release timer releases the runtime.
+        assert.strictEqual(cfgRuntimes.has(cfgIdleId), true);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.strictEqual(
+          cfgRuntimes.has(cfgIdleId),
+          false,
+          "idle-release timer must be restored after config update / queue start on an idle runtime",
+        );
+
+        // (c) Verify `updateSessionConfig` alone also restores idle-release timer.
+        await cfgIdleDriver.resumeSessionQueue(cfgIdleId);
+        await cfgIdleDriver.updateSessionConfig(cfgIdleId, {
+          effort: "medium",
+        });
+        assert.strictEqual(cfgRuntimes.has(cfgIdleId), true);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.strictEqual(
+          cfgRuntimes.has(cfgIdleId),
+          false,
+          "idle-release timer must be restored after updateSessionConfig finishes",
+        );
+      } finally {
+        cfgIdleDriver.dispose();
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
