@@ -68,7 +68,7 @@ Run the client’s Configure command after setting, changing, or clearing the **
 | Client          | LLM key destination                                                 |
 | --------------- | ------------------------------------------------------------------- |
 | Claude Code     | `env.ANTHROPIC_API_KEY` in user settings                            |
-| Claude Desktop  | `inferenceGatewayApiKey` in the Agent Maestro gateway entry         |
+| Claude Desktop  | `inferenceGatewayApiKey` sent in the `x-api-key` header             |
 | Codex           | `experimental_bearer_token` under `[model_providers.agent-maestro]` |
 | Gemini CLI      | `GEMINI_API_KEY` in `~/.gemini/.env`                                |
 | Antigravity CLI | `GEMINI_API_KEY` in the user environment                            |

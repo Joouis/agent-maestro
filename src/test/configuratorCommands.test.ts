@@ -1,9 +1,15 @@
 import * as assert from "assert";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 
 import {
   buildClaudeCodeSettings,
   buildCodexConfig,
+  buildGeminiKeyUpdate,
 } from "../commands/configuratorCommands";
+import { performClaudeCodeSelfCheck } from "../utils/claude";
+import { parseDotEnv } from "../utils/updateEnvFile";
 
 suite("Configurator Merge Helpers", () => {
   suite("buildClaudeCodeSettings", () => {
@@ -36,6 +42,36 @@ suite("Configurator Merge Helpers", () => {
       });
       assert.ok(!("ANTHROPIC_API_KEY" in (result.env as object)));
       assert.ok(!("ANTHROPIC_AUTH_TOKEN" in (result.env as object)));
+    });
+
+    test("self-check restores the placeholder for AM user and project settings without a token", () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "am-self-check-"));
+      const workspace = path.join(home, "project");
+      const config = path.join(home, ".claude", "config.json");
+      try {
+        for (const root of [home, workspace]) {
+          const settings = path.join(root, ".claude", "settings.json");
+          fs.mkdirSync(path.dirname(settings), { recursive: true });
+          const value = buildClaudeCodeSettings({
+            current: {},
+            proxyPort: 45678,
+            defaultModelValue: "model",
+            credential:
+              root === home
+                ? { kind: "write", value: "example" }
+                : { kind: "external" },
+          });
+          fs.writeFileSync(settings, JSON.stringify(value));
+          performClaudeCodeSelfCheck(home, workspace);
+          assert.deepStrictEqual(JSON.parse(fs.readFileSync(config, "utf8")), {
+            primaryApiKey: "Agent Maestro",
+          });
+          fs.unlinkSync(settings);
+          fs.unlinkSync(config);
+        }
+      } finally {
+        fs.rmSync(home, { recursive: true, force: true });
+      }
     });
 
     test("creates fresh settings without context-window or compaction overrides", () => {
@@ -98,6 +134,20 @@ suite("Configurator Merge Helpers", () => {
       assert.strictEqual(env.CUSTOM_VAR, "keep");
       assert.deepStrictEqual(result.hooks, { PreToolUse: [] });
     });
+  });
+
+  test("re-quotes literal escapes for Gemini while preserving a matching manual key", () => {
+    const value = "a\\rb";
+    const update = (source: string) =>
+      buildGeminiKeyUpdate(
+        { kind: "write", value },
+        source,
+        parseDotEnv(source).GEMINI_API_KEY,
+      );
+    assert.deepStrictEqual(update('export GEMINI_API_KEY = "a\\rb"'), {
+      GEMINI_API_KEY: "'a\\rb'",
+    });
+    assert.deepStrictEqual(update("GEMINI_API_KEY='a\\rb' # keep"), {});
   });
 
   suite("buildCodexConfig", () => {

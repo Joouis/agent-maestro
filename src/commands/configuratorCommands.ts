@@ -162,6 +162,26 @@ export function buildCodexConfig(options: {
   };
 }
 
+export function buildGeminiKeyUpdate(
+  credential: ClientCredential,
+  source: string | undefined,
+  existingKey: string | undefined,
+): Record<string, string> {
+  if (credential.kind === "external") {
+    return {};
+  }
+  if (credential.kind !== "write") {
+    return { GEMINI_API_KEY: '"Powered by Agent Maestro"' };
+  }
+  // Gemini's dotenv expands both escapes in double quotes. Node's parseEnv can leave \r literal.
+  const expandsEscapes =
+    /\\[rn]/.test(credential.value) &&
+    /^\s*(?:export\s+)?GEMINI_API_KEY\s*=\s*"/m.test(source ?? "");
+  return credential.value === existingKey && !expandsEscapes
+    ? {}
+    : { GEMINI_API_KEY: quoteEnvKey(credential.value) };
+}
+
 function readSettings(file: string): Record<string, unknown> | undefined {
   const content = readClientFile(file);
   if (content === undefined) {
@@ -717,20 +737,11 @@ export function registerConfiguratorCommands(
         ) {
           throw new Error("Gemini configuration changed. Run Configure again.");
         }
-        const keepExistingKey =
-          credential.kind === "write" && credential.value === existingKey;
         await updateEnvFile(
           plan.file,
           {
             GOOGLE_GEMINI_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/gemini`,
-            ...(credential.kind === "external" || keepExistingKey
-              ? {}
-              : {
-                  GEMINI_API_KEY:
-                    credential.kind === "write"
-                      ? quoteEnvKey(credential.value)
-                      : '"Powered by Agent Maestro"',
-                }),
+            ...buildGeminiKeyUpdate(credential, source, existingKey),
             GEMINI_MODEL: selectedModel.modelId,
             GEMINI_TELEMETRY_ENABLED: "false",
           },

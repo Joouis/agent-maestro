@@ -17,6 +17,7 @@ export interface ClaudeDesktopConfigMetadata {
 export interface ClaudeDesktopGatewayConfig {
   inferenceCredentialKind: "static";
   inferenceGatewayApiKey: string;
+  inferenceGatewayAuthScheme: "x-api-key";
   inferenceGatewayBaseUrl: string;
   inferenceProvider: "gateway";
 }
@@ -86,6 +87,7 @@ export function createClaudeDesktopGatewayConfig(
   return {
     inferenceGatewayBaseUrl: `http://127.0.0.1:${proxyPort}/api/anthropic`,
     inferenceGatewayApiKey: apiKey,
+    inferenceGatewayAuthScheme: "x-api-key",
     inferenceProvider: "gateway",
     inferenceCredentialKind: "static",
   };
