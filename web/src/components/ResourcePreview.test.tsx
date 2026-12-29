@@ -124,6 +124,13 @@ it("leaves incomplete, quoted and streaming visualization markers as text", () =
     marker,
   );
   expect(screen.queryByRole("button")).toBeNull();
+  page.rerender(view(`${marker}\n---`));
+  expect(page.container.querySelector("h2")?.textContent).toBe(marker);
+  expect(screen.queryByRole("button")).toBeNull();
+  page.rerender(view(`Summary\n***\n${marker}\n- - -\nMore`));
+  expect(
+    screen.getByRole("button", { name: /Interactive preview demo.html/ }),
+  ).toBeTruthy();
   page.rerender(view("```foo```\n\n## Chart\n" + marker));
   fireEvent.click(
     screen.getByRole("button", { name: /Interactive preview demo.html/ }),
@@ -346,9 +353,10 @@ it("shows only a local server notice and cancels a pending file on owner change"
   expect(load).toHaveBeenCalledOnce();
   expect(screen.queryByLabelText("Resource preview")).toBeNull();
 });
-it("delivers the file once to the active sandbox's private port", () => {
-  const { container, rerender } = render(
-    <VisualizationFrame content="chart" theme="dark" />,
+it("sends the file once and accepts Escape from the focused sandbox", async () => {
+  const onEscape = vi.fn();
+  const { container, rerender, unmount } = render(
+    <VisualizationFrame content="chart" theme="dark" onEscape={onEscape} />,
   );
   const frame = container.querySelector("iframe")!;
   // happy-dom disables iframe loading, so supply a stand-in for its WindowProxy.
@@ -369,18 +377,38 @@ it("delivers the file once to the active sandbox's private port", () => {
   ready(child, location.origin);
   expect(send).not.toHaveBeenCalled();
   ready(child);
-  rerender(<VisualizationFrame content="chart" theme="light" />);
+  rerender(
+    <VisualizationFrame content="chart" theme="light" onEscape={onEscape} />,
+  );
   ready(child);
   expect(send).toHaveBeenCalledExactlyOnceWith({
     content: "chart",
     theme: "dark",
   });
+  const close = vi.spyOn(port1, "close");
+  const relay = async (data: string) => {
+    const delivered = new Promise<void>((resolve) => {
+      port1.addEventListener("message", () => resolve(), { once: true });
+    });
+    port2.postMessage(data);
+    await delivered;
+  };
+  await relay("escape");
+  frame.focus();
+  await relay("other");
+  expect(onEscape).not.toHaveBeenCalled();
+  await relay("escape");
+  expect(onEscape).toHaveBeenCalledOnce();
+  unmount();
+  expect(close).toHaveBeenCalledOnce();
   port2.close();
 });
 
 it("offers Raw if the visualization fails to start", () => {
   vi.useFakeTimers();
-  render(<VisualizationFrame content="chart" theme="light" />);
+  render(
+    <VisualizationFrame content="chart" theme="light" onEscape={ignore} />,
+  );
   act(() => {
     vi.advanceTimersByTime(10000);
   });

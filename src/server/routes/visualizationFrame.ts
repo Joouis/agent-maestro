@@ -19,7 +19,7 @@ const page = `<!doctype html>
 if (parent !== window && window.origin === "null") {
   const channel = new MessageChannel();
   channel.port1.onmessage = ({data}) => {
-    channel.port1.close();
+    channel.port1.onmessage = null;
     if (typeof data.content !== "string") return;
     const scheme = data.theme === "dark" ? "dark" : "light";
     document.open();
@@ -47,6 +47,13 @@ if (parent !== window && window.origin === "null") {
       <body>\`;
     document.write(prefix + data.content);
     document.close();
+    // document.open() clears listeners. Let controls handle the key before the frame.
+    window.addEventListener("keydown", event => {
+      if (event.isTrusted && event.key === "Escape" && !event.isComposing &&
+          !event.defaultPrevented && !document.querySelector("dialog[open]")) {
+        channel.port1.postMessage("escape");
+      }
+    });
   };
   parent.postMessage("podium-visualization-ready", location.origin, [channel.port2]);
 }

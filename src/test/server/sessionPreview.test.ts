@@ -210,6 +210,9 @@ suite("Workspace file previews", () => {
       { ...answer, delta: true },
       { ...answer, text: `~~~\n\n${answer.text}\n\n~~~` },
       { ...answer, text: `Example\n${answer.text}` },
+      { ...answer, text: `> ${answer.text}` },
+      { ...answer, text: `Name | Link\n--- | ---\n${answer.text}` },
+      { ...answer, text: `${answer.text}\n---` },
       { ...answer, text: `Intro\n2. ~~~\n   ~~~\n${answer.text}\n~~~` },
       { ...answer, text: `<!--\n\n${answer.text}\n\n-->` },
       { ...answer, text: `<pre>\n\n${answer.text}\n\n</pre>` },
@@ -225,6 +228,10 @@ suite("Workspace file previews", () => {
       },
     ]);
     assert.strictEqual(shared.kind, "visualization");
+    await read({
+      ...answer,
+      text: `Summary\n***\n${answer.text}\n- - -\nMore`,
+    });
     await read({
       ...answer,
       text: "~~~text\nexample\n~~~\n" + answer.text + "\n- ~~~js\n  ~~~",

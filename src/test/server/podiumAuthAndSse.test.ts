@@ -890,6 +890,7 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     );
     assert.match(spaCsp, /img-src 'self' data: blob:/);
     assert.match(spaCsp, /object-src 'none'/);
+    assert.match(spaCsp, /frame-src 'self';/);
     assert.strictEqual(spa.headers.get("x-content-type-options"), "nosniff");
 
     const frame = await app.request("/podium/visualization");

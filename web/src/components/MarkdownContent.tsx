@@ -8,7 +8,7 @@ import Markdown, {
 } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-import { codexVisualizations } from "../../../src/agents/codexVisualization";
+import { visualizationFromParagraph } from "../../../src/agents/codexVisualization";
 import type { ResolvedTheme } from "../theme";
 import { parseFencedDiff } from "../utils/diff";
 import { DiffView } from "./DiffView";
@@ -20,7 +20,7 @@ interface MarkdownRenderContextValue {
   isStreaming: boolean;
   visualization?: {
     messageId: string;
-    refs: ReturnType<typeof codexVisualizations>;
+    source: string;
   };
 }
 
@@ -181,11 +181,9 @@ function Paragraph({
 }: React.ComponentPropsWithoutRef<"p"> & ExtraProps) {
   const { visualization } = useContext(MarkdownRenderContext);
   const open = useContext(PreviewLinks);
-  const pos = node?.position;
   const ref =
-    pos &&
-    pos.start.line === pos.end.line &&
-    visualization?.refs.get(pos.start.line);
+    visualization &&
+    visualizationFromParagraph(visualization.source, node?.position);
   if (!open || !visualization || !ref) return <p {...props}>{children}</p>;
   return (
     <button
@@ -285,10 +283,7 @@ export const MarkdownContent = memo(function MarkdownContent({
       isStreaming,
       visualization:
         visualizationMessageId && !isStreaming
-          ? {
-              messageId: visualizationMessageId,
-              refs: codexVisualizations(text),
-            }
+          ? { messageId: visualizationMessageId, source: text }
           : undefined,
     }),
     [resolvedTheme, isStreaming, text, visualizationMessageId],

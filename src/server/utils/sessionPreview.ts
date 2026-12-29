@@ -1,11 +1,14 @@
 import { imageSize } from "image-size";
 import { lstat } from "node:fs/promises";
 import * as path from "node:path";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 
 import {
   codexVisibleProse,
-  codexVisualizations,
   isVisualizationMessage,
+  visualizationFromParagraph,
 } from "../../agents/codexVisualization";
 import {
   isSafeLinkTargetSyntax,
@@ -77,6 +80,20 @@ function checkPath(value: string) {
   }
 }
 
+// Match react-markdown with the same GFM extensions used in MarkdownContent.
+const markdown = unified().use(remarkParse).use(remarkGfm);
+
+function referencesVisualization(text: string, target: string): boolean {
+  const source = codexVisibleProse(text);
+  return markdown
+    .parse(source)
+    .children.some(
+      (node) =>
+        node.type === "paragraph" &&
+        visualizationFromParagraph(source, node.position)?.path === target,
+    );
+}
+
 // Interactive previews never inherit the broader local/workspace file grants.
 export async function readCodexVisualization(
   home: string | undefined,
@@ -133,9 +150,7 @@ export async function readCodexVisualization(
         event.callId === messageId &&
         event.name === "request_user_input_async",
     ) ||
-    ![...codexVisualizations(codexVisibleProse(message.text)).values()].some(
-      (ref) => ref.path === target,
-    )
+    !referencesVisualization(message.text, target)
   ) {
     throw new EndpointOperationError(
       403,

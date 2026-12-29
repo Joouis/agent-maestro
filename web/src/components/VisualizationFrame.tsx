@@ -1,19 +1,23 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 
 import type { ResolvedTheme } from "../theme";
 
 export function VisualizationFrame({
   content,
   theme,
+  onEscape,
 }: {
   content: string;
   theme: ResolvedTheme;
+  onEscape: () => void;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const escape = useEffectEvent(onEscape);
   // A theme change must not restart scripts or repeat the one-shot transfer.
   const [initialTheme] = useState(theme);
   const [failed, setFailed] = useState(false);
   useLayoutEffect(() => {
+    let port: MessagePort | undefined;
     // The isolated document gives us a private port. Never resend the file on
     // iframe load or post it to a window that may have navigated elsewhere.
     const ready = (event: MessageEvent) => {
@@ -25,21 +29,27 @@ export function VisualizationFrame({
         !event.ports[0]
       )
         return;
-      cleanup();
-      const port = event.ports[0];
+      stopWaiting();
+      port = event.ports[0];
+      port.onmessage = ({ data }) => {
+        if (data === "escape" && document.activeElement === frame.current)
+          escape();
+      };
       port.postMessage({ content, theme: initialTheme });
-      port.close();
     };
     const timeout = window.setTimeout(() => {
-      cleanup();
+      stopWaiting();
       setFailed(true);
     }, 10000);
-    function cleanup() {
+    function stopWaiting() {
       window.clearTimeout(timeout);
       window.removeEventListener("message", ready);
     }
     window.addEventListener("message", ready);
-    return cleanup;
+    return () => {
+      stopWaiting();
+      port?.close();
+    };
   }, [content, initialTheme]);
   if (failed)
     return (

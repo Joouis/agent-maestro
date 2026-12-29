@@ -517,18 +517,20 @@ export function ResourcePreview({
       window.clearTimeout(timer);
     };
   }, [sessionId, ownerNodeId, link, ownerReady, file, error, onAuthError]);
+  const dismissOnEscape = (event?: KeyboardEvent) => {
+    if (
+      !event?.defaultPrevented &&
+      !document.getElementById("root")?.inert &&
+      !document.querySelector("dialog[open]")
+    ) {
+      event?.preventDefault();
+      dismissPreview();
+    }
+  };
   useLayoutEffect(() => {
     heading.current?.focus({ preventScroll: true });
     const dismiss = (event: KeyboardEvent) => {
-      if (
-        event.key === "Escape" &&
-        !event.defaultPrevented &&
-        !document.getElementById("root")?.inert &&
-        !document.querySelector("dialog[open]")
-      ) {
-        event.preventDefault();
-        dismissPreview();
-      }
+      if (event.key === "Escape") dismissOnEscape(event);
     };
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
@@ -722,7 +724,11 @@ export function ResourcePreview({
             endLine={link.kind === "file" ? link.endLine : undefined}
           />
         ) : file.kind === "visualization" && interactive ? (
-          <VisualizationFrame content={file.content} theme={theme} />
+          <VisualizationFrame
+            content={file.content}
+            theme={theme}
+            onEscape={dismissOnEscape}
+          />
         ) : html?.needsScripts ? (
           <div className="mx-auto max-w-sm px-6 py-16 text-center">
             <h3 className="text-sm font-semibold">

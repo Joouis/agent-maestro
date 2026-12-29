@@ -60,6 +60,8 @@ export default defineConfig({
   ],
   server: {
     port: 5173,
+    // Match the production parent page while keeping Vite's dev scripts available.
+    headers: { "Content-Security-Policy": "frame-src 'self'" },
     proxy: {
       "/podium/visualization": proxyTarget,
       "/api": {
