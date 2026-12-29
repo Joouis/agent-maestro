@@ -3291,3 +3291,102 @@ it("refreshes session queue snapshot on 409 queue_conflict during normal Send", 
     sendSpy.mockRestore();
   }
 });
+
+it("refreshes session queue snapshot when an externally locked Host session unlocks", async () => {
+  const fetchQueueSpy = vi.spyOn(api, "fetchSessionQueue");
+  try {
+    const view = await renderLiveConversation({
+      agentId: "copilot",
+      mode: "idle",
+      managed: false,
+    });
+
+    const lockedRow: UnifiedSession = {
+      ...view.row,
+      lockState: "busy",
+      lockReason: "Open in another terminal",
+      capabilities: {
+        ...view.row.capabilities,
+        sendMessage: false,
+        queueMessage: false,
+      },
+    };
+    const unlockedRow: UnifiedSession = {
+      ...view.row,
+      lockState: undefined,
+      lockReason: undefined,
+      capabilities: {
+        ...view.row.capabilities,
+        sendMessage: true,
+        queueMessage: true,
+      },
+    };
+
+    const lockedSnap = {
+      sessionId: view.row.id,
+      backend: "host" as const,
+      generation: "g-lock",
+      revision: 2,
+      items: [
+        {
+          id: "q-lock-1",
+          text: "Paused while busy",
+          status: "queued" as const,
+          createdAt: "2026-12-15T00:00:00Z",
+          updatedAt: "2026-12-15T00:00:00Z",
+          editable: true,
+        },
+      ],
+      paused: true,
+      pauseReason: "session_busy" as const,
+      lastError: "Open in another terminal",
+      canResume: false,
+      writable: false,
+      canEnqueue: false,
+    };
+    const unlockedSnap = {
+      ...lockedSnap,
+      revision: 3,
+      canResume: true,
+      writable: true,
+      canEnqueue: true,
+    };
+
+    // First keep the session locked while both `session_upsert` (lock) and
+    // `queue_state` arrive; only after unlocking should `fetchSessionQueue`
+    // return the writable snapshot.
+    fetchQueueSpy.mockResolvedValue(lockedSnap);
+
+    await act(async () => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: view.row.id,
+        session: lockedRow,
+      });
+      view.currentStream().send("queue_state", lockedSnap);
+    });
+
+    expect(await screen.findByText("Paused while busy")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    const callsWhileLocked = fetchQueueSpy.mock.calls.length;
+
+    // External client exits -> session unlocks via session_upsert -> App re-fetches queue.
+    fetchQueueSpy.mockResolvedValueOnce(unlockedSnap);
+    await act(async () => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: view.row.id,
+        session: unlockedRow,
+      });
+    });
+
+    await waitFor(() => {
+      expect(fetchQueueSpy.mock.calls.length).toBeGreaterThan(callsWhileLocked);
+    });
+    expect(
+      await screen.findByRole("button", { name: "Continue" }),
+    ).toBeTruthy();
+  } finally {
+    fetchQueueSpy.mockRestore();
+  }
+});

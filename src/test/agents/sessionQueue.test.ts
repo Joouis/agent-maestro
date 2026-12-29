@@ -1570,7 +1570,10 @@ suite("SessionQueueManager Test Suite", () => {
       }
 
       // 4. tryDrain hitting an externally locked session (`lockState === "busy"`)
-      //    persists and publishes a `session_busy` pause instead of silently returning.
+      //    with realistic read-only capabilities (`queueMessage: false`,
+      //    `sendMessage: false`, matching Claude/Copilot/Agy drivers) still
+      //    persists and publishes a `session_busy` pause, and unlocking pushes a
+      //    fresh writable `queue_state` via `notifySessionStateChanged`.
       {
         const sid = "claude:fix-busy-lock-pause";
         const h = createHarness(fixHome, { instanceId: "inst-fix-4" });
@@ -1579,16 +1582,20 @@ suite("SessionQueueManager Test Suite", () => {
         await h.manager.arm(23338);
         await h.manager.enqueueMessage(sid, { text: "Wait for unlock" });
 
-        // Turn completes, but session is now locked in another window!
+        // Turn completes, but session is now locked in another window with
+        // read-only capabilities as emitted by real Host drivers!
         h.activeTurns.delete(sid);
-        h.sessions.set(
-          sid,
-          makeSession(sid, {
-            status: "idle",
-            lockState: "busy",
-            lockReason: "Open in another VS Code window",
-          }),
-        );
+        const lockedSession = makeSession(sid, {
+          status: "idle",
+          lockState: "busy",
+          lockReason: "Open in another VS Code window",
+          capabilities: {
+            ...makeSession(sid).capabilities,
+            queueMessage: false,
+            sendMessage: false,
+          },
+        });
+        h.sessions.set(sid, lockedSession);
         h.emitted.length = 0;
         h.manager.handleTurnFinished(sid, {
           nativeId: "fix-busy-lock-pause",
@@ -1601,14 +1608,37 @@ suite("SessionQueueManager Test Suite", () => {
         assert.ok(busyEmit, "must emit settled session_busy pause snapshot");
         assert.strictEqual(busyEmit.snapshot.paused, true);
         assert.strictEqual(busyEmit.snapshot.pauseReason, "session_busy");
+        assert.strictEqual(busyEmit.snapshot.writable, false);
+        assert.strictEqual(busyEmit.snapshot.canEnqueue, false);
+        assert.strictEqual(busyEmit.snapshot.canResume, false);
         assert.strictEqual(
           busyEmit.snapshot.lastError,
           "Open in another VS Code window",
         );
 
+        // Unlocking pushes a live refreshed `queue_state` with bumped revision
+        // and writable flags restored; repeated calls with unchanged state are no-ops.
+        const unlockedSession = makeSession(sid, { status: "idle" });
+        h.sessions.set(sid, unlockedSession);
+        h.emitted.length = 0;
+        h.manager.notifySessionStateChanged(unlockedSession);
+        assert.strictEqual(h.emitted.length, 1);
+        const unlockEmit = h.emitted[0]!;
+        assert.ok(unlockEmit.snapshot.revision > busyEmit.snapshot.revision);
+        assert.strictEqual(unlockEmit.snapshot.paused, true);
+        assert.strictEqual(unlockEmit.snapshot.pauseReason, "session_busy");
+        assert.strictEqual(unlockEmit.snapshot.writable, true);
+        assert.strictEqual(unlockEmit.snapshot.canEnqueue, true);
+        assert.strictEqual(unlockEmit.snapshot.canResume, true);
+        h.manager.notifySessionStateChanged(unlockedSession);
+        assert.strictEqual(
+          h.emitted.length,
+          1,
+          "unchanged session eligibility must not emit duplicate queue_state",
+        );
+
         // Even after unlock + another manual turn completing, queue MUST stay
         // paused until user explicitly clicks Continue!
-        h.sessions.set(sid, makeSession(sid, { status: "idle" }));
         h.manager.handleTurnFinished(sid, {
           nativeId: "fix-busy-lock-pause",
           outcome: "completed",
@@ -1619,6 +1649,19 @@ suite("SessionQueueManager Test Suite", () => {
         assert.strictEqual(afterUnlockSnap.paused, true);
         assert.strictEqual(afterUnlockSnap.pauseReason, "session_busy");
         assert.strictEqual(afterUnlockSnap.canResume, true);
+
+        // Verify `getSessionQueue` also bumps revision on lock/capability transition
+        // when polled directly (e.g. manual Refresh / Retry).
+        h.sessions.set(sid, lockedSession);
+        const lockedRead = await h.manager.getSessionQueue(sid);
+        assert.ok(lockedRead.revision > afterUnlockSnap.revision);
+        assert.strictEqual(lockedRead.writable, false);
+        assert.strictEqual(lockedRead.canResume, false);
+        h.sessions.set(sid, unlockedSession);
+        const unlockedRead = await h.manager.getSessionQueue(sid);
+        assert.ok(unlockedRead.revision > lockedRead.revision);
+        assert.strictEqual(unlockedRead.writable, true);
+        assert.strictEqual(unlockedRead.canResume, true);
       }
     } finally {
       await fs.rm(fixHome, { recursive: true, force: true });

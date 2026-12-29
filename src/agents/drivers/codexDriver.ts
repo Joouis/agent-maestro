@@ -4974,7 +4974,20 @@ export class CodexDriver implements AgentDriver {
               "This question is no longer available. Refresh the session.",
             );
           }
-          runtime = await this.ensureThreadRuntime(nativeId);
+          try {
+            runtime = await this.ensureThreadRuntime(nativeId);
+          } catch (error) {
+            if (
+              error instanceof AgentControlError &&
+              error.code === "queue_conflict"
+            ) {
+              // Emit a serialized queue_state refresh AFTER `pendingRuntimes`
+              // has settled so tabs immediately receive the cold queue snapshot
+              // without holding `pendingRuntimes` across `queueChains`.
+              await this.refreshQueueStateAfterColdConflict(nativeId);
+            }
+            throw error;
+          }
           const recheckRollout = await this.resolveFilePath(nativeId);
           const recheckCompleted =
             recheckRollout === file
@@ -5028,7 +5041,20 @@ export class CodexDriver implements AgentDriver {
         // `ensureThreadRuntime` first attempts attaching to an already-loaded
         // daemon thread (no cold queue check needed), and on cold managed spawn
         // checks `thread/queue/list` on the same client BEFORE `thread/resume`.
-        runtime = await this.ensureThreadRuntime(nativeId);
+        try {
+          runtime = await this.ensureThreadRuntime(nativeId);
+        } catch (error) {
+          if (
+            error instanceof AgentControlError &&
+            error.code === "queue_conflict"
+          ) {
+            // Emit a serialized queue_state refresh AFTER `pendingRuntimes`
+            // has settled so tabs immediately receive the cold queue snapshot
+            // without holding `pendingRuntimes` across `queueChains`.
+            await this.refreshQueueStateAfterColdConflict(nativeId);
+          }
+          throw error;
+        }
         if (this.inFlightQueueStarts.has(nativeId)) {
           throw new AgentControlError(
             "queue_conflict",
@@ -5566,26 +5592,38 @@ export class CodexDriver implements AgentDriver {
     const rec = asRecord(res);
     const data = Array.isArray(rec?.data) ? rec.data : [];
     if (data.length > 0 || Boolean(rec?.nextCursor)) {
-      // Emit a refreshed queue_state snapshot before throwing 409 so open
-      // browser tabs immediately display the queue tray (Start next / Clear).
-      try {
-        await this.serializeQueueOp(nativeId, async () => {
-          const items = await this.fetchAllCodexQueuedItems(client, nativeId);
-          const session = await this.getSession(nativeId);
-          const snapshot = this.buildCodexQueueSnapshot(
-            nativeId,
-            items,
-            session,
-            { bumpRevision: true },
-          );
-          this.onQueueStateChangedCb?.(nativeId, snapshot);
-        });
-      } catch {
-        this.scheduleQueueStateRefresh(nativeId);
-      }
+      // Do NOT await `queueChains` from inside runtime acquisition: callers
+      // like `resumeSessionQueue` / `enqueueSessionMessage` hold `queueChains`
+      // while awaiting `pendingRuntimes`. Callers of `ensureThreadRuntime`
+      // emit the serialized queue_state refresh after `pendingRuntimes` clears.
       throw new AgentControlError(
         "queue_conflict",
         "This Codex session has queued messages that would run automatically on load. Start next or clear the queue first.",
+      );
+    }
+  }
+
+  /**
+   * Serialized queue_state refresh invoked by callers after a cold
+   * `queue_conflict` has exited `ensureThreadRuntime` (and released
+   * `pendingRuntimes`), so it cannot deadlock with concurrent `queueChains`
+   * holders (`resumeSessionQueue` / `enqueueSessionMessage`).
+   */
+  private async refreshQueueStateAfterColdConflict(
+    nativeId: string,
+  ): Promise<void> {
+    if (this.disposed || !this.onQueueStateChangedCb) {
+      return;
+    }
+    try {
+      const snapshot = await this.serializeQueueOp(nativeId, () =>
+        this.getSessionQueueUnlocked(nativeId, { bumpRevision: true }),
+      );
+      this.onQueueStateChangedCb?.(nativeId, snapshot);
+    } catch (refreshError) {
+      logger.debug(
+        `Failed to refresh Codex queue after cold send conflict for ${nativeId}:`,
+        refreshError,
       );
     }
   }

@@ -89,8 +89,13 @@ export function getComposerState({
 
   const isQueueRunning =
     isRunning && !session.capabilities.steerTurn && queueCapable;
+  // Identify uncertain queue retries from the retained queue route as well as
+  // `revision.attempt` so editing an uncertain queue draft (which clears
+  // `attempt` to renew `clientRequestId`) keeps the queue retry action on both
+  // steerable (Codex) and non-steerable sessions even if the turn finishes.
   const uncertainQueueRetry =
-    !!revision.uncertain && revision.attempt?.action === "queue";
+    !!revision.uncertain &&
+    (revision.attempt?.action === "queue" || revision.route === queueRoute);
 
   const mode: "externalReply" | "steer" | "queue" | "start" = external
     ? "externalReply"

@@ -1721,6 +1721,13 @@ export class SessionHub {
         }
       }
     }
+    if (
+      delta.type === "session_upsert" &&
+      delta.session &&
+      this.sessionListeners.has(delta.sessionId)
+    ) {
+      this.queueManager.notifySessionStateChanged(delta.session);
+    }
     for (const listener of this.globalListeners.keys()) {
       try {
         listener(delta);

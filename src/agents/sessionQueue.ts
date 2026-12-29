@@ -192,6 +192,12 @@ export class SessionQueueManager {
   /** Cached per-session views (always re-merged against authoritative disk on write). */
   private readonly sessions = new Map<string, PersistedSessionQueue>();
   private readonly revisions = new Map<string, number>();
+  /**
+   * Last observed lock/capability key per session for emitted snapshots so
+   * `notifySessionStateChanged` and `getSessionQueue` bump revisions and push
+   * refreshed `queue_state` frames whenever lock-derived writability changes.
+   */
+  private readonly lastSessionEligibilityKeys = new Map<string, string>();
   private readonly inFlightDispatches = new Map<string, InFlightDispatch>();
   private readonly pendingDrainAfterInteraction = new Set<string>();
   /**
@@ -704,12 +710,52 @@ export class SessionQueueManager {
     return run;
   }
 
+  private sessionEligibilityKey(session: UnifiedSession): string {
+    return [
+      session.lockState ?? "",
+      session.capabilities.queueMessage ? "1" : "0",
+      session.capabilities.sendMessage ? "1" : "0",
+    ].join("|");
+  }
+
+  /**
+   * Emits a refreshed `queue_state` frame whenever a subscribed Host session's
+   * lock state or queue/send capabilities change (e.g. an external client
+   * releases or acquires a lock while a Podium tab is open).
+   */
+  notifySessionStateChanged(session: UnifiedSession): void {
+    if (!isHostQueueSessionId(session.id) || this.disarmed) {
+      return;
+    }
+    const prevKey = this.lastSessionEligibilityKeys.get(session.id);
+    const nextKey = this.sessionEligibilityKey(session);
+    if (prevKey === undefined || prevKey === nextKey) {
+      return;
+    }
+    const entry = this.sessions.get(session.id);
+    const readOnlyOwnerPort =
+      entry?.owner && !this.isOwnedByThisInstance(entry.owner)
+        ? entry.owner.port
+        : undefined;
+    const snapshot = this.buildSnapshot(session.id, session, entry, {
+      bumpRevision: true,
+      readOnlyOwnerPort,
+    });
+    this.deps.emitQueueState(session.id, snapshot);
+  }
+
   private buildSnapshot(
     sessionId: string,
     session: UnifiedSession | undefined,
     entry: PersistedSessionQueue | undefined,
     options?: { bumpRevision?: boolean; readOnlyOwnerPort?: number },
   ): SessionQueueSnapshot {
+    if (session) {
+      this.lastSessionEligibilityKeys.set(
+        sessionId,
+        this.sessionEligibilityKey(session),
+      );
+    }
     const revision = options?.bumpRevision
       ? this.nextRevision(sessionId)
       : this.currentRevision(sessionId);
@@ -1065,6 +1111,11 @@ export class SessionQueueManager {
       throw new AgentControlError("session_not_found", "Session not found");
     }
 
+    const prevEligibilityKey = this.lastSessionEligibilityKeys.get(sessionId);
+    const eligibilityChanged =
+      prevEligibilityKey !== undefined &&
+      prevEligibilityKey !== this.sessionEligibilityKey(session);
+
     for (let attempt = 0; attempt < 2; attempt++) {
       const startRevision = this.revisions.get(sessionId) ?? 0;
       const previousCached = this.sessions.get(sessionId);
@@ -1109,7 +1160,7 @@ export class SessionQueueManager {
         if (ownership.readOnlyOwnerPort !== undefined) {
           this.sessions.set(sessionId, cloneEntry(diskEntry));
           return this.buildSnapshot(sessionId, session, diskEntry, {
-            bumpRevision: diskChangedVsCache,
+            bumpRevision: diskChangedVsCache || eligibilityChanged,
             readOnlyOwnerPort: ownership.readOnlyOwnerPort,
           });
         }
@@ -1211,7 +1262,8 @@ export class SessionQueueManager {
             },
           );
           return this.buildSnapshot(sessionId, session, recovered.entry, {
-            bumpRevision: recovered.changed || diskChangedVsCache,
+            bumpRevision:
+              recovered.changed || diskChangedVsCache || eligibilityChanged,
             readOnlyOwnerPort: recovered.readOnlyOwnerPort,
           });
         }
@@ -1221,7 +1273,7 @@ export class SessionQueueManager {
       }
 
       return this.buildSnapshot(sessionId, session, diskEntry, {
-        bumpRevision: diskChangedVsCache,
+        bumpRevision: diskChangedVsCache || eligibilityChanged,
       });
     }
     return this.getCachedSnapshot(sessionId, session);
@@ -2113,6 +2165,7 @@ export class SessionQueueManager {
     this.sentPendingRemoval.delete(sessionId);
     this.provenPreSendAborts.delete(sessionId);
     this.deferredMutationFinishes.delete(sessionId);
+    this.lastSessionEligibilityKeys.delete(sessionId);
     if (!isHostQueueSessionId(sessionId)) {
       return;
     }
@@ -2224,12 +2277,14 @@ export class SessionQueueManager {
           !this.armed ||
           this.disarmed ||
           dispatch.cancelRequested ||
-          !session ||
-          !session.capabilities.queueMessage ||
-          !session.capabilities.sendMessage
+          !session
         ) {
           break drainAttempt;
         }
+        // Check external busy lock BEFORE capability flags: Host drivers
+        // (Claude, Copilot, Agy) advertise read-only capabilities
+        // (`queueMessage: false, sendMessage: false`) while locked, so checking
+        // capabilities first would skip persisting the `session_busy` pause.
         if (session.lockState === "busy") {
           // Persist and publish a `session_busy` pause when the session becomes
           // externally locked before Step A so the UI surfaces Continue and a
@@ -2287,6 +2342,12 @@ export class SessionQueueManager {
               shouldEmitSettled = true;
             }
           }
+          break drainAttempt;
+        }
+        if (
+          !session.capabilities.queueMessage ||
+          !session.capabilities.sendMessage
+        ) {
           break drainAttempt;
         }
         if (

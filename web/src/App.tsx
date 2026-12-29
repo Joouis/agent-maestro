@@ -1729,6 +1729,56 @@ export function App() {
   const selectedEndpointDegradedRef = useRef(selectedEndpointDegraded);
   selectedEndpointDegradedRef.current = selectedEndpointDegraded;
 
+  const prevSelectedQueueEligibilityRef = useRef<string | null>(null);
+  // Refresh queue snapshot when the selected session's lock state or queue/send
+  // capabilities change (e.g. an externally locked Host session unlocks via
+  // manual Refresh or live delta), so lock-derived `writable`/`canEnqueue`/
+  // `canResume` flags update without waiting for an SSE reconnect.
+  const selectedQueueEligibilityKey = selectedSession
+    ? [
+        selectedSession.id,
+        selectedSession.lockState ?? "",
+        selectedSession.capabilities.queueMessage ? "1" : "0",
+        selectedSession.capabilities.sendMessage ? "1" : "0",
+      ].join("|")
+    : null;
+  useEffect(() => {
+    const prevKey = prevSelectedQueueEligibilityRef.current;
+    prevSelectedQueueEligibilityRef.current = selectedQueueEligibilityKey;
+    if (
+      !isAuthorized ||
+      !selectedSessionId ||
+      !selectedQueueEligibilityKey ||
+      !prevKey ||
+      prevKey === selectedQueueEligibilityKey ||
+      selectedEndpointDegraded
+    ) {
+      return;
+    }
+    const prevSessionId = prevKey.split("|")[0];
+    if (prevSessionId !== selectedSessionId) {
+      return;
+    }
+    let cancelled = false;
+    const targetId = selectedSessionId;
+    void fetchSessionQueue(targetId)
+      .then((snap) => {
+        if (!cancelled) {
+          applySessionQueue(snap, "http");
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isAuthorized,
+    selectedSessionId,
+    selectedQueueEligibilityKey,
+    selectedEndpointDegraded,
+    applySessionQueue,
+  ]);
+
   // Per-session SSE stream with automatic reconnect from highest received seq.
   useEffect(() => {
     if (!isAuthorized || !selectedSessionId) {

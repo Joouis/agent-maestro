@@ -3981,6 +3981,136 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       } finally {
         serDriver.dispose();
       }
+
+      // 3. Cold sendMessage hitting a persisted queue MUST NOT deadlock with a
+      //    concurrent resumeSessionQueue holding `queueChains` while waiting on
+      //    `pendingRuntimes` (lock-order inversion regression test).
+      const dlId = "00000000-0000-4000-8000-000000000993";
+      await fs.writeFile(
+        path.join(sessionsDayDir, `rollout-2026-12-29T10-10-00-${dlId}.jsonl`),
+        JSON.stringify({
+          timestamp: "2026-12-29T10:10:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: dlId,
+            timestamp: "2026-12-29T10:10:00.000Z",
+            cwd: tmpDir,
+            source: "cli",
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      let releaseGuardList: (() => void) | undefined;
+      let markGuardListStarted!: () => void;
+      const guardListStarted = new Promise<void>((resolve) => {
+        markGuardListStarted = resolve;
+      });
+      let dlListCount = 0;
+      let dlStartedCount = 0;
+      const dlEmitted: Array<{ revision: number; ids: string[] }> = [];
+      const dlItems = [
+        {
+          id: "cx-dl-1",
+          input: [{ type: "text", text: "Persisted queued prompt" }],
+          createdAt: "2026-12-29T10:10:01.000Z",
+          updatedAt: "2026-12-29T10:10:01.000Z",
+        },
+      ];
+      const dlDriver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const transport = new ScriptedTransport(async (method) => {
+            if (method === "thread/queue/list") {
+              dlListCount += 1;
+              if (dlListCount === 1) {
+                markGuardListStarted();
+                await new Promise<void>((resolve) => {
+                  releaseGuardList = resolve;
+                });
+              }
+              return { result: { data: dlItems.map((i) => ({ ...i })) } };
+            }
+            if (method === "thread/resume") {
+              return {
+                result: {
+                  thread: {
+                    id: dlId,
+                    status: { type: "idle" },
+                    turns: [],
+                  },
+                },
+              };
+            }
+            if (method === "thread/queue/start") {
+              dlStartedCount += 1;
+              return { result: { started: true } };
+            }
+            return { result: {} };
+          });
+          return new CodexAppServerClient({ ...opts, transport });
+        },
+      });
+      dlDriver.setOnQueueStateChanged((nativeId, snapshot) => {
+        if (nativeId === dlId) {
+          dlEmitted.push({
+            revision: snapshot.revision,
+            ids: snapshot.items.map((i) => i.id),
+          });
+        }
+      });
+      try {
+        const sendP = dlDriver.sendMessage(dlId, {
+          text: "Cold send colliding with Start next",
+        });
+        await guardListStarted;
+        // Start resumeSessionQueue while cold send holds `pendingRuntimes`.
+        const resumeP = dlDriver.resumeSessionQueue(dlId);
+        // Yield so resumeSessionQueue enters `serializeQueueOp` and awaits `pendingRuntimes`.
+        await new Promise((r) => setTimeout(r, 15));
+        releaseGuardList?.();
+
+        let timer: NodeJS.Timeout | undefined;
+        const [sendOutcome, resumeOutcome] = await Promise.race([
+          Promise.allSettled([sendP, resumeP]),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    "Deadlock: concurrent cold sendMessage and resumeSessionQueue did not settle",
+                  ),
+                ),
+              2000,
+            );
+          }),
+        ]).finally(() => {
+          if (timer) {
+            clearTimeout(timer);
+          }
+        });
+
+        assert.strictEqual(sendOutcome.status, "rejected");
+        assert.ok(
+          sendOutcome.reason instanceof AgentControlError &&
+            sendOutcome.reason.code === "queue_conflict",
+          `expected 409 queue_conflict, got: ${String(sendOutcome.reason)}`,
+        );
+        assert.strictEqual(
+          resumeOutcome.status,
+          "fulfilled",
+          `resumeSessionQueue must succeed without deadlocking: ${resumeOutcome.status === "rejected" ? String(resumeOutcome.reason) : ""}`,
+        );
+        assert.strictEqual(dlStartedCount, 1);
+        assert.ok(
+          dlEmitted.length >= 1,
+          "queue_state refresh must still be published",
+        );
+      } finally {
+        dlDriver.dispose();
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
