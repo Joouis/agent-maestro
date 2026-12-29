@@ -360,8 +360,12 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       fake.globalStore.set(PODIUM_ENDPOINTS_STATE_KEY, [existing]);
       let enabled = true;
       const port = await findFreePort();
+      const queueHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-ep-restart-q-"),
+      );
       const proxy = new ProxyServer(port, fake.context, {
         hostname: "127.0.0.1",
+        queueHome,
         getMultiEndpoint: () => enabled,
       });
       const manager = proxy.getEndpointManager();
@@ -431,6 +435,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         release();
         await proxy.stop();
         json.mock.restore();
+        await fs.rm(queueHome, { recursive: true, force: true });
       }
     });
 
@@ -1595,6 +1600,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       const options = {
         hostname: "127.0.0.1",
         webDistDir: webDir,
+        queueHome: webDir,
         getMultiEndpoint: () => enabled,
       };
       const owner = new ProxyServer(port, fake.context, options);
@@ -1872,8 +1878,14 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           initialSessions: [makeBaseSession("remote-1", "Remote Task", wsB)],
         });
 
-        hubA = new SessionHub([driverA.driver], { idleGraceMs: 0 });
-        hubB = new SessionHub([driverB.driver], { idleGraceMs: 0 });
+        hubA = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-a"),
+        });
+        hubB = new SessionHub([driverB.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-b"),
+        });
 
         proxyA = new ProxyServer(portA, fakeA.context, {
           sessionHub: hubA,
@@ -3154,7 +3166,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           workspaceDir: wsB,
           initialSessions: [makeBaseSession("remote-c1", "Peer C Task", wsB)],
         });
-        const hubC = new SessionHub([driverC.driver], { idleGraceMs: 0 });
+        const hubC = new SessionHub([driverC.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-c"),
+        });
         const proxyC = new ProxyServer(portC, fakeC.context, {
           sessionHub: hubC,
           webDistDir: tmpDir,
@@ -3413,7 +3428,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         const fakeStall = createFakeContext(
           "77777777-7777-4777-8777-777777777777",
         );
-        const hubStall = new SessionHub([], { idleGraceMs: 0 });
+        const hubStall = new SessionHub([], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-stall"),
+        });
         const stallPortal = new ProxyServer(
           stallPortalPort,
           fakeStall.context,
@@ -3851,7 +3869,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         const fastFake = createFakeContext(
           "66666666-6666-4666-8666-666666666666",
         );
-        const fastHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const fastHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-fast"),
+        });
         const fastProxy = new ProxyServer(fastPort, fastFake.context, {
           sessionHub: fastHub,
           webDistDir: tmpDir,
@@ -3973,7 +3994,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         const dnsFake = createFakeContext(
           "88888888-8888-4888-8888-888888888888",
         );
-        const dnsHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const dnsHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-dns"),
+        });
         const dnsProxy = new ProxyServer(dnsPort, dnsFake.context, {
           hostname: "127.0.0.1",
           sessionHub: dnsHub,
@@ -4333,7 +4357,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
 
         const pPort = await findFreePort();
         const pFake = createFakeContext("88888888-8888-4888-8888-888888888888");
-        const pHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const pHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-sync-del"),
+        });
         const pProxy = new ProxyServer(pPort, pFake.context, {
           sessionHub: pHub,
           webDistDir: tmpDir,
@@ -4559,7 +4586,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
 
         const pPort = await findFreePort();
         const pFake = createFakeContext("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
-        const pHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const pHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-sse-race"),
+        });
         const pProxy = new ProxyServer(pPort, pFake.context, {
           sessionHub: pHub,
           webDistDir: tmpDir,
@@ -4825,7 +4855,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         const primaryFake = createFakeContext(
           "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
         );
-        const primaryHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const primaryHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-primary"),
+        });
         const primaryProxy = new ProxyServer(primaryPort, primaryFake.context, {
           sessionHub: primaryHub,
           webDistDir: tmpDir,
