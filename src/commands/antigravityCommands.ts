@@ -17,6 +17,7 @@ import {
   planRemoval,
   planTargets,
   tildify,
+  validateProfilePaths,
 } from "../utils/persistEnv";
 import { parseDotEnv } from "../utils/updateEnvFile";
 import { clientLlmKey } from "./clientCredentials";
@@ -39,7 +40,7 @@ function baseUrl(port: number): string {
   return `http://${LOOPBACK_HOST}:${port}/api/gemini`;
 }
 
-function readDotEnv(file: string): Record<string, string> {
+function readDotEnv(file: string): Record<string, string | undefined> {
   try {
     return parseDotEnv(fs.readFileSync(file, "utf8"));
   } catch {
@@ -60,17 +61,6 @@ function overridesGeminiEnvFile(vars: EnvVars): boolean {
       (k) => env[k] !== undefined && env[k] !== vars[k],
     );
   });
-}
-
-/** Whether a different GEMINI_API_KEY is already set and would be replaced. */
-function replacesExistingKey(
-  context: vscode.ExtensionContext,
-  value: string,
-): boolean {
-  return [
-    process.env[API_KEY],
-    context.environmentVariableCollection.get(API_KEY)?.value,
-  ].some((v) => v && v !== PLACEHOLDER_API_KEY && v !== value);
 }
 
 /** Reads settings.json up front, so a parse error stops before any write. */
@@ -123,11 +113,7 @@ function manualInstructions(vars: EnvVars, maskKey = false): string {
   return [BLOCK_START, ...exports, BLOCK_END].join("\n");
 }
 
-function confirmationDetail(
-  context: vscode.ExtensionContext,
-  vars: EnvVars,
-  plan: PersistPlan,
-): string {
+function confirmationDetail(vars: EnvVars, plan: PersistPlan): string {
   const lines = [
     "Agent Maestro will update:",
     ...[
@@ -141,14 +127,20 @@ function confirmationDetail(
       'macOS will report the .plist file as a new login item ("Background Items Added").',
     );
   }
-  if (replacesExistingKey(context, vars[API_KEY])) {
-    lines.push("", `Your existing ${API_KEY} will be replaced.`);
-  }
+  lines.push(
+    "",
+    `Setup replaces any existing ${API_KEY} and ${BASE_URL} values for your user account.`,
+  );
   if (vars[API_KEY] !== PLACEHOLDER_API_KEY) {
     lines.push(
       "",
-      "Your Agent Maestro LLM API Key will be stored in plain text in these locations.",
+      "Your Agent Maestro LLM API key will be stored in plain text.",
     );
+    if (plan.edits.length) {
+      lines.push(
+        "Only your user account will have access to the listed environment files, including existing shell profiles.",
+      );
+    }
   }
   if (overridesGeminiEnvFile(vars)) {
     lines.push(
@@ -172,7 +164,11 @@ export function registerAntigravityCommands(
           [API_KEY]: apiKey,
           [BASE_URL]: baseUrl(proxy.getStatus().port),
         };
-        const plan = planPersistence(vars, defaultPlanContext());
+        const ctx = defaultPlanContext();
+        const plan = planPersistence(vars, ctx);
+        const privateHome =
+          apiKey === PLACEHOLDER_API_KEY ? undefined : ctx.home;
+        validateProfilePaths(plan, privateHome);
         const settingsPath = getAntigravitySettingsPath();
         const shownSettingsPath = tildify(settingsPath, os.homedir());
 
@@ -184,7 +180,7 @@ export function registerAntigravityCommands(
                 "Configure Antigravity CLI to use Agent Maestro?",
                 {
                   modal: true,
-                  detail: confirmationDetail(context, vars, plan),
+                  detail: confirmationDetail(vars, plan),
                 },
                 proceed,
               )
@@ -199,10 +195,10 @@ export function registerAntigravityCommands(
                     ...(apiKey === PLACEHOLDER_API_KEY
                       ? []
                       : [
-                          "Copy Commands includes your LLM API key in plain text.",
+                          "Copy Commands includes your LLM API key in plain text. Keep your shell profile private.",
                         ]),
                     "",
-                    `Copy Commands also updates ${shownSettingsPath} and the VS Code terminal environment.`,
+                    `Copy Commands also updates ${shownSettingsPath} and replaces ${API_KEY} and ${BASE_URL} in new VS Code terminals.`,
                   ].join("\n"),
                 },
                 copy,
@@ -224,8 +220,11 @@ export function registerAntigravityCommands(
           // Record ownership once a system write has succeeded: a failure
           // before any write must not let Remove delete the user's own
           // values, and a failure after one must keep it removable.
-          await applyPlan(plan, undefined, () =>
-            context.globalState.update(SYSTEM_VARS_KEY, true),
+          await applyPlan(
+            plan,
+            undefined,
+            () => context.globalState.update(SYSTEM_VARS_KEY, true),
+            privateHome,
           );
         }
         writeSettings(settingsPath, settings);

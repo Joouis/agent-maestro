@@ -94,10 +94,11 @@ export const ensureClaudeOnboardingComplete = (): boolean => {
  * Ensures that the Claude config.json file exists with primaryApiKey set to "Agent Maestro"
  * This is a shared utility for ensuring the essential config exists
  */
-export const ensureClaudeConfigExists = (): boolean => {
+export const ensureClaudeConfigExists = (
+  configDir = path.join(os.homedir(), ".claude"),
+): boolean => {
   try {
-    const configPath = path.join(os.homedir(), ".claude", "config.json");
-    const configDir = path.dirname(configPath);
+    const configPath = path.join(configDir, "config.json");
 
     // Ensure .claude directory exists
     if (!fs.existsSync(configDir)) {

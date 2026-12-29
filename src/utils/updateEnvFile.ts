@@ -1,16 +1,15 @@
-import { readClientFile, writeClientFile } from "./clientConfigFile";
+import { isDeepStrictEqual, parseEnv } from "util";
 
-export function parseDotEnv(content: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of content.split(/\r?\n/)) {
-    const m = line.match(
-      /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/,
-    );
-    if (m) {
-      out[m[1]] = m[2].trim().replace(/^(['"`])(.*)\1$/, "$2");
-    }
-  }
-  return out;
+import {
+  type CompanionSettings,
+  readClientFile,
+  writeClientFile,
+} from "./clientConfigFile";
+
+export function parseDotEnv(
+  content: string,
+): Record<string, string | undefined> {
+  return { ...parseEnv(content) };
 }
 
 // dotenv treats # as a comment and expands backslash escapes in double quotes.
@@ -36,6 +35,7 @@ export function quoteEnvKey(value: string): string {
  * @param updates - Record of key-value pairs to update or add
  * @param preserveKeys - Keys that should NOT be overwritten if they already exist in the file (their existing values will be preserved)
  * @param privateFile - Restrict the file to its owner when it contains a user credential.
+ * @param companion - Additional settings saved with the credentials.
  * @returns Promise that resolves when the file has been written
  * @throws Error if file cannot be read or written (except ENOENT which creates a new file)
  *
@@ -50,6 +50,7 @@ export async function updateEnvFile(
   updates: Record<string, string>,
   preserveKeys?: string[],
   privateFile = false,
+  companion?: CompanionSettings,
 ): Promise<void> {
   const content = readClientFile(path);
   const lines = content?.split(/\r?\n/) ?? [];
@@ -65,13 +66,17 @@ export async function updateEnvFile(
 
     const key = match[1];
     if (Object.prototype.hasOwnProperty.call(updates, key)) {
-      updated.add(key);
-
-      // If key should be preserved and already exists, keep the original line
-      if (preserveKeys && preserveKeys.includes(key)) {
+      if (preserveKeys?.includes(key)) {
+        updated.add(key);
         return line;
       }
-
+      // Parsed values alone cannot reveal an earlier, shadowed multiline assignment.
+      if (privateFile && updated.has(key)) {
+        throw new Error(
+          `Cannot safely update ${path}. Check duplicate or multiline assignments for ${key} and run Configure again.`,
+        );
+      }
+      updated.add(key);
       return `${key}=${updates[key]}`;
     }
 
@@ -85,5 +90,18 @@ export async function updateEnvFile(
     }
   }
 
-  writeClientFile(path, newLines.join("\n"), privateFile);
+  const result = newLines.join("\n");
+  // A line that looks like an assignment can belong to a quoted multiline value.
+  const expected = parseDotEnv(content ?? "");
+  for (const key of keys) {
+    if (!preserveKeys?.includes(key) || !Object.hasOwn(expected, key)) {
+      expected[key] = parseDotEnv(`${key}=${updates[key]}`)[key];
+    }
+  }
+  if (!isDeepStrictEqual(parseDotEnv(result), expected)) {
+    throw new Error(
+      `Cannot safely update ${path}. Check multiline values and quoting, then run Configure again.`,
+    );
+  }
+  writeClientFile(path, result, privateFile, companion);
 }

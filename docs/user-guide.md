@@ -49,7 +49,7 @@ Antigravity CLI reads its API key and base URL only from environment variables, 
 - **macOS:** a `com.agent-maestro.env` LaunchAgent, which macOS reports as a new login item, plus the shell files below.
 - **macOS and Linux shells:** an Agent Maestro section (between `# >>> agent-maestro >>>` markers) in shell files that already exist (`~/.bashrc`, the bash login file, `~/.profile`, zsh, nushell `env.nu`, PowerShell profiles), and `agent-maestro.fish` in an existing fish `conf.d`. Agent Maestro never creates shell profiles; if none exist, it shows lines to add yourself.
 
-Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. With only an Admin API Key, local agy keeps using a placeholder. If both keys are identical, choose a separate LLM API Key first. An existing `GEMINI_API_KEY` is replaced; the confirmation says so.
+Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. With only an Admin API Key, local agy keeps using a placeholder. If both keys are identical, choose a separate LLM API Key first. Setup replaces existing `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL` values. On macOS and Linux, saving a real key restricts the listed shell profiles to the owner. Removing the variables leaves those permissions in place. If a shell profile or its parent directory is a symbolic link, setup stops before writing the key. Use a regular file in a private, unlinked directory and run Configure again. For `XDG_CONFIG_HOME` or `ZDOTDIR` outside your home directory, use the physical path.
 
 Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation warns when a `.env` setting would be overridden. If you change the API server port, run the command again. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo. It removes the user-level variables only if Agent Maestro set them, and leaves `settings.json` unchanged. Restart VS Code and open terminals afterward, since running processes keep the old values.
 
@@ -60,6 +60,8 @@ Claude Code offers an optional model for its client-side auto mode classifier (`
 The configurator also sets `CLAUDE_CODE_AUTO_MODE_SERVER=0`. Agent Maestro cannot forward the server-side auto mode classifier's `anthropic-beta` header and `safeguards` field, so Claude Code keeps classifier requests on the client. Those requests are billed as usual, and the "auto mode classifier billing" notice does not appear. See [Auto mode classifier request charges](https://code.claude.com/docs/en/auto-mode-classifier-billing).
 
 #### Client authentication
+
+The Codex and Claude Code setup commands target the default personal paths in the table above. If you use a custom `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, review the destination before continuing. Podium home overrides do not redirect these commands.
 
 Run the client’s Configure command after setting, changing, or clearing the **LLM API Key**. AM only updates client settings when you run the command. For user settings, a single confirmation covers the configuration update and any replacement of credentials. It identifies the destination before saving the key in plain text. Cancel to leave the configuration unchanged.
 
@@ -72,9 +74,9 @@ Run the client’s Configure command after setting, changing, or clearing the **
 | Antigravity CLI | `GEMINI_API_KEY` in the user environment                            |
 | Grok Build      | `api_key` under `[model.agent-maestro]`                             |
 
-**User Settings** appears first for Claude Code and Gemini CLI. **Project Settings** never copies the AM key into the workspace. If authentication is enabled, provide `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` privately in the launching environment. Check for conflicting settings in the project.
+**User Settings** appears first for Claude Code and Gemini CLI. **Project Settings** never copies the AM key into the workspace. If authentication is enabled, provide `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` privately in the launching environment. Check for conflicting settings in the project. Before saving a key, AM checks the resolved personal directory against all open workspaces, including subprojects and the workspace root. If the directory is linked, check the resolved location in the confirmation and cancel if it is shared or synced. If your home directory is open as a workspace, open another folder and run Configure again. Otherwise, keep the personal settings directory outside the workspace.
 
-After you clear the key, running Configure again removes or replaces the matching key previously saved by AM. Antigravity CLI replaces its user environment value with a placeholder. Restart your client after setup. With only an Admin key, direct local model requests need no key.
+After you clear the key, running Configure again removes or replaces the matching key previously saved by AM. If you switch profiles using a symbolic link, switch back to the original profile to clear its key. If Gemini setup reports duplicate or multiline assignments, keep each setting on its own line and remove duplicates before retrying. Antigravity CLI replaces its user environment value with a placeholder. Restart your client after setup. With only an Admin key, direct local model requests need no key.
 
 ### 3. Get Your First Response
 
@@ -151,7 +153,7 @@ The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. 
 
 The configurator writes `GOOGLE_GEMINI_BASE_URL`, `GEMINI_MODEL`, and `GEMINI_TELEMETRY_ENABLED=false` to the chosen `.gemini/.env`. Only user settings receive the [AM LLM key](#client-authentication). It also sets `security.auth.selectedType` to `gemini-api-key` in the adjacent `settings.json`.
 
-The configurator warns about a workspace-root `.env` that can override user settings. If Gemini still connects to an old endpoint, check that file and the launching environment as well as `.gemini/.env`.
+The configurator warns when a workspace `.gemini/.env` or `.env` file may override user settings. If Gemini still connects to an old endpoint, check that file and the launching environment as well as `.gemini/.env`.
 
 ## Podium (Remote Companion UI)
 

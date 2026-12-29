@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import type { ProxyServer } from "../server/ProxyServer";
 import type { ApiKeys } from "../server/middleware/authMiddleware";
 import { validateLlmApiKey } from "../utils/apiKeys";
+import { resolvePersonalSettings } from "../utils/clientConfigFile";
 import { constantTimeEqual } from "../utils/crypto";
 
 export type ClientCredential =
@@ -50,15 +51,34 @@ export async function confirmClientSettings(
   secrets: Pick<vscode.SecretStorage, "get" | "store" | "delete">,
   settings: ClientSettings,
 ): Promise<
-  { credential: ClientCredential; saved(): Promise<void> } | undefined
+  | { file: string; credential: ClientCredential; saved(): Promise<void> }
+  | undefined
 > {
   const { client, file, exists, existingKey, project, detail } = settings;
   const keys = proxy.getApiKeys();
   const key = clientLlmKey(keys);
-  // Track ownership per destination without retaining a second copy of the key.
+  const destination = () =>
+    project
+      ? file
+      : resolvePersonalSettings(
+          file,
+          key
+            ? (vscode.workspace.workspaceFolders ?? []).map(
+                (folder) => folder.uri.fsPath,
+              )
+            : [],
+        );
+  // A linked profile can point to a different directory on the next Configure.
+  const approvedPath = destination();
   const marker =
     "clientLlmKey." +
-    fingerprint(JSON.stringify([os.hostname(), client, file]));
+    fingerprint(
+      JSON.stringify([
+        vscode.env.remoteName ? os.hostname() : null,
+        client,
+        approvedPath,
+      ]),
+    );
   let credential: ClientCredential = { kind: "preserve" };
   if (key) {
     credential = project ? { kind: "external" } : { kind: "write", value: key };
@@ -81,11 +101,16 @@ export async function confirmClientSettings(
     );
   }
 
-  if (exists || credential.kind === "write" || detail) {
+  if (exists || credential.kind === "write") {
     const action = exists ? "Update Settings" : "Save Settings";
     const lines = [
       `Agent Maestro will ${exists ? "update" : "create"} ${file}.`,
     ];
+    if (approvedPath !== file) {
+      lines.push(
+        `This path resolves to ${approvedPath}. Check that this location is private.`,
+      );
+    }
     if (detail) {
       lines.push(detail);
     }
@@ -111,6 +136,11 @@ export async function confirmClientSettings(
       return undefined;
     }
   }
+  if (destination() !== approvedPath) {
+    throw new Error(
+      "Settings destination changed during setup. Run Configure again.",
+    );
+  }
   const latest = proxy.getApiKeys();
   if (
     clientLlmKey(latest) !== key ||
@@ -121,10 +151,12 @@ export async function confirmClientSettings(
     throw new Error("API keys changed during setup. Run Configure again.");
   }
   return {
+    file: approvedPath,
     credential,
     async saved() {
       try {
-        if (credential.kind === "write") {
+        // An identical credential may have been supplied manually before setup.
+        if (credential.kind === "write" && credential.value !== existingKey) {
           await secrets.store(marker, fingerprint(credential.value));
         } else if (credential.kind === "clear") {
           await secrets.delete(marker);

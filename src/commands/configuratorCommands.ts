@@ -296,6 +296,10 @@ export function registerConfiguratorCommands(
           exists: !!existingSettings,
           existingKey: existingEnv.ANTHROPIC_API_KEY,
           project,
+          detail:
+            !project && process.env.CLAUDE_CONFIG_DIR
+              ? "This command updates the default profile. Check the destination if you use CLAUDE_CONFIG_DIR."
+              : undefined,
         });
         if (!plan) {
           return;
@@ -304,7 +308,7 @@ export function registerConfiguratorCommands(
         // Re-read and merge under the shared Claude settings lock so a hook
         // installed/removed in Podium while the QuickPick was open is never lost.
         const { existed: fileExists } = await updateClaudeSettingsFile(
-          settingsFile,
+          plan.file,
           (current, exists) => {
             const env = asRecord(current.env);
             if (
@@ -329,7 +333,7 @@ export function registerConfiguratorCommands(
         await plan.saved();
 
         // Ensure Claude config exists with primaryApiKey for seamless compatibility
-        ensureClaudeConfigExists();
+        ensureClaudeConfigExists(project ? undefined : path.dirname(plan.file));
 
         // Ensure Claude onboarding is marked as complete
         ensureClaudeOnboardingComplete();
@@ -364,15 +368,20 @@ export function registerConfiguratorCommands(
         const plan = await confirmClientSettings(proxy, context.secrets, {
           client: "Claude Desktop",
           file: settingsPath,
-          exists: fileExists,
+          exists: fileExists || !!metadata,
+          detail: `This also activates Agent Maestro in ${metadataPath}.`,
           existingKey,
         });
         if (!plan) {
           return;
         }
+        const approvedMetadata = path.join(
+          path.dirname(plan.file),
+          path.basename(metadataPath),
+        );
         if (
-          !isDeepStrictEqual(readSettings(settingsPath), existingSettings) ||
-          !isDeepStrictEqual(readSettings(metadataPath), metadata)
+          !isDeepStrictEqual(readSettings(plan.file), existingSettings) ||
+          !isDeepStrictEqual(readSettings(approvedMetadata), metadata)
         ) {
           throw new Error(
             "Claude Desktop settings changed. Run Configure again.",
@@ -390,13 +399,13 @@ export function registerConfiguratorCommands(
           ...createClaudeDesktopGatewayConfig(proxy.getStatus().port, key),
         };
         writeClientFile(
-          settingsPath,
+          plan.file,
           JSON.stringify(updatedSettings, null, 2),
-          !!key,
-        );
-        fs.writeFileSync(
-          metadataPath,
-          JSON.stringify(updatedMetadata, null, 2),
+          credential.kind === "write" || credential.kind === "clear",
+          {
+            file: approvedMetadata,
+            contents: JSON.stringify(updatedMetadata, null, 2),
+          },
         );
         await plan.saved();
 
@@ -460,9 +469,14 @@ export function registerConfiguratorCommands(
           file: codexConfigPath,
           exists: fileExists,
           existingKey: provider.experimental_bearer_token,
-          detail: parseError
-            ? "The existing TOML could not be parsed. Continuing will replace the entire file with a fresh configuration."
-            : undefined,
+          detail: [
+            process.env.CODEX_HOME &&
+              "This command updates the default profile. Check the destination if you use CODEX_HOME.",
+            parseError &&
+              "The existing TOML could not be parsed. Continuing will replace the entire file with a fresh configuration.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
         });
         if (!plan) {
           return;
@@ -473,14 +487,13 @@ export function registerConfiguratorCommands(
           proxyPort,
           credential: plan.credential,
         });
-        if (readClientFile(codexConfigPath) !== source) {
+        if (readClientFile(plan.file) !== source) {
           throw new Error("Codex configuration changed. Run Configure again.");
         }
         writeClientFile(
-          codexConfigPath,
+          plan.file,
           stringify(updatedConfig),
-          plan.credential.kind === "write" ||
-            !!provider.experimental_bearer_token,
+          plan.credential.kind === "write" || plan.credential.kind === "clear",
         );
         await plan.saved();
 
@@ -564,16 +577,19 @@ export function registerConfiguratorCommands(
                 ? GROK_BUILD_PLACEHOLDER_API_KEY
                 : undefined,
         });
-        if (readClientFile(grokConfigPath) !== source) {
+        if (readClientFile(plan.file) !== source) {
           throw new Error(
             "Grok Build configuration changed. Run Configure again.",
           );
         }
         writeClientFile(
-          grokConfigPath,
+          credential.kind === "preserve" && fileExists
+            ? fs.realpathSync(plan.file)
+            : plan.file,
           stringify(updatedConfig),
-          updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key !==
-            GROK_BUILD_PLACEHOLDER_API_KEY,
+          credential.kind === "clear" ||
+            updatedConfig.model?.[GROK_BUILD_MODEL_KEY]?.api_key !==
+              GROK_BUILD_PLACEHOLDER_API_KEY,
         );
         await plan.saved();
 
@@ -592,16 +608,15 @@ export function registerConfiguratorCommands(
       createCommandHandler(async () => {
         const workspaceRootUri = vscode.workspace.workspaceFolders?.[0]?.uri;
 
-        let projectEnvExists = false;
-        if (workspaceRootUri) {
-          try {
-            const envUri = vscode.Uri.joinPath(workspaceRootUri, ".env");
-            await vscode.workspace.fs.stat(envUri);
-            projectEnvExists = true;
-          } catch (error) {
-            // .env doesn't exist
-          }
-        }
+        const projectEnv =
+          workspaceRootUri &&
+          [".gemini/.env", ".env"].find((name) => {
+            const file = path.join(workspaceRootUri.fsPath, name);
+            return (
+              file !== path.join(os.homedir(), ".gemini", ".env") &&
+              fs.existsSync(file)
+            );
+          });
 
         // Ask user whether to configure user settings or project settings
         const settingsType = await vscode.window.showQuickPick(
@@ -610,8 +625,8 @@ export function registerConfiguratorCommands(
               label: "User Settings",
               description:
                 "Personal global settings for all projects (~/.gemini/.env)",
-              detail: projectEnvExists
-                ? "$(warning) Note: A .env file exists at workspace root. Gemini CLI will prioritize it over user settings."
+              detail: projectEnv
+                ? `$(warning) Workspace ${projectEnv} may override user settings. Check it before launching Gemini CLI.`
                 : undefined,
             },
             {
@@ -675,9 +690,7 @@ export function registerConfiguratorCommands(
           exists: fileExists,
           existingKey,
           project,
-          detail: fileExists
-            ? `This also updates ${settingsJsonPath}.`
-            : undefined,
+          detail: `This also updates ${settingsJsonPath}.`,
         });
         if (!plan) {
           return;
@@ -694,17 +707,23 @@ export function registerConfiguratorCommands(
             },
           },
         };
+        const approvedSettings = path.join(
+          path.dirname(plan.file),
+          path.basename(settingsJsonPath),
+        );
         if (
-          readClientFile(envFilePath) !== source ||
-          !isDeepStrictEqual(readSettings(settingsJsonPath), existingSettings)
+          readClientFile(plan.file) !== source ||
+          !isDeepStrictEqual(readSettings(approvedSettings), existingSettings)
         ) {
           throw new Error("Gemini configuration changed. Run Configure again.");
         }
+        const keepExistingKey =
+          credential.kind === "write" && credential.value === existingKey;
         await updateEnvFile(
-          envFilePath,
+          plan.file,
           {
             GOOGLE_GEMINI_BASE_URL: `http://${LOOPBACK_HOST}:${proxyPort}/api/gemini`,
-            ...(credential.kind === "external"
+            ...(credential.kind === "external" || keepExistingKey
               ? {}
               : {
                   GEMINI_API_KEY:
@@ -716,11 +735,11 @@ export function registerConfiguratorCommands(
             GEMINI_TELEMETRY_ENABLED: "false",
           },
           credential.kind === "preserve" ? ["GEMINI_API_KEY"] : [],
-          !project,
-        );
-        fs.writeFileSync(
-          settingsJsonPath,
-          JSON.stringify(settingsContent, null, 2),
+          credential.kind === "write" || credential.kind === "clear",
+          {
+            file: approvedSettings,
+            contents: JSON.stringify(settingsContent, null, 2),
+          },
         );
         await plan.saved();
 
