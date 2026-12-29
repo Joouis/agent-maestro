@@ -1,9 +1,11 @@
+import { execFile } from "child_process";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import { StringDecoder } from "string_decoder";
+import { promisify } from "util";
 
 import {
   buildCliSpawnSpec,
@@ -204,6 +206,42 @@ const COPILOT_YAML_ALLOWLIST_KEYS = [
 const SHELL_EXIT_CODE_PATTERN =
   /<shellId:\s*\d+\s+completed with exit code\s+(\d+)>/;
 const WRAPPER_PID_WINDOW_MS = 2_000;
+const LOCK_PROBE_TIMEOUT_MS = 2_000;
+const LOCK_PROBE_MAX_BUFFER = 64 * 1024;
+const execFileAsync = promisify(execFile);
+
+/**
+ * Checks Linux `/proc/locks` output for any lock row targeting `inode`.
+ * Handles both standard lines (`<id>: <class> <type> <mode> <pid> <maj>:<min>:<ino> ...`)
+ * and blocked-waiter lines (`<id>: -> <class> <type> <mode> <pid> <maj>:<min>:<ino> ...`).
+ * Matches inode only (ignoring `<maj>:<min>`) because btrfs reports different device IDs
+ * in `stat` vs `/proc/locks`.
+ */
+export function hasLinuxProcLockForInode(
+  procLocksText: string,
+  inode: bigint,
+): boolean {
+  if (inode <= 0n) {
+    return false;
+  }
+  for (const rawLine of procLocksText.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const fields = line.split(/\s+/);
+    const offset = fields[1] === "->" ? 1 : 0;
+    const devIno = fields[5 + offset];
+    if (!devIno) {
+      continue;
+    }
+    const match = /^[0-9a-f]+:[0-9a-f]+:(\d+)$/i.exec(devIno);
+    if (match && BigInt(match[1]) === inode) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const BUSY_LOCK_REASON = "Open in another Copilot CLI window — live watch only";
 const CLI_MISSING_REASON =
@@ -235,6 +273,12 @@ export interface CopilotDriverOptions {
   getCliVersion?: () => Promise<string | undefined>;
   /** Injectable PID liveness check for tests. */
   isPidAlive?: (pid: number) => boolean;
+  /** Injectable execFile runner for macOS lsof lock probing in tests. */
+  execLockProbe?: (
+    command: string,
+    args: string[],
+    options: { timeout: number; maxBuffer: number },
+  ) => Promise<{ stdout: string; stderr: string }>;
   /** Injectable ACP transport factory for unit tests. */
   createTransport?: (nativeId: string, cwd: string) => AcpTransport;
 }
@@ -1152,6 +1196,11 @@ export class CopilotDriver implements AgentDriver {
   ) => Promise<string | undefined>;
   private readonly isPidAliveFn: (pid: number) => boolean;
   private readonly customIsPidAliveProvided: boolean;
+  private readonly execLockProbeFn: (
+    command: string,
+    args: string[],
+    options: { timeout: number; maxBuffer: number },
+  ) => Promise<{ stdout: string; stderr: string }>;
   private readonly deleteGeneration = new Map<string, number>();
   private readonly createTransportFn?: (
     nativeId: string,
@@ -1240,6 +1289,9 @@ export class CopilotDriver implements AgentDriver {
     this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.isPidAliveFn = options.isPidAlive ?? isPidAlive;
     this.customIsPidAliveProvided = Boolean(options.isPidAlive);
+    this.execLockProbeFn =
+      options.execLockProbe ??
+      ((command, args, opts) => execFileAsync(command, args, opts));
     this.createTransportFn = options.createTransport;
 
     this.managed = new AcpManagedSessionController({
@@ -3003,9 +3055,121 @@ export class CopilotDriver implements AgentDriver {
     }
   }
 
+  /** Copilot never unlinks `.workspace-fork.lock`, so its existence alone is not a lock. */
+  private async probeWorkspaceForkLock(
+    lockPath: string,
+    ownedPids?: ReadonlySet<number>,
+    extraOwned?: ReadonlySet<number>,
+  ): Promise<{
+    state: "locked" | "unlocked" | "unknown";
+    identity?: { dev: bigint; ino: bigint };
+  }> {
+    let st: fs.BigIntStats;
+    try {
+      st = await fsPromises.lstat(lockPath, { bigint: true });
+    } catch (error) {
+      return {
+        state:
+          (error as NodeJS.ErrnoException)?.code === "ENOENT"
+            ? "unlocked"
+            : "unknown",
+      };
+    }
+    if (!st.isFile() || st.size !== 0n) {
+      return { state: "unknown" };
+    }
+    const identity = { dev: st.dev, ino: st.ino };
+    if (this.platform === "linux") {
+      if (st.ino <= 0n) {
+        return { state: "unknown" };
+      }
+      let locks: string;
+      try {
+        locks = await fsPromises.readFile("/proc/locks", "utf8");
+      } catch {
+        return { state: "unknown" };
+      }
+      return hasLinuxProcLockForInode(locks, st.ino)
+        ? { state: "locked" }
+        : { state: "unlocked", identity };
+    }
+    if (this.platform === "darwin") {
+      try {
+        const res = await this.execLockProbeFn(
+          "/usr/sbin/lsof",
+          ["-nP", "-Fp", "--", lockPath],
+          {
+            timeout: LOCK_PROBE_TIMEOUT_MS,
+            maxBuffer: LOCK_PROBE_MAX_BUFFER,
+          },
+        );
+        const stdoutTrimmed = res.stdout.trim();
+        if (!stdoutTrimmed) {
+          return res.stderr.trim()
+            ? { state: "unknown" }
+            : { state: "unlocked", identity };
+        }
+        const lines = stdoutTrimmed.split(/\r?\n/);
+        let sawPid = false;
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) {
+            continue;
+          }
+          if (line.startsWith("f")) {
+            // Recent `lsof` versions may emit `f<fd>` alongside `p<pid>` even for `-Fp`;
+            // require a preceding `p<pid>` record so an orphan descriptor fails closed.
+            if (!sawPid) {
+              return { state: "unknown" };
+            }
+            continue;
+          }
+          const match = /^p(\d+)$/.exec(line);
+          if (!match) {
+            return { state: "unknown" };
+          }
+          sawPid = true;
+          const pid = Number(match[1]);
+          if (ownedPids?.has(pid) || extraOwned?.has(pid)) {
+            continue;
+          }
+          return { state: "locked" };
+        }
+        return !sawPid || res.stderr.trim()
+          ? { state: "unknown" }
+          : { state: "unlocked", identity };
+      } catch (error) {
+        const err = error as {
+          code?: unknown;
+          stdout?: unknown;
+          stderr?: unknown;
+          killed?: boolean;
+          signal?: unknown;
+        };
+        const stdoutStr =
+          typeof err.stdout === "string" ? err.stdout.trim() : "";
+        const stderrStr =
+          typeof err.stderr === "string" ? err.stderr.trim() : "";
+        // On macOS, `lsof <file>` exits 1 with empty stdout/stderr when no process holds the file open.
+        if (
+          err.code === 1 &&
+          !err.killed &&
+          !err.signal &&
+          !stdoutStr &&
+          !stderrStr
+        ) {
+          return { state: "unlocked", identity };
+        }
+        return { state: "unknown" };
+      }
+    }
+    return { state: "unlocked", identity };
+  }
+
   private async inspectExternalLockForDelete(
     nativeId: string,
     sessionDir: string,
+    probedForkLockIdentities?: Map<string, { dev: bigint; ino: bigint }>,
   ): Promise<"locked" | "unlocked" | "unknown"> {
     const ownedPids = this.managed.getOwnedPids();
     const extraOwned = this.extraOwnedPidsBySession.get(nativeId);
@@ -3022,12 +3186,27 @@ export class CopilotDriver implements AgentDriver {
       return "unknown";
     }
     let sawUnknown = false;
+    let probedForkLock = false;
     for (const name of names) {
       if (!COPILOT_LOCK_FILE_PATTERN.test(name)) {
         continue;
       }
       if (name.toLowerCase() === ".workspace-fork.lock") {
-        return "locked";
+        probedForkLock = true;
+        const probe = await this.probeWorkspaceForkLock(
+          path.join(sessionDir, name),
+          ownedPids,
+          extraOwned,
+        );
+        if (probe.state === "locked") {
+          return "locked";
+        }
+        if (probe.state === "unknown") {
+          sawUnknown = true;
+        } else if (probe.identity && probedForkLockIdentities) {
+          probedForkLockIdentities.set(name, probe.identity);
+        }
+        continue;
       }
       const match = INUSE_LOCK_OR_HOLD_PATTERN.exec(name);
       if (!match) {
@@ -3047,6 +3226,46 @@ export class CopilotDriver implements AgentDriver {
       }
       if (liveness === "unknown") {
         sawUnknown = true;
+      }
+    }
+    // Re-check `inuse.*` after a slow external fork-lock probe (e.g. macOS `lsof`)
+    // so a session resumed during the probe cannot slip past `lockBefore`/`lockAfter`.
+    if (probedForkLock && this.platform === "darwin") {
+      let refreshedNames: string[];
+      try {
+        refreshedNames = await fsPromises.readdir(sessionDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          return "unlocked";
+        }
+        return "unknown";
+      }
+      for (const name of refreshedNames) {
+        if (
+          !COPILOT_LOCK_FILE_PATTERN.test(name) ||
+          name.toLowerCase() === ".workspace-fork.lock"
+        ) {
+          continue;
+        }
+        const match = INUSE_LOCK_OR_HOLD_PATTERN.exec(name);
+        if (!match) {
+          return "locked";
+        }
+        const pid = Number(match[1]);
+        if (!Number.isSafeInteger(pid) || pid <= 0) {
+          sawUnknown = true;
+          continue;
+        }
+        if (ownedPids.has(pid) || extraOwned?.has(pid)) {
+          continue;
+        }
+        const liveness = this.isPidAliveForDelete(pid);
+        if (liveness === "alive") {
+          return "locked";
+        }
+        if (liveness === "unknown") {
+          sawUnknown = true;
+        }
       }
     }
     return sawUnknown ? "unknown" : "unlocked";
@@ -3467,17 +3686,22 @@ export class CopilotDriver implements AgentDriver {
       }
 
       // (b) Re-read directory and abort with 409 if anything remains besides
-      //     `events.jsonl`, `workspace.yaml`, and confirmed-dead (ESRCH)
-      //     numeric `inuse.<pid>.(lock|hold)` files.
+      //     `events.jsonl`, `workspace.yaml`, an idle 0-byte `.workspace-fork.lock`,
+      //     and confirmed-dead (ESRCH) numeric `inuse.<pid>.(lock|hold)` files.
       await reverifyDirIdentity(
         sessionStateIdentity.canonicalDir,
         sessionDir,
         sessionDirIdentity,
         this.platform,
       );
+      const probedForkLockIdentities = new Map<
+        string,
+        { dev: bigint; ino: bigint }
+      >();
       const postLock = await this.inspectExternalLockForDelete(
         nativeId,
         sessionDir,
+        probedForkLockIdentities,
       );
       if (postLock !== "unlocked") {
         throw new AgentControlError(
@@ -3489,9 +3713,51 @@ export class CopilotDriver implements AgentDriver {
         );
       }
       const remaining = await fsPromises.readdir(sessionDir);
-      const deadLockFiles: string[] = [];
+      const removableLockFiles: string[] = [];
       for (const name of remaining) {
         if (name === "events.jsonl" || name === "workspace.yaml") {
+          continue;
+        }
+        if (name.toLowerCase() === ".workspace-fork.lock") {
+          // `postLock` already probed `.workspace-fork.lock` (including slow macOS `lsof`);
+          // require the exact `(dev, ino)` identity probed above so a newly created or
+          // replaced lock file cannot slip past without widening the post-`readdir` window.
+          const probedIdentity = probedForkLockIdentities.get(name);
+          if (!probedIdentity) {
+            throw new AgentControlError(
+              "session_busy",
+              "Session directory changed during deletion; aborting",
+              postOpts,
+            );
+          }
+          let forkStat: fs.BigIntStats;
+          try {
+            forkStat = await fsPromises.lstat(path.join(sessionDir, name), {
+              bigint: true,
+            });
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+              continue;
+            }
+            throw new AgentControlError(
+              "session_busy",
+              "Unable to verify Copilot external session locks before deletion",
+              postOpts,
+            );
+          }
+          if (
+            !forkStat.isFile() ||
+            forkStat.size !== 0n ||
+            forkStat.dev !== probedIdentity.dev ||
+            forkStat.ino !== probedIdentity.ino
+          ) {
+            throw new AgentControlError(
+              "session_busy",
+              "Session directory changed during deletion; aborting",
+              postOpts,
+            );
+          }
+          removableLockFiles.push(name);
           continue;
         }
         const match = INUSE_LOCK_OR_HOLD_PATTERN.exec(name);
@@ -3514,7 +3780,7 @@ export class CopilotDriver implements AgentDriver {
             postOpts,
           );
         }
-        deadLockFiles.push(name);
+        removableLockFiles.push(name);
       }
 
       // (c) Unlink `events.jsonl` as the commit point.
@@ -3541,13 +3807,23 @@ export class CopilotDriver implements AgentDriver {
         });
       }
 
-      // Post-commit cleanup: best-effort remove `workspace.yaml`, confirmed-dead
-      // lock/hold files, and non-recursive `rmdir` on the session directory.
-      for (const name of ["workspace.yaml", ...deadLockFiles]) {
+      // Post-commit cleanup: best-effort remove `workspace.yaml`, idle/dead
+      // lock files, and non-recursive `rmdir` on the session directory.
+      for (const name of ["workspace.yaml", ...removableLockFiles]) {
         const target = path.join(sessionDir, name);
         try {
-          const lst = await fsPromises.lstat(target);
-          if (lst.isFile() && !lst.isSymbolicLink()) {
+          const lst = await fsPromises.lstat(target, { bigint: true });
+          const isForkLock = name.toLowerCase() === ".workspace-fork.lock";
+          const probedIdentity = isForkLock
+            ? probedForkLockIdentities.get(name)
+            : undefined;
+          const identityMatches =
+            !isForkLock ||
+            (lst.size === 0n &&
+              probedIdentity !== undefined &&
+              lst.dev === probedIdentity.dev &&
+              lst.ino === probedIdentity.ino);
+          if (lst.isFile() && !lst.isSymbolicLink() && identityMatches) {
             await fsPromises.unlink(target);
           }
         } catch (cleanupErr) {
