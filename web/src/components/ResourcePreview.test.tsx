@@ -113,6 +113,8 @@ it("leaves incomplete, quoted and streaming visualization markers as text", () =
       [
         marker.slice(0, -1),
         `> ${marker}`,
+        `- Example\n\n  ${marker}`,
+        `    ${marker}`,
         `Example: ${marker}`,
         marker.replace("/demo.html", "https://example.com/demo.html"),
       ].join("\n\n"),
@@ -127,7 +129,7 @@ it("leaves incomplete, quoted and streaming visualization markers as text", () =
   page.rerender(view(`${marker}\n---`));
   expect(page.container.querySelector("h2")?.textContent).toBe(marker);
   expect(screen.queryByRole("button")).toBeNull();
-  page.rerender(view(`Summary\n***\n${marker}\n- - -\nMore`));
+  page.rerender(view(`Summary\n***\n   ${marker}\n- - -\nMore`));
   expect(
     screen.getByRole("button", { name: /Interactive preview demo.html/ }),
   ).toBeTruthy();
@@ -356,7 +358,12 @@ it("shows only a local server notice and cancels a pending file on owner change"
 it("sends the file once and accepts Escape from the focused sandbox", async () => {
   const onEscape = vi.fn();
   const { container, rerender, unmount } = render(
-    <VisualizationFrame content="chart" theme="dark" onEscape={onEscape} />,
+    <VisualizationFrame
+      content="chart"
+      theme="dark"
+      onEscape={onEscape}
+      onStatic={ignore}
+    />,
   );
   const frame = container.querySelector("iframe")!;
   // happy-dom disables iframe loading, so supply a stand-in for its WindowProxy.
@@ -378,7 +385,12 @@ it("sends the file once and accepts Escape from the focused sandbox", async () =
   expect(send).not.toHaveBeenCalled();
   ready(child);
   rerender(
-    <VisualizationFrame content="chart" theme="light" onEscape={onEscape} />,
+    <VisualizationFrame
+      content="chart"
+      theme="light"
+      onEscape={onEscape}
+      onStatic={ignore}
+    />,
   );
   ready(child);
   expect(send).toHaveBeenCalledExactlyOnceWith({
@@ -407,7 +419,12 @@ it("sends the file once and accepts Escape from the focused sandbox", async () =
 it("offers Raw if the visualization fails to start", () => {
   vi.useFakeTimers();
   render(
-    <VisualizationFrame content="chart" theme="light" onEscape={ignore} />,
+    <VisualizationFrame
+      content="chart"
+      theme="light"
+      onEscape={ignore}
+      onStatic={ignore}
+    />,
   );
   act(() => {
     vi.advanceTimersByTime(10000);

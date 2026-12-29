@@ -4,6 +4,7 @@ import * as assert from "assert";
 import * as fs from "fs/promises";
 import { EventEmitter, once } from "node:events";
 import { mock } from "node:test";
+import { runInNewContext } from "node:vm";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
@@ -871,6 +872,69 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
     assert.deepStrictEqual(Buffer.from(png[1], "base64"), expected);
   });
 
+  test("the visualization frame waits for enforced isolation and for later Escape handlers", async () => {
+    const { app } = createServer(webDir);
+    const html = await (await app.request("/podium/visualization")).text();
+    const script = html.match(/<script>([\s\S]+)<\/script>/)![1];
+    const messages: string[] = [];
+    const postMessage = (message: string) => messages.push(message);
+    const port = {
+      postMessage,
+      onmessage: null as
+        null | ((event: { data: { content: string } }) => void),
+    };
+    let keydown!: (event: Partial<KeyboardEvent>) => void;
+    const frame = {
+      window: {
+        origin: "null",
+        addEventListener: (_: string, fn: typeof keydown) => {
+          keydown = fn;
+        },
+      },
+      parent: { postMessage },
+      location: { origin: "http://localhost" },
+      document: {
+        open() {},
+        write() {},
+        close() {},
+        querySelector: () => null,
+      },
+      MessageChannel: class {
+        port1 = port;
+      },
+      RTCPeerConnection: class {
+        close() {}
+      },
+      setTimeout,
+    };
+    runInNewContext(script, frame);
+    assert.deepStrictEqual(messages, ["podium-visualization-static"]);
+
+    const body = { connection: "webrtc", disposition: "report", allowlist: [] };
+    const ReportingObserver = class {
+      observe() {}
+      disconnect() {}
+      takeRecords() {
+        return [{ body }];
+      }
+    };
+    runInNewContext(script, { ...frame, ReportingObserver });
+    assert.strictEqual(messages.at(-1), "podium-visualization-static");
+    body.disposition = "enforce";
+    runInNewContext(script, { ...frame, ReportingObserver });
+    assert.strictEqual(messages.at(-1), "podium-visualization-ready");
+    port.onmessage!({ data: { content: "<button>Chart</button>" } });
+    const event = { isTrusted: true, key: "Escape", defaultPrevented: false };
+    keydown(event);
+    event.defaultPrevented = true;
+    keydown({ ...event, defaultPrevented: false });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.strictEqual(
+      messages.filter((message) => message === "escape").length,
+      1,
+    );
+  });
+
   test("static routes redirect / to /podium, serve SPA fallback and assets", async () => {
     const { app } = createServer(webDir);
 
@@ -895,6 +959,8 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
 
     const frame = await app.request("/podium/visualization");
     assert.strictEqual(frame.status, 200);
+    assert.strictEqual(frame.headers.get("connection-allowlist"), "()");
+    assert.strictEqual(spa.headers.get("connection-allowlist"), null);
     const frameCsp = frame.headers.get("content-security-policy") ?? "";
     assert.match(frameCsp, /sandbox allow-scripts;/);
     assert.match(frameCsp, /default-src 'none'/);

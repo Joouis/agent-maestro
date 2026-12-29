@@ -435,7 +435,9 @@ export function ResourcePreview({
     entry.scroll === undefined && link.kind === "file" && !!link.line,
   );
   const [zoom, setZoom] = useState(false);
+  const [staticOnly, setStaticOnly] = useState(false);
   const reload = () => {
+    setStaticOnly(false);
     setFile(undefined);
     setError("");
   };
@@ -536,9 +538,13 @@ export function ResourcePreview({
     return () => document.removeEventListener("keydown", dismiss);
   }, [entry.id]);
   const html = useMemo(
-    () => (file?.kind === "html" ? staticPreview(file.content) : undefined),
-    [file],
+    () =>
+      file?.kind === "html" || (staticOnly && file?.kind === "visualization")
+        ? staticPreview(file.content)
+        : undefined,
+    [file, staticOnly],
   );
+  const sourceOnly = staticOnly && html?.needsScripts;
   useLayoutEffect(() => {
     const el = view.current;
     if (!el || !file || link.kind !== "file") return;
@@ -599,24 +605,29 @@ export function ResourcePreview({
           </h2>
           <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
             {host} ·{" "}
-            {interactive
-              ? "Interactive preview"
-              : path
-                ? "Current file"
-                : "Local server"}
+            {staticOnly
+              ? sourceOnly
+                ? "HTML source"
+                : "Static preview"
+              : interactive
+                ? "Interactive preview"
+                : path
+                  ? "Current file"
+                  : "Local server"}
           </div>
         </div>
-        {(file?.kind === "markdown" ||
-          file?.kind === "visualization" ||
-          html) && (
-          <button
-            type="button"
-            className={control + " px-2 text-indigo-600 dark:text-indigo-300"}
-            onClick={() => setRaw((v) => !v)}
-          >
-            {raw ? "Preview" : "Raw"}
-          </button>
-        )}
+        {!sourceOnly &&
+          (file?.kind === "markdown" ||
+            file?.kind === "visualization" ||
+            html) && (
+            <button
+              type="button"
+              className={control + " px-2 text-indigo-600 dark:text-indigo-300"}
+              onClick={() => setRaw((v) => !v)}
+            >
+              {raw ? "Preview" : "Raw"}
+            </button>
+          )}
         {file?.kind === "image" && (
           <button
             type="button"
@@ -653,9 +664,11 @@ export function ResourcePreview({
           </button>
         )}
       </header>
-      {!raw && html?.scripts && !html.needsScripts && (
+      {!raw && (staticOnly || (html?.scripts && !html.needsScripts)) && (
         <div className="border-b border-slate-200 px-4 py-2 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-          Scripts are off. Some content may only appear in Raw.
+          {staticOnly
+            ? "Scripts are off because this browser could not confirm network isolation."
+            : "Scripts are off. Some content may only appear in Raw."}
         </div>
       )}
       <div
@@ -717,17 +730,18 @@ export function ResourcePreview({
               src={`data:${file.mime};base64,${file.content}`}
             />
           </button>
-        ) : raw || file.kind === "text" ? (
+        ) : raw || sourceOnly || file.kind === "text" ? (
           <PreviewSource
             text={file.content}
             line={link.kind === "file" ? link.line : undefined}
             endLine={link.kind === "file" ? link.endLine : undefined}
           />
-        ) : file.kind === "visualization" && interactive ? (
+        ) : file.kind === "visualization" && interactive && !staticOnly ? (
           <VisualizationFrame
             content={file.content}
             theme={theme}
             onEscape={dismissOnEscape}
+            onStatic={() => setStaticOnly(true)}
           />
         ) : html?.needsScripts ? (
           <div className="mx-auto max-w-sm px-6 py-16 text-center">

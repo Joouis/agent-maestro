@@ -6,13 +6,16 @@ export function VisualizationFrame({
   content,
   theme,
   onEscape,
+  onStatic,
 }: {
   content: string;
   theme: ResolvedTheme;
   onEscape: () => void;
+  onStatic: () => void;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const escape = useEffectEvent(onEscape);
+  const showStatic = useEffectEvent(onStatic);
   // A theme change must not restart scripts or repeat the one-shot transfer.
   const [initialTheme] = useState(theme);
   const [failed, setFailed] = useState(false);
@@ -24,10 +27,15 @@ export function VisualizationFrame({
       if (
         !frame.current?.contentWindow ||
         event.source !== frame.current.contentWindow ||
-        event.origin !== "null" ||
-        event.data !== "podium-visualization-ready" ||
-        !event.ports[0]
+        event.origin !== "null"
       )
+        return;
+      if (event.data === "podium-visualization-static") {
+        stopWaiting();
+        showStatic();
+        return;
+      }
+      if (event.data !== "podium-visualization-ready" || !event.ports[0])
         return;
       stopWaiting();
       port = event.ports[0];

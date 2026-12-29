@@ -1275,6 +1275,60 @@ it("opens a Codex visualization only on demand and retires it for Raw and close"
   expect(screen.queryByLabelText("Resource preview")).toBeNull();
 });
 
+it.each(["<p>Chart</p>", ""])(
+  "keeps the visualization readable without running scripts when isolation is unavailable (%s)",
+  async (markup) => {
+    const { emit } = await renderLiveConversation({ mode: "idle", peer: true });
+    const path = "/chart.html";
+    const content = markup + "<script>render()</script>";
+    vi.spyOn(api, "fetchPreview").mockResolvedValue({
+      kind: "visualization",
+      path,
+      content,
+    });
+    act(() => {
+      emit({
+        type: "assistant_text",
+        phase: "final",
+        id: "answer",
+        text: '\uE200visualize\uE202{"path":"/chart.html"}\uE201',
+      });
+    });
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /Interactive preview chart.html/,
+      }),
+    );
+    const frame = (await screen.findByTitle(
+      "Interactive visualization",
+    )) as HTMLIFrameElement;
+    const child = {} as Window;
+    vi.spyOn(frame, "contentWindow", "get").mockReturnValue(child);
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: child,
+          origin: "null",
+          data: "podium-visualization-static",
+        }),
+      );
+    });
+    expect(frame.isConnected).toBe(false);
+    expect(
+      screen.getByText(/could not confirm network isolation/),
+    ).toBeTruthy();
+    if (markup) {
+      const preview = screen.getByTitle("Static HTML preview");
+      expect(preview.getAttribute("sandbox")).toBe("");
+      expect(preview.getAttribute("srcdoc")).not.toContain("<script>");
+      fireEvent.click(screen.getByText("Raw"));
+    }
+    expect(
+      document.querySelector("[data-preview-body] pre")?.textContent,
+    ).toContain(content);
+  },
+);
+
 it.each(["sign-out", "node_mismatch", "auth_error"])(
   "retires an open document immediately on %s",
   async (reason) => {

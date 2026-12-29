@@ -32,12 +32,7 @@ export function visualizationFromParagraph(
   source: string,
   position: ReturnType<Parser>["position"],
 ): VisualizationReference | undefined {
-  // A marker starts at the left margin, outside quotes and list items.
-  if (
-    !position ||
-    position.start.column !== 1 ||
-    position.start.line !== position.end.line
-  ) {
+  if (!position || position.start.line !== position.end.line) {
     return;
   }
   const { start, end } = position;

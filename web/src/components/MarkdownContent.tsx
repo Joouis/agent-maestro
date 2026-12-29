@@ -32,6 +32,7 @@ const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
 interface HastNode {
   type?: string;
   tagName?: string;
+  data?: Record<string, unknown>;
   value?: string;
   properties?: Record<string, unknown>;
   children?: HastNode[];
@@ -174,6 +175,17 @@ function ResourceLink({
   return <>{children}</>;
 }
 
+// A paragraph renderer has no parent pointer. Mark direct children while the
+// tree is available so indentation is independent of list and quote nesting.
+function markRootParagraphs() {
+  return (root: HastNode) => {
+    for (const child of root.children ?? []) {
+      if (child.tagName === "p")
+        child.data = { ...child.data, rootParagraph: true };
+    }
+  };
+}
+
 function Paragraph({
   node,
   children,
@@ -183,7 +195,9 @@ function Paragraph({
   const open = useContext(PreviewLinks);
   const ref =
     visualization &&
-    visualizationFromParagraph(visualization.source, node?.position);
+    node?.data &&
+    "rootParagraph" in node.data &&
+    visualizationFromParagraph(visualization.source, node.position);
   if (!open || !visualization || !ref) return <p {...props}>{children}</p>;
   return (
     <button
@@ -261,6 +275,7 @@ const NON_INTERACTIVE_MARKDOWN_COMPONENTS: Components = {
 };
 
 const REMARK_PLUGINS = [remarkGfm];
+const VISUALIZATION_PLUGINS = [markRootParagraphs];
 
 export interface MarkdownContentProps {
   text: string;
@@ -294,6 +309,9 @@ export const MarkdownContent = memo(function MarkdownContent({
       <Markdown
         urlTransform={urlTransform}
         remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={
+          ctxValue.visualization ? VISUALIZATION_PLUGINS : undefined
+        }
         components={
           nonInteractive
             ? NON_INTERACTIVE_MARKDOWN_COMPONENTS

@@ -211,6 +211,8 @@ suite("Workspace file previews", () => {
       { ...answer, text: `~~~\n\n${answer.text}\n\n~~~` },
       { ...answer, text: `Example\n${answer.text}` },
       { ...answer, text: `> ${answer.text}` },
+      { ...answer, text: `- Example\n\n  ${answer.text}` },
+      { ...answer, text: `    ${answer.text}` },
       { ...answer, text: `Name | Link\n--- | ---\n${answer.text}` },
       { ...answer, text: `${answer.text}\n---` },
       { ...answer, text: `Intro\n2. ~~~\n   ~~~\n${answer.text}\n~~~` },
@@ -230,7 +232,7 @@ suite("Workspace file previews", () => {
     assert.strictEqual(shared.kind, "visualization");
     await read({
       ...answer,
-      text: `Summary\n***\n${answer.text}\n- - -\nMore`,
+      text: `Summary\n***\n   ${answer.text}\n- - -\nMore`,
     });
     await read({
       ...answer,
