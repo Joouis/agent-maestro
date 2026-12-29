@@ -56,6 +56,7 @@ const sourceLabels = new Map([
   ["cli", "CLI"],
   ["desktop", "Desktop"],
   ["vscode", "VS Code"],
+  ["podium", "Podium"],
   ["exec", "Exec"],
   ["sdk", "SDK"],
   ["sdk-cli", "SDK"],

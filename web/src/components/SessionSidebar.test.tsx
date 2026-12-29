@@ -333,20 +333,24 @@ describe("SessionSidebar", () => {
   it.each(["codex", "claude", "copilot", "antigravity"] as const)(
     "applies the same source filter to %s, without guessing from titles",
     (agentId) => {
-      const sessions = ["cli", "exec", "sdk", "sdk-cli"].map((source) =>
-        makeSession({
-          agentId,
-          source,
-          id: agentId + ":" + source,
-          title: "Review council",
-        }),
+      const sessions = ["cli", "podium", "exec", "sdk", "sdk-cli"].map(
+        (source) =>
+          makeSession({
+            agentId,
+            source,
+            id: agentId + ":" + source,
+            title: "Review council",
+          }),
       );
       const { container } = renderSidebar({ sessions });
       const ids = () =>
         Array.from(container.querySelectorAll("[data-session-row]"), (row) =>
           row.getAttribute("data-session-row"),
         );
-      expect(ids()).toEqual([agentId + ":cli"]);
+      expect(ids()).toEqual([agentId + ":cli", agentId + ":podium"]);
+      if (agentId === "claude") {
+        expect(screen.getByText("Claude Podium")).toBeTruthy();
+      }
       fireEvent.click(
         screen.getByRole("checkbox", { name: "Show SDK & Exec" }),
       );

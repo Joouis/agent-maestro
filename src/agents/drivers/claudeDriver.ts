@@ -1072,6 +1072,7 @@ export class ClaudeTranscriptNormalizer {
   private config: SessionConfig = {};
   private cwd = "";
   private source = "cli";
+  private gotSource = false;
   private createdAt: string;
   private updatedAt: string;
   private lastTurnSignal?: "running" | "idle";
@@ -1113,8 +1114,12 @@ export class ClaudeTranscriptNormalizer {
     if (cwd && !this.cwd) {
       this.cwd = cwd;
     }
-    if (rec.entrypoint !== undefined && this.source === "cli") {
-      this.source = normalizeSource(rec.entrypoint);
+    if (!this.gotSource) {
+      const entrypoint = asString(rec.entrypoint)?.trim();
+      if (entrypoint) {
+        this.source = normalizeSource(entrypoint);
+        this.gotSource = true;
+      }
     }
 
     const ts = asString(rec.timestamp) ?? this.updatedAt;
@@ -1571,9 +1576,12 @@ async function scanClaudeSessionMetadata(
         if (cwd && !meta.cwd) {
           meta.cwd = cwd;
         }
-        if (!gotSource && rec.entrypoint !== undefined) {
-          meta.source = normalizeSource(rec.entrypoint);
-          gotSource = true;
+        if (!gotSource) {
+          const entrypoint = asString(rec.entrypoint)?.trim();
+          if (entrypoint) {
+            meta.source = normalizeSource(entrypoint);
+            gotSource = true;
+          }
         }
         const ts = asString(rec.timestamp);
         if (!gotCreatedAt && ts) {
@@ -4067,7 +4075,7 @@ export class ClaudeDriver implements AgentDriver {
         nativeId,
         title: truncateTitle(text) || "Untitled Claude Session",
         cwd,
-        source: "cli",
+        source: "podium",
         controlMode: "managed",
         status: "running",
         capabilities: {

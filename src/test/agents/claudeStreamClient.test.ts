@@ -141,6 +141,43 @@ suite("ClaudeStreamClient & cliSpawn Test Suite", () => {
     assert.strictEqual(linuxSpec.env.KEEP_ME, "ok");
     assert.strictEqual(linuxSpec.usesWindowsCmdWrapper, undefined);
 
+    // Persisted create stamps CLAUDE_CODE_ENTRYPOINT="podium" even when host had a different value,
+    // while read-only noSessionPersistence probes leave it unset.
+    const createSpec = buildClaudeSpawnSpec("claude", "sess-new", {
+      cwd: "/workspace/demo",
+      mode: "create",
+      platform: "linux",
+      baseEnv: {
+        PATH: "/usr/bin",
+        CLAUDE_CODE_ENTRYPOINT: "cli",
+      },
+    });
+    assert.strictEqual(createSpec.env.CLAUDE_CODE_ENTRYPOINT, "podium");
+    assert.strictEqual(probeSpec.env.CLAUDE_CODE_ENTRYPOINT, undefined);
+    const createProbeSpec = buildClaudeSpawnSpec("claude", "sess-probe", {
+      cwd: "/workspace/demo",
+      mode: "create",
+      noSessionPersistence: true,
+      platform: "linux",
+      baseEnv: {
+        PATH: "/usr/bin",
+        CLAUDE_CODE_ENTRYPOINT: "cli",
+      },
+    });
+    assert.strictEqual(createProbeSpec.env.CLAUDE_CODE_ENTRYPOINT, undefined);
+
+    const winCreateSpec = buildClaudeSpawnSpec("claude.cmd", "sess-win-new", {
+      cwd: "C:\\workspace\\demo",
+      mode: "create",
+      platform: "win32",
+      baseEnv: {
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        Claude_Code_Entrypoint: "cli",
+      },
+    });
+    assert.strictEqual(winCreateSpec.env.Claude_Code_Entrypoint, undefined);
+    assert.strictEqual(winCreateSpec.env.CLAUDE_CODE_ENTRYPOINT, "podium");
+
     const winSpec = buildClaudeSpawnSpec(
       "C:\\Users\\dev\\AppData\\Roaming\\npm\\claude.cmd",
       "sess-win",

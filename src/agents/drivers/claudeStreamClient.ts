@@ -198,6 +198,11 @@ export function buildClaudeSpawnSpec(
       : CLAUDE_STRIPPED_ENV_VARS;
   const setEnv: Record<string, string> = {
     [CLAUDE_MANAGED_SESSION_ENV_VAR]: "1",
+    // Without an explicit entrypoint, Claude CLI stamps new `-p --input-format stream-json`
+    // transcripts as `sdk-cli`, which Podium's sidebar hides by default.
+    ...(options.mode === "create" && !options.noSessionPersistence
+      ? { CLAUDE_CODE_ENTRYPOINT: "podium" }
+      : {}),
     ...(typeof options.claudeHome === "string" && options.claudeHome.length > 0
       ? { CLAUDE_CONFIG_DIR: options.claudeHome }
       : {}),
