@@ -88,7 +88,7 @@ A native operation can succeed before naming, permission reconciliation or metad
 - Active turns, pending interactions, externally attached or locked sessions, unknown lock probes, queued replies, and concurrent mutations fail closed with `409`.
 - **Codex** runs `thread/queue/list` and `thread/delete` over a short-lived private app-server (`experimentalApi: true`) and cleans `.podium-forks/<id>.json`.
 - **Claude Code** validates a single exact-case transcript, writes SHA-256 tombstones under `state/deleted-transcripts/`, removes companion files/directories while preserving `file-history/`, and unlinks `<id>.jsonl` last.
-- **GitHub Copilot CLI** rechecks external locks and `.workspace-fork.lock`, removes companion entries, unlinks `events.jsonl` as the commit point, cleans dead lock files, and best-effort prunes `session-store.db`.
+- **GitHub Copilot CLI** rechecks external locks (rejecting non-empty, non-regular, or active `.workspace-fork.lock` files — checked via `/proc/locks` on Linux and `/usr/sbin/lsof` on macOS, where any non-owned open descriptor blocks deletion; on Windows, held advisory locks on that permanent file are not probed directly and deletion relies on `inuse.<pid>.(lock|hold)` plus 0-byte regular-file verification), removes companion entries, unlinks `events.jsonl` as the commit point, cleans idle/dead lock files, and best-effort prunes `session-store.db`.
 - **Antigravity CLI** runs `agy conversations clean --yes <id>` on the default Antigravity home directory and reconciles `conversations/` and `brain/` artifacts.
 - Confirmed deletion emits `session_removed` with `deleted: true` and cleans up primary pins best-effort. Uncertain timeouts return `504 endpoint_outcome_unknown` without retrying automatically.
 

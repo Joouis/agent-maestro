@@ -1,5 +1,22 @@
 # Changelog
 
+## v3.2.0 - 2026.12.29
+
+### Podium
+
+- Queue follow-up messages across all four agents (including updated paired machines), with plain-text editing, reordering and clearing above the composer, while keeping mid-turn Codex steering. Claude Code, Copilot and Antigravity CLI queues persist across restarts and pause on errors, stops or external locks for manual resume or retry; Codex queues require a CLI with native queue support.
+- Permanently delete sessions across all four agents from **Session actions** (`…`). Deleted sessions can’t be resumed from the agent’s CLI. Antigravity CLI requires its default home directory; Codex requires native thread deletion and queue support, removes idle subagent sessions, and may delete the synced ChatGPT copy if cloud sync deletion is enabled.
+- Open interactive Codex visualizations from final replies in an isolated preview without expanding workspace access, falling back to a static preview or HTML source if network isolation can’t be confirmed.
+- Step through multi-question prompts one at a time, answer Codex async questions left open after a turn finishes, and view past blocking Codex questions with their answers.
+- Make tool calls and activity more compact, show tool-detail and desktop session-list scrollbars only while scrolling, and prevent accidental double-tap or input-focus zoom on touch devices (pinch-to-zoom still works in the browser, not the installed app).
+- Group unmatched Antigravity CLI tool results with calls from the same batch after an interruption.
+- Keep new Claude Code chats started from Podium and resumed CLI sessions visible by default instead of hiding them under **Show SDK & Exec** (existing Podium-created Claude chats stay under **Show SDK & Exec**).
+
+### Client setup and proxy
+
+- Save your **LLM API Key** to personal client settings or environment variables during setup after confirming plain-text storage (never project settings). Re-run the client’s Configure command after changing or clearing it.
+- Log a warning without conversation content when Copilot rejects an OpenAI Responses tool result for a missing tool call.
+
 ## v3.1.0 - 2026.12.24
 
 ### Podium

@@ -971,4 +971,93 @@ suite("ClaudeDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("preserves first non-empty entrypoint source across blank preludes and subsequent sdk-cli lines in both normalizer and metadata scan", async () => {
+    for (const [firstEntrypoint, expectedSource] of [
+      ["cli", "cli"],
+      ["podium", "podium"],
+    ] as const) {
+      const sid = `33333333-3333-4333-8333-${firstEntrypoint === "cli" ? "000000000001" : "000000000002"}`;
+      const records = [
+        {
+          type: "file-history-snapshot",
+          sessionId: sid,
+          entrypoint: "   ",
+          timestamp: "2026-12-10T02:59:59.000Z",
+        },
+        {
+          type: "user",
+          sessionId: sid,
+          cwd: "/workspace/source-test",
+          entrypoint: firstEntrypoint,
+          uuid: "u1",
+          timestamp: "2026-12-10T03:00:00.000Z",
+          message: { role: "user", content: "Initial turn" },
+        },
+        {
+          type: "assistant",
+          sessionId: sid,
+          cwd: "/workspace/source-test",
+          entrypoint: firstEntrypoint,
+          uuid: "a1",
+          timestamp: "2026-12-10T03:00:02.000Z",
+          message: {
+            id: "msg_1",
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "First reply" }],
+          },
+        },
+        {
+          type: "user",
+          sessionId: sid,
+          cwd: "/workspace/source-test",
+          entrypoint: "sdk-cli",
+          uuid: "u2",
+          timestamp: "2026-12-10T03:01:00.000Z",
+          message: { role: "user", content: "Resumed from Podium" },
+        },
+      ];
+
+      // 1. Live tail normalizer must lock onto the first entrypoint (including "cli").
+      const normalizer = new ClaudeTranscriptNormalizer(
+        sid,
+        "2026-12-10T03:00:00.000Z",
+      );
+      for (const rec of records) {
+        normalizer.feedLine(JSON.stringify(rec));
+      }
+      const nowMs = Date.parse("2026-12-10T03:02:00.000Z");
+      assert.strictEqual(
+        normalizer.buildSession(nowMs, nowMs).source,
+        expectedSource,
+      );
+
+      // 2. Metadata head scan and active tail must agree.
+      await writeClaudeSessionFile(
+        tmpDir,
+        "-workspace-source-test",
+        sid,
+        records,
+      );
+      const driver = new ClaudeDriver({
+        getClaudeHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+      });
+      try {
+        const listed = await driver.listSessions(20);
+        const found = listed.find((s) => s.nativeId === sid);
+        assert.ok(found, `expected ${sid} to be listed`);
+        assert.strictEqual(found.source, expectedSource);
+
+        await driver.getEvents(sid, 0);
+        const tailed = await driver.getSession(sid);
+        assert.ok(tailed, `expected ${sid} to tail`);
+        assert.strictEqual(tailed.source, expectedSource);
+      } finally {
+        driver.dispose();
+      }
+    }
+  });
 });

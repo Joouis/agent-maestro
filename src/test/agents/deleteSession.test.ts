@@ -1,5 +1,5 @@
 import * as assert from "assert";
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
 import { createHash } from "crypto";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
@@ -21,7 +21,10 @@ import {
 } from "../../agents/drivers/codexAppServerClient";
 import { CodexDriver } from "../../agents/drivers/codexDriver";
 import { probeCodexWriterForDelete } from "../../agents/drivers/codexExternalReply";
-import { CopilotDriver } from "../../agents/drivers/copilotDriver";
+import {
+  CopilotDriver,
+  hasLinuxProcLockForInode,
+} from "../../agents/drivers/copilotDriver";
 import { AgentControlError } from "../../agents/types";
 
 const execFileAsync = promisify(execFile);
@@ -2027,6 +2030,10 @@ suite("Session Delete Drivers", () => {
         path.join(sessionDir, "inuse.888888.lock"),
         "",
       );
+      await fsPromises.writeFile(
+        path.join(sessionDir, ".workspace-fork.lock"),
+        "",
+      );
 
       // Seed session-store.db if node:sqlite is available in this runtime.
       const getBuiltin = (
@@ -2103,9 +2110,34 @@ suite("Session Delete Drivers", () => {
       const forkLockDir = await seedCopilotSession(copilotHome, forkLockId);
       await fsPromises.writeFile(
         path.join(forkLockDir, ".workspace-fork.lock"),
-        "",
+        "unexpected-payload",
       );
       await fsPromises.writeFile(path.join(forkLockDir, "extra.txt"), "keep");
+
+      const symlinkForkLockId = "copilot-symlink-fork-lock-1";
+      const symlinkForkLockDir = await seedCopilotSession(
+        copilotHome,
+        symlinkForkLockId,
+      );
+      await fsPromises.writeFile(
+        path.join(symlinkForkLockDir, "extra.txt"),
+        "keep",
+      );
+      const symlinkTarget = path.join(tmpDir, "external-fork-lock-target");
+      await fsPromises.writeFile(symlinkTarget, "");
+      let symlinkCreated = false;
+      try {
+        await fsPromises.symlink(
+          symlinkTarget,
+          path.join(symlinkForkLockDir, ".workspace-fork.lock"),
+        );
+        symlinkCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EPERM" && code !== "EACCES") {
+          throw err;
+        }
+      }
 
       const caseId = "CopilotCase-1";
       await seedCopilotSession(copilotHome, caseId);
@@ -2141,10 +2173,390 @@ suite("Session Delete Drivers", () => {
           true,
         );
 
+        if (symlinkCreated) {
+          await assert.rejects(() => driver.deleteSession(symlinkForkLockId), {
+            code: "session_busy",
+          });
+          assert.strictEqual(
+            await exists(path.join(symlinkForkLockDir, "extra.txt")),
+            true,
+          );
+        }
+
         await assert.rejects(() => driver.deleteSession(caseId.toLowerCase()), {
           code: "session_not_found",
         });
       } finally {
+        driver.dispose();
+      }
+    });
+
+    test("hasLinuxProcLockForInode parses standard, blocked-waiter, and btrfs rows without suffix collisions", () => {
+      const sample = [
+        "1: FLOCK  ADVISORY  WRITE 1234 00:47:9123 0 EOF",
+        "2: POSIX  ADVISORY  WRITE 2345 08:30:4567 0 1024",
+        "3: -> FLOCK  ADVISORY  WRITE 3456 00:2a:7890 0 EOF",
+        "4: malformed line without devino",
+        "5: FLOCK  ADVISORY  WRITE 4567 zz:01:6543 0 EOF",
+      ].join("\n");
+      assert.strictEqual(hasLinuxProcLockForInode(sample, 123n), false);
+      assert.strictEqual(hasLinuxProcLockForInode(sample, 9123n), true);
+      assert.strictEqual(hasLinuxProcLockForInode(sample, 4567n), true);
+      assert.strictEqual(hasLinuxProcLockForInode(sample, 7890n), true);
+      assert.strictEqual(hasLinuxProcLockForInode(sample, 6543n), false);
+      assert.strictEqual(hasLinuxProcLockForInode(sample, 0n), false);
+    });
+
+    test("probes .workspace-fork.lock via lsof on macOS and allows 0-byte idle marker on Windows", async () => {
+      const copilotHome = path.join(tmpDir, "copilot-platform-fork-lock");
+
+      // macOS: held (lsof prints PID) -> 409; probe error / exit-0 stderr / timeout -> 409;
+      // live inuse.<pid>.hold created during lsof -> 409; idle (lsof exit 1 empty) -> deletes.
+      const macBusyId = "copilot-mac-busy";
+      const macBusyDir = await seedCopilotSession(copilotHome, macBusyId);
+      await fsPromises.writeFile(
+        path.join(macBusyDir, ".workspace-fork.lock"),
+        "",
+      );
+      await fsPromises.writeFile(path.join(macBusyDir, "extra.txt"), "keep");
+
+      const macErrId = "copilot-mac-err";
+      const macErrDir = await seedCopilotSession(copilotHome, macErrId);
+      await fsPromises.writeFile(
+        path.join(macErrDir, ".workspace-fork.lock"),
+        "",
+      );
+      await fsPromises.writeFile(path.join(macErrDir, "extra.txt"), "keep");
+
+      const macRaceId = "copilot-mac-race";
+      const macRaceDir = await seedCopilotSession(copilotHome, macRaceId);
+      await fsPromises.writeFile(
+        path.join(macRaceDir, ".workspace-fork.lock"),
+        "",
+      );
+      await fsPromises.writeFile(path.join(macRaceDir, "extra.txt"), "keep");
+
+      const macSwapId = "copilot-mac-swap";
+      const macSwapDir = await seedCopilotSession(copilotHome, macSwapId);
+      await fsPromises.writeFile(
+        path.join(macSwapDir, ".workspace-fork.lock"),
+        "",
+      );
+
+      const macIdleId = "copilot-mac-idle";
+      const macIdleDir = await seedCopilotSession(copilotHome, macIdleId);
+      await fsPromises.writeFile(
+        path.join(macIdleDir, ".workspace-fork.lock"),
+        "",
+      );
+
+      let lsofMode:
+        | "locked"
+        | "mixed_owned_and_external"
+        | "orphan_fd"
+        | "error"
+        | "exit0_stderr"
+        | "timeout"
+        | "malformed_stdout"
+        | "race_inuse"
+        | "swap_fork_lock"
+        | "unlocked" = "locked";
+      let raceProbeCount = 0;
+      let swapProbeCount = 0;
+      const seenCalls: Array<{ command: string; args: string[] }> = [];
+      const macDriver = new CopilotDriver({
+        getCopilotHome: () => copilotHome,
+        platform: "darwin",
+        checkCliAvailable: async () => true,
+        isPidAlive: (pid) => pid === 777777,
+        execLockProbe: async (command, args) => {
+          seenCalls.push({ command, args });
+          if (lsofMode === "locked") {
+            return { stdout: "p4242\nf3\n", stderr: "" };
+          }
+          if (lsofMode === "mixed_owned_and_external") {
+            return { stdout: "p4242\nf3\np7777\nf5\n", stderr: "" };
+          }
+          if (lsofMode === "orphan_fd") {
+            return { stdout: "f3\n", stderr: "" };
+          }
+          if (lsofMode === "exit0_stderr") {
+            return { stdout: "", stderr: "lsof: WARNING: cannot stat" };
+          }
+          if (lsofMode === "malformed_stdout") {
+            return { stdout: "unexpected-token\n", stderr: "" };
+          }
+          if (lsofMode === "timeout") {
+            throw Object.assign(new Error("lsof timed out"), {
+              code: 1,
+              killed: true,
+              signal: "SIGTERM",
+              stdout: "",
+              stderr: "",
+            });
+          }
+          if (lsofMode === "error") {
+            throw Object.assign(new Error("lsof failed"), {
+              code: 1,
+              stdout: "",
+              stderr: "lsof: permission denied",
+            });
+          }
+          if (lsofMode === "race_inuse") {
+            raceProbeCount += 1;
+            // Create the live marker during the 2nd lsof (`lockAfter`, right before companion removal)
+            // so the test specifically exercises the post-lsof readdir refresh.
+            if (raceProbeCount === 2) {
+              await fsPromises.writeFile(
+                path.join(macRaceDir, "inuse.777777.hold"),
+                "",
+              );
+            }
+          }
+          if (lsofMode === "swap_fork_lock") {
+            swapProbeCount += 1;
+            // Replace `.workspace-fork.lock` with a distinct inode during the 3rd lsof (`postLock` in Phase b)
+            // so Phase (b)'s `(dev, ino)` identity check rejects deletion leaving `events.jsonl` intact.
+            if (swapProbeCount === 3) {
+              const lockFile = path.join(macSwapDir, ".workspace-fork.lock");
+              const replacement = path.join(
+                copilotHome,
+                "replacement-fork-lock",
+              );
+              await fsPromises.writeFile(replacement, "");
+              await fsPromises.rename(replacement, lockFile);
+            }
+          }
+          throw Object.assign(new Error("no open files"), {
+            code: 1,
+            stdout: "",
+            stderr: "",
+          });
+        },
+      });
+
+      const winIdleId = "copilot-win-idle";
+      const winIdleDir = await seedCopilotSession(copilotHome, winIdleId);
+      const winIdleLock = path.join(winIdleDir, ".workspace-fork.lock");
+      await fsPromises.writeFile(winIdleLock, "");
+      const winNonEmptyId = "copilot-win-nonempty";
+      const winNonEmptyDir = await seedCopilotSession(
+        copilotHome,
+        winNonEmptyId,
+      );
+      const winNonEmptyLock = path.join(winNonEmptyDir, ".workspace-fork.lock");
+      await fsPromises.writeFile(winNonEmptyLock, "payload");
+
+      const winDriver = new CopilotDriver({
+        getCopilotHome: () => copilotHome,
+        platform: "win32",
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+      });
+
+      try {
+        lsofMode = "locked";
+        await assert.rejects(() => macDriver.deleteSession(macBusyId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(
+          await exists(path.join(macBusyDir, "extra.txt")),
+          true,
+        );
+        assert.strictEqual(seenCalls[0]?.command, "/usr/sbin/lsof");
+        assert.deepStrictEqual(seenCalls[0]?.args.slice(0, 3), [
+          "-nP",
+          "-Fp",
+          "--",
+        ]);
+
+        // Verify owned-PID exemption with `f<fd>` lines, mixed owned+external rejection, and orphan `f<fd>` fail-closed.
+        const probeMac = macDriver as unknown as {
+          probeWorkspaceForkLock(
+            lockPath: string,
+            ownedPids?: ReadonlySet<number>,
+          ): Promise<{ state: "locked" | "unlocked" | "unknown" }>;
+        };
+        assert.strictEqual(
+          (
+            await probeMac.probeWorkspaceForkLock(
+              path.join(macBusyDir, ".workspace-fork.lock"),
+              new Set([4242]),
+            )
+          ).state,
+          "unlocked",
+        );
+        lsofMode = "mixed_owned_and_external";
+        assert.strictEqual(
+          (
+            await probeMac.probeWorkspaceForkLock(
+              path.join(macBusyDir, ".workspace-fork.lock"),
+              new Set([4242]),
+            )
+          ).state,
+          "locked",
+        );
+        lsofMode = "orphan_fd";
+        assert.strictEqual(
+          (
+            await probeMac.probeWorkspaceForkLock(
+              path.join(macBusyDir, ".workspace-fork.lock"),
+              new Set([4242]),
+            )
+          ).state,
+          "unknown",
+        );
+
+        for (const mode of [
+          "error",
+          "exit0_stderr",
+          "malformed_stdout",
+          "orphan_fd",
+          "timeout",
+        ] as const) {
+          lsofMode = mode;
+          await assert.rejects(() => macDriver.deleteSession(macErrId), {
+            code: "session_busy",
+          });
+          assert.strictEqual(
+            await exists(path.join(macErrDir, "extra.txt")),
+            true,
+          );
+        }
+
+        lsofMode = "race_inuse";
+        raceProbeCount = 0;
+        await assert.rejects(() => macDriver.deleteSession(macRaceId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(
+          await exists(path.join(macRaceDir, "extra.txt")),
+          true,
+        );
+
+        lsofMode = "swap_fork_lock";
+        swapProbeCount = 0;
+        await assert.rejects(() => macDriver.deleteSession(macSwapId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(
+          await exists(path.join(macSwapDir, "events.jsonl")),
+          true,
+        );
+
+        lsofMode = "unlocked";
+        await macDriver.deleteSession(macIdleId);
+        assert.strictEqual(await exists(macIdleDir), false);
+
+        // Probe the Windows branch directly so POSIX runners do not trip path.win32.join on /tmp;
+        // on native Windows runners, also run full end-to-end deleteSession assertions.
+        const probeWin = winDriver as unknown as {
+          probeWorkspaceForkLock(
+            lockPath: string,
+          ): Promise<{ state: "locked" | "unlocked" | "unknown" }>;
+        };
+        assert.strictEqual(
+          (await probeWin.probeWorkspaceForkLock(winNonEmptyLock)).state,
+          "unknown",
+        );
+        assert.strictEqual(
+          (await probeWin.probeWorkspaceForkLock(winIdleLock)).state,
+          "unlocked",
+        );
+        if (process.platform === "win32") {
+          await assert.rejects(() => winDriver.deleteSession(winNonEmptyId), {
+            code: "session_busy",
+          });
+          await winDriver.deleteSession(winIdleId);
+          assert.strictEqual(await exists(winIdleDir), false);
+        }
+      } finally {
+        macDriver.dispose();
+        winDriver.dispose();
+      }
+    });
+
+    test("blocks deletion while .workspace-fork.lock is actively locked on Linux and deletes after release", async function () {
+      if (process.platform !== "linux") {
+        this.skip();
+      }
+      this.timeout(10_000);
+      const copilotHome = path.join(tmpDir, "copilot-live-fork-lock");
+      const nativeId = "copilot-live-fork-lock-1";
+      const sessionDir = await seedCopilotSession(copilotHome, nativeId);
+      const lockPath = path.join(sessionDir, ".workspace-fork.lock");
+      await fsPromises.writeFile(lockPath, "");
+      await fsPromises.writeFile(path.join(sessionDir, "extra.txt"), "keep");
+
+      const holder = spawn("flock", ["--no-fork", lockPath, "sleep", "15"], {
+        stdio: "ignore",
+      });
+      const exitPromise = new Promise<void>((resolve) => {
+        holder.once("exit", () => resolve());
+        holder.once("error", () => resolve());
+      });
+      const spawned = await new Promise<boolean>((resolve) => {
+        holder.once("spawn", () => resolve(true));
+        holder.once("error", () => resolve(false));
+      });
+      if (!spawned) {
+        this.skip();
+      }
+
+      const driver = new CopilotDriver({
+        getCopilotHome: () => copilotHome,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+      });
+
+      try {
+        const st = await fsPromises.lstat(lockPath, { bigint: true });
+        let lockedObserved = false;
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          let locks = "";
+          try {
+            locks = await fsPromises.readFile("/proc/locks", "utf8");
+          } catch {
+            break;
+          }
+          if (hasLinuxProcLockForInode(locks, st.ino)) {
+            lockedObserved = true;
+            break;
+          }
+          if (holder.exitCode !== null || holder.signalCode !== null) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (!lockedObserved) {
+          this.skip();
+        }
+
+        await assert.rejects(() => driver.deleteSession(nativeId), {
+          code: "session_busy",
+        });
+        assert.strictEqual(
+          await exists(path.join(sessionDir, "extra.txt")),
+          true,
+        );
+
+        if (holder.exitCode === null && holder.signalCode === null) {
+          holder.kill("SIGTERM");
+        }
+        await exitPromise;
+
+        await driver.deleteSession(nativeId);
+        assert.strictEqual(await exists(sessionDir), false);
+      } finally {
+        try {
+          if (holder.exitCode === null && holder.signalCode === null) {
+            holder.kill("SIGKILL");
+          }
+        } catch {
+          // ignore
+        }
+        await exitPromise;
         driver.dispose();
       }
     });

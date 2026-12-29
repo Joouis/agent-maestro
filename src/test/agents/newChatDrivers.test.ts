@@ -533,6 +533,7 @@ suite("Multi-Agent New Chat Driver Creation", () => {
       assert.strictEqual(sentUserPrompt, "Review this repo");
       assert.strictEqual(created.session.config?.permissionMode, "default");
       assert.strictEqual(created.session.controlMode, "managed");
+      assert.strictEqual(created.session.source, "podium");
 
       // 4. Relative custom claudeHome resolves to ONE absolute path for both trust lookup & child env.
       const relCustom = path.relative(process.cwd(), customClaudeHome);
