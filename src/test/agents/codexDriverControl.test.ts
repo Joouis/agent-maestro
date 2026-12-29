@@ -4252,6 +4252,106 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       } finally {
         raceDriver.dispose();
       }
+
+      // 5. Enqueueing against an idle loaded managed thread must disarm the
+      //    idle-release timer while settings/reconciliation/add RPCs are in
+      //    flight so the client is not closed mid-admission, and must restore
+      //    idle release in `finally` if still idle afterward.
+      const idleId = "00000000-0000-4000-8000-000000000995";
+      await fs.writeFile(
+        path.join(
+          sessionsDayDir,
+          `rollout-2026-12-29T10-20-00-${idleId}.jsonl`,
+        ),
+        JSON.stringify({
+          timestamp: "2026-12-29T10:20:00.000Z",
+          type: "session_meta",
+          payload: {
+            id: idleId,
+            timestamp: "2026-12-29T10:20:00.000Z",
+            cwd: tmpDir,
+            source: "cli",
+          },
+        }) + "\n",
+        "utf8",
+      );
+
+      let idleAddCount = 0;
+      const idleDriver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        managedIdleTimeoutMs: 40,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        createAppServerClient: (opts) => {
+          const transport = new ScriptedTransport(async (method, params) => {
+            if (method === "thread/resume") {
+              return {
+                result: {
+                  approvalPolicy: "never",
+                  sandbox: { type: "dangerFullAccess" },
+                  thread: { id: idleId, status: { type: "idle" }, turns: [] },
+                },
+              };
+            }
+            if (method === "thread/queue/start") {
+              return { result: { started: true } };
+            }
+            if (method === "thread/queue/list") {
+              // Exceed `managedIdleTimeoutMs` (40ms) during retry reconciliation!
+              await new Promise((r) => setTimeout(r, 70));
+              return { result: { data: [], nextCursor: null } };
+            }
+            if (method === "thread/turns/list") {
+              return { result: { data: [] } };
+            }
+            if (method === "thread/queue/add") {
+              idleAddCount += 1;
+              const p = params as {
+                input?: Array<{ text?: string }>;
+                clientUserMessageId?: string;
+              };
+              return {
+                result: {
+                  queuedSubmission: {
+                    id: "cx-idle-1",
+                    clientUserMessageId: p.clientUserMessageId,
+                    input: p.input ?? [],
+                  },
+                },
+              };
+            }
+            return { result: {} };
+          });
+          return new CodexAppServerClient({ ...opts, transport });
+        },
+      });
+      try {
+        // Load an idle managed runtime (arms 40ms idle-release timer).
+        await idleDriver.resumeSessionQueue(idleId);
+        // Immediately enqueue with a clientRequestId (so reconciliation awaits
+        // `thread/queue/list` for 70ms > 40ms idle timeout).
+        const added = await idleDriver.enqueueSessionMessage(idleId, {
+          text: "Must survive idle timeout during enqueue RPCs",
+          clientRequestId: "req-idle-timer-1",
+        });
+        assert.strictEqual(added.item.id, "cx-idle-1");
+        assert.strictEqual(idleAddCount, 1);
+
+        // After enqueue completes on an idle runtime, the restored idle-release
+        // timer should release the runtime once the timeout elapses.
+        const runtimeMap = (
+          idleDriver as unknown as { runtimes: Map<string, unknown> }
+        ).runtimes;
+        assert.strictEqual(runtimeMap.has(idleId), true);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.strictEqual(
+          runtimeMap.has(idleId),
+          false,
+          "idle-release timer must be restored after enqueue completes on an idle runtime",
+        );
+      } finally {
+        idleDriver.dispose();
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

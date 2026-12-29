@@ -52,6 +52,12 @@ interface InFlightDispatch {
   promise: Promise<void>;
 }
 
+interface PendingPauseIntent {
+  pauseReason: QueuePauseReason;
+  lastError: string;
+  updatedAt: string;
+}
+
 export interface SessionQueueManagerDeps {
   getSession(sessionId: string): Promise<UnifiedSession | undefined>;
   getPendingInteractions(sessionId: string): PendingInteraction[];
@@ -223,6 +229,14 @@ export class SessionQueueManager {
    * flag without requiring uncertain-delivery confirmation.
    */
   private readonly provenPreSendAborts = new Map<string, Set<string>>();
+  /**
+   * Fail-closed automatic pause intents that failed to persist to disk (e.g.
+   * transient lock/read/write error during `persistPauseIfNonEmpty`,
+   * `session_busy`, or Step A/B/pre-send-abort rollback). Preserved across disk
+   * refreshes and drains until either persisted to disk, explicitly resumed,
+   * cleared, or deleted.
+   */
+  private readonly pendingPauseIntents = new Map<string, PendingPauseIntent>();
   private readonly recentClientRequests = new Map<string, CachedEnqueueEntry>();
   /** Per-session async serialization queue for in-process mutations. */
   private readonly sessionChains = new Map<string, Promise<void>>();
@@ -446,7 +460,11 @@ export class SessionQueueManager {
           }
 
           delete entry.owner;
-          if (!entry.paused && entry.items.length > 0) {
+          const pendingPause = this.pendingPauseIntents.get(sessionId);
+          if (pendingPause && entry.items.length > 0) {
+            this.applyPendingPauseIntentToEntry(entry, pendingPause);
+            this.pendingPauseIntents.delete(sessionId);
+          } else if (!entry.paused && entry.items.length > 0) {
             entry.paused = true;
             entry.pauseReason = "restarted";
             entry.lastError = "Queue paused after Agent Maestro stopped.";
@@ -744,6 +762,62 @@ export class SessionQueueManager {
     this.deps.emitQueueState(session.id, snapshot);
   }
 
+  private recordPendingPauseIntent(
+    sessionId: string,
+    pauseReason: QueuePauseReason,
+    lastError: string,
+    updatedAt = new Date(this.now()).toISOString(),
+  ): PendingPauseIntent {
+    const intent: PendingPauseIntent = {
+      pauseReason,
+      lastError: truncateError(lastError) ?? lastError,
+      updatedAt,
+    };
+    this.pendingPauseIntents.set(sessionId, intent);
+    return intent;
+  }
+
+  private applyPendingPauseIntentToEntry(
+    entry: PersistedSessionQueue,
+    intent: PendingPauseIntent,
+  ): boolean {
+    if (entry.items.length === 0) {
+      return false;
+    }
+    const alreadyMatches =
+      entry.paused &&
+      entry.pauseReason === intent.pauseReason &&
+      entry.lastError === intent.lastError;
+    if (alreadyMatches) {
+      return false;
+    }
+    // Do not downgrade a stronger `delivery_uncertain` pause to an ordinary pause.
+    if (entry.paused && entry.pauseReason === "delivery_uncertain") {
+      return false;
+    }
+    entry.paused = true;
+    entry.pauseReason = intent.pauseReason;
+    entry.lastError = intent.lastError;
+    entry.updatedAt = intent.updatedAt;
+    return true;
+  }
+
+  private overlayPendingPauseIntent(
+    sessionId: string,
+    entry: PersistedSessionQueue | undefined,
+  ): PersistedSessionQueue | undefined {
+    if (!entry) {
+      return undefined;
+    }
+    const intent = this.pendingPauseIntents.get(sessionId);
+    if (!intent || entry.items.length === 0) {
+      return entry;
+    }
+    const copy = cloneEntry(entry);
+    this.applyPendingPauseIntentToEntry(copy, intent);
+    return copy;
+  }
+
   private buildSnapshot(
     sessionId: string,
     session: UnifiedSession | undefined,
@@ -760,8 +834,9 @@ export class SessionQueueManager {
       ? this.nextRevision(sessionId)
       : this.currentRevision(sessionId);
 
-    const rawItems = entry
-      ? this.filterSentPendingRemoval(sessionId, entry.items)
+    const effectiveEntry = this.overlayPendingPauseIntent(sessionId, entry);
+    const rawItems = effectiveEntry
+      ? this.filterSentPendingRemoval(sessionId, effectiveEntry.items)
       : [];
     const items = rawItems.map(toPublicItem);
     const sessionWritable = Boolean(
@@ -788,11 +863,11 @@ export class SessionQueueManager {
     }
 
     const writable = sessionWritable && !this.storeError && !this.disarmed;
-    const paused = items.length > 0 ? Boolean(entry?.paused) : false;
+    const paused = items.length > 0 ? Boolean(effectiveEntry?.paused) : false;
     const pauseReason: QueuePauseReason | undefined = paused
-      ? entry?.pauseReason
+      ? effectiveEntry?.pauseReason
       : undefined;
-    const lastError = paused ? entry?.lastError : undefined;
+    const lastError = paused ? effectiveEntry?.lastError : undefined;
 
     const head = items[0];
     const hasPending = this.deps.getPendingInteractions(sessionId).length > 0;
@@ -962,6 +1037,7 @@ export class SessionQueueManager {
       const nowIso = new Date(this.now()).toISOString();
       let appliedPendingIds: string[] = [];
       let clearedPreSendAbortIds: string[] = [];
+      let flushedPendingPauseIntent: PendingPauseIntent | undefined;
       let outcome:
         { status: "ok"; value: T } | { status: "retry"; ownerPort: number };
       try {
@@ -970,6 +1046,7 @@ export class SessionQueueManager {
         >((state) => {
           appliedPendingIds = [];
           clearedPreSendAbortIds = [];
+          flushedPendingPauseIntent = undefined;
           const entry = state.sessions[sessionId];
           let tookOver = false;
           if (entry && entry.items.length > 0) {
@@ -1023,6 +1100,17 @@ export class SessionQueueManager {
               }
               clearedPreSendAbortIds = recovered.clearedPreSendAbortIds;
             }
+            const pendingPause = this.pendingPauseIntents.get(sessionId);
+            if (pendingPause) {
+              if (entry.items.length > 0) {
+                if (this.applyPendingPauseIntentToEntry(entry, pendingPause)) {
+                  tookOver = true;
+                }
+              }
+              flushedPendingPauseIntent = pendingPause;
+            }
+          } else {
+            flushedPendingPauseIntent = this.pendingPauseIntents.get(sessionId);
           }
 
           const mutated = mutate({ state, entry, nowIso, tookOver });
@@ -1059,6 +1147,12 @@ export class SessionQueueManager {
       }
       if (clearedPreSendAbortIds.length > 0) {
         this.clearProvenPreSendAborts(sessionId, clearedPreSendAbortIds);
+      }
+      if (
+        flushedPendingPauseIntent &&
+        this.pendingPauseIntents.get(sessionId) === flushedPendingPauseIntent
+      ) {
+        this.pendingPauseIntents.delete(sessionId);
       }
       return outcome.value;
     }
@@ -1166,115 +1260,173 @@ export class SessionQueueManager {
         }
         if (
           ownership.takeOver ||
+          this.pendingPauseIntents.has(sessionId) ||
           (!this.inFlightDispatches.has(sessionId) &&
             diskEntry.items.some((item) => item.status === "dispatching"))
         ) {
-          // Previous owner died/released (or a failed failure-write left a stale
-          // `dispatching` head) -> lazily recover under lock, verifying that
-          // ownership did not switch to a live host.
-          const recovered = await this.serializeSessionChain(
-            sessionId,
-            async () => {
-              let appliedPendingIds: string[] = [];
-              let clearedPreSendAbortIds: string[] = [];
-              const res = await this.store.update<{
-                entry: PersistedSessionQueue | undefined;
-                readOnlyOwnerPort?: number;
-                changed: boolean;
-              }>((state) => {
-                appliedPendingIds = [];
-                clearedPreSendAbortIds = [];
-                const current = state.sessions[sessionId];
-                if (!current || current.items.length === 0) {
-                  this.sessions.delete(sessionId);
-                  return {
-                    changed: false,
-                    result: { entry: undefined, changed: false },
-                  };
-                }
-                if (
-                  current.owner &&
-                  !this.isOwnedByThisInstance(current.owner) &&
-                  (!ownership.takeOver ||
-                    ownerKey(current.owner) !== ownership.probedDeadOwnerKey)
-                ) {
-                  const copy = cloneEntry(current);
-                  this.sessions.set(sessionId, copy);
-                  return {
-                    changed: false,
-                    result: {
-                      entry: copy,
-                      readOnlyOwnerPort: current.owner.port,
+          // Previous owner died/released, a failed automatic pause intent needs
+          // to be flushed, or a failed failure-write left a stale `dispatching`
+          // head -> lazily recover under lock, verifying that ownership did not
+          // switch to a live host.
+          try {
+            const recovered = await this.serializeSessionChain(
+              sessionId,
+              async () => {
+                let appliedPendingIds: string[] = [];
+                let clearedPreSendAbortIds: string[] = [];
+                let flushedPendingPauseIntent: PendingPauseIntent | undefined;
+                const res = await this.store.update<{
+                  entry: PersistedSessionQueue | undefined;
+                  readOnlyOwnerPort?: number;
+                  changed: boolean;
+                }>((state) => {
+                  appliedPendingIds = [];
+                  clearedPreSendAbortIds = [];
+                  flushedPendingPauseIntent = undefined;
+                  const current = state.sessions[sessionId];
+                  if (!current || current.items.length === 0) {
+                    this.sessions.delete(sessionId);
+                    flushedPendingPauseIntent =
+                      this.pendingPauseIntents.get(sessionId);
+                    return {
                       changed: false,
-                    },
-                  };
-                }
-                const nowIso = new Date(this.now()).toISOString();
-                let changed = false;
-                appliedPendingIds = this.applyPendingRemovalsToEntry(
-                  sessionId,
-                  current,
-                );
-                if (appliedPendingIds.length > 0) {
-                  changed = true;
-                }
-                if (current.items.length === 0) {
-                  delete state.sessions[sessionId];
-                  this.sessions.delete(sessionId);
-                  return {
-                    changed: true,
-                    result: { entry: undefined, changed: true },
-                  };
-                }
-                if (
-                  !current.owner ||
-                  !this.isOwnedByThisInstance(current.owner)
-                ) {
-                  changed =
-                    this.applyTakeoverRecovery(current, nowIso) || changed;
-                }
-                if (!this.inFlightDispatches.has(sessionId)) {
-                  const staleRecovered = this.recoverStaleDispatchingInEntry(
+                      result: { entry: undefined, changed: false },
+                    };
+                  }
+                  if (
+                    current.owner &&
+                    !this.isOwnedByThisInstance(current.owner) &&
+                    (!ownership.takeOver ||
+                      ownerKey(current.owner) !== ownership.probedDeadOwnerKey)
+                  ) {
+                    const copy = cloneEntry(current);
+                    this.sessions.set(sessionId, copy);
+                    return {
+                      changed: false,
+                      result: {
+                        entry: copy,
+                        readOnlyOwnerPort: current.owner.port,
+                        changed: false,
+                      },
+                    };
+                  }
+                  const nowIso = new Date(this.now()).toISOString();
+                  let changed = false;
+                  appliedPendingIds = this.applyPendingRemovalsToEntry(
                     sessionId,
                     current,
-                    nowIso,
                   );
-                  if (staleRecovered.changed) {
+                  if (appliedPendingIds.length > 0) {
                     changed = true;
                   }
-                  clearedPreSendAbortIds =
-                    staleRecovered.clearedPreSendAbortIds;
+                  if (current.items.length === 0) {
+                    delete state.sessions[sessionId];
+                    this.sessions.delete(sessionId);
+                    flushedPendingPauseIntent =
+                      this.pendingPauseIntents.get(sessionId);
+                    return {
+                      changed: true,
+                      result: { entry: undefined, changed: true },
+                    };
+                  }
+                  if (
+                    !current.owner ||
+                    !this.isOwnedByThisInstance(current.owner)
+                  ) {
+                    changed =
+                      this.applyTakeoverRecovery(current, nowIso) || changed;
+                  }
+                  if (!this.inFlightDispatches.has(sessionId)) {
+                    const staleRecovered = this.recoverStaleDispatchingInEntry(
+                      sessionId,
+                      current,
+                      nowIso,
+                    );
+                    if (staleRecovered.changed) {
+                      changed = true;
+                    }
+                    clearedPreSendAbortIds =
+                      staleRecovered.clearedPreSendAbortIds;
+                  }
+                  const pendingPause = this.pendingPauseIntents.get(sessionId);
+                  if (pendingPause) {
+                    if (
+                      this.applyPendingPauseIntentToEntry(current, pendingPause)
+                    ) {
+                      changed = true;
+                    }
+                    flushedPendingPauseIntent = pendingPause;
+                  }
+                  const copy = cloneEntry(current);
+                  this.sessions.set(sessionId, copy);
+                  return { changed, result: { entry: copy, changed } };
+                });
+                if (appliedPendingIds.length > 0) {
+                  this.clearAppliedPendingRemovals(
+                    sessionId,
+                    appliedPendingIds,
+                  );
                 }
-                const copy = cloneEntry(current);
-                this.sessions.set(sessionId, copy);
-                return { changed, result: { entry: copy, changed } };
-              });
-              if (appliedPendingIds.length > 0) {
-                this.clearAppliedPendingRemovals(sessionId, appliedPendingIds);
-              }
-              if (clearedPreSendAbortIds.length > 0) {
-                this.clearProvenPreSendAborts(
-                  sessionId,
-                  clearedPreSendAbortIds,
-                );
-              }
-              return res;
-            },
-          );
-          return this.buildSnapshot(sessionId, session, recovered.entry, {
-            bumpRevision:
-              recovered.changed || diskChangedVsCache || eligibilityChanged,
-            readOnlyOwnerPort: recovered.readOnlyOwnerPort,
-          });
+                if (clearedPreSendAbortIds.length > 0) {
+                  this.clearProvenPreSendAborts(
+                    sessionId,
+                    clearedPreSendAbortIds,
+                  );
+                }
+                if (
+                  flushedPendingPauseIntent &&
+                  this.pendingPauseIntents.get(sessionId) ===
+                    flushedPendingPauseIntent
+                ) {
+                  this.pendingPauseIntents.delete(sessionId);
+                }
+                return res;
+              },
+            );
+            return this.buildSnapshot(sessionId, session, recovered.entry, {
+              bumpRevision:
+                recovered.changed || diskChangedVsCache || eligibilityChanged,
+              readOnlyOwnerPort: recovered.readOnlyOwnerPort,
+            });
+          } catch (error) {
+            // If lazy recovery/flush fails on a transient store error, keep
+            // `pendingPauseIntents` armed and return the fail-closed snapshot
+            // instead of failing a read-only GET /queue.
+            if (error instanceof QueueStoreError) {
+              this.storeError = error.message;
+            }
+            logger.warn(
+              `Lazy recovery/pause flush failed during getSessionQueue for ${sessionId}:`,
+              error,
+            );
+            const fallbackEntry = this.overlayPendingPauseIntent(
+              sessionId,
+              diskEntry,
+            )!;
+            this.sessions.set(sessionId, cloneEntry(fallbackEntry));
+            return this.buildSnapshot(sessionId, session, fallbackEntry, {
+              bumpRevision: diskChangedVsCache || eligibilityChanged,
+            });
+          }
         }
-        this.sessions.set(sessionId, cloneEntry(diskEntry));
+        const effectiveDiskEntry = this.overlayPendingPauseIntent(
+          sessionId,
+          diskEntry,
+        )!;
+        this.sessions.set(sessionId, cloneEntry(effectiveDiskEntry));
       } else {
         this.sessions.delete(sessionId);
+        this.pendingPauseIntents.delete(sessionId);
       }
 
-      return this.buildSnapshot(sessionId, session, diskEntry, {
-        bumpRevision: diskChangedVsCache || eligibilityChanged,
-      });
+      return this.buildSnapshot(
+        sessionId,
+        session,
+        this.sessions.get(sessionId),
+        {
+          bumpRevision: diskChangedVsCache || eligibilityChanged,
+        },
+      );
     }
     return this.getCachedSnapshot(sessionId, session);
   }
@@ -2010,6 +2162,7 @@ export class SessionQueueManager {
       });
       this.sentPendingRemoval.delete(sessionId);
       this.provenPreSendAborts.delete(sessionId);
+      this.pendingPauseIntents.delete(sessionId);
       this.pendingDrainAfterInteraction.delete(sessionId);
 
       const snapshot = this.buildSnapshot(sessionId, session, undefined, {
@@ -2105,8 +2258,9 @@ export class SessionQueueManager {
         return;
       }
       const cached = this.sessions.get(sessionId);
-      if (cached?.paused) {
-        // Recovery message completed while paused -> stay paused until user clicks Continue.
+      if (cached?.paused || this.pendingPauseIntents.has(sessionId)) {
+        // Recovery message completed while paused (including an unpersisted
+        // fail-closed pause intent) -> stay paused until user clicks Continue.
         return;
       }
       if (this.deps.getPendingInteractions(sessionId).length > 0) {
@@ -2149,7 +2303,12 @@ export class SessionQueueManager {
       if (this.deps.getPendingInteractions(sessionId).length === 0) {
         this.pendingDrainAfterInteraction.delete(sessionId);
         const cached = this.sessions.get(sessionId);
-        if (cached && !cached.paused && this.hasQueuedItems(sessionId)) {
+        if (
+          cached &&
+          !cached.paused &&
+          !this.pendingPauseIntents.has(sessionId) &&
+          this.hasQueuedItems(sessionId)
+        ) {
           this.trackBackgroundTask(this.tryDrain(sessionId));
         }
       }
@@ -2164,6 +2323,7 @@ export class SessionQueueManager {
     this.pendingDrainAfterInteraction.delete(sessionId);
     this.sentPendingRemoval.delete(sessionId);
     this.provenPreSendAborts.delete(sessionId);
+    this.pendingPauseIntents.delete(sessionId);
     this.deferredMutationFinishes.delete(sessionId);
     this.lastSessionEligibilityKeys.delete(sessionId);
     if (!isHostQueueSessionId(sessionId)) {
@@ -2191,6 +2351,25 @@ export class SessionQueueManager {
     pauseReason: QueuePauseReason,
     lastError: string,
   ): Promise<void> {
+    const truncatedError = truncateError(lastError) ?? lastError;
+    const intentNowIso = new Date(this.now()).toISOString();
+    // Record the fail-closed pause intent immediately (before any async store
+    // lock/read/write) so concurrent refreshes or recovery turns cannot observe
+    // an unpaused queue if persistence is delayed or fails.
+    const intent = this.recordPendingPauseIntent(
+      sessionId,
+      pauseReason,
+      truncatedError,
+      intentNowIso,
+    );
+    const cachedBefore = this.sessions.get(sessionId);
+    if (
+      cachedBefore &&
+      this.filterSentPendingRemoval(sessionId, cachedBefore.items).length > 0
+    ) {
+      this.applyPendingPauseIntentToEntry(cachedBefore, intent);
+    }
+
     try {
       await this.serializeSessionChain(sessionId, async () => {
         const nowIso = new Date(this.now()).toISOString();
@@ -2207,12 +2386,19 @@ export class SessionQueueManager {
           }
           entry.paused = true;
           entry.pauseReason = pauseReason;
-          entry.lastError = truncateError(lastError);
+          entry.lastError = truncatedError;
           entry.updatedAt = nowIso;
           const copy = cloneEntry(entry);
           this.sessions.set(sessionId, copy);
           return { changed: true, result: copy };
         });
+
+        this.storeError = undefined;
+        // Only clear the intent if no newer pause intent superseded it while
+        // `store.update` was running.
+        if (this.pendingPauseIntents.get(sessionId) === intent) {
+          this.pendingPauseIntents.delete(sessionId);
+        }
 
         if (updated) {
           const session = await this.deps.getSession(sessionId);
@@ -2227,6 +2413,22 @@ export class SessionQueueManager {
         `Failed to persist pause state for session queue ${sessionId}:`,
         error,
       );
+      // Keep `pendingPauseIntents` armed so subsequent refreshes and drains
+      // stay fail-closed until the pause is persisted or explicitly resumed.
+      const cached = this.sessions.get(sessionId);
+      if (
+        cached &&
+        this.filterSentPendingRemoval(sessionId, cached.items).length > 0
+      ) {
+        this.applyPendingPauseIntentToEntry(cached, intent);
+        const session = await this.deps
+          .getSession(sessionId)
+          .catch(() => undefined);
+        const snapshot = this.buildSnapshot(sessionId, session, cached, {
+          bumpRevision: true,
+        });
+        this.deps.emitQueueState(sessionId, snapshot);
+      }
     }
   }
 
@@ -2333,12 +2535,16 @@ export class SessionQueueManager {
             if (error instanceof QueueStoreError) {
               this.storeError = error.message;
             }
+            const nowIso = new Date(this.now()).toISOString();
+            const intent = this.recordPendingPauseIntent(
+              sessionId,
+              "session_busy",
+              busyMessage,
+              nowIso,
+            );
             const cached = this.sessions.get(sessionId);
             if (cached && cached.items.length > 0) {
-              cached.paused = true;
-              cached.pauseReason = "session_busy";
-              cached.lastError = truncateError(busyMessage);
-              cached.updatedAt = new Date(this.now()).toISOString();
+              this.applyPendingPauseIntentToEntry(cached, intent);
               shouldEmitSettled = true;
             }
           }
@@ -2369,14 +2575,19 @@ export class SessionQueueManager {
         let headToSend: PersistedQueueItem | undefined;
         try {
           let stepAAppliedPendingIds: string[] = [];
+          let stepAFlushedPendingPauseIntent: PendingPauseIntent | undefined;
           const stepA = await this.store.update<{
             head?: PersistedQueueItem;
             entry?: PersistedSessionQueue;
+            pausedByPendingIntent?: boolean;
           }>((state) => {
             stepAAppliedPendingIds = [];
+            stepAFlushedPendingPauseIntent = undefined;
             const entry = state.sessions[sessionId];
             if (!entry || entry.items.length === 0) {
               this.sessions.delete(sessionId);
+              stepAFlushedPendingPauseIntent =
+                this.pendingPauseIntents.get(sessionId);
               return { changed: false, result: {} };
             }
             if (entry.owner && !this.isOwnedByThisInstance(entry.owner)) {
@@ -2389,7 +2600,23 @@ export class SessionQueueManager {
             if (entry.items.length === 0) {
               delete state.sessions[sessionId];
               this.sessions.delete(sessionId);
+              stepAFlushedPendingPauseIntent =
+                this.pendingPauseIntents.get(sessionId);
               return { changed: true, result: {} };
+            }
+            const pendingPause = this.pendingPauseIntents.get(sessionId);
+            if (pendingPause) {
+              const pauseApplied = this.applyPendingPauseIntentToEntry(
+                entry,
+                pendingPause,
+              );
+              stepAFlushedPendingPauseIntent = pendingPause;
+              const copy = cloneEntry(entry);
+              this.sessions.set(sessionId, copy);
+              return {
+                changed: pauseApplied || stepAAppliedPendingIds.length > 0,
+                result: { entry: copy, pausedByPendingIntent: true },
+              };
             }
             if (entry.paused) {
               this.sessions.set(sessionId, cloneEntry(entry));
@@ -2425,6 +2652,16 @@ export class SessionQueueManager {
           if (stepAAppliedPendingIds.length > 0) {
             this.clearAppliedPendingRemovals(sessionId, stepAAppliedPendingIds);
           }
+          if (
+            stepAFlushedPendingPauseIntent &&
+            this.pendingPauseIntents.get(sessionId) ===
+              stepAFlushedPendingPauseIntent
+          ) {
+            this.pendingPauseIntents.delete(sessionId);
+          }
+          if (stepA.pausedByPendingIntent) {
+            shouldEmitSettled = true;
+          }
           headToSend = stepA.head;
           if (headToSend && stepA.entry) {
             dispatch.itemId = headToSend.id;
@@ -2446,11 +2683,14 @@ export class SessionQueueManager {
             `Aborting queued dispatch for ${sessionId} because dispatching write failed:`,
             error,
           );
+          const intent = this.recordPendingPauseIntent(
+            sessionId,
+            "dispatch_failed",
+            msg,
+          );
           const cached = this.sessions.get(sessionId);
           if (cached) {
-            cached.paused = true;
-            cached.pauseReason = "dispatch_failed";
-            cached.lastError = truncateError(msg);
+            this.applyPendingPauseIntentToEntry(cached, intent);
             shouldEmitSettled = true;
           }
           headToSend = undefined;
@@ -2476,24 +2716,28 @@ export class SessionQueueManager {
             } else if (revertOutcome.status === "store_error") {
               // Record in memory that this item was proven aborted BEFORE calling
               // `sendMessage` so a later recovery once storage is healthy does
-              // not falsely escalate it to `deliveryUncertain`.
+              // not falsely escalate it to `deliveryUncertain`, and retain the
+              // pause intent so disk refreshes cannot clear it.
               this.recordProvenPreSendAbort(sessionId, headToSend.id);
+              const nowIso = new Date(this.now()).toISOString();
+              const intent = this.recordPendingPauseIntent(
+                sessionId,
+                pauseReason,
+                pauseMessage,
+                nowIso,
+              );
               // Surface the storage error and reflect the paused queued state in
               // the emitted snapshot rather than leaving subscribers stuck on a
               // misleading `dispatching` banner.
               this.storeError = revertOutcome.message;
               const cached = this.sessions.get(sessionId);
               if (cached) {
-                const nowIso = new Date(this.now()).toISOString();
                 const target = cached.items.find((i) => i.id === headToSend.id);
                 if (target && target.status === "dispatching") {
                   target.status = "queued";
                   target.updatedAt = nowIso;
                 }
-                cached.paused = true;
-                cached.pauseReason = pauseReason;
-                cached.lastError = truncateError(pauseMessage);
-                cached.updatedAt = nowIso;
+                this.applyPendingPauseIntentToEntry(cached, intent);
                 shouldEmitSettled = true;
               }
             }
@@ -2580,6 +2824,17 @@ export class SessionQueueManager {
                   this.sentPendingRemoval.set(sessionId, set);
                 }
                 set.add(headToSend.id);
+                if (dispatch.cancelRequested) {
+                  const intent = this.recordPendingPauseIntent(
+                    sessionId,
+                    "interrupted",
+                    "Paused because the turn was stopped.",
+                  );
+                  const cached = this.sessions.get(sessionId);
+                  if (cached) {
+                    this.applyPendingPauseIntentToEntry(cached, intent);
+                  }
+                }
                 const msg =
                   storeErr instanceof Error
                     ? storeErr.message
@@ -2789,9 +3044,29 @@ export class SessionQueueManager {
         storeErr instanceof Error
           ? storeErr.message
           : "Failed to record dispatch failure on disk";
+      const nowIso = new Date(this.now()).toISOString();
+      if (cancelRequested) {
+        this.recordPendingPauseIntent(
+          sessionId,
+          "interrupted",
+          "Paused because the turn was stopped.",
+          nowIso,
+        );
+      } else if (!isTurnInProgress) {
+        this.recordPendingPauseIntent(
+          sessionId,
+          isUncertain
+            ? "delivery_uncertain"
+            : isSessionBusy
+              ? "session_busy"
+              : "dispatch_failed",
+          errMsg,
+          nowIso,
+        );
+      }
       const cached = this.sessions.get(sessionId);
       if (cached) {
-        applyFailureToEntry(cached, new Date(this.now()).toISOString());
+        applyFailureToEntry(cached, nowIso);
         return cloneEntry(cached);
       }
       return undefined;

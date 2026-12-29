@@ -1663,6 +1663,132 @@ suite("SessionQueueManager Test Suite", () => {
         assert.strictEqual(unlockedRead.writable, true);
         assert.strictEqual(unlockedRead.canResume, true);
       }
+
+      // 5. Failed automatic pause persistence MUST retain and publish a
+      //    fail-closed pause intent across disk refreshes and clean recovery
+      //    turns until persisted or explicitly resumed via Continue.
+      {
+        const sid = "claude:fix-failed-auto-pause";
+        const h = createHarness(fixHome, { instanceId: "inst-fix-5" });
+        h.sessions.set(sid, makeSession(sid, { status: "running" }));
+        h.activeTurns.add(sid);
+        await h.manager.arm(23339);
+        await h.manager.enqueueMessage(sid, { text: "Do not auto-send" });
+
+        // Simulate a transient lock/store write failure during automatic pause.
+        const origUpdate = h.store.update.bind(h.store);
+        let failPauseWrite = true;
+        h.store.update = async <T>(
+          mutator: Parameters<PodiumQueueStore["update"]>[0],
+        ): Promise<T> => {
+          if (failPauseWrite) {
+            failPauseWrite = false;
+            throw new QueueStoreError("Simulated transient lock timeout");
+          }
+          return origUpdate(mutator) as Promise<T>;
+        };
+
+        h.activeTurns.delete(sid);
+        h.sessions.get(sid)!.status = "idle";
+        h.emitted.length = 0;
+        h.manager.handleTurnFinished(sid, {
+          nativeId: "fix-failed-auto-pause",
+          outcome: "failed",
+          reason: "Upstream 500",
+        });
+        await h.manager.waitForIdle();
+
+        // Pause snapshot must still be published even though disk write failed.
+        const failedPauseEmit = h.emitted
+          .filter((e) => e.sessionId === sid)
+          .at(-1);
+        assert.ok(
+          failedPauseEmit,
+          "must publish fail-closed pause snapshot when store write fails",
+        );
+        assert.strictEqual(failedPauseEmit.snapshot.paused, true);
+        assert.strictEqual(failedPauseEmit.snapshot.pauseReason, "turn_failed");
+        assert.strictEqual(failedPauseEmit.snapshot.lastError, "Upstream 500");
+
+        // Verify disk still had unpaused entry before refresh, then refresh via
+        // `getSessionQueue` -> must retain paused state AND flush it to disk!
+        const diskBeforeRefresh = await h.store.readAll();
+        assert.strictEqual(diskBeforeRefresh.sessions[sid]?.paused, false);
+
+        const refreshed = await h.manager.getSessionQueue(sid);
+        assert.strictEqual(refreshed.paused, true);
+        assert.strictEqual(refreshed.pauseReason, "turn_failed");
+        assert.strictEqual(refreshed.canResume, true);
+        const diskAfterRefresh = await h.store.readAll();
+        assert.strictEqual(diskAfterRefresh.sessions[sid]?.paused, true);
+        assert.strictEqual(
+          diskAfterRefresh.sessions[sid]?.pauseReason,
+          "turn_failed",
+        );
+
+        // Also verify a direct clean recovery turn completing BEFORE any
+        // `getSessionQueue` refresh (while disk is still unpaused) cannot drain:
+        // start a second failed pause on a second item after resuming first.
+        await h.manager.resumeQueue(sid);
+        await h.manager.waitForIdle();
+        assert.deepStrictEqual(
+          h.sent.map((s) => s.input.text),
+          ["Do not auto-send"],
+        );
+
+        // Now test: fail pause write, skip getSessionQueue, directly fire a
+        // clean turn completion AND tryDrain -> must NOT auto-send!
+        h.sent.length = 0;
+        h.sessions.get(sid)!.status = "running";
+        h.activeTurns.add(sid);
+        await h.manager.enqueueMessage(sid, { text: "Still must stay paused" });
+
+        failPauseWrite = true;
+        h.activeTurns.delete(sid);
+        h.sessions.get(sid)!.status = "idle";
+        h.manager.handleTurnFinished(sid, {
+          nativeId: "fix-failed-auto-pause",
+          outcome: "interrupted",
+        });
+        await h.manager.waitForIdle();
+        assert.strictEqual(
+          (await h.store.readAll()).sessions[sid]?.paused,
+          false,
+          "disk should still be unpaused after simulated write failure",
+        );
+
+        // Clean recovery turn completes -> must NOT auto-drain!
+        h.manager.handleTurnFinished(sid, {
+          nativeId: "fix-failed-auto-pause",
+          outcome: "completed",
+        });
+        await h.manager.waitForIdle();
+        assert.strictEqual(
+          h.sent.length,
+          0,
+          "clean turn completion after failed auto-pause must not auto-send",
+        );
+
+        // Even an explicit `tryDrain` (e.g. from another trigger) must flush the
+        // pending pause intent to disk and refuse to dispatch.
+        await h.manager.tryDrain(sid);
+        assert.strictEqual(h.sent.length, 0);
+        const persistedAfterDrain = await h.store.readAll();
+        assert.strictEqual(persistedAfterDrain.sessions[sid]?.paused, true);
+        assert.strictEqual(
+          persistedAfterDrain.sessions[sid]?.pauseReason,
+          "interrupted",
+        );
+
+        // Explicit Continue now clears the pause and drains cleanly.
+        await h.manager.resumeQueue(sid);
+        await h.manager.waitForIdle();
+        assert.deepStrictEqual(
+          h.sent.map((s) => s.input.text),
+          ["Still must stay paused"],
+        );
+        h.store.update = origUpdate;
+      }
     } finally {
       await fs.rm(fixHome, { recursive: true, force: true });
     }

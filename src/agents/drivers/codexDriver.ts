@@ -6128,11 +6128,12 @@ export class CodexDriver implements AgentDriver {
         "queueing",
       );
       const releaseAdmission = this.reserveSendAdmission(nativeId);
+      let runtime: ThreadRuntimeState | undefined;
       try {
         // Native `thread/queue/add` requires an already-loaded runtime (or attaching
         // to a thread already loaded in the shared daemon). Cold threads must use
         // normal Send or Start next rather than implicitly waking persisted queues.
-        let runtime = this.runtimes.get(nativeId);
+        runtime = this.runtimes.get(nativeId);
         if (!runtime || !runtime.client.isOpen) {
           const inflight = this.pendingRuntimes.get(nativeId);
           if (inflight) {
@@ -6148,6 +6149,11 @@ export class CodexDriver implements AgentDriver {
             "Cannot queue a message while this Codex session is not loaded. Send normally or click Start next to resume existing queued items.",
           );
         }
+
+        // Disarm the managed idle-release timer while settings application,
+        // retry reconciliation, and `thread/queue/add` are in flight so the
+        // client cannot be closed out from under an active enqueue admission.
+        this.clearIdleTimer(runtime);
 
         // Adding to an idle loaded thread triggers immediate turn execution via
         // Codex's `wake_if_loaded`. Apply any pending config/permission overrides
@@ -6228,6 +6234,15 @@ export class CodexDriver implements AgentDriver {
           throw this.translateCodexQueueError(error, nativeId);
         }
       } finally {
+        if (
+          runtime &&
+          this.runtimes.get(nativeId) === runtime &&
+          runtime.status !== "running" &&
+          !runtime.activeTurnId &&
+          this.getPendingInteractions(nativeId).length === 0
+        ) {
+          this.scheduleIdleRelease(runtime);
+        }
         releaseAdmission();
       }
     });
