@@ -1,24 +1,28 @@
 import { Loader2 } from "lucide-react";
 import type { ReactNode } from "react";
 
+interface ComposerBoxAction {
+  disabled: boolean;
+  busy?: boolean;
+  label: string;
+  title?: string;
+  onClick: () => void;
+  icon: ReactNode;
+}
+
 interface ComposerBoxProps {
   children: ReactNode;
   controls: ReactNode;
   readOnly?: boolean;
-  action: {
-    disabled: boolean;
-    busy: boolean;
-    label: string;
-    title?: string;
-    onClick: () => void;
-    icon: ReactNode;
-  };
+  secondaryAction?: ComposerBoxAction;
+  action: ComposerBoxAction & { busy: boolean };
 }
 
 export function ComposerBox({
   children,
   controls,
   readOnly,
+  secondaryAction,
   action,
 }: ComposerBoxProps) {
   return (
@@ -33,6 +37,33 @@ export function ComposerBox({
       <div className="flex items-start gap-2 px-1.5">{children}</div>
       <div className="relative mt-1.5 flex items-center">
         {controls}
+        {secondaryAction && (
+          <button
+            type="button"
+            disabled={secondaryAction.disabled}
+            aria-busy={secondaryAction.busy || undefined}
+            aria-label={secondaryAction.label}
+            title={secondaryAction.title}
+            onClick={(event) => {
+              if (event.detail <= 1) void secondaryAction.onClick();
+            }}
+            className="group/secondary -my-1.5 ml-auto inline-flex size-11 shrink-0 items-center justify-center rounded-full transition disabled:cursor-not-allowed disabled:aria-busy:opacity-70"
+          >
+            <span
+              className={`inline-flex size-7.5 items-center justify-center rounded-full border transition-colors ${
+                secondaryAction.disabled && !secondaryAction.busy
+                  ? "border-slate-200 bg-slate-100 text-slate-400 dark:border-slate-800 dark:bg-slate-800/80 dark:text-slate-500"
+                  : "border-slate-200 bg-slate-100 text-slate-700 group-enabled/secondary:group-hover/secondary:border-slate-300 group-enabled/secondary:group-hover/secondary:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:group-enabled/secondary:group-hover/secondary:border-slate-600 dark:group-enabled/secondary:group-hover/secondary:bg-slate-700"
+              }`}
+            >
+              {secondaryAction.busy ? (
+                <Loader2 className="size-4 animate-spin motion-reduce:animate-none" />
+              ) : (
+                secondaryAction.icon
+              )}
+            </span>
+          </button>
+        )}
         <button
           type="button"
           disabled={action.disabled}
@@ -43,7 +74,9 @@ export function ComposerBox({
             // A fast response can put a different action under the second click.
             if (event.detail <= 1) void action.onClick();
           }}
-          className="group/action -my-1.5 -mr-1 ml-auto inline-flex size-11 shrink-0 items-center justify-center rounded-full text-white transition disabled:cursor-not-allowed disabled:aria-busy:opacity-70"
+          className={`group/action -my-1.5 -mr-1 ${
+            secondaryAction ? "" : "ml-auto"
+          } inline-flex size-11 shrink-0 items-center justify-center rounded-full text-white transition disabled:cursor-not-allowed disabled:aria-busy:opacity-70`}
         >
           <span
             className={`inline-flex size-7.5 items-center justify-center rounded-full transition-colors ${

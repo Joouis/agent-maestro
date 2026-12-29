@@ -14,11 +14,14 @@ import {
 import { notificationRequests } from "../../src/agents/interactionSignals";
 import {
   ApiError,
+  clearSessionQueue,
   createEndpoint,
   createSession,
   deleteEndpoint,
   deletePushSubscription,
   deleteSession,
+  deleteSessionQueueItem,
+  enqueueSessionMessage,
   fetchAgentConfigOptions,
   fetchAgents,
   fetchAuthStatus,
@@ -28,6 +31,7 @@ import {
   fetchPodiumWorkspaces,
   fetchSession,
   fetchSessionConfigOptions,
+  fetchSessionQueue,
   fetchSessions,
   forkSession,
   generateClientRequestId,
@@ -39,7 +43,9 @@ import {
   logoutSession,
   lookupPushSubscription,
   renameSession,
+  reorderSessionQueue,
   respondToInteraction,
+  resumeSessionQueue,
   sendSessionMessage,
   testCandidateEndpoint,
   testSavedEndpoint,
@@ -47,6 +53,7 @@ import {
   updateEndpoint,
   updatePodiumSettings,
   updateSessionConfig,
+  updateSessionQueueItem,
   upsertPushSubscription,
 } from "./api";
 // A resumed PWA must be able to open Doctor even after an upgrade removes old chunks.
@@ -121,10 +128,12 @@ import {
   type PodiumSettings,
   type PodiumWorkspacesResponse,
   type PushSubscriptionPublicView,
+  type ResumeSessionQueueInput,
   type SendMessageMode,
   type SessionConfig,
   type SessionConfigOptions,
   type SessionDelta,
+  type SessionQueueSnapshot,
   type TurnOutcome,
   type UnifiedEvent,
   type UnifiedSession,
@@ -216,6 +225,20 @@ function isEndpointStatusDegraded(status: EndpointStatus | undefined): boolean {
     status === "node_mismatch" ||
     status === "auth_required_unconfirmed"
   );
+}
+
+function mergeSessionQueueSnapshot(
+  prev: SessionQueueSnapshot | null,
+  incoming: SessionQueueSnapshot,
+  source: "sse" | "http",
+): SessionQueueSnapshot {
+  if (!prev || prev.sessionId !== incoming.sessionId) {
+    return incoming;
+  }
+  if (incoming.generation === prev.generation) {
+    return incoming.revision >= prev.revision ? incoming : prev;
+  }
+  return source === "sse" ? incoming : prev;
 }
 
 export function App() {
@@ -364,6 +387,7 @@ export function App() {
       setForkDialog(null);
       setDeleteDialog(null);
       setForkFallbackError(null);
+      setSessionQueue(null);
       readingPositions.current.clear();
       activityMemory.current.clear();
       // Session IDs and sequence numbers can overlap on a replacement host.
@@ -376,6 +400,7 @@ export function App() {
       setPendingTarget(undefined);
       setOptimisticUserMessage(null);
       setSessionConfigOptions(null);
+      setSessionQueue(null);
       if (verifiedPrimary !== localNode.nodeId) {
         verifyHosts(undefined);
         refreshIdentity((n) => n + 1);
@@ -410,6 +435,20 @@ export function App() {
   const [pendingInteractions, setPendingInteractions] = useState<
     PendingInteraction[]
   >([]);
+  const [sessionQueue, setSessionQueue] = useState<SessionQueueSnapshot | null>(
+    null,
+  );
+  const applySessionQueue = useCallback(
+    (incoming: SessionQueueSnapshot, source: "sse" | "http") => {
+      if (incoming.sessionId !== selectedSessionIdRef.current) {
+        return;
+      }
+      setSessionQueue((prev) =>
+        mergeSessionQueueSnapshot(prev, incoming, source),
+      );
+    },
+    [],
+  );
   const resolveStreamRequest = useRef<
     ((request: PendingInteraction) => void) | null
   >(null);
@@ -543,6 +582,7 @@ export function App() {
             setForkDialog(null);
             setDeleteDialog(null);
             setForkFallbackError(null);
+            setSessionQueue(null);
             readingPositions.current.clear();
             activityMemory.current.clear();
             connectionVersion.current++;
@@ -590,6 +630,7 @@ export function App() {
       setForkDialog(null);
       setDeleteDialog(null);
       setForkFallbackError(null);
+      setSessionQueue(null);
       readingPositions.current.clear();
       activityMemory.current.clear();
       connectionVersion.current++;
@@ -695,6 +736,7 @@ export function App() {
     ) {
       selectedSessionIdRef.current = null;
       setSelectedSessionId(null);
+      setSessionQueue(null);
       setPeerStreamError(null);
     }
     setForkDialog((prev) =>
@@ -894,6 +936,7 @@ export function App() {
       }
       selectedSessionIdRef.current = null;
       setSelectedSessionId(null);
+      setSessionQueue(null);
 
       const pendingOpt = optimisticUserMessageRef.current;
       if (pendingOpt && pendingOpt.sessionId === sessionId) {
@@ -1699,6 +1742,7 @@ export function App() {
       setTranscriptReplay(null);
       setEvents([]);
       setPendingInteractions([]);
+      setSessionQueue(null);
       setPeerStreamError(null);
       highestSeqRef.current = 0;
       setSessionConn("offline");
@@ -1709,6 +1753,7 @@ export function App() {
     if (sessionChanged) {
       subscription.current = {};
       setHistory({ outcomes: [] });
+      setSessionQueue(null);
     }
     if (selectedEndpointDegraded) {
       if (sessionChanged) {
@@ -1716,6 +1761,7 @@ export function App() {
         prevStreamSessionIdRef.current = selectedSessionId;
         setEvents([]);
         setPendingInteractions([]);
+        setSessionQueue(null);
         highestSeqRef.current = 0;
       }
       setSessionConn("offline");
@@ -2097,6 +2143,27 @@ export function App() {
         }
       });
 
+      source.addEventListener("queue_state", (raw: MessageEvent) => {
+        if (closed || source !== stream) {
+          return;
+        }
+        try {
+          const snapshot = JSON.parse(raw.data) as SessionQueueSnapshot;
+          if (
+            snapshot &&
+            typeof snapshot.sessionId === "string" &&
+            snapshot.sessionId === selectedSessionId &&
+            typeof snapshot.generation === "string" &&
+            typeof snapshot.revision === "number" &&
+            Array.isArray(snapshot.items)
+          ) {
+            applySessionQueue(snapshot, "sse");
+          }
+        } catch {
+          // Ignore malformed queue_state payload.
+        }
+      });
+
       source.onerror = () => {
         if (
           closed ||
@@ -2206,6 +2273,7 @@ export function App() {
     drafts,
     checkAuth,
     handleDeadSelectedSession,
+    applySessionQueue,
   ]);
 
   const handleSelectNewChatEndpoint = useCallback(
@@ -3245,6 +3313,11 @@ export function App() {
         )
           throw new Error("Delivery unconfirmed");
       } catch (err) {
+        if (err instanceof ApiError && err.code === "queue_conflict") {
+          void fetchSessionQueue(selectedSessionId)
+            .then((snap) => applySessionQueue(snap, "http"))
+            .catch(() => undefined);
+        }
         handleControlError(err);
         throw err;
       } finally {
@@ -3255,7 +3328,7 @@ export function App() {
           refreshReply();
       }
     },
-    [selectedSessionId, handleControlError, refreshReply],
+    [selectedSessionId, applySessionQueue, handleControlError, refreshReply],
   );
 
   const handleOpenForkDialog = useCallback(
@@ -3838,6 +3911,136 @@ export function App() {
     }
   }, [selectedSessionId, handleControlError, handleDeadSelectedSession]);
 
+  const handleQueueMutationError = useCallback(
+    (
+      targetId: string,
+      err: unknown,
+      options?: { refreshOnItemNotFound?: boolean },
+    ) => {
+      if (
+        err instanceof ApiError &&
+        (err.code === "queue_conflict" ||
+          (options?.refreshOnItemNotFound &&
+            err.code === "queue_item_not_found"))
+      ) {
+        void fetchSessionQueue(targetId)
+          .then((snap) => applySessionQueue(snap, "http"))
+          .catch(() => undefined);
+      } else if (err instanceof ApiError && err.status === 404) {
+        handleDeadSelectedSession(targetId);
+      } else {
+        handleControlError(err);
+      }
+    },
+    [applySessionQueue, handleControlError, handleDeadSelectedSession],
+  );
+
+  const handleEnqueueMessage = useCallback(
+    async (text: string, clientRequestId?: string) => {
+      if (!selectedSessionId) {
+        return;
+      }
+      const targetId = selectedSessionId;
+      try {
+        const result = await enqueueSessionMessage(targetId, {
+          text,
+          clientRequestId,
+        });
+        applySessionQueue(result.queue, "http");
+      } catch (err) {
+        handleQueueMutationError(targetId, err);
+        throw err;
+      }
+    },
+    [selectedSessionId, applySessionQueue, handleQueueMutationError],
+  );
+
+  const handleUpdateQueueItem = useCallback(
+    async (itemId: string, text: string) => {
+      if (!selectedSessionId) {
+        return;
+      }
+      const targetId = selectedSessionId;
+      try {
+        const result = await updateSessionQueueItem(targetId, itemId, text);
+        applySessionQueue(result.queue, "http");
+      } catch (err) {
+        handleQueueMutationError(targetId, err, {
+          refreshOnItemNotFound: true,
+        });
+        throw err;
+      }
+    },
+    [selectedSessionId, applySessionQueue, handleQueueMutationError],
+  );
+
+  const handleDeleteQueueItem = useCallback(
+    async (itemId: string) => {
+      if (!selectedSessionId) {
+        return;
+      }
+      const targetId = selectedSessionId;
+      try {
+        const snapshot = await deleteSessionQueueItem(targetId, itemId);
+        applySessionQueue(snapshot, "http");
+      } catch (err) {
+        handleQueueMutationError(targetId, err, {
+          refreshOnItemNotFound: true,
+        });
+        throw err;
+      }
+    },
+    [selectedSessionId, applySessionQueue, handleQueueMutationError],
+  );
+
+  const handleReorderQueueItems = useCallback(
+    async (itemIds: string[]) => {
+      if (!selectedSessionId) {
+        return;
+      }
+      const targetId = selectedSessionId;
+      try {
+        const snapshot = await reorderSessionQueue(targetId, itemIds);
+        applySessionQueue(snapshot, "http");
+      } catch (err) {
+        handleQueueMutationError(targetId, err);
+        throw err;
+      }
+    },
+    [selectedSessionId, applySessionQueue, handleQueueMutationError],
+  );
+
+  const handleResumeQueue = useCallback(
+    async (input?: ResumeSessionQueueInput) => {
+      if (!selectedSessionId) {
+        return;
+      }
+      const targetId = selectedSessionId;
+      try {
+        const snapshot = await resumeSessionQueue(targetId, input);
+        applySessionQueue(snapshot, "http");
+      } catch (err) {
+        handleQueueMutationError(targetId, err);
+        throw err;
+      }
+    },
+    [selectedSessionId, applySessionQueue, handleQueueMutationError],
+  );
+
+  const handleClearQueue = useCallback(async () => {
+    if (!selectedSessionId) {
+      return;
+    }
+    const targetId = selectedSessionId;
+    try {
+      const snapshot = await clearSessionQueue(targetId);
+      applySessionQueue(snapshot, "http");
+    } catch (err) {
+      handleQueueMutationError(targetId, err);
+      throw err;
+    }
+  }, [selectedSessionId, applySessionQueue, handleQueueMutationError]);
+
   const handleRespondInteraction = useCallback(
     async (requestId: string, reply: InteractionReply) => {
       const submitted = pendingInteractions.find(
@@ -4418,6 +4621,17 @@ export function App() {
                 onUpdateSessionConfig={handleUpdateSessionConfig}
                 onRefreshSession={handleRefreshSelectedSession}
                 onSendMessage={handleSendMessage}
+                sessionQueue={
+                  sessionQueue?.sessionId === selectedSessionId
+                    ? sessionQueue
+                    : null
+                }
+                onEnqueueMessage={handleEnqueueMessage}
+                onUpdateQueueItem={handleUpdateQueueItem}
+                onDeleteQueueItem={handleDeleteQueueItem}
+                onReorderQueueItems={handleReorderQueueItems}
+                onResumeQueue={handleResumeQueue}
+                onClearQueue={handleClearQueue}
                 onInterruptTurn={handleInterruptTurn}
                 onRespondInteraction={handleRespondInteraction}
                 onToggleAwayMode={handleToggleAwayMode}

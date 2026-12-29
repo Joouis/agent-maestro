@@ -1461,4 +1461,93 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("CopilotDriver emits onTurnFinished outcomes (completed/interrupted/failed) and distinguishes post-write uncertainDispatch from pre-write close", async () => {
+    const sessId = "57575757-5757-4575-8575-575757575757";
+    await seedCopilotSession(tmpDir, sessId, workspaceDir);
+
+    const finished: Array<import("../../agents/types").TurnFinishedEvent> = [];
+    let promptFailureMode: "none" | "write-error" | "pre-write-closed" = "none";
+    const transports: ScriptedAcpTransport[] = [];
+
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 6100 + transports.length,
+          onSend(msg) {
+            if (msg.method === "session/prompt") {
+              if (promptFailureMode === "write-error") {
+                throw new Error("EPIPE during write");
+              }
+              if (promptFailureMode === "pre-write-closed") {
+                t.simulateCrash("transport closed before write");
+                throw new Error("transport closed");
+              }
+            }
+            return false;
+          },
+        });
+        transports.push(t);
+        return t;
+      },
+    });
+    driver.setOnTurnFinished((ev) => finished.push(ev));
+
+    try {
+      // 1. Clean end_turn -> completed.
+      await driver.sendMessage(sessId, { text: "Turn 1" });
+      assert.strictEqual(driver.hasActiveManagedTurn(sessId), true);
+      const snap = await driver.getSession(sessId);
+      assert.strictEqual(snap?.capabilities.queueMessage, true);
+      transports[0].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(driver.hasActiveManagedTurn(sessId), false);
+      assert.strictEqual(finished.at(-1)?.outcome, "completed");
+
+      // 2. Cancelled stopReason -> interrupted.
+      await driver.sendMessage(sessId, { text: "Turn 2" });
+      transports[0].resolvePrompt("cancelled");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(finished.at(-1)?.outcome, "interrupted");
+
+      // 3. Non-end_turn stopReason (max_tokens) -> failed.
+      await driver.sendMessage(sessId, { text: "Turn 3" });
+      transports[0].resolvePrompt("max_tokens");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(finished.at(-1)?.outcome, "failed");
+
+      // 4. Write error during session/prompt sets uncertainDispatch: true so Host queue
+      //    pauses as deliveryUncertain instead of auto-retrying.
+      promptFailureMode = "write-error";
+      await assert.rejects(
+        driver.sendMessage(sessId, { text: "Turn 4 uncertain" }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable" &&
+          err.uncertainDispatch === true,
+      );
+
+      // 5. Definite pre-write closed client does NOT mark uncertainDispatch.
+      promptFailureMode = "none";
+      await driver.sendMessage(sessId, { text: "Warm new child" });
+      const live2 = transports[transports.length - 1];
+      live2.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+      live2.simulateCrash("exited before next write");
+      await new Promise((r) => setTimeout(r, 15));
+      // Next sendMessage spawns a fresh client cleanly instead of throwing uncertainDispatch.
+      const res = await driver.sendMessage(sessId, {
+        text: "Fresh after crash",
+      });
+      assert.strictEqual(res.action, "started");
+      transports[transports.length - 1].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 15));
+    } finally {
+      driver.dispose();
+    }
+  });
 });

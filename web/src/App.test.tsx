@@ -3144,3 +3144,150 @@ it("restores focus to the actions trigger when cancelling Fork or Delete opened 
   });
   expect(document.activeElement).toBe(actionsTrigger);
 });
+
+it("merges SSE queue_state snapshots by (generation, revision), ignores stale revisions, accepts new generation, and clears queue on confirmed delete", async () => {
+  const view = await renderLiveConversation({
+    agentId: "copilot",
+    mode: "running",
+    managed: true,
+    deletable: true,
+  });
+
+  // Emit generation "g1" revision 2 via SSE.
+  await act(async () => {
+    view.currentStream().send("queue_state", {
+      sessionId: view.row.id,
+      backend: "host",
+      generation: "g1",
+      revision: 2,
+      items: [
+        {
+          id: "q1",
+          text: "Rev 2 item",
+          status: "queued",
+          createdAt: "2026-12-15T00:00:01Z",
+          updatedAt: "2026-12-15T00:00:01Z",
+          editable: true,
+        },
+      ],
+      paused: false,
+      canResume: false,
+      writable: true,
+      canEnqueue: true,
+    });
+  });
+  expect(screen.getByText("Rev 2 item")).toBeTruthy();
+
+  // Stale revision 1 in same generation MUST be ignored.
+  await act(async () => {
+    view.currentStream().send("queue_state", {
+      sessionId: view.row.id,
+      backend: "host",
+      generation: "g1",
+      revision: 1,
+      items: [
+        {
+          id: "q0",
+          text: "Stale rev 1 item",
+          status: "queued",
+          createdAt: "2026-12-15T00:00:00Z",
+          updatedAt: "2026-12-15T00:00:00Z",
+          editable: true,
+        },
+      ],
+      paused: false,
+      canResume: false,
+      writable: true,
+      canEnqueue: true,
+    });
+  });
+  expect(screen.getByText("Rev 2 item")).toBeTruthy();
+  expect(screen.queryByText("Stale rev 1 item")).toBeNull();
+
+  // New generation "g2" with lower revision 1 MUST be accepted (server restart).
+  await act(async () => {
+    view.currentStream().send("queue_state", {
+      sessionId: view.row.id,
+      backend: "host",
+      generation: "g2",
+      revision: 1,
+      items: [
+        {
+          id: "q2",
+          text: "Restarted gen 2 item",
+          status: "queued",
+          createdAt: "2026-12-15T00:01:00Z",
+          updatedAt: "2026-12-15T00:01:00Z",
+          editable: true,
+        },
+      ],
+      paused: true,
+      pauseReason: "restarted",
+      canResume: true,
+      writable: true,
+      canEnqueue: true,
+    });
+  });
+  expect(screen.getByText("Restarted gen 2 item")).toBeTruthy();
+
+  // Confirmed deletion clears the queue tray cleanly.
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      deleted: true,
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByTestId("session-queue-tray")).toBeNull();
+  });
+});
+
+it("refreshes session queue snapshot on 409 queue_conflict during normal Send", async () => {
+  const fetchQueueSpy = vi.spyOn(api, "fetchSessionQueue");
+  const sendSpy = vi.spyOn(api, "sendSessionMessage");
+  try {
+    const view = await renderLiveConversation({
+      agentId: "codex",
+      mode: "idle",
+      managed: false,
+    });
+    const coldSnap = {
+      sessionId: view.row.id,
+      backend: "native" as const,
+      generation: "g-codex",
+      revision: 5,
+      items: [
+        {
+          id: "cx-cold-1",
+          text: "Persisted Codex prompt",
+          status: "queued" as const,
+          createdAt: "2026-12-15T00:00:00Z",
+          updatedAt: "2026-12-15T00:00:00Z",
+          editable: true,
+        },
+      ],
+      paused: true,
+      pauseReason: "native_resumes_on_load" as const,
+      canResume: true,
+      writable: true,
+      canEnqueue: false,
+    };
+    sendSpy.mockRejectedValueOnce(
+      new api.ApiError(409, "Codex has queued messages", "queue_conflict"),
+    );
+    fetchQueueSpy.mockResolvedValueOnce(coldSnap);
+
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "Normal send" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(fetchQueueSpy).toHaveBeenCalledWith(view.row.id);
+    });
+    expect(await screen.findByText("Persisted Codex prompt")).toBeTruthy();
+  } finally {
+    fetchQueueSpy.mockRestore();
+    sendSpy.mockRestore();
+  }
+});

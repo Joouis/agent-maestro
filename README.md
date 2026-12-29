@@ -62,6 +62,8 @@ Expand an agent in **Environment Doctor** to see its session directory and avail
 
 Approval choices depend on the agent. **Allow once** applies to one request. Review the scope shown for **Allow for session** or **Allow and remember** before choosing it. **Decline** denies just the request. **Stop turn** ends the current turn.
 
+While a turn is running, you can queue follow-up messages to run in order after it finishes — edit, reorder, remove, or clear them in the queue tray above the input. Claude Code, GitHub Copilot, and Antigravity CLI queues pause on turn failure, stop, or restart with one-click **Continue**; Codex uses its native thread queue alongside mid-turn **Steer**.
+
 Follow progress in the conversation. Expand a live tool summary to inspect individual calls. After a confirmed turn, choose **Worked for**, **Failed** or **Stopped** to revisit its activity. [Review a conversation](docs/user-guide.md#review-a-conversation)
 
 When you open Podium directly on the session computer via localhost, you can [preview supported files](docs/podium/experience.md#local-file-previews) outside open folders without changing any settings. Remote connections and paired sessions still follow the workspace limits on the session computer.

@@ -9,6 +9,8 @@ import type {
   EndpointPublicView,
   EndpointTestResult,
   EndpointsListResponse,
+  EnqueueSessionMessageInput,
+  EnqueueSessionMessageResult,
   ForkSessionInput,
   ForkSessionResult,
   InteractionReply,
@@ -21,14 +23,17 @@ import type {
   PodiumWorkspacesResponse,
   PushSubscriptionPublicView,
   PushTestResult,
+  ResumeSessionQueueInput,
   SendMessageMode,
   SendMessageResult,
   SessionConfigOptions,
+  SessionQueueSnapshot,
   TurnOutcome,
   UnifiedEvent,
   UnifiedSession,
   UpdateEndpointInput,
   UpdateSessionConfigInput,
+  UpdateSessionQueueItemResult,
   UpsertPushSubscriptionInput,
 } from "./types";
 
@@ -388,7 +393,7 @@ async function requestTurnAction<T>(
   path: string,
   body?: object,
   options?: {
-    method?: "POST" | "DELETE";
+    method?: "POST" | "PATCH" | "DELETE";
     timeoutTarget?: "conversation" | "session list";
   },
 ): Promise<T> {
@@ -481,6 +486,95 @@ export function respondToInteraction(
     `/api/v1/sessions/${encodedId}/interactions/${encodedRequestId}`,
     reply,
   );
+}
+
+export function fetchSessionQueue(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  return requestJson<SessionQueueSnapshot>(
+    `/api/v1/sessions/${encodedId}/queue`,
+    { cache: "no-store", signal },
+  );
+}
+
+export function enqueueSessionMessage(
+  sessionId: string,
+  input: EnqueueSessionMessageInput,
+): Promise<EnqueueSessionMessageResult> {
+  const encodedId = encodeURIComponent(sessionId);
+  return requestTurnAction<EnqueueSessionMessageResult>(
+    `/api/v1/sessions/${encodedId}/queue`,
+    {
+      text: input.text,
+      clientRequestId: input.clientRequestId ?? generateClientRequestId(),
+    },
+  );
+}
+
+export function updateSessionQueueItem(
+  sessionId: string,
+  itemId: string,
+  text: string,
+): Promise<UpdateSessionQueueItemResult> {
+  const encodedId = encodeURIComponent(sessionId);
+  const encodedItemId = encodeURIComponent(itemId);
+  return requestTurnAction<UpdateSessionQueueItemResult>(
+    `/api/v1/sessions/${encodedId}/queue/${encodedItemId}`,
+    { text },
+    { method: "PATCH" },
+  );
+}
+
+export async function deleteSessionQueueItem(
+  sessionId: string,
+  itemId: string,
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  const encodedItemId = encodeURIComponent(itemId);
+  const result = await requestTurnAction<{ queue: SessionQueueSnapshot }>(
+    `/api/v1/sessions/${encodedId}/queue/${encodedItemId}`,
+    undefined,
+    { method: "DELETE" },
+  );
+  return result.queue;
+}
+
+export async function reorderSessionQueue(
+  sessionId: string,
+  itemIds: string[],
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  const result = await requestTurnAction<{ queue: SessionQueueSnapshot }>(
+    `/api/v1/sessions/${encodedId}/queue/reorder`,
+    { itemIds },
+  );
+  return result.queue;
+}
+
+export async function resumeSessionQueue(
+  sessionId: string,
+  input?: ResumeSessionQueueInput,
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  const result = await requestTurnAction<{ queue: SessionQueueSnapshot }>(
+    `/api/v1/sessions/${encodedId}/queue/resume`,
+    input ?? {},
+  );
+  return result.queue;
+}
+
+export async function clearSessionQueue(
+  sessionId: string,
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  const result = await requestTurnAction<{ queue: SessionQueueSnapshot }>(
+    `/api/v1/sessions/${encodedId}/queue`,
+    undefined,
+    { method: "DELETE" },
+  );
+  return result.queue;
 }
 
 export function configureCopilot(action: "install" | "repair" | "uninstall") {

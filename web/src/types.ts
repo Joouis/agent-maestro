@@ -28,6 +28,7 @@ export interface AgentCapabilities {
   discoverSessions: boolean;
   liveTail: boolean;
   sendMessage: boolean;
+  queueMessage?: boolean;
   replyToExternalSession?: boolean;
   steerTurn: boolean;
   approveInteraction: boolean;
@@ -155,6 +156,67 @@ export interface SendMessageResult {
   action: "started" | "steered" | "submitted";
   receiptId?: string;
   turnId?: string;
+}
+
+export type QueueBackend = "native" | "host";
+
+export type QueuedItemStatus = "queued" | "dispatching";
+
+export type QueuePauseReason =
+  | "turn_failed"
+  | "interrupted"
+  | "session_busy"
+  | "dispatch_failed"
+  | "restarted"
+  | "delivery_uncertain"
+  | "read_only_owner"
+  | "native_resumes_on_load";
+
+export interface QueuedMessageItem {
+  id: string;
+  text: string;
+  status: QueuedItemStatus;
+  createdAt?: string;
+  updatedAt?: string;
+  deliveryUncertain?: boolean;
+  editable: boolean;
+  attachmentSummary?: string;
+}
+
+export interface SessionQueueSnapshot {
+  sessionId: string;
+  backend: QueueBackend;
+  generation: string;
+  revision: number;
+  items: QueuedMessageItem[];
+  paused: boolean;
+  pauseReason?: QueuePauseReason;
+  lastError?: string;
+  canResume: boolean;
+  writable: boolean;
+  canEnqueue: boolean;
+  error?: string;
+}
+
+export interface EnqueueSessionMessageInput {
+  text: string;
+  clientRequestId?: string;
+}
+
+export interface EnqueueSessionMessageResult {
+  item: QueuedMessageItem;
+  queue: SessionQueueSnapshot;
+  deduplicated?: boolean;
+}
+
+export interface UpdateSessionQueueItemResult {
+  item: QueuedMessageItem;
+  queue: SessionQueueSnapshot;
+}
+
+export interface ResumeSessionQueueInput {
+  confirmUncertainHead?: boolean;
+  expectedUncertainItemId?: string;
 }
 
 export interface CreateSessionInput {

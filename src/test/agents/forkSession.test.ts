@@ -323,6 +323,8 @@ suite("Session Fork Drivers", () => {
             const t = new MockCodexTransport((msg, tr) => {
               if (msg.method === "initialize") {
                 tr.emit({ id: msg.id, result: { protocolVersion: 1 } });
+              } else if (msg.method === "thread/queue/list") {
+                tr.emit({ id: msg.id, result: { data: [] } });
               } else if (msg.method === "thread/resume") {
                 resumeCalls.push(msg.params as Record<string, unknown>);
                 tr.emit({

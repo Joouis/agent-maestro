@@ -4,6 +4,8 @@ import { EventEmitter } from "events";
 
 import {
   type ClaudeControlRequestMessage,
+  ClaudePreWriteClosedError,
+  ClaudePromptWriteError,
   type ClaudeResultMessage,
   ClaudeStreamClient,
   ClaudeStreamError,
@@ -270,9 +272,12 @@ suite("ClaudeStreamClient & cliSpawn Test Suite", () => {
     });
     assert.strictEqual(client.isOpen, true);
 
-    client.sendUserMessage("Hello Claude");
+    const sentUuid = client.sendUserMessage("Hello Claude");
+    assert.strictEqual(typeof sentUuid, "string");
+    assert.ok(sentUuid.length > 0);
     assert.deepStrictEqual(transport.sent[1], {
       type: "user",
+      uuid: sentUuid,
       message: { role: "user", content: "Hello Claude" },
     });
 
@@ -461,6 +466,69 @@ suite("ClaudeStreamClient & cliSpawn Test Suite", () => {
     assert.ok(
       closeReason === undefined || typeof closeReason === "string",
       "close handler either fired cleanly or client closed",
+    );
+  });
+
+  test("sendUserMessageConfirmed distinguishes pre-write closed from mid-write failure", async () => {
+    let asyncMode: "ok" | "pre-closed" | "write-error" = "ok";
+    const transport: ClaudeStreamTransport & {
+      emit: (obj: Record<string, unknown>) => void;
+    } = (() => {
+      const base = new MockClaudeTransport({
+        onSend(msg, t) {
+          if (msg.type === "control_request") {
+            queueMicrotask(() => {
+              t.emit({
+                type: "control_response",
+                response: {
+                  subtype: "success",
+                  request_id: msg.request_id,
+                  response: { pid: 5050 },
+                },
+              });
+            });
+          }
+        },
+      });
+      return Object.assign(base, {
+        async sendAsync(line: string): Promise<void> {
+          if (asyncMode === "pre-closed") {
+            throw new ClaudePreWriteClosedError("already closed");
+          }
+          if (asyncMode === "write-error") {
+            throw new Error("EPIPE partway through write");
+          }
+          base.send(line);
+        },
+      });
+    })();
+
+    const client = new ClaudeStreamClient({
+      sessionId: "sess-write-confirm",
+      cwd: "/workspace/demo",
+      transport,
+    });
+    await client.connect();
+
+    const okUuid = await client.sendUserMessageConfirmed("hello");
+    assert.ok(okUuid.length > 0);
+
+    asyncMode = "pre-closed";
+    await assert.rejects(
+      () => client.sendUserMessageConfirmed("retry-safe"),
+      (err: unknown) => err instanceof ClaudePreWriteClosedError,
+    );
+
+    asyncMode = "write-error";
+    await assert.rejects(
+      () => client.sendUserMessageConfirmed("uncertain"),
+      (err: unknown) => err instanceof ClaudePromptWriteError,
+    );
+
+    client.close();
+    await assert.rejects(
+      () => client.sendUserMessageConfirmed("after-close"),
+      (err: unknown) => err instanceof ClaudePreWriteClosedError,
     );
   });
 });

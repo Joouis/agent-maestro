@@ -1098,7 +1098,8 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
           err instanceof AgentControlError && err.code === "turn_not_running",
       );
 
-      // 2. Waiting on question -> interrupt denies pending can_use_tool with interrupt: true (no separate interrupt RPC)
+      // 2. Waiting on question -> interrupt denies pending can_use_tool with interrupt: true
+      //    and sends a best-effort `interrupt` (`cancel_queued: true`) so any message queued behind a background task is also cancelled.
       await driver.sendMessage(sessId, { text: "Ask and interrupt" });
       const interruptCallsBefore = transportRef.sent.filter(
         (m) =>
@@ -1125,22 +1126,34 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
             e.resolution.outcome === "cancelled",
         ),
       );
-      const interruptCallsAfter = transportRef.sent.filter(
+      const interruptRequestsAfter = transportRef.sent.filter(
         (m) =>
           m.type === "control_request" &&
           (m.request as Record<string, unknown>)?.subtype === "interrupt",
-      ).length;
+      );
       assert.strictEqual(
-        interruptCallsAfter,
-        interruptCallsBefore,
-        "unified Stop during waiting_* should deny pending can_use_tool instead of sending separate interrupt RPC",
+        interruptRequestsAfter.length,
+        interruptCallsBefore + 1,
+        "unified Stop during waiting_* should also issue follow-up cancel_queued interrupt",
+      );
+      assert.strictEqual(
+        (
+          interruptRequestsAfter[interruptRequestsAfter.length - 1]
+            .request as Record<string, unknown>
+        )?.cancel_queued,
+        true,
       );
 
-      const lastSent = transportRef.sent[transportRef.sent.length - 1] as {
+      const denySent = transportRef.sent.find(
+        (m) =>
+          m.type === "control_response" &&
+          (m.response as Record<string, unknown>)?.request_id === "req-q-int",
+      ) as {
         response: { response: { behavior: string; interrupt: boolean } };
       };
-      assert.strictEqual(lastSent.response.response.behavior, "deny");
-      assert.strictEqual(lastSent.response.response.interrupt, true);
+      assert.ok(denySent);
+      assert.strictEqual(denySent.response.response.behavior, "deny");
+      assert.strictEqual(denySent.response.response.interrupt, true);
 
       transportRef.emitResult({
         subtype: "error_during_execution",
@@ -2664,6 +2677,323 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         (err: unknown) =>
           err instanceof AgentControlError && err.code === "unsupported",
       );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("ClaudeDriver Scenario 5: cancel_queued interrupt receipt, UUID/origin result filtering, pending-approval cancel_queued, and conservative queueOutcome", async () => {
+    const sessId = "93939393-9393-4939-8939-939393939393";
+    await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
+
+    const finishedEvents: Array<
+      import("../../agents/types").TurnFinishedEvent
+    > = [];
+    const interruptRequests: Array<Record<string, unknown>> = [];
+    let nextInterruptReceipt: Record<string, unknown> = {};
+    const spawned: ScriptedClaudeTransport[] = [];
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createStreamClient: (opts) => {
+        const transport = new ScriptedClaudeTransport({
+          pid: 8100 + spawned.length,
+          initializePid: 8200 + spawned.length,
+          onControlSend: (req, reqId, t) => {
+            if (req.subtype === "interrupt") {
+              interruptRequests.push(req);
+              const payload = nextInterruptReceipt;
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: payload,
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        spawned.push(transport);
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+    driver.setOnTurnFinished((ev) => finishedEvents.push(ev));
+
+    try {
+      // 1. Send human user message -> verify uuid is attached on wire.
+      await driver.sendMessage(sessId, { text: "Human turn 1" });
+      const transport = spawned[0];
+      const userFrame1 = transport.sent.find((m) => m.type === "user");
+      const uuid1 = String(userFrame1?.uuid ?? "");
+      assert.ok(uuid1.length > 0, "user frame must carry a uuid");
+      assert.strictEqual(driver.hasActiveManagedTurn(sessId), true);
+
+      // 2. Unrelated background-task result (mismatched user_message_uuids & non-human origin)
+      //    MUST be ignored without mutating status or emitting onTurnFinished.
+      transport.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        stop_reason: "end_turn",
+        terminal_reason: "completed",
+        user_message_uuids: ["bg-task-uuid-999"],
+        origin: { kind: "task-notification" },
+      });
+      transport.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        stop_reason: "end_turn",
+        terminal_reason: "completed",
+        origin: { kind: "task-notification" },
+      });
+      transport.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        stop_reason: "end_turn",
+        terminal_reason: "completed",
+        origin_kind: "task_notification",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(driver.hasActiveManagedTurn(sessId), true);
+      assert.strictEqual(finishedEvents.length, 0);
+
+      // 3. Scenario 5: Stop while Podium's message is queued behind a background task.
+      //    `interrupt` sends `cancel_queued: true`; receipt naming `uuid1` finishes turn immediately as interrupted.
+      nextInterruptReceipt = { cancelled: [uuid1] };
+      await driver.interruptTurn(sessId);
+      assert.strictEqual(
+        interruptRequests[interruptRequests.length - 1]?.cancel_queued,
+        true,
+      );
+      assert.strictEqual(driver.hasActiveManagedTurn(sessId), false);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(finishedEvents.length, 1);
+      assert.strictEqual(finishedEvents[0].outcome, "interrupted");
+
+      // 4. Conservative queueOutcome: `stop_reason: "max_tokens"` emits `outcome: "failed"` for Host queue
+      //    without breaking normal turn lifecycle, whereas clean `end_turn` emits `"completed"`.
+      nextInterruptReceipt = {};
+      await driver.sendMessage(sessId, { text: "Turn hitting max tokens" });
+      const userFrame2 = transport.sent.filter((m) => m.type === "user").at(-1);
+      const uuid2 = String(userFrame2?.uuid ?? "");
+      transport.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        stop_reason: "max_tokens",
+        terminal_reason: "max_tokens",
+        user_message_uuids: [uuid2],
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(finishedEvents.length, 2);
+      assert.strictEqual(finishedEvents[1].outcome, "failed");
+
+      // Clean end_turn emits completed.
+      await driver.sendMessage(sessId, { text: "Clean turn" });
+      const userFrame3 = transport.sent.filter((m) => m.type === "user").at(-1);
+      const uuid3 = String(userFrame3?.uuid ?? "");
+      transport.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        stop_reason: "end_turn",
+        terminal_reason: "completed",
+        user_message_uuids: [uuid3],
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(finishedEvents.length, 3);
+      assert.strictEqual(finishedEvents[2].outcome, "completed");
+
+      // 5. Pending-approval Stop path also sends `cancel_queued: true`.
+      await driver.sendMessage(sessId, { text: "Approval turn" });
+      const userFrame4 = transport.sent.filter((m) => m.type === "user").at(-1);
+      const uuid4 = String(userFrame4?.uuid ?? "");
+      transport.emitCanUseTool("ctrl-approve-1", {
+        tool_name: "Bash",
+        input: { command: "echo hi" },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      nextInterruptReceipt = { cancelled: [uuid4] };
+      await driver.interruptTurn(sessId);
+      assert.strictEqual(
+        interruptRequests[interruptRequests.length - 1]?.cancel_queued,
+        true,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(finishedEvents.length, 4);
+      assert.strictEqual(finishedEvents[3].outcome, "interrupted");
+
+      // 6. Idle stray `origin: { kind: "human" }` result emitted AFTER turn already finished
+      //    must be ignored and MUST NOT trigger a duplicate `onTurnFinished`!
+      transport.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        stop_reason: "end_turn",
+        terminal_reason: "completed",
+        origin: { kind: "human" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(finishedEvents.length, 4);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("ClaudeDriver marks mid-write stdin failure as uncertainDispatch while keeping pre-write closed errors non-uncertain", async () => {
+    const sessId = "94949494-9494-4949-8949-949494949494";
+    await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
+
+    let nextWriteFailure: "none" | "pre-closed" | "write-error" = "write-error";
+    const { ClaudePreWriteClosedError, ClaudePromptWriteError } =
+      await import("../../agents/drivers/claudeStreamClient");
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createStreamClient: (opts) => {
+        const base = new ScriptedClaudeTransport({
+          pid: 9100,
+          initializePid: 9200,
+        });
+        const transport = Object.assign(base, {
+          async sendAsync(line: string): Promise<void> {
+            const parsed = JSON.parse(line) as { type?: string };
+            if (parsed.type === "user") {
+              if (nextWriteFailure === "write-error") {
+                throw new ClaudePromptWriteError("broken pipe mid-write");
+              }
+              if (nextWriteFailure === "pre-closed") {
+                throw new ClaudePreWriteClosedError("stdin already closed");
+              }
+            }
+            base.send(line);
+          },
+        });
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      await assert.rejects(
+        () => driver.sendMessage(sessId, { text: "Mid-write fail" }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable" &&
+          err.uncertainDispatch === true,
+      );
+
+      nextWriteFailure = "pre-closed";
+      await assert.rejects(
+        () => driver.sendMessage(sessId, { text: "Pre-write closed" }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable" &&
+          err.uncertainDispatch !== true,
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("ClaudeDriver sets activeUserMessageUuid before awaiting stdin confirmation so stray results are ignored and mid-write Stop matches cancellation receipt", async () => {
+    const sessId = "95959595-9595-4959-8959-959595959595";
+    await writeClaudeSession(tmpDir, sessId, { cwd: workspaceDir });
+
+    let releaseWrite!: () => void;
+    let writeStartedResolve!: () => void;
+    const writeStarted = new Promise<void>((r) => {
+      writeStartedResolve = r;
+    });
+    let capturedPromptUuid = "";
+    let transportRef!: ScriptedClaudeTransport;
+    const finishedEvents: Array<{ nativeId: string; outcome: string }> = [];
+
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createStreamClient: (opts) => {
+        const base = new ScriptedClaudeTransport({
+          pid: 9300,
+          initializePid: 9400,
+          onControlSend: (req, reqId, t) => {
+            if (req.subtype === "interrupt") {
+              queueMicrotask(() => {
+                t.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { cancelled: [capturedPromptUuid] },
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        transportRef = base;
+        const transport = Object.assign(base, {
+          async sendAsync(line: string): Promise<void> {
+            const parsed = JSON.parse(line) as { type?: string; uuid?: string };
+            if (parsed.type === "user") {
+              capturedPromptUuid = String(parsed.uuid ?? "");
+              writeStartedResolve();
+              await new Promise<void>((resolve) => {
+                releaseWrite = resolve;
+              });
+            }
+            base.send(line);
+          },
+        });
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+    driver.setOnTurnFinished((ev) => finishedEvents.push(ev));
+
+    try {
+      const sendP = driver.sendMessage(sessId, { text: "Pending stdin write" });
+      await writeStarted;
+      assert.ok(capturedPromptUuid.length > 0);
+
+      // 1. While stdin confirmation is still pending, a stray result with another UUID
+      //    must be IGNORED (must NOT finish or advance the turn).
+      transportRef.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        stop_reason: "end_turn",
+        terminal_reason: "completed",
+        user_message_uuids: ["unrelated-prev-uuid"],
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(
+        finishedEvents.length,
+        0,
+        "stray result carrying another UUID must be ignored while write confirmation is pending",
+      );
+
+      // 2. Calling interruptTurn while stdin confirmation is pending must match
+      //    the pre-assigned prompt UUID in `receipt.cancelled` and finish as interrupted!
+      await driver.interruptTurn(sessId);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(finishedEvents.length, 1);
+      assert.strictEqual(finishedEvents[0].outcome, "interrupted");
+
+      releaseWrite();
+      await sendP;
     } finally {
       driver.dispose();
     }

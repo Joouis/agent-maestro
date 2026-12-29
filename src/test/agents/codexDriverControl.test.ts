@@ -29,12 +29,14 @@ interface RpcCallRecord {
   params: unknown;
 }
 
+type RpcResponse =
+  { result?: unknown; error?: { code: number; message: string } } | undefined;
+
 type RpcHandler = (
   method: string,
   params: unknown,
   transport: ScriptedTransport,
-) =>
-  { result?: unknown; error?: { code: number; message: string } } | undefined;
+) => RpcResponse | Promise<RpcResponse>;
 
 class ScriptedTransport implements CodexRpcTransport {
   readonly calls: RpcCallRecord[] = [];
@@ -65,12 +67,15 @@ class ScriptedTransport implements CodexRpcTransport {
           msg.method === "initialize"
             ? { result: { userAgent: "codex/0.172.0" } }
             : this.handler(msg.method, msg.params, this);
-        if (response) {
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.lineHandler?.(JSON.stringify({ id: msg.id, ...response }));
-            }
-          });
+        const emit = (resolved: RpcResponse) => {
+          if (resolved && !this.closed) {
+            this.lineHandler?.(JSON.stringify({ id: msg.id, ...resolved }));
+          }
+        };
+        if (response instanceof Promise) {
+          void response.then(emit);
+        } else if (response) {
+          queueMicrotask(() => emit(response));
         }
       }
       return;
@@ -2295,6 +2300,1453 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       );
     } finally {
       driver.dispose();
+    }
+  });
+
+  test("CodexDriver native queue CRUD, reorder, pagination, 900 KiB display truncation, non-text editability, debounced thread/queue/changed, and cold-send guard", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000981";
+    await writeRollout(tmpDir, threadId, "Codex native queue thread");
+
+    let queueItems: Array<{
+      id: string;
+      input: Array<Record<string, unknown>>;
+      createdAt: string;
+      updatedAt: string;
+    }> = [
+      {
+        id: "q1",
+        input: [{ type: "text", text: "First persisted item" }],
+        createdAt: "2026-12-11T10:00:00.000Z",
+        updatedAt: "2026-12-11T10:00:00.000Z",
+      },
+      {
+        id: "q2",
+        input: [
+          {
+            type: "text",
+            text: "Mention @file",
+            text_elements: [{ placeholder: "@file" }],
+          },
+        ],
+        createdAt: "2026-12-11T10:00:01.000Z",
+        updatedAt: "2026-12-11T10:00:01.000Z",
+      },
+      {
+        id: "q3",
+        input: [
+          { type: "text", text: "With attachment" },
+          { type: "image", url: "file:///tmp/a.png" },
+        ],
+        createdAt: "2026-12-11T10:00:02.000Z",
+        updatedAt: "2026-12-11T10:00:02.000Z",
+      },
+    ];
+
+    const transports: ScriptedTransport[] = [];
+    const queueSnapshots: Array<
+      import("../../agents/types").SessionQueueSnapshot
+    > = [];
+    const listCalls: Array<{ cursor?: string; limit?: number }> = [];
+    let forceLargePage = false;
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params ?? {}) as Record<string, unknown>;
+          if (method === "thread/queue/list") {
+            const cursor = p.cursor as string | undefined;
+            const limit = p.limit as number | undefined;
+            listCalls.push({ cursor, limit });
+            if (forceLargePage) {
+              const huge = "x".repeat(520 * 1024);
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "big-1",
+                      input: [{ type: "text", text: huge }],
+                      createdAt: "2026-12-11T10:00:00.000Z",
+                      updatedAt: "2026-12-11T10:00:00.000Z",
+                    },
+                    {
+                      id: "big-2",
+                      input: [{ type: "text", text: huge }],
+                      createdAt: "2026-12-11T10:00:01.000Z",
+                      updatedAt: "2026-12-11T10:00:01.000Z",
+                    },
+                  ],
+                  nextCursor: null,
+                },
+              };
+            }
+            if (limit === 1) {
+              return {
+                result: {
+                  data: queueItems.slice(0, 1),
+                  nextCursor: queueItems.length > 1 ? "p2" : null,
+                },
+              };
+            }
+            if (!cursor && queueItems.length > 2) {
+              return {
+                result: {
+                  data: queueItems.slice(0, 2),
+                  nextCursor: "page-2",
+                },
+              };
+            }
+            if (cursor === "page-2") {
+              return {
+                result: {
+                  data: queueItems.slice(2),
+                  nextCursor: null,
+                },
+              };
+            }
+            return { result: { data: queueItems, nextCursor: null } };
+          }
+          if (method === "thread/queue/update") {
+            assert.strictEqual(
+              typeof p.queuedSubmissionId,
+              "string",
+              "thread/queue/update must send queuedSubmissionId",
+            );
+            assert.strictEqual(p.id, undefined);
+            const id = String(p.queuedSubmissionId);
+            const input = p.input as Array<Record<string, unknown>>;
+            assert.ok(
+              Array.isArray(input) &&
+                input[0]?.type === "text" &&
+                Array.isArray(input[0]?.text_elements),
+              "thread/queue/update input must include text_elements array",
+            );
+            const idx = queueItems.findIndex((item) => item.id === id);
+            if (idx < 0) {
+              return {
+                error: { code: -32602, message: "queued message not found" },
+              };
+            }
+            queueItems[idx] = {
+              ...queueItems[idx],
+              input,
+              updatedAt: "2026-12-11T10:01:00.000Z",
+            };
+            return { result: { queuedSubmission: queueItems[idx] } };
+          }
+          if (method === "thread/queue/reorder") {
+            assert.ok(
+              Array.isArray(p.queuedSubmissionIds),
+              "thread/queue/reorder must send queuedSubmissionIds",
+            );
+            assert.strictEqual(p.ids, undefined);
+            const ids = p.queuedSubmissionIds as string[];
+            const byId = new Map(queueItems.map((i) => [i.id, i]));
+            queueItems = ids
+              .map((id) => byId.get(id))
+              .filter((v): v is (typeof queueItems)[number] => Boolean(v));
+            return { result: {} };
+          }
+          if (method === "thread/queue/delete") {
+            assert.strictEqual(
+              typeof p.queuedSubmissionId,
+              "string",
+              "thread/queue/delete must send queuedSubmissionId",
+            );
+            assert.strictEqual(p.id, undefined);
+            const id = String(p.queuedSubmissionId);
+            const existed = queueItems.some((item) => item.id === id);
+            queueItems = queueItems.filter((item) => item.id !== id);
+            return { result: { deleted: existed } };
+          }
+          if (method === "thread/queue/add") {
+            assert.strictEqual(
+              typeof p.clientUserMessageId,
+              "string",
+              "thread/queue/add must send clientUserMessageId",
+            );
+            const input = p.input as Array<Record<string, unknown>>;
+            assert.ok(
+              Array.isArray(input) &&
+                input[0]?.type === "text" &&
+                Array.isArray(input[0]?.text_elements),
+              "thread/queue/add input must include text_elements array",
+            );
+            const added = {
+              id: `q-added-${queueItems.length + 1}`,
+              clientUserMessageId: String(p.clientUserMessageId),
+              input,
+              createdAt: "2026-12-11T10:02:00.000Z",
+              updatedAt: "2026-12-11T10:02:00.000Z",
+            };
+            queueItems.push(added);
+            return { result: { queuedSubmission: added } };
+          }
+          if (method === "thread/resume") {
+            return { result: { thread: { status: { type: "idle" } } } };
+          }
+          if (method === "thread/queue/start") {
+            // Simulate cold-load race where `thread/resume` already started the head item.
+            return {
+              error: {
+                code: -32000,
+                message: "thread already has an active or pending turn",
+              },
+            };
+          }
+          if (method === "thread/turns/list") {
+            return {
+              result: {
+                data: [{ id: "turn_auto_1", status: "inProgress" }],
+              },
+            };
+          }
+          if (method === "thread/read") {
+            return {
+              result: {
+                thread: {
+                  turns: [{ id: "turn_auto_1", status: "inProgress" }],
+                },
+              },
+            };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_normal_1" } } };
+          }
+          return { result: {} };
+        });
+        transports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    driver.setOnQueueStateChanged((_nativeId, snap) => {
+      queueSnapshots.push(snap);
+    });
+
+    try {
+      // 1. Cold inspection uses `queueQueryClient` (paginates without `thread/resume`).
+      const coldSnap = await driver.getSessionQueue(threadId);
+      assert.strictEqual(coldSnap.backend, "native");
+      assert.strictEqual(coldSnap.paused, true);
+      assert.strictEqual(coldSnap.pauseReason, "native_resumes_on_load");
+      assert.strictEqual(coldSnap.canResume, true);
+      assert.strictEqual(coldSnap.canEnqueue, false);
+      assert.strictEqual(coldSnap.items.length, 3);
+      assert.strictEqual(coldSnap.items[0].editable, true);
+      assert.strictEqual(coldSnap.items[1].editable, false);
+      assert.strictEqual(coldSnap.items[2].editable, false);
+      assert.ok(coldSnap.items[2].attachmentSummary);
+      assert.strictEqual(
+        transports.every(
+          (t) => !t.calls.some((c) => c.method === "thread/resume"),
+        ),
+        true,
+        "cold queue inspection must never call thread/resume",
+      );
+
+      // 2. Cold sendMessage fails closed with queue_conflict while persisted queue is non-empty,
+      //    and emits a refreshed queue_state snapshot so tabs show Start next / Clear.
+      const snapsBeforeColdConflict = queueSnapshots.length;
+      await assert.rejects(
+        driver.sendMessage(threadId, { text: "Sneak past queue" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+      );
+      assert.ok(
+        queueSnapshots.length > snapsBeforeColdConflict &&
+          queueSnapshots.at(-1)?.pauseReason === "native_resumes_on_load",
+        "cold sendMessage queue_conflict must emit queue_state snapshot",
+      );
+      // Enqueue while cold also rejects with queue_conflict.
+      await assert.rejects(
+        driver.enqueueSessionMessage(threadId, { text: "Cold enqueue" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+      );
+
+      // 3. Edit plain text succeeds; edit non-editable item rejects with queue_conflict.
+      const edited = await driver.updateSessionQueueItem(
+        threadId,
+        "q1",
+        "Edited first",
+      );
+      assert.strictEqual(edited.item.text, "Edited first");
+      await assert.rejects(
+        driver.updateSessionQueueItem(threadId, "q2", "Overwrite mention"),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+      );
+
+      // 4. Reorder and delete work on cold queue.
+      const reordered = await driver.reorderSessionQueue(threadId, [
+        "q3",
+        "q1",
+        "q2",
+      ]);
+      assert.deepStrictEqual(
+        reordered.items.map((i) => i.id),
+        ["q3", "q1", "q2"],
+      );
+      const afterDelete = await driver.deleteSessionQueueItem(threadId, "q2");
+      assert.deepStrictEqual(
+        afterDelete.items.map((i) => i.id),
+        ["q3", "q1"],
+      );
+
+      // Deleting an already-gone item (`{ deleted: false }`) must return 404 queue_item_not_found.
+      await assert.rejects(
+        driver.deleteSessionQueueItem(threadId, "q2"),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "queue_item_not_found",
+      );
+
+      // 5. Per-item 65,536-char cap AND 900 KiB display budget truncate oversized items and mark them editable: false.
+      forceLargePage = true;
+      const hugeSnap = await driver.getSessionQueue(threadId);
+      const hugeBytes = Buffer.byteLength(
+        JSON.stringify(hugeSnap.items),
+        "utf8",
+      );
+      assert.ok(
+        hugeBytes <= 900 * 1024 + 4096,
+        `expected truncated items near 900 KiB budget, got ${hugeBytes}`,
+      );
+      assert.strictEqual(
+        hugeSnap.items.every(
+          (item) => item.text.length <= 65_536 && item.editable === false,
+        ),
+        true,
+      );
+      forceLargePage = false;
+
+      // 6. resumeSessionQueue on cold thread tolerates `already has an active or pending turn` race.
+      const resumed = await driver.resumeSessionQueue(threadId);
+      assert.strictEqual(resumed.paused, false);
+      assert.strictEqual(resumed.canEnqueue, true);
+      assert.strictEqual(driver.hasActiveManagedTurn(threadId), true);
+
+      // 7. While runtime is active, enqueueSessionMessage calls `thread/queue/add`,
+      //    and `thread/queue/changed` notification triggers debounced snapshot refresh.
+      const enqueued = await driver.enqueueSessionMessage(threadId, {
+        text: "Queued mid-turn",
+      });
+      assert.strictEqual(enqueued.item.text, "Queued mid-turn");
+      const snapCountBeforeNotif = queueSnapshots.length;
+      const activeTransport = transports[transports.length - 1];
+      activeTransport.emitNotification("thread/queue/changed", { threadId });
+      activeTransport.emitNotification("thread/queue/changed", { threadId });
+      const notifDeadline = Date.now() + 1_000;
+      while (
+        queueSnapshots.length < snapCountBeforeNotif + 1 &&
+        Date.now() < notifDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      // Give one extra debounce window to confirm burst did not fire twice.
+      await new Promise((r) => setTimeout(r, 80));
+      assert.strictEqual(
+        queueSnapshots.length,
+        snapCountBeforeNotif + 1,
+        "burst thread/queue/changed notifications should debounce into one refresh",
+      );
+
+      // 8. Interrupting the turn marks queue as paused/interrupted when items remain,
+      //    and clearSessionQueue deletes remaining items.
+      await driver.interruptTurn(threadId);
+      activeTransport.emitNotification("turn/completed", {
+        threadId,
+        turn: { id: "turn_auto_1", status: "interrupted" },
+      });
+      const pausedAfterStop = await driver.getSessionQueue(threadId);
+      assert.strictEqual(pausedAfterStop.paused, true);
+      assert.strictEqual(pausedAfterStop.pauseReason, "interrupted");
+
+      const cleared = await driver.clearSessionQueue(threadId);
+      assert.strictEqual(cleared.items.length, 0);
+      assert.strictEqual(cleared.paused, false);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver scenarios 2, 3, 4 & older CLI: thread/settings/update strict enforcement before queue/start & queue/add, failed upgrade rollback, and -32601 unsupported latch", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000982";
+    await writeRollout(tmpDir, threadId, "Codex permission queue scenarios");
+
+    let settingsUpdateMode: "ok" | "fail-error" | "unsupported" = "ok";
+    let queueRpcUnsupported = false;
+    const daemonLoaded = true;
+    const calls: RpcCallRecord[] = [];
+    const transports: ScriptedTransport[] = [];
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => daemonLoaded,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          calls.push({ method, params });
+          if (method === "thread/loaded/list") {
+            return { result: { data: [threadId] } };
+          }
+          if (method === "thread/read") {
+            return {
+              result: {
+                thread: {
+                  id: threadId,
+                  status: { type: "idle" },
+                  turns: [],
+                },
+              },
+            };
+          }
+          if (method === "thread/resume") {
+            return {
+              result: {
+                model: "gpt-6.2-astra",
+                reasoningEffort: "medium",
+                approvalPolicy: "never",
+                sandbox: { type: "dangerFullAccess" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            if (settingsUpdateMode === "fail-error") {
+              return { error: { code: -32000, message: "policy rejected" } };
+            }
+            if (settingsUpdateMode === "unsupported") {
+              return { error: { code: -32601, message: "Method not found" } };
+            }
+            return { result: {} };
+          }
+          if (method.startsWith("thread/queue/")) {
+            if (queueRpcUnsupported) {
+              return { error: { code: -32601, message: "Method not found" } };
+            }
+            if (method === "thread/queue/list") {
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "dq1",
+                      input: [{ type: "text", text: "Queued daemon task" }],
+                      createdAt: "2026-12-11T10:00:00.000Z",
+                      updatedAt: "2026-12-11T10:00:00.000Z",
+                    },
+                  ],
+                  nextCursor: null,
+                },
+              };
+            }
+            if (method === "thread/queue/add") {
+              return {
+                result: {
+                  queuedSubmission: {
+                    id: "dq2",
+                    clientUserMessageId: (
+                      params as { clientUserMessageId?: string }
+                    ).clientUserMessageId,
+                    input: (params as { input: unknown[] }).input,
+                    createdAt: "2026-12-11T10:00:01.000Z",
+                    updatedAt: "2026-12-11T10:00:01.000Z",
+                  },
+                },
+              };
+            }
+            if (method === "thread/queue/start") {
+              return { result: { turn: { id: "turn_started_from_queue" } } };
+            }
+            return { result: {} };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_after_rollback" } } };
+          }
+          return { result: {} };
+        });
+        transports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // Scenario 2: Permission downgrade while cold (deferred), then resumeSessionQueue
+      // attaches to daemon-loaded thread and MUST call `thread/settings/update`
+      // strictly BEFORE `thread/queue/start` (failing closed when settings update errors).
+      await driver.updateSessionConfig(threadId, {
+        permissionMode: "read-only",
+      });
+      settingsUpdateMode = "fail-error";
+      await assert.rejects(
+        driver.resumeSessionQueue(threadId),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+      assert.strictEqual(
+        calls.some((c) => c.method === "thread/queue/start"),
+        false,
+        "thread/queue/start must NOT run when thread/settings/update fails",
+      );
+
+      // Scenario 3: Adding to an idle loaded Codex thread with pending permission
+      // downgrade enforces strict `thread/settings/update` BEFORE `thread/queue/add`.
+      await assert.rejects(
+        driver.enqueueSessionMessage(threadId, {
+          text: "Would wake idle thread",
+        }),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+      assert.strictEqual(
+        calls.some((c) => c.method === "thread/queue/add"),
+        false,
+        "thread/queue/add must NOT run when pending permission downgrade fails",
+      );
+
+      // Once `thread/settings/update` succeeds, `thread/queue/add` runs right after it.
+      settingsUpdateMode = "ok";
+      const addIdxBefore = calls.length;
+      await driver.enqueueSessionMessage(threadId, { text: "Safe queued msg" });
+      const addedCalls = calls.slice(addIdxBefore).map((c) => c.method);
+      assert.ok(
+        addedCalls.indexOf("thread/settings/update") >= 0 &&
+          addedCalls.indexOf("thread/settings/update") <
+            addedCalls.indexOf("thread/queue/add"),
+        `expected thread/settings/update before thread/queue/add, got ${addedCalls.join(", ")}`,
+      );
+
+      // Scenario 4: Failed permission upgrade on live idle runtime rolls back
+      // `pendingConfigOverrides` so a subsequent turn does NOT apply the failed upgrade.
+      settingsUpdateMode = "fail-error";
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, {
+          permissionMode: "full-access",
+        }),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+      settingsUpdateMode = "ok";
+      const callsBeforeResume = calls.length;
+      await driver.resumeSessionQueue(threadId);
+      const settingsAfterRollback = calls
+        .slice(callsBeforeResume)
+        .filter((c) => c.method === "thread/settings/update");
+      assert.strictEqual(
+        settingsAfterRollback.length,
+        0,
+        "rolled-back permission upgrade must not linger or apply on later resume",
+      );
+
+      const activeTransport = transports[transports.length - 1];
+      activeTransport.emitNotification("turn/completed", {
+        threadId,
+        turn: { id: "turn_started_from_queue", status: "completed" },
+      });
+
+      // Older CLI: `thread/settings/update` returning -32601 in eager `updateSessionConfig`
+      // does not throw (defers cleanly), while `thread/queue/*` returning -32601 latches
+      // `capabilities.queueMessage = false`.
+      settingsUpdateMode = "unsupported";
+      const deferredSnap = await driver.updateSessionConfig(threadId, {
+        effort: "high",
+      });
+      assert.strictEqual(deferredSnap.config?.effort, "high");
+
+      queueRpcUnsupported = true;
+      const unsupportedSnap = await driver.getSessionQueue(threadId);
+      assert.strictEqual(unsupportedSnap.writable, false);
+      assert.strictEqual(unsupportedSnap.items.length, 0);
+      const sessionAfterLatch = await driver.getSession(threadId);
+      assert.strictEqual(sessionAfterLatch?.capabilities.queueMessage, false);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver Round 1 fixes: enqueue idempotency reconciliation, post-add list fallback, idle loaded non-interrupted pause state, concurrent config race, ensureThreadRuntime isolation, and rejected pre-turn fork sidecar rollback", async () => {
+    const threadId = "00000000-0000-4000-8000-000000000983";
+    await writeRollout(tmpDir, threadId, "Codex R1 regression thread");
+
+    // 1. Reconcile duplicate clientRequestId against queue/list & turns/list,
+    //    reject mismatched text with idempotency_conflict, and tolerate post-add list failure.
+    const queueList: Array<Record<string, unknown>> = [];
+    let recentTurns: Array<Record<string, unknown>> = [];
+    let failNextListAfterAdd = false;
+    let armFailAfterAdd = false;
+    let addCalls = 0;
+    let releaseSlowConfig!: () => void;
+    let slowConfigActive = false;
+    const callOrder: string[] = [];
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => true,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params ?? {}) as Record<string, unknown>;
+          callOrder.push(method);
+          if (method === "thread/loaded/list") {
+            return { result: { data: [threadId] } };
+          }
+          if (method === "thread/read") {
+            return {
+              result: {
+                thread: {
+                  id: threadId,
+                  status: { type: "idle" },
+                  turns: [],
+                },
+              },
+            };
+          }
+          if (method === "thread/resume") {
+            return {
+              result: {
+                model: "gpt-6.2-astra",
+                reasoningEffort: "medium",
+                approvalPolicy: "never",
+                sandbox: { type: "dangerFullAccess" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            if (slowConfigActive) {
+              slowConfigActive = false;
+              return new Promise((resolve) => {
+                releaseSlowConfig = () => resolve({ result: {} });
+              });
+            }
+            return { result: {} };
+          }
+          if (method === "thread/queue/list") {
+            if (failNextListAfterAdd) {
+              failNextListAfterAdd = false;
+              return {
+                error: { code: -32000, message: "transient list failure" },
+              };
+            }
+            return { result: { data: queueList, nextCursor: null } };
+          }
+          if (method === "thread/queue/add") {
+            addCalls += 1;
+            if (armFailAfterAdd) {
+              armFailAfterAdd = false;
+              failNextListAfterAdd = true;
+            }
+            const added = {
+              id: `sub-${addCalls}`,
+              clientUserMessageId: String(p.clientUserMessageId),
+              input: p.input,
+            };
+            queueList.push(added);
+            return { result: { queuedSubmission: added } };
+          }
+          if (method === "thread/turns/list") {
+            return { result: { data: recentTurns } };
+          }
+          if (method === "thread/queue/start") {
+            return { result: { turn: { id: "turn_started_1" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // First enqueue succeeds even if post-add `thread/queue/list` transiently fails.
+      // Arm failure only when `thread/queue/add` executes (so pre-add reconciliation
+      // `thread/queue/list` succeeds and the post-add `thread/queue/list` is the one that fails).
+      armFailAfterAdd = true;
+      const first = await driver.enqueueSessionMessage(threadId, {
+        text: "Idempotent prompt",
+        clientRequestId: "cid-11111111",
+      });
+      assert.strictEqual(addCalls, 1);
+      assert.strictEqual(first.item.id, "sub-1");
+
+      // Idle loaded non-interrupted thread with queued items reports paused: false (never native_resumes_on_load).
+      const loadedIdleSnap = await driver.getSessionQueue(threadId);
+      assert.strictEqual(loadedIdleSnap.paused, false);
+      assert.strictEqual(loadedIdleSnap.pauseReason, undefined);
+      assert.strictEqual(loadedIdleSnap.canResume, true);
+
+      // Retry with same clientRequestId reconciles against `thread/queue/list` without second add.
+      const dedupedInQueue = await driver.enqueueSessionMessage(threadId, {
+        text: "Idempotent prompt",
+        clientRequestId: "cid-11111111",
+      });
+      assert.strictEqual(addCalls, 1);
+      assert.strictEqual(dedupedInQueue.deduplicated, true);
+      assert.strictEqual(dedupedInQueue.item.id, "sub-1");
+
+      // Retry with same clientRequestId + different text rejects with idempotency_conflict.
+      await assert.rejects(
+        driver.enqueueSessionMessage(threadId, {
+          text: "Different text",
+          clientRequestId: "cid-11111111",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "idempotency_conflict",
+      );
+
+      // If Codex already drained the queued item into a turn, retry reconciles via `thread/turns/list`.
+      queueList.length = 0;
+      recentTurns = [
+        {
+          id: "turn_drained",
+          status: "completed",
+          items: [
+            {
+              type: "userMessage",
+              id: "um-1",
+              clientId: "cid-11111111",
+              content: [
+                { type: "text", text: "Idempotent prompt", text_elements: [] },
+              ],
+            },
+          ],
+        },
+      ];
+      const dedupedInTurn = await driver.enqueueSessionMessage(threadId, {
+        text: "Idempotent prompt",
+        clientRequestId: "cid-11111111",
+      });
+      assert.strictEqual(addCalls, 1);
+      assert.strictEqual(dedupedInTurn.deduplicated, true);
+      assert.strictEqual(dedupedInTurn.item.id, "um-1");
+
+      // Concurrent permission downgrade in `updateSessionConfig` blocks `enqueueSessionMessage` until settled.
+      slowConfigActive = true;
+      const cfgPromise = driver.updateSessionConfig(threadId, {
+        permissionMode: "read-only",
+      });
+      // Let config reach `thread/settings/update`.
+      await new Promise((r) => setTimeout(r, 15));
+      let enqueueResolved = false;
+      const enqPromise = driver
+        .enqueueSessionMessage(threadId, { text: "Wait for downgrade" })
+        .then((res) => {
+          enqueueResolved = true;
+          return res;
+        });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(
+        enqueueResolved,
+        false,
+        "enqueueSessionMessage must wait for concurrent updateSessionConfig",
+      );
+      releaseSlowConfig();
+      await Promise.all([cfgPromise, enqPromise]);
+      assert.strictEqual(enqueueResolved, true);
+    } finally {
+      driver.dispose();
+    }
+
+    // 2. Rejected pre-turn fork permission upgrade must restore the disk sidecar (verified by fresh driver).
+    const forkId = "00000000-0000-4000-8000-000000000984";
+    const forkWorkspace = path.join(tmpDir, "fork-workspace");
+    await fs.mkdir(forkWorkspace, { recursive: true });
+    const forkWorkspaceReal = await fs.realpath(forkWorkspace);
+    const forkWorkspaceStat = await fs.lstat(forkWorkspaceReal, {
+      bigint: true,
+    });
+    const sessionsDayDir = path.join(tmpDir, "sessions", "2026", "12", "11");
+    await fs.mkdir(sessionsDayDir, { recursive: true });
+    await fs.writeFile(
+      path.join(sessionsDayDir, `rollout-2026-12-11T10-00-00-${forkId}.jsonl`),
+      JSON.stringify({
+        timestamp: "2026-12-11T10:00:00.000Z",
+        type: "session_meta",
+        payload: {
+          id: forkId,
+          timestamp: "2026-12-11T10:00:00.000Z",
+          cwd: forkWorkspaceReal,
+          source: "cli",
+          forked_from_id: threadId,
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const sidecarDir = path.join(tmpDir, ".podium-forks");
+    await fs.mkdir(sidecarDir, { recursive: true });
+    const sidecarPath = path.join(sidecarDir, `${forkId}.json`);
+    await fs.writeFile(
+      sidecarPath,
+      JSON.stringify({
+        safePermissionMode: "read-only",
+        explicitPermissionMode: "read-only",
+        baseSize: 0,
+        forkedFrom: `codex:${threadId}`,
+        canonicalCwd: forkWorkspaceReal,
+        cwdIdentity: {
+          canonicalPath: forkWorkspaceReal,
+          dev: forkWorkspaceStat.dev.toString(),
+          ino: forkWorkspaceStat.ino.toString(),
+        },
+        createdAt: "2026-12-11T10:00:00.000Z",
+      }),
+      "utf8",
+    );
+
+    const forkTransports: ScriptedTransport[] = [];
+    const forkDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/queue/list") {
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "thread/resume") {
+            return {
+              result: {
+                approvalPolicy: "on-request",
+                sandbox: { type: "readOnly" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            return { error: { code: -32000, message: "upgrade rejected" } };
+          }
+          if (method === "thread/queue/start") {
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        forkTransports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      // Load the fork runtime via resumeSessionQueue (empty queue -> idle loaded runtime).
+      await forkDriver.resumeSessionQueue(forkId);
+      assert.ok(forkTransports.length >= 1);
+      await assert.rejects(
+        forkDriver.updateSessionConfig(forkId, {
+          permissionMode: "full-access",
+        }),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+      // Disk sidecar must still contain "read-only", NOT the rejected "full-access"!
+      const diskSidecar = JSON.parse(
+        await fs.readFile(sidecarPath, "utf8"),
+      ) as {
+        safePermissionMode?: string;
+        explicitPermissionMode?: string;
+      };
+      assert.strictEqual(diskSidecar.safePermissionMode, "read-only");
+      assert.strictEqual(diskSidecar.explicitPermissionMode, "read-only");
+    } finally {
+      forkDriver.dispose();
+    }
+
+    // 3. Guarded cold sendMessage (skipColdQueueCheck: false) must NOT coalesce onto
+    //    an unguarded resumeSessionQueue (skipColdQueueCheck: true) runtime acquisition.
+    const isoId = "00000000-0000-4000-8000-000000000985";
+    await writeRollout(tmpDir, isoId, "Coalesce isolation thread");
+    let releaseResume!: () => void;
+    let resumeStartedResolve!: () => void;
+    const resumeStarted = new Promise<void>((r) => {
+      resumeStartedResolve = r;
+    });
+    const isoDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/queue/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "iso-q1",
+                    input: [{ type: "text", text: "Persisted queued item" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (method === "thread/resume") {
+            resumeStartedResolve();
+            return new Promise((resolve) => {
+              releaseResume = () =>
+                resolve({
+                  result: { thread: { status: { type: "idle" } } },
+                });
+            });
+          }
+          if (method === "thread/queue/start") {
+            return { result: { turn: { id: "turn_iso_1" } } };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_iso_send" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      const resumeP = isoDriver.resumeSessionQueue(isoId);
+      await resumeStarted;
+      // Concurrent sendMessage with mode="start" must NOT race ahead of
+      // `resumeSessionQueue`'s `thread/queue/start` — it must fail closed with
+      // `409 queue_conflict` while the queue start is in flight!
+      const sendP = isoDriver.sendMessage(isoId, {
+        text: "Concurrent cold send",
+        mode: "start",
+      });
+      await assert.rejects(
+        sendP,
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+      );
+      releaseResume();
+      await resumeP;
+    } finally {
+      isoDriver.dispose();
+    }
+  });
+
+  test("Round 2 fixes: sync updateSessionConfig registration, pre-turn fork write-after-RPC + eviction on disk failure, Codex v0.180.0 error mappings, cold queue-empty reconciliation, and fail-closed turns/list reconciliation", async () => {
+    // 1. `updateSessionConfig` registers into `activeConfigUpdates` synchronously BEFORE
+    //    `checkCliAvailable()` resolves, so an immediately started `enqueueSessionMessage`
+    //    (whose own CLI check resolves immediately) still waits for the permission downgrade!
+    const syncId = "00000000-0000-4000-8000-000000000986";
+    await writeRollout(tmpDir, syncId, "Sync config registration thread");
+    let holdNextCliCheck = false;
+    let releaseCliCheck: (() => void) | undefined;
+    const rpcOrder: string[] = [];
+    const syncDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => {
+        if (holdNextCliCheck) {
+          holdNextCliCheck = false;
+          await new Promise<void>((resolve) => {
+            releaseCliCheck = resolve;
+          });
+        }
+        return true;
+      },
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          rpcOrder.push(method);
+          if (method === "thread/queue/list") {
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "thread/resume") {
+            return {
+              result: {
+                approvalPolicy: "never",
+                sandbox: { type: "dangerFullAccess" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            return { result: {} };
+          }
+          if (method === "thread/queue/add") {
+            const p = params as {
+              input?: Array<{ text?: string }>;
+              clientUserMessageId?: string;
+            };
+            return {
+              result: {
+                queuedSubmission: {
+                  id: "sub-sync-1",
+                  clientUserMessageId: p.clientUserMessageId,
+                  input: p.input ?? [],
+                },
+              },
+            };
+          }
+          if (method === "thread/queue/start") {
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      // Load runtime once while CLI check is fast.
+      await syncDriver.resumeSessionQueue(syncId);
+      // Force CLI probe re-check on the next config update and hold ONLY its probe,
+      // while enqueueSessionMessage's own CLI probe resolves immediately.
+      (syncDriver as unknown as { cliAvailable?: boolean }).cliAvailable =
+        undefined;
+      holdNextCliCheck = true;
+      rpcOrder.length = 0;
+
+      const cfgP = syncDriver.updateSessionConfig(syncId, {
+        permissionMode: "read-only",
+      });
+      // Immediately enqueue without yielding — must STILL wait for cfgP!
+      let enqDone = false;
+      const enqP = syncDriver
+        .enqueueSessionMessage(syncId, { text: "Must wait for sync cfg" })
+        .then((res) => {
+          enqDone = true;
+          return res;
+        });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(
+        enqDone,
+        false,
+        "enqueueSessionMessage must wait even while updateSessionConfig is awaiting checkCliAvailable",
+      );
+      releaseCliCheck?.();
+      await Promise.all([cfgP, enqP]);
+      const settingsIdx = rpcOrder.indexOf("thread/settings/update");
+      const addIdx = rpcOrder.indexOf("thread/queue/add");
+      assert.ok(
+        settingsIdx >= 0 && addIdx > settingsIdx,
+        `expected thread/settings/update before thread/queue/add, got: ${rpcOrder.join(", ")}`,
+      );
+    } finally {
+      syncDriver.dispose();
+    }
+
+    // 2. Pre-turn fork on idle loaded runtime:
+    //    (a) Rejected `thread/settings/update` NEVER writes `"full-access"` to the sidecar file
+    //        even DURING the RPC (no speculative disk write before acceptance).
+    //    (b) If `persistForkSidecar` fails after `thread/settings/update` succeeds, the diverged
+    //        idle runtime is closed/evicted so subsequent turns reload strictly from disk.
+    const forkId = "00000000-0000-4000-8000-000000000987";
+    const forkWorkspace = path.join(tmpDir, "fork-r2-ws");
+    await fs.mkdir(forkWorkspace, { recursive: true });
+    const forkWsReal = await fs.realpath(forkWorkspace);
+    const forkWsStat = await fs.lstat(forkWsReal, { bigint: true });
+    const sessionsDayDir = path.join(tmpDir, "sessions", "2026", "12", "11");
+    await fs.mkdir(sessionsDayDir, { recursive: true });
+    await fs.writeFile(
+      path.join(sessionsDayDir, `rollout-2026-12-11T10-05-00-${forkId}.jsonl`),
+      JSON.stringify({
+        timestamp: "2026-12-11T10:05:00.000Z",
+        type: "session_meta",
+        payload: {
+          id: forkId,
+          timestamp: "2026-12-11T10:05:00.000Z",
+          cwd: forkWsReal,
+          source: "cli",
+          forked_from_id: syncId,
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const sidecarDir = path.join(tmpDir, ".podium-forks");
+    await fs.mkdir(sidecarDir, { recursive: true });
+    const sidecarPath = path.join(sidecarDir, `${forkId}.json`);
+    await fs.writeFile(
+      sidecarPath,
+      JSON.stringify({
+        safePermissionMode: "read-only",
+        explicitPermissionMode: "read-only",
+        baseSize: 0,
+        forkedFrom: `codex:${syncId}`,
+        canonicalCwd: forkWsReal,
+        cwdIdentity: {
+          canonicalPath: forkWsReal,
+          dev: forkWsStat.dev.toString(),
+          ino: forkWsStat.ino.toString(),
+        },
+        createdAt: "2026-12-11T10:05:00.000Z",
+      }),
+      "utf8",
+    );
+
+    let settingsReject = true;
+    let sidecarModeDuringRpc: string | undefined;
+    const forkTransports: ScriptedTransport[] = [];
+    const forkDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport(async (method) => {
+          if (method === "thread/queue/list") {
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "thread/resume") {
+            return {
+              result: {
+                approvalPolicy: "on-request",
+                sandbox: { type: "readOnly" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            const onDisk = JSON.parse(
+              await fs.readFile(sidecarPath, "utf8"),
+            ) as { explicitPermissionMode?: string };
+            sidecarModeDuringRpc = onDisk.explicitPermissionMode;
+            if (settingsReject) {
+              return { error: { code: -32000, message: "denied" } };
+            }
+            return { result: {} };
+          }
+          if (method === "thread/queue/start") {
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        forkTransports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      await forkDriver.resumeSessionQueue(forkId);
+      // (a) During RPC, disk sidecar must STILL be "read-only" (never speculatively written).
+      await assert.rejects(
+        forkDriver.updateSessionConfig(forkId, {
+          permissionMode: "full-access",
+        }),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+      assert.strictEqual(sidecarModeDuringRpc, "read-only");
+
+      // (b) When `thread/settings/update` succeeds but `persistForkSidecar` fails,
+      //     the diverged idle runtime must be closed/evicted!
+      settingsReject = false;
+      (
+        forkDriver as unknown as {
+          persistForkSidecar: () => Promise<void>;
+        }
+      ).persistForkSidecar = async () => {
+        throw new Error("ENOSPC disk full");
+      };
+      await assert.rejects(
+        forkDriver.updateSessionConfig(forkId, {
+          permissionMode: "full-access",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+      assert.strictEqual(
+        (
+          forkDriver as unknown as { runtimes: Map<string, unknown> }
+        ).runtimes.has(forkId),
+        false,
+        "diverged idle runtime must be evicted when sidecar persistence fails",
+      );
+    } finally {
+      forkDriver.dispose();
+    }
+
+    // 3. Exact Codex v0.180.0 error-string mappings + cold queue-empty reconciliation
+    //    (both head-consumed -> success AND head-deleted -> 409 queue_conflict) +
+    //    fail-closed `reconcileCodexEnqueueClientRequestId` on `thread/turns/list` timeout.
+    const errId = "00000000-0000-4000-8000-000000000988";
+    await writeRollout(tmpDir, errId, "Codex v0.180.0 error mapping thread");
+    let preListItems: Array<Record<string, unknown>> = [
+      {
+        id: "head-1",
+        clientUserMessageId: "cid-head-1",
+        input: [
+          { type: "text", text: "Sole queued prompt", text_elements: [] },
+        ],
+      },
+    ];
+    let turnsListBehavior: "consumed" | "empty" | "timeout" = "consumed";
+    let addCallCount = 0;
+
+    const errDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/queue/list") {
+            return { result: { data: preListItems, nextCursor: null } };
+          }
+          if (method === "thread/resume") {
+            // Simulate cold `thread/resume` consuming the sole queued item before `thread/queue/start`.
+            preListItems = [];
+            return { result: { thread: { status: { type: "idle" } } } };
+          }
+          if (method === "thread/queue/start") {
+            return {
+              error: { code: -32000, message: "queue is empty" },
+            };
+          }
+          if (method === "thread/turns/list") {
+            if (turnsListBehavior === "timeout") {
+              return {
+                error: { code: -32001, message: "request timed out" },
+              };
+            }
+            if (turnsListBehavior === "empty") {
+              return { result: { data: [] } };
+            }
+            return {
+              result: {
+                data: [
+                  {
+                    id: "turn_head_ran",
+                    status: "completed",
+                    items: [
+                      {
+                        type: "userMessage",
+                        id: "um-head-1",
+                        clientId: "cid-head-1",
+                        content: [{ type: "text", text: "Sole queued prompt" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          if (method === "thread/queue/update") {
+            return {
+              error: {
+                code: -32000,
+                message: "queued submission not found: q-missing",
+              },
+            };
+          }
+          if (method === "thread/queue/reorder") {
+            return {
+              error: {
+                code: -32000,
+                message:
+                  "queue reorder must include every queued submission exactly once",
+              },
+            };
+          }
+          if (method === "thread/queue/add") {
+            addCallCount += 1;
+            return {
+              result: {
+                queuedSubmission: {
+                  id: `sub-${addCallCount}`,
+                  input: [{ type: "text", text: "Should not run" }],
+                },
+              },
+            };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      // (a) Cold resume where sole head item already ran -> reconciles cleanly as success!
+      const resumed = await errDriver.resumeSessionQueue(errId);
+      assert.strictEqual(resumed.items.length, 0);
+
+      // (b) Exact v0.180.0 `thread/queue/update` missing-item error -> 404 queue_item_not_found.
+      await assert.rejects(
+        errDriver.updateSessionQueueItem(errId, "q-missing", "edited"),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "queue_item_not_found",
+      );
+
+      // (c) Exact v0.180.0 `thread/queue/reorder` mismatch error -> 409 queue_conflict.
+      await assert.rejects(
+        errDriver.reorderSessionQueue(errId, ["stale-id"]),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+      );
+
+      // (d) Transient `thread/turns/list` timeout during retry reconciliation ->
+      //     fails closed with `uncertainDispatch: true` and MUST NOT issue `thread/queue/add`!
+      turnsListBehavior = "timeout";
+      await assert.rejects(
+        errDriver.enqueueSessionMessage(errId, {
+          text: "Uncertain retry",
+          clientRequestId: "cid-retry-timeout",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable" &&
+          err.uncertainDispatch === true,
+      );
+      assert.strictEqual(
+        addCallCount,
+        0,
+        "thread/queue/add must NOT be called when turns/list reconciliation fails transiently",
+      );
+    } finally {
+      errDriver.dispose();
+    }
+
+    // (e) Cold resume where head was concurrently DELETED (not in recent turns) ->
+    //     must NOT claim success; must throw 409 queue_conflict!
+    const clearedId = "00000000-0000-4000-8000-000000000989";
+    await writeRollout(tmpDir, clearedId, "Codex concurrently cleared thread");
+    let clearedList: Array<Record<string, unknown>> = [
+      {
+        id: "del-head-1",
+        clientUserMessageId: "cid-del-head-1",
+        input: [{ type: "text", text: "Deleted elsewhere" }],
+      },
+    ];
+    const clearedDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/queue/list") {
+            return { result: { data: clearedList, nextCursor: null } };
+          }
+          if (method === "thread/resume") {
+            clearedList = [];
+            return { result: { thread: { status: { type: "idle" } } } };
+          }
+          if (method === "thread/queue/start") {
+            return { error: { code: -32000, message: "queue is empty" } };
+          }
+          if (method === "thread/turns/list") {
+            return { result: { data: [] } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      await assert.rejects(
+        clearedDriver.resumeSessionQueue(clearedId),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+      );
+    } finally {
+      clearedDriver.dispose();
+    }
+
+    // (f) Round 3 hardening checks:
+    //     1. Cold resume `queue is empty` with an older turn sharing identical text ("continue")
+    //        but a DIFFERENT `clientId` must NOT falsely match as success -> must throw `409 queue_conflict`!
+    //     2. Two overlapping `resumeSessionQueue` calls reject the second with `409 queue_conflict`
+    //        so the first settling cannot clear `inFlightQueueStarts` early.
+    //     3. Ambiguous timeout on `thread/settings/update` evicts the idle managed runtime + snapshot.
+    const r3Id = "00000000-0000-4000-8000-000000000990";
+    await writeRollout(tmpDir, r3Id, "Codex R3 hardening thread");
+    let r3List: Array<Record<string, unknown>> = [
+      {
+        id: "r3-head",
+        clientUserMessageId: "cid-new-continue",
+        input: [{ type: "text", text: "continue" }],
+      },
+    ];
+    let holdStartRpc = false;
+    let releaseStartRpc: (() => void) | undefined;
+    let startRpcStartedResolve!: () => void;
+    const startRpcStarted = new Promise<void>((r) => {
+      startRpcStartedResolve = r;
+    });
+    const r3Driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/queue/list") {
+            return { result: { data: r3List, nextCursor: null } };
+          }
+          if (method === "thread/resume") {
+            r3List = [];
+            return {
+              result: {
+                approvalPolicy: "on-request",
+                sandbox: { type: "readOnly" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "thread/queue/start") {
+            if (holdStartRpc) {
+              startRpcStartedResolve();
+              return new Promise((resolve) => {
+                releaseStartRpc = () =>
+                  resolve({ result: { turn: { id: "turn_r3_ok" } } });
+              });
+            }
+            return { error: { code: -32000, message: "queue is empty" } };
+          }
+          if (method === "thread/turns/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "turn_old_continue",
+                    status: "completed",
+                    items: [
+                      {
+                        type: "userMessage",
+                        id: "um-old",
+                        clientId: "cid-old-different",
+                        content: [{ type: "text", text: "continue" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            return { error: { code: -32001, message: "request timed out" } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      // Mismatched clientId with identical text "continue" must reject with 409 queue_conflict!
+      await assert.rejects(
+        r3Driver.resumeSessionQueue(r3Id),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+      );
+
+      // Ambiguous `thread/settings/update` timeout evicts the managed runtime + cached config snapshot!
+      assert.strictEqual(
+        (
+          r3Driver as unknown as { runtimes: Map<string, unknown> }
+        ).runtimes.has(r3Id),
+        true,
+      );
+      await assert.rejects(
+        r3Driver.updateSessionConfig(r3Id, { permissionMode: "full-access" }),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+      assert.strictEqual(
+        (
+          r3Driver as unknown as { runtimes: Map<string, unknown> }
+        ).runtimes.has(r3Id),
+        false,
+        "ambiguous thread/settings/update failure must evict managed runtime",
+      );
+
+      // Overlapping Start next rejects the second call with 409 queue_conflict.
+      holdStartRpc = true;
+      const firstStart = r3Driver.resumeSessionQueue(r3Id);
+      await startRpcStarted;
+      await assert.rejects(
+        r3Driver.resumeSessionQueue(r3Id),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+      );
+      releaseStartRpc?.();
+      await firstStart;
+    } finally {
+      r3Driver.dispose();
     }
   });
 });

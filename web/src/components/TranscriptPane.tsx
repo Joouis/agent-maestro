@@ -32,8 +32,10 @@ import {
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type PodiumSettings,
+  type ResumeSessionQueueInput,
   type SendMessageMode,
   type SessionConfigOptions,
+  type SessionQueueSnapshot,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -53,6 +55,7 @@ import {
   getSessionHostStatus,
   hasAnySessionMenuAction,
 } from "./SessionActionMenu";
+import { SessionQueueTray } from "./SessionQueueTray";
 import {
   ActivityText,
   TranscriptBlockView,
@@ -141,6 +144,13 @@ interface TranscriptPaneProps {
     expectedTurnId?: string,
     clientRequestId?: string,
   ) => Promise<void>;
+  sessionQueue?: SessionQueueSnapshot | null;
+  onEnqueueMessage?: (text: string, clientRequestId?: string) => Promise<void>;
+  onUpdateQueueItem?: (itemId: string, text: string) => Promise<void>;
+  onDeleteQueueItem?: (itemId: string) => Promise<void>;
+  onReorderQueueItems?: (itemIds: string[]) => Promise<void>;
+  onResumeQueue?: (input?: ResumeSessionQueueInput) => Promise<void>;
+  onClearQueue?: () => Promise<void>;
   onInterruptTurn: () => Promise<void>;
   onRespondInteraction: (
     requestId: string,
@@ -221,6 +231,13 @@ export function TranscriptPane({
   onUpdateSessionConfig,
   onRefreshSession,
   onSendMessage,
+  sessionQueue = null,
+  onEnqueueMessage,
+  onUpdateQueueItem,
+  onDeleteQueueItem,
+  onReorderQueueItems,
+  onResumeQueue,
+  onClearQueue,
   onInterruptTurn,
   onRespondInteraction,
   onToggleAwayMode,
@@ -1009,6 +1026,14 @@ export function TranscriptPane({
         {startup === "retrying" ? "Reconnecting…" : "Loading transcript..."}
       </div>
     );
+  const focusComposerInput = useCallback(() => {
+    bottomDockRef.current
+      ?.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Message input"]',
+      )
+      ?.focus();
+  }, []);
+
   if (!session && (startup || openingError)) {
     return (
       <main className="relative flex flex-1 items-center justify-center">
@@ -1994,12 +2019,36 @@ export function TranscriptPane({
             />
           )}
 
+          {!compactRequest &&
+            sessionQueue &&
+            onUpdateQueueItem &&
+            onDeleteQueueItem &&
+            onReorderQueueItems &&
+            onResumeQueue &&
+            onClearQueue && (
+              <SessionQueueTray
+                queue={sessionQueue}
+                disabled={
+                  !ownerReady ||
+                  globalConnectionState !== "connected" ||
+                  connectionState !== "connected"
+                }
+                onUpdateItem={onUpdateQueueItem}
+                onDeleteItem={onDeleteQueueItem}
+                onReorderItems={onReorderQueueItems}
+                onResumeQueue={onResumeQueue}
+                onClearQueue={onClearQueue}
+                onFocusComposer={focusComposerInput}
+              />
+            )}
+
           <Composer
             key={session.id}
             lastEventSeq={events.at(-1)?.seq ?? 0}
             onRefreshLiveSession={onRefreshLiveSession}
             awaitingEcho={awaitingEcho}
             session={session}
+            queue={sessionQueue}
             configOptions={configOptions}
             configOptionsLoading={
               configOptionsLoading && !pendingInteractions.length
@@ -2020,6 +2069,7 @@ export function TranscriptPane({
                 jumpToLatest();
               return onSendMessage(text, mode, ...args);
             }}
+            onEnqueueMessage={onEnqueueMessage}
             onUpdateSessionConfig={onUpdateSessionConfig}
             onInterruptTurn={onInterruptTurn}
             onToggleAwayMode={onToggleAwayMode}

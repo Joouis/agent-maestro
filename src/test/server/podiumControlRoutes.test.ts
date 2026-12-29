@@ -2136,5 +2136,654 @@ suite(
         await fs.rm(tmpBase, { recursive: true, force: true });
       }
     });
+
+    test("Session queue routes (all 7 endpoints), Host SSE replay before replay_complete, Codex async SSE after replay_complete, and /health direct-loopback owner header", async () => {
+      const tmpQueueHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-podium-queue-routes-"),
+      );
+      let claudeTurnFinished:
+        | ((ev: import("../../agents/types").TurnFinishedEvent) => void)
+        | undefined;
+      let claudeRunning = true;
+      const claudeSent: string[] = [];
+
+      const claudeSession: UnifiedSession = {
+        id: "claude:q-demo",
+        agentId: "claude",
+        nativeId: "q-demo",
+        title: "Claude Queue Demo",
+        cwd: "/workspace/demo",
+        source: "cli",
+        controlMode: "managed",
+        status: "running",
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: true,
+          steerTurn: false,
+          queueMessage: true,
+          approveInteraction: true,
+          interruptTurn: true,
+          forkSession: false,
+          renameSession: true,
+          configureSession: true,
+          createSession: true,
+        },
+        createdAt: "2026-12-09T00:00:00.000Z",
+        updatedAt: "2026-12-09T00:01:00.000Z",
+      };
+
+      const claudeDriver: AgentDriver = {
+        id: "claude",
+        async probe() {
+          return {
+            id: "claude",
+            displayName: "Claude Code",
+            installed: true,
+            storageReadable: true,
+            sessionCount: 1,
+            capabilities: claudeSession.capabilities,
+            warnings: [],
+          };
+        },
+        async listSessions() {
+          return [
+            { ...claudeSession, status: claudeRunning ? "running" : "idle" },
+          ];
+        },
+        async getSession(nativeId) {
+          return nativeId === "q-demo"
+            ? { ...claudeSession, status: claudeRunning ? "running" : "idle" }
+            : undefined;
+        },
+        async getEvents(nativeId, afterSeq = 0) {
+          if (nativeId !== "q-demo") {
+            return [];
+          }
+          const evs: UnifiedEvent[] = [
+            {
+              seq: 1,
+              ts: "2026-12-09T00:00:01.000Z",
+              type: "user_message",
+              id: "u1",
+              text: "Start",
+            },
+          ];
+          return evs.filter((e) => e.seq > afterSeq);
+        },
+        hasActiveManagedTurn(nativeId) {
+          return nativeId === "q-demo" && claudeRunning;
+        },
+        setOnTurnFinished(cb) {
+          claudeTurnFinished = cb;
+        },
+        async sendMessage(_nativeId, input) {
+          claudeSent.push(input.text);
+          claudeRunning = true;
+          return { action: "started", turnId: `t-${claudeSent.length}` };
+        },
+        async interruptTurn() {
+          claudeRunning = false;
+        },
+        startWatching() {},
+        stopWatching() {},
+      };
+
+      const codexSession: UnifiedSession = {
+        id: "codex:q-native",
+        agentId: "codex",
+        nativeId: "q-native",
+        title: "Codex Native Queue",
+        cwd: "/workspace/demo",
+        source: "cli",
+        controlMode: "discovered",
+        status: "idle",
+        capabilities: {
+          discoverSessions: true,
+          liveTail: true,
+          sendMessage: true,
+          steerTurn: true,
+          queueMessage: true,
+          approveInteraction: true,
+          interruptTurn: true,
+          forkSession: false,
+          renameSession: true,
+          configureSession: true,
+          createSession: true,
+        },
+        createdAt: "2026-12-09T00:00:00.000Z",
+        updatedAt: "2026-12-09T00:01:00.000Z",
+      };
+      const codexDriver: AgentDriver = {
+        id: "codex",
+        async probe() {
+          return {
+            id: "codex",
+            displayName: "Codex",
+            installed: true,
+            storageReadable: true,
+            sessionCount: 1,
+            capabilities: codexSession.capabilities,
+            warnings: [],
+          };
+        },
+        async listSessions() {
+          return [codexSession];
+        },
+        async getSession(nativeId) {
+          return nativeId === "q-native" ? codexSession : undefined;
+        },
+        async getEvents(nativeId, afterSeq = 0) {
+          return nativeId === "q-native" && afterSeq === 0
+            ? [
+                {
+                  seq: 1,
+                  ts: "2026-12-09T00:00:01.000Z",
+                  type: "user_message",
+                  id: "cu1",
+                  text: "Codex prompt",
+                },
+              ]
+            : [];
+        },
+        async getSessionQueue() {
+          await new Promise((r) => setTimeout(r, 15));
+          return {
+            sessionId: "codex:q-native",
+            backend: "native",
+            generation: "gen-codex",
+            revision: 1,
+            items: [
+              {
+                id: "cx-1",
+                text: "Queued in Codex",
+                status: "queued",
+                createdAt: "2026-12-09T00:00:02.000Z",
+                updatedAt: "2026-12-09T00:00:02.000Z",
+                editable: true,
+              },
+            ],
+            paused: true,
+            pauseReason: "native_resumes_on_load",
+            canResume: true,
+            writable: true,
+            canEnqueue: false,
+          };
+        },
+        startWatching() {},
+        stopWatching() {},
+      };
+
+      const hub = new SessionHub([claudeDriver, codexDriver], {
+        idleGraceMs: 0,
+        queueHome: tmpQueueHome,
+      });
+      await hub.armQueueManager(23333);
+      const { proxy, app } = createServer(webDir, hub);
+      proxy.setAdminApiKey(ADMIN);
+      const headers = {
+        Authorization: `Bearer ${ADMIN}`,
+        "Content-Type": "application/json",
+      };
+
+      try {
+        // 1. /health emits x-agent-maestro-queue-owner on direct loopback ONLY,
+        //    never on proxy-forwarded requests, while body stays strictly { name: "Agent Maestro" }.
+        const directHealth = await localRequest(app, "/health");
+        assert.strictEqual(directHealth.status, 200);
+        assert.deepStrictEqual(await directHealth.json(), {
+          name: "Agent Maestro",
+        });
+        assert.strictEqual(
+          directHealth.headers.get("x-agent-maestro-queue-owner"),
+          hub.queueOwnerId,
+        );
+
+        const forwardedHealth = await localRequest(app, "/health", {
+          headers: { "x-forwarded-for": "203.0.113.5" },
+        });
+        assert.strictEqual(forwardedHealth.status, 200);
+        assert.deepStrictEqual(await forwardedHealth.json(), {
+          name: "Agent Maestro",
+        });
+        assert.strictEqual(
+          forwardedHealth.headers.get("x-agent-maestro-queue-owner"),
+          null,
+        );
+
+        // 2. All 7 queue REST routes on Host-backed Claude session.
+        const getEmpty = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue",
+          { headers },
+        );
+        assert.strictEqual(getEmpty.status, 200);
+        assert.strictEqual(
+          ((await getEmpty.json()) as { items: unknown[] }).items.length,
+          0,
+        );
+
+        const enq1 = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              text: "First follow-up",
+              clientRequestId: "req-route-1",
+            }),
+          },
+        );
+        assert.strictEqual(enq1.status, 201);
+        const enq1Body = (await enq1.json()) as {
+          item: { id: string; text: string };
+          queue: { items: Array<{ id: string }> };
+        };
+        assert.strictEqual(enq1Body.item.text, "First follow-up");
+
+        // Idempotent retry returns 200 (not 201) with the exact same item.
+        const enq1Dup = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              text: "First follow-up",
+              clientRequestId: "req-route-1",
+            }),
+          },
+        );
+        assert.strictEqual(enq1Dup.status, 200);
+        const enq1DupBody = (await enq1Dup.json()) as {
+          item: { id: string };
+        };
+        assert.strictEqual(enq1DupBody.item.id, enq1Body.item.id);
+
+        const enq2 = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ text: "Second follow-up" }),
+          },
+        );
+        assert.strictEqual(enq2.status, 201);
+        const enq2Body = (await enq2.json()) as {
+          item: { id: string };
+          queue: { items: Array<{ id: string }> };
+        };
+
+        // PATCH edit
+        const patched = await app.request(
+          `http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue/${encodeURIComponent(enq1Body.item.id)}`,
+          {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({ text: "First edited" }),
+          },
+        );
+        assert.strictEqual(patched.status, 200);
+        assert.strictEqual(
+          ((await patched.json()) as { item: { text: string } }).item.text,
+          "First edited",
+        );
+
+        // PATCH missing item -> 404 queue_item_not_found
+        const patchMissing = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue/no-such-item",
+          {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({ text: "Nope" }),
+          },
+        );
+        assert.strictEqual(patchMissing.status, 404);
+        assert.strictEqual(
+          ((await patchMissing.json()) as { code?: string }).code,
+          "queue_item_not_found",
+        );
+
+        // POST reorder (valid + invalid mismatch -> 409 queue_conflict)
+        const badReorder = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue/reorder",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ itemIds: [enq1Body.item.id] }),
+          },
+        );
+        assert.strictEqual(badReorder.status, 409);
+        assert.strictEqual(
+          ((await badReorder.json()) as { code?: string }).code,
+          "queue_conflict",
+        );
+
+        const reordered = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue/reorder",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              itemIds: [enq2Body.item.id, enq1Body.item.id],
+            }),
+          },
+        );
+        assert.strictEqual(reordered.status, 200);
+        assert.deepStrictEqual(
+          (
+            (await reordered.json()) as {
+              queue: { items: Array<{ id: string }> };
+            }
+          ).queue.items.map((i) => i.id),
+          [enq2Body.item.id, enq1Body.item.id],
+        );
+
+        // 3. Host SSE stream emits cached `queue_state` (without `id:`) BEFORE `replay_complete`.
+        const hostSseAbort = new AbortController();
+        const hostSseRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/events?stream=1",
+          {
+            headers: {
+              Authorization: `Bearer ${ADMIN}`,
+              Accept: "text/event-stream",
+            },
+            signal: hostSseAbort.signal,
+          },
+        );
+        assert.strictEqual(hostSseRes.status, 200);
+        const hostReader = hostSseRes.body!.getReader();
+        const hostDecoder = new TextDecoder();
+        let hostText = "";
+        while (!hostText.includes("event: replay_complete")) {
+          const chunk = await hostReader.read();
+          if (chunk.done) {
+            break;
+          }
+          hostText += hostDecoder.decode(chunk.value, { stream: true });
+        }
+        hostSseAbort.abort();
+        await hostReader.cancel().catch(() => undefined);
+
+        const queueStatePos = hostText.indexOf("event: queue_state");
+        const replayCompletePos = hostText.indexOf("event: replay_complete");
+        assert.ok(
+          queueStatePos >= 0 && queueStatePos < replayCompletePos,
+          `Host queue_state must arrive before replay_complete:\n${hostText}`,
+        );
+        const queueFrame = hostText
+          .split("\n\n")
+          .find((f) => f.includes("event: queue_state"));
+        assert.ok(
+          queueFrame &&
+            !queueFrame.includes("\nid:") &&
+            !queueFrame.startsWith("id:"),
+          "queue_state SSE frame must not carry a transcript seq id",
+        );
+
+        // 4. Codex native SSE stream emits `replay_complete` FIRST, then async `queue_state`.
+        const codexSseAbort = new AbortController();
+        const codexSseRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Aq-native/events?stream=1",
+          {
+            headers: {
+              Authorization: `Bearer ${ADMIN}`,
+              Accept: "text/event-stream",
+            },
+            signal: codexSseAbort.signal,
+          },
+        );
+        assert.strictEqual(codexSseRes.status, 200);
+        const codexReader = codexSseRes.body!.getReader();
+        const codexDecoder = new TextDecoder();
+        let codexText = "";
+        const deadline = Date.now() + 2000;
+        while (
+          !codexText.includes("event: queue_state") &&
+          Date.now() < deadline
+        ) {
+          const chunk = await codexReader.read();
+          if (chunk.done) {
+            break;
+          }
+          codexText += codexDecoder.decode(chunk.value, { stream: true });
+        }
+        codexSseAbort.abort();
+        await codexReader.cancel().catch(() => undefined);
+        const cxReplayPos = codexText.indexOf("event: replay_complete");
+        const cxQueuePos = codexText.indexOf("event: queue_state");
+        assert.ok(
+          cxReplayPos >= 0 && cxQueuePos > cxReplayPos,
+          `Codex async queue_state must arrive AFTER replay_complete:\n${codexText}`,
+        );
+
+        // 5. Turn fails -> pauses queue -> POST /queue/resume resumes and dispatches head item.
+        claudeRunning = false;
+        claudeTurnFinished?.({
+          nativeId: "q-demo",
+          outcome: "failed",
+          reason: "rate limit",
+        });
+        await hub.waitForHostQueueIdle();
+
+        const pausedRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue",
+          { headers },
+        );
+        const pausedSnap = (await pausedRes.json()) as {
+          paused: boolean;
+          pauseReason?: string;
+        };
+        assert.strictEqual(pausedSnap.paused, true);
+        assert.strictEqual(pausedSnap.pauseReason, "turn_failed");
+
+        // POST /queue/resume with omitted body & no Content-Type header works cleanly.
+        const resumeRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue/resume",
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${ADMIN}` },
+          },
+        );
+        assert.strictEqual(resumeRes.status, 200);
+        const resumeJson = (await resumeRes.json()) as {
+          queue: { sessionId: string; paused: boolean };
+        };
+        assert.strictEqual(resumeJson.queue.sessionId, "claude:q-demo");
+        assert.strictEqual(resumeJson.queue.paused, false);
+        await hub.waitForHostQueueIdle();
+        assert.deepStrictEqual(claudeSent, ["Second follow-up"]);
+
+        // 6. DELETE single item + DELETE clear remaining (wrapped in `{ queue }`).
+        const delOne = await app.request(
+          `http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue/${encodeURIComponent(enq1Body.item.id)}`,
+          { method: "DELETE", headers },
+        );
+        assert.strictEqual(delOne.status, 200);
+        assert.strictEqual(
+          ((await delOne.json()) as { queue: { items: unknown[] } }).queue.items
+            .length,
+          0,
+        );
+
+        const enq3 = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ text: "To be cleared" }),
+          },
+        );
+        assert.strictEqual(enq3.status, 201);
+        const cleared = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/queue",
+          { method: "DELETE", headers },
+        );
+        assert.strictEqual(cleared.status, 200);
+        assert.strictEqual(
+          ((await cleared.json()) as { queue: { items: unknown[] } }).queue
+            .items.length,
+          0,
+        );
+
+        // 7. Reconnecting SSE on an empty Host queue STILL emits an authoritative empty
+        //    `queue_state` before `replay_complete` so tabs clear stale drained items.
+        const emptySseAbort = new AbortController();
+        const emptySseRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/events?stream=1",
+          {
+            headers: {
+              Authorization: `Bearer ${ADMIN}`,
+              Accept: "text/event-stream",
+            },
+            signal: emptySseAbort.signal,
+          },
+        );
+        assert.strictEqual(emptySseRes.status, 200);
+        const emptyReader = emptySseRes.body!.getReader();
+        const emptyDecoder = new TextDecoder();
+        let emptyText = "";
+        while (!emptyText.includes("event: replay_complete")) {
+          const chunk = await emptyReader.read();
+          if (chunk.done) {
+            break;
+          }
+          emptyText += emptyDecoder.decode(chunk.value, { stream: true });
+        }
+        emptySseAbort.abort();
+        await emptyReader.cancel().catch(() => undefined);
+        assert.ok(
+          emptyText.includes("event: queue_state") &&
+            emptyText.includes('"items":[]'),
+          `Empty Host SSE reconnect must emit authoritative empty queue_state:\n${emptyText}`,
+        );
+
+        // 8. Round 2 fixes:
+        //    (a) Concurrent duplicate native POST /queue returns 201 for first and 200 for joined caller.
+        let releaseNativeAdd!: () => void;
+        let nativeAddCalls = 0;
+        codexDriver.enqueueSessionMessage = async (_nativeId, input) => {
+          nativeAddCalls += 1;
+          await new Promise<void>((resolve) => {
+            releaseNativeAdd = resolve;
+          });
+          const item = {
+            id: "cx-idem-1",
+            text: input.text,
+            status: "queued" as const,
+            createdAt: "2026-12-09T00:00:03.000Z",
+            updatedAt: "2026-12-09T00:00:03.000Z",
+            editable: true,
+          };
+          return {
+            item,
+            queue: {
+              sessionId: "codex:q-native",
+              backend: "native" as const,
+              generation: "gen-codex",
+              revision: 2,
+              items: [item],
+              paused: false,
+              canResume: true,
+              writable: true,
+              canEnqueue: true,
+            },
+          };
+        };
+        const concurrentReq1 = app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Aq-native/queue",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              text: "Concurrent native msg",
+              clientRequestId: "cx-concurrent-req-1",
+            }),
+          },
+        );
+        const concurrentReq2 = app.request(
+          "http://localhost:23333/api/v1/sessions/codex%3Aq-native/queue",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              text: "Concurrent native msg",
+              clientRequestId: "cx-concurrent-req-1",
+            }),
+          },
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        releaseNativeAdd();
+        const [cRes1, cRes2] = await Promise.all([
+          concurrentReq1,
+          concurrentReq2,
+        ]);
+        assert.strictEqual(nativeAddCalls, 1);
+        assert.deepStrictEqual(
+          [cRes1.status, cRes2.status].sort((a, b) => a - b),
+          [200, 201],
+          "concurrent duplicate native POST /queue must return 201 for initiator and 200 for joined caller",
+        );
+
+        //    (b) Host SSE reconnect refreshes asynchronously from shared disk store
+        //        when a peer host wrote a newer queue after this Host's cache lagged!
+        const { PodiumQueueStore } =
+          await import("../../server/utils/podiumQueueStore");
+        const sharedStore = new PodiumQueueStore(tmpQueueHome);
+        await sharedStore.update((state) => {
+          state.sessions["claude:q-demo"] = {
+            paused: true,
+            pauseReason: "restarted",
+            updatedAt: "2026-12-29T12:10:00.000Z",
+            items: [
+              {
+                id: "q_peer_disk_1",
+                text: "Written by peer host on disk",
+                status: "queued",
+                createdAt: "2026-12-29T12:10:00.000Z",
+                updatedAt: "2026-12-29T12:10:00.000Z",
+              },
+            ],
+          };
+          return { changed: true, result: undefined };
+        });
+
+        const refreshSseAbort = new AbortController();
+        const refreshSseRes = await app.request(
+          "http://localhost:23333/api/v1/sessions/claude%3Aq-demo/events?stream=1",
+          {
+            headers: {
+              Authorization: `Bearer ${ADMIN}`,
+              Accept: "text/event-stream",
+            },
+            signal: refreshSseAbort.signal,
+          },
+        );
+        assert.strictEqual(refreshSseRes.status, 200);
+        const refreshReader = refreshSseRes.body!.getReader();
+        const refreshDecoder = new TextDecoder();
+        let refreshText = "";
+        const refreshDeadline = Date.now() + 2000;
+        while (
+          !refreshText.includes("q_peer_disk_1") &&
+          Date.now() < refreshDeadline
+        ) {
+          const chunk = await refreshReader.read();
+          if (chunk.done) {
+            break;
+          }
+          refreshText += refreshDecoder.decode(chunk.value, { stream: true });
+        }
+        refreshSseAbort.abort();
+        await refreshReader.cancel().catch(() => undefined);
+        const replayIdx = refreshText.indexOf("event: replay_complete");
+        const freshIdx = refreshText.indexOf("q_peer_disk_1");
+        assert.ok(
+          replayIdx >= 0 && freshIdx > replayIdx,
+          `Host SSE reconnect must emit async disk-refreshed queue_state after replay_complete:\n${refreshText}`,
+        );
+      } finally {
+        await proxy.stop();
+        await fs.rm(tmpQueueHome, { recursive: true, force: true });
+      }
+    });
   },
 );

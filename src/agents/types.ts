@@ -13,6 +13,7 @@ export interface AgentCapabilities {
   sendMessage: boolean;
   replyToExternalSession?: boolean;
   steerTurn: boolean;
+  queueMessage?: boolean;
   approveInteraction: boolean;
   interruptTurn: boolean;
   forkSession: boolean;
@@ -265,6 +266,8 @@ export type AgentControlErrorCode =
   | "turn_in_progress"
   | "interaction_not_found"
   | "turn_not_running"
+  | "queue_item_not_found"
+  | "queue_conflict"
   | "runtime_unavailable"
   | "endpoint_outcome_unknown";
 
@@ -455,12 +458,87 @@ export interface SessionDelta {
   deleted?: true;
 }
 
+export type TurnFinishOutcome = "completed" | "failed" | "interrupted";
+
+export interface TurnFinishedEvent {
+  nativeId: string;
+  outcome: TurnFinishOutcome;
+  reason?: string;
+}
+
+export type QueueBackend = "native" | "host";
+
+export type QueuedItemStatus = "queued" | "dispatching";
+
+export type QueuePauseReason =
+  | "turn_failed"
+  | "interrupted"
+  | "session_busy"
+  | "dispatch_failed"
+  | "restarted"
+  | "delivery_uncertain"
+  | "read_only_owner"
+  | "native_resumes_on_load";
+
+export interface QueuedMessageItem {
+  id: string;
+  text: string;
+  status: QueuedItemStatus;
+  createdAt?: string;
+  updatedAt?: string;
+  /** True when Host-side dispatch did not confirm outcome before error/restart. */
+  deliveryUncertain?: boolean;
+  /** False for Codex native items with non-text UserInput parts, text_elements, or truncated display text. */
+  editable: boolean;
+  /** Optional summary note when native attachments exist or oversized native text was truncated for display. */
+  attachmentSummary?: string;
+}
+
+export interface SessionQueueSnapshot {
+  sessionId: string;
+  backend: QueueBackend;
+  /** Instance generation ID; clients compare `revision` only within the same generation. */
+  generation: string;
+  /** Monotonic per-session revision within `generation`. */
+  revision: number;
+  items: QueuedMessageItem[];
+  paused: boolean;
+  pauseReason?: QueuePauseReason;
+  lastError?: string;
+  canResume: boolean;
+  writable: boolean;
+  canEnqueue: boolean;
+  error?: string;
+}
+
+export interface EnqueueSessionMessageInput {
+  text: string;
+  clientRequestId?: string;
+}
+
+export interface EnqueueSessionMessageResult {
+  item: QueuedMessageItem;
+  queue: SessionQueueSnapshot;
+  deduplicated?: boolean;
+}
+
+export interface UpdateSessionQueueItemResult {
+  item: QueuedMessageItem;
+  queue: SessionQueueSnapshot;
+}
+
+export interface ResumeSessionQueueInput {
+  confirmUncertainHead?: boolean;
+  expectedUncertainItemId?: string;
+}
+
 export type SessionStreamEvent =
   | { kind: "turn_outcome"; outcome: TurnOutcome }
   | { kind: "event"; event: UnifiedEvent }
   | { kind: "reset" }
   | { kind: "interaction_request"; interaction: PendingInteraction }
-  | { kind: "interaction_resolved"; resolution: InteractionResolution };
+  | { kind: "interaction_resolved"; resolution: InteractionResolution }
+  | { kind: "queue_state"; queue: SessionQueueSnapshot };
 
 export function makeSessionId(agentId: AgentId, nativeId: string): string {
   return `${agentId}:${nativeId}`;

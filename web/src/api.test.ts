@@ -2,10 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   ApiError,
+  clearSessionQueue,
   deleteSession,
+  deleteSessionQueueItem,
   forkSession,
   generateClientRequestId,
   isAuthOrOriginError,
+  reorderSessionQueue,
+  resumeSessionQueue,
   updateWorkspaceAccess,
 } from "./api";
 
@@ -145,6 +149,38 @@ describe("api error and idempotency helpers", () => {
       } finally {
         vi.useRealTimers();
       }
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("unwraps { queue } from delete, reorder, resume, and clear session queue API helpers", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const snap = {
+      sessionId: "claude:q1",
+      backend: "host" as const,
+      generation: "g1",
+      revision: 2,
+      items: [],
+      paused: false,
+      canResume: false,
+      writable: true,
+      canEnqueue: true,
+    };
+    try {
+      fetchSpy.mockResolvedValueOnce(Response.json({ queue: snap }));
+      expect(await deleteSessionQueueItem("claude:q1", "i1")).toEqual(snap);
+
+      fetchSpy.mockResolvedValueOnce(Response.json({ queue: snap }));
+      expect(await reorderSessionQueue("claude:q1", ["i2", "i1"])).toEqual(
+        snap,
+      );
+
+      fetchSpy.mockResolvedValueOnce(Response.json({ queue: snap }));
+      expect(await resumeSessionQueue("claude:q1")).toEqual(snap);
+
+      fetchSpy.mockResolvedValueOnce(Response.json({ queue: snap }));
+      expect(await clearSessionQueue("claude:q1")).toEqual(snap);
     } finally {
       fetchSpy.mockRestore();
     }

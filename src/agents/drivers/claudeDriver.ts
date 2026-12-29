@@ -43,6 +43,8 @@ import {
   type SessionStatus,
   type SessionStreamEvent,
   type ToolKind,
+  type TurnFinishOutcome,
+  type TurnFinishedEvent,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -60,6 +62,7 @@ import { defaultIsPidAlive, isCrossOsClaudeMount } from "./claudeHookConfig";
 import {
   type ClaudeControlRequestMessage,
   type ClaudePermissionSuggestion,
+  ClaudePromptWriteError,
   type ClaudeResultMessage,
   ClaudeStreamClient,
   type ClaudeStreamClientOptions,
@@ -105,6 +108,7 @@ const READ_ONLY_CLAUDE_CAPABILITIES: AgentCapabilities = {
   configureSession: false,
   createSession: false,
   deleteSession: false,
+  queueMessage: false,
 };
 
 const DISCOVERED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -119,6 +123,7 @@ const DISCOVERED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   configureSession: true,
   createSession: true,
   deleteSession: true,
+  queueMessage: true,
 };
 
 const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -133,6 +138,7 @@ const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   configureSession: true,
   createSession: true,
   deleteSession: true,
+  queueMessage: true,
 };
 
 const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -147,6 +153,7 @@ const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   configureSession: false,
   createSession: false,
   deleteSession: false,
+  queueMessage: false,
 };
 
 const CLAUDE_DELETE_CLOSE_TIMEOUT_MS = 5_000;
@@ -435,6 +442,8 @@ interface ClaudeRuntimeState {
   cwd: string;
   status: SessionStatus;
   interruptRequested: boolean;
+  /** UUID of the active human turn dispatched by Agent Maestro (used to ignore unrelated background results). */
+  activeUserMessageUuid?: string;
   idleTimer?: NodeJS.Timeout;
   idleMessageId?: string;
 }
@@ -1980,6 +1989,7 @@ export class ClaudeDriver implements AgentDriver {
   private readonly isAwayModeActiveFn: () => boolean;
   private readonly getHookSecretGenerationFn: () => number;
   private onPendingInteractionsChangedFn?: () => void;
+  private onTurnFinishedFn?: (event: TurnFinishedEvent) => void;
   private readonly claudeCommand: string;
   private readonly checkCliAvailableFn: () => Promise<boolean>;
   private readonly getCliVersionCached: (
@@ -2128,6 +2138,28 @@ export class ClaudeDriver implements AgentDriver {
   /** Wires a late-bound SessionHub notification callback after hub construction. */
   setOnPendingInteractionsChanged(callback: () => void): void {
     this.onPendingInteractionsChangedFn = callback;
+  }
+
+  setOnTurnFinished(callback: (event: TurnFinishedEvent) => void): void {
+    this.onTurnFinishedFn = callback;
+  }
+
+  hasActiveManagedTurn(nativeId: string): boolean {
+    if (
+      this.spawningRuntimes.has(nativeId) ||
+      this.pendingRuntimes.has(nativeId) ||
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0
+    ) {
+      return true;
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (!runtime) {
+      return false;
+    }
+    return (
+      runtime.status === "running" ||
+      this.getPendingInteractions(nativeId).length > 0
+    );
   }
 
   hasPendingInteractions(): boolean {
@@ -4064,7 +4096,7 @@ export class ClaudeDriver implements AgentDriver {
 
       try {
         runtime.journal = this.beginTurn(nativeId, text, true);
-        client.sendUserMessage(text);
+        runtime.activeUserMessageUuid = client.sendUserMessage(text);
       } catch (error) {
         this.runtimes.delete(nativeId);
         this.createdSessions.delete(nativeId);
@@ -4265,18 +4297,26 @@ export class ClaudeDriver implements AgentDriver {
 
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
+      const turnUuid = randomUUID();
       runtime.journal = this.beginTurn(nativeId, text, refreshed);
       runtime.interruptRequested = false;
       runtime.status = "running";
+      runtime.activeUserMessageUuid = turnUuid;
       try {
-        runtime.client.sendUserMessage(text);
+        await runtime.client.sendUserMessageConfirmed(text, turnUuid);
         this.idleConfigs.forget(nativeId);
       } catch (error) {
-        runtime.status = "idle";
-        this.scheduleIdleRelease(runtime);
+        if (runtime.activeUserMessageUuid === turnUuid) {
+          runtime.activeUserMessageUuid = undefined;
+          runtime.status = "idle";
+          this.scheduleIdleRelease(runtime);
+        }
         throw new AgentControlError(
           "runtime_unavailable",
           error instanceof Error ? error.message : String(error),
+          error instanceof ClaudePromptWriteError
+            ? { uncertainDispatch: true }
+            : undefined,
         );
       }
 
@@ -4316,11 +4356,46 @@ export class ClaudeDriver implements AgentDriver {
       throw new AgentControlError("turn_not_running", "Turn is not running");
     }
 
+    const expectedUuid = runtime.activeUserMessageUuid;
     runtime.interruptRequested = true;
 
+    const finishCancelledInQueue = (receipt: {
+      cancelled?: string[];
+    }): boolean => {
+      if (
+        !expectedUuid ||
+        !receipt.cancelled?.includes(expectedUuid) ||
+        this.runtimes.get(nativeId) !== runtime ||
+        runtime.status !== "running" ||
+        runtime.activeUserMessageUuid !== expectedUuid
+      ) {
+        return false;
+      }
+      runtime.journal?.finish("interrupted");
+      runtime.interruptRequested = false;
+      runtime.activeUserMessageUuid = undefined;
+      runtime.status = "idle";
+      const tailPromise = this.triggerImmediateTailPoll(nativeId).then(() => {
+        if (
+          this.runtimes.get(nativeId) === runtime &&
+          runtime.status !== "running" &&
+          !runtime.idleTimer &&
+          this.getPendingInteractions(nativeId).length === 0
+        ) {
+          this.scheduleIdleRelease(runtime);
+        }
+      });
+      const emitPromise = this.emitSessionUpdateForThread(nativeId);
+      void Promise.allSettled([tailPromise, emitPromise]).then(() => {
+        this.onTurnFinishedFn?.({ nativeId, outcome: "interrupted" });
+      });
+      return true;
+    };
+
     // Unified Stop during waiting_approval / waiting_question: deny all pending
-    // `can_use_tool` requests with `interrupt: true` rather than sending a separate
-    // interrupt control_request while tool permission is blocked.
+    // `can_use_tool` requests with `interrupt: true`, then send a best-effort
+    // `interrupt` with `cancel_queued: true` so any message queued inside
+    // Claude's own process while a background task was running is cancelled too.
     if (pending.length > 0) {
       for (const entry of pending) {
         this.pendingInteractions.delete(entry.pending.requestId);
@@ -4343,11 +4418,25 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
       void this.emitSessionUpdateForThread(nativeId);
+      try {
+        const receipt = await runtime.client.sendInterrupt({
+          cancelQueued: true,
+        });
+        finishCancelledInQueue(receipt);
+      } catch (error) {
+        logger.debug(
+          `Best-effort follow-up interrupt after approval cancel failed for ${nativeId}:`,
+          error,
+        );
+      }
       return;
     }
 
     try {
-      await runtime.client.sendInterrupt();
+      const receipt = await runtime.client.sendInterrupt({
+        cancelQueued: true,
+      });
+      finishCancelledInQueue(receipt);
     } catch (error) {
       runtime.interruptRequested = false;
       throw new AgentControlError(
@@ -7327,8 +7416,36 @@ export class ClaudeDriver implements AgentDriver {
       return;
     }
 
+    // Never process stray/late `result` frames on an already-idle runtime
+    // (e.g. a late `origin.kind === "human"` result after `finishCancelledInQueue`
+    // already cleared the active turn).
+    if (runtime.status !== "running" && !runtime.activeUserMessageUuid) {
+      return;
+    }
+
+    // Ignore unrelated background-task / non-human `result` frames BEFORE
+    // mutating any active-turn state (`interruptRequested`, `activeUserMessageUuid`,
+    // `status`, or `journal`).
+    const activeUuid = runtime.activeUserMessageUuid;
+    if (result.userMessageUuids !== undefined && activeUuid) {
+      if (!result.userMessageUuids.includes(activeUuid)) {
+        return;
+      }
+    } else if (result.userMessageUuid !== undefined && activeUuid) {
+      if (result.userMessageUuid !== activeUuid) {
+        return;
+      }
+    } else if (result.originKind !== undefined) {
+      if (result.originKind !== "human") {
+        return;
+      }
+    } else if (runtime.status !== "running") {
+      return;
+    }
+
+    const wasInterruptRequested = runtime.interruptRequested;
     const pendingStop =
-      runtime.interruptRequested &&
+      wasInterruptRequested &&
       !result.terminalReason &&
       !result.stopReason &&
       (!result.subtype || result.subtype === "error_during_execution");
@@ -7358,13 +7475,45 @@ export class ClaudeDriver implements AgentDriver {
         result.result?.trim() || "Claude Code turn failed",
       );
     } else if (
-      !runtime.interruptRequested &&
+      !wasInterruptRequested &&
       result.terminalReason === "completed" &&
       result.stopReason === "end_turn"
     ) {
       runtime.journal?.finish("completed");
     }
+
+    // Separate conservative queue outcome (without altering TurnJournal rules):
+    // only a clean `end_turn` without error/interrupt advances the Host queue.
+    let queueOutcome: TurnFinishOutcome;
+    let queueReason: string | undefined;
+    if (wasInterruptRequested || stopped) {
+      queueOutcome = "interrupted";
+    } else if (
+      result.isError ||
+      (result.subtype && result.subtype !== "success")
+    ) {
+      queueOutcome = "failed";
+      queueReason =
+        result.result?.trim() ||
+        (result.subtype
+          ? `Claude Code turn ended with ${result.subtype}`
+          : "Claude Code turn failed");
+    } else if (
+      result.stopReason === "end_turn" &&
+      (!result.terminalReason || result.terminalReason === "completed")
+    ) {
+      queueOutcome = "completed";
+    } else {
+      queueOutcome = "failed";
+      queueReason =
+        result.result?.trim() ||
+        (result.stopReason || result.terminalReason
+          ? `Claude Code turn ended (${result.terminalReason ?? result.stopReason})`
+          : "Claude Code turn did not finish cleanly");
+    }
+
     runtime.interruptRequested = false;
+    runtime.activeUserMessageUuid = undefined;
     runtime.status = failed ? "error" : "idle";
     if (failed) {
       const failureReason = result.result?.trim() || "Claude Code turn failed";
@@ -7373,13 +7522,24 @@ export class ClaudeDriver implements AgentDriver {
         this.createdSessions.has(nativeId) &&
         this.getPendingInteractions(nativeId).length === 0
       ) {
-        void this.reconcileFilelessTurnFailure(nativeId, runtime);
+        void this.reconcileFilelessTurnFailure(nativeId, runtime).finally(
+          () => {
+            this.onTurnFinishedFn?.({
+              nativeId,
+              outcome: queueOutcome,
+              ...(queueReason ? { reason: queueReason } : {}),
+            });
+          },
+        );
         return;
       }
     }
 
-    // Bind the settings to this turn's final message, not a later external reply.
-    void this.triggerImmediateTailPoll(nativeId).then(() => {
+    // Bind the settings to this turn's final message, not a later external reply,
+    // and wait for both the immediate JSONL tail poll and session update to settle
+    // before notifying the Host queue so the next queued turn never races ahead
+    // of the finished turn's transcript tail.
+    const tailPromise = this.triggerImmediateTailPoll(nativeId).then(() => {
       if (
         this.runtimes.get(nativeId) === runtime &&
         runtime.status !== "running" &&
@@ -7389,7 +7549,14 @@ export class ClaudeDriver implements AgentDriver {
         this.scheduleIdleRelease(runtime);
       }
     });
-    void this.emitSessionUpdateForThread(nativeId);
+    const emitPromise = this.emitSessionUpdateForThread(nativeId);
+    void Promise.allSettled([tailPromise, emitPromise]).then(() => {
+      this.onTurnFinishedFn?.({
+        nativeId,
+        outcome: queueOutcome,
+        ...(queueReason ? { reason: queueReason } : {}),
+      });
+    });
   }
 
   private async hasNonEmptyDiskSession(nativeId: string): Promise<boolean> {
@@ -7442,6 +7609,7 @@ export class ClaudeDriver implements AgentDriver {
     reason?: string,
   ): void {
     const affectedThreads = new Set<string>();
+    const finishedEvents: TurnFinishedEvent[] = [];
     for (const [nativeId, runtime] of this.runtimes) {
       if (runtime.client === client) {
         this.clearIdleTimer(runtime);
@@ -7458,6 +7626,16 @@ export class ClaudeDriver implements AgentDriver {
           this.crashedSessions.set(nativeId, detail);
           runtime.journal?.finish("failed", detail);
           void this.triggerImmediateTailPoll(nativeId);
+          finishedEvents.push({
+            nativeId,
+            outcome: "failed",
+            reason: detail,
+          });
+        } else if (runtime.status === "running" && runtime.interruptRequested) {
+          finishedEvents.push({
+            nativeId,
+            outcome: "interrupted",
+          });
         } else {
           logger.debug(
             `Claude stream-json client closed for session ${nativeId} (${reason ?? "normal"})`,
@@ -7483,6 +7661,9 @@ export class ClaudeDriver implements AgentDriver {
 
     for (const nativeId of affectedThreads) {
       void this.handlePostRuntimeClose(nativeId);
+    }
+    for (const ev of finishedEvents) {
+      this.onTurnFinishedFn?.(ev);
     }
   }
 
