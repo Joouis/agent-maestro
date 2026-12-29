@@ -1851,4 +1851,370 @@ describe("External client idle replies", () => {
     expect((sendButton as HTMLButtonElement).disabled).toBe(true);
     expect(sendButton.querySelector(".animate-spin")).toBeNull();
   });
+
+  it("Scenario 6: running Codex secondary Queue button rebinds steer draft, retries uncertain queue with same clientRequestId, and never auto-converts uncertain queue draft to start", async () => {
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    let rejectFirst!: (err: unknown) => void;
+    const onEnqueueMessage = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const codexRunningNoTurnId = makeSession({
+      id: "codex:s-run",
+      agentId: "codex",
+      nativeId: "s-run",
+      status: "running",
+      controlMode: "managed",
+      activeTurnId: undefined,
+      capabilities: {
+        ...makeSession().capabilities,
+        steerTurn: true,
+        queueMessage: true,
+        interruptTurn: true,
+      },
+    });
+    const codexRunningWithTurn = {
+      ...codexRunningNoTurnId,
+      activeTurnId: "turn-42",
+    };
+    const codexIdle = {
+      ...codexRunningNoTurnId,
+      status: "idle" as const,
+      activeTurnId: undefined,
+    };
+
+    const { rerenderWith } = renderComposer(codexRunningWithTurn, {
+      onSendMessage,
+      onEnqueueMessage,
+    });
+
+    // Type text while Codex is running -> binds draft to `steer`, shows primary Steer + secondary Queue message.
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Queue this instead" } });
+    expect(screen.getByRole("button", { name: "Steer turn" })).toBeTruthy();
+
+    // Even if activeTurnId disappears temporarily, secondary Queue message button stays enabled.
+    rerenderWith(codexRunningNoTurnId, { onSendMessage, onEnqueueMessage });
+    const queueBtn = screen.getByRole("button", {
+      name: "Queue message",
+    }) as HTMLButtonElement;
+    expect(queueBtn.disabled).toBe(false);
+
+    // Click secondary Queue message -> calls onEnqueueMessage (NOT onSendMessage) with a clientRequestId.
+    fireEvent.click(queueBtn);
+    await waitFor(() => expect(onEnqueueMessage).toHaveBeenCalledTimes(1));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    const [firstText, firstClientReqId] = onEnqueueMessage.mock.calls[0] as [
+      string,
+      string,
+    ];
+    expect(firstText).toBe("Queue this instead");
+    expect(firstClientReqId).toBeTruthy();
+
+    // Simulate lost network response -> draft becomes uncertain with queue attempt preserved.
+    await act(async () => {
+      rejectFirst(new TypeError("Failed to fetch"));
+    });
+    await screen.findByText(/Queue request outcome was uncertain/);
+
+    // Turn finishes while draft is uncertain -> MUST NOT auto-convert uncertain queue draft into `start`!
+    // When queue becomes non-enqueueable (e.g. cold Codex queue with canEnqueue: false), must expose "Discard draft" so user is never trapped.
+    rerenderWith(codexIdle, {
+      onSendMessage,
+      onEnqueueMessage,
+      queue: {
+        sessionId: codexIdle.id,
+        backend: "native",
+        generation: "g-codex",
+        revision: 1,
+        items: [],
+        paused: false,
+        canResume: false,
+        writable: true,
+        canEnqueue: false,
+      },
+    });
+    expect(
+      screen.getByText(/Queue request outcome was uncertain/),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Discard draft" })).toBeTruthy();
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    // Clicking "Send again" while back in running state retries via onEnqueueMessage with the EXACT same clientRequestId.
+    rerenderWith(codexRunningWithTurn, {
+      onSendMessage,
+      onEnqueueMessage,
+      queue: null,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(onEnqueueMessage).toHaveBeenCalledTimes(2));
+    expect(onEnqueueMessage.mock.calls[1]).toEqual([
+      "Queue this instead",
+      firstClientReqId,
+    ]);
+    expect(onSendMessage).not.toHaveBeenCalled();
+  });
+
+  it("running non-steerable agent shows Queue primary + working Stop secondary, transitions clean queue draft to start on idle, and blocks normal Send on cold Codex queue", async () => {
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const onEnqueueMessage = vi.fn().mockResolvedValue(undefined);
+    const onInterruptTurn = vi.fn().mockResolvedValue(undefined);
+
+    const claudeRunning = makeSession({
+      id: "claude:q-ui",
+      agentId: "claude",
+      status: "running",
+      controlMode: "managed",
+      capabilities: {
+        ...makeSession().capabilities,
+        steerTurn: false,
+        queueMessage: true,
+        interruptTurn: true,
+      },
+    });
+    const claudeIdle = {
+      ...claudeRunning,
+      status: "idle" as const,
+    };
+
+    const { rerenderWith } = renderComposer(claudeRunning, {
+      onSendMessage,
+      onEnqueueMessage,
+      onInterruptTurn,
+    });
+
+    // Empty draft while running shows Stop turn only.
+    expect(screen.getByRole("button", { name: "Stop turn" })).toBeTruthy();
+
+    // Typing switches primary to Queue message and keeps Stop turn as secondary button.
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Follow-up task" } });
+    expect(screen.getByRole("button", { name: "Queue message" })).toBeTruthy();
+    const stopBtn = screen.getByRole("button", { name: "Stop turn" });
+    fireEvent.click(stopBtn);
+    await waitFor(() => expect(onInterruptTurn).toHaveBeenCalledOnce());
+
+    // Turn finishes cleanly before user submits -> non-uncertain queue draft transitions cleanly to normal Send (no stale review banner).
+    rerenderWith(claudeIdle, {
+      onSendMessage,
+      onEnqueueMessage,
+      onInterruptTurn,
+    });
+    expect(screen.queryByText(/Session changed/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
+      expect(onSendMessage).toHaveBeenCalledWith("Follow-up task", "start"),
+    );
+
+    // Cold Codex queue notice blocks normal Send.
+    const codexCold = makeSession({
+      id: "codex:cold-q",
+      agentId: "codex",
+      status: "idle",
+      controlMode: "discovered",
+      capabilities: {
+        ...makeSession().capabilities,
+        steerTurn: true,
+        queueMessage: true,
+      },
+    });
+    rerenderWith(codexCold, {
+      queue: {
+        sessionId: "codex:cold-q",
+        backend: "native",
+        generation: "g1",
+        revision: 1,
+        items: [
+          {
+            id: "cx1",
+            text: "Persisted queued item",
+            status: "queued",
+            createdAt: "2026-12-11T10:00:00.000Z",
+            updatedAt: "2026-12-11T10:00:00.000Z",
+            editable: true,
+          },
+        ],
+        paused: true,
+        pauseReason: "native_resumes_on_load",
+        canResume: true,
+        writable: true,
+        canEnqueue: false,
+      },
+    });
+    expect(
+      screen.getByText(
+        /Codex has queued messages that start when this session resumes/,
+      ),
+    ).toBeTruthy();
+    const coldInput = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(coldInput.disabled).toBe(true);
+    const blockedSend = screen.getByRole("button", {
+      name: "Reply unavailable",
+    }) as HTMLButtonElement;
+    expect(blockedSend.disabled).toBe(true);
+  });
+
+  it("allows retrying an edited uncertain queue draft via Send again with a fresh clientRequestId", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    const onEnqueueMessage = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const claudeRunning = makeSession({
+      id: "claude:q-uncertain-edit",
+      agentId: "claude",
+      status: "running",
+      controlMode: "managed",
+      capabilities: {
+        ...makeSession().capabilities,
+        steerTurn: false,
+        queueMessage: true,
+        interruptTurn: true,
+      },
+    });
+
+    renderComposer(claudeRunning, { onEnqueueMessage });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Original follow-up" } });
+    fireEvent.click(screen.getByRole("button", { name: "Queue message" }));
+    await waitFor(() => expect(onEnqueueMessage).toHaveBeenCalledTimes(1));
+    const firstClientReqId = onEnqueueMessage.mock.calls[0][1] as string;
+
+    await act(async () => {
+      rejectFirst(new TypeError("Failed to fetch"));
+    });
+    await screen.findByText(
+      /Delivery uncertain|Queue request outcome was uncertain/,
+    );
+
+    // Edit the uncertain draft -> clears `revision.attempt` while keeping `revision.uncertain`.
+    fireEvent.change(input, { target: { value: "Edited follow-up" } });
+    const sendAgainBtn = screen.getByRole("button", { name: "Send again" });
+    fireEvent.click(sendAgainBtn);
+
+    await waitFor(() => expect(onEnqueueMessage).toHaveBeenCalledTimes(2));
+    const [secondText, secondClientReqId] = onEnqueueMessage.mock.calls[1] as [
+      string,
+      string,
+    ];
+    expect(secondText).toBe("Edited follow-up");
+    expect(secondClientReqId).toBeTruthy();
+    expect(secondClientReqId).not.toBe(firstClientReqId);
+  });
+
+  it("keeps edited uncertain queue drafts on queue retry for steerable Codex sessions (running and after turn finishes)", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const onEnqueueMessage = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    const codexRunning = makeSession({
+      id: "codex:q-uncertain-steer",
+      agentId: "codex",
+      status: "running",
+      controlMode: "managed",
+      activeTurnId: "turn-1",
+      capabilities: {
+        ...makeSession().capabilities,
+        steerTurn: true,
+        queueMessage: true,
+        interruptTurn: true,
+      },
+    });
+    const codexIdle = {
+      ...codexRunning,
+      status: "idle" as const,
+      activeTurnId: undefined,
+    };
+
+    const { rerenderWith } = renderComposer(codexRunning, {
+      onSendMessage,
+      onEnqueueMessage,
+    });
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Queued via Codex" } });
+    fireEvent.click(screen.getByRole("button", { name: "Queue message" }));
+    await waitFor(() => expect(onEnqueueMessage).toHaveBeenCalledTimes(1));
+    const firstClientReqId = onEnqueueMessage.mock.calls[0][1] as string;
+
+    await act(async () => {
+      rejectFirst(new TypeError("Failed to fetch"));
+    });
+    await screen.findByText(/Queue request outcome was uncertain/);
+
+    // Editing the uncertain queue draft clears `revision.attempt` while retaining
+    // `revision.route === queueRoute`; Codex must stay on queue retry (Send again)
+    // and MUST NOT rebind to Steer or offer "Use current session".
+    fireEvent.change(input, { target: { value: "Edited Codex queue item" } });
+    expect(screen.queryByText("Use current session")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Queue message" })).toBeNull();
+    const sendAgainBtn = screen.getByRole("button", {
+      name: "Send again",
+    }) as HTMLButtonElement;
+    expect(sendAgainBtn.disabled).toBe(false);
+
+    // If the turn finishes while the edited uncertain queue draft is pending,
+    // it must still stay on queue retry rather than rebinding to `start`.
+    rerenderWith(codexIdle, {
+      onSendMessage,
+      onEnqueueMessage,
+      queue: {
+        sessionId: codexIdle.id,
+        backend: "native",
+        generation: "g-cx",
+        revision: 1,
+        items: [],
+        paused: false,
+        canResume: false,
+        writable: true,
+        canEnqueue: false,
+      },
+    });
+    expect(screen.queryByText("Use current session")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Discard draft" })).toBeTruthy();
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Send message",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    // Returning to a queue-capable running state allows retrying via `onEnqueueMessage`
+    // with a fresh `clientRequestId` (never `onSendMessage`).
+    rerenderWith(codexRunning, {
+      onSendMessage,
+      onEnqueueMessage,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(onEnqueueMessage).toHaveBeenCalledTimes(2));
+    const [secondText, secondClientReqId] = onEnqueueMessage.mock.calls[1] as [
+      string,
+      string,
+    ];
+    expect(secondText).toBe("Edited Codex queue item");
+    expect(secondClientReqId).toBeTruthy();
+    expect(secondClientReqId).not.toBe(firstClientReqId);
+    expect(onSendMessage).not.toHaveBeenCalled();
+  });
 });

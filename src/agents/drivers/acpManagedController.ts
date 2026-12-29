@@ -16,6 +16,8 @@ import {
   type SessionConfig,
   type SessionStatus,
   type SessionStreamEvent,
+  type TurnFinishOutcome,
+  type TurnFinishedEvent,
   makeSessionId,
 } from "../types";
 import {
@@ -23,6 +25,7 @@ import {
   type AcpClientOptions,
   type AcpPermissionOption,
   type AcpPermissionRequest,
+  AcpPreWriteClosedError,
   type AcpPromptResult,
   AcpPromptWriteError,
   AcpRpcError,
@@ -159,6 +162,8 @@ export interface AcpManagedControllerOptions {
   onStreamEvent: (nativeId: string, event: SessionStreamEvent) => void;
   /** Optional callback when pending interaction count changes (for SessionHub watcher lifecycle). */
   onPendingInteractionsChanged?: () => void;
+  /** Optional callback fired when a managed ACP turn finishes (for Host queue draining). */
+  onTurnFinished?: (event: TurnFinishedEvent) => void;
 }
 
 interface PendingAcpInteractionEntry {
@@ -329,6 +334,7 @@ export class AcpManagedSessionController {
     PendingAcpInteractionEntry
   >();
   private onPendingChangedCb?: () => void;
+  private onTurnFinishedCb?: (event: TurnFinishedEvent) => void;
   private nextConnSeq = 1;
   private disposed = false;
 
@@ -338,10 +344,17 @@ export class AcpManagedSessionController {
     this.closingWaitTimeoutMs =
       options.closingWaitTimeoutMs ?? DEFAULT_CLOSING_WAIT_TIMEOUT_MS;
     this.onPendingChangedCb = options.onPendingInteractionsChanged;
+    this.onTurnFinishedCb = options.onTurnFinished;
   }
 
   setOnPendingInteractionsChanged(cb: (() => void) | undefined): void {
     this.onPendingChangedCb = cb;
+  }
+
+  setOnTurnFinished(
+    cb: ((event: TurnFinishedEvent) => void) | undefined,
+  ): void {
+    this.onTurnFinishedCb = cb;
   }
 
   getTurnJournal(nativeId: string) {
@@ -1034,16 +1047,54 @@ export class AcpManagedSessionController {
     runtime.status = "running";
     runtime.journal = this.opts.beginTurn?.(nativeId, input.text, refreshed);
     this.opts.onTurnStart?.(nativeId);
+
+    // Send `session/prompt` via `startPrompt` so we distinguish definite
+    // pre-write transport closure (`AcpPreWriteClosedError`) from mid-write
+    // ambiguity (`AcpPromptWriteError` -> `uncertainDispatch: true`) while still
+    // returning `{ action: "started" }` immediately without awaiting turn end.
+    let promptPromise: Promise<AcpPromptResult>;
+    try {
+      const started = await runtime.client.startPrompt({
+        sessionId: nativeId,
+        text: input.text,
+      });
+      promptPromise = started.completion;
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : `Failed to dispatch prompt to ${this.opts.displayName}`;
+      const uncertain =
+        err instanceof AcpPromptWriteError &&
+        !(err instanceof AcpPreWriteClosedError);
+      runtime.turnInFlight = false;
+      runtime.interruptRequested = false;
+      runtime.status = "idle";
+      if (this.runtimes.get(nativeId) === runtime) {
+        if (runtime.client.isClosed || uncertain) {
+          this.runtimes.delete(nativeId);
+          this.retainClosingClient(nativeId, runtime.client);
+          runtime.client.close();
+          void Promise.resolve(
+            this.opts.onRuntimeClosed?.(nativeId, runtime.client.pid),
+          ).catch(() => undefined);
+        } else {
+          this.scheduleIdleRelease(runtime);
+        }
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to dispatch prompt to ${this.opts.displayName}: ${errMsg}`,
+        uncertain
+          ? {
+              uncertainDispatch: true,
+              sessionId: makeSessionId(this.opts.agentId, nativeId),
+            }
+          : undefined,
+      );
+    }
+
     void this.opts.onSessionChanged(nativeId);
-
-    // Fire `session/prompt` asynchronously without awaiting turn completion so
-    // HTTP `POST /messages` returns `{ action: "started" }` immediately while
-    // disk events and permission requests stream over SSE.
-    const promptPromise = runtime.client.prompt({
-      sessionId: nativeId,
-      text: input.text,
-    });
-
     this.attachPromptCompletion(runtime, promptPromise);
 
     return { action: "started" };
@@ -1078,6 +1129,22 @@ export class AcpManagedSessionController {
           this.scheduleIdleRelease(runtime);
           await this.opts.onSessionChanged(nativeId).catch(() => undefined);
         }
+        const outcome: TurnFinishOutcome = wasInterrupted
+          ? "interrupted"
+          : result.stopReason === "end_turn"
+            ? "completed"
+            : "failed";
+        const reason =
+          outcome === "failed"
+            ? result.stopReason
+              ? `${this.opts.displayName} turn ended with stopReason "${result.stopReason}"`
+              : `${this.opts.displayName} turn did not finish with end_turn`
+            : undefined;
+        this.onTurnFinishedCb?.({
+          nativeId,
+          outcome,
+          ...(reason ? { reason } : {}),
+        });
       })
       .catch(async (err) => {
         if (this.runtimes.get(nativeId) !== runtime) {
@@ -1109,6 +1176,11 @@ export class AcpManagedSessionController {
           const outcome = await this.opts.onPromptError(nativeId, errorMessage);
           if (outcome.fileless) {
             this.teardownRuntime(runtime, false, true, errorMessage);
+            this.onTurnFinishedCb?.({
+              nativeId,
+              outcome: "failed",
+              reason: errorMessage,
+            });
             return;
           }
         }
@@ -1126,6 +1198,11 @@ export class AcpManagedSessionController {
           }
           await this.opts.onSessionChanged(nativeId).catch(() => undefined);
         }
+        this.onTurnFinishedCb?.({
+          nativeId,
+          outcome: wasInterrupted ? "interrupted" : "failed",
+          ...(!wasInterrupted ? { reason: errorMessage } : {}),
+        });
       });
   }
 
@@ -1665,7 +1742,9 @@ export class AcpManagedSessionController {
       clearTimeout(runtime.pollDebounceTimer);
       runtime.pollDebounceTimer = undefined;
     }
-    const wasRunning = runtime.turnInFlight && !runtime.interruptRequested;
+    const wasTurnInFlight = runtime.turnInFlight;
+    const wasInterrupted = runtime.interruptRequested;
+    const wasRunning = wasTurnInFlight && !wasInterrupted;
     const terminalError = wasRunning
       ? (reason ?? `${this.opts.displayName} process closed unexpectedly`)
       : undefined;
@@ -1682,17 +1761,26 @@ export class AcpManagedSessionController {
     // Let `onRuntimeClosed` own the post-close notification (`session_removed`
     // for fileless sessions or `session_upsert` for persisted sessions) so a
     // concurrent `onSessionChanged` never resurrects a removed fileless row.
-    if (this.opts.onRuntimeClosed) {
-      void Promise.resolve(
-        this.opts.onRuntimeClosed(
-          runtime.nativeId,
-          runtime.client.pid,
-          terminalError,
-        ),
-      ).catch(() => undefined);
-    } else {
-      void this.opts.onSessionChanged(runtime.nativeId).catch(() => undefined);
-    }
+    const notifyClose = this.opts.onRuntimeClosed
+      ? Promise.resolve(
+          this.opts.onRuntimeClosed(
+            runtime.nativeId,
+            runtime.client.pid,
+            terminalError,
+          ),
+        )
+      : this.opts.onSessionChanged(runtime.nativeId);
+    void notifyClose
+      .catch(() => undefined)
+      .finally(() => {
+        if (wasTurnInFlight) {
+          this.onTurnFinishedCb?.({
+            nativeId: runtime.nativeId,
+            outcome: wasInterrupted ? "interrupted" : "failed",
+            ...(terminalError ? { reason: terminalError } : {}),
+          });
+        }
+      });
   }
 
   private retainClosingClient(nativeId: string, client: AcpClient): void {

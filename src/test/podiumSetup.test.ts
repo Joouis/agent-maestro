@@ -1,5 +1,6 @@
 import * as assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { mock } from "node:test";
 import * as vscode from "vscode";
@@ -222,7 +223,11 @@ suite("Podium setup", () => {
         },
       },
     } as unknown as vscode.ExtensionContext;
-    const proxy = new ProxyServer(0, context, { hostname: "127.0.0.1" });
+    const queueHome = await mkdtemp(path.join(os.tmpdir(), "am-setup-q-"));
+    const proxy = new ProxyServer(0, context, {
+      hostname: "127.0.0.1",
+      queueHome,
+    });
     const register = vscode.commands.registerCommand;
     const createPanel = vscode.window.createWebviewPanel;
     const execute = vscode.commands.executeCommand;
@@ -340,6 +345,7 @@ suite("Podium setup", () => {
       if (proxy.getStatus().isRunning) {
         await proxy.stop();
       }
+      await rm(queueHome, { recursive: true, force: true });
     }
   });
 

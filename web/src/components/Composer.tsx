@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUp,
   Clock3,
+  ListPlus,
   Lock,
   RotateCw,
   Shield,
@@ -20,6 +21,7 @@ import {
   type PodiumSettings,
   type SendMessageMode,
   type SessionConfigOptions,
+  type SessionQueueSnapshot,
   type UnifiedSession,
   type UpdateSessionConfigInput,
   isRemoteSession,
@@ -41,6 +43,7 @@ interface ComposerProps {
   onRetryReply?: () => void;
   ownerReady?: boolean;
   session: UnifiedSession;
+  queue?: SessionQueueSnapshot | null;
   configOptions?: SessionConfigOptions | null;
   configOptionsLoading?: boolean;
   hasPendingInteractions: boolean;
@@ -57,6 +60,7 @@ interface ComposerProps {
     expectedTurnId?: string,
     clientRequestId?: string,
   ) => Promise<void>;
+  onEnqueueMessage?: (text: string, clientRequestId?: string) => Promise<void>;
   onUpdateSessionConfig?: (
     sessionId: string,
     patch: UpdateSessionConfigInput,
@@ -132,6 +136,7 @@ function useReplyCheck(
 
 export function Composer({
   session,
+  queue = null,
   configOptions = null,
   configOptionsLoading = false,
   hasPendingInteractions,
@@ -140,6 +145,7 @@ export function Composer({
   globalConnectionState,
   onRefreshSession,
   onSendMessage,
+  onEnqueueMessage,
   onUpdateSessionConfig,
   onInterruptTurn,
   onToggleAwayMode,
@@ -237,6 +243,7 @@ export function Composer({
 
   const state = getComposerState({
     session,
+    queue,
     revision,
     globalConnectionState,
     ownerReady,
@@ -250,7 +257,17 @@ export function Composer({
     retryUnlocked,
     hasError: !!error,
   });
-  const { draft, mode, route, replyToken, observation, input, action } = state;
+  const {
+    draft,
+    mode,
+    route,
+    queueRoute,
+    replyToken,
+    observation,
+    input,
+    action,
+    secondaryAction,
+  } = state;
   const waiting = action.kind === "send" && action.busy && !revision.pending;
   const [stalled, setStalled] = useState(false);
   useEffect(() => {
@@ -311,7 +328,61 @@ export function Composer({
 
   const hookState = podiumSettings?.claudeHook.state;
 
+  const submitQueueMessage = async (retry = false, rebindToRoute = false) => {
+    if (!onEnqueueMessage || interrupting || recheckingLock) {
+      return;
+    }
+    const allowed = retry
+      ? canResend && (state.uncertainQueueRetry || mode === "queue")
+      : rebindToRoute
+        ? Boolean(
+            secondaryAction?.kind === "queue" && secondaryAction.canSubmit,
+          )
+        : action.canSubmit && mode === "queue";
+    if (!allowed) {
+      return;
+    }
+    const trimmed = draft.trim();
+    const clientRequestId =
+      retry && revision.attempt?.action === "queue"
+        ? revision.attempt.clientRequestId
+        : generateClientRequestId();
+
+    setError(null);
+    try {
+      const sent = await drafts.submit(
+        session.id,
+        revision,
+        queueRoute,
+        () => onEnqueueMessage(trimmed, clientRequestId),
+        undefined,
+        retry,
+        {
+          attempt: { action: "queue", clientRequestId },
+          rebindToRoute,
+        },
+      );
+      if (!sent || !mountedRef.current) return;
+      setRetryUnlocked(false);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        setRetryUnlocked(false);
+      }
+    }
+  };
+
   const submitMessage = async (retry = false) => {
+    if (retry && state.uncertainQueueRetry) {
+      await submitQueueMessage(true, false);
+      return;
+    }
+    if (mode === "queue") {
+      await submitQueueMessage(retry, false);
+      return;
+    }
     if (
       !(retry ? canResend : action.canSubmit) ||
       interrupting ||
@@ -364,7 +435,7 @@ export function Composer({
   };
 
   const handleInterrupt = async () => {
-    if (action.kind !== "stop" || interrupting) {
+    if (!state.canInterrupt || interrupting) {
       return;
     }
     setInterrupting(true);
@@ -451,7 +522,9 @@ export function Composer({
       lockNotice ??
       (state.showDiscard ? input.lockHint : undefined));
   const noticeError = error ?? (failure?.busy ? undefined : failure?.message);
-  const changed = state.canReview && revision.route !== route;
+  const changed =
+    state.canReview &&
+    revision.route !== (state.uncertainQueueRetry ? queueRoute : route);
   let message: string | undefined;
   if (checkingDelivery) message = "Checking delivery…";
   else if (deliveryPending) message = "Still waiting for a receipt.";
@@ -459,18 +532,27 @@ export function Composer({
     message = changed
       ? "Session changed after an edit in Codex. Sending again may duplicate this message."
       : "Edited in Codex. Sending again may duplicate this message.";
+  else if (review && uncertain && state.uncertainQueueRetry)
+    message =
+      "Queue request outcome was uncertain. Check the queue above before sending again.";
   else if (review && uncertain)
     message = changed
       ? "Session changed. Sending again may duplicate this message."
       : "Delivery uncertain. Sending again may duplicate this message.";
   else if (review) message = "Session changed. Review your draft.";
   else if (showQueued) message = "Queued in Codex";
+  else if (state.coldCodexQueueNotice && !noticeError)
+    message = state.coldCodexQueueNotice;
   else
     message =
       noticeError ??
       lockHint ??
       (failure?.busy ? "Session busy. Your message wasn’t sent." : undefined);
-  const neutral = checkingDelivery || deliveryPending || showQueued;
+  const neutral =
+    checkingDelivery ||
+    deliveryPending ||
+    showQueued ||
+    (!!state.coldCodexQueueNotice && message === state.coldCodexQueueNotice);
   const NoticeIcon = neutral
     ? Clock3
     : review
@@ -517,13 +599,45 @@ export function Composer({
       label: action.label,
       title: action.title,
       onClick: () => submitMessage(),
-      icon: <ArrowUp className="size-3.5 stroke-[2.25]" />,
-      disabled: !action.canSubmit,
+      icon:
+        mode === "queue" ? (
+          <ListPlus className="size-3.5 stroke-[2.25]" />
+        ) : (
+          <ArrowUp className="size-3.5 stroke-[2.25]" />
+        ),
+      disabled: !action.canSubmit || (mode === "queue" && !onEnqueueMessage),
       busy: action.busy,
     };
   }
   const button = getActionButton();
   const busy = interrupting || recheckingLock || !!button.busy;
+
+  const secondaryBoxAction =
+    !refreshStatus && secondaryAction
+      ? secondaryAction.kind === "queue"
+        ? onEnqueueMessage
+          ? {
+              disabled:
+                interrupting ||
+                recheckingLock ||
+                secondaryAction.busy ||
+                !secondaryAction.canSubmit,
+              busy: secondaryAction.busy,
+              label: secondaryAction.label,
+              title: secondaryAction.title,
+              onClick: () => void submitQueueMessage(false, true),
+              icon: <ListPlus className="size-3.5 stroke-[2.25]" />,
+            }
+          : undefined
+        : {
+            disabled: interrupting,
+            busy: interrupting,
+            label: secondaryAction.label,
+            title: secondaryAction.title,
+            onClick: handleInterrupt,
+            icon: <Square className="h-3 w-3 fill-current" />,
+          }
+      : undefined;
 
   if (compactRequest) {
     return (
@@ -533,7 +647,7 @@ export function Composer({
             {formatAgentSourceBadge(session.agentId, session.source)}
             {session.endpointName && ` · ${session.endpointName}`}
           </span>
-          {action.kind === "stop" && (
+          {state.canInterrupt && (
             <button
               type="button"
               onClick={handleInterrupt}
@@ -768,6 +882,7 @@ export function Composer({
 
         <ComposerBox
           readOnly={input.readOnly}
+          secondaryAction={secondaryBoxAction}
           action={{
             disabled: busy || !!button.disabled,
             busy,

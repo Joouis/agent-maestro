@@ -75,6 +75,7 @@ export const AgentCapabilitiesSchema = z.object({
   discoverSessions: z.boolean(),
   liveTail: z.boolean(),
   sendMessage: z.boolean(),
+  queueMessage: z.boolean().optional(),
   replyToExternalSession: z.boolean().optional(),
   steerTurn: z.boolean(),
   approveInteraction: z.boolean(),
@@ -844,6 +845,104 @@ export const DeleteSessionResponseSchema = z
     sessionId: z.string(),
   })
   .openapi("DeleteSessionResponse");
+
+export const QueueBackendSchema = z.enum(["native", "host"]);
+
+export const QueuedItemStatusSchema = z.enum(["queued", "dispatching"]);
+
+export const QueuePauseReasonSchema = z.enum([
+  "turn_failed",
+  "interrupted",
+  "session_busy",
+  "dispatch_failed",
+  "restarted",
+  "delivery_uncertain",
+  "read_only_owner",
+  "native_resumes_on_load",
+]);
+
+export const QueuedMessageItemSchema = z
+  .object({
+    id: z.string().min(1).max(256),
+    text: z.string(),
+    status: QueuedItemStatusSchema,
+    createdAt: z.string().optional(),
+    updatedAt: z.string().optional(),
+    deliveryUncertain: z.boolean().optional(),
+    editable: z.boolean(),
+    attachmentSummary: z.string().optional(),
+  })
+  .openapi("QueuedMessageItem");
+
+export const SessionQueueSnapshotSchema = z
+  .object({
+    sessionId: z.string(),
+    backend: QueueBackendSchema,
+    generation: z.string().min(1).max(128),
+    revision: z.number().int().nonnegative(),
+    items: z.array(QueuedMessageItemSchema),
+    paused: z.boolean(),
+    pauseReason: QueuePauseReasonSchema.optional(),
+    lastError: z.string().optional(),
+    canResume: z.boolean(),
+    writable: z.boolean(),
+    canEnqueue: z.boolean(),
+    error: z.string().optional(),
+  })
+  .openapi("SessionQueueSnapshot");
+
+export const EnqueueSessionMessageRequestSchema = z
+  .object({
+    text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
+    clientRequestId: z.string().regex(CLIENT_REQUEST_ID_PATTERN).optional(),
+  })
+  .openapi("EnqueueSessionMessageRequest");
+
+export const EnqueueSessionMessageResponseSchema = z
+  .object({
+    item: QueuedMessageItemSchema,
+    queue: SessionQueueSnapshotSchema,
+    deduplicated: z.boolean().optional(),
+  })
+  .openapi("EnqueueSessionMessageResponse");
+
+export const UpdateSessionQueueItemRequestSchema = z
+  .object({
+    text: z.string().trim().min(1).max(MAX_MESSAGE_TEXT_LENGTH),
+  })
+  .openapi("UpdateSessionQueueItemRequest");
+
+export const UpdateSessionQueueItemResponseSchema = z
+  .object({
+    item: QueuedMessageItemSchema,
+    queue: SessionQueueSnapshotSchema,
+  })
+  .openapi("UpdateSessionQueueItemResponse");
+
+export const SessionQueueMutationResponseSchema = z
+  .object({
+    queue: SessionQueueSnapshotSchema,
+  })
+  .openapi("SessionQueueMutationResponse");
+
+export const ReorderSessionQueueRequestSchema = z
+  .object({
+    itemIds: z
+      .array(z.string().min(1).max(256))
+      .min(1)
+      .max(200)
+      .refine((ids) => new Set(ids).size === ids.length, {
+        message: "itemIds must not contain duplicates",
+      }),
+  })
+  .openapi("ReorderSessionQueueRequest");
+
+export const ResumeSessionQueueRequestSchema = z
+  .object({
+    confirmUncertainHead: z.boolean().optional(),
+    expectedUncertainItemId: z.string().min(1).max(256).optional(),
+  })
+  .openapi("ResumeSessionQueueRequest");
 
 export const SessionDeltaSchema = z.object({
   type: z.enum(["session_upsert", "session_removed"]),

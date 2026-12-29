@@ -14,19 +14,24 @@ import {
   type EndpointStatus,
   type EndpointStatusEvent,
   type EndpointTestResult,
+  type EnqueueSessionMessageInput,
+  type EnqueueSessionMessageResult,
   type ForkSessionResult,
   type InteractionReply,
   type PendingInteraction,
   type PodiumNodeInfo,
   type ReplyLookup,
+  type ResumeSessionQueueInput,
   type SendMessageInput,
   type SendMessageResult,
   type SessionConfigOptions,
   type SessionDelta,
+  type SessionQueueSnapshot,
   type StoredEndpointRecord,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
+  type UpdateSessionQueueItemResult,
   isValidEndpointId,
   makeFederatedSessionId,
   parseSessionId,
@@ -42,6 +47,7 @@ import {
   AgentInfoSchema,
   CreateSessionResponseSchema,
   DeleteSessionResponseSchema,
+  EnqueueSessionMessageResponseSchema,
   ForkSessionResponseSchema,
   InteractionReplyResponseSchema,
   InteractionResolutionSchema,
@@ -58,10 +64,13 @@ import {
   type SessionPreviewRequest,
   SessionPreviewSchema,
   SessionProjectsSchema,
+  SessionQueueMutationResponseSchema,
+  SessionQueueSnapshotSchema,
   TranscriptPageSchema,
   TurnOutcomeSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
+  UpdateSessionQueueItemResponseSchema,
   type WorkspaceAccess,
   WorkspaceAccessSchema,
 } from "../schemas/podium";
@@ -110,6 +119,7 @@ const HEALTH_MAX_BYTES = 16 * 1024;
 const DEFAULT_JSON_TIMEOUT_MS = 15_000;
 const MUTATION_TIMEOUT_MS = 75_000;
 const DEFAULT_JSON_MAX_BYTES = 256 * 1024;
+const QUEUE_JSON_MAX_BYTES = 2 * 1024 * 1024;
 const SESSIONS_LIST_MAX_BYTES = 2 * 1024 * 1024;
 const SESSION_SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024;
 // A relay may hold the opening comment until the first 15s heartbeat.
@@ -2656,7 +2666,7 @@ export class EndpointManager {
     }
   }
 
-  private async requestPeerJson<T>(
+  private async requestPeerJsonWithStatus<T>(
     state: EndpointRuntimeState,
     input: {
       path: string;
@@ -2672,7 +2682,7 @@ export class EndpointManager {
       requireAdmin?: boolean;
       rejected?: TunnelTicket;
     },
-  ): Promise<T> {
+  ): Promise<{ data: T; status: number }> {
     // Background reads have no browser abort signal. Tie them to this server lifetime.
     const signal =
       input.signal ?? (input.isMutation ? undefined : this.discovery.signal);
@@ -2762,7 +2772,10 @@ export class EndpointManager {
         !input.isMutation &&
         (!input.method || input.method === "GET")
       ) {
-        return this.requestPeerJson(state, { ...input, rejected: ticket });
+        return this.requestPeerJsonWithStatus(state, {
+          ...input,
+          rejected: ticket,
+        });
       }
       // A gateway may time out after the owner has already applied the write.
       if (input.isMutation && res.status === 504 && !rejected) {
@@ -2797,7 +2810,28 @@ export class EndpointManager {
       );
     }
 
-    return parsed.data;
+    return { data: parsed.data, status: res.status };
+  }
+
+  private async requestPeerJson<T>(
+    state: EndpointRuntimeState,
+    input: {
+      path: string;
+      method?: "GET" | "POST" | "PATCH" | "DELETE";
+      body?: unknown;
+      schema: z.ZodType<T>;
+      timeoutMs?: number;
+      maxBodyBytes?: number;
+      historyPage?: boolean;
+      isMutation?: boolean;
+      signal?: AbortSignal;
+      forceVerify?: boolean;
+      requireAdmin?: boolean;
+      rejected?: TunnelTicket;
+    },
+  ): Promise<T> {
+    const { data } = await this.requestPeerJsonWithStatus(state, input);
+    return data;
   }
 
   // ==========================================================================
@@ -3506,6 +3540,149 @@ export class EndpointManager {
     });
   }
 
+  private rewriteQueueSnapshot(
+    endpointId: string,
+    snapshot: SessionQueueSnapshot,
+  ): SessionQueueSnapshot {
+    const rewrittenSessionId = rewriteLocalSessionId(
+      endpointId,
+      snapshot.sessionId,
+    );
+    if (!rewrittenSessionId) {
+      throw new EndpointOperationError(
+        502,
+        "endpoint_invalid_response",
+        "Remote endpoint returned an invalid queue session identifier",
+      );
+    }
+    return {
+      ...snapshot,
+      sessionId: rewrittenSessionId,
+    };
+  }
+
+  async proxyGetSessionQueue(
+    endpointId: string,
+    remoteSessionId: string,
+  ): Promise<SessionQueueSnapshot> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/queue`,
+      method: "GET",
+      schema: SessionQueueSnapshotSchema,
+      maxBodyBytes: QUEUE_JSON_MAX_BYTES,
+    });
+    return this.rewriteQueueSnapshot(endpointId, raw);
+  }
+
+  async proxyEnqueueSessionMessage(
+    endpointId: string,
+    remoteSessionId: string,
+    input: EnqueueSessionMessageInput,
+  ): Promise<EnqueueSessionMessageResult> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const { data: raw, status } = await this.requestPeerJsonWithStatus(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/queue`,
+      method: "POST",
+      body: input,
+      schema: EnqueueSessionMessageResponseSchema,
+      maxBodyBytes: QUEUE_JSON_MAX_BYTES,
+      isMutation: true,
+    });
+    const deduplicated = raw.deduplicated ?? status === 200;
+    return {
+      ...raw,
+      queue: this.rewriteQueueSnapshot(endpointId, raw.queue),
+      ...(deduplicated ? { deduplicated: true } : { deduplicated: false }),
+    };
+  }
+
+  async proxyUpdateSessionQueueItem(
+    endpointId: string,
+    remoteSessionId: string,
+    itemId: string,
+    text: string,
+  ): Promise<UpdateSessionQueueItemResult> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/queue/${encodeURIComponent(itemId)}`,
+      method: "PATCH",
+      body: { text },
+      schema: UpdateSessionQueueItemResponseSchema,
+      maxBodyBytes: QUEUE_JSON_MAX_BYTES,
+      isMutation: true,
+    });
+    return {
+      ...raw,
+      queue: this.rewriteQueueSnapshot(endpointId, raw.queue),
+    };
+  }
+
+  async proxyDeleteSessionQueueItem(
+    endpointId: string,
+    remoteSessionId: string,
+    itemId: string,
+  ): Promise<SessionQueueSnapshot> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/queue/${encodeURIComponent(itemId)}`,
+      method: "DELETE",
+      schema: SessionQueueMutationResponseSchema,
+      maxBodyBytes: QUEUE_JSON_MAX_BYTES,
+      isMutation: true,
+    });
+    return this.rewriteQueueSnapshot(endpointId, raw.queue);
+  }
+
+  async proxyReorderSessionQueue(
+    endpointId: string,
+    remoteSessionId: string,
+    itemIds: string[],
+  ): Promise<SessionQueueSnapshot> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/queue/reorder`,
+      method: "POST",
+      body: { itemIds },
+      schema: SessionQueueMutationResponseSchema,
+      maxBodyBytes: QUEUE_JSON_MAX_BYTES,
+      isMutation: true,
+    });
+    return this.rewriteQueueSnapshot(endpointId, raw.queue);
+  }
+
+  async proxyResumeSessionQueue(
+    endpointId: string,
+    remoteSessionId: string,
+    input?: ResumeSessionQueueInput,
+  ): Promise<SessionQueueSnapshot> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/queue/resume`,
+      method: "POST",
+      body: input ?? {},
+      schema: SessionQueueMutationResponseSchema,
+      maxBodyBytes: QUEUE_JSON_MAX_BYTES,
+      isMutation: true,
+    });
+    return this.rewriteQueueSnapshot(endpointId, raw.queue);
+  }
+
+  async proxyClearSessionQueue(
+    endpointId: string,
+    remoteSessionId: string,
+  ): Promise<SessionQueueSnapshot> {
+    const state = this.requireEnabledEndpoint(endpointId);
+    const raw = await this.requestPeerJson(state, {
+      path: `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/queue`,
+      method: "DELETE",
+      schema: SessionQueueMutationResponseSchema,
+      maxBodyBytes: QUEUE_JSON_MAX_BYTES,
+      isMutation: true,
+    });
+    return this.rewriteQueueSnapshot(endpointId, raw.queue);
+  }
+
   // ==========================================================================
   // Proxied Per-Session SSE Stream
   // ==========================================================================
@@ -3845,6 +4022,24 @@ export class EndpointManager {
         if (parsed.success) {
           emitFrame("turn_outcome", parsed.data);
         }
+        return;
+      }
+      case "queue_state": {
+        const parsed = SessionQueueSnapshotSchema.safeParse(parsedJson);
+        if (!parsed.success) {
+          return;
+        }
+        const rewrittenSessionId = rewriteLocalSessionId(
+          endpointId,
+          parsed.data.sessionId,
+        );
+        if (!rewrittenSessionId) {
+          return;
+        }
+        emitFrame("queue_state", {
+          ...parsed.data,
+          sessionId: rewrittenSessionId,
+        });
         return;
       }
       case "replay_complete": {

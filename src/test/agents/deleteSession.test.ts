@@ -954,7 +954,12 @@ suite("Session Delete Drivers", () => {
                 });
               }, 5);
             } else if (msg.method === "thread/queue/list") {
-              tr.emit({ id: msg.id, result: { data: [{ id: "queued-1" }] } });
+              // Return empty during cold sendMessage (idx === 0) and non-empty
+              // during the subsequent deleteSession pre-check (idx > 0).
+              tr.emit({
+                id: msg.id,
+                result: { data: idx === 0 ? [] : [{ id: "queued-1" }] },
+              });
             }
           });
           transports.push(t);

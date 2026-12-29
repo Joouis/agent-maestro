@@ -1359,6 +1359,7 @@ suite("Podium Auth, Origin & SSE Test Suite", () => {
             "reset",
             ...Array(5).fill("event"),
             "interaction_request",
+            "queue_state",
             "replay_complete",
           ]);
         }

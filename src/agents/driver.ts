@@ -4,18 +4,24 @@ import type {
   CreateSessionInput,
   CreateSessionResult,
   DriverForkSessionInput,
+  EnqueueSessionMessageInput,
+  EnqueueSessionMessageResult,
   InteractionReply,
   PendingInteraction,
   ReplyLookup,
   ReplyStatus,
+  ResumeSessionQueueInput,
   SendMessageInput,
   SendMessageResult,
   SessionConfigOptions,
   SessionDelta,
+  SessionQueueSnapshot,
   SessionStreamEvent,
+  TurnFinishedEvent,
   UnifiedEvent,
   UnifiedSession,
   UpdateSessionConfigInput,
+  UpdateSessionQueueItemResult,
 } from "./types";
 
 export interface ProbeOptions {
@@ -43,6 +49,40 @@ export interface AgentDriver {
   hasPendingInteractions?(): boolean;
   /** Optional hook invoked when pending interactions settle so SessionHub can wind down idle watchers. */
   setOnPendingInteractionsChanged?(cb: (() => void) | undefined): void;
+  /** Optional hook invoked when a Podium-managed turn finishes (used by Host-side SessionQueueManager). */
+  setOnTurnFinished?(
+    cb: ((event: TurnFinishedEvent) => void) | undefined,
+  ): void;
+  /** Optional hook invoked when a native-queue driver observes a live queue change. */
+  setOnQueueStateChanged?(
+    cb: ((nativeId: string, queue: SessionQueueSnapshot) => void) | undefined,
+  ): void;
+  /** Returns true when this driver currently has a live managed turn running for `nativeId`. */
+  hasActiveManagedTurn?(nativeId: string): boolean;
+  /** Native queue backend methods (implemented by CodexDriver). */
+  getSessionQueue?(nativeId: string): Promise<SessionQueueSnapshot>;
+  enqueueSessionMessage?(
+    nativeId: string,
+    input: EnqueueSessionMessageInput,
+  ): Promise<EnqueueSessionMessageResult>;
+  updateSessionQueueItem?(
+    nativeId: string,
+    itemId: string,
+    text: string,
+  ): Promise<UpdateSessionQueueItemResult>;
+  deleteSessionQueueItem?(
+    nativeId: string,
+    itemId: string,
+  ): Promise<SessionQueueSnapshot>;
+  reorderSessionQueue?(
+    nativeId: string,
+    itemIds: string[],
+  ): Promise<SessionQueueSnapshot>;
+  resumeSessionQueue?(
+    nativeId: string,
+    input?: ResumeSessionQueueInput,
+  ): Promise<SessionQueueSnapshot>;
+  clearSessionQueue?(nativeId: string): Promise<SessionQueueSnapshot>;
   externalReplyState?(
     nativeId: string,
     questionId?: string,

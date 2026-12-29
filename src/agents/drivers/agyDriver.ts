@@ -42,6 +42,7 @@ import {
   type SessionStatus,
   type SessionStreamEvent,
   type ToolKind,
+  type TurnFinishedEvent,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -91,6 +92,7 @@ const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
   configureSession: false,
   createSession: false,
   deleteSession: false,
+  queueMessage: false,
 };
 
 const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -105,6 +107,7 @@ const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
   configureSession: true,
   createSession: true,
   deleteSession: true,
+  queueMessage: true,
 };
 
 const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -119,6 +122,7 @@ const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
   configureSession: true,
   createSession: true,
   deleteSession: true,
+  queueMessage: true,
 };
 
 const AGY_BYPASS_PERMISSION_MODE = "bypassPermissions";
@@ -1609,6 +1613,14 @@ export class AgyDriver implements AgentDriver {
 
   setOnPendingInteractionsChanged(cb: (() => void) | undefined): void {
     this.managed.setOnPendingInteractionsChanged(cb);
+  }
+
+  setOnTurnFinished(cb: (event: TurnFinishedEvent) => void): void {
+    this.managed.setOnTurnFinished(cb);
+  }
+
+  hasActiveManagedTurn(nativeId: string): boolean {
+    return this.managed.hasActiveTurn(nativeId);
   }
 
   async probe(options?: ProbeOptions): Promise<AgentInfo> {

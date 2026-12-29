@@ -360,8 +360,12 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       fake.globalStore.set(PODIUM_ENDPOINTS_STATE_KEY, [existing]);
       let enabled = true;
       const port = await findFreePort();
+      const queueHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-ep-restart-q-"),
+      );
       const proxy = new ProxyServer(port, fake.context, {
         hostname: "127.0.0.1",
+        queueHome,
         getMultiEndpoint: () => enabled,
       });
       const manager = proxy.getEndpointManager();
@@ -431,6 +435,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         release();
         await proxy.stop();
         json.mock.restore();
+        await fs.rm(queueHome, { recursive: true, force: true });
       }
     });
 
@@ -1595,6 +1600,7 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
       const options = {
         hostname: "127.0.0.1",
         webDistDir: webDir,
+        queueHome: webDir,
         getMultiEndpoint: () => enabled,
       };
       const owner = new ProxyServer(port, fake.context, options);
@@ -1872,8 +1878,14 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           initialSessions: [makeBaseSession("remote-1", "Remote Task", wsB)],
         });
 
-        hubA = new SessionHub([driverA.driver], { idleGraceMs: 0 });
-        hubB = new SessionHub([driverB.driver], { idleGraceMs: 0 });
+        hubA = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-a"),
+        });
+        hubB = new SessionHub([driverB.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-b"),
+        });
 
         proxyA = new ProxyServer(portA, fakeA.context, {
           sessionHub: hubA,
@@ -3224,7 +3236,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           workspaceDir: wsB,
           initialSessions: [makeBaseSession("remote-c1", "Peer C Task", wsB)],
         });
-        const hubC = new SessionHub([driverC.driver], { idleGraceMs: 0 });
+        const hubC = new SessionHub([driverC.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-c"),
+        });
         const proxyC = new ProxyServer(portC, fakeC.context, {
           sessionHub: hubC,
           webDistDir: tmpDir,
@@ -3483,7 +3498,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         const fakeStall = createFakeContext(
           "77777777-7777-4777-8777-777777777777",
         );
-        const hubStall = new SessionHub([], { idleGraceMs: 0 });
+        const hubStall = new SessionHub([], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-stall"),
+        });
         const stallPortal = new ProxyServer(
           stallPortalPort,
           fakeStall.context,
@@ -3921,7 +3939,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         const fastFake = createFakeContext(
           "66666666-6666-4666-8666-666666666666",
         );
-        const fastHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const fastHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-fast"),
+        });
         const fastProxy = new ProxyServer(fastPort, fastFake.context, {
           sessionHub: fastHub,
           webDistDir: tmpDir,
@@ -4043,7 +4064,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
         const dnsFake = createFakeContext(
           "88888888-8888-4888-8888-888888888888",
         );
-        const dnsHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const dnsHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-dns"),
+        });
         const dnsProxy = new ProxyServer(dnsPort, dnsFake.context, {
           hostname: "127.0.0.1",
           sessionHub: dnsHub,
@@ -4403,7 +4427,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
 
         const pPort = await findFreePort();
         const pFake = createFakeContext("88888888-8888-4888-8888-888888888888");
-        const pHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const pHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-sync-del"),
+        });
         const pProxy = new ProxyServer(pPort, pFake.context, {
           sessionHub: pHub,
           webDistDir: tmpDir,
@@ -4629,7 +4656,10 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
 
         const pPort = await findFreePort();
         const pFake = createFakeContext("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
-        const pHub = new SessionHub([driverA.driver], { idleGraceMs: 0 });
+        const pHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-sse-race"),
+        });
         const pProxy = new ProxyServer(pPort, pFake.context, {
           sessionHub: pHub,
           webDistDir: tmpDir,
@@ -4766,6 +4796,420 @@ suite("Podium Multi-AM Endpoints Test Suite", () => {
           await pProxy.stop().catch(() => undefined);
           customPeer.closeAllConnections?.();
           await new Promise<void>((r) => customPeer.close(() => r()));
+        }
+      });
+
+      test("proxies all 7 remote session queue routes (up to 2 MiB JSON), rewrites sessionId on HTTP & SSE queue_state, and keeps older peers without queueMessage compatible", async function () {
+        this.timeout(15_000);
+        const remoteNativeId = "remote-q-1";
+        const remoteSession = makeBaseSession(
+          remoteNativeId,
+          "Remote Queue Session",
+          wsB,
+          {
+            agentId: "claude",
+            id: `claude:${remoteNativeId}`,
+            status: "running",
+            controlMode: "managed",
+            capabilities: {
+              discoverSessions: true,
+              liveTail: true,
+              sendMessage: true,
+              steerTurn: false,
+              queueMessage: true,
+              approveInteraction: true,
+              interruptTurn: true,
+              forkSession: false,
+              renameSession: true,
+              configureSession: true,
+              createSession: true,
+            },
+          },
+        );
+        const legacySession = makeBaseSession(
+          "legacy-no-queue",
+          "Legacy Peer Session",
+          wsB,
+        );
+        // Simulate an older peer omitting `queueMessage` completely.
+        delete (legacySession.capabilities as { queueMessage?: boolean })
+          .queueMessage;
+
+        const queueHomePeer = await fs.mkdtemp(
+          path.join(os.tmpdir(), "am-peer-q-home-"),
+        );
+        let peerRunning = true;
+        const peerSent: string[] = [];
+        let peerTurnFinished:
+          | ((ev: import("../../agents/types").TurnFinishedEvent) => void)
+          | undefined;
+
+        const peerClaudeDriver: AgentDriver = {
+          id: "claude",
+          async probe() {
+            return {
+              id: "claude",
+              displayName: "Claude Code",
+              installed: true,
+              storageReadable: true,
+              sessionCount: 1,
+              capabilities: remoteSession.capabilities,
+              warnings: [],
+            };
+          },
+          async listSessions() {
+            return [
+              {
+                ...remoteSession,
+                status: peerRunning ? "running" : "idle",
+              },
+            ];
+          },
+          async getSession(nativeId) {
+            return nativeId === remoteNativeId
+              ? {
+                  ...remoteSession,
+                  status: peerRunning ? "running" : "idle",
+                }
+              : undefined;
+          },
+          async getEvents(nativeId, afterSeq = 0) {
+            return nativeId === remoteNativeId && afterSeq === 0
+              ? [
+                  {
+                    seq: 1,
+                    ts: "2026-12-11T00:00:01.000Z",
+                    type: "user_message",
+                    id: "ru1",
+                    text: "Remote start",
+                  },
+                ]
+              : [];
+          },
+          hasActiveManagedTurn(nativeId) {
+            return nativeId === remoteNativeId && peerRunning;
+          },
+          setOnTurnFinished(cb) {
+            peerTurnFinished = cb;
+          },
+          async sendMessage(_nativeId, input) {
+            peerSent.push(input.text);
+            peerRunning = true;
+            return { action: "started" };
+          },
+          startWatching() {},
+          stopWatching() {},
+        };
+
+        const peerLegacyCodexDriver = createMockDriver({
+          workspaceDir: wsB,
+          initialSessions: [legacySession],
+        });
+
+        const peerPort = await findFreePort();
+        const peerFake = createFakeContext(
+          "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        );
+        const peerHub = new SessionHub(
+          [peerClaudeDriver, peerLegacyCodexDriver.driver],
+          { idleGraceMs: 0, queueHome: queueHomePeer },
+        );
+        const peerProxy = new ProxyServer(peerPort, peerFake.context, {
+          sessionHub: peerHub,
+          webDistDir: tmpDir,
+          podiumSseKeepAliveMs: 250,
+        });
+        peerProxy.setAdminApiKey(PEER_B_KEY);
+
+        const primaryPort = await findFreePort();
+        const primaryFake = createFakeContext(
+          "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        );
+        const primaryHub = new SessionHub([driverA.driver], {
+          idleGraceMs: 0,
+          queueHome: path.join(tmpDir, "q-home-primary"),
+        });
+        const primaryProxy = new ProxyServer(primaryPort, primaryFake.context, {
+          sessionHub: primaryHub,
+          webDistDir: tmpDir,
+          podiumSseKeepAliveMs: 250,
+          getMultiEndpoint: () => true,
+          endpointManagerOptions: {
+            hostname: "queue-primary",
+            upstreamIdleGraceMs: 0,
+            probeErrorFloorMs: 0,
+            reconnectBackoffBaseMs: 10_000,
+            jsonTimeoutMs: 5_000,
+          },
+        });
+        primaryProxy.setAdminApiKey(PRIMARY_KEY);
+
+        const sseCtrl = new AbortController();
+        const queueSseFrames: Array<{
+          sessionId: string;
+          items: Array<{ id: string; text: string }>;
+        }> = [];
+        let sseTask: Promise<void> | undefined;
+
+        try {
+          await peerProxy.start();
+          await primaryProxy.start();
+
+          const addRes = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/endpoints`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                name: "Queue Peer",
+                baseUrl: `http://127.0.0.1:${peerPort}`,
+                apiKey: PEER_B_KEY,
+              }),
+            },
+          );
+          assert.strictEqual(addRes.status, 201);
+          const ep = (await addRes.json()) as { id: string };
+          const fedId = makeFederatedSessionId(ep.id, remoteSession.id);
+          const fedLegacyId = makeFederatedSessionId(ep.id, legacySession.id);
+
+          // Older-peer session without queueMessage remains valid and omits queueMessage.
+          const legacyRes = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedLegacyId)}`,
+            { headers: { Authorization: `Bearer ${PRIMARY_KEY}` } },
+          );
+          assert.strictEqual(legacyRes.status, 200);
+          const legacyBody = (await legacyRes.json()) as UnifiedSession;
+          assert.strictEqual(legacyBody.capabilities.queueMessage, undefined);
+
+          // Open federated session SSE stream to verify `queue_state` allowlist + sessionId rewrite.
+          let sseOpen = false;
+          sseTask = safePeerSseRequest({
+            baseUrl: `http://127.0.0.1:${primaryPort}`,
+            path: `/api/v1/sessions/${encodeURIComponent(fedId)}/events?stream=1`,
+            headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            connectTimeoutMs: 3_000,
+            idleTimeoutMs: 5_000,
+            maxFrameBytes: 2 * 1024 * 1024,
+            signal: sseCtrl.signal,
+            onOpen: () => {
+              sseOpen = true;
+            },
+            onFrame: (frame) => {
+              if (frame.event === "queue_state") {
+                queueSseFrames.push(
+                  JSON.parse(frame.data) as {
+                    sessionId: string;
+                    items: Array<{ id: string; text: string }>;
+                  },
+                );
+              }
+            },
+          }).catch(() => undefined);
+          await waitForCondition(() => sseOpen);
+
+          // 1. POST enqueue (multiple valid 60 KiB items totaling > 512 KiB to verify 2 MiB proxy budget!).
+          const chunkText = "Q".repeat(60 * 1024);
+          const enq1 = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                text: chunkText,
+                clientRequestId: "fed-req-1",
+              }),
+            },
+          );
+          assert.strictEqual(enq1.status, 201);
+          const enq1Json = (await enq1.json()) as {
+            item: { id: string };
+            queue: { sessionId: string; items: Array<{ id: string }> };
+          };
+          assert.strictEqual(enq1Json.queue.sessionId, fedId);
+
+          // Federated idempotent replay preserves upstream 200 status.
+          const enq1Dup = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                text: chunkText,
+                clientRequestId: "fed-req-1",
+              }),
+            },
+          );
+          assert.strictEqual(enq1Dup.status, 200);
+          const enq1DupJson = (await enq1Dup.json()) as {
+            item: { id: string };
+            queue: { sessionId: string };
+          };
+          assert.strictEqual(enq1DupJson.item.id, enq1Json.item.id);
+          assert.strictEqual(enq1DupJson.queue.sessionId, fedId);
+
+          const extraItemIds: string[] = [];
+          for (let i = 0; i < 9; i++) {
+            const extraRes = await fetch(
+              `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue`,
+              {
+                method: "POST",
+                headers: authHeadersA(),
+                body: JSON.stringify({ text: `${i}:${chunkText}` }),
+              },
+            );
+            assert.strictEqual(extraRes.status, 201);
+            const extraJson = (await extraRes.json()) as {
+              item: { id: string };
+            };
+            extraItemIds.push(extraJson.item.id);
+          }
+
+          const enq2 = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({ text: "Second remote" }),
+            },
+          );
+          assert.strictEqual(enq2.status, 201);
+          const enq2Json = (await enq2.json()) as { item: { id: string } };
+
+          // Wait for federated SSE `queue_state` with rewritten federated sessionId (> 512 KiB frame!).
+          await waitForCondition(() =>
+            queueSseFrames.some(
+              (f) => f.sessionId === fedId && f.items.length === 11,
+            ),
+          );
+
+          // 2. GET snapshot (rewrites sessionId & passes 2 MiB response > 512 KiB default proxy cap).
+          const getSnap = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue`,
+            { headers: { Authorization: `Bearer ${PRIMARY_KEY}` } },
+          );
+          assert.strictEqual(getSnap.status, 200);
+          const snapText = await getSnap.text();
+          assert.ok(
+            Buffer.byteLength(snapText, "utf8") > 512 * 1024,
+            "expected federated queue snapshot to exceed 512 KiB default proxy cap",
+          );
+          const snapJson = JSON.parse(snapText) as {
+            sessionId: string;
+            items: Array<{ id: string }>;
+          };
+          assert.strictEqual(snapJson.sessionId, fedId);
+          assert.strictEqual(snapJson.items.length, 11);
+
+          // Trim extra padding items so reorder/delete checks stay concise.
+          for (const extraId of extraItemIds) {
+            const delExtra = await fetch(
+              `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue/${encodeURIComponent(extraId)}`,
+              {
+                method: "DELETE",
+                headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+              },
+            );
+            assert.strictEqual(delExtra.status, 200);
+          }
+
+          // 3. PATCH edit
+          const patchRes = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue/${encodeURIComponent(enq1Json.item.id)}`,
+            {
+              method: "PATCH",
+              headers: authHeadersA(),
+              body: JSON.stringify({ text: "First remote edited" }),
+            },
+          );
+          assert.strictEqual(patchRes.status, 200);
+          const patchJson = (await patchRes.json()) as {
+            item: { text: string };
+            queue: { sessionId: string };
+          };
+          assert.strictEqual(patchJson.item.text, "First remote edited");
+          assert.strictEqual(patchJson.queue.sessionId, fedId);
+
+          // 4. POST reorder (wrapped in `{ queue }`)
+          const reorderRes = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue/reorder`,
+            {
+              method: "POST",
+              headers: authHeadersA(),
+              body: JSON.stringify({
+                itemIds: [enq2Json.item.id, enq1Json.item.id],
+              }),
+            },
+          );
+          assert.strictEqual(reorderRes.status, 200);
+          const reorderJson = (await reorderRes.json()) as {
+            queue: { sessionId: string; items: Array<{ id: string }> };
+          };
+          assert.strictEqual(reorderJson.queue.sessionId, fedId);
+          assert.deepStrictEqual(
+            reorderJson.queue.items.map((i) => i.id),
+            [enq2Json.item.id, enq1Json.item.id],
+          );
+
+          // 5. Pause via failure on peer, then POST resume via primary (body omitted).
+          peerRunning = false;
+          peerTurnFinished?.({
+            nativeId: remoteNativeId,
+            outcome: "failed",
+            reason: "peer failed",
+          });
+          await peerHub.waitForHostQueueIdle();
+
+          const resumeRes = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue/resume`,
+            {
+              method: "POST",
+              headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            },
+          );
+          assert.strictEqual(resumeRes.status, 200);
+          const resumeJson = (await resumeRes.json()) as {
+            queue: { sessionId: string };
+          };
+          assert.strictEqual(resumeJson.queue.sessionId, fedId);
+          await peerHub.waitForHostQueueIdle();
+          assert.deepStrictEqual(peerSent, ["Second remote"]);
+
+          // 6. DELETE single item + 7. DELETE clear (wrapped in `{ queue }`)
+          const delItemRes = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue/${encodeURIComponent(enq1Json.item.id)}`,
+            {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            },
+          );
+          assert.strictEqual(delItemRes.status, 200);
+          assert.strictEqual(
+            ((await delItemRes.json()) as { queue: { sessionId: string } })
+              .queue.sessionId,
+            fedId,
+          );
+
+          const clearRes = await fetch(
+            `http://127.0.0.1:${primaryPort}/api/v1/sessions/${encodeURIComponent(fedId)}/queue`,
+            {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${PRIMARY_KEY}` },
+            },
+          );
+          assert.strictEqual(clearRes.status, 200);
+          assert.strictEqual(
+            ((await clearRes.json()) as { queue: { sessionId: string } }).queue
+              .sessionId,
+            fedId,
+          );
+        } finally {
+          sseCtrl.abort();
+          if (sseTask) {
+            await sseTask;
+          }
+          await primaryProxy.stop().catch(() => undefined);
+          await peerProxy.stop().catch(() => undefined);
+          await fs.rm(queueHomePeer, { recursive: true, force: true });
         }
       });
     },

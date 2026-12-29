@@ -669,4 +669,83 @@ suite("Idle external replies", () => {
       hub.dispose();
     }
   });
+
+  test("native queue idempotency caches only item (not full queue snapshot) and proactively evicts entries on TTL", async () => {
+    const { driver } = createFakeDriver();
+    let enqueueCalls = 0;
+    let getQueueCalls = 0;
+    let revision = 1;
+    const item = {
+      id: "cx-1",
+      text: "Hello native queue",
+      status: "queued" as const,
+      createdAt: "2026-12-29T00:00:00.000Z",
+      updatedAt: "2026-12-29T00:00:00.000Z",
+      editable: true,
+    };
+    const makeSnapshot = (rev: number) => ({
+      sessionId: "codex:s1",
+      backend: "native" as const,
+      generation: "gen-1",
+      revision: rev,
+      items: [item],
+      paused: false,
+      canResume: true,
+      writable: true,
+      canEnqueue: true,
+    });
+    driver.enqueueSessionMessage = async () => {
+      enqueueCalls += 1;
+      return { item, queue: makeSnapshot(revision) };
+    };
+    driver.getSessionQueue = async () => {
+      getQueueCalls += 1;
+      return makeSnapshot(revision);
+    };
+
+    const hub = new SessionHub([driver], { createIdempotencyTtlMs: 50 });
+    try {
+      const first = await hub.enqueueSessionMessage("codex:s1", {
+        text: "Hello native queue",
+        clientRequestId: "req-native-ttl-1",
+      });
+      assert.strictEqual(enqueueCalls, 1);
+      assert.strictEqual(first.queue.revision, 1);
+
+      // Internal cache entry must retain only `item`, never a full `queue` snapshot.
+      const cache = (
+        hub as unknown as {
+          nativeQueueIdempotency: Map<string, Record<string, unknown>>;
+        }
+      ).nativeQueueIdempotency;
+      assert.strictEqual(cache.size, 1);
+      const cachedEntry = cache.get("codex:s1:req-native-ttl-1");
+      assert.ok(cachedEntry);
+      assert.strictEqual("result" in cachedEntry, false);
+      assert.strictEqual("queue" in cachedEntry, false);
+      assert.deepStrictEqual(cachedEntry.item, item);
+
+      // Replay within TTL fetches a fresh snapshot via `driver.getSessionQueue`.
+      revision = 2;
+      const replay = await hub.enqueueSessionMessage("codex:s1", {
+        text: "Hello native queue",
+        clientRequestId: "req-native-ttl-1",
+      });
+      assert.strictEqual(enqueueCalls, 1);
+      assert.strictEqual(getQueueCalls, 1);
+      assert.strictEqual(replay.deduplicated, true);
+      assert.deepStrictEqual(replay.item, item);
+      assert.strictEqual(replay.queue.revision, 2);
+
+      // Without any further enqueue calls, the TTL timer proactively evicts the entry.
+      await new Promise((r) => setTimeout(r, 90));
+      assert.strictEqual(
+        cache.size,
+        0,
+        "expired nativeQueueIdempotency entry must be evicted proactively without waiting for another enqueue",
+      );
+    } finally {
+      hub.dispose();
+    }
+  });
 });

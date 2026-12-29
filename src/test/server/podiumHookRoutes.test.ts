@@ -609,6 +609,7 @@ suite("Podium Phase 3b Hook & Settings Routes", () => {
     const mock = createMockContext();
     const proxy = new ProxyServer(port, mock.context, {
       getClaudeHome: () => claudeHome,
+      queueHome: tmpDir,
       awayDisconnectGraceMs: 80,
     });
     const secretWatch = proxy.watchApiKeySecrets();
