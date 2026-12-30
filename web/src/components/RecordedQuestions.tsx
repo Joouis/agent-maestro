@@ -35,19 +35,23 @@ export interface QuestionAction {
 }
 
 function answerValue(
-  question: RecordedPrompt["questions"][number],
-  entry: QuestionAnswers[string] | undefined,
+  prompt: RecordedPrompt,
+  index: number,
+  answers: QuestionAnswers,
 ): string {
+  const entry = answers[index];
   if (!entry) return "";
+  const question = prompt.questions[index];
   if (entry.selected.length) {
     const picked = entry.selected
       .map((idx) => question.options?.[Number(idx)] ?? "")
       .filter((v) => v.trim());
     const custom = entry.text.trim();
     if (question.multiSelect) {
+      // Agy records one line per answer in its numbered tool result.
       return (
         custom && !picked.includes(custom) ? [...picked, custom] : picked
-      ).join("\n");
+      ).join(prompt.agent === "antigravity" ? ", " : "\n");
     }
     return picked[0] ?? "";
   }
@@ -88,7 +92,9 @@ export function RecordedQuestions({
   );
   const send = action?.send;
   const active = Boolean(action && send && state === "ready");
-  const values = prompt.questions.map((q, i) => answerValue(q, answers[i]));
+  const values = prompt.questions.map((_, i) =>
+    answerValue(prompt, i, answers),
+  );
   const total = prompt.questions.length;
   const resumeStep = () => {
     const firstUnanswered = values.findIndex((v) => !v);
@@ -113,13 +119,13 @@ export function RecordedQuestions({
     if (activatedNow || hydratedDraft) {
       const saved = draft?.answers ?? {};
       const firstUnanswered = prompt.questions.findIndex(
-        (q, i) => !answerValue(q, saved[i]),
+        (_, i) => !answerValue(prompt, i, saved),
       );
       setStep(
         firstUnanswered !== -1 ? firstUnanswered : Math.max(0, total - 1),
       );
     }
-  }, [active, draft, prompt.questions, total]);
+  }, [active, draft, prompt, total]);
   const currentStep = Math.min(step, Math.max(0, total - 1));
   useEffect(() => {
     if (step >= total) setStep(Math.max(0, total - 1));
@@ -356,12 +362,28 @@ export function RecordedQuestions({
         </div>
       ) : (
         <div className="divide-y divide-stone-200/75 dark:divide-slate-800/80">
+          {prompt.questions[0]?.header && (
+            <div className="podium-markdown podium-question-markdown px-4 pt-2.5 pb-2.5 text-sm font-medium leading-[1.45] tracking-[-0.015em] text-slate-800 sm:px-5 dark:text-slate-200">
+              <MarkdownContent
+                text={prompt.questions[0].header}
+                resolvedTheme={resolvedTheme}
+              />
+            </div>
+          )}
           {prompt.questions.map(
-            ({ title, options, descriptions, multiSelect }, index) => (
+            (
+              { title, options, descriptions, multiSelect, optional },
+              index,
+            ) => (
               <div key={index} className="px-4 pt-2.5 pb-3.5 sm:px-5 sm:pb-4">
                 <div className="podium-markdown podium-question-markdown font-medium leading-[1.45] tracking-[-0.015em] text-slate-800 dark:text-slate-200">
                   <MarkdownContent text={title} resolvedTheme={resolvedTheme} />
                 </div>
+                {optional && prompt.questions.length > 1 && (
+                  <p className="mt-0.5 text-xs font-normal text-slate-500 dark:text-slate-400">
+                    Optional
+                  </p>
+                )}
                 {multiSelect && (
                   <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                     Select all that apply

@@ -117,6 +117,7 @@ export interface InteractionQuestion {
   multiSelect?: boolean;
   allowCustomAnswer?: boolean;
   isSecret?: boolean;
+  optional?: boolean;
 }
 
 export interface PendingInteraction {

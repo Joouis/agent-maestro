@@ -59,6 +59,8 @@ export interface AgentDriver {
   ): void;
   /** Returns true when this driver currently has a live managed turn running for `nativeId`. */
   hasActiveManagedTurn?(nativeId: string): boolean;
+  /** Returns true when `nativeId` ended its turn waiting for a text reply to a native question (e.g. Agy `ask_question`). */
+  hasPendingQuestion?(nativeId: string): boolean;
   /** Native queue backend methods (implemented by CodexDriver). */
   getSessionQueue?(nativeId: string): Promise<SessionQueueSnapshot>;
   enqueueSessionMessage?(

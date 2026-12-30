@@ -63,6 +63,7 @@ interface Harness {
   sessions: Map<string, UnifiedSession>;
   pendingInteractions: Map<string, PendingInteraction[]>;
   activeTurns: Set<string>;
+  pendingQuestions: Set<string>;
   sent: Array<{ sessionId: string; input: SendMessageInput }>;
   interrupted: string[];
   emitted: Array<{ sessionId: string; snapshot: SessionQueueSnapshot }>;
@@ -89,6 +90,7 @@ function createHarness(
   const sessions = new Map<string, UnifiedSession>();
   const pendingInteractions = new Map<string, PendingInteraction[]>();
   const activeTurns = new Set<string>();
+  const pendingQuestions = new Set<string>();
   const sent: Array<{ sessionId: string; input: SendMessageInput }> = [];
   const interrupted: string[] = [];
   const emitted: Array<{ sessionId: string; snapshot: SessionQueueSnapshot }> =
@@ -118,6 +120,9 @@ function createHarness(
     hasActiveManagedTurn(id) {
       return activeTurns.has(id);
     },
+    hasPendingQuestion(id) {
+      return pendingQuestions.has(id);
+    },
     async sendMessage(id, input) {
       return sendHandler(id, input);
     },
@@ -146,6 +151,7 @@ function createHarness(
     sessions,
     pendingInteractions,
     activeTurns,
+    pendingQuestions,
     sent,
     interrupted,
     emitted,
@@ -1792,5 +1798,69 @@ suite("SessionQueueManager Test Suite", () => {
     } finally {
       await fs.rm(fixHome, { recursive: true, force: true });
     }
+  });
+
+  test("defers Host queue auto-drain while an Agy session has a pending question", async () => {
+    const h = createHarness(tmpHome, { instanceId: "inst-agy-q" });
+    const sid = "antigravity:agy-q1";
+    h.sessions.set(sid, makeSession(sid, { status: "running" }));
+    h.activeTurns.add(sid);
+    await h.manager.arm(23333);
+
+    await h.manager.enqueueMessage(sid, { text: "Queued follow-up" });
+
+    // Agy ends its turn with ask_question (idle, no pendingInteractions, but hasPendingQuestion = true).
+    h.activeTurns.delete(sid);
+    h.sessions.get(sid)!.status = "idle";
+    h.pendingQuestions.add(sid);
+
+    h.manager.handleTurnFinished(sid, {
+      nativeId: "agy-q1",
+      outcome: "completed",
+    });
+    await h.manager.waitForIdle();
+    assert.strictEqual(
+      h.sent.length,
+      0,
+      "queued message must not auto-send into a pending Agy question",
+    );
+
+    const duringQuestion = await h.manager.getSessionQueue(sid);
+    assert.strictEqual(duringQuestion.items.length, 1);
+    assert.strictEqual(duringQuestion.canResume, false);
+
+    // Even direct tryDrain refuses to dispatch while the question is pending.
+    await h.manager.tryDrain(sid);
+    assert.strictEqual(h.sent.length, 0);
+
+    // Enqueueing into an empty queue while a question is pending also stays queued without auto-draining.
+    const sid2 = "antigravity:agy-q2";
+    h.sessions.set(sid2, makeSession(sid2, { status: "idle" }));
+    h.pendingQuestions.add(sid2);
+    const enqDuringQ = await h.manager.enqueueMessage(sid2, {
+      text: "Wait until answered",
+    });
+    await h.manager.waitForIdle();
+    assert.strictEqual(h.sent.length, 0);
+    assert.strictEqual(enqDuringQ.queue.canResume, false);
+
+    // Clearing the pending question (e.g. idle runtime exit) refreshes canResume on notifySessionStateChanged.
+    h.pendingQuestions.delete(sid2);
+    const emittedBefore = h.emitted.length;
+    h.manager.notifySessionStateChanged(h.sessions.get(sid2)!);
+    assert.strictEqual(h.emitted.length, emittedBefore + 1);
+    assert.strictEqual(h.emitted.at(-1)?.snapshot.canResume, true);
+
+    // Once the user answers the question and that turn completes, the queue drains automatically.
+    h.pendingQuestions.delete(sid);
+    h.manager.handleTurnFinished(sid, {
+      nativeId: "agy-q1",
+      outcome: "completed",
+    });
+    await h.manager.waitForIdle();
+    assert.deepStrictEqual(
+      h.sent.map((s) => s.input.text),
+      ["Queued follow-up"],
+    );
   });
 });

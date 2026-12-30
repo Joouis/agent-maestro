@@ -15,6 +15,7 @@ import {
 } from "../../utils/cliSpawn";
 import { logger } from "../../utils/logger";
 import type { CopilotConnector } from "../copilotConnector";
+import { copilotQuestionAnswers, readCopilotForm } from "../copilotQuestions";
 import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
@@ -319,6 +320,7 @@ interface CopilotNormalizerState {
   pendingPermissionIds: Set<string>;
   questionId?: string;
   questionTurnId?: string;
+  questionAnswers?: Map<string, Record<string, string>>;
   permissions?: Map<string, { turnId?: string; recorded: boolean }>;
   sawError: boolean;
   userTurnCount?: number;
@@ -978,12 +980,25 @@ export function normalizeCopilotEventLine(
       break;
     }
 
+    case "human_response.recorded": {
+      const callId = asString(data.toolCallId);
+      const recordedAnswers = callId
+        ? copilotQuestionAnswers(data.response)
+        : undefined;
+      if (callId && recordedAnswers) {
+        (state.questionAnswers ??= new Map()).set(callId, recordedAnswers);
+      }
+      break;
+    }
+
     case "tool.execution_complete": {
       const callId = asString(data.toolCallId) ?? id;
       if (state.questionId === callId) {
         state.questionId = undefined;
         state.questionTurnId = undefined;
       }
+      const recordedAnswers = state.questionAnswers?.get(callId);
+      state.questionAnswers?.delete(callId);
       const resultRec = asRecord(data.result);
       const shellRec = asRecord(data.shellExecution);
       const rawContent =
@@ -1010,6 +1025,7 @@ export function normalizeCopilotEventLine(
         type: "tool_result",
         callId,
         output,
+        ...(recordedAnswers ? { questionAnswers: recordedAnswers } : {}),
         isError,
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
@@ -1091,6 +1107,7 @@ export function normalizeCopilotEventLine(
         state.permissions?.clear();
         state.questionId = undefined;
         state.questionTurnId = undefined;
+        state.questionAnswers?.clear();
         state.turnRunning = false;
         state.stepEnded = false;
         state.turns = undefined;
@@ -1111,6 +1128,9 @@ export function normalizeCopilotEventLine(
           }
         }
         if (unowned || (turnId && state.questionTurnId === turnId)) {
+          if (state.questionId) {
+            state.questionAnswers?.delete(state.questionId);
+          }
           state.questionId = undefined;
           state.questionTurnId = undefined;
         }
@@ -1298,6 +1318,7 @@ export class CopilotDriver implements AgentDriver {
       agentId: "copilot",
       displayName: "GitHub Copilot",
       busyLockReason: BUSY_LOCK_REASON,
+      readForm: readCopilotForm,
       idleTimeoutMs: options.idleTimeoutMs,
       platform: this.platform,
       createClient: (nativeId, cwd, callbacks) =>
@@ -4886,6 +4907,7 @@ export class CopilotDriver implements AgentDriver {
     cwd: string,
     callbacks: Pick<
       AcpClientOptions,
+      | "onElicitation"
       | "onPermissionRequest"
       | "onSessionUpdate"
       | "onVendorNotification"
@@ -5220,8 +5242,11 @@ export class CopilotDriver implements AgentDriver {
 
     let status: SessionStatus;
     if (runtime) {
-      status =
-        pendingInteractions.length > 0 ? "waiting_approval" : runtime.status;
+      status = pendingInteractions.some((p) => p.kind === "user_input")
+        ? "waiting_question"
+        : pendingInteractions.length > 0
+          ? "waiting_approval"
+          : runtime.status;
     } else if (lastError) {
       status = "error";
     } else if (externalLock.busy) {
@@ -5236,8 +5261,11 @@ export class CopilotDriver implements AgentDriver {
       status = tail?.normalizer.sawError ? "error" : "idle";
     }
 
-    const questionId = tail?.normalizer.questionId;
-    if (status === "running" && questionId && !pendingInteractions.length) {
+    const questionId =
+      !runtime && !pendingInteractions.length
+        ? tail?.normalizer.questionId
+        : undefined;
+    if (status === "running" && questionId) {
       status = "waiting_question";
     }
     const [firstApproval, ...additionalApprovalIds] =

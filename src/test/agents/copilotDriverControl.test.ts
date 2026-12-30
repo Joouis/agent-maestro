@@ -1550,4 +1550,366 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("handles Copilot ACP elicitation/create forms with waiting_question status, typed encoding, validation, cancel, and interruptTurn", async () => {
+    const sessId = "58585858-5858-4585-8585-585858585858";
+    await seedCopilotSession(tmpDir, sessId, workspaceDir);
+
+    const transports: ScriptedAcpTransport[] = [];
+    const streamEvents: SessionStreamEvent[] = [];
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({ pid: 6200 });
+        transports.push(t);
+        return t;
+      },
+    });
+    driver.startWatching(
+      () => {},
+      (_nativeId, ev) => streamEvents.push(ev),
+    );
+
+    try {
+      await driver.sendMessage(sessId, { text: "Ask a structured form" });
+      const t = transports[0];
+
+      // Initialize must advertise elicitation.form.
+      const initReq = t.sent.find((m) => m.method === "initialize");
+      assert.deepStrictEqual(
+        (
+          (initReq?.params as Record<string, unknown>)
+            ?.clientCapabilities as Record<string, unknown>
+        )?.elicitation,
+        { form: {} },
+      );
+
+      // Emit a multi-field elicitation/create form (enum, array, boolean, integer, number, optional note).
+      const eventsPath = path.join(
+        tmpDir,
+        "session-state",
+        sessId,
+        "events.jsonl",
+      );
+      await fs.appendFile(
+        eventsPath,
+        `${JSON.stringify({
+          type: "assistant.turn_start",
+          data: { turnId: "1" },
+        })}\n${JSON.stringify({
+          type: "tool.execution_start",
+          data: {
+            toolCallId: "call_live_form_1",
+            toolName: "ask_user",
+            arguments: {
+              message: "Configure release",
+              requestedSchema: {
+                type: "object",
+                properties: {
+                  color: { type: "string", enum: ["blue", "green"] },
+                },
+              },
+            },
+            turnId: "1",
+          },
+        })}\n`,
+        "utf8",
+      );
+
+      t.emit({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "elicitation/create",
+        params: {
+          sessionId: sessId,
+          mode: "form",
+          message: "Configure release",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              color: {
+                type: "string",
+                title: "Color",
+                oneOf: [
+                  { const: "blue", title: "Sky Blue" },
+                  { const: "green", title: "Forest Green" },
+                ],
+              },
+              checks: {
+                type: "array",
+                title: "Checks",
+                items: { type: "string", enum: ["lint", "test"] },
+              },
+              confirm: {
+                type: "boolean",
+                title: "Proceed?",
+              },
+              retries: {
+                type: "integer",
+                title: "Retries",
+                description: "0-5",
+              },
+              timeoutSec: {
+                type: "number",
+                title: "Timeout",
+              },
+              maxErrors: {
+                type: "integer",
+                title: "Max errors",
+              },
+              constructor: {
+                type: "string",
+                title: "Note",
+              },
+            },
+            required: [
+              "color",
+              "checks",
+              "confirm",
+              "retries",
+              "timeoutSec",
+              "maxErrors",
+            ],
+          },
+        },
+      });
+
+      const pending = driver.getPendingInteractions(sessId);
+      assert.strictEqual(pending.length, 1);
+      assert.strictEqual(pending[0].kind, "user_input");
+      assert.strictEqual(pending[0].title, "Configure release");
+      assert.deepStrictEqual(pending[0].actions, ["cancel"]);
+      assert.strictEqual(pending[0].questions?.length, 7);
+      assert.deepStrictEqual(pending[0].questions?.[0].options, [
+        { id: "blue", label: "Sky Blue" },
+        { id: "green", label: "Forest Green" },
+      ]);
+      assert.strictEqual(pending[0].questions?.[1].multiSelect, true);
+      assert.deepStrictEqual(pending[0].questions?.[2].options, [
+        { id: "true", label: "Yes" },
+        { id: "false", label: "No" },
+      ]);
+      assert.strictEqual(pending[0].questions?.[3].question, "Retries — 0-5");
+      assert.strictEqual(pending[0].questions?.[3].optional, undefined);
+      assert.strictEqual(pending[0].questions?.[6].optional, true);
+
+      // Session snapshot reports waiting_question WITHOUT disk observedRequestId while managed.
+      const pendingSnap = await driver.getSession(sessId);
+      assert.strictEqual(pendingSnap?.status, "waiting_question");
+      assert.strictEqual(pendingSnap?.observedRequestId, undefined);
+
+      // Approval reply on a question is rejected as unsupported.
+      await assert.rejects(
+        driver.respondInteraction(sessId, pending[0].requestId, {
+          kind: "approval",
+          decision: "accept",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+
+      // Incomplete required answers and unknown keys are rejected and leave request pending.
+      await assert.rejects(
+        driver.respondInteraction(sessId, pending[0].requestId, {
+          kind: "user_input",
+          answers: { color: ["blue"] },
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      await assert.rejects(
+        driver.respondInteraction(sessId, pending[0].requestId, {
+          kind: "user_input",
+          answers: {
+            color: ["blue"],
+            checks: ["lint"],
+            confirm: ["true"],
+            retries: ["3"],
+            timeoutSec: ["1.5"],
+            maxErrors: ["3.5"],
+            extra: ["nope"],
+          },
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(driver.getPendingInteractions(sessId).length, 1);
+
+      // Valid answers omit optional prototype-named field `constructor`, encode integer/number/boolean/array,
+      // and keep non-integer float on an integer field as free text.
+      await driver.respondInteraction(sessId, pending[0].requestId, {
+        kind: "user_input",
+        answers: {
+          color: ["blue"],
+          checks: ["lint", "test"],
+          confirm: ["true"],
+          retries: ["3"],
+          timeoutSec: ["1.5"],
+          maxErrors: ["3.5"],
+        },
+      });
+      assert.strictEqual(driver.getPendingInteractions(sessId).length, 0);
+      // Even before tool.execution_complete reaches disk, managed status stays running without observedRequestId.
+      const afterReplySnap = await driver.getSession(sessId);
+      assert.strictEqual(afterReplySnap?.status, "running");
+      assert.strictEqual(afterReplySnap?.observedRequestId, undefined);
+      assert.deepStrictEqual(
+        t.sent.find((m) => m.id === 21),
+        {
+          jsonrpc: "2.0",
+          id: 21,
+          result: {
+            action: "accept",
+            content: {
+              color: "blue",
+              checks: ["lint", "test"],
+              confirm: true,
+              retries: 3,
+              timeoutSec: 1.5,
+              maxErrors: "3.5",
+            },
+          },
+        },
+      );
+      assert.ok(
+        streamEvents.some(
+          (e) =>
+            e.kind === "interaction_resolved" &&
+            e.resolution.requestId === pending[0].requestId &&
+            e.resolution.outcome === "answered",
+        ),
+      );
+
+      // Unsupported schema or mismatched sessionId cancels automatically without surfacing a card.
+      t.emit({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "elicitation/create",
+        params: {
+          sessionId: "wrong-session",
+          mode: "form",
+          message: "Ignore",
+          requestedSchema: {
+            type: "object",
+            properties: { a: { type: "string" } },
+          },
+        },
+      });
+      t.emit({
+        jsonrpc: "2.0",
+        id: 23,
+        method: "elicitation/create",
+        params: {
+          sessionId: sessId,
+          mode: "form",
+          message: "Unsupported",
+          requestedSchema: {
+            type: "object",
+            properties: { nested: { type: "object" } },
+          },
+        },
+      });
+      assert.strictEqual(driver.getPendingInteractions(sessId).length, 0);
+      assert.deepStrictEqual(
+        t.sent.find((m) => m.id === 22),
+        { jsonrpc: "2.0", id: 22, result: { action: "cancel" } },
+      );
+      assert.deepStrictEqual(
+        t.sent.find((m) => m.id === 23),
+        { jsonrpc: "2.0", id: 23, result: { action: "cancel" } },
+      );
+
+      // Form omitting `requestedSchema.required` treats all properties as optional per JSON Schema,
+      // while still requiring at least one answered field.
+      t.emit({
+        jsonrpc: "2.0",
+        id: 25,
+        method: "elicitation/create",
+        params: {
+          sessionId: sessId,
+          mode: "form",
+          message: "Optional details",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              color: { type: "string", title: "Color", enum: ["Blue", "Red"] },
+              note: { type: "string", title: "Note" },
+            },
+          },
+        },
+      });
+      const omittedReqPending = driver.getPendingInteractions(sessId);
+      assert.strictEqual(omittedReqPending.length, 1);
+      assert.strictEqual(omittedReqPending[0].questions?.[0].optional, true);
+      assert.strictEqual(omittedReqPending[0].questions?.[1].optional, true);
+      await assert.rejects(
+        driver.respondInteraction(sessId, omittedReqPending[0].requestId, {
+          kind: "user_input",
+          answers: {},
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      await driver.respondInteraction(sessId, omittedReqPending[0].requestId, {
+        kind: "user_input",
+        answers: { color: ["Blue"] },
+      });
+      assert.deepStrictEqual(
+        t.sent.find((m) => m.id === 25),
+        {
+          jsonrpc: "2.0",
+          id: 25,
+          result: {
+            action: "accept",
+            content: { color: "Blue" },
+          },
+        },
+      );
+
+      // Second form (single untitled field falls back to message; interruptTurn clears waiting_question immediately).
+      t.emit({
+        jsonrpc: "2.0",
+        id: 24,
+        method: "elicitation/create",
+        params: {
+          sessionId: sessId,
+          mode: "form",
+          message: "Pick one",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              choice: { type: "string", enum: ["A", "B"] },
+            },
+          },
+        },
+      });
+      const singlePending = driver.getPendingInteractions(sessId);
+      assert.strictEqual(singlePending[0].questions?.[0].question, "Pick one");
+      assert.strictEqual(
+        (await driver.getSession(sessId))?.status,
+        "waiting_question",
+      );
+      await driver.interruptTurn(sessId);
+      assert.strictEqual(driver.getPendingInteractions(sessId).length, 0);
+      assert.strictEqual(
+        (await driver.getSession(sessId))?.status,
+        "running",
+        "interruptTurn must clear waiting_question before prompt cancellation settles",
+      );
+      assert.deepStrictEqual(
+        t.sent.find((m) => m.id === 24),
+        { jsonrpc: "2.0", id: 24, result: { action: "cancel" } },
+      );
+      assert.ok(t.sent.some((m) => m.method === "session/cancel"));
+
+      t.resolvePrompt("cancelled");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual((await driver.getSession(sessId))?.status, "idle");
+    } finally {
+      driver.dispose();
+    }
+  });
 });

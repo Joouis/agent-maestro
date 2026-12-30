@@ -61,6 +61,27 @@ function answers(
     )
       return;
     values = questions.map((q) => data[q.title]);
+  } else if (agent === "copilot" && questions[0].id) {
+    const data = result.questionAnswers;
+    if (
+      !data ||
+      questions.some((q) => !q.id) ||
+      new Set(questions.map((q) => q.id)).size !== questions.length
+    )
+      return;
+    const knownIds = new Set(questions.map((q) => q.id!));
+    if (Object.keys(data).some((key) => !knownIds.has(key))) return;
+    const replies: QuestionReply[] = [];
+    for (const q of questions) {
+      if (!Object.prototype.hasOwnProperty.call(data, q.id!)) {
+        if (!q.optional) return;
+        continue;
+      }
+      const value = data[q.id!];
+      if (typeof value !== "string" || !value.trim()) return;
+      replies.push({ question: q.title, answer: value });
+    }
+    return replies.length > 0 ? replies : undefined;
   } else if (agent === "copilot") {
     const match = /^User (selected|responded): ([\s\S]+)$/.exec(result.output);
     if (
@@ -101,11 +122,13 @@ export function recordedQuestions(events: UnifiedEvent[], agent: AgentId) {
       }
       const questions = readQuestions(agent, event.name, event.input);
       if (!questions) continue;
-      const text = questions
+      const sharedHeader = questions[0]?.header;
+      const bodyText = questions
         .map(({ title, options }) =>
           [title, ...(options ?? []).map((option) => "- " + option)].join("\n"),
         )
         .join("\n\n");
+      const text = sharedHeader ? `${sharedHeader}\n\n${bodyText}` : bodyText;
       calls.set(event.callId, { agent, tool: event.name, questions, text });
     } else if (
       event.type === "assistant_text" &&

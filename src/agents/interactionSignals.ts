@@ -1,11 +1,14 @@
+import { readCopilotForm } from "./copilotQuestions";
 import type { AgentId, PendingInteraction, UnifiedSession } from "./types";
 
 export interface RecordedQuestion {
   id?: string;
+  header?: string;
   title: string;
   options?: string[];
   descriptions?: (string | undefined)[];
   multiSelect?: boolean;
+  optional?: boolean;
 }
 
 function hasText(value: unknown): value is string {
@@ -31,6 +34,23 @@ export function readQuestions(
     typeof input !== "object"
   ) {
     return;
+  }
+  if (agent === "copilot" && "requestedSchema" in input) {
+    const form = readCopilotForm(input);
+    if (!form) {
+      return;
+    }
+    const single = form.questions.length === 1;
+    return form.questions.map(
+      ({ id, header, question, options, multiSelect, optional }) => ({
+        id,
+        ...(header && !(single && header === question) ? { header } : {}),
+        title: question,
+        options: options.map((o) => o.label),
+        multiSelect,
+        ...(optional ? { optional: true } : {}),
+      }),
+    );
   }
   const isCodexAsync = agent === "codex" && name === "request_user_input_async";
   const isCodexSync = agent === "codex" && name === "request_user_input";

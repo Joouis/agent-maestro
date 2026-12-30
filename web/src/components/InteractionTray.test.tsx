@@ -772,3 +772,43 @@ it("labels the one-time decision and sends only accept", () => {
     decision: "accept",
   });
 });
+
+it("allows skipping optional questions and submitting when all required fields are answered", () => {
+  const onRespond = vi.fn().mockResolvedValue(undefined);
+  const optionalForm: PendingInteraction = {
+    ...choose,
+    questions: [
+      {
+        id: "color",
+        header: "Configure release",
+        question: "Color",
+        options: [
+          { id: "blue", label: "Sky Blue" },
+          { id: "green", label: "Forest Green" },
+        ],
+      },
+      {
+        id: "note",
+        header: "Configure release",
+        question: "Note",
+        options: [],
+        allowCustomAnswer: true,
+        optional: true,
+      },
+    ],
+  };
+  render(
+    <InteractionTray interactions={[optionalForm]} onRespond={onRespond} />,
+  );
+  // Picking the required option advances to the optional step; Submit is already enabled.
+  fireEvent.click(screen.getByText("Sky Blue"));
+  expect(screen.getByText("Question 2 of 2")).toBeTruthy();
+  expect(screen.getByText("(optional)")).toBeTruthy();
+  const submit = screen.getByRole("button", { name: "Submit" });
+  expect(submit).toHaveProperty("disabled", false);
+  fireEvent.click(submit);
+  expect(onRespond).toHaveBeenCalledExactlyOnceWith("second", {
+    kind: "user_input",
+    answers: { color: ["blue"], note: [] },
+  });
+});

@@ -189,6 +189,7 @@ export class SessionHub {
         getSession: (id) => this.getSession(id),
         getPendingInteractions: (id) => this.getPendingInteractions(id),
         hasActiveManagedTurn: (id) => this.hasActiveManagedTurn(id),
+        hasPendingQuestion: (id) => this.hasPendingQuestion(id),
         sendMessage: (id, input) => this.sendMessage(id, input),
         interruptTurnDriver: (id) => this.interruptTurnDriverOnly(id),
         emitQueueState: (id, snapshot) =>
@@ -249,6 +250,16 @@ export class SessionHub {
     }
     return Boolean(
       this.drivers.get(parsed.agentId)?.hasActiveManagedTurn?.(parsed.nativeId),
+    );
+  }
+
+  hasPendingQuestion(sessionId: string): boolean {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return false;
+    }
+    return Boolean(
+      this.drivers.get(parsed.agentId)?.hasPendingQuestion?.(parsed.nativeId),
     );
   }
 

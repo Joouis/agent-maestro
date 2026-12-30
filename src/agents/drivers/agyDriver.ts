@@ -416,6 +416,12 @@ interface AgyNormalizerState {
     | "error";
 }
 
+function pendingAgyQuestionId(state?: AgyNormalizerState): string | undefined {
+  return state?.lastStepKind === "planner_tools"
+    ? state.pendingToolCallIds.find((call) => call.question)?.callId
+    : undefined;
+}
+
 interface AgyTranscript {
   filePath: string;
   stat: fs.Stats;
@@ -1573,6 +1579,9 @@ export class AgyDriver implements AgentDriver {
         this.idleConfigs.forget(nativeId);
         this.lastErrorBySession.delete(nativeId);
       },
+      // Closing the idle ACP process cancels ask_question while the user is reading it.
+      shouldDeferIdleRelease: (nativeId) =>
+        this.viewedNativeIds.has(nativeId) && this.hasPendingQuestion(nativeId),
       prepareIdleRelease: (nativeId) => {
         const revision = this.activeTails.get(nativeId)?.lastMtimeMs;
         return () =>
@@ -1621,6 +1630,13 @@ export class AgyDriver implements AgentDriver {
 
   hasActiveManagedTurn(nativeId: string): boolean {
     return this.managed.hasActiveTurn(nativeId);
+  }
+
+  hasPendingQuestion(nativeId: string): boolean {
+    return Boolean(
+      this.managed.hasRuntime(nativeId) &&
+      pendingAgyQuestionId(this.activeTails.get(nativeId)?.normalizer),
+    );
   }
 
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
@@ -4835,9 +4851,7 @@ export class AgyDriver implements AgentDriver {
     }
 
     const observedRequestId =
-      status === "running" && tail?.normalizer.lastStepKind === "planner_tools"
-        ? tail.normalizer.pendingToolCallIds.find((c) => c.question)?.callId
-        : undefined;
+      status === "running" ? pendingAgyQuestionId(tail?.normalizer) : undefined;
     if (observedRequestId) {
       status = "waiting_question";
     }
@@ -5043,6 +5057,7 @@ export class AgyDriver implements AgentDriver {
       session.config?.permissionMode,
       session.observedRequestId,
       session.pendingInteractions?.map((p) => p.requestId),
+      this.hasPendingQuestion(nativeId),
     ]);
     const previous = this.lastEmittedState.get(nativeId);
     if (previous === fingerprint) {

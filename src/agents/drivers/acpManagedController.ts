@@ -9,6 +9,7 @@ import {
   type AuthorizedCwdIdentity,
   type InteractionKind,
   type InteractionOutcome,
+  type InteractionQuestion,
   type InteractionReply,
   type PendingInteraction,
   type SendMessageInput,
@@ -42,10 +43,18 @@ export interface ManagedAcpRuntimeInfo {
   turnInFlight: boolean;
 }
 
+export interface AcpForm {
+  questions: InteractionQuestion[];
+  encode(
+    answers: Record<string, string[]>,
+  ): Record<string, unknown> | undefined;
+}
+
 export interface AcpManagedControllerOptions {
   agentId: AgentId;
   displayName: string;
   busyLockReason: string;
+  readForm?: (params: Record<string, unknown>) => AcpForm | undefined;
   idleTimeoutMs?: number;
   closingWaitTimeoutMs?: number;
   platform?: NodeJS.Platform;
@@ -55,6 +64,7 @@ export interface AcpManagedControllerOptions {
     cwd: string,
     callbacks: Pick<
       AcpClientOptions,
+      | "onElicitation"
       | "onPermissionRequest"
       | "onSessionUpdate"
       | "onVendorNotification"
@@ -69,6 +79,7 @@ export interface AcpManagedControllerOptions {
     cwd: string,
     callbacks: Pick<
       AcpClientOptions,
+      | "onElicitation"
       | "onPermissionRequest"
       | "onSessionUpdate"
       | "onVendorNotification"
@@ -129,6 +140,7 @@ export interface AcpManagedControllerOptions {
   onConfigUpdate?: (nativeId: string, update: Record<string, unknown>) => void;
   /** Capture the transcript revision on idle, before another writer or watcher teardown can change it. */
   prepareIdleRelease?: (nativeId: string) => () => void;
+  shouldDeferIdleRelease?: (nativeId: string) => boolean;
   /** Optional hook called when a runtime closes (cleanly or crash) to release tracked PIDs and handle terminal errors. */
   onRuntimeClosed?: (
     nativeId: string,
@@ -168,6 +180,7 @@ export interface AcpManagedControllerOptions {
 
 interface PendingAcpInteractionEntry {
   pending: PendingInteraction;
+  form?: AcpForm;
   nativeId: string;
   connSeq: number;
   rpcId: string | number;
@@ -671,6 +684,7 @@ export class AcpManagedSessionController {
     const client = this.opts.createClientForNew(
       canonicalCwd,
       {
+        onElicitation: this.elicitationHandler(() => runtimeRef),
         onPermissionRequest: (req) => {
           if (runtimeRef) {
             this.handlePermissionRequest(runtimeRef, req);
@@ -1221,13 +1235,22 @@ export class AcpManagedSessionController {
     for (const entry of pendingForSession) {
       this.pendingInteractions.delete(entry.pending.requestId);
       try {
-        runtime.client.respondPermission(entry.rpcId, { outcome: "cancelled" });
+        if (entry.form) {
+          runtime.client.respondElicitation(entry.rpcId);
+        } else {
+          runtime.client.respondPermission(entry.rpcId, {
+            outcome: "cancelled",
+          });
+        }
       } catch {
         // Ignore send errors on closing child.
       }
       this.emitInteractionResolved(entry, "cancelled");
     }
     if (pendingForSession.length > 0) {
+      if (runtime.turnInFlight) {
+        runtime.status = "running";
+      }
       this.onPendingChangedCb?.();
     }
 
@@ -1267,18 +1290,23 @@ export class AcpManagedSessionController {
       );
     }
 
+    let outcome: InteractionOutcome;
     if (reply.kind === "user_input") {
+      const content = entry.form?.encode(reply.answers);
+      if (!content) {
+        throw new AgentControlError(
+          "unsupported",
+          "Answers do not match the pending question",
+        );
+      }
+      runtime.client.respondElicitation(entry.rpcId, content);
+      outcome = "answered";
+    } else if (entry.form && reply.kind === "approval") {
       throw new AgentControlError(
         "unsupported",
-        `${this.opts.displayName} ACP permission prompts do not accept user_input replies`,
+        "A question cannot be approved",
       );
-    }
-
-    const decision: ApprovalAction =
-      reply.kind === "cancel" ? "cancel" : reply.decision;
-
-    let outcome: InteractionOutcome;
-    if (decision === "accept") {
+    } else if (reply.kind === "approval" && reply.decision === "accept") {
       if (!entry.allowOnceOptionId) {
         throw new AgentControlError(
           "unsupported",
@@ -1290,7 +1318,10 @@ export class AcpManagedSessionController {
         optionId: entry.allowOnceOptionId,
       });
       outcome = "accepted";
-    } else if (decision === "accept_session") {
+    } else if (
+      reply.kind === "approval" &&
+      reply.decision === "accept_session"
+    ) {
       if (!entry.allowAlwaysOptionId) {
         throw new AgentControlError(
           "unsupported",
@@ -1302,7 +1333,7 @@ export class AcpManagedSessionController {
         optionId: entry.allowAlwaysOptionId,
       });
       outcome = "accepted";
-    } else if (decision === "decline") {
+    } else if (reply.kind === "approval" && reply.decision === "decline") {
       if (!entry.rejectOnceOptionId) {
         throw new AgentControlError(
           "unsupported",
@@ -1316,7 +1347,13 @@ export class AcpManagedSessionController {
       outcome = "declined";
     } else {
       runtime.interruptRequested = true;
-      runtime.client.respondPermission(entry.rpcId, { outcome: "cancelled" });
+      if (entry.form) {
+        runtime.client.respondElicitation(entry.rpcId);
+      } else {
+        runtime.client.respondPermission(entry.rpcId, {
+          outcome: "cancelled",
+        });
+      }
       try {
         runtime.client.cancel(nativeId);
       } catch {
@@ -1329,8 +1366,12 @@ export class AcpManagedSessionController {
     this.emitInteractionResolved(entry, outcome);
     this.onPendingChangedCb?.();
 
-    const stillWaiting = this.getPendingEntriesForSession(nativeId).length > 0;
-    if (!stillWaiting && runtime.turnInFlight) {
+    const remaining = this.getPendingEntriesForSession(nativeId);
+    if (remaining.length > 0) {
+      runtime.status = remaining.some((e) => e.pending.kind === "user_input")
+        ? "waiting_question"
+        : "waiting_approval";
+    } else if (runtime.turnInFlight) {
       runtime.status = "running";
     }
     await this.opts.onSessionChanged(nativeId).catch(() => undefined);
@@ -1459,6 +1500,7 @@ export class AcpManagedSessionController {
       nativeId,
       launchCwd,
       {
+        onElicitation: this.elicitationHandler(() => runtimeRef),
         onPermissionRequest: (req) => {
           if (runtimeRef) {
             this.handlePermissionRequest(runtimeRef, req);
@@ -1591,6 +1633,45 @@ export class AcpManagedSessionController {
     }
   }
 
+  private elicitationHandler(
+    current: () => ManagedAcpRuntime | undefined,
+  ): AcpClientOptions["onElicitation"] {
+    const { readForm } = this.opts;
+    if (!readForm) {
+      return;
+    }
+    return (rpcId, params) => {
+      const runtime = current();
+      if (
+        !runtime?.turnInFlight ||
+        runtime.interruptRequested ||
+        params.sessionId !== runtime.nativeId ||
+        this.runtimes.get(runtime.nativeId) !== runtime
+      ) {
+        return false;
+      }
+      const form = readForm(params);
+      if (!form) {
+        logger.warn(
+          `[${this.opts.agentId}] Cancelling unsupported ACP form elicitation for ${runtime.nativeId}`,
+        );
+        return false;
+      }
+      this.registerInteraction(
+        runtime,
+        rpcId,
+        {
+          kind: "user_input",
+          title: form.questions[0].header,
+          questions: form.questions,
+          actions: ["cancel"],
+        },
+        { form },
+      );
+      return true;
+    };
+  }
+
   private handlePermissionRequest(
     runtime: ManagedAcpRuntime,
     req: AcpPermissionRequest,
@@ -1625,38 +1706,60 @@ export class AcpManagedSessionController {
       kind === "file_change_approval"
         ? `Approve edit: ${toolLabel}`
         : `Approve ${toolLabel}`;
-    const requestId = `${runtime.nativeId}:acp:${runtime.connSeq}:${String(req.rpcId)}`;
-    const sessionId = makeSessionId(this.opts.agentId, runtime.nativeId);
+    this.registerInteraction(
+      runtime,
+      req.rpcId,
+      {
+        kind,
+        title,
+        ...(command ? { command } : {}),
+        ...(detail ? { detail } : {}),
+        cwd: runtime.cwd,
+        ...(allowAlways
+          ? {
+              sessionScopeSummary: allowAlways.name,
+              sessionScopeRules: [allowAlways.name],
+            }
+          : {}),
+        actions,
+      },
+      {
+        allowOnceOptionId: allowOnce?.optionId,
+        allowAlwaysOptionId: allowAlways?.optionId,
+        rejectOnceOptionId: rejectOnce?.optionId,
+      },
+    );
+  }
 
+  private registerInteraction(
+    runtime: ManagedAcpRuntime,
+    rpcId: string | number,
+    details: Omit<PendingInteraction, "requestId" | "sessionId" | "ts">,
+    response: Omit<
+      PendingAcpInteractionEntry,
+      "pending" | "nativeId" | "connSeq" | "rpcId"
+    >,
+  ): void {
+    const { nativeId, connSeq } = runtime;
+    const requestId = `${nativeId}:acp:${connSeq}:${rpcId}`;
     const pending: PendingInteraction = {
       requestId,
-      sessionId,
+      sessionId: makeSessionId(this.opts.agentId, nativeId),
       ts: new Date().toISOString(),
-      kind,
-      title,
-      ...(command ? { command } : {}),
-      ...(detail ? { detail } : {}),
-      cwd: runtime.cwd,
-      ...(allowAlways
-        ? {
-            sessionScopeSummary: allowAlways.name,
-            sessionScopeRules: [allowAlways.name],
-          }
-        : {}),
-      actions,
+      ...details,
     };
-
     this.pendingInteractions.set(requestId, {
       pending,
-      nativeId: runtime.nativeId,
-      connSeq: runtime.connSeq,
-      rpcId: req.rpcId,
-      allowOnceOptionId: allowOnce?.optionId,
-      allowAlwaysOptionId: allowAlways?.optionId,
-      rejectOnceOptionId: rejectOnce?.optionId,
+      nativeId,
+      connSeq,
+      rpcId,
+      ...response,
     });
 
-    runtime.status = "waiting_approval";
+    const active = this.getPendingEntriesForSession(nativeId);
+    runtime.status = active.some((e) => e.pending.kind === "user_input")
+      ? "waiting_question"
+      : "waiting_approval";
     this.opts.onStreamEvent(runtime.nativeId, {
       kind: "interaction_request",
       interaction: pending,
@@ -1715,6 +1818,10 @@ export class AcpManagedSessionController {
         runtime.turnInFlight ||
         this.getPendingEntriesForSession(runtime.nativeId).length > 0
       ) {
+        return;
+      }
+      if (this.opts.shouldDeferIdleRelease?.(runtime.nativeId)) {
+        this.scheduleIdleRelease(runtime, false);
         return;
       }
       runtime.onIdleRelease?.();

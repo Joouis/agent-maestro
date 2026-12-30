@@ -370,6 +370,7 @@ function QuestionBlock({
   selectedOptions,
   disabled,
   singleChoiceHint,
+  showOptional,
   titleRef,
   onToggleOption,
   children,
@@ -378,6 +379,7 @@ function QuestionBlock({
   selectedOptions: string[];
   disabled: boolean;
   singleChoiceHint?: boolean;
+  showOptional?: boolean;
   titleRef?: React.RefObject<HTMLSpanElement | null>;
   onToggleOption: (value: string) => void;
   children?: ReactNode;
@@ -396,6 +398,11 @@ function QuestionBlock({
           className="block wrap-anywhere text-[0.9375rem] font-medium leading-[1.45] tracking-[-0.015em] text-slate-900 outline-none dark:text-slate-50"
         >
           {question.question}
+          {showOptional && (
+            <span className="ml-1.5 text-xs font-normal text-slate-500 dark:text-slate-400">
+              (optional)
+            </span>
+          )}
         </span>
       </legend>
       {multiSelect && options.length > 0 ? (
@@ -506,8 +513,15 @@ function UserInputCard({
       source[q.id]?.text.trim() || source[q.id]?.selected.some((v) => v.trim()),
     );
 
+  const isQuestionSatisfied = (
+    q: InteractionQuestion,
+    source: QuestionAnswers = fields,
+  ) => Boolean(q.optional) || isQuestionAnswered(q, source);
+
   const canSubmit =
-    total > 0 && questions.every((q) => isQuestionAnswered(q, fields));
+    total > 0 &&
+    questions.every((q) => isQuestionSatisfied(q, fields)) &&
+    questions.some((q) => isQuestionAnswered(q, fields));
 
   const buildAnswers = (source: QuestionAnswers) => {
     const answers: Record<string, string[]> = Object.create(null);
@@ -532,7 +546,11 @@ function UserInputCard({
 
   const submitAnswers = async (source: QuestionAnswers) => {
     if (blocked) return;
-    if (!total || !questions.every((q) => isQuestionAnswered(q, source)))
+    if (
+      !total ||
+      !questions.every((q) => isQuestionSatisfied(q, source)) ||
+      !questions.some((q) => isQuestionAnswered(q, source))
+    )
       return;
     const answers = buildAnswers(source);
     await drafts.submitRequest(sessionId, requestId, signature, "send", () =>
@@ -578,7 +596,7 @@ function UserInputCard({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (total > 1 && currentStep < total - 1) {
-      if (activeQuestion && isQuestionAnswered(activeQuestion)) {
+      if (activeQuestion && isQuestionSatisfied(activeQuestion)) {
         goToStep(currentStep + 1);
       }
       return;
@@ -640,8 +658,8 @@ function UserInputCard({
 
   const single = total === 1;
   const activeQuestion = questions[currentStep];
-  const currentAnswered = activeQuestion
-    ? isQuestionAnswered(activeQuestion)
+  const currentSatisfied = activeQuestion
+    ? isQuestionSatisfied(activeQuestion)
     : false;
   const singleChoiceAutoSubmit =
     single && Boolean(activeQuestion && !activeQuestion.multiSelect);
@@ -683,6 +701,7 @@ function UserInputCard({
             question={activeQuestion}
             selectedOptions={fields[activeQuestion.id]?.selected ?? []}
             singleChoiceHint={singleChoiceAutoSubmit}
+            showOptional={Boolean(activeQuestion.optional && !single)}
             titleRef={stepTitleRef}
             disabled={
               isBusy ||
@@ -733,7 +752,7 @@ function UserInputCard({
               {isBeforeLastStep ? (
                 <QuestionNavButton
                   direction="next"
-                  disabled={isBusy || !currentAnswered}
+                  disabled={isBusy || !currentSatisfied}
                   onClick={() => goToStep(currentStep + 1)}
                 />
               ) : (
