@@ -1097,6 +1097,13 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       assert.strictEqual(byNative.get(forkWithParentId)?.source, "cli");
       assert.strictEqual(byNative.has(subagentId), false);
       assert.strictEqual(await driver.getSession(subagentId), undefined);
+      // Snapshot path must reject confirmed nested subagents before opening a tail.
+      assert.strictEqual(
+        (
+          driver as unknown as { activeTails: Map<string, unknown> }
+        ).activeTails.has(subagentId),
+        false,
+      );
 
       // Consecutive reads of an unchanged idle WAL DB must hit the cache and
       // return the exact same Map instance — including right after the very
@@ -1142,11 +1149,15 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       // invalidation for both late `exec` reclassification and late subagent retraction.
       const lateExecId = "55555555-5555-4555-8555-555555555555";
       const lateSubagentId = "66666666-6666-4666-8666-666666666666";
+      const coldSubagentId = "77777777-7777-4777-8777-777777777777";
       await seedAgySession(tmpDir, lateExecId, {
         transcript: userPrompt("Late-indexed print run"),
       });
       await seedAgySession(tmpDir, lateSubagentId, {
         transcript: userPrompt("Late-indexed subagent run"),
+      });
+      const coldTranscriptPath = await seedAgySession(tmpDir, coldSubagentId, {
+        transcript: userPrompt("Cold late-indexed subagent"),
       });
       const upserts: Array<{ nativeId: string; source: string }> = [];
       const removed: Array<{ sessionId: string; deleted?: boolean }> = [];
@@ -1181,6 +1192,10 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       );
       assert.strictEqual(
         upserts.filter((d) => d.nativeId === lateSubagentId).at(-1)?.source,
+        "cli",
+      );
+      assert.strictEqual(
+        upserts.filter((d) => d.nativeId === coldSubagentId).at(-1)?.source,
         "cli",
       );
       // Pre-confirmed nested subagent must never be tailed or replay events.
@@ -1244,6 +1259,62 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
         assert.strictEqual(
           emittedEventsByNative.get(lateSubagentId) ?? 0,
           lateSubagentEventsBefore,
+        );
+
+        // A previously emitted session that falls outside the top 12 hot-tail
+        // window before being classified as a nested subagent must still be
+        // retracted via `session_removed` on the next rescan.
+        // Age `coldSubagentId`'s transcript behind 12 newer conversations
+        // (13+ total) so it drops out of `hotIds` before the DB marks it nested.
+        const oldTime = new Date("2025-01-01T00:00:00.000Z");
+        await fs.utimes(coldTranscriptPath, oldTime, oldTime);
+        const newerTime = new Date(Date.now() + 60_000);
+        for (let i = 1; i <= 12; i++) {
+          const fillerId = `88888888-8888-4888-8888-${String(i).padStart(12, "0")}`;
+          const fillerTranscriptPath = await seedAgySession(tmpDir, fillerId, {
+            transcript: userPrompt(`Newer conversation ${i}`),
+          });
+          await fs.utimes(fillerTranscriptPath, newerTime, newerTime);
+        }
+
+        // Flush any fs.watch rescan triggered while seeding the 12 fillers.
+        await (
+          driver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+
+        // Confirm `coldSubagentId` is strictly outside the top 12 hot window.
+        const discoveredAfterAging = await (
+          driver as unknown as {
+            discoverBrainSessions(): Promise<Array<{ nativeId: string }>>;
+          }
+        ).discoverBrainSessions();
+        assert.strictEqual(
+          discoveredAfterAging
+            .slice(0, 12)
+            .some((d) => d.nativeId === coldSubagentId),
+          false,
+        );
+
+        writer
+          .prepare(
+            "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?)",
+          )
+          .run(coldSubagentId, 1, 1, interactiveId);
+
+        const coldEventsBefore = emittedEventsByNative.get(coldSubagentId) ?? 0;
+        await (
+          driver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+        assert.deepStrictEqual(
+          removed.filter(
+            (r) => r.sessionId === `antigravity:${coldSubagentId}`,
+          ),
+          [{ sessionId: `antigravity:${coldSubagentId}`, deleted: undefined }],
+        );
+        assert.strictEqual(activeTails.has(coldSubagentId), false);
+        assert.strictEqual(
+          emittedEventsByNative.get(coldSubagentId) ?? 0,
+          coldEventsBefore,
         );
       } finally {
         writer.close();

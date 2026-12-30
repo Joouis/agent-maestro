@@ -4994,6 +4994,8 @@ export class AgyDriver implements AgentDriver {
     preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
   ): Promise<UnifiedSession | undefined> {
     const created = this.createdSessions.get(nativeId);
+    const isPodiumCreated =
+      Boolean(created) || this.createdCwdBySession.has(nativeId);
     const [forkMarker, summaryIndex] = await Promise.all([
       this.readForkMarker(nativeId),
       preloadedSummaryIndex
@@ -5010,7 +5012,7 @@ export class AgyDriver implements AgentDriver {
     // Podium-owned created/forked/managed sessions are never hidden.
     const isSubagentSession =
       this.isConfirmedNestedSubagent(summaryMeta) &&
-      !created &&
+      !isPodiumCreated &&
       !hasForkDb &&
       !this.managed.hasRuntime(nativeId);
     if (isSubagentSession) {
@@ -5048,9 +5050,13 @@ export class AgyDriver implements AgentDriver {
     // `nesting_depth = 0` (no parent conversation). Surface them as `exec` so
     // Podium's Automated runs filter handles them consistently with Codex Exec
     // and Claude SDK. Keep provenance stable even while a managed Podium
-    // follow-up runtime is active.
+    // follow-up runtime is active, and keep Podium-created (`createdCwdBySession`)
+    // and forked sessions classified as `cli` even after `createdSessions`
+    // finishes hydrating.
     const source =
-      summaryMeta?.nonTopLevel && !created && !hasForkDb ? "exec" : "cli";
+      summaryMeta?.nonTopLevel && !isPodiumCreated && !hasForkDb
+        ? "exec"
+        : "cli";
 
     const agyHome = this.getAgyHome();
     const crossOs = await this.isCrossOsHomeCanonical();
@@ -5379,6 +5385,7 @@ export class AgyDriver implements AgentDriver {
         if (
           this.isConfirmedNestedSubagent(summaryIndex.get(nativeId)) &&
           !this.createdSessions.has(nativeId) &&
+          !this.createdCwdBySession.has(nativeId) &&
           !this.managed.hasRuntime(nativeId)
         ) {
           const forkMarker = await this.readForkMarker(nativeId);
@@ -5394,6 +5401,20 @@ export class AgyDriver implements AgentDriver {
           }
         }
         await this.emitSessionUpdate(nativeId, summaryIndex);
+      }
+      // Also retract previously emitted sessions that aged past `MAX_HOT_TAILS`
+      // before `conversation_summaries.db` confirmed them as nested subagents.
+      for (const emittedId of Array.from(this.lastEmittedState.keys())) {
+        if (!this.watching) {
+          break;
+        }
+        if (
+          hotIds.has(emittedId) ||
+          !this.isConfirmedNestedSubagent(summaryIndex.get(emittedId))
+        ) {
+          continue;
+        }
+        await this.emitSessionUpdate(emittedId, summaryIndex);
       }
       this.pruneInactiveTails(hotIds);
     };

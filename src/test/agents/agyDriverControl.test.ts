@@ -1581,4 +1581,143 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("keeps a Podium-created New Chat session classified as cli across consecutive snapshots after hydration even if non_top_level = 1", async function () {
+    const sqlite = (
+      process as unknown as {
+        getBuiltinModule?: (id: string) => {
+          DatabaseSync?: new (location: string) => {
+            exec: (sql: string) => void;
+            prepare: (sql: string) => {
+              run: (...args: unknown[]) => unknown;
+            };
+            close: () => void;
+          };
+        };
+      }
+    ).getBuiltinModule?.("node:sqlite");
+    if (typeof sqlite?.DatabaseSync !== "function") {
+      this.skip();
+      return;
+    }
+
+    const createdId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const defaultConfigOptions = [
+      {
+        id: "mode",
+        category: "mode",
+        currentValue: "default",
+        options: [{ value: "default", name: "Default" }],
+      },
+    ];
+    class CreateSessionTransport extends ScriptedAgyTransport {
+      override send(line: string): void {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        const id = msg.id as number | undefined;
+        if (msg.method === "session/new" && id !== undefined) {
+          this.sent.push(msg);
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  sessionId: createdId,
+                  configOptions: defaultConfigOptions,
+                },
+              });
+            }
+          });
+          return;
+        }
+        if (msg.method === "session/set_config_option" && id !== undefined) {
+          this.sent.push(msg);
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id,
+                result: { configOptions: defaultConfigOptions },
+              });
+            }
+          });
+          return;
+        }
+        super.send(line);
+      }
+    }
+
+    const transport = new CreateSessionTransport();
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      idleTimeoutMs: 60,
+      pollIntervalMs: 60_000,
+      createTransport: () => transport,
+    });
+    try {
+      const created = await driver.createSession({
+        cwd: workspaceDir,
+        text: "Start a Podium New Chat",
+      });
+      const nativeId = created.session.nativeId;
+      assert.strictEqual(nativeId, createdId);
+      assert.strictEqual(created.session.source, "cli");
+
+      // Materialize transcript + history.jsonl so hydration deletes `createdSessions`,
+      // and write a `non_top_level = 1` summary row to simulate an ACP-created DB row.
+      await seedAgyManagedSession(tmpDir, nativeId);
+      await fs.writeFile(
+        path.join(tmpDir, "history.jsonl"),
+        `${JSON.stringify({
+          conversationId: nativeId,
+          workspace: workspaceDir,
+          display: "Start a Podium New Chat",
+          timestamp: Date.now(),
+        })}\n`,
+        "utf8",
+      );
+      const db = new sqlite.DatabaseSync(
+        path.join(tmpDir, "conversation_summaries.db"),
+      );
+      try {
+        db.exec(`
+          CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            non_top_level NUMERIC NOT NULL DEFAULT 0,
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            parent_conversation_id TEXT NOT NULL DEFAULT ''
+          );
+        `);
+        db.prepare(
+          "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, 1, 0, '')",
+        ).run(nativeId);
+      } finally {
+        db.close();
+      }
+
+      // First hydrated snapshot clears temporary `createdSessions`.
+      const firstHydrated = await driver.getSession(nativeId);
+      assert.strictEqual(firstHydrated?.source, "cli");
+      assert.strictEqual(
+        (
+          driver as unknown as { createdSessions: Map<string, unknown> }
+        ).createdSessions.has(nativeId),
+        false,
+      );
+
+      // Consecutive snapshots (while managed and after idle release) must keep `cli`.
+      const secondHydrated = await driver.getSession(nativeId);
+      assert.strictEqual(secondHydrated?.source, "cli");
+
+      transport.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 140));
+      const afterIdleRelease = await driver.getSession(nativeId);
+      assert.strictEqual(afterIdleRelease?.controlMode, "discovered");
+      assert.strictEqual(afterIdleRelease?.source, "cli");
+    } finally {
+      driver.dispose();
+    }
+  });
 });
