@@ -344,6 +344,175 @@ suite("CopilotDriver Discovery, Normalizer & Live Tail Test Suite", () => {
     }
   });
 
+  test("normalizes structured ask_user forms and attaches human_response.recorded field values to tool_result", () => {
+    const state: Parameters<typeof normalizeCopilotEventLine>[1] = {
+      seq: 0,
+      turnRunning: false,
+      pendingPermissionIds: new Set<string>(),
+      sawError: false,
+    };
+    const formArgs = {
+      message: "Confirm release settings",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          color: {
+            type: "string",
+            title: "Color",
+            oneOf: [
+              { const: "blue", title: "Sky Blue" },
+              { const: "green", title: "Forest Green" },
+            ],
+          },
+          checks: {
+            type: "array",
+            title: "Checks",
+            items: { type: "string", enum: ["lint", "test"] },
+          },
+          confirm: {
+            type: "boolean",
+            title: "Proceed?",
+          },
+        },
+      },
+    };
+    const lines = [
+      { type: "assistant.turn_start", data: { turnId: "0" } },
+      {
+        type: "tool.execution_start",
+        data: {
+          toolCallId: "call_form_1",
+          toolName: "ask_user",
+          arguments: formArgs,
+          turnId: "0",
+        },
+      },
+      {
+        type: "human_response.recorded",
+        data: {
+          toolCallId: "call_form_1",
+          response: {
+            responseKind: "ask_user",
+            ...formArgs,
+            content: {
+              color: "blue",
+              checks: ["lint", "test"],
+              confirm: true,
+            },
+          },
+        },
+      },
+      {
+        type: "tool.execution_complete",
+        data: {
+          toolCallId: "call_form_1",
+          turnId: "0",
+          success: true,
+          result: {
+            content:
+              "User responded: color=blue, checks=lint, test, confirm=true",
+          },
+        },
+      },
+      // Cancelled form with populated default content must NOT attach questionAnswers.
+      {
+        type: "tool.execution_start",
+        data: {
+          toolCallId: "call_form_2",
+          toolName: "ask_user",
+          arguments: formArgs,
+          turnId: "0",
+        },
+      },
+      {
+        type: "human_response.recorded",
+        data: {
+          toolCallId: "call_form_2",
+          response: {
+            responseKind: "ask_user",
+            ...formArgs,
+            action: "cancel",
+            content: {
+              color: "blue",
+              checks: ["lint"],
+              confirm: false,
+            },
+          },
+        },
+      },
+      {
+        type: "tool.execution_complete",
+        data: {
+          toolCallId: "call_form_2",
+          turnId: "0",
+          success: true,
+          result: { content: "User cancelled the request." },
+        },
+      },
+      // Partial response omitting an optional field (Copilot CLI omits `required` in human_response.recorded).
+      {
+        type: "tool.execution_start",
+        data: {
+          toolCallId: "call_form_3",
+          toolName: "ask_user",
+          arguments: {
+            ...formArgs,
+            requestedSchema: {
+              ...formArgs.requestedSchema,
+              required: ["color"],
+            },
+          },
+          turnId: "0",
+        },
+      },
+      {
+        type: "human_response.recorded",
+        data: {
+          toolCallId: "call_form_3",
+          response: {
+            responseKind: "ask_user",
+            ...formArgs,
+            action: "accept",
+            content: {
+              color: "green",
+            },
+          },
+        },
+      },
+      {
+        type: "tool.execution_complete",
+        data: {
+          toolCallId: "call_form_3",
+          turnId: "0",
+          success: true,
+          result: { content: "User responded: color=green" },
+        },
+      },
+    ];
+    const events: ReturnType<typeof normalizeCopilotEventLine> = [];
+    for (const r of lines) {
+      events.push(...normalizeCopilotEventLine(JSON.stringify(r), state));
+    }
+    const results = events.filter((e) => e.type === "tool_result");
+    assert.strictEqual(results.length, 3);
+    assert.deepStrictEqual(
+      { ...results[0].questionAnswers },
+      {
+        color: "Sky Blue",
+        checks: "lint, test",
+        confirm: "Yes",
+      },
+    );
+    assert.strictEqual(results[1].questionAnswers, undefined);
+    assert.deepStrictEqual(
+      { ...results[2].questionAnswers },
+      {
+        color: "Forest Green",
+      },
+    );
+    assert.strictEqual(state.questionId, undefined);
+  });
+
   test("discovers real Copilot sessions, skips empty vscode-agent-host stubs and zero-message files, uses max(yaml, mtime), and detects inuse.<pid>.lock", async () => {
     const validId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
     const emptyStubId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";

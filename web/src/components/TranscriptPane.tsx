@@ -272,7 +272,11 @@ export function TranscriptPane({
   // Subscribe only to submissions so typing doesn't render the transcript.
   const outgoing = useSyncExternalStore(drafts.subscribe, () => {
     const entry = session && drafts.read(session.id);
-    return entry?.preview || entry?.lookup || entry?.queued || entry?.edited
+    return entry?.pending ||
+      entry?.preview ||
+      entry?.lookup ||
+      entry?.queued ||
+      entry?.edited
       ? entry
       : undefined;
   });
@@ -486,6 +490,19 @@ export function TranscriptPane({
     replayComplete &&
     connectionState === "connected" &&
     globalConnectionState === "connected";
+  const lastBlock = blocks.at(-1);
+  const turnCompletion =
+    turnIndex.current?.notice?.completion ?? turnIndex.current?.completion;
+  // Agy goes idle after ask_question without recording a turn_status. Its ACP
+  // client applies the same text to every question in a multi-question call.
+  const agyPrompt =
+    lastBlock?.kind === "assistant_final" &&
+    lastBlock.prompt?.agent === "antigravity" &&
+    lastBlock.prompt.questions.length === 1 &&
+    !lastBlock.prompt.replies &&
+    (!turnCompletion || turnCompletion.outcome === "completed")
+      ? lastBlock
+      : undefined;
   // A consumed Desktop offer can return an idle observation without a send token.
   const observedQuestionId =
     session?.status === "waiting_question" ||
@@ -697,6 +714,9 @@ export function TranscriptPane({
     drafts.pruneRequests(session.id, (id, signature) => {
       const request = pendingInteractions.find((item) => item.requestId === id);
       if (request) return requestSignature(request) === signature;
+      if (id === agyPrompt?.id) {
+        return JSON.stringify(agyPrompt.prompt?.questions) === signature;
+      }
       if (id === activeCodexPromptId && combinedTrailingPrompt) {
         return JSON.stringify(combinedTrailingPrompt.questions) === signature;
       }
@@ -737,6 +757,7 @@ export function TranscriptPane({
   }, [
     drafts,
     session,
+    agyPrompt,
     observedQuestionId,
     hasUnansweredCompletedCodexPrompt,
     trailingCodexPrompts,
@@ -778,7 +799,6 @@ export function TranscriptPane({
     () => events.some((e) => e.type === "user_message"),
     [events],
   );
-  const lastBlock = blocks.at(-1);
   // Track the latest turn_status:running event (turnId + seq) so an earlier
   // turn's trailing inline turn_error (tagged or untagged) cannot mask a newer
   // turn's fallback error banner.
@@ -1110,14 +1130,43 @@ export function TranscriptPane({
       ? activity.liveTool
       : undefined;
   let questionAction: QuestionAction | undefined;
-  if (
-    latestPrompt?.kind === "assistant_final" &&
-    combinedTrailingPrompt &&
-    trailingPromptRequestId &&
+  const questionReady =
     requestsReady &&
     deliveryReady &&
     !pendingInteractions.length &&
-    !awaitingEcho
+    !awaitingEcho;
+  if (agyPrompt && questionReady) {
+    const agyDraft: QuestionAction = {
+      drafts,
+      sessionId: session.id,
+      requestId: agyPrompt.id,
+    };
+    if (
+      session.controlMode === "managed" &&
+      session.status === "idle" &&
+      session.capabilities.sendMessage &&
+      session.lockState !== "busy" &&
+      !outgoing?.pending
+    ) {
+      questionAction = {
+        ...agyDraft,
+        send: ([answer]) => onSendMessage(answer, "start"),
+      };
+    } else {
+      const prior = drafts.readRequest(
+        session.id,
+        agyPrompt.id,
+        JSON.stringify(agyPrompt.prompt!.questions),
+      );
+      if (prior?.phase || prior?.uncertain || prior?.error) {
+        questionAction = agyDraft;
+      }
+    }
+  } else if (
+    latestPrompt?.kind === "assistant_final" &&
+    combinedTrailingPrompt &&
+    trailingPromptRequestId &&
+    questionReady
   ) {
     const callId = latestPrompt.id;
     const draft: QuestionAction = {
@@ -1816,7 +1865,7 @@ export function TranscriptPane({
                 ) {
                   return null;
                 }
-                const isLatestPrompt = block === latestPrompt;
+                const isLatestPrompt = block === (agyPrompt ?? latestPrompt);
                 return (
                   <Fragment
                     key={

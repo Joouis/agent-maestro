@@ -365,6 +365,95 @@ suite("AcpClient & PathSafety Test Suite", () => {
     assert.strictEqual(client.isClosed, true);
   });
 
+  test("advertises elicitation.form capability when onElicitation is set, forwards form requests, cancels non-form/rejected requests, and sends accept/cancel responses", async () => {
+    const received: Array<{
+      rpcId: string | number;
+      params: Record<string, unknown>;
+    }> = [];
+    const transport = new MockAcpTransport({
+      onSend(msg, t) {
+        if (msg.method === "initialize" && msg.id !== undefined) {
+          queueMicrotask(() => {
+            t.emit({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: 1 },
+            });
+          });
+        }
+      },
+    });
+    const client = new AcpClient({
+      label: "elicit-test",
+      transport,
+      onElicitation: (rpcId, params) => {
+        received.push({ rpcId, params });
+        return params.accept !== false;
+      },
+    });
+
+    await client.initialize();
+    assert.deepStrictEqual(
+      (transport.sent[0].params as Record<string, unknown>).clientCapabilities,
+      {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        elicitation: { form: {} },
+      },
+    );
+
+    // Non-form elicitation is cancelled without invoking callback.
+    transport.emit({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "elicitation/create",
+      params: { mode: "url", url: "https://example.test" },
+    });
+    assert.strictEqual(received.length, 0);
+    assert.deepStrictEqual(
+      transport.sent.find((m) => m.id === 10),
+      { jsonrpc: "2.0", id: 10, result: { action: "cancel" } },
+    );
+
+    // Rejected form elicitation is cancelled automatically.
+    transport.emit({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "elicitation/create",
+      params: { mode: "form", accept: false },
+    });
+    assert.strictEqual(received.length, 1);
+    assert.deepStrictEqual(
+      transport.sent.find((m) => m.id === 11),
+      { jsonrpc: "2.0", id: 11, result: { action: "cancel" } },
+    );
+
+    // Accepted form elicitation awaits explicit respondElicitation.
+    transport.emit({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "elicitation/create",
+      params: { mode: "form", message: "Choose" },
+    });
+    assert.strictEqual(received.length, 2);
+    assert.strictEqual(
+      transport.sent.find((m) => m.id === 12),
+      undefined,
+    );
+
+    client.respondElicitation(12, { color: "Blue" });
+    assert.deepStrictEqual(
+      transport.sent.find((m) => m.id === 12),
+      {
+        jsonrpc: "2.0",
+        id: 12,
+        result: { action: "accept", content: { color: "Blue" } },
+      },
+    );
+
+    client.close();
+  });
+
   test("rejects RPC errors with code, times out hung control RPCs, and rejects in-flight requests on crash", async () => {
     const transport = new MockAcpTransport({
       onSend(msg, t) {

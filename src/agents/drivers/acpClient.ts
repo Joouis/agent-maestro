@@ -85,6 +85,11 @@ export interface AcpClientOptions {
   /** Optional vendor-specific `clientCapabilities._meta` passed in `initialize`. */
   clientCapabilitiesMeta?: Record<string, unknown>;
   onPermissionRequest?: (request: AcpPermissionRequest) => void;
+  /** Return false to cancel a form that the current session cannot handle. */
+  onElicitation?: (
+    rpcId: string | number,
+    params: Record<string, unknown>,
+  ) => boolean;
   onSessionUpdate?: (
     sessionId: string,
     update: Record<string, unknown>,
@@ -407,6 +412,7 @@ export class AcpClient {
   private readonly controlTimeoutMs: number;
   private readonly clientCapabilitiesMeta?: Record<string, unknown>;
   private readonly onPermissionRequestCb?: (req: AcpPermissionRequest) => void;
+  private readonly onElicitation?: AcpClientOptions["onElicitation"];
   private readonly onSessionUpdateCb?: (
     sessionId: string,
     update: Record<string, unknown>,
@@ -428,6 +434,7 @@ export class AcpClient {
       options.controlTimeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
     this.clientCapabilitiesMeta = options.clientCapabilitiesMeta;
     this.onPermissionRequestCb = options.onPermissionRequest;
+    this.onElicitation = options.onElicitation;
     this.onSessionUpdateCb = options.onSessionUpdate;
     this.onVendorNotificationCb = options.onVendorNotification;
     this.onCloseCb = options.onClose;
@@ -463,6 +470,7 @@ export class AcpClient {
     const clientCapabilities: Record<string, unknown> = {
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      ...(this.onElicitation ? { elicitation: { form: {} } } : {}),
       ...(meta ? { _meta: meta } : {}),
     };
     const raw = await this.sendRequest(
@@ -713,6 +721,23 @@ export class AcpClient {
     rpcId: string | number,
     outcome: AcpPermissionOutcome,
   ): void {
+    this.respond(rpcId, { outcome });
+  }
+
+  respondElicitation(
+    rpcId: string | number,
+    content?: Record<string, unknown>,
+  ): void {
+    this.respond(
+      rpcId,
+      content ? { action: "accept", content } : { action: "cancel" },
+    );
+  }
+
+  private respond(
+    rpcId: string | number,
+    result: Record<string, unknown>,
+  ): void {
     if (this.closed) {
       return;
     }
@@ -720,7 +745,7 @@ export class AcpClient {
       JSON.stringify({
         jsonrpc: "2.0",
         id: rpcId,
-        result: { outcome },
+        result,
       }),
     );
   }
@@ -894,6 +919,20 @@ export class AcpClient {
     method: string,
     params: Record<string, unknown>,
   ): void {
+    if (method === "elicitation/create" && this.onElicitation) {
+      if (params.mode !== "form") {
+        logger.debug(
+          `[acp:${this.label}] cancelling unsupported elicitation mode: ${String(params.mode ?? "missing")}`,
+        );
+        this.respondElicitation(rpcId);
+      } else if (!this.onElicitation(rpcId, params)) {
+        logger.debug(
+          `[acp:${this.label}] cancelling rejected form elicitation`,
+        );
+        this.respondElicitation(rpcId);
+      }
+      return;
+    }
     if (method === "session/request_permission") {
       const rawOptions = Array.isArray(params.options) ? params.options : [];
       const options: AcpPermissionOption[] = [];

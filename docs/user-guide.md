@@ -225,7 +225,13 @@ A renewed offer for the same verified client and idle turn keeps your draft read
 
 **Approvals on a phone.** Read each request in the conversation. Open **Session actions** in the header for turns, pending requests and supported fork actions. Commands wrap to fit and scroll after eight lines. The actions stay at the bottom. When the command or file details scroll out of view, tap **Review request** to see them again before deciding. **Allow for session** (or **Allow and remember** when the agent supplies the scope) is primary when available, alongside **Allow once** and **Decline**; use the composer **Stop** button to stop the turn. Check the scope before allowing future requests. The arrows switch between simultaneous requests.
 
-**Questions.** Circles indicate a single choice. Checkboxes allow multiple answers. Type a custom answer when available. Once you have answered every question, choose **Submit**. On a phone, open **Session actions** in the header to access the conversation tools. Podium restores unfinished non-secret answers after confirming the same host and pending request. Switching conversations in this tab keeps a submission in progress. If an answer or approval is still unconfirmed after 90 seconds, **Enable retry** makes the controls available again. Submitting another response may duplicate the first one. Password fields start empty when you return.
+**Questions.** Circles indicate a single choice. Checkboxes allow multiple answers. Type a custom answer when available. If the card says selecting an option sends your answer, tap once to send it. Otherwise, choose **Submit** after answering every required question (fields marked optional can be skipped as long as at least one answer is provided).
+
+For Claude Code and GitHub Copilot sessions managed by Podium, answer live questions above the composer. Copilot requires a CLI version that supports ACP forms. Answer questions from an external Copilot session in the original client.
+
+For an Antigravity session managed by Podium (showing **Work with Agy**), when the conversation ends with a single unanswered question, tap an option in **Agy asked** or enter your own answer. For a question with checkboxes, select the options you want and choose **Submit**. Your draft in the composer stays intact. Cards with several questions or from a closed/external session remain read-only; if another client still controls the session, answer there.
+
+On a phone, open **Session actions** in the header to access the conversation tools. Podium restores unfinished non-secret answers after confirming the same host and pending request. Switching conversations in this tab keeps a submission in progress. If an answer or approval is still unconfirmed after 90 seconds, **Enable retry** makes the controls available again. Submitting another response may duplicate the first one. Password fields start empty when you return.
 
 ### Review a conversation
 

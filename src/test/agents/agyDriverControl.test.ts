@@ -140,11 +140,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  async function managedSession() {
+  async function managedSession(idleTimeoutMs?: number) {
     const id = "33333333-3333-4333-8333-333333333333";
     await seedAgyManagedSession(tmpDir, id);
     const transport = new ScriptedAgyTransport();
     const driver = new AgyDriver({
+      idleTimeoutMs,
       getAgyHome: () => tmpDir,
       checkCliAvailable: async () => true,
       isPresenceLocked: async () => false,
@@ -163,6 +164,37 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     );
     return { id, file, driver, transport };
   }
+
+  test("defers idle release while an unanswered Agy question is being viewed", async () => {
+    const { id, file, driver, transport } = await managedSession(30);
+    try {
+      driver.watchSession(id);
+      await driver.sendMessage(id, { text: "Pick a color" });
+      const questions = [{ question: "Color?", options: ["Blue", "Green"] }];
+      await fs.appendFile(
+        file,
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "ask_question", args: { questions } }],
+        }) + "\n",
+      );
+      const finished = new Promise<void>((resolve) =>
+        driver.setOnTurnFinished(() => resolve()),
+      );
+      transport.resolvePrompt();
+      await finished;
+      assert.equal(driver.hasPendingQuestion(id), true);
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      assert.equal(transport.closed, false);
+      driver.unwatchSession(id);
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      assert.equal(transport.closed, true);
+      assert.equal(driver.hasPendingQuestion(id), false);
+    } finally {
+      driver.dispose();
+    }
+  });
 
   test("rebuilds a managed Agy transcript under a new generation after disconnect", async () => {
     const { id, file, driver } = await managedSession();

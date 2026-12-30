@@ -12,6 +12,7 @@ import * as api from "../api";
 import { ApiError } from "../api";
 import type {
   ConnectionState,
+  PendingInteraction,
   SessionConfigOptions,
   UnifiedEvent,
   UnifiedSession,
@@ -2009,6 +2010,183 @@ describe("Recorded Codex questions", () => {
 
 describe("Recorded native interactions", () => {
   const ts = "2026-12-17T01:12:00Z";
+  const agy = makeSession({
+    agentId: "antigravity",
+    id: "antigravity:ask",
+    controlMode: "managed",
+  });
+  const choices = [
+    "Allow changing model, effort & permission mid-turn",
+    "Allow mid-turn changes for model & effort only",
+    "Keep by design (do not change)",
+  ];
+  const ask: UnifiedEvent = {
+    seq: 2,
+    ts,
+    type: "tool_call",
+    callId: "agy-step-1-0",
+    name: "ask_question",
+    kind: "other",
+    status: "running",
+    input: {
+      questions: [{ question: "How should we proceed?", options: choices }],
+    },
+  };
+
+  it("sends an idle Agy choice once as a normal message and preserves the composer draft", async () => {
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const replyDrafts = new ReplyDrafts();
+    replyDrafts.edit(agy.id, "Separate draft");
+    renderPane([ask], {
+      session: agy,
+      deliveryReady: true,
+      onSendMessage,
+      replyDrafts,
+    });
+    const option = screen.getByRole("button", { name: choices[1] });
+    await act(async () => {
+      fireEvent.click(option);
+      fireEvent.click(option);
+    });
+    expect(onSendMessage).toHaveBeenCalledExactlyOnceWith(choices[1], "start");
+    expect(replyDrafts.read(agy.id).text).toBe("Separate draft");
+    expect(screen.getByText("Answer sent.")).toBeTruthy();
+  });
+
+  it("keeps an Agy question read-only on discovered/busy/replaying sessions and after a typed reply", () => {
+    const managedReady = {
+      session: agy,
+      deliveryReady: true,
+    };
+    const { rerender } = renderPane([ask], {
+      ...managedReady,
+      session: {
+        ...agy,
+        controlMode: "discovered",
+      },
+    });
+    const choice = () => screen.queryByRole("button", { name: choices[0] });
+    // Discovered (non-managed) sessions must stay read-only so stale cards cannot start a new turn.
+    expect(choice()).toBeNull();
+    rerender(
+      pane([ask], {
+        ...managedReady,
+        session: {
+          ...agy,
+          status: "waiting_question",
+          observedRequestId: ask.callId,
+          lockState: "busy",
+        },
+      }),
+    );
+    expect(choice()).toBeNull();
+    rerender(pane([ask], { ...managedReady, replayComplete: false }));
+    expect(choice()).toBeNull();
+    rerender(pane([ask], managedReady));
+    expect(choice()).toBeTruthy();
+    rerender(
+      pane(
+        [ask, { seq: 3, ts, type: "user_message", id: "u", text: "Keep it" }],
+        managedReady,
+      ),
+    );
+    expect(choice()).toBeNull();
+  });
+
+  it("keeps Agy in-flight status, errors, and uncertain-delivery warnings visible when session state changes", async () => {
+    let rejectSend!: (err: Error) => void;
+    const onSendMessage = vi.fn().mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSend = reject;
+        }),
+    );
+    const replyDrafts = new ReplyDrafts();
+    const { rerender } = renderPane([ask], {
+      session: agy,
+      deliveryReady: true,
+      onSendMessage,
+      replyDrafts,
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: choices[0] }));
+    });
+    // Transition session to running while send is still in flight: status stays visible.
+    rerender(
+      pane([ask], {
+        session: { ...agy, status: "running" },
+        deliveryReady: true,
+        onSendMessage,
+        replyDrafts,
+      }),
+    );
+    expect(screen.getByText("Sending answer…")).toBeTruthy();
+    // Definite API rejection while session is busy: error alert remains visible instead of vanishing.
+    await act(async () => {
+      rejectSend(new ApiError(409, "Session is busy", "session_busy"));
+    });
+    rerender(
+      pane([ask], {
+        session: { ...agy, status: "idle", lockState: "busy" },
+        deliveryReady: true,
+        onSendMessage,
+        replyDrafts,
+      }),
+    );
+    expect(screen.getByText("Session is busy")).toBeTruthy();
+
+    // Return to idle & managed, submit again, and reject with an uncertain network error while running.
+    rerender(
+      pane([ask], {
+        session: agy,
+        deliveryReady: true,
+        onSendMessage,
+        replyDrafts,
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: choices[1] }));
+    });
+    await act(async () => {
+      rejectSend(new Error("Connection reset"));
+    });
+    rerender(
+      pane([ask], {
+        session: { ...agy, status: "running" },
+        deliveryReady: true,
+        onSendMessage,
+        replyDrafts,
+      }),
+    );
+    expect(screen.getByText(/Delivery unconfirmed/)).toBeTruthy();
+  });
+
+  it("sends multiple Agy selections on one line and never repeats a reply across questions", async () => {
+    const question = {
+      question: "Which checks?",
+      options: ["Lint", "Test"],
+      is_multi_select: true,
+    };
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const options = { session: agy, deliveryReady: true, onSendMessage };
+    const { rerender } = renderPane(
+      [{ ...ask, input: { questions: [question, { question: "Where?" }] } }],
+      options,
+    );
+    expect(screen.queryByRole("button", { name: "Lint" })).toBeNull();
+    rerender(pane([{ ...ask, input: { questions: [question] } }], options));
+    for (const name of question.options)
+      fireEvent.click(screen.getByRole("button", { name }));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    });
+    expect(onSendMessage).toHaveBeenCalledExactlyOnceWith(
+      "Lint, Test",
+      "start",
+    );
+  });
+
   const cases = [
     [
       "claude",
@@ -2036,6 +2214,26 @@ describe("Recorded native interactions", () => {
       { question: "Pick?", choices: ["Blue", "Orange"] },
       "User selected: Blue",
       undefined,
+    ],
+    [
+      "copilot",
+      "Copilot",
+      "ask_user",
+      {
+        message: "Choose a color",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            color: {
+              type: "string",
+              title: "Pick?",
+              enum: ["Blue", "Orange"],
+            },
+          },
+        },
+      },
+      "User responded: Blue",
+      { color: "Blue" },
     ],
     [
       "copilot",
@@ -2096,7 +2294,10 @@ describe("Recorded native interactions", () => {
         result,
         { seq: 4, type: "turn_status", status: "idle", ts },
       ];
-      const { container, rerender } = renderPane(events, { session });
+      const { container, rerender } = renderPane(events, {
+        session,
+        deliveryReady: true,
+      });
       expect(
         container.querySelector('[data-reading-key="tool:q"]'),
       ).toBeTruthy();
@@ -2105,6 +2306,9 @@ describe("Recorded native interactions", () => {
       ).toBeTruthy();
       const card = screen.getByRole("group", { name: label + " questions" });
       expect(card.textContent).toContain("Pick?");
+      if (agentId === "copilot" && "requestedSchema" in input) {
+        expect(card.textContent).toContain("Choose a color");
+      }
       expect(card.querySelector("button,input")).toBeNull();
       expect(container.querySelector("dl dd")?.textContent).toBe("Blue");
       expect(screen.queryByText(/Worked/)).toBeNull();
@@ -2163,6 +2367,90 @@ describe("Recorded native interactions", () => {
       screen.getByRole("group", { name: "Copilot questions" }),
     ).toBeTruthy();
   });
+  it("renders Copilot form message header and preserves partial answers with or without explicit required", () => {
+    const session = makeSession({ agentId: "copilot", id: "copilot:opt" });
+    const baseSchema = {
+      type: "object",
+      properties: {
+        color: { type: "string", title: "Color", enum: ["Blue", "Green"] },
+        note: { type: "string", title: "Notes" },
+      },
+    };
+    const result: UnifiedEvent = {
+      seq: 2,
+      ts,
+      type: "tool_result",
+      callId: "q-opt",
+      output: "User responded: color=Blue",
+      questionAnswers: { color: "Blue" },
+    };
+    const withRequired: UnifiedEvent = {
+      seq: 1,
+      ts,
+      type: "tool_call",
+      callId: "q-opt",
+      name: "ask_user",
+      kind: "other",
+      status: "running",
+      input: {
+        message: "Release confirmation",
+        requestedSchema: { ...baseSchema, required: ["color"] },
+      },
+    };
+    const { container, rerender } = renderPane([withRequired, result], {
+      session,
+    });
+    const card = screen.getByRole("group", { name: "Copilot questions" });
+    expect(card.textContent).toContain("Release confirmation");
+    expect(card.textContent).toContain("Color");
+    expect(card.textContent).toContain("Optional");
+    expect(container.querySelector("dl dt")?.textContent).toBe("Color");
+    expect(container.querySelector("dl dd")?.textContent).toBe("Blue");
+
+    // Partial answer is rejected when an explicitly required field is missing.
+    rerender(
+      pane(
+        [
+          {
+            ...withRequired,
+            input: {
+              message: "Release confirmation",
+              requestedSchema: { ...baseSchema, required: ["color", "note"] },
+            },
+          },
+          result,
+        ],
+        { session },
+      ),
+    );
+    expect(
+      screen.queryByRole("group", { name: "Copilot questions" }),
+    ).toBeNull();
+
+    // Partial answer is preserved when the recorded schema omitted `required` altogether,
+    // and multi-field forms keep the shared header even if field 0 title matches `message`.
+    rerender(
+      pane(
+        [
+          {
+            ...withRequired,
+            input: {
+              message: "Color",
+              requestedSchema: baseSchema,
+            },
+          },
+          result,
+        ],
+        { session },
+      ),
+    );
+    const noReqCard = screen.getByRole("group", { name: "Copilot questions" });
+    expect(noReqCard.querySelectorAll(".podium-question-markdown").length).toBe(
+      3,
+    );
+    expect(container.querySelector("dl dt")?.textContent).toBe("Color");
+    expect(container.querySelector("dl dd")?.textContent).toBe("Blue");
+  });
   it("hides only the recorded copy of the question that the tray can answer", () => {
     const session = makeSession({
       agentId: "claude",
@@ -2206,6 +2494,104 @@ describe("Recorded native interactions", () => {
     expect(
       container.querySelector('[data-pending-request="active"]'),
     ).toBeTruthy();
+  });
+
+  it("hides the recorded Copilot form while the live ACP elicitation card is active and submits a choice once", async () => {
+    const onRespond = vi.fn().mockResolvedValue(undefined);
+    const formInput = {
+      message: "Which color?",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          color: {
+            type: "string",
+            title: "Color",
+            enum: ["Blue", "Green"],
+          },
+        },
+      },
+    };
+    const pending: PendingInteraction = {
+      requestId: "sess:acp:1:0",
+      sessionId: "copilot:form",
+      ts,
+      kind: "user_input",
+      title: "Which color?",
+      actions: ["cancel"],
+      questions: [
+        {
+          id: "color",
+          header: "Which color?",
+          question: "Color",
+          options: [
+            { id: "Blue", label: "Blue" },
+            { id: "Green", label: "Green" },
+          ],
+          allowCustomAnswer: true,
+        },
+      ],
+    };
+    const session = makeSession({
+      agentId: "copilot",
+      id: "copilot:form",
+      controlMode: "managed",
+      status: "waiting_question",
+      pendingInteractions: [pending],
+    });
+    const call: UnifiedEvent = {
+      seq: 2,
+      ts,
+      type: "tool_call",
+      callId: "call_form",
+      name: "ask_user",
+      kind: "other",
+      status: "running",
+      input: formInput,
+    };
+    const { rerender } = renderPane([call], {
+      session,
+      deliveryReady: true,
+      onRespondInteraction: onRespond,
+    });
+    expect(
+      screen.queryByRole("group", { name: "Copilot questions" }),
+    ).toBeNull();
+    const blue = screen.getByRole("button", { name: "Blue" });
+    await act(async () => {
+      fireEvent.click(blue);
+      fireEvent.click(blue);
+    });
+    expect(onRespond).toHaveBeenCalledExactlyOnceWith("sess:acp:1:0", {
+      kind: "user_input",
+      answers: { color: ["Blue"] },
+    });
+    expect(screen.getByText("Answer sent.")).toBeTruthy();
+    rerender(
+      pane(
+        [
+          call,
+          {
+            seq: 3,
+            ts,
+            type: "tool_result",
+            callId: "call_form",
+            output: "User responded: Blue",
+            questionAnswers: { color: "Blue" },
+          },
+        ],
+        {
+          session: {
+            ...session,
+            status: "idle",
+            pendingInteractions: undefined,
+          },
+          deliveryReady: true,
+          onRespondInteraction: onRespond,
+        },
+      ),
+    );
+    const card = screen.getByRole("group", { name: "Copilot questions" });
+    expect(card.querySelector("button,input")).toBeNull();
   });
 
   it("shows only explicit permission outcomes and retains the original tool step", () => {

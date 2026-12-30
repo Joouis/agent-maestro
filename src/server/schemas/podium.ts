@@ -232,6 +232,7 @@ export const InteractionQuestionSchema = z.object({
   multiSelect: z.boolean().optional(),
   allowCustomAnswer: z.boolean().optional(),
   isSecret: z.boolean().optional(),
+  optional: z.boolean().optional(),
 });
 
 export const PendingInteractionSchema = z

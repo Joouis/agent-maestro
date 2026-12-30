@@ -62,6 +62,7 @@ export interface SessionQueueManagerDeps {
   getSession(sessionId: string): Promise<UnifiedSession | undefined>;
   getPendingInteractions(sessionId: string): PendingInteraction[];
   hasActiveManagedTurn(sessionId: string): boolean;
+  hasPendingQuestion?(sessionId: string): boolean;
   sendMessage(
     sessionId: string,
     input: SendMessageInput,
@@ -733,6 +734,7 @@ export class SessionQueueManager {
       session.lockState ?? "",
       session.capabilities.queueMessage ? "1" : "0",
       session.capabilities.sendMessage ? "1" : "0",
+      this.deps.hasPendingQuestion?.(session.id) ? "1" : "0",
     ].join("|");
   }
 
@@ -870,7 +872,9 @@ export class SessionQueueManager {
     const lastError = paused ? effectiveEntry?.lastError : undefined;
 
     const head = items[0];
-    const hasPending = this.deps.getPendingInteractions(sessionId).length > 0;
+    const hasPending =
+      this.deps.getPendingInteractions(sessionId).length > 0 ||
+      Boolean(this.deps.hasPendingQuestion?.(sessionId));
     const hasActiveTurn =
       this.deps.hasActiveManagedTurn(sessionId) ||
       session?.status === "running" ||
@@ -1658,7 +1662,8 @@ export class SessionQueueManager {
         }
 
         const hasPending =
-          this.deps.getPendingInteractions(sessionId).length > 0;
+          this.deps.getPendingInteractions(sessionId).length > 0 ||
+          Boolean(this.deps.hasPendingQuestion?.(sessionId));
         const hasActiveTurn =
           this.deps.hasActiveManagedTurn(sessionId) ||
           freshSession.status === "running" ||
@@ -2064,7 +2069,8 @@ export class SessionQueueManager {
         this.deps.emitQueueState(sessionId, snap);
 
         const hasPending =
-          this.deps.getPendingInteractions(sessionId).length > 0;
+          this.deps.getPendingInteractions(sessionId).length > 0 ||
+          Boolean(this.deps.hasPendingQuestion?.(sessionId));
         const hasActiveTurn =
           this.deps.hasActiveManagedTurn(sessionId) ||
           freshSession.status === "running" ||
@@ -2099,7 +2105,10 @@ export class SessionQueueManager {
         ) {
           if (this.deps.getPendingInteractions(sessionId).length > 0) {
             this.pendingDrainAfterInteraction.add(sessionId);
-          } else if (this.hasQueuedItems(sessionId)) {
+          } else if (
+            !this.deps.hasPendingQuestion?.(sessionId) &&
+            this.hasQueuedItems(sessionId)
+          ) {
             await this.tryDrain(sessionId);
           }
         }
@@ -2265,6 +2274,9 @@ export class SessionQueueManager {
       }
       if (this.deps.getPendingInteractions(sessionId).length > 0) {
         this.pendingDrainAfterInteraction.add(sessionId);
+        return;
+      }
+      if (this.deps.hasPendingQuestion?.(sessionId)) {
         return;
       }
       this.trackBackgroundTask(this.tryDrain(sessionId));
@@ -2562,6 +2574,9 @@ export class SessionQueueManager {
           session.status === "waiting_question"
         ) {
           this.pendingDrainAfterInteraction.add(sessionId);
+          break drainAttempt;
+        }
+        if (this.deps.hasPendingQuestion?.(sessionId)) {
           break drainAttempt;
         }
         if (
