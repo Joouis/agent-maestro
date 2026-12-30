@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   Check,
   Ellipsis,
-  GitFork,
   ListChecks,
   Loader2,
   RotateCcw,
@@ -14,6 +13,7 @@ import {
 } from "lucide-react";
 import {
   type CSSProperties,
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -23,9 +23,8 @@ import {
   useSyncExternalStore,
 } from "react";
 
-import { codexQuestionReply } from "../../../src/agents/codexQuestionReply";
+import { codexQuestionReplies } from "../../../src/agents/codexQuestionReply";
 import { formatAgentSourceBadge } from "../agentMeta";
-import { ApiError } from "../api";
 import type { ResolvedTheme } from "../theme";
 import {
   type ConnectionState,
@@ -33,8 +32,10 @@ import {
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type PodiumSettings,
+  type ResumeSessionQueueInput,
   type SendMessageMode,
   type SessionConfigOptions,
+  type SessionQueueSnapshot,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -46,16 +47,29 @@ import { Composer } from "./Composer";
 import { InteractionTray } from "./InteractionTray";
 import type { QuestionAction } from "./RecordedQuestions";
 import {
+  type ResolvedSessionOwner,
+  type SessionActionMenuModel,
+  SessionActionMenuSurface,
+  getSessionDeleteActionState,
+  getSessionForkDisabledReason,
+  getSessionHostStatus,
+  hasAnySessionMenuAction,
+} from "./SessionActionMenu";
+import { SessionQueueTray } from "./SessionQueueTray";
+import {
+  ActivityText,
   TranscriptBlockView,
   UserMessageBubble,
   buildTranscriptBlocks,
 } from "./TranscriptItem";
 import { TurnFiles } from "./TurnFiles";
-import { TurnNavigator } from "./TurnNavigator";
+import { TurnNavigator, type TurnNavigatorHandle } from "./TurnNavigator";
 import { promptIndex } from "./promptIndex";
+import type { RecordedPrompt } from "./recordedInteractions";
 import { ReplyDrafts, requestSignature } from "./replyDrafts";
 import type { PendingTarget } from "./sessionViews";
 import { type ChangeCache, type EditLink, collectChanges } from "./turnChanges";
+import { type TurnEvidence, indexTurns } from "./turnPresentation";
 import type { EarlierTurns } from "./useEarlierTurns";
 import { useNarrowLayout } from "./useNarrowLayout";
 import type { StartupPhase } from "./useSessionStartup";
@@ -63,6 +77,7 @@ import {
   type ReadingPosition,
   useTranscriptScroll,
 } from "./useTranscriptScroll";
+import { type ActivityMemory, useTurnActivity } from "./useTurnActivity";
 
 interface TranscriptPaneProps {
   pendingTarget?: PendingTarget;
@@ -71,7 +86,10 @@ interface TranscriptPaneProps {
   readingPositions?: Map<string, ReadingPosition>;
   previewCovering?: boolean;
   earlierTurns?: EarlierTurns;
+  replayEpoch?: number;
   replayComplete?: boolean;
+  history?: TurnEvidence;
+  activityMemory?: ActivityMemory;
   startup?: StartupPhase;
   session: UnifiedSession | null;
   configOptions?: SessionConfigOptions | null;
@@ -92,7 +110,16 @@ interface TranscriptPaneProps {
   onBackMobile: () => void;
   forking?: boolean;
   forkDisabled?: boolean;
-  onForkSession?: (sessionId: string) => Promise<void>;
+  forkDisabledReason?: string;
+  sessionOwner?: ResolvedSessionOwner;
+  isPinned?: boolean;
+  canPin?: boolean;
+  pinSaving?: boolean;
+  onTogglePin?: (session: UnifiedSession) => void;
+  onForkSession?: (session: UnifiedSession) => void;
+  onDeleteSession?: (session: UnifiedSession) => void;
+  forkError?: { message: string; sessionId?: string } | null;
+  onDismissForkError?: () => void;
   onSelectSession?: (sessionId: string) => void;
   replyDrafts?: ReplyDrafts;
   deliveryReady?: boolean;
@@ -117,6 +144,13 @@ interface TranscriptPaneProps {
     expectedTurnId?: string,
     clientRequestId?: string,
   ) => Promise<void>;
+  sessionQueue?: SessionQueueSnapshot | null;
+  onEnqueueMessage?: (text: string, clientRequestId?: string) => Promise<void>;
+  onUpdateQueueItem?: (itemId: string, text: string) => Promise<void>;
+  onDeleteQueueItem?: (itemId: string) => Promise<void>;
+  onReorderQueueItems?: (itemIds: string[]) => Promise<void>;
+  onResumeQueue?: (input?: ResumeSessionQueueInput) => Promise<void>;
+  onClearQueue?: () => Promise<void>;
   onInterruptTurn: () => Promise<void>;
   onRespondInteraction: (
     requestId: string,
@@ -155,9 +189,12 @@ export function TranscriptPane({
   pendingInteractions,
   loading,
   readingPositions,
+  activityMemory,
   previewCovering,
   earlierTurns,
+  replayEpoch = 0,
   replayComplete = !loading,
+  history,
   startup,
   connectionState,
   globalConnectionState,
@@ -174,7 +211,16 @@ export function TranscriptPane({
   onNextPending,
   forking = false,
   forkDisabled = false,
+  forkDisabledReason,
+  sessionOwner,
+  isPinned = false,
+  canPin = false,
+  pinSaving = false,
+  onTogglePin,
   onForkSession,
+  onDeleteSession,
+  forkError = null,
+  onDismissForkError,
   onSelectSession,
   replyDrafts,
   deliveryReady,
@@ -185,13 +231,41 @@ export function TranscriptPane({
   onUpdateSessionConfig,
   onRefreshSession,
   onSendMessage,
+  sessionQueue = null,
+  onEnqueueMessage,
+  onUpdateQueueItem,
+  onDeleteQueueItem,
+  onReorderQueueItems,
+  onResumeQueue,
+  onClearQueue,
   onInterruptTurn,
   onRespondInteraction,
   onToggleAwayMode,
   onOpenRemoteApprovalModal,
 }: TranscriptPaneProps) {
   const narrow = useNarrowLayout();
-  const [expandedTools, setExpandedTools] = useState<string>();
+  const [narrowSheet, setNarrowSheet] = useState(
+    () => window.matchMedia("(width < 48rem)").matches,
+  );
+  const [finePointer, setFinePointer] = useState(
+    () => !window.matchMedia("(pointer: coarse)").matches,
+  );
+  useLayoutEffect(() => {
+    const sheetMedia = window.matchMedia("(width < 48rem)");
+    const coarseMedia = window.matchMedia("(pointer: coarse)");
+    const syncSheet = () => setNarrowSheet(sheetMedia.matches);
+    const syncPointer = () => setFinePointer(!coarseMedia.matches);
+    sheetMedia.addEventListener("change", syncSheet);
+    coarseMedia.addEventListener("change", syncPointer);
+    return () => {
+      sheetMedia.removeEventListener("change", syncSheet);
+      coarseMedia.removeEventListener("change", syncPointer);
+    };
+  }, []);
+  const menuMode: "sheet" | "popover" = narrowSheet ? "sheet" : "popover";
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const actionsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const turnNavigatorRef = useRef<TurnNavigatorHandle | null>(null);
   const [approvalHost, setApprovalHost] = useState<HTMLDivElement | null>(null);
   const [localDrafts] = useState(() => new ReplyDrafts());
   const drafts = replyDrafts ?? localDrafts;
@@ -246,15 +320,10 @@ export function TranscriptPane({
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
-  const [forkError, setForkError] = useState<{
-    message: string;
-    sessionId?: string;
-  } | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const renameTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusOnCloseRef = useRef(false);
   const renameEpochRef = useRef(0);
-  const forkEpochRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -268,7 +337,7 @@ export function TranscriptPane({
     if (!editingTitle) {
       if (restoreFocusOnCloseRef.current) {
         restoreFocusOnCloseRef.current = false;
-        renameTriggerRef.current?.focus();
+        (renameTriggerRef.current ?? actionsTriggerRef.current)?.focus();
       }
       return;
     }
@@ -282,11 +351,10 @@ export function TranscriptPane({
   useEffect(() => {
     restoreFocusOnCloseRef.current = false;
     renameEpochRef.current += 1;
-    forkEpochRef.current += 1;
     setEditingTitle(false);
     setTitleSaving(false);
     setTitleError(null);
-    setForkError(null);
+    setActionsMenuOpen(false);
   }, [session?.id]);
 
   useEffect(() => {
@@ -374,6 +442,27 @@ export function TranscriptPane({
     () => promptIndex(events, agentId),
     [events, agentId],
   );
+  const connected =
+    connectionState === "connected" && globalConnectionState === "connected";
+  const turnIndex = useMemo(
+    () =>
+      indexTurns(events, agentId, isSessionActive, pendingInteractions, {
+        ...history,
+        activeTurnId: session?.activeTurnId,
+        connected,
+        replayComplete,
+      }),
+    [
+      events,
+      agentId,
+      isSessionActive,
+      pendingInteractions,
+      history,
+      session?.activeTurnId,
+      connected,
+      replayComplete,
+    ],
+  );
   const blocks = useMemo(() => {
     void localTimeZone;
     return buildTranscriptBlocks(
@@ -381,8 +470,16 @@ export function TranscriptPane({
       isSessionActive,
       agentId,
       pendingInteractions,
+      turnIndex,
     );
-  }, [events, isSessionActive, localTimeZone, agentId, pendingInteractions]);
+  }, [
+    events,
+    isSessionActive,
+    localTimeZone,
+    agentId,
+    pendingInteractions,
+    turnIndex,
+  ]);
 
   const requestsReady =
     !!ownerReady &&
@@ -397,12 +494,235 @@ export function TranscriptPane({
       session.source === "desktop")
       ? session.observedRequestId
       : undefined;
+  const trailingCodexPrompts = useMemo(() => {
+    if (agentId !== "codex") return [];
+    const found: Extract<
+      (typeof blocks)[number],
+      { kind: "assistant_final" }
+    >[] = [];
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.kind === "user_message") break;
+      if (
+        b.kind === "assistant_final" &&
+        b.prompt?.tool === "request_user_input_async"
+      ) {
+        found.push(b);
+      }
+    }
+    if (!found.length) return [];
+    const ordered = found.reverse();
+    // Keep only prompts belonging to the same trailing turn when turn IDs are recorded.
+    const turnById = new Map<string, string>();
+    for (const ev of events) {
+      if (ev.type === "assistant_text" && ev.turnId) {
+        turnById.set(ev.id, ev.turnId);
+      }
+    }
+    const latestTurnId = turnById.get(ordered[ordered.length - 1].id);
+    if (!latestTurnId) return ordered;
+    return ordered.filter((b) => turnById.get(b.id) === latestTurnId);
+  }, [agentId, blocks, events]);
+  const latestPrompt = trailingCodexPrompts[trailingCodexPrompts.length - 1];
+  const combinedTrailingPrompt: RecordedPrompt | undefined = useMemo(() => {
+    if (!latestPrompt?.prompt) return undefined;
+    if (trailingCodexPrompts.length === 1) return latestPrompt.prompt;
+    return {
+      agent: "codex",
+      tool: "request_user_input_async",
+      questions: trailingCodexPrompts.flatMap((b) => b.prompt!.questions),
+      text: trailingCodexPrompts.map((b) => b.prompt!.text).join("\n\n"),
+    };
+  }, [latestPrompt, trailingCodexPrompts]);
+  const trailingPromptRequestId =
+    trailingCodexPrompts.length > 0
+      ? trailingCodexPrompts.map((b) => b.id).join("+")
+      : undefined;
+  const trailingPromptTurnId = useMemo(() => {
+    if (!latestPrompt) return undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.type === "assistant_text" && ev.id === latestPrompt.id) {
+        return ev.turnId;
+      }
+    }
+    return undefined;
+  }, [events, latestPrompt]);
+
+  const trailingPromptAnsweredOrCompleted = useMemo(() => {
+    if (!latestPrompt) return { completed: false };
+    let completed = false;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.type === "assistant_text" && ev.id === latestPrompt.id) {
+        break;
+      }
+      if (ev.type === "user_message") {
+        return { completed: false };
+      }
+      if (ev.type === "turn_status") {
+        if (ev.status === "running") {
+          if (
+            !completed ||
+            (trailingPromptTurnId &&
+              ev.turnId &&
+              ev.turnId !== trailingPromptTurnId)
+          ) {
+            return { completed: false };
+          }
+          continue;
+        }
+        if (
+          ev.status === "idle" &&
+          (trailingPromptTurnId ? ev.turnId === trailingPromptTurnId : true)
+        ) {
+          if (
+            ev.aborted ||
+            ev.error ||
+            (ev.completion && ev.completion.outcome !== "completed")
+          ) {
+            return { completed: false };
+          }
+          completed = true;
+        }
+      }
+    }
+    return { completed };
+  }, [events, latestPrompt, trailingPromptTurnId]);
+
+  const hasUnansweredCompletedCodexPrompt =
+    session?.status === "idle" &&
+    !observedQuestionId &&
+    Boolean(latestPrompt) &&
+    trailingPromptAnsweredOrCompleted.completed;
+
+  const canSendCompletedCodexPrompt =
+    hasUnansweredCompletedCodexPrompt &&
+    !session.externalReplyBlockedReason &&
+    Boolean(
+      (session.capabilities.replyToExternalSession &&
+        session.externalReplyToken) ||
+      (session.capabilities.sendMessage && session.lockState !== "busy"),
+    );
+
+  const overlappingCodexDraft = useSyncExternalStore(drafts.subscribe, () => {
+    if (
+      !session ||
+      !trailingPromptRequestId ||
+      trailingCodexPrompts.length <= 1
+    ) {
+      return undefined;
+    }
+    const match = drafts.findRequest(session.id, (id, d) => {
+      if (id === trailingPromptRequestId) return false;
+      // Only treat in-flight or delivery-unconfirmed submissions as blocking
+      // overlaps; settled "sent"/"queued" receipts belong to the earlier call
+      // set and must not mark newly arrived questions as already answered.
+      const inFlight = d.phase === "sending" || d.phase === "cancelling";
+      if (!inFlight && !d.uncertain) return false;
+      return (
+        trailingPromptRequestId.startsWith(`${id}+`) ||
+        trailingCodexPrompts.some((b) => b.id === id)
+      );
+    });
+    return match ? `${match.requestId}\0${match.draft.signature}` : undefined;
+  });
+  const unresolvedOverlap = useMemo(() => {
+    if (!overlappingCodexDraft) return undefined;
+    const sep = overlappingCodexDraft.indexOf("\0");
+    if (sep === -1) return undefined;
+    return {
+      requestId: overlappingCodexDraft.slice(0, sep),
+      signature: overlappingCodexDraft.slice(sep + 1),
+    };
+  }, [overlappingCodexDraft]);
+
   useLayoutEffect(() => {
     // An idle Desktop row may still resolve to a live question after the detail probe.
     if (!session || !requestsReady || deliveryReady === false) return;
+    const activeCodexPromptId =
+      trailingPromptRequestId &&
+      (observedQuestionId === latestPrompt?.id ||
+        hasUnansweredCompletedCodexPrompt)
+        ? trailingPromptRequestId
+        : undefined;
+    // Before pruning, if another async question call arrived in the same turn
+    // while the user was still filling out an earlier prefix draft, migrate
+    // those answers into the new combined draft so typed/selected work isn't lost.
+    if (
+      activeCodexPromptId &&
+      combinedTrailingPrompt &&
+      trailingCodexPrompts.length > 1
+    ) {
+      const combinedSignature = JSON.stringify(
+        combinedTrailingPrompt.questions,
+      );
+      const alreadyHasCombined = drafts.readRequest(
+        session.id,
+        activeCodexPromptId,
+        combinedSignature,
+      );
+      if (!alreadyHasCombined) {
+        const prefixDraft = drafts.findRequest(session.id, (id, d) => {
+          if (id === activeCodexPromptId || d.phase || d.uncertain) {
+            return false;
+          }
+          if (!activeCodexPromptId.startsWith(`${id}+`)) return false;
+          const prefixIds = id.split("+");
+          if (prefixIds.length >= trailingCodexPrompts.length) return false;
+          const prefixPrompts = trailingCodexPrompts.slice(0, prefixIds.length);
+          if (prefixPrompts.some((b, idx) => b.id !== prefixIds[idx])) {
+            return false;
+          }
+          const expectedPrefixSig = JSON.stringify(
+            prefixPrompts.flatMap((b) => b.prompt!.questions),
+          );
+          return d.signature === expectedPrefixSig;
+        });
+        if (
+          prefixDraft &&
+          Object.values(prefixDraft.draft.answers).some(
+            (a) => a.selected.length || a.text,
+          )
+        ) {
+          drafts.editRequest(
+            session.id,
+            activeCodexPromptId,
+            combinedSignature,
+            { ...prefixDraft.draft.answers },
+          );
+        }
+      }
+    }
     drafts.pruneRequests(session.id, (id, signature) => {
       const request = pendingInteractions.find((item) => item.requestId === id);
       if (request) return requestSignature(request) === signature;
+      if (id === activeCodexPromptId && combinedTrailingPrompt) {
+        return JSON.stringify(combinedTrailingPrompt.questions) === signature;
+      }
+      // Preserve an in-flight or unconfirmed question submission while another
+      // async call arrives in the same turn (including when the session update
+      // announces the next call before its transcript block arrives).
+      if (
+        trailingPromptRequestId &&
+        combinedTrailingPrompt &&
+        (id === trailingPromptRequestId
+          ? JSON.stringify(combinedTrailingPrompt.questions) === signature
+          : trailingCodexPrompts.length > 1 &&
+            (trailingPromptRequestId.startsWith(`${id}+`) ||
+              trailingCodexPrompts.some((b) => b.id === id)))
+      ) {
+        const existing = drafts.readRequest(session.id, id, signature);
+        const inFlight =
+          existing?.phase === "sending" || existing?.phase === "cancelling";
+        if (
+          id === trailingPromptRequestId
+            ? Boolean(existing?.phase || existing?.uncertain)
+            : Boolean(inFlight || existing?.uncertain)
+        ) {
+          return true;
+        }
+      }
       if (id !== observedQuestionId) return false;
       // A partial history may not include the observed Codex question yet.
       const block = blocks.find(
@@ -418,6 +738,12 @@ export function TranscriptPane({
     drafts,
     session,
     observedQuestionId,
+    hasUnansweredCompletedCodexPrompt,
+    trailingCodexPrompts,
+    trailingPromptRequestId,
+    latestPrompt,
+    combinedTrailingPrompt,
+    unresolvedOverlap,
     requestsReady,
     deliveryReady,
     pendingInteractions,
@@ -475,11 +801,17 @@ export function TranscriptPane({
   // turn_error already represents the same failure (or the generic fallback
   // string emitted when turn/completed omits an error message for the same turn).
   const errorInTranscript =
-    lastBlock?.kind === "turn_error" &&
-    trailingErrorMatchesTurn &&
-    (!session?.lastError ||
-      lastBlock.text === session.lastError ||
-      session.lastError === "Codex turn failed");
+    (lastBlock?.kind === "assistant_final" &&
+      lastBlock.failure &&
+      lastBlock.text.trim() === session?.lastError) ||
+    (lastBlock?.kind === "turn_error" &&
+      lastBlock.confirmed &&
+      turnIndex.owners.get(lastBlock.seq) === turnIndex.current &&
+      (trailingErrorMatchesTurn ||
+        lastBlock.id === "outcome-" + turnIndex.current?.opener.seq) &&
+      (!session?.lastError ||
+        lastBlock.text === session.lastError ||
+        session.lastError === "Codex turn failed"));
 
   // Announce newly arriving live inline turn errors after replay completes via
   // a persistent, initially empty live region (historical errors stay quiet).
@@ -487,51 +819,43 @@ export function TranscriptPane({
     seq: number;
     text: string;
   } | null>(null);
-  const lastAnnouncedErrorSeqRef = useRef<number>(0);
-  const wasReplayCompleteRef = useRef(false);
+  const announced = useRef(new Set<string>());
+  const replayStart = useRef<number | undefined>(undefined);
   useEffect(() => {
-    lastAnnouncedErrorSeqRef.current = 0;
-    wasReplayCompleteRef.current = false;
+    announced.current.clear();
+    replayStart.current = undefined;
     setLiveErrorAnnouncement(null);
-  }, [session?.id]);
+  }, [session?.id, history?.generation]);
   useEffect(() => {
-    // Scan all turn_error blocks by highest seq so delayed errors inserted
-    // before a newer prompt and repeated identical error strings are announced.
-    let newestError: { seq: number; text: string } | undefined;
-    for (const block of blocks) {
-      if (
-        block.kind === "turn_error" &&
-        (!newestError || block.seq > newestError.seq)
-      ) {
-        newestError = { seq: block.seq, text: block.text };
-      }
-    }
     if (!replayComplete) {
-      wasReplayCompleteRef.current = false;
+      replayStart.current = undefined;
       return;
     }
-    if (!wasReplayCompleteRef.current) {
-      // First render after replay completes: seed the cutoff from the highest
-      // sequence across ALL replayed events so prepending older history pages
-      // containing historical errors never triggers the live announcer.
-      wasReplayCompleteRef.current = true;
-      let highestSeq = newestError?.seq ?? 0;
-      for (const ev of events) {
-        if (ev.seq > highestSeq) {
-          highestSeq = ev.seq;
-        }
+    const previous = replayStart.current;
+    replayStart.current = events[0]?.seq ?? 0;
+    const messages: string[] = [];
+    let latest = 0;
+    for (const block of blocks) {
+      if (block.kind === "turn_error") {
+        if (block.stopped) continue;
+      } else if (block.kind !== "assistant_final" || !block.failure) continue;
+      const owner = turnIndex.owners.get(block.seq);
+      const key = JSON.stringify([
+        owner && (block.kind === "assistant_final" || block.confirmed)
+          ? owner.key
+          : [block.id, block.seq],
+        block.text,
+      ]);
+      if (announced.current.has(key)) continue;
+      announced.current.add(key);
+      if (previous !== undefined && block.seq >= previous) {
+        messages.push("Error: " + block.text);
+        latest = block.seq;
       }
-      lastAnnouncedErrorSeqRef.current = highestSeq;
-      return;
     }
-    if (newestError && newestError.seq > lastAnnouncedErrorSeqRef.current) {
-      lastAnnouncedErrorSeqRef.current = newestError.seq;
-      setLiveErrorAnnouncement({
-        seq: newestError.seq,
-        text: `Error: ${newestError.text}`,
-      });
-    }
-  }, [replayComplete, blocks, events]);
+    if (messages.length)
+      setLiveErrorAnnouncement({ seq: latest, text: messages.join("\n") });
+  }, [replayComplete, blocks, events, turnIndex]);
   const showOptimisticUserBubble = Boolean(
     optimisticUserText &&
     !hasPersistedUserMessage &&
@@ -550,6 +874,8 @@ export function TranscriptPane({
     jumpToElement,
     jumpToPrompt,
     currentPrompt,
+    pin,
+    position,
   } = useTranscriptScroll({
     sessionId: session?.id,
     positions: readingPositions,
@@ -561,6 +887,42 @@ export function TranscriptPane({
     bottomDockHeight,
   });
 
+  const cache = useMemo<ChangeCache>(
+    () => new Map(),
+    [session?.id, events.length === 0],
+  );
+  const summaries = useMemo(
+    () =>
+      collectChanges(
+        events,
+        blocks,
+        prompts,
+        replayComplete &&
+          (session?.status === "idle" || session?.status === "error"),
+        cache,
+        turnIndex,
+      ),
+    [
+      events,
+      blocks,
+      prompts,
+      replayComplete,
+      session?.status,
+      cache,
+      turnIndex,
+    ],
+  );
+  const activity = useTurnActivity(
+    sessionId,
+    replayEpoch,
+    turnIndex,
+    blocks,
+    activityMemory,
+    position,
+    contentRef,
+    pin,
+    summaries,
+  );
   // A long reason can leave the heading visible while the command is behind the dock.
   const [approvalTarget, setApprovalTarget] = useState<HTMLElement | null>(
     null,
@@ -607,22 +969,6 @@ export function TranscriptPane({
     return () => observer.disconnect();
   }, [approvalTarget, scrollRef, bottomDockHeight, isApprovalVisible]);
 
-  const cache = useMemo<ChangeCache>(
-    () => new Map(),
-    [session?.id, events.length === 0],
-  );
-  const summaries = useMemo(
-    () =>
-      collectChanges(
-        events,
-        blocks,
-        prompts,
-        replayComplete &&
-          (session?.status === "idle" || session?.status === "error"),
-        cache,
-      ),
-    [events, blocks, prompts, replayComplete, session?.status, cache],
-  );
   const [destination, setDestination] = useState<{
     sessionId: string;
     link: EditLink;
@@ -633,7 +979,7 @@ export function TranscriptPane({
     if (!reveal) return;
     const frame = requestAnimationFrame(() => {
       const step = contentRef.current?.querySelector<HTMLElement>(
-        `[data-reading-step][data-reading-seq="${reveal.seq}"]`,
+        `[data-reading-step^="tool:"][data-reading-seq="${reveal.seq}"]`,
       );
       if (step) {
         const header =
@@ -680,6 +1026,14 @@ export function TranscriptPane({
         {startup === "retrying" ? "Reconnecting…" : "Loading transcript..."}
       </div>
     );
+  const focusComposerInput = useCallback(() => {
+    bottomDockRef.current
+      ?.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Message input"]',
+      )
+      ?.focus();
+  }, []);
+
   if (!session && (startup || openingError)) {
     return (
       <main className="relative flex flex-1 items-center justify-center">
@@ -706,8 +1060,7 @@ export function TranscriptPane({
         </h2>
         <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-slate-500 dark:text-slate-400">
           Pick any Codex, Claude Code, Copilot, or Antigravity session from the
-          sidebar. Messages, reasoning, and tool executions stream
-          automatically.
+          sidebar. Messages and tool calls stream automatically.
         </p>
         {onStartNewChat && (
           <button
@@ -739,40 +1092,68 @@ export function TranscriptPane({
     pendingInteractions.some((p) => p.kind !== "user_input");
   const compactRequest = narrow && pendingInteractions.length > 0;
   const inlineApproval = compactRequest && waitingForApproval;
-  const toolsVisible = !compactRequest || expandedTools === session.id;
+  const hasTurns = prompts.length > 0 || !!earlierTurns;
   const waitingForQuestion =
     !waitingForApproval &&
     (session.status === "waiting_question" || pendingInteractions.length > 0);
-  let latestPrompt: (typeof blocks)[number] | undefined;
-  if (agentId === "codex") {
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      const b = blocks[i];
-      if (b.kind === "user_message") {
-        break;
-      }
-      if (b.kind === "assistant_final" && b.prompt) {
-        latestPrompt = b;
-        break;
-      }
-    }
-  }
+  const working =
+    session.status === "running" &&
+    connected &&
+    replayComplete &&
+    !waitingForApproval &&
+    !waitingForQuestion &&
+    (turnIndex.awaitingOpener ||
+      (!turnIndex.current?.completion && !turnIndex.current?.reconciling));
+  const liveTool =
+    working &&
+    (!session.activeTurnId || session.activeTurnId === turnIndex.current?.id)
+      ? activity.liveTool
+      : undefined;
   let questionAction: QuestionAction | undefined;
   if (
     latestPrompt?.kind === "assistant_final" &&
-    latestPrompt.prompt &&
-    observedQuestionId === latestPrompt.id &&
+    combinedTrailingPrompt &&
+    trailingPromptRequestId &&
     requestsReady &&
     deliveryReady &&
     !pendingInteractions.length &&
     !awaitingEcho
   ) {
-    const { prompt, id: callId } = latestPrompt;
-    const draft = { drafts, sessionId: session.id, requestId: callId };
+    const callId = latestPrompt.id;
+    const draft: QuestionAction = {
+      drafts,
+      sessionId: session.id,
+      requestId: trailingPromptRequestId,
+      ...(unresolvedOverlap ? { unresolvedOverlap } : {}),
+    };
     const token =
       session.capabilities.replyToExternalSession && session.externalReplyToken;
-    const serialize = (answers: string[]) =>
-      codexQuestionReply(callId, prompt.questions, answers);
-    if (session.status === "waiting_question" && token) {
+    const serialize = (answers: string[]) => {
+      const entries: {
+        callId: string;
+        index: number;
+        question: string;
+        answer: string;
+      }[] = [];
+      let cursor = 0;
+      for (const b of trailingCodexPrompts) {
+        for (let i = 0; i < b.prompt!.questions.length; i++) {
+          entries.push({
+            callId: b.id,
+            index: i,
+            question: b.prompt!.questions[i].title,
+            answer: answers[cursor++],
+          });
+        }
+      }
+      return codexQuestionReplies(entries);
+    };
+    const matchesLiveObservation = observedQuestionId === callId;
+    if (
+      matchesLiveObservation &&
+      session.status === "waiting_question" &&
+      token
+    ) {
       questionAction = {
         ...draft,
         queued: true,
@@ -780,18 +1161,14 @@ export function TranscriptPane({
           onSendMessage(serialize(answers), "externalReply", token),
       };
     } else if (
+      matchesLiveObservation &&
       session.status === "waiting_question" &&
       session.controlMode !== "discovered" &&
       session.capabilities.sendMessage &&
       session.lockState !== "busy" &&
       session.capabilities.steerTurn &&
       session.activeTurnId &&
-      events.some(
-        (e) =>
-          e.type === "assistant_text" &&
-          e.id === callId &&
-          e.turnId === session.activeTurnId,
-      )
+      trailingPromptTurnId === session.activeTurnId
     ) {
       questionAction = {
         ...draft,
@@ -804,21 +1181,71 @@ export function TranscriptPane({
             session.activeTurnId,
           ),
       };
+    } else if (canSendCompletedCodexPrompt && token) {
+      questionAction = {
+        ...draft,
+        queued: true,
+        send: (answers) =>
+          onSendMessage(serialize(answers), "externalReply", token),
+      };
+    } else if (canSendCompletedCodexPrompt) {
+      questionAction = {
+        ...draft,
+        queued: false,
+        send: (answers) => onSendMessage(serialize(answers), "start"),
+      };
     } else {
+      // Keep a non-sending action attached when an existing draft or overlap
+      // is still in flight or delivery-unconfirmed (e.g. an idle async answer
+      // transitioned the session to "running" before the HTTP response or
+      // user-message echo arrived), so status/retry warnings remain visible.
       const prior = drafts.readRequest(
         session.id,
-        callId,
-        JSON.stringify(prompt.questions),
+        trailingPromptRequestId,
+        JSON.stringify(combinedTrailingPrompt.questions),
       );
-      if (prior?.phase || prior?.uncertain || prior?.error)
+      const hasUnresolved = Boolean(
+        prior?.phase === "sending" ||
+        prior?.phase === "cancelling" ||
+        prior?.uncertain ||
+        unresolvedOverlap,
+      );
+      if (
+        hasUnresolved ||
+        ((matchesLiveObservation || hasUnansweredCompletedCodexPrompt) &&
+          (prior?.phase || prior?.error))
+      ) {
         questionAction = draft;
+      }
     }
   }
+  const mergedTrailingPromptIds =
+    trailingCodexPrompts.length > 1 &&
+    (Boolean(questionAction) ||
+      hasUnansweredCompletedCodexPrompt ||
+      observedQuestionId === latestPrompt?.id)
+      ? new Set(trailingCodexPrompts.slice(0, -1).map((b) => b.id))
+      : undefined;
+  const trailingReadOnlyHint =
+    !questionAction &&
+    latestPrompt &&
+    !pendingInteractions.length &&
+    (waitingForQuestion ||
+      (hasUnansweredCompletedCodexPrompt &&
+        (session.lockState === "busy" ||
+          Boolean(session.externalReplyBlockedReason))))
+      ? (session.externalReplyBlockedReason ?? "Answer in the original client.")
+      : undefined;
+  const hostStatus = getSessionHostStatus(sessionOwner, globalConnectionState);
+  const hostBlocked = Boolean(hostStatus);
   const canRename = Boolean(
     onRenameSession && session.capabilities.renameSession,
   );
+  const canClickTitleToRename =
+    canRename && !hostBlocked && finePointer && !narrowSheet;
 
   const startHeaderRename = () => {
+    if (hostBlocked) return;
     renameEpochRef.current += 1;
     setEditingTitle(true);
     setTitleDraft(session.title);
@@ -879,17 +1306,81 @@ export function TranscriptPane({
     }
   };
 
+  const deleteState = getSessionDeleteActionState(
+    session,
+    sessionOwner,
+    globalConnectionState,
+  );
+  const forkState = getSessionForkDisabledReason({
+    sessionId: session.id,
+    forking,
+    forkDisabled,
+    forkDisabledReason,
+    hostBlocked,
+  });
+  const showPinInMenu = Boolean(
+    onTogglePin &&
+    (isPinned || canPin || (hostBlocked && Boolean(sessionOwner))),
+  );
+  const openTurnsFromActionsSheet = () => {
+    // Close the actions sheet first to avoid stacked showModal() dialogs, then
+    // open TurnNavigator on the next frame with focus restoring to `…`.
+    setActionsMenuOpen(false);
+    const triggerEl = actionsTriggerRef.current;
+    window.requestAnimationFrame(() => {
+      turnNavigatorRef.current?.open(triggerEl);
+    });
+  };
+  const headerMenuModel: SessionActionMenuModel = {
+    session,
+    ownerName: sessionOwner?.ownerName,
+    hostStatus,
+    canRename,
+    renameDisabled: hostBlocked,
+    onRename: canRename ? startHeaderRename : undefined,
+    showPin: showPinInMenu,
+    isPinned,
+    pinDisabled: pinSaving || hostBlocked,
+    onTogglePin: showPinInMenu ? () => onTogglePin?.(session) : undefined,
+    canFork: Boolean(session.capabilities.forkSession && onForkSession),
+    forkDisabled: forkState.disabled,
+    forkDisabledReason: forkState.reason,
+    onFork:
+      session.capabilities.forkSession && onForkSession
+        ? () => onForkSession(session)
+        : undefined,
+    deleteState,
+    onDelete:
+      deleteState.visible && onDeleteSession
+        ? () => onDeleteSession(session)
+        : undefined,
+    compactTurns:
+      compactRequest && hasTurns
+        ? { onOpen: openTurnsFromActionsSheet }
+        : undefined,
+    compactNextPending:
+      compactRequest && onNextPending ? { onNext: onNextPending } : undefined,
+  };
+  const showHeaderMenu = hasAnySessionMenuAction(headerMenuModel);
+
+  const closeActionsMenu = (restoreFocus = false) => {
+    setActionsMenuOpen(false);
+    if (restoreFocus) {
+      actionsTriggerRef.current?.focus({ preventScroll: true });
+    }
+  };
+
   return (
-    <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-slate-50/70 dark:bg-slate-950">
-      <header className="flex min-h-14 flex-wrap shrink-0 items-center gap-x-2.5 gap-y-1 border-b border-slate-200/80 bg-white/90 px-3 py-2 backdrop-blur-sm md:px-5 dark:border-slate-800/80 dark:bg-slate-900/90">
+    <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-white dark:bg-slate-950">
+      <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-1 p-1.5 pr-2 md:gap-x-2 md:py-2 md:pr-3 md:pl-6">
         <button
           type="button"
           data-modal-focus-fallback=""
           onClick={onBackMobile}
           aria-label="Back to sessions"
-          className="-ml-1.5 grid size-11 shrink-0 place-items-center rounded-xl text-slate-600 transition hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+          className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-800"
         >
-          <ArrowLeft className="h-5 w-5" />
+          <ArrowLeft className="size-4" strokeWidth={1.75} />
         </button>
 
         <div className="min-w-0 flex-1">
@@ -900,7 +1391,7 @@ export function TranscriptPane({
                   e.preventDefault();
                   void submitHeaderRename();
                 }}
-                className="flex items-center gap-1"
+                className="flex items-center gap-0.5 md:gap-1"
               >
                 <input
                   ref={titleInputRef}
@@ -929,12 +1420,12 @@ export function TranscriptPane({
                   disabled={titleSaving || !session.capabilities.renameSession}
                   aria-label="Save title"
                   title="Save title"
-                  className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+                  className="grid size-9 shrink-0 place-items-center rounded-lg text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 md:pointer-fine:size-8 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
                 >
                   {titleSaving ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="size-4 animate-spin" />
                   ) : (
-                    <Check className="h-3.5 w-3.5" />
+                    <Check className="size-4" />
                   )}
                 </button>
                 <button
@@ -943,44 +1434,52 @@ export function TranscriptPane({
                   disabled={titleSaving}
                   aria-label="Cancel rename"
                   title="Cancel rename"
-                  className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 md:pointer-fine:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="size-4" />
                 </button>
               </form>
               {titleError && (
                 <p
                   role="alert"
-                  className="mt-0.5 text-[11px] text-red-600 dark:text-red-400"
+                  className="mt-0.5 text-xs text-red-600 dark:text-red-400"
                 >
                   {titleError}
                 </p>
               )}
             </div>
           ) : (
-            <div className="flex min-w-0 items-center gap-1.5">
-              {canRename ? (
-                <button
-                  ref={renameTriggerRef}
-                  type="button"
-                  onClick={startHeaderRename}
-                  aria-label={`Rename session: ${session.title}`}
-                  title="Rename session"
-                  className="-ml-1.5 inline-flex min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
-                >
-                  <h2
-                    className={`min-w-0 text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100 ${waitingForApproval || waitingForQuestion ? "line-clamp-2 wrap-anywhere" : "truncate"}`}
+            <div className="flex min-w-0 items-center text-[15px] leading-5 font-semibold text-slate-900 dark:text-slate-100">
+              <h2
+                className={
+                  waitingForApproval || waitingForQuestion
+                    ? "min-w-0 line-clamp-2 wrap-anywhere"
+                    : "min-w-0 truncate"
+                }
+              >
+                {canClickTitleToRename ? (
+                  <button
+                    ref={renameTriggerRef}
+                    type="button"
+                    onClick={startHeaderRename}
+                    title="Rename session"
+                    aria-label={`Rename session: ${session.title}`}
+                    className="-ml-1.5 inline-flex max-w-full min-w-0 items-center rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-slate-100 focus-visible:bg-slate-100 dark:hover:bg-slate-800/75 dark:focus-visible:bg-slate-800/75"
                   >
-                    {session.title}
-                  </h2>
-                </button>
-              ) : (
-                <h2
-                  className={`min-w-0 text-sm font-semibold leading-tight tracking-tight text-slate-900 dark:text-slate-100 ${waitingForApproval || waitingForQuestion ? "line-clamp-2 wrap-anywhere" : "truncate"}`}
-                >
-                  {session.title}
-                </h2>
-              )}
+                    <span
+                      className={
+                        waitingForApproval || waitingForQuestion
+                          ? "line-clamp-2 wrap-anywhere"
+                          : "truncate"
+                      }
+                    >
+                      {session.title}
+                    </span>
+                  </button>
+                ) : (
+                  session.title
+                )}
+              </h2>
             </div>
           )}
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-xs leading-tight text-slate-500 dark:text-slate-400">
@@ -1020,89 +1519,96 @@ export function TranscriptPane({
           </div>
         </div>
 
-        {compactRequest && (
+        {compactRequest && showHeaderMenu && (
           <button
+            ref={actionsTriggerRef}
             type="button"
             aria-label="Session actions"
-            aria-expanded={toolsVisible}
-            aria-controls="session-actions"
-            onClick={() =>
-              setExpandedTools(toolsVisible ? undefined : session.id)
-            }
-            className="grid size-10 shrink-0 place-items-center rounded-xl text-slate-600 hover:bg-slate-100 aria-expanded:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-expanded:bg-slate-800"
+            title="Session actions"
+            aria-haspopup={menuMode === "sheet" ? "dialog" : "menu"}
+            aria-expanded={actionsMenuOpen}
+            data-testid="session-actions-button"
+            onClick={() => setActionsMenuOpen((open) => !open)}
+            className="podium-session-icon-action"
           >
-            <Ellipsis className="size-5" />
+            <Ellipsis className="size-4" strokeWidth={1.75} />
           </button>
         )}
-        <div
-          id="session-actions"
-          className={`${toolsVisible ? "flex" : "hidden"} shrink-0 flex-wrap items-center gap-1.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
-        >
-          {!compactRequest && (waitingForApproval || waitingForQuestion) && (
-            <span className="mr-auto inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium leading-tight text-podium-status ring-1 ring-sky-200/80 dark:bg-indigo-400/10 dark:ring-indigo-400/30">
-              <ShieldAlert className="podium-pending-icon size-3 shrink-0" />
-              {waitingForApproval ? "Approval needed" : "Input needed"}
-            </span>
-          )}
+        {/* Render TurnNavigator outside the collapsed compactRequest container so
+            its native <dialog> can open cleanly when launched from the compact sheet. */}
+        {compactRequest && hasTurns && (
           <TurnNavigator
             key={session.id}
             prompts={prompts}
             current={currentPrompt}
             jump={jumpToPrompt}
             earlier={earlierTurns}
+            hideTrigger
+            navigatorRef={turnNavigatorRef}
             remember={() => {
               if (!readingPositions?.has(session.id)) rememberPosition();
             }}
           />
-          {onNextPending && (
+        )}
+        <div
+          id="session-actions"
+          className={`${compactRequest ? "hidden" : "flex"} shrink-0 flex-wrap items-center gap-0 md:gap-0.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
+        >
+          {!compactRequest && (waitingForApproval || waitingForQuestion) && (
+            <span className="mr-auto inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium leading-tight text-podium-status ring-1 ring-sky-200/80 @min-[36rem]/session:mr-1.5 dark:bg-indigo-400/10 dark:ring-indigo-400/30">
+              <ShieldAlert className="podium-pending-icon size-3 shrink-0" />
+              {waitingForApproval ? "Approval needed" : "Input needed"}
+            </span>
+          )}
+          {!compactRequest && (
+            <TurnNavigator
+              key={session.id}
+              prompts={prompts}
+              current={currentPrompt}
+              jump={jumpToPrompt}
+              earlier={earlierTurns}
+              navigatorRef={turnNavigatorRef}
+              remember={() => {
+                if (!readingPositions?.has(session.id)) rememberPosition();
+              }}
+            />
+          )}
+          {!compactRequest && onNextPending && (
             <button
               type="button"
               onClick={onNextPending}
               aria-label="Next pending request"
               title="Next pending request"
-              className="grid size-11 place-items-center rounded-xl hover:bg-sky-50 sm:size-8 sm:rounded-lg dark:hover:bg-indigo-400/10"
+              className="podium-session-icon-action hover:bg-sky-50 dark:hover:bg-indigo-400/10"
             >
               <ListChecks className="podium-pending-icon size-4" />
             </button>
           )}
-
-          {session.capabilities.forkSession && onForkSession && (
+          {!compactRequest && showHeaderMenu && (
             <button
+              ref={actionsTriggerRef}
               type="button"
-              disabled={forking || forkDisabled}
-              onClick={() => {
-                const startForkEpoch = forkEpochRef.current;
-                setForkError(null);
-                void onForkSession(session.id).catch((err) => {
-                  if (
-                    mountedRef.current &&
-                    forkEpochRef.current === startForkEpoch
-                  ) {
-                    setForkError({
-                      message:
-                        err instanceof Error
-                          ? err.message
-                          : "Failed to fork session",
-                      sessionId:
-                        err instanceof ApiError ? err.sessionId : undefined,
-                    });
-                  }
-                });
-              }}
-              aria-label="Fork session"
-              title="Fork conversation into a new independent session"
-              data-testid="fork-session-button"
-              className="inline-flex size-11 shrink-0 items-center justify-center gap-1 rounded-full border border-slate-200/90 bg-white text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-700 disabled:opacity-50 sm:h-7 sm:w-auto sm:px-2.5 dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-200"
+              aria-label="Session actions"
+              title="Session actions"
+              aria-haspopup={menuMode === "sheet" ? "dialog" : "menu"}
+              aria-expanded={actionsMenuOpen}
+              data-testid="session-actions-button"
+              onClick={() => setActionsMenuOpen((open) => !open)}
+              className="podium-session-icon-action"
             >
-              {forking ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <GitFork className="h-3.5 w-3.5" />
-              )}
-              <span className="hidden sm:inline">Fork</span>
+              <Ellipsis className="size-4" strokeWidth={1.75} />
             </button>
           )}
         </div>
+        {showHeaderMenu && (
+          <SessionActionMenuSurface
+            open={actionsMenuOpen}
+            mode={menuMode}
+            triggerElement={actionsTriggerRef.current}
+            model={headerMenuModel}
+            onClose={closeActionsMenu}
+          />
+        )}
       </header>
 
       {!questionAction &&
@@ -1179,7 +1685,7 @@ export function TranscriptPane({
                 data-testid="open-uncertain-fork-button"
                 onClick={() => {
                   const targetId = forkError.sessionId!;
-                  setForkError(null);
+                  onDismissForkError?.();
                   onSelectSession(targetId);
                 }}
                 className="ml-1 shrink-0 rounded-md border border-red-300 bg-white px-2 py-0.5 text-[11px] font-medium text-red-800 transition hover:bg-red-100 dark:border-red-700 dark:bg-red-950 dark:text-red-200 dark:hover:bg-red-900/70"
@@ -1190,7 +1696,7 @@ export function TranscriptPane({
           </div>
           <button
             type="button"
-            onClick={() => setForkError(null)}
+            onClick={() => onDismissForkError?.()}
             aria-label="Dismiss fork error"
             className="shrink-0 rounded p-0.5 hover:bg-red-100 dark:hover:bg-red-900/60"
           >
@@ -1225,7 +1731,7 @@ export function TranscriptPane({
                 focused.bottom - bottom,
               );
           }}
-          className="podium-transcript flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
+          className="podium-transcript scrollbar-auto-hide flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 md:px-6"
         >
           {earlierTurns && (
             <div className="mb-3 flex justify-center">
@@ -1248,7 +1754,14 @@ export function TranscriptPane({
           )}
           <div
             ref={contentRef}
-            className="mx-auto max-w-3xl space-y-5 pb-[var(--dock-space)]"
+            onClickCapture={(event) => {
+              if (!(event.target instanceof Element)) return;
+              const toggle = event.target.closest("button[aria-expanded]");
+              const step = toggle?.closest<HTMLElement>("[data-reading-step]");
+              if (step && (step === toggle || step === toggle?.parentElement))
+                pin(step);
+            }}
+            className="podium-transcript-stack mx-auto max-w-3xl space-y-4 pb-[var(--dock-space)]"
             style={
               { "--dock-space": `${bottomDockHeight + 24}px` } as CSSProperties
             }
@@ -1258,7 +1771,7 @@ export function TranscriptPane({
                 data-testid="optimistic-user-bubble"
                 className="flex justify-end"
               >
-                <div className="min-w-0 max-w-[88%] rounded-2xl rounded-br-sm border border-indigo-200/80 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 shadow-2xs md:max-w-[78%] dark:border-indigo-400/25 dark:bg-indigo-500/20 dark:text-slate-100">
+                <div className="min-w-0 max-w-[88%] rounded-2xl rounded-br-sm border border-indigo-100 bg-indigo-50/90 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-slate-900 md:max-w-[78%] dark:border-indigo-400/20 dark:bg-indigo-500/20 dark:text-slate-100">
                   {optimisticUserText}
                 </div>
               </div>
@@ -1296,50 +1809,102 @@ export function TranscriptPane({
                   : "Waiting for messages in this session..."}
               </div>
             ) : (
-              blocks.map((block, index) => (
-                <TranscriptBlockView
-                  key={
-                    block.kind === "work_log"
-                      ? block.key
-                      : `${session.id}-${block.kind}-${block.seq}-${block.id}`
-                  }
-                  block={block}
-                  collapseSteps={compactRequest}
-                  latestQuestion={block === latestPrompt}
-                  questionAction={
-                    block === latestPrompt ? questionAction : undefined
-                  }
-                  reveal={
-                    reveal &&
-                    block.kind === "work_log" &&
-                    block.steps.some((s) => s.seq === reveal.seq)
-                      ? reveal
-                      : undefined
-                  }
-                  footer={
-                    summaries.has(block) ? (
+              blocks.map((block, index) => {
+                if (
+                  block.kind === "assistant_final" &&
+                  mergedTrailingPromptIds?.has(block.id)
+                ) {
+                  return null;
+                }
+                const isLatestPrompt = block === latestPrompt;
+                return (
+                  <Fragment
+                    key={
+                      block.kind === "work_log"
+                        ? activity.renderKey + block.key
+                        : `${session.id}-${block.kind}-${block.seq}-${block.id}`
+                    }
+                  >
+                    {activity.headers.get(block)}
+                    <TranscriptBlockView
+                      block={activity.collapsed.get(block) ?? block}
+                      hidden={
+                        block.kind === "work_log" && activity.hidden.has(block)
+                      }
+                      rangeId={
+                        block.kind === "work_log"
+                          ? activity.rangeId(block)
+                          : undefined
+                      }
+                      tools={activity.tools}
+                      liveTool={liveTool}
+                      deferGrouping={!replayComplete || !connected}
+                      expandedGroups={
+                        block.kind === "work_log"
+                          ? activity.review.get(block)
+                          : undefined
+                      }
+                      latestQuestion={isLatestPrompt}
+                      questionAction={
+                        isLatestPrompt ? questionAction : undefined
+                      }
+                      questionPromptOverride={
+                        isLatestPrompt && mergedTrailingPromptIds
+                          ? combinedTrailingPrompt
+                          : undefined
+                      }
+                      questionReadOnlyHint={
+                        isLatestPrompt ? trailingReadOnlyHint : undefined
+                      }
+                      reveal={
+                        reveal &&
+                        block.kind === "work_log" &&
+                        block.steps.some((s) => s.seq === reveal.seq)
+                          ? reveal
+                          : undefined
+                      }
+                      now={todayDate}
+                      resolvedTheme={resolvedTheme}
+                      isStreaming={
+                        session.status === "running" &&
+                        !waitingForApproval &&
+                        !waitingForQuestion &&
+                        index === blocks.length - 1
+                      }
+                    />
+                    {summaries.has(block) && (
                       <TurnFiles
                         changes={summaries.get(block)!}
                         remember={() => {
                           if (!readingPositions?.has(session.id))
                             rememberPosition();
                         }}
-                        reveal={(link) =>
-                          setDestination({ sessionId: session.id, link })
-                        }
+                        reveal={(link) => {
+                          activity.reveal(link.seq);
+                          setDestination({ sessionId: session.id, link });
+                        }}
                       />
-                    ) : undefined
-                  }
-                  now={todayDate}
-                  resolvedTheme={resolvedTheme}
-                  isStreaming={
-                    session.status === "running" &&
-                    !waitingForApproval &&
-                    !waitingForQuestion &&
-                    index === blocks.length - 1
-                  }
-                />
-              ))
+                    )}
+                  </Fragment>
+                );
+              })
+            )}
+            {working && (
+              <div
+                role="status"
+                data-working-row={liveTool ? undefined : ""}
+                className={
+                  liveTool
+                    ? "sr-only"
+                    : "podium-activity-label flex items-center"
+                }
+              >
+                {liveTool ? (
+                  "Working"
+                ) : (
+                  <ActivityText live>Working…</ActivityText>
+                )}
+              </div>
             )}
 
             {awaitingEcho && (
@@ -1416,7 +1981,7 @@ export function TranscriptPane({
           className={
             compactRequest
               ? "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-h-full flex-col border-t border-slate-200 bg-white pb-1 dark:border-slate-800 dark:bg-slate-900"
-              : "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-slate-50/95 via-slate-50/65 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950/95 dark:via-slate-950/65 dark:via-55% dark:to-transparent"
+              : "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex max-lg:max-h-full flex-col bg-gradient-to-t from-white via-white/90 via-55% to-transparent pt-4 max-lg:landscape:pt-0 dark:from-slate-950 dark:via-slate-950/90"
           }
         >
           {pendingInteractions.length > 0 && !requestsReady && (
@@ -1454,12 +2019,36 @@ export function TranscriptPane({
             />
           )}
 
+          {!compactRequest &&
+            sessionQueue &&
+            onUpdateQueueItem &&
+            onDeleteQueueItem &&
+            onReorderQueueItems &&
+            onResumeQueue &&
+            onClearQueue && (
+              <SessionQueueTray
+                queue={sessionQueue}
+                disabled={
+                  !ownerReady ||
+                  globalConnectionState !== "connected" ||
+                  connectionState !== "connected"
+                }
+                onUpdateItem={onUpdateQueueItem}
+                onDeleteItem={onDeleteQueueItem}
+                onReorderItems={onReorderQueueItems}
+                onResumeQueue={onResumeQueue}
+                onClearQueue={onClearQueue}
+                onFocusComposer={focusComposerInput}
+              />
+            )}
+
           <Composer
             key={session.id}
             lastEventSeq={events.at(-1)?.seq ?? 0}
             onRefreshLiveSession={onRefreshLiveSession}
             awaitingEcho={awaitingEcho}
             session={session}
+            queue={sessionQueue}
             configOptions={configOptions}
             configOptionsLoading={
               configOptionsLoading && !pendingInteractions.length
@@ -1480,6 +2069,7 @@ export function TranscriptPane({
                 jumpToLatest();
               return onSendMessage(text, mode, ...args);
             }}
+            onEnqueueMessage={onEnqueueMessage}
             onUpdateSessionConfig={onUpdateSessionConfig}
             onInterruptTurn={onInterruptTurn}
             onToggleAwayMode={onToggleAwayMode}

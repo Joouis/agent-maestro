@@ -1,5 +1,7 @@
 # VS Code OpenAI Language Model Proxy Survey
 
+> **Proposed integration.** This survey evaluated a possible `/api/openai/v2/responses` endpoint on 2026-07-10. Agent Maestro serves `/api/openai/v1/responses`. See the [Responses API reference](../openai-responses-api-design.md) for the current contract.
+
 ## Summary
 
 VS Code and the built-in GitHub Copilot extension contain an OpenAI Responses

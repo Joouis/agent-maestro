@@ -109,6 +109,6 @@ The shared [JSONL tailer](../../src/agents/jsonlTailer.ts) tracks byte offsets a
 
 The two 60-second timers have different owners. Closing a tab must not cancel ongoing work. Viewing history must not acquire a writer. On shutdown the server closes live streams, stops notification and endpoint managers, disposes the hub and releases its listener.
 
-When VS Code windows share a port, the waiting instance periodically checks for handoff. The [port check](../../src/utils/portUtils.ts) uses the configured bind address. On macOS a wildcard bind can succeed when the requested loopback address is occupied. See the [release checklist](../v3-release-checklist.md) for measurements and handoff results.
+When VS Code windows share a port, the waiting instance periodically checks for handoff. The [port check](../../src/utils/portUtils.ts) uses the configured bind address. On macOS a wildcard bind can succeed when the requested loopback address is occupied. See the [v3 launch measurements](../v3-release-checklist.md) for performance and handoff results.
 
 For changes to the shared contracts, start with [hub tests](../../src/test/agents/sessionHub.test.ts), [tailer tests](../../src/test/agents/jsonlTailer.test.ts) and [control route tests](../../src/test/server/podiumControlRoutes.test.ts). The [browser workflow](../../.agents/skills/podium-e2e/SKILL.md) checks interactions with installed clients.

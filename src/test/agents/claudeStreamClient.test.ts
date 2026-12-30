@@ -4,6 +4,8 @@ import { EventEmitter } from "events";
 
 import {
   type ClaudeControlRequestMessage,
+  ClaudePreWriteClosedError,
+  ClaudePromptWriteError,
   type ClaudeResultMessage,
   ClaudeStreamClient,
   ClaudeStreamError,
@@ -139,6 +141,43 @@ suite("ClaudeStreamClient & cliSpawn Test Suite", () => {
     assert.strictEqual(linuxSpec.env.KEEP_ME, "ok");
     assert.strictEqual(linuxSpec.usesWindowsCmdWrapper, undefined);
 
+    // Persisted create stamps CLAUDE_CODE_ENTRYPOINT="podium" even when host had a different value,
+    // while read-only noSessionPersistence probes leave it unset.
+    const createSpec = buildClaudeSpawnSpec("claude", "sess-new", {
+      cwd: "/workspace/demo",
+      mode: "create",
+      platform: "linux",
+      baseEnv: {
+        PATH: "/usr/bin",
+        CLAUDE_CODE_ENTRYPOINT: "cli",
+      },
+    });
+    assert.strictEqual(createSpec.env.CLAUDE_CODE_ENTRYPOINT, "podium");
+    assert.strictEqual(probeSpec.env.CLAUDE_CODE_ENTRYPOINT, undefined);
+    const createProbeSpec = buildClaudeSpawnSpec("claude", "sess-probe", {
+      cwd: "/workspace/demo",
+      mode: "create",
+      noSessionPersistence: true,
+      platform: "linux",
+      baseEnv: {
+        PATH: "/usr/bin",
+        CLAUDE_CODE_ENTRYPOINT: "cli",
+      },
+    });
+    assert.strictEqual(createProbeSpec.env.CLAUDE_CODE_ENTRYPOINT, undefined);
+
+    const winCreateSpec = buildClaudeSpawnSpec("claude.cmd", "sess-win-new", {
+      cwd: "C:\\workspace\\demo",
+      mode: "create",
+      platform: "win32",
+      baseEnv: {
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        Claude_Code_Entrypoint: "cli",
+      },
+    });
+    assert.strictEqual(winCreateSpec.env.Claude_Code_Entrypoint, undefined);
+    assert.strictEqual(winCreateSpec.env.CLAUDE_CODE_ENTRYPOINT, "podium");
+
     const winSpec = buildClaudeSpawnSpec(
       "C:\\Users\\dev\\AppData\\Roaming\\npm\\claude.cmd",
       "sess-win",
@@ -270,9 +309,12 @@ suite("ClaudeStreamClient & cliSpawn Test Suite", () => {
     });
     assert.strictEqual(client.isOpen, true);
 
-    client.sendUserMessage("Hello Claude");
+    const sentUuid = client.sendUserMessage("Hello Claude");
+    assert.strictEqual(typeof sentUuid, "string");
+    assert.ok(sentUuid.length > 0);
     assert.deepStrictEqual(transport.sent[1], {
       type: "user",
+      uuid: sentUuid,
       message: { role: "user", content: "Hello Claude" },
     });
 
@@ -461,6 +503,69 @@ suite("ClaudeStreamClient & cliSpawn Test Suite", () => {
     assert.ok(
       closeReason === undefined || typeof closeReason === "string",
       "close handler either fired cleanly or client closed",
+    );
+  });
+
+  test("sendUserMessageConfirmed distinguishes pre-write closed from mid-write failure", async () => {
+    let asyncMode: "ok" | "pre-closed" | "write-error" = "ok";
+    const transport: ClaudeStreamTransport & {
+      emit: (obj: Record<string, unknown>) => void;
+    } = (() => {
+      const base = new MockClaudeTransport({
+        onSend(msg, t) {
+          if (msg.type === "control_request") {
+            queueMicrotask(() => {
+              t.emit({
+                type: "control_response",
+                response: {
+                  subtype: "success",
+                  request_id: msg.request_id,
+                  response: { pid: 5050 },
+                },
+              });
+            });
+          }
+        },
+      });
+      return Object.assign(base, {
+        async sendAsync(line: string): Promise<void> {
+          if (asyncMode === "pre-closed") {
+            throw new ClaudePreWriteClosedError("already closed");
+          }
+          if (asyncMode === "write-error") {
+            throw new Error("EPIPE partway through write");
+          }
+          base.send(line);
+        },
+      });
+    })();
+
+    const client = new ClaudeStreamClient({
+      sessionId: "sess-write-confirm",
+      cwd: "/workspace/demo",
+      transport,
+    });
+    await client.connect();
+
+    const okUuid = await client.sendUserMessageConfirmed("hello");
+    assert.ok(okUuid.length > 0);
+
+    asyncMode = "pre-closed";
+    await assert.rejects(
+      () => client.sendUserMessageConfirmed("retry-safe"),
+      (err: unknown) => err instanceof ClaudePreWriteClosedError,
+    );
+
+    asyncMode = "write-error";
+    await assert.rejects(
+      () => client.sendUserMessageConfirmed("uncertain"),
+      (err: unknown) => err instanceof ClaudePromptWriteError,
+    );
+
+    client.close();
+    await assert.rejects(
+      () => client.sendUserMessageConfirmed("after-close"),
+      (err: unknown) => err instanceof ClaudePreWriteClosedError,
     );
   });
 });

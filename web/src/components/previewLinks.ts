@@ -2,6 +2,7 @@ import { createContext } from "react";
 
 export type PreviewLink =
   | { kind: "localServer"; address: string }
+  | { kind: "visualization"; path: string; messageId: string }
   | {
       kind: "file";
       path: string;

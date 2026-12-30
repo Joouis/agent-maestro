@@ -33,7 +33,9 @@ Install your preferred client. In VS Code, check that the model you want is avai
 
 In the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P`), run the setup command for your client. Choose a model when prompted and review the destination before saving.
 
-For example, **Agent Maestro: Configure Claude Code Settings** lets you save a model choice for this project or your user account. Keep real keys out of shared project settings. If you enabled an LLM key, follow the [Claude Code authentication steps](docs/user-guide.md#claude-code-with-authentication-enabled).
+If you set an **LLM API Key**, setup asks before saving it in plain text in the client’s user settings or environment. Run Configure again after changing or clearing the key. [See where each client stores the key](docs/user-guide.md#client-authentication).
+
+Claude Code and Gemini CLI list **User Settings** first. **Project Settings** keeps the AM key out of shared files. Supply it privately when launching the client.
 
 | Client          | Where settings change                                         | Start a new session     |
 | --------------- | ------------------------------------------------------------- | ----------------------- |
@@ -62,25 +64,33 @@ Expand an agent in **Environment Doctor** to see its session directory and avail
 
 Approval choices depend on the agent. **Allow once** applies to one request. Review the scope shown for **Allow for session** or **Allow and remember** before choosing it. **Decline** denies just the request. **Stop turn** ends the current turn.
 
+While a turn is running, you can queue follow-up messages to run in order after it finishes — edit, reorder, remove, or clear them in the queue tray above the input. Claude Code, GitHub Copilot, and Antigravity CLI queues pause on turn failure, stop, or restart with one-click **Continue**; Codex uses its native thread queue alongside mid-turn **Steer**.
+
+Follow progress in the conversation. Expand a live tool summary to inspect individual calls. After a confirmed turn, choose **Worked for**, **Failed** or **Stopped** to revisit its activity. [Review a conversation](docs/user-guide.md#review-a-conversation)
+
+When you open Podium directly on the session computer via localhost, you can [preview supported files](docs/podium/experience.md#local-file-previews) outside open folders without changing any settings. Remote connections and paired sessions follow the workspace limits on the session computer. [Codex interactive previews](docs/podium/experience.md#codex-interactive-previews) have a narrow read-only exception for visualizations shared in that conversation.
+
 ### From desk to phone
 
 You start a Claude Code chat in Podium to fix a login redirect loop. By the time you step away, Claude has a patch ready and needs permission to test it.
 
-On your phone, inspect `login.ts` and check the project and command. Tap **Allow once** to run `pnpm test login.test.ts`. When the tests pass, ask Claude to cover expired sessions too.
+On your phone, inspect `login.ts` and confirm that Claude wants to run `pnpm test login.test.ts` in `/studio/web`. Choose **Allow for session** for matching `pnpm test` commands or **Allow once** for this run. When the tests pass, ask Claude to cover expired sessions too.
 
-![On the desktop, Claude asks to run the regression test. On the phone, the same conversation shows all four tests passing after the follow-up.](assets/demo/handoff.png)
+![Desktop and phone show the same Claude session waiting for approval to run pnpm test login.test.ts in /studio/web. Both offer Allow for session, Allow once, and Decline.](assets/demo/handoff.png)
 
 [Step through the demo](https://agent-maestro.joouis.dev/#demo) · [Read `login.ts` on desktop](website/public/demo/desktop.png) · [See the diff and redirect flow](assets/demo/review.png)
 
 ### Remote access
 
-1. Run **Agent Maestro: Set Up Podium Anywhere** in the VS Code window serving Podium. Set and save an **Admin API Key** if prompted.
+1. Run **Agent Maestro: Set Up Podium Anywhere** in the VS Code window serving Podium. If **Podium Setup** is already open, VS Code selects that tab. Set and save an **Admin API Key** if prompted.
 2. Choose **Forward a Port** and enter the port shown in the guide (default `23333`). Keep visibility **Private** and protocol **HTTP**. The tunnel provides HTTPS. The guide uses the clipboard to get the forwarded address.
 3. Check the address in **Ports** and scan the QR code with your phone. Sign in to the tunnel with the same GitHub account as VS Code, then sign in to Podium with the Admin key. The QR code contains only the address.
 
+If the extension host restarts with the setup tab open, run **Agent Maestro: Set Up Podium Anywhere** again and choose **Reopen Setup** to reconnect its controls. If you miss the prompt, close the tab and run the command again.
+
 Keep VS Code running. Closing the setup tab leaves the tunnel open. Use **Stop Forwarding** in **Ports** to disconnect. [Detailed setup and clipboard-free instructions](docs/user-guide.md#remote-access)
 
-**After reloading VS Code**, port forwarding may stop working even if the port still appears in **Ports**. If Podium works locally but your phone can’t connect, stop forwarding that port and [forward it again](docs/user-guide.md#reconnect-after-a-vs-code-window-reload). Scan the new QR code if the address changes.
+**After reloading VS Code** from the Command Palette or the [control API](docs/user-guide.md#reload-the-vs-code-window), port forwarding may stop working even if the port still appears in **Ports**. If Podium works locally but your phone can’t connect, stop forwarding that port and [forward it again](docs/user-guide.md#reconnect-after-a-vs-code-window-reload). Scan the new QR code if the address changes.
 
 ### Reply to an open session
 
@@ -93,7 +103,7 @@ Reading a conversation leaves the original client in control. If you started a s
 | Copilot CLI or Desktop        | Reply after the [connector](#copilot-external-replies) reports an idle session.                             |
 | Antigravity CLI               | Watch the session. Handle approvals in the original client.                                                 |
 
-When a Codex request fails, Podium shows the error in the conversation. You can send a new message once Codex is idle and its queue is empty.
+If you edit and resend a message in Codex Desktop, Podium follows the revised conversation in the same chat. When a Codex request fails, Podium shows the error in the conversation. You can send a new message once Codex is idle and its queue is empty.
 
 Look for **Work with** and the agent name before sending. Podium checks for a missing reply receipt when you reconnect. A queued reply is waiting for the original client. Sending again could duplicate it. [Session controls](docs/podium/drivers.md#capability-matrix) · [Starting and forking chats](docs/user-guide.md#start-or-fork-a-chat)
 

@@ -27,6 +27,7 @@ afterEach(() => {
 });
 
 async function renderLiveConversation({
+  agentId = "codex",
   steerable = false,
   missingIdentity = false,
   mode = "running",
@@ -36,7 +37,10 @@ async function renderLiveConversation({
   pendingMetadata = false,
   hostPage,
   hostVersion = version,
+  forkable = false,
+  deletable,
 }: {
+  agentId?: "codex" | "copilot";
   steerable?: boolean;
   missingIdentity?: boolean;
   mode?: "running" | "idle" | "replaying";
@@ -46,6 +50,8 @@ async function renderLiveConversation({
   pendingMetadata?: boolean;
   hostPage?: () => Response | Promise<Response>;
   hostVersion?: string;
+  forkable?: boolean;
+  deletable?: boolean;
 } = {}) {
   if (hostPage) {
     const meta = document.createElement("meta");
@@ -65,11 +71,11 @@ async function renderLiveConversation({
   };
   const ts = "2026-12-15T00:00:00Z";
   const row: UnifiedSession = {
-    id: peer ? "ep:peer1234:codex:one" : "codex:one",
+    id: (peer ? "ep:peer1234:" : "") + agentId + ":one",
     nativeId: "one",
     title: "Live conversation",
-    agentId: "codex",
-    source: "desktop",
+    agentId,
+    source: agentId === "copilot" ? "cli" : "desktop",
     cwd: "/project",
     status: mode === "running" ? "running" : "idle",
     controlMode: managed ? "managed" : "discovered",
@@ -83,8 +89,9 @@ async function renderLiveConversation({
       approveInteraction: false,
       interruptTurn: false,
       configureSession: false,
-      forkSession: false,
+      forkSession: forkable,
       renameSession: mode === "idle",
+      ...(deletable !== undefined ? { deleteSession: deletable } : {}),
       createSession: false,
     },
   };
@@ -115,7 +122,7 @@ async function renderLiveConversation({
       return Response.json([
         {
           id: row.agentId,
-          displayName: "Codex",
+          displayName: agentId === "copilot" ? "Copilot" : "Codex",
           installed: true,
           cliAvailable: true,
           storageReadable: true,
@@ -153,7 +160,7 @@ async function renderLiveConversation({
     close = vi.fn();
     constructor(readonly url: string) {
       super();
-      if (url.endsWith("/events")) global = this;
+      if (url.split("?")[0].endsWith("/api/v1/events")) global = this;
       else stream = this;
     }
     send(type: string, data: unknown) {
@@ -670,6 +677,47 @@ it("does not authorize a steer based only on a legacy transcript's ID", async ()
   expect(screen.getByText(/Waiting for the active turn ID/)).toBeTruthy();
 });
 
+it("keeps observed Copilot status in sync when a model step arrives after the session update", async () => {
+  const { global, row, emit } = await renderLiveConversation({
+    agentId: "copilot",
+  });
+  const upsert = (status: UnifiedSession["status"]) =>
+    act(() => {
+      global.send("session_upsert", {
+        type: "session_upsert",
+        sessionId: row.id,
+        session: { ...row, status },
+      });
+    });
+  const turnId = "copilot-interaction:a";
+  const step = (status: "running" | "idle") =>
+    act(() => emit({ type: "turn_status", turnId, status }));
+  act(() => emit({ type: "user_message", id: "a", turnId, text: "Review" }));
+  step("idle");
+  expect(screen.getByText("Working…")).toBeTruthy();
+  upsert("idle");
+  step("running");
+  step("idle");
+  expect(screen.queryByText("Working…")).toBeNull();
+  expect(screen.queryByTitle("Running")).toBeNull();
+  upsert("running");
+  expect(screen.getByText("Working…")).toBeTruthy();
+  act(() => emit({ type: "turn_status", status: "idle", sessionEnded: true }));
+  expect(screen.queryByText("Working…")).toBeNull();
+  expect(screen.queryByTitle("Running")).toBeNull();
+});
+
+it("keeps the running cue if an unowned idle arrives before a named Codex prompt", async () => {
+  const { emit } = await renderLiveConversation();
+  act(() => {
+    emit({ type: "turn_status", status: "running", turnId: "B" });
+    emit({ type: "turn_status", status: "idle" });
+  });
+  expect(screen.getByText("Working…")).toBeTruthy();
+  act(() => emit({ type: "turn_status", status: "idle", turnId: "B" }));
+  expect(screen.queryByText("Working…")).toBeNull();
+});
+
 it("retains the newly started turn through an untagged prompt", async () => {
   const { emit } = await renderLiveConversation();
   act(() => {
@@ -678,7 +726,7 @@ it("retains the newly started turn through an untagged prompt", async () => {
     emit({ type: "assistant_thinking", id: "thought", text: "working" });
     emit({ type: "turn_status", status: "idle", turnId: "a" });
   });
-  expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
+  expect(screen.getByText("Working…")).toBeTruthy();
 });
 
 it("does not settle a newer edit on a delayed completion from another turn", async () => {
@@ -906,6 +954,37 @@ it("shows slow history in batches and drops unfinished records on a stream reset
   expect(screen.getByText("Replacement")).toBeTruthy();
 });
 
+it("drops tool choices on reset before the first replay marker", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  const call = {
+    type: "tool_call",
+    kind: "command",
+    name: "Shell",
+    callId: "a",
+    status: "done",
+    input: { command: "check" },
+  };
+  const prompt = { type: "user_message", id: "a", text: "Prompt" };
+  const read = () => screen.getByRole("button", { name: "Ran check" });
+  act(() => {
+    view.emit(prompt);
+    view.emit(call);
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(1500));
+  fireEvent.click(read());
+  expect(read().getAttribute("aria-expanded")).toBe("true");
+  act(() => view.stream.send("reset", {}));
+  act(() => {
+    const stream = view.currentStream();
+    stream.onopen?.();
+    stream.send("event", { ...prompt, seq: 1, ts: view.row.updatedAt });
+    stream.send("event", { ...call, seq: 2, ts: view.row.updatedAt });
+    stream.send("replay_complete", { generation: "new" });
+  });
+  expect(read().getAttribute("aria-expanded")).toBe("false");
+});
+
 it("discards the previous session's opening batch when navigating away", async () => {
   const view = await renderLiveConversation({ mode: "replaying" });
   vi.useFakeTimers();
@@ -927,6 +1006,94 @@ it("discards the previous session's opening batch when navigating away", async (
   await act(async () => vi.advanceTimersByTimeAsync(1600));
   expect(screen.queryByText("Stale prompt")).toBeNull();
   expect(screen.getByText("Fresh prompt")).toBeTruthy();
+});
+
+it("stages resume records until the generation matches and retires reused cursors", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => {
+    view.emit({ type: "user_message", id: "a", text: "First prompt" });
+    view.stream.send("replay_complete", {
+      generation: "v1",
+      outcomePages: true,
+    });
+  });
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  expect(resumed.url).toContain("outcomeFrom=1");
+  act(() => {
+    resumed.onopen?.();
+    view.emit({ type: "assistant_text", id: "b", text: "Stale answer" });
+  });
+  expect(screen.queryByText("Stale answer")).toBeNull();
+  act(() => resumed.send("replay_complete", { generation: "v2" }));
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+  act(() => {
+    resumed.send("event", {
+      type: "assistant_text",
+      seq: 3,
+      text: "Stale answer",
+    });
+    view.currentStream().send("replay_complete", {});
+  });
+  expect(screen.queryByText("Stale answer")).toBeNull();
+});
+
+it("refreshes the window if outcome-aware paging disappears during resume", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => {
+    view.emit({ type: "user_message", id: "a", text: "First prompt" });
+    view.stream.send("replay_complete", {
+      generation: "v1",
+      outcomePages: true,
+    });
+  });
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  act(() => {
+    resumed.onopen?.();
+    resumed.send("replay_complete", { generation: "v1" });
+  });
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+});
+
+it("restarts a partial replay when the first version arrives on resume", async () => {
+  const view = await renderLiveConversation({ mode: "replaying" });
+  vi.useFakeTimers();
+  act(() => view.emit({ type: "user_message", id: "old", text: "Old prompt" }));
+  act(() => view.stream.onerror?.());
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  const resumed = view.currentStream();
+  expect(resumed.url).toContain("afterSeq=1");
+  act(() => {
+    resumed.onopen?.();
+    view.emit({ type: "assistant_text", id: "b", text: "Replacement answer" });
+  });
+  // The staged record extends the opening deadline without becoming visible.
+  await act(async () => vi.advanceTimersByTimeAsync(14_000));
+  expect(resumed.close).not.toHaveBeenCalled();
+  expect(screen.queryByText("Replacement answer")).toBeNull();
+  act(() => resumed.send("replay_complete", { generation: "new" }));
+  expect(resumed.close).toHaveBeenCalled();
+  expect(view.currentStream().url).toContain("afterSeq=0");
+  act(() => {
+    const stream = view.currentStream();
+    stream.send("event", {
+      type: "user_message",
+      id: "new",
+      seq: 1,
+      text: "New prompt",
+      ts: view.row.updatedAt,
+    });
+    stream.send("replay_complete", { generation: "new" });
+  });
+  expect(screen.queryByText("Old prompt")).toBeNull();
+  expect(screen.getByText("New prompt")).toBeTruthy();
 });
 
 it("keeps a partial replay through a disconnect and resumes from its cursor", async () => {
@@ -999,7 +1166,7 @@ it("shows the confirmed rename in the header without waiting for the next idle p
     ...row,
     title: "Revised title",
   });
-  fireEvent.click(screen.getByRole("heading", { name: row.title }));
+  fireEvent.click(screen.getByRole("button", { name: /Rename session/ }));
   fireEvent.change(screen.getByLabelText("Session title"), {
     target: { value: "Revised title" },
   });
@@ -1041,9 +1208,7 @@ it("opens current files on the conversation owner and keeps the composer and eve
   await screen.findByText("Open plan");
   expect(load).toHaveBeenCalledWith(
     row.id,
-    "second",
-    "plan.md",
-    undefined,
+    { ownerNodeId: "second", path: "plan.md" },
     expect.any(AbortSignal),
   );
   expect(location.href).not.toContain("plan.md");
@@ -1053,6 +1218,116 @@ it("opens current files on the conversation owner and keeps the composer and eve
   expect(input).toHaveProperty("value", "keep draft");
   expect(stream.close).not.toHaveBeenCalled();
 });
+
+it("opens a Codex visualization only on demand and retires it for Raw and close", async () => {
+  const { emit, row } = await renderLiveConversation({
+    mode: "idle",
+    peer: true,
+  });
+  const path = String.raw`C:\Codex\visualizations\2026\12\23\one\chart_1.html`;
+  const marker = `\uE200visualize\uE202${JSON.stringify({ path, title: "Turn flow", mode: "wide" })}\uE201`;
+  const content = "<button>Demo</button>";
+  const load = vi
+    .spyOn(api, "fetchPreview")
+    .mockResolvedValue({ kind: "visualization", path, content });
+  act(() => {
+    emit({ type: "user_message", id: "prompt", text: marker });
+    emit({
+      type: "assistant_text",
+      phase: "final",
+      id: "answer",
+      text: `Summary\n\n${marker}\n\n~~~\n\n${marker}\n\n~~~`,
+    });
+  });
+  const card = await screen.findByRole("button", {
+    name: /Interactive preview Turn flow/,
+  });
+  expect(load).not.toHaveBeenCalled();
+  fireEvent.click(card);
+  const frame = await screen.findByTitle("Interactive visualization");
+  expect(load).toHaveBeenCalledWith(
+    row.id,
+    { ownerNodeId: "second", path, kind: "visualization", messageId: "answer" },
+    expect.any(AbortSignal),
+  );
+  expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+  expect(frame.getAttribute("src")).toBe("/podium/visualization");
+  expect(frame.hasAttribute("srcdoc")).toBe(false);
+  fireEvent.click(screen.getByText("Raw"));
+  expect(frame.isConnected).toBe(false);
+  expect(
+    document.querySelector("[data-preview-body] pre")?.textContent,
+  ).toContain(content);
+  fireEvent.click(screen.getByText("Preview"));
+  expect(screen.getByTitle("Interactive visualization")).not.toBe(frame);
+  fireEvent.keyDown(screen.getByLabelText("Back to conversation"), {
+    key: "Escape",
+  });
+  expect(screen.queryByTitle("Interactive visualization")).toBeNull();
+  expect(screen.queryByLabelText("Resource preview")).toBeNull();
+  expect(load).toHaveBeenCalledOnce();
+
+  load.mockRejectedValueOnce(new api.ApiError(400, "Unknown preview type"));
+  fireEvent.click(card);
+  await screen.findByText(/Update Agent Maestro on the session computer/);
+  expect(screen.queryByText("Review access")).toBeNull();
+  fireEvent.click(screen.getByLabelText("Back to conversation"));
+  expect(screen.queryByLabelText("Resource preview")).toBeNull();
+});
+
+it.each(["<p>Chart</p>", ""])(
+  "keeps the visualization readable without running scripts when isolation is unavailable (%s)",
+  async (markup) => {
+    const { emit } = await renderLiveConversation({ mode: "idle", peer: true });
+    const path = "/chart.html";
+    const content = markup + "<script>render()</script>";
+    vi.spyOn(api, "fetchPreview").mockResolvedValue({
+      kind: "visualization",
+      path,
+      content,
+    });
+    act(() => {
+      emit({
+        type: "assistant_text",
+        phase: "final",
+        id: "answer",
+        text: '\uE200visualize\uE202{"path":"/chart.html"}\uE201',
+      });
+    });
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /Interactive preview chart.html/,
+      }),
+    );
+    const frame = (await screen.findByTitle(
+      "Interactive visualization",
+    )) as HTMLIFrameElement;
+    const child = {} as Window;
+    vi.spyOn(frame, "contentWindow", "get").mockReturnValue(child);
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: child,
+          origin: "null",
+          data: "podium-visualization-static",
+        }),
+      );
+    });
+    expect(frame.isConnected).toBe(false);
+    expect(
+      screen.getByText(/could not confirm network isolation/),
+    ).toBeTruthy();
+    if (markup) {
+      const preview = screen.getByTitle("Static HTML preview");
+      expect(preview.getAttribute("sandbox")).toBe("");
+      expect(preview.getAttribute("srcdoc")).not.toContain("<script>");
+      fireEvent.click(screen.getByText("Raw"));
+    }
+    expect(
+      document.querySelector("[data-preview-body] pre")?.textContent,
+    ).toContain(content);
+  },
+);
 
 it.each(["sign-out", "node_mismatch", "auth_error"])(
   "retires an open document immediately on %s",
@@ -1139,12 +1414,11 @@ it("preserves the preview through a disconnect and waits for the same computer b
   vi.useRealTimers();
   await screen.findByText("Next report");
   expect(load).toHaveBeenCalledTimes(2);
-  expect(load.mock.calls[1].slice(0, 4)).toEqual([
+  expect(load).toHaveBeenLastCalledWith(
     view.row.id,
-    "second",
-    "more.md",
-    "/project/doc.md",
-  ]);
+    { ownerNodeId: "second", path: "more.md", relativeTo: "/project/doc.md" },
+    expect.any(AbortSignal),
+  );
   expect(screen.getByLabelText("Back to previous file")).toBeTruthy();
 });
 
@@ -2592,4 +2866,634 @@ it("shows the neutral reconnecting notice on peer stream_dropped and probes degr
     });
   });
   expect(screen.queryByTestId("peer-stream-error-banner")).toBeNull();
+});
+
+it("runs Fork and Delete dialogs with default Cancel focus, in-flight Escape protection, error retention, SSE deleted cleanup, and bufferedDeletedIds handling", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  // 1. Fork dialog: optional title, submitting, uncertain fork Open fork button.
+  fireEvent.change(screen.getByLabelText("Message input"), {
+    target: { value: "unsent draft text" },
+  });
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  const forkMenuItem = await screen.findByRole("menuitem", { name: "Fork" });
+  await waitFor(() =>
+    expect(forkMenuItem.getAttribute("aria-disabled")).not.toBe("true"),
+  );
+  fireEvent.click(forkMenuItem);
+  const forkTitleInput = (await screen.findByLabelText(
+    /New session title/i,
+  )) as HTMLInputElement;
+  expect(forkTitleInput.placeholder).toContain("Live conversation");
+  fireEvent.change(forkTitleInput, { target: { value: "  My branch  " } });
+
+  const forkSpy = vi
+    .spyOn(api, "forkSession")
+    .mockRejectedValueOnce(
+      new api.ApiError(
+        503,
+        "Fork timed out",
+        "runtime_unavailable",
+        "codex:uncertain-child",
+      ),
+    );
+  fireEvent.click(screen.getByRole("button", { name: "Fork session" }));
+  await waitFor(() => {
+    expect(
+      screen.getByTestId("open-uncertain-fork-dialog-button"),
+    ).toBeTruthy();
+  });
+  expect(forkSpy).toHaveBeenCalledWith(view.row.id, {
+    clientRequestId: expect.any(String),
+    title: "My branch",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+  // 2. Delete dialog: default focus on Cancel, Codex + unsent draft warnings,
+  // Escape blocked while submitting, error kept inside dialog, then success closes dialog
+  // and announces "Session deleted".
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  const cancelBtn = await screen.findByRole("button", { name: "Cancel" });
+  expect(document.activeElement).toBe(cancelBtn);
+  expect(
+    screen.getByText(/unsent reply draft in this tab will also be discarded/i),
+  ).toBeTruthy();
+  expect(screen.getByText(/spawned subagent threads/i)).toBeTruthy();
+
+  let rejectDelete!: (err: unknown) => void;
+  const deleteSpy = vi.spyOn(api, "deleteSession").mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  const deleteDialog = screen.getByRole("dialog", { name: "Delete session" });
+  fireEvent.keyDown(deleteDialog, { key: "Escape" });
+  // Still open while submitting.
+  expect(screen.getByRole("dialog", { name: "Delete session" })).toBeTruthy();
+
+  await act(async () => {
+    rejectDelete(
+      new api.ApiError(409, "Open in another Codex terminal", "session_busy"),
+    );
+  });
+  await waitFor(() => {
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((el) =>
+          el.textContent?.includes("Open in another Codex terminal"),
+        ),
+    ).toBe(true);
+  });
+
+  // Now succeed -> dialog closes, session removed, live status announces "Session deleted".
+  deleteSpy.mockResolvedValueOnce({
+    deleted: true,
+    sessionId: view.row.id,
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+  expect(deleteSpy).toHaveBeenLastCalledWith(view.row.id, "first");
+  await waitFor(() => {
+    expect(
+      screen
+        .getAllByRole("status")
+        .some((el) => el.textContent?.includes("Session deleted")),
+    ).toBe(true);
+  });
+  // Deleted session is cleared from view (no draft leaked back).
+  expect(screen.queryByLabelText("Message input")).toBeNull();
+});
+
+it("applies endpoint_sessions_sync bufferedDeletedIds before mergeSessionSnapshot and retires Delete dialog on peer identity change", async () => {
+  const view = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+    deletable: true,
+  });
+
+  // Open Delete dialog, then peer changes identity (node_mismatch) -> dialog retires cleanly.
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  const deleteMenuItem = await screen.findByRole("menuitem", {
+    name: "Delete",
+  });
+  await waitFor(() =>
+    expect(deleteMenuItem.getAttribute("aria-disabled")).not.toBe("true"),
+  );
+  fireEvent.click(deleteMenuItem);
+  expect(
+    await screen.findByRole("dialog", { name: "Delete session" }),
+  ).toBeTruthy();
+
+  await act(async () => {
+    view.currentGlobal().send("endpoint_status", {
+      endpointId: view.machine.id,
+      status: "node_mismatch",
+      lastError: "Peer identity changed",
+      node: { nodeId: "different-node" },
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+
+  // Reconnect peer and send endpoint_sessions_sync carrying bufferedDeletedIds for
+  // the currently selected session -> selected session is evicted cleanly.
+  await act(async () => {
+    view.currentGlobal().send("endpoint_status", {
+      endpointId: view.machine.id,
+      status: "connected",
+      node: { nodeId: view.machine.nodeId },
+    });
+    view.currentGlobal().send("endpoint_sessions_sync", {
+      endpointId: view.machine.id,
+      sessions: [],
+      bufferedDeletedIds: [view.row.id],
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByLabelText("Message input")).toBeNull();
+  });
+});
+
+it("does not misclassify non-delete session_removed while DELETE is in flight, and closes non-submitting Delete/Fork dialogs on cross-tab delete", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  // 1. Open Delete dialog and start submitting; an ordinary session_removed (without deleted: true)
+  // must NOT swallow the HTTP DELETE failure or announce "Session deleted".
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+  let rejectDelete!: (err: unknown) => void;
+  vi.spyOn(api, "deleteSession").mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      reason: "Turn 1 failed",
+    });
+  });
+
+  // Delete dialog stays open (submitting) until HTTP settles; no false "Session deleted".
+  expect(screen.getByRole("dialog", { name: "Delete session" })).toBeTruthy();
+  expect(
+    screen
+      .queryAllByRole("status")
+      .some((el) => el.textContent?.includes("Session deleted")),
+  ).toBe(false);
+
+  await act(async () => {
+    rejectDelete(
+      new api.ApiError(
+        504,
+        "Delete outcome unknown",
+        "endpoint_outcome_unknown",
+      ),
+    );
+  });
+  await waitFor(() => {
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((el) => el.textContent?.includes("Delete outcome unknown")),
+    ).toBe(true);
+  });
+
+  // 2. While Delete dialog is open (not submitting), a cross-tab explicit deleted: true closes it silently.
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      deleted: true,
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+});
+
+it("ignores a delayed DELETE rejection after cross-tab sign-out on the same host", async () => {
+  await renderLiveConversation({
+    mode: "idle",
+    deletable: true,
+  });
+
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+  let rejectDelete!: (err: unknown) => void;
+  vi.spyOn(api, "deleteSession").mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+  // Simulate cross-tab sign-out broadcast, then resolve auth back on the same host.
+  const signOutBc = new BroadcastChannel("podium:sign-out");
+  await act(async () => {
+    signOutBc.postMessage({ type: "sign-out" });
+  });
+  signOutBc.close();
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+
+  await act(async () => {
+    rejectDelete(new api.ApiError(500, "Late stale failure", "internal_error"));
+  });
+  // Stale rejection must NOT reopen the retired Delete dialog.
+  expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+});
+
+it("does not trap a submitting Delete dialog across an ordinary SSE reconnect and retires Fork dialog on cross-tab delete", async () => {
+  const view = await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  // 1. Start Delete submit, trigger an ordinary SSE error + reconnect, then reject DELETE.
+  // Dialog must exit submitting state and surface the error instead of staying trapped.
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+  let rejectDelete!: (err: unknown) => void;
+  vi.spyOn(api, "deleteSession").mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+
+  await act(async () => {
+    view.currentGlobal().onerror?.();
+    view.currentGlobal().onopen?.();
+  });
+
+  await act(async () => {
+    rejectDelete(
+      new api.ApiError(504, "Reconnect test error", "endpoint_outcome_unknown"),
+    );
+  });
+  await waitFor(() => {
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((el) => el.textContent?.includes("Reconnect test error")),
+    ).toBe(true);
+  });
+  expect(
+    (screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+
+  // 2. Open Fork dialog (non-submitting); cross-tab explicit delete closes it silently.
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork" }));
+  expect(screen.getByRole("dialog", { name: "Fork session" })).toBeTruthy();
+
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      deleted: true,
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Fork session" })).toBeNull();
+  });
+});
+
+it("retires an open remote DeleteSessionDialog when endpoint_status SSE clears hasApiKey", async () => {
+  const view = await renderLiveConversation({
+    peer: true,
+    mode: "idle",
+    deletable: true,
+  });
+
+  fireEvent.click(screen.getByTestId("session-actions-button"));
+  const deleteMenuItem = await screen.findByRole("menuitem", {
+    name: "Delete",
+  });
+  await waitFor(() =>
+    expect(deleteMenuItem.getAttribute("aria-disabled")).not.toBe("true"),
+  );
+  fireEvent.click(deleteMenuItem);
+  expect(
+    await screen.findByRole("dialog", { name: "Delete session" }),
+  ).toBeTruthy();
+
+  await act(async () => {
+    view.currentGlobal().send("endpoint_status", {
+      endpointId: view.machine.id,
+      hasApiKey: false,
+      status: "connected",
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+});
+
+it("restores focus to the actions trigger when cancelling Fork or Delete opened from the desktop popover", async () => {
+  await renderLiveConversation({
+    mode: "idle",
+    forkable: true,
+    deletable: true,
+  });
+
+  const actionsTrigger = screen.getByTestId("session-actions-button");
+
+  // Fork dialog Cancel restores focus to the header overflow trigger.
+  fireEvent.click(actionsTrigger);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Fork" }));
+  expect(screen.getByRole("dialog", { name: "Fork session" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Fork session" })).toBeNull();
+  });
+  expect(document.activeElement).toBe(actionsTrigger);
+
+  // Delete dialog Cancel restores focus to the header overflow trigger.
+  fireEvent.click(actionsTrigger);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  expect(screen.getByRole("dialog", { name: "Delete session" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Delete session" })).toBeNull();
+  });
+  expect(document.activeElement).toBe(actionsTrigger);
+});
+
+it("merges SSE queue_state snapshots by (generation, revision), ignores stale revisions, accepts new generation, and clears queue on confirmed delete", async () => {
+  const view = await renderLiveConversation({
+    agentId: "copilot",
+    mode: "running",
+    managed: true,
+    deletable: true,
+  });
+
+  // Emit generation "g1" revision 2 via SSE.
+  await act(async () => {
+    view.currentStream().send("queue_state", {
+      sessionId: view.row.id,
+      backend: "host",
+      generation: "g1",
+      revision: 2,
+      items: [
+        {
+          id: "q1",
+          text: "Rev 2 item",
+          status: "queued",
+          createdAt: "2026-12-15T00:00:01Z",
+          updatedAt: "2026-12-15T00:00:01Z",
+          editable: true,
+        },
+      ],
+      paused: false,
+      canResume: false,
+      writable: true,
+      canEnqueue: true,
+    });
+  });
+  expect(screen.getByText("Rev 2 item")).toBeTruthy();
+
+  // Stale revision 1 in same generation MUST be ignored.
+  await act(async () => {
+    view.currentStream().send("queue_state", {
+      sessionId: view.row.id,
+      backend: "host",
+      generation: "g1",
+      revision: 1,
+      items: [
+        {
+          id: "q0",
+          text: "Stale rev 1 item",
+          status: "queued",
+          createdAt: "2026-12-15T00:00:00Z",
+          updatedAt: "2026-12-15T00:00:00Z",
+          editable: true,
+        },
+      ],
+      paused: false,
+      canResume: false,
+      writable: true,
+      canEnqueue: true,
+    });
+  });
+  expect(screen.getByText("Rev 2 item")).toBeTruthy();
+  expect(screen.queryByText("Stale rev 1 item")).toBeNull();
+
+  // New generation "g2" with lower revision 1 MUST be accepted (server restart).
+  await act(async () => {
+    view.currentStream().send("queue_state", {
+      sessionId: view.row.id,
+      backend: "host",
+      generation: "g2",
+      revision: 1,
+      items: [
+        {
+          id: "q2",
+          text: "Restarted gen 2 item",
+          status: "queued",
+          createdAt: "2026-12-15T00:01:00Z",
+          updatedAt: "2026-12-15T00:01:00Z",
+          editable: true,
+        },
+      ],
+      paused: true,
+      pauseReason: "restarted",
+      canResume: true,
+      writable: true,
+      canEnqueue: true,
+    });
+  });
+  expect(screen.getByText("Restarted gen 2 item")).toBeTruthy();
+
+  // Confirmed deletion clears the queue tray cleanly.
+  await act(async () => {
+    view.currentGlobal().send("session_removed", {
+      type: "session_removed",
+      sessionId: view.row.id,
+      deleted: true,
+    });
+  });
+  await waitFor(() => {
+    expect(screen.queryByTestId("session-queue-tray")).toBeNull();
+  });
+});
+
+it("refreshes session queue snapshot on 409 queue_conflict during normal Send", async () => {
+  const fetchQueueSpy = vi.spyOn(api, "fetchSessionQueue");
+  const sendSpy = vi.spyOn(api, "sendSessionMessage");
+  try {
+    const view = await renderLiveConversation({
+      agentId: "codex",
+      mode: "idle",
+      managed: false,
+    });
+    const coldSnap = {
+      sessionId: view.row.id,
+      backend: "native" as const,
+      generation: "g-codex",
+      revision: 5,
+      items: [
+        {
+          id: "cx-cold-1",
+          text: "Persisted Codex prompt",
+          status: "queued" as const,
+          createdAt: "2026-12-15T00:00:00Z",
+          updatedAt: "2026-12-15T00:00:00Z",
+          editable: true,
+        },
+      ],
+      paused: true,
+      pauseReason: "native_resumes_on_load" as const,
+      canResume: true,
+      writable: true,
+      canEnqueue: false,
+    };
+    sendSpy.mockRejectedValueOnce(
+      new api.ApiError(409, "Codex has queued messages", "queue_conflict"),
+    );
+    fetchQueueSpy.mockResolvedValueOnce(coldSnap);
+
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "Normal send" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(fetchQueueSpy).toHaveBeenCalledWith(view.row.id);
+    });
+    expect(await screen.findByText("Persisted Codex prompt")).toBeTruthy();
+  } finally {
+    fetchQueueSpy.mockRestore();
+    sendSpy.mockRestore();
+  }
+});
+
+it("refreshes session queue snapshot when an externally locked Host session unlocks", async () => {
+  const fetchQueueSpy = vi.spyOn(api, "fetchSessionQueue");
+  try {
+    const view = await renderLiveConversation({
+      agentId: "copilot",
+      mode: "idle",
+      managed: false,
+    });
+
+    const lockedRow: UnifiedSession = {
+      ...view.row,
+      lockState: "busy",
+      lockReason: "Open in another terminal",
+      capabilities: {
+        ...view.row.capabilities,
+        sendMessage: false,
+        queueMessage: false,
+      },
+    };
+    const unlockedRow: UnifiedSession = {
+      ...view.row,
+      lockState: undefined,
+      lockReason: undefined,
+      capabilities: {
+        ...view.row.capabilities,
+        sendMessage: true,
+        queueMessage: true,
+      },
+    };
+
+    const lockedSnap = {
+      sessionId: view.row.id,
+      backend: "host" as const,
+      generation: "g-lock",
+      revision: 2,
+      items: [
+        {
+          id: "q-lock-1",
+          text: "Paused while busy",
+          status: "queued" as const,
+          createdAt: "2026-12-15T00:00:00Z",
+          updatedAt: "2026-12-15T00:00:00Z",
+          editable: true,
+        },
+      ],
+      paused: true,
+      pauseReason: "session_busy" as const,
+      lastError: "Open in another terminal",
+      canResume: false,
+      writable: false,
+      canEnqueue: false,
+    };
+    const unlockedSnap = {
+      ...lockedSnap,
+      revision: 3,
+      canResume: true,
+      writable: true,
+      canEnqueue: true,
+    };
+
+    // First keep the session locked while both `session_upsert` (lock) and
+    // `queue_state` arrive; only after unlocking should `fetchSessionQueue`
+    // return the writable snapshot.
+    fetchQueueSpy.mockResolvedValue(lockedSnap);
+
+    await act(async () => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: view.row.id,
+        session: lockedRow,
+      });
+      view.currentStream().send("queue_state", lockedSnap);
+    });
+
+    expect(await screen.findByText("Paused while busy")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    const callsWhileLocked = fetchQueueSpy.mock.calls.length;
+
+    // External client exits -> session unlocks via session_upsert -> App re-fetches queue.
+    fetchQueueSpy.mockResolvedValueOnce(unlockedSnap);
+    await act(async () => {
+      view.currentGlobal().send("session_upsert", {
+        type: "session_upsert",
+        sessionId: view.row.id,
+        session: unlockedRow,
+      });
+    });
+
+    await waitFor(() => {
+      expect(fetchQueueSpy.mock.calls.length).toBeGreaterThan(callsWhileLocked);
+    });
+    expect(
+      await screen.findByRole("button", { name: "Continue" }),
+    ).toBeTruthy();
+  } finally {
+    fetchQueueSpy.mockRestore();
+  }
 });

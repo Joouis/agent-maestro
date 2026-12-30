@@ -75,6 +75,6 @@ export const WorkspaceUpdateResponseSchema = z.object({
     .describe("Current workspace folders after update"),
 });
 
-export const CloseWorkspacesResponseSchema = z.object({
+export const WorkspaceActionResponseSchema = z.object({
   message: z.string().describe("Status message"),
 });

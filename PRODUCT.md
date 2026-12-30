@@ -47,7 +47,7 @@ Podium reads native session history and uses each agent's supported controls. Ag
 - The [proxy client list](README.md#2-configure-your-client) and the [Podium agent matrix](docs/podium/drivers.md#capability-matrix) differ. Podium supports Codex, Claude Code, GitHub Copilot and Antigravity CLI. Controls depend on the client, owner and current turn. An idle conversation may still be read-only.
 - One host is the default. [Multiple endpoints](docs/podium/endpoints.md) are experimental. The owning computer resolves file paths, applies permissions and executes actions. Two sessions can have the same title.
 - Remote Podium requires an Admin API Key. Direct local model access can remain keyless when only an Admin key is configured. Follow the [access matrix](README.md#access-and-authentication) for every other combination.
-- [Outside-workspace access](docs/podium/experience.md#local-file-previews) is a persistent setting on the owner. It also affects writes, New Chat directories and workspace changes. Show the computer and scope before confirmation.
+- [Direct local previews](docs/podium/experience.md#local-file-previews) can read supported files outside open folders. Remote connections and paired sessions need the owner’s persistent setting for ordinary file links. [Codex visualizations](docs/podium/experience.md#codex-interactive-previews) shared in a final answer have a read-only exception limited to that thread. The setting also affects writes, New Chat directories and workspace changes. Show the computer and scope before confirmation.
 - [Reading positions and drafts](docs/podium/experience.md#where-state-lives) live in the current tab. Pins and New Chat preferences live on the serving host. A reload can discard unsent work. A suspended browser may need [Web Push](docs/podium/notifications.md) to alert its user.
 
 ## Brand Commitments
@@ -56,7 +56,7 @@ Podium reads native session history and uses each agent's supported controls. Ag
 
 ## Evidence on Hand
 
-The [walkthrough](website/public/demo/handoff.gif) uses the production Podium UI with a fictional session and an illustrated alert. The [desktop view](website/public/demo/desktop.png) and [code review](assets/demo/review.png) show the same fix. The [earlier setup recording](assets/configure-claude-code-demo.gif) covers Claude Code configuration. Check the [changelog](CHANGELOG.md) for released capabilities, the [release checklist](docs/v3-release-checklist.md) for validation and the [roadmap](docs/podium/roadmap.md) for unfinished work.
+The [walkthrough](website/public/demo/handoff.gif) uses the production Podium UI with a fictional session and an illustrated alert. The [desktop view](website/public/demo/desktop.png) and [code review](assets/demo/review.png) show the same fix. The [earlier setup recording](assets/configure-claude-code-demo.gif) covers Claude Code configuration. Check the [changelog](CHANGELOG.md) for released capabilities, the [v3 launch results](docs/v3-release-checklist.md) for historical evidence and the [roadmap](docs/podium/roadmap.md) for unfinished work. Use the [release validation checklist](docs/testing.md#release-validation) for a new candidate.
 
 ## Product Principles
 

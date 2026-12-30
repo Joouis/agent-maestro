@@ -11,6 +11,11 @@ import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
+  TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+} from "../turnJournal";
+import {
   type AgentCapabilities,
   AgentControlError,
   type AgentInfo,
@@ -38,6 +43,8 @@ import {
   type SessionStatus,
   type SessionStreamEvent,
   type ToolKind,
+  type TurnFinishOutcome,
+  type TurnFinishedEvent,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -55,6 +62,7 @@ import { defaultIsPidAlive, isCrossOsClaudeMount } from "./claudeHookConfig";
 import {
   type ClaudeControlRequestMessage,
   type ClaudePermissionSuggestion,
+  ClaudePromptWriteError,
   type ClaudeResultMessage,
   ClaudeStreamClient,
   type ClaudeStreamClientOptions,
@@ -70,14 +78,17 @@ import {
 import {
   FORK_SOURCE_MAX_BYTES,
   O_NOFOLLOW_FLAG,
+  O_NONBLOCK_FLAG,
   SAFE_NATIVE_ID_PATTERN,
   type SerializedCwdIdentity,
   assertSafeDescendantDir,
+  checkExactCaseEntry,
   deriveForkTitle,
   isCrossOsStorageHome,
   mapDescendantToCanonicalRoot,
   openSafeRegularFile,
   parseSerializedCwdIdentity,
+  probePidLiveness,
   reverifyDirIdentity,
   serializeCwdIdentity,
   unlinkOwnedStagingFile,
@@ -96,6 +107,8 @@ const READ_ONLY_CLAUDE_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: false,
   createSession: false,
+  deleteSession: false,
+  queueMessage: false,
 };
 
 const DISCOVERED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -109,6 +122,8 @@ const DISCOVERED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   renameSession: true,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
+  queueMessage: true,
 };
 
 const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -122,6 +137,8 @@ const MANAGED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   renameSession: true,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
+  queueMessage: true,
 };
 
 const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
@@ -135,7 +152,11 @@ const ATTACHED_CLAUDE_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: false,
   createSession: false,
+  deleteSession: false,
+  queueMessage: false,
 };
+
+const CLAUDE_DELETE_CLOSE_TIMEOUT_MS = 5_000;
 
 const CLAUDE_CONFIG_CATALOG_TTL_MS = 60_000;
 
@@ -401,17 +422,19 @@ interface ActiveTailState {
   nativeId: string;
   tailer: JsonlTailer;
   normalizer: ClaudeTranscriptNormalizer;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   session: UnifiedSession;
   lastTurnSignal?: "running" | "idle";
   lastMtimeMs: number;
   lastSize: number;
-  reading: Promise<void> | null;
+  reading: Promise<boolean> | null;
   pendingRead: boolean;
   pendingEmit: boolean;
 }
 
 interface ClaudeRuntimeState {
+  journal?: TurnJournal;
   nativeId: string;
   client: ClaudeStreamClient;
   connSeq: number;
@@ -419,6 +442,8 @@ interface ClaudeRuntimeState {
   cwd: string;
   status: SessionStatus;
   interruptRequested: boolean;
+  /** UUID of the active human turn dispatched by Agent Maestro (used to ignore unrelated background results). */
+  activeUserMessageUuid?: string;
   idleTimer?: NodeJS.Timeout;
   idleMessageId?: string;
 }
@@ -1047,6 +1072,7 @@ export class ClaudeTranscriptNormalizer {
   private config: SessionConfig = {};
   private cwd = "";
   private source = "cli";
+  private gotSource = false;
   private createdAt: string;
   private updatedAt: string;
   private lastTurnSignal?: "running" | "idle";
@@ -1088,8 +1114,12 @@ export class ClaudeTranscriptNormalizer {
     if (cwd && !this.cwd) {
       this.cwd = cwd;
     }
-    if (rec.entrypoint !== undefined && this.source === "cli") {
-      this.source = normalizeSource(rec.entrypoint);
+    if (!this.gotSource) {
+      const entrypoint = asString(rec.entrypoint)?.trim();
+      if (entrypoint) {
+        this.source = normalizeSource(entrypoint);
+        this.gotSource = true;
+      }
     }
 
     const ts = asString(rec.timestamp) ?? this.updatedAt;
@@ -1336,6 +1366,9 @@ export class ClaudeTranscriptNormalizer {
           ...(this.currentTurnId ? { turnId: this.currentTurnId } : {}),
           type: "turn_status",
           status: "idle",
+          ...(this.currentTurnId
+            ? { completion: { outcome: "interrupted" as const } }
+            : {}),
         },
       ];
     }
@@ -1543,9 +1576,12 @@ async function scanClaudeSessionMetadata(
         if (cwd && !meta.cwd) {
           meta.cwd = cwd;
         }
-        if (!gotSource && rec.entrypoint !== undefined) {
-          meta.source = normalizeSource(rec.entrypoint);
-          gotSource = true;
+        if (!gotSource) {
+          const entrypoint = asString(rec.entrypoint)?.trim();
+          if (entrypoint) {
+            meta.source = normalizeSource(entrypoint);
+            gotSource = true;
+          }
         }
         const ts = asString(rec.timestamp);
         if (!gotCreatedAt && ts) {
@@ -1961,6 +1997,7 @@ export class ClaudeDriver implements AgentDriver {
   private readonly isAwayModeActiveFn: () => boolean;
   private readonly getHookSecretGenerationFn: () => number;
   private onPendingInteractionsChangedFn?: () => void;
+  private onTurnFinishedFn?: (event: TurnFinishedEvent) => void;
   private readonly claudeCommand: string;
   private readonly checkCliAvailableFn: () => Promise<boolean>;
   private readonly getCliVersionCached: (
@@ -2040,6 +2077,19 @@ export class ClaudeDriver implements AgentDriver {
   }>;
   /** Tracks whether the local Claude CLI rejected `--allow-dangerously-skip-permissions` (e.g. root outside sandbox). */
   private allowBypassFlagUnsupported = false;
+  private readonly customIsPidAliveProvided: boolean;
+  /** Per-session monotonic generation bumped on confirmed delete to discard stale async snapshots. */
+  private readonly deleteGeneration = new Map<string, number>();
+  /** Global monotonic delete epoch and per-session last-deleted epoch for exact uncached-read invalidation. */
+  private deleteEpoch = 0;
+  private readonly lastDeletedEpoch = new Map<string, number>();
+  /** Managed clients currently closing for delete, retained until observed OS child exit. */
+  private readonly closingClientsBySession = new Map<
+    string,
+    Set<ClaudeStreamClient>
+  >();
+  /** Clients silently closed during delete so `handleClientClosed` skips upserts. */
+  private readonly silentClosingClients = new WeakSet<ClaudeStreamClient>();
   private cliAvailable: boolean | undefined;
   private canonicalCrossOsCache?: { home: string; crossOs: boolean };
   private disposed = false;
@@ -2086,6 +2136,7 @@ export class ClaudeDriver implements AgentDriver {
             probeCliVersion(this.claudeCommand, { platform: this.platform }));
     this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.isPidAliveFn = options.isPidAlive ?? defaultIsPidAlive;
+    this.customIsPidAliveProvided = Boolean(options.isPidAlive);
     this.createClientFn =
       options.createStreamClient ?? ((opts) => new ClaudeStreamClient(opts));
     this.isTrustedWorkspacePathFn = options.isTrustedWorkspacePath;
@@ -2095,6 +2146,28 @@ export class ClaudeDriver implements AgentDriver {
   /** Wires a late-bound SessionHub notification callback after hub construction. */
   setOnPendingInteractionsChanged(callback: () => void): void {
     this.onPendingInteractionsChangedFn = callback;
+  }
+
+  setOnTurnFinished(callback: (event: TurnFinishedEvent) => void): void {
+    this.onTurnFinishedFn = callback;
+  }
+
+  hasActiveManagedTurn(nativeId: string): boolean {
+    if (
+      this.spawningRuntimes.has(nativeId) ||
+      this.pendingRuntimes.has(nativeId) ||
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0
+    ) {
+      return true;
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (!runtime) {
+      return false;
+    }
+    return (
+      runtime.status === "running" ||
+      this.getPendingInteractions(nativeId).length > 0
+    );
   }
 
   hasPendingInteractions(): boolean {
@@ -2297,6 +2370,188 @@ export class ClaudeDriver implements AgentDriver {
     return filePath ? this.metaCache.get(filePath)?.lastMessageId : undefined;
   }
 
+  private hasFilenameHeaderMismatch(nativeId: string): boolean {
+    const filePath = this.idToPath.get(nativeId);
+    if (filePath && nativeIdFromFilename(filePath) !== nativeId) {
+      return true;
+    }
+    const active = this.activeTails.get(nativeId);
+    if (active && nativeIdFromFilename(active.filePath) !== nativeId) {
+      return true;
+    }
+    for (const [fp, entry] of this.metaCache.entries()) {
+      if (
+        entry.nativeId === nativeId &&
+        nativeIdFromFilename(fp) !== nativeId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isPidAliveForDelete(pid: number): "alive" | "dead" | "unknown" {
+    if (this.customIsPidAliveProvided) {
+      try {
+        return this.isPidAliveFn(pid) ? "alive" : "dead";
+      } catch {
+        return "unknown";
+      }
+    }
+    return probePidLiveness(pid);
+  }
+
+  private async scanExternalSessionOwnersForDelete(
+    nativeId: string,
+  ): Promise<"locked" | "unlocked" | "unknown"> {
+    const regDir = this.getSessionsRegistryRoot();
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(regDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return "unlocked";
+      }
+      return "unknown";
+    }
+
+    const ownedPids = new Set<number>();
+    const fallbackSpawnWindowBySession = new Map<string, number>();
+    for (const runtime of this.runtimes.values()) {
+      for (const pid of runtime.client.getOwnedPids()) {
+        ownedPids.add(pid);
+      }
+      if (!runtime.client.hasReportedPid) {
+        fallbackSpawnWindowBySession.set(runtime.nativeId, runtime.spawnedAtMs);
+      }
+    }
+
+    let sawUnknown = false;
+    for (const entry of entries) {
+      if (!entry.name.endsWith(".json")) {
+        continue;
+      }
+      if (entry.isSymbolicLink() || !entry.isFile()) {
+        sawUnknown = true;
+        continue;
+      }
+      const pidMatch = /^(\d+)\.json$/.exec(entry.name);
+      const filenamePid = pidMatch ? Number(pidMatch[1]) : undefined;
+
+      let parsed: unknown;
+      try {
+        const raw = await fsPromises.readFile(
+          path.join(regDir, entry.name),
+          "utf8",
+        );
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          continue;
+        }
+        if (filenamePid !== undefined && Number.isSafeInteger(filenamePid)) {
+          if (ownedPids.has(filenamePid)) {
+            continue;
+          }
+          const liveness = this.isPidAliveForDelete(filenamePid);
+          if (liveness === "dead") {
+            continue;
+          }
+        }
+        sawUnknown = true;
+        continue;
+      }
+
+      const rec = asRecord(parsed);
+      const pid = asNumber(rec?.pid) ?? filenamePid;
+      const sessionId = asString(rec?.sessionId);
+      if (!pid || !sessionId) {
+        if (filenamePid !== undefined && Number.isSafeInteger(filenamePid)) {
+          if (ownedPids.has(filenamePid)) {
+            continue;
+          }
+          if (this.isPidAliveForDelete(filenamePid) === "dead") {
+            continue;
+          }
+        }
+        sawUnknown = true;
+        continue;
+      }
+
+      if (sessionId !== nativeId) {
+        continue;
+      }
+      if (ownedPids.has(pid)) {
+        continue;
+      }
+
+      const startedAt = asNumber(rec?.startedAt);
+      const amSpawnedAt = fallbackSpawnWindowBySession.get(sessionId);
+      if (
+        amSpawnedAt !== undefined &&
+        startedAt !== undefined &&
+        startedAt >= amSpawnedAt - OWNED_SPAWN_WINDOW_MS &&
+        startedAt <= amSpawnedAt + OWNED_SPAWN_UPPER_WINDOW_MS
+      ) {
+        continue;
+      }
+
+      const pidDomain = asString(rec?.pidDomain);
+      const crossOs = isForeignPidDomain(pidDomain, this.platform);
+      if (crossOs) {
+        return "locked";
+      }
+      const liveness = this.isPidAliveForDelete(pid);
+      if (liveness === "alive") {
+        return "locked";
+      }
+      if (liveness === "unknown") {
+        sawUnknown = true;
+      }
+    }
+
+    return sawUnknown ? "unknown" : "unlocked";
+  }
+
+  private async hasCaseOnlyTranscriptVariant(
+    nativeId: string,
+  ): Promise<boolean> {
+    if (!this.isSafeNativeId(nativeId)) {
+      return false;
+    }
+    const targetName = `${nativeId}.jsonl`;
+    const projectDirs = await this.listProjectDirs();
+    let sawCaseMismatch = false;
+    for (const { dirPath } of projectDirs) {
+      const match = await checkExactCaseEntry(dirPath, targetName).catch(
+        () => "missing" as const,
+      );
+      if (match === "exact") {
+        return false;
+      }
+      if (match === "case_mismatch") {
+        sawCaseMismatch = true;
+      }
+    }
+    return sawCaseMismatch;
+  }
+
+  private async assertNotCaseMismatchedMutation(
+    nativeId: string,
+  ): Promise<void> {
+    // Preserve fileless newly-created sessions and filename-divergent indexed sessions.
+    if (this.createdSessions.has(nativeId)) {
+      return;
+    }
+    const known = this.idToPath.get(nativeId);
+    if (known && nativeIdFromFilename(known) !== nativeId) {
+      return;
+    }
+    if (await this.hasCaseOnlyTranscriptVariant(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+  }
+
   private decorateSession(
     base: UnifiedSession,
     lastTurnSignal: "running" | "idle" | undefined,
@@ -2345,15 +2600,31 @@ export class ClaudeDriver implements AgentDriver {
     const canForkBase = this.cliAvailable !== false && !crossOsMount;
     const canFork =
       canForkBase && this.hasPersistedHistoryForFork(base.nativeId);
+    const isBusyOrActive =
+      hasHookPending ||
+      lock?.state === "busy" ||
+      status === "running" ||
+      status === "waiting_approval" ||
+      status === "waiting_question" ||
+      (runtime !== undefined && runtime.status === "running") ||
+      pending.length > 0;
+    const canDelete =
+      !crossOsMount &&
+      !isBusyOrActive &&
+      !this.hasFilenameHeaderMismatch(base.nativeId);
 
     let capabilities: AgentCapabilities;
     if (hasHookPending) {
       capabilities = {
         ...ATTACHED_CLAUDE_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: false,
       };
     } else if (this.cliAvailable === false || crossOsMount) {
-      capabilities = { ...READ_ONLY_CLAUDE_CAPABILITIES };
+      capabilities = {
+        ...READ_ONLY_CLAUDE_CAPABILITIES,
+        deleteSession: canDelete,
+      };
     } else if (runtime) {
       if (lock?.state === "busy") {
         // Keep Stop / inline approvals available if Podium's own managed child
@@ -2363,6 +2634,7 @@ export class ClaudeDriver implements AgentDriver {
           forkSession: canFork,
           interruptTurn: runtime.status === "running",
           approveInteraction: pending.length > 0,
+          deleteSession: false,
         };
       } else {
         capabilities = {
@@ -2371,17 +2643,20 @@ export class ClaudeDriver implements AgentDriver {
           renameSession: runtime.status !== "running" && pending.length === 0,
           configureSession:
             runtime.status !== "running" && pending.length === 0,
+          deleteSession: canDelete,
         };
       }
     } else if (lock?.state === "busy") {
       capabilities = {
         ...READ_ONLY_CLAUDE_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: false,
       };
     } else {
       capabilities = {
         ...DISCOVERED_CLAUDE_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: canDelete,
       };
     }
 
@@ -2439,6 +2714,7 @@ export class ClaudeDriver implements AgentDriver {
     if (!this.onSessionCb) {
       return;
     }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const active = this.activeTails.get(nativeId);
     let base = active?.session;
     let lastTurnSignal = active?.lastTurnSignal;
@@ -2473,7 +2749,7 @@ export class ClaudeDriver implements AgentDriver {
     }
     if (!base) {
       const fresh = await this.getSession(nativeId);
-      if (!fresh) {
+      if (!fresh || (this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
         return;
       }
       this.lastEmittedState.set(nativeId, {
@@ -2493,6 +2769,9 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const owners = await this.scanExternalSessionOwners();
+    if ((this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
+      return;
+    }
     // Guard against stale snapshot resurrection if a fileless created session
     // was torn down and removed while `scanExternalSessionOwners()` awaited.
     if (
@@ -2599,8 +2878,15 @@ export class ClaudeDriver implements AgentDriver {
       sessionCount,
       ...(sessionCountCapped ? { sessionCountCapped: true } : {}),
       capabilities: canControl
-        ? { ...DISCOVERED_CLAUDE_CAPABILITIES, forkSession: true }
-        : { ...READ_ONLY_CLAUDE_CAPABILITIES },
+        ? {
+            ...DISCOVERED_CLAUDE_CAPABILITIES,
+            forkSession: true,
+            deleteSession: true,
+          }
+        : {
+            ...READ_ONLY_CLAUDE_CAPABILITIES,
+            deleteSession: !crossOsMount,
+          },
       warnings,
     };
   }
@@ -2733,6 +3019,27 @@ export class ClaudeDriver implements AgentDriver {
       owners.get(nativeId),
     );
   }
+
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.runtimes.get(nativeId)?.journal
+    );
+  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
+
+  private attachJournal(nativeId: string): TurnJournal {
+    return TurnJournal.attach(this.runtimes.get(nativeId), () =>
+      this.newJournal(nativeId),
+    );
+  }
+
+  private readonly beginTurn = createTurnStarter(
+    this.activeTails,
+    (nativeId) => this.getTurnJournal(nativeId),
+    this.newJournal,
+  );
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
     const existed = this.activeTails.has(nativeId);
@@ -3045,6 +3352,7 @@ export class ClaudeDriver implements AgentDriver {
     if (!available) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
 
     const verifiedCwd = await verifyAuthorizedDirectoryIdentity(
       input.canonicalCwd,
@@ -3631,7 +3939,17 @@ export class ClaudeDriver implements AgentDriver {
         onControlCancel: (controlReqId) =>
           this.handleControlCancel(c, connSeq, nativeId, controlReqId),
         onResult: (res) => this.handleResult(c, nativeId, res),
-        onStreamActivity: () => this.triggerImmediateTailPoll(nativeId),
+        onStreamActivity: (type, message) => {
+          const runtime = this.runtimes.get(nativeId);
+          if (
+            type === "assistant" &&
+            !message.parent_tool_use_id &&
+            runtime?.client === c
+          ) {
+            runtime.journal?.message(asString(message.uuid));
+          }
+          void this.triggerImmediateTailPoll(nativeId);
+        },
         onSessionIdMismatch: (reportedId) => {
           const msg = `Claude Code reported mismatched session ID "${reportedId}" (expected "${nativeId}")`;
           this.crashedSessions.set(nativeId, msg);
@@ -3643,6 +3961,7 @@ export class ClaudeDriver implements AgentDriver {
         const initRes = await c.connect();
         return { client: c, initRaw: initRes.raw };
       } catch (error) {
+        this.retainClosingClient(nativeId, c);
         c.close();
         throw error;
       } finally {
@@ -3687,6 +4006,7 @@ export class ClaudeDriver implements AgentDriver {
       this.captureClaudeInitCatalog(initRaw, false);
 
       if (this.disposed || !client.isOpen) {
+        this.retainClosingClient(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -3711,6 +4031,7 @@ export class ClaudeDriver implements AgentDriver {
           }
           effectivePermissionMode = resolvedMode;
         } catch (error) {
+          this.retainClosingClient(nativeId, client);
           client.close();
           if (this.disposed) {
             throw new AgentControlError(
@@ -3730,6 +4051,7 @@ export class ClaudeDriver implements AgentDriver {
       }
 
       if (this.disposed || !client.isOpen) {
+        this.retainClosingClient(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -3753,7 +4075,7 @@ export class ClaudeDriver implements AgentDriver {
         nativeId,
         title: truncateTitle(text) || "Untitled Claude Session",
         cwd,
-        source: "cli",
+        source: "podium",
         controlMode: "managed",
         status: "running",
         capabilities: {
@@ -3781,11 +4103,13 @@ export class ClaudeDriver implements AgentDriver {
       this.createdSessions.set(nativeId, initialSession);
 
       try {
-        client.sendUserMessage(text);
+        runtime.journal = this.beginTurn(nativeId, text, true);
+        runtime.activeUserMessageUuid = client.sendUserMessage(text);
       } catch (error) {
         this.runtimes.delete(nativeId);
         this.createdSessions.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        this.retainClosingClient(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -3868,6 +4192,11 @@ export class ClaudeDriver implements AgentDriver {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
 
+    if (!this.isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    await this.assertNotCaseMismatchedMutation(nativeId);
+
     // Wait for any in-flight native rename or config updates to finish. If ANY
     // concurrent config update fails (e.g. turning off bypassPermissions), abort
     // `sendMessage` rather than sending the prompt under stale permissions.
@@ -3937,6 +4266,9 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
 
+      const refreshed = await this.triggerImmediateTailPoll(nativeId).catch(
+        () => false,
+      );
       // Re-check for external writers even when reusing a live idle managed child:
       // if a user opened `claude --resume <id>` during the 60s idle window, tear
       // down AM's idle child and reject with 409 session_busy instead of writing
@@ -3965,6 +4297,7 @@ export class ClaudeDriver implements AgentDriver {
       if (owners.has(nativeId)) {
         this.clearIdleTimer(currentRuntime);
         this.runtimes.delete(nativeId);
+        this.retainClosingClient(nativeId, currentRuntime.client);
         currentRuntime.client.close();
         void this.emitSessionUpdateForThread(nativeId);
         throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
@@ -3972,19 +4305,26 @@ export class ClaudeDriver implements AgentDriver {
 
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
-      void this.ensureActiveTail(nativeId);
-
+      const turnUuid = randomUUID();
+      runtime.journal = this.beginTurn(nativeId, text, refreshed);
       runtime.interruptRequested = false;
       runtime.status = "running";
+      runtime.activeUserMessageUuid = turnUuid;
       try {
-        runtime.client.sendUserMessage(text);
+        await runtime.client.sendUserMessageConfirmed(text, turnUuid);
         this.idleConfigs.forget(nativeId);
       } catch (error) {
-        runtime.status = "idle";
-        this.scheduleIdleRelease(runtime);
+        if (runtime.activeUserMessageUuid === turnUuid) {
+          runtime.activeUserMessageUuid = undefined;
+          runtime.status = "idle";
+          this.scheduleIdleRelease(runtime);
+        }
         throw new AgentControlError(
           "runtime_unavailable",
           error instanceof Error ? error.message : String(error),
+          error instanceof ClaudePromptWriteError
+            ? { uncertainDispatch: true }
+            : undefined,
         );
       }
 
@@ -4024,11 +4364,46 @@ export class ClaudeDriver implements AgentDriver {
       throw new AgentControlError("turn_not_running", "Turn is not running");
     }
 
+    const expectedUuid = runtime.activeUserMessageUuid;
     runtime.interruptRequested = true;
 
+    const finishCancelledInQueue = (receipt: {
+      cancelled?: string[];
+    }): boolean => {
+      if (
+        !expectedUuid ||
+        !receipt.cancelled?.includes(expectedUuid) ||
+        this.runtimes.get(nativeId) !== runtime ||
+        runtime.status !== "running" ||
+        runtime.activeUserMessageUuid !== expectedUuid
+      ) {
+        return false;
+      }
+      runtime.journal?.finish("interrupted");
+      runtime.interruptRequested = false;
+      runtime.activeUserMessageUuid = undefined;
+      runtime.status = "idle";
+      const tailPromise = this.triggerImmediateTailPoll(nativeId).then(() => {
+        if (
+          this.runtimes.get(nativeId) === runtime &&
+          runtime.status !== "running" &&
+          !runtime.idleTimer &&
+          this.getPendingInteractions(nativeId).length === 0
+        ) {
+          this.scheduleIdleRelease(runtime);
+        }
+      });
+      const emitPromise = this.emitSessionUpdateForThread(nativeId);
+      void Promise.allSettled([tailPromise, emitPromise]).then(() => {
+        this.onTurnFinishedFn?.({ nativeId, outcome: "interrupted" });
+      });
+      return true;
+    };
+
     // Unified Stop during waiting_approval / waiting_question: deny all pending
-    // `can_use_tool` requests with `interrupt: true` rather than sending a separate
-    // interrupt control_request while tool permission is blocked.
+    // `can_use_tool` requests with `interrupt: true`, then send a best-effort
+    // `interrupt` with `cancel_queued: true` so any message queued inside
+    // Claude's own process while a background task was running is cancelled too.
     if (pending.length > 0) {
       for (const entry of pending) {
         this.pendingInteractions.delete(entry.pending.requestId);
@@ -4051,11 +4426,25 @@ export class ClaudeDriver implements AgentDriver {
         );
       }
       void this.emitSessionUpdateForThread(nativeId);
+      try {
+        const receipt = await runtime.client.sendInterrupt({
+          cancelQueued: true,
+        });
+        finishCancelledInQueue(receipt);
+      } catch (error) {
+        logger.debug(
+          `Best-effort follow-up interrupt after approval cancel failed for ${nativeId}:`,
+          error,
+        );
+      }
       return;
     }
 
     try {
-      await runtime.client.sendInterrupt();
+      const receipt = await runtime.client.sendInterrupt({
+        cancelQueued: true,
+      });
+      finishCancelledInQueue(receipt);
     } catch (error) {
       runtime.interruptRequested = false;
       throw new AgentControlError(
@@ -4232,6 +4621,7 @@ export class ClaudeDriver implements AgentDriver {
     if (!this.isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
 
     const prev = this.renameChains.get(nativeId) ?? Promise.resolve();
     const run = prev
@@ -4757,13 +5147,30 @@ export class ClaudeDriver implements AgentDriver {
     };
 
     try {
+      if (await this.hasCaseOnlyTranscriptVariant(sessionId)) {
+        removeAdmission();
+        admission.cancelled = true;
+        clearTimeout(admission.deadlineTimer);
+        admission.cleanupAbort?.();
+        admission.cleanupAbort = undefined;
+        finishOuter(null);
+        this.onPendingInteractionsChangedFn?.();
+        return;
+      }
+
       let filePath = await this.resolveFilePath(sessionId);
       if (!filePath && !admission.cancelled) {
         this.projectDirCache.clear();
         if (
           payload.transcript_path &&
           path.basename(payload.transcript_path) === `${sessionId}.jsonl` &&
-          (await this.isRegularFileWithinProjectsRoot(payload.transcript_path))
+          (await this.isRegularFileWithinProjectsRoot(
+            payload.transcript_path,
+          )) &&
+          (await checkExactCaseEntry(
+            path.dirname(payload.transcript_path),
+            `${sessionId}.jsonl`,
+          ).catch(() => "missing" as const)) === "exact"
         ) {
           this.idToPath.set(sessionId, payload.transcript_path);
           filePath = payload.transcript_path;
@@ -5108,6 +5515,854 @@ export class ClaudeDriver implements AgentDriver {
     this.fallbackPollTimer.unref();
   }
 
+  private retainClosingClient(
+    nativeId: string,
+    client: ClaudeStreamClient,
+  ): void {
+    let set = this.closingClientsBySession.get(nativeId);
+    if (!set) {
+      set = new Set();
+      this.closingClientsBySession.set(nativeId, set);
+    }
+    set.add(client);
+    void client
+      .waitForExit()
+      .catch(() => undefined)
+      .finally(() => {
+        const current = this.closingClientsBySession.get(nativeId);
+        if (!current) {
+          return;
+        }
+        current.delete(client);
+        if (current.size === 0) {
+          this.closingClientsBySession.delete(nativeId);
+        }
+      });
+  }
+
+  private async ensureSafeDirectoryChain(
+    canonicalRoot: string,
+    segments: string[],
+  ): Promise<{ canonicalDir: string; dev: bigint; ino: bigint }> {
+    let current = canonicalRoot;
+    for (const seg of segments) {
+      current = path.join(current, seg);
+      let exists = false;
+      try {
+        const st = await fsPromises.lstat(current);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to traverse symlinked or non-directory Claude state path",
+          );
+        }
+        exists = true;
+      } catch (error) {
+        if (error instanceof AgentControlError) {
+          throw error;
+        }
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+      if (!exists) {
+        try {
+          await fsPromises.mkdir(current, { mode: 0o700 });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+            throw error;
+          }
+          const st = await fsPromises.lstat(current);
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new AgentControlError(
+              "unsupported",
+              "Refusing to traverse symlinked or non-directory Claude state path",
+            );
+          }
+        }
+      }
+    }
+    return assertSafeDescendantDir(canonicalRoot, current, this.platform);
+  }
+
+  private async writeTombstoneFile(
+    dirPath: string,
+    key: string,
+  ): Promise<void> {
+    const hash = createHash("sha256")
+      .update(key.toLowerCase(), "utf8")
+      .digest("hex");
+    const targetPath = path.join(dirPath, hash);
+    const flags =
+      fs.constants.O_CREAT |
+      fs.constants.O_WRONLY |
+      O_NOFOLLOW_FLAG |
+      O_NONBLOCK_FLAG;
+    let fh: fsPromises.FileHandle | undefined;
+    try {
+      fh = await fsPromises.open(targetPath, flags, 0o600);
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        throw new AgentControlError(
+          "unsupported",
+          "Claude deletion tombstone path is not a regular file",
+        );
+      }
+      const now = new Date();
+      await fh.utimes(now, now).catch(() => undefined);
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO") {
+        throw new AgentControlError(
+          "unsupported",
+          code === "ENXIO"
+            ? "Refusing to write Claude deletion tombstone to special file"
+            : "Refusing to write Claude deletion tombstone to symlink or directory",
+        );
+      }
+      throw error;
+    } finally {
+      await fh?.close().catch(() => undefined);
+    }
+  }
+
+  private async removeSafeDescendantTree(
+    canonicalRoot: string,
+    targetDir: string,
+  ): Promise<void> {
+    try {
+      await fsPromises.lstat(targetDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    await assertSafeDescendantDir(canonicalRoot, targetDir, this.platform);
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(targetDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    for (const entry of entries) {
+      const childPath = path.join(targetDir, entry.name);
+      let lst: fs.Stats;
+      try {
+        lst = await fsPromises.lstat(childPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          continue;
+        }
+        throw error;
+      }
+      if (lst.isSymbolicLink()) {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete symlink inside Claude session companion directory",
+        );
+      }
+      if (lst.isDirectory()) {
+        await this.removeSafeDescendantTree(canonicalRoot, childPath);
+      } else if (lst.isFile()) {
+        try {
+          await fsPromises.unlink(childPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      } else {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete special file inside Claude session companion directory",
+        );
+      }
+    }
+    try {
+      await fsPromises.rmdir(targetDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+
+  private async inspectClaudeHeaderSessionIdStrict(
+    filePath: string,
+  ): Promise<
+    | { kind: "missing" }
+    | { kind: "empty" }
+    | { kind: "present"; headerSessionId?: string }
+  > {
+    let lst: fs.Stats;
+    try {
+      lst = await fsPromises.lstat(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { kind: "missing" };
+      }
+      throw error;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new AgentControlError(
+        "unsupported",
+        "Claude transcript path is not a regular file",
+      );
+    }
+    if (lst.size === 0) {
+      return { kind: "empty" };
+    }
+    const meta = await scanClaudeSessionMetadata(filePath, lst);
+    const filenameId = nativeIdFromFilename(filePath);
+    // `scanClaudeSessionMetadata` initializes `meta.nativeId` to the filename
+    // and overwrites it whenever any parsed line carries a string `sessionId`.
+    // Re-read the first bounded chunk for explicit header `sessionId` presence
+    // so an alternate filename with no `sessionId` record is distinguished cleanly.
+    let explicitSid: string | undefined;
+    const fh = await fsPromises.open(
+      filePath,
+      fs.constants.O_RDONLY | O_NOFOLLOW_FLAG,
+    );
+    try {
+      const maxHead = Math.min(lst.size, HEAD_SCAN_MAX_BYTES);
+      let offset = 0;
+      let carry = "";
+      const decoder = new StringDecoder("utf8");
+      while (offset < maxHead) {
+        const toRead = Math.min(HEAD_SCAN_CHUNK_BYTES, maxHead - offset);
+        const buf = Buffer.allocUnsafe(toRead);
+        const { bytesRead } = await fh.read(buf, 0, toRead, offset);
+        if (bytesRead <= 0) {
+          break;
+        }
+        offset += bytesRead;
+        carry += decoder.write(buf.subarray(0, bytesRead));
+        if (offset >= lst.size) {
+          carry += decoder.end();
+        }
+        const lines = carry.split("\n");
+        carry = offset < lst.size ? (lines.pop() ?? "") : "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) {
+            continue;
+          }
+          try {
+            const rec = asRecord(JSON.parse(trimmed));
+            const sid = asString(rec?.sessionId);
+            if (sid) {
+              explicitSid = sid;
+              break;
+            }
+          } catch {
+            // Skip malformed JSON line.
+          }
+        }
+        if (explicitSid) {
+          break;
+        }
+      }
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+    return {
+      kind: "present",
+      headerSessionId:
+        explicitSid ??
+        (meta.nativeId !== filenameId ? meta.nativeId : undefined),
+    };
+  }
+
+  private evictAliasPath(nativeId: string, aliasPath: string): void {
+    this.metaCache.delete(aliasPath);
+    if (this.idToPath.get(nativeId) === aliasPath) {
+      this.idToPath.delete(nativeId);
+    }
+    const active = this.activeTails.get(nativeId);
+    if (active && active.filePath === aliasPath) {
+      this.activeTails.delete(nativeId);
+    }
+  }
+
+  async deleteSession(nativeId: string): Promise<void> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+      );
+    }
+    if (!this.isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (await this.isCrossOsMountCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    if ((this.closingClientsBySession.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Claude Code process is still shutting down; try again shortly",
+      );
+    }
+    if (
+      this.renameChains.has(nativeId) ||
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      throw new AgentControlError(
+        "session_busy",
+        "Another operation is currently in progress on this session",
+      );
+    }
+
+    this.assertSafeForMutation(nativeId, "delete");
+
+    let canonicalHome: string;
+    try {
+      canonicalHome = await fsPromises.realpath(this.getClaudeHome());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.createdSessions.has(nativeId)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted transcript on disk yet",
+          );
+        }
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Claude home directory before deletion",
+      );
+    }
+
+    const canonicalProjectsRoot = path.join(canonicalHome, "projects");
+    let projectEntries: fs.Dirent[];
+    try {
+      await assertSafeDescendantDir(
+        canonicalHome,
+        canonicalProjectsRoot,
+        this.platform,
+      );
+      projectEntries = await fsPromises.readdir(canonicalProjectsRoot, {
+        withFileTypes: true,
+      });
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.createdSessions.has(nativeId)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted transcript on disk yet",
+          );
+        }
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to scan Claude projects directory before deletion",
+      );
+    }
+
+    const targetFilename = `${nativeId}.jsonl`;
+    interface CandidateMatch {
+      projectDirName: string;
+      projectDirPath: string;
+      filePath: string;
+      canonicalFilePath: string;
+    }
+    const matches: CandidateMatch[] = [];
+    const scannedProjectDirs: Array<{ name: string; dirPath: string }> = [];
+
+    for (const entry of projectEntries) {
+      const dirPath = path.join(canonicalProjectsRoot, entry.name);
+      let dirLstat: fs.Stats;
+      try {
+        dirLstat = await fsPromises.lstat(dirPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          continue;
+        }
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to inspect Claude project directory before deletion",
+        );
+      }
+      if (dirLstat.isSymbolicLink()) {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to traverse symlinked Claude project directory",
+        );
+      }
+      if (!dirLstat.isDirectory()) {
+        continue;
+      }
+      scannedProjectDirs.push({ name: entry.name, dirPath });
+      let dirFiles: fs.Dirent[];
+      try {
+        dirFiles = await fsPromises.readdir(dirPath, { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          continue;
+        }
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to scan Claude project directory before deletion",
+        );
+      }
+      for (const fileEntry of dirFiles) {
+        if (fileEntry.name !== targetFilename) {
+          continue;
+        }
+        const candidatePath = path.join(dirPath, fileEntry.name);
+        let fileLstat: fs.Stats;
+        try {
+          fileLstat = await fsPromises.lstat(candidatePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+            continue;
+          }
+          throw new AgentControlError(
+            "session_busy",
+            "Unable to inspect Claude transcript before deletion",
+          );
+        }
+        if (fileLstat.isSymbolicLink() || !fileLstat.isFile()) {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to delete symlinked or non-regular Claude transcript",
+          );
+        }
+        let canonicalFilePath: string;
+        try {
+          canonicalFilePath = await fsPromises.realpath(candidatePath);
+        } catch {
+          throw new AgentControlError(
+            "session_busy",
+            "Unable to resolve Claude transcript path before deletion",
+          );
+        }
+        matches.push({
+          projectDirName: entry.name,
+          projectDirPath: dirPath,
+          filePath: candidatePath,
+          canonicalFilePath,
+        });
+      }
+    }
+
+    if (matches.length === 0) {
+      if (this.createdSessions.has(nativeId)) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session has no persisted transcript on disk yet",
+        );
+      }
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (matches.length > 1) {
+      throw new AgentControlError(
+        "session_busy",
+        "Multiple Claude transcripts matched this session ID across project directories; refusing to delete ambiguously",
+      );
+    }
+
+    const match = matches[0];
+    let candidateInspect: Awaited<
+      ReturnType<ClaudeDriver["inspectClaudeHeaderSessionIdStrict"]>
+    >;
+    try {
+      candidateInspect = await this.inspectClaudeHeaderSessionIdStrict(
+        match.filePath,
+      );
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to read Claude transcript header before deletion",
+      );
+    }
+    if (candidateInspect.kind === "missing") {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (
+      candidateInspect.kind === "present" &&
+      candidateInspect.headerSessionId &&
+      candidateInspect.headerSessionId !== nativeId
+    ) {
+      throw new AgentControlError(
+        "unsupported",
+        "Claude transcript filename does not match its internal sessionId header",
+      );
+    }
+
+    // Revalidate all distinct-realpath entries across `idToPath`, `activeTails`,
+    // and `metaCache` with an error-propagating check (never calling `indexFileMetadata`).
+    const indexedPaths = new Set<string>();
+    const knownIdPath = this.idToPath.get(nativeId);
+    if (knownIdPath) {
+      indexedPaths.add(knownIdPath);
+    }
+    const activeTail = this.activeTails.get(nativeId);
+    if (activeTail) {
+      indexedPaths.add(activeTail.filePath);
+    }
+    for (const [fp, entry] of this.metaCache.entries()) {
+      if (entry.nativeId === nativeId) {
+        indexedPaths.add(fp);
+      }
+    }
+
+    for (const aliasPath of indexedPaths) {
+      let aliasReal: string | undefined;
+      try {
+        aliasReal = await fsPromises.realpath(aliasPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          this.evictAliasPath(nativeId, aliasPath);
+          continue;
+        }
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to revalidate indexed Claude transcript path before deletion",
+        );
+      }
+      if (aliasReal === match.canonicalFilePath) {
+        continue;
+      }
+      let aliasInspect: Awaited<
+        ReturnType<ClaudeDriver["inspectClaudeHeaderSessionIdStrict"]>
+      >;
+      try {
+        aliasInspect = await this.inspectClaudeHeaderSessionIdStrict(aliasPath);
+      } catch (error) {
+        if (error instanceof AgentControlError) {
+          throw error;
+        }
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to revalidate conflicting Claude transcript before deletion",
+        );
+      }
+      if (aliasInspect.kind === "missing" || aliasInspect.kind === "empty") {
+        this.evictAliasPath(nativeId, aliasPath);
+        continue;
+      }
+      const claimedId =
+        aliasInspect.headerSessionId ?? nativeIdFromFilename(aliasPath);
+      if (claimedId !== nativeId) {
+        this.evictAliasPath(nativeId, aliasPath);
+        continue;
+      }
+      throw new AgentControlError(
+        "unsupported",
+        "Another live Claude transcript file claims this sessionId; refusing ambiguous deletion",
+      );
+    }
+
+    const ownerBefore = await this.scanExternalSessionOwnersForDelete(nativeId);
+    if (ownerBefore !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        ownerBefore === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify whether Claude Code is open in another terminal",
+      );
+    }
+
+    let runtimeReleased = false;
+    if ((this.closingClientsBySession.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Claude Code process is still shutting down; try again shortly",
+      );
+    }
+    const runtime = this.runtimes.get(nativeId);
+    if (runtime) {
+      if (
+        runtime.status === "running" ||
+        this.getPendingInteractions(nativeId).length > 0
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "Cannot delete a session while a turn or pending request is active",
+        );
+      }
+      runtimeReleased = true;
+      this.clearIdleTimer(runtime);
+      this.runtimes.delete(nativeId);
+      this.runtimeConfigSnapshots.delete(nativeId);
+      this.silentClosingClients.add(runtime.client);
+      const exited = await runtime.client
+        .closeAndWait(CLAUDE_DELETE_CLOSE_TIMEOUT_MS)
+        .catch(() => false);
+      if (!exited) {
+        this.retainClosingClient(nativeId, runtime.client);
+        throw new AgentControlError(
+          "session_busy",
+          "Managed Claude Code process did not exit in time for deletion",
+          { runtimeReleased: true },
+        );
+      }
+    }
+
+    const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
+    if ((this.closingClientsBySession.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Claude Code process is still shutting down; try again shortly",
+        postOpts,
+      );
+    }
+    try {
+      this.assertSafeForMutation(nativeId, "delete");
+    } catch (error) {
+      if (error instanceof AgentControlError && runtimeReleased) {
+        throw new AgentControlError(error.code, error.message, postOpts);
+      }
+      throw error;
+    }
+
+    const ownerAfter = await this.scanExternalSessionOwnersForDelete(nativeId);
+    if (ownerAfter !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        ownerAfter === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify whether Claude Code is open in another terminal",
+        postOpts,
+      );
+    }
+    if ((this.closingClientsBySession.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Claude Code process is still shutting down; try again shortly",
+        postOpts,
+      );
+    }
+
+    try {
+      // 1. Create `<claudeHome>/state/deleted-transcripts/` safely and write
+      //    SHA-256 hex tombstones matching `@anthropic-ai/claude-agent-sdk@0.3.358`.
+      const tombstoneDirInfo = await this.ensureSafeDirectoryChain(
+        canonicalHome,
+        ["state", "deleted-transcripts"],
+      );
+      const tombstoneKeys = new Set<string>([
+        `${match.projectDirName}/${targetFilename}`,
+        targetFilename,
+      ]);
+      const realParentName = path.basename(
+        path.dirname(match.canonicalFilePath),
+      );
+      if (realParentName && realParentName !== match.projectDirName) {
+        tombstoneKeys.add(`${realParentName}/${targetFilename}`);
+      }
+      for (const key of tombstoneKeys) {
+        await this.writeTombstoneFile(tombstoneDirInfo.canonicalDir, key);
+      }
+
+      // 2. Delete `<projectDir>/<id>.jsonl.superseded-rc-*` files (tolerating absence).
+      const supersededRcPrefix = `${targetFilename}.superseded-rc-`;
+      const projectFilesAfter = await fsPromises.readdir(match.projectDirPath, {
+        withFileTypes: true,
+      });
+      for (const entry of projectFilesAfter) {
+        if (!entry.name.startsWith(supersededRcPrefix)) {
+          continue;
+        }
+        const supPath = path.join(match.projectDirPath, entry.name);
+        const lst = await fsPromises.lstat(supPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return undefined;
+          }
+          throw err;
+        });
+        if (!lst) {
+          continue;
+        }
+        if (lst.isSymbolicLink() || !lst.isFile()) {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to delete symlinked or non-regular Claude superseded file",
+            postOpts,
+          );
+        }
+        await fsPromises.unlink(supPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw err;
+          }
+        });
+      }
+
+      // 3. Symlink-safely remove optional `<projectDir>/<id>/`,
+      //    `<claudeHome>/session-env/<id>/`, and eligible numeric
+      //    `^<id>\.superseded-\d+$` directories BEFORE unlinking `<id>.jsonl`.
+      await this.removeSafeDescendantTree(
+        canonicalHome,
+        path.join(match.projectDirPath, nativeId),
+      );
+
+      const sessionEnvRoot = path.join(canonicalHome, "session-env");
+      let sessionEnvExists = false;
+      try {
+        const st = await fsPromises.lstat(sessionEnvRoot);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new AgentControlError(
+            "unsupported",
+            "Refusing to traverse symlinked Claude session-env directory",
+            postOpts,
+          );
+        }
+        sessionEnvExists = true;
+      } catch (error) {
+        if (error instanceof AgentControlError) {
+          throw error;
+        }
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+      if (sessionEnvExists) {
+        await this.removeSafeDescendantTree(
+          canonicalHome,
+          path.join(sessionEnvRoot, nativeId),
+        );
+      }
+
+      // Check whether any other `<id>.*jsonl` transcript exists across project dirs
+      // before removing numeric `^<id>\.superseded-\d+$` directories.
+      const escapedId = nativeId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const siblingJsonlRe = new RegExp(`^${escapedId}\\..*jsonl$`);
+      const supersededDirRe = new RegExp(`^${escapedId}\\.superseded-\\d+$`);
+      let hasOtherSiblingJsonl = false;
+      for (const { dirPath } of scannedProjectDirs) {
+        let files: fs.Dirent[];
+        try {
+          files = await fsPromises.readdir(dirPath, { withFileTypes: true });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+            continue;
+          }
+          // Fail safe: preserve superseded companion directories if any project dir cannot be scanned.
+          hasOtherSiblingJsonl = true;
+          break;
+        }
+        for (const f of files) {
+          if (
+            f.name !== targetFilename &&
+            !f.name.startsWith(supersededRcPrefix) &&
+            siblingJsonlRe.test(f.name)
+          ) {
+            hasOtherSiblingJsonl = true;
+            break;
+          }
+        }
+        if (hasOtherSiblingJsonl) {
+          break;
+        }
+      }
+      if (!hasOtherSiblingJsonl) {
+        const postProjectEntries = await fsPromises
+          .readdir(match.projectDirPath, { withFileTypes: true })
+          .catch(() => [] as fs.Dirent[]);
+        for (const entry of postProjectEntries) {
+          if (supersededDirRe.test(entry.name)) {
+            await this.removeSafeDescendantTree(
+              canonicalHome,
+              path.join(match.projectDirPath, entry.name),
+            );
+          }
+        }
+      }
+
+      // 4. Unlink `<projectDir>/<id>.jsonl` last as the commit point.
+      await assertSafeDescendantDir(
+        canonicalHome,
+        match.projectDirPath,
+        this.platform,
+      );
+      const finalLstat = await fsPromises.lstat(match.filePath);
+      if (finalLstat.isSymbolicLink() || !finalLstat.isFile()) {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete symlinked or non-regular Claude transcript",
+          postOpts,
+        );
+      }
+      await fsPromises.unlink(match.filePath);
+    } catch (error) {
+      if (error instanceof AgentControlError) {
+        if (runtimeReleased && !error.runtimeReleased) {
+          throw new AgentControlError(error.code, error.message, postOpts);
+        }
+        throw error;
+      }
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new AgentControlError(
+          "session_not_found",
+          "Session not found",
+          postOpts,
+        );
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        error instanceof Error
+          ? `Failed to delete Claude session: ${error.message}`
+          : "Failed to delete Claude session",
+        postOpts,
+      );
+    }
+
+    // 5. Bump per-session generation and clear all alias entries (configured-root + realpath).
+    this.deleteEpoch += 1;
+    this.lastDeletedEpoch.set(nativeId, this.deleteEpoch);
+    this.deleteGeneration.set(
+      nativeId,
+      (this.deleteGeneration.get(nativeId) ?? 0) + 1,
+    );
+    this.projectDirCache.clear();
+    this.activeTails.delete(nativeId);
+    this.pendingActiveTails.delete(nativeId);
+    this.viewedNativeIds.delete(nativeId);
+    this.createdSessions.delete(nativeId);
+    this.transientSessions.delete(nativeId);
+    this.lastEmittedState.delete(nativeId);
+    this.crashedSessions.delete(nativeId);
+    this.pendingConfigOverrides.delete(nativeId);
+    this.runtimeConfigSnapshots.delete(nativeId);
+    this.idleConfigs.forget(nativeId);
+
+    const mapped = this.idToPath.get(nativeId);
+    if (mapped) {
+      this.metaCache.delete(mapped);
+      this.idToPath.delete(nativeId);
+    }
+    const configuredCandidate = path.join(
+      this.getProjectsRoot(),
+      match.projectDirName,
+      targetFilename,
+    );
+    this.metaCache.delete(configuredCandidate);
+    this.metaCache.delete(match.filePath);
+    this.metaCache.delete(match.canonicalFilePath);
+    for (const [fp, entry] of Array.from(this.metaCache.entries())) {
+      if (entry.nativeId === nativeId) {
+        this.metaCache.delete(fp);
+      }
+    }
+  }
+
   /**
    * Stops file watchers only; active managed runtimes and pending interactions
    * remain alive across browser disconnects.
@@ -5184,6 +6439,11 @@ export class ClaudeDriver implements AgentDriver {
     }
     this.connectingClients.clear();
 
+    for (const clients of this.closingClientsBySession.values()) {
+      for (const client of clients) {
+        client.close();
+      }
+    }
     for (const runtime of Array.from(this.runtimes.values())) {
       this.clearIdleTimer(runtime);
       runtime.client.close();
@@ -5382,6 +6642,7 @@ export class ClaudeDriver implements AgentDriver {
     if (!available) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
     if (
       patch.permissionMode !== undefined &&
       !CLAUDE_VALID_PERMISSION_MODES.has(patch.permissionMode)
@@ -5811,7 +7072,17 @@ export class ClaudeDriver implements AgentDriver {
         onControlCancel: (controlReqId) =>
           this.handleControlCancel(c, connSeq, nativeId, controlReqId),
         onResult: (res) => this.handleResult(c, nativeId, res),
-        onStreamActivity: () => this.triggerImmediateTailPoll(nativeId),
+        onStreamActivity: (type, message) => {
+          const runtime = this.runtimes.get(nativeId);
+          if (
+            type === "assistant" &&
+            !message.parent_tool_use_id &&
+            runtime?.client === c
+          ) {
+            runtime.journal?.message(asString(message.uuid));
+          }
+          void this.triggerImmediateTailPoll(nativeId);
+        },
         onClose: (reason) => this.handleClientClosed(c, reason),
       });
       this.connectingClients.add(c);
@@ -5819,6 +7090,7 @@ export class ClaudeDriver implements AgentDriver {
         const initRes = await c.connect();
         return { client: c, initRaw: initRes.raw };
       } catch (error) {
+        this.retainClosingClient(nativeId, c);
         c.close();
         throw error;
       } finally {
@@ -5883,6 +7155,7 @@ export class ClaudeDriver implements AgentDriver {
       this.captureClaudeInitCatalog(initRaw, false);
 
       if (this.disposed || !client.isOpen) {
+        this.retainClosingClient(nativeId, client);
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
@@ -5912,6 +7185,7 @@ export class ClaudeDriver implements AgentDriver {
           }
           effectivePermissionMode = resolvedMode;
         } catch (error) {
+          this.retainClosingClient(nativeId, client);
           client.close();
           if (this.disposed) {
             throw new AgentControlError(
@@ -5957,7 +7231,10 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     if (this.disposed || !client || !client.isOpen) {
-      client?.close();
+      if (client) {
+        this.retainClosingClient(nativeId, client);
+        client.close();
+      }
       throw new AgentControlError(
         "runtime_unavailable",
         "Claude driver has been disposed",
@@ -6147,23 +7424,130 @@ export class ClaudeDriver implements AgentDriver {
       return;
     }
 
-    const wasInterrupted = runtime.interruptRequested;
+    // Never process stray/late `result` frames on an already-idle runtime
+    // (e.g. a late `origin.kind === "human"` result after `finishCancelledInQueue`
+    // already cleared the active turn).
+    if (runtime.status !== "running" && !runtime.activeUserMessageUuid) {
+      return;
+    }
+
+    // Ignore unrelated background-task / non-human `result` frames BEFORE
+    // mutating any active-turn state (`interruptRequested`, `activeUserMessageUuid`,
+    // `status`, or `journal`).
+    const activeUuid = runtime.activeUserMessageUuid;
+    if (result.userMessageUuids !== undefined && activeUuid) {
+      if (!result.userMessageUuids.includes(activeUuid)) {
+        return;
+      }
+    } else if (result.userMessageUuid !== undefined && activeUuid) {
+      if (result.userMessageUuid !== activeUuid) {
+        return;
+      }
+    } else if (result.originKind !== undefined) {
+      if (result.originKind !== "human") {
+        return;
+      }
+    } else if (runtime.status !== "running") {
+      return;
+    }
+
+    const wasInterruptRequested = runtime.interruptRequested;
+    const pendingStop =
+      wasInterruptRequested &&
+      !result.terminalReason &&
+      !result.stopReason &&
+      (!result.subtype || result.subtype === "error_during_execution");
+    const stopped = [
+      result.terminalReason,
+      result.stopReason,
+      pendingStop && result.isError
+        ? result.result?.trim().toLowerCase()
+        : undefined,
+    ].some(
+      (reason) =>
+        reason === "aborted_tools" ||
+        reason === "aborted_streaming" ||
+        reason === "cancelled" ||
+        reason === "canceled" ||
+        reason === "interrupted",
+    );
+    // A bare error following Stop can precede the transcript's interruption
+    // marker. Preserve an explicit failure even when Stop raced the result.
+    const failed =
+      result.isError && !stopped && !(pendingStop && !result.result?.trim());
+    if (stopped) {
+      runtime.journal?.finish("interrupted");
+    } else if (failed) {
+      runtime.journal?.finish(
+        "failed",
+        result.result?.trim() || "Claude Code turn failed",
+      );
+    } else if (
+      !wasInterruptRequested &&
+      result.terminalReason === "completed" &&
+      result.stopReason === "end_turn"
+    ) {
+      runtime.journal?.finish("completed");
+    }
+
+    // Separate conservative queue outcome (without altering TurnJournal rules):
+    // only a clean `end_turn` without error/interrupt advances the Host queue.
+    let queueOutcome: TurnFinishOutcome;
+    let queueReason: string | undefined;
+    if (wasInterruptRequested || stopped) {
+      queueOutcome = "interrupted";
+    } else if (
+      result.isError ||
+      (result.subtype && result.subtype !== "success")
+    ) {
+      queueOutcome = "failed";
+      queueReason =
+        result.result?.trim() ||
+        (result.subtype
+          ? `Claude Code turn ended with ${result.subtype}`
+          : "Claude Code turn failed");
+    } else if (
+      result.stopReason === "end_turn" &&
+      (!result.terminalReason || result.terminalReason === "completed")
+    ) {
+      queueOutcome = "completed";
+    } else {
+      queueOutcome = "failed";
+      queueReason =
+        result.result?.trim() ||
+        (result.stopReason || result.terminalReason
+          ? `Claude Code turn ended (${result.terminalReason ?? result.stopReason})`
+          : "Claude Code turn did not finish cleanly");
+    }
+
     runtime.interruptRequested = false;
-    runtime.status = result.isError && !wasInterrupted ? "error" : "idle";
-    if (result.isError && !wasInterrupted) {
+    runtime.activeUserMessageUuid = undefined;
+    runtime.status = failed ? "error" : "idle";
+    if (failed) {
       const failureReason = result.result?.trim() || "Claude Code turn failed";
       this.crashedSessions.set(nativeId, failureReason);
       if (
         this.createdSessions.has(nativeId) &&
         this.getPendingInteractions(nativeId).length === 0
       ) {
-        void this.reconcileFilelessTurnFailure(nativeId, runtime);
+        void this.reconcileFilelessTurnFailure(nativeId, runtime).finally(
+          () => {
+            this.onTurnFinishedFn?.({
+              nativeId,
+              outcome: queueOutcome,
+              ...(queueReason ? { reason: queueReason } : {}),
+            });
+          },
+        );
         return;
       }
     }
 
-    // Bind the settings to this turn's final message, not a later external reply.
-    void this.triggerImmediateTailPoll(nativeId).then(() => {
+    // Bind the settings to this turn's final message, not a later external reply,
+    // and wait for both the immediate JSONL tail poll and session update to settle
+    // before notifying the Host queue so the next queued turn never races ahead
+    // of the finished turn's transcript tail.
+    const tailPromise = this.triggerImmediateTailPoll(nativeId).then(() => {
       if (
         this.runtimes.get(nativeId) === runtime &&
         runtime.status !== "running" &&
@@ -6173,7 +7557,14 @@ export class ClaudeDriver implements AgentDriver {
         this.scheduleIdleRelease(runtime);
       }
     });
-    void this.emitSessionUpdateForThread(nativeId);
+    const emitPromise = this.emitSessionUpdateForThread(nativeId);
+    void Promise.allSettled([tailPromise, emitPromise]).then(() => {
+      this.onTurnFinishedFn?.({
+        nativeId,
+        outcome: queueOutcome,
+        ...(queueReason ? { reason: queueReason } : {}),
+      });
+    });
   }
 
   private async hasNonEmptyDiskSession(nativeId: string): Promise<boolean> {
@@ -6209,6 +7600,7 @@ export class ClaudeDriver implements AgentDriver {
       this.clearIdleTimer(runtime);
       this.runtimes.delete(nativeId);
       this.runtimeConfigSnapshots.delete(nativeId);
+      this.retainClosingClient(nativeId, runtime.client);
       runtime.client.close();
       await this.handlePostRuntimeClose(nativeId);
       return;
@@ -6225,11 +7617,13 @@ export class ClaudeDriver implements AgentDriver {
     reason?: string,
   ): void {
     const affectedThreads = new Set<string>();
+    const finishedEvents: TurnFinishedEvent[] = [];
     for (const [nativeId, runtime] of this.runtimes) {
       if (runtime.client === client) {
         this.clearIdleTimer(runtime);
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        this.retainClosingClient(nativeId, client);
         affectedThreads.add(nativeId);
         if (runtime.status === "running" && !runtime.interruptRequested) {
           const detail =
@@ -6238,6 +7632,18 @@ export class ClaudeDriver implements AgentDriver {
             `Claude Code process closed during active turn for session ${nativeId}: ${detail}`,
           );
           this.crashedSessions.set(nativeId, detail);
+          runtime.journal?.finish("failed", detail);
+          void this.triggerImmediateTailPoll(nativeId);
+          finishedEvents.push({
+            nativeId,
+            outcome: "failed",
+            reason: detail,
+          });
+        } else if (runtime.status === "running" && runtime.interruptRequested) {
+          finishedEvents.push({
+            nativeId,
+            outcome: "interrupted",
+          });
         } else {
           logger.debug(
             `Claude stream-json client closed for session ${nativeId} (${reason ?? "normal"})`,
@@ -6252,12 +7658,20 @@ export class ClaudeDriver implements AgentDriver {
       if (entry.source === "managed" && entry.client === client) {
         this.pendingInteractions.delete(reqId);
         this.emitInteractionResolved(entry.nativeId, reqId, "expired");
+        this.retainClosingClient(entry.nativeId, client);
         affectedThreads.add(entry.nativeId);
       }
     }
 
+    if (this.silentClosingClients.has(client)) {
+      return;
+    }
+
     for (const nativeId of affectedThreads) {
       void this.handlePostRuntimeClose(nativeId);
+    }
+    for (const ev of finishedEvents) {
+      this.onTurnFinishedFn?.(ev);
     }
   }
 
@@ -6340,6 +7754,7 @@ export class ClaudeDriver implements AgentDriver {
       );
       this.runtimes.delete(runtime.nativeId);
       this.runtimeConfigSnapshots.delete(runtime.nativeId);
+      this.retainClosingClient(runtime.nativeId, runtime.client);
       runtime.client.close();
       void this.handlePostRuntimeClose(runtime.nativeId);
     };
@@ -6353,7 +7768,7 @@ export class ClaudeDriver implements AgentDriver {
     runtime.idleTimer.unref();
   }
 
-  private async triggerImmediateTailPoll(nativeId: string): Promise<void> {
+  private async triggerImmediateTailPoll(nativeId: string): Promise<boolean> {
     const active = this.activeTails.get(nativeId);
     if (active) {
       return this.pollActiveTail(active, true);
@@ -6370,7 +7785,14 @@ export class ClaudeDriver implements AgentDriver {
       if (attached && this.watching) {
         this.ensureDirWatched(path.dirname(attached.filePath));
       }
+      return (
+        !!attached &&
+        attached.lastMtimeMs > 0 &&
+        attached.tailer.offset === attached.lastSize &&
+        this.activeTails.get(nativeId) === attached
+      );
     }
+    return false;
   }
 
   private async listProjectDirs(): Promise<
@@ -6513,6 +7935,7 @@ export class ClaudeDriver implements AgentDriver {
   private async indexFileMetadata(
     filePath: string,
   ): Promise<IndexedFile | undefined> {
+    const startDeleteEpoch = this.deleteEpoch;
     if (!(await this.isRegularFileWithinProjectsRoot(filePath))) {
       const existing = this.metaCache.get(filePath);
       if (existing) {
@@ -6560,6 +7983,9 @@ export class ClaudeDriver implements AgentDriver {
 
     try {
       const meta = await scanClaudeSessionMetadata(filePath, stat);
+      if ((this.lastDeletedEpoch.get(meta.nativeId) ?? 0) > startDeleteEpoch) {
+        return undefined;
+      }
       const session: UnifiedSession = {
         id: makeSessionId("claude", meta.nativeId),
         agentId: "claude",
@@ -6658,10 +8084,16 @@ export class ClaudeDriver implements AgentDriver {
       }
     }
 
-    // Deep-link lookup across all project subdirectories by exact `<sessionId>.jsonl` filename.
+    // Deep-link lookup across all project subdirectories by exact-case `<sessionId>.jsonl` filename.
     const projectDirs = await this.listProjectDirs();
     const targetName = `${nativeId}.jsonl`;
     for (const { dirPath } of projectDirs) {
+      const exactMatch = await checkExactCaseEntry(dirPath, targetName).catch(
+        () => "missing" as const,
+      );
+      if (exactMatch !== "exact") {
+        continue;
+      }
       const candidate = path.resolve(dirPath, targetName);
       if (!(await this.isRegularFileWithinProjectsRoot(candidate, true))) {
         continue;
@@ -6699,10 +8131,19 @@ export class ClaudeDriver implements AgentDriver {
       emitInitial: Boolean(options.emitInitial),
     };
 
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     holder.promise = (async () => {
       const filePath = await this.resolveFilePath(nativeId);
-      if (!filePath) {
+      if (
+        !filePath ||
+        this.disposed ||
+        (this.deleteGeneration.get(nativeId) ?? 0) !== gen
+      ) {
         return undefined;
+      }
+      const already = this.activeTails.get(nativeId);
+      if (already) {
+        return already;
       }
 
       const nowIso = new Date(this.now()).toISOString();
@@ -6713,6 +8154,7 @@ export class ClaudeDriver implements AgentDriver {
         nativeId,
         tailer,
         normalizer,
+        journal: this.attachJournal(nativeId),
         events: [],
         session: normalizer.buildSession(0, this.now()),
         lastMtimeMs: 0,
@@ -6724,7 +8166,7 @@ export class ClaudeDriver implements AgentDriver {
       this.activeTails.set(nativeId, state);
       this.transientSessions.delete(nativeId);
       await this.pollActiveTail(state, holder.emitInitial);
-      return state;
+      return this.activeTails.get(nativeId) === state ? state : undefined;
     })().finally(() => {
       if (this.pendingActiveTails.get(nativeId) === holder) {
         this.pendingActiveTails.delete(nativeId);
@@ -6910,16 +8352,16 @@ export class ClaudeDriver implements AgentDriver {
   private async pollActiveTail(
     state: ActiveTailState,
     emitEvents: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (state.reading) {
       state.pendingRead = true;
       state.pendingEmit = state.pendingEmit || emitEvents;
-      await state.reading;
-      return;
+      return state.reading;
     }
 
     let shouldEmit = emitEvents;
     const run = async () => {
+      let verified = false;
       do {
         state.pendingRead = false;
         shouldEmit = shouldEmit || state.pendingEmit;
@@ -6928,8 +8370,10 @@ export class ClaudeDriver implements AgentDriver {
         if (!(await this.isRegularFileWithinProjectsRoot(state.filePath))) {
           state.pendingRead = false;
           state.pendingEmit = false;
-          this.activeTails.delete(state.nativeId);
-          return;
+          if (this.activeTails.get(state.nativeId) === state) {
+            this.activeTails.delete(state.nativeId);
+          }
+          return false;
         }
 
         let result;
@@ -6942,7 +8386,11 @@ export class ClaudeDriver implements AgentDriver {
           );
           state.pendingRead = false;
           state.pendingEmit = false;
-          return;
+          return false;
+        }
+
+        if (this.activeTails.get(state.nativeId) !== state) {
+          return false;
         }
 
         // If an emitting poll arrived while `readNewLines()` was in flight,
@@ -6957,6 +8405,7 @@ export class ClaudeDriver implements AgentDriver {
             nowIso,
           );
           state.events = [];
+          state.journal = this.attachJournal(state.nativeId);
           // Always broadcast `reset` when truncation occurs on an active tail so
           // SSE clients holding an older `afterSeq` cursor resync cleanly.
           if (emitBatch || this.viewedNativeIds.has(state.nativeId)) {
@@ -6978,6 +8427,7 @@ export class ClaudeDriver implements AgentDriver {
         const nextSession = state.normalizer.buildSession(mtimeMs, this.now());
         state.lastMtimeMs = mtimeMs;
         state.lastSize = result.size;
+        verified = result.mtimeMs > 0 && state.tailer.offset === result.size;
         state.lastTurnSignal = state.normalizer.turnSignal;
         state.session = nextSession;
 
@@ -7014,6 +8464,11 @@ export class ClaudeDriver implements AgentDriver {
             this.onEventCb?.(state.nativeId, { kind: "event", event: ev });
           }
         }
+        state.journal.reconcile(
+          this.id,
+          state.events,
+          state.tailer.hasPartialLine,
+        );
         if (
           newEvents.length > 0 ||
           result.truncated ||
@@ -7024,7 +8479,11 @@ export class ClaudeDriver implements AgentDriver {
           prevSession.config?.permissionMode !==
             nextSession.config?.permissionMode
         ) {
+          const gen = this.deleteGeneration.get(state.nativeId) ?? 0;
           const owners = await this.scanExternalSessionOwners();
+          if ((this.deleteGeneration.get(state.nativeId) ?? 0) !== gen) {
+            return false;
+          }
           const decorated = this.decorateSession(
             nextSession,
             state.lastTurnSignal,
@@ -7063,12 +8522,13 @@ export class ClaudeDriver implements AgentDriver {
         }
         shouldEmit = false;
       } while (state.pendingRead);
+      return verified && this.activeTails.get(state.nativeId) === state;
     };
 
     state.reading = run().finally(() => {
       state.reading = null;
     });
-    await state.reading;
+    return state.reading;
   }
 
   private async refreshProjectDirWatchers(): Promise<void> {
@@ -7176,9 +8636,13 @@ export class ClaudeDriver implements AgentDriver {
     this.projectDirCache.delete(path.dirname(filePath));
 
     const prev = this.metaCache.get(filePath);
+    const preDeleteEpoch = this.deleteEpoch;
     const indexed = await this.indexFileMetadata(filePath);
     if (!indexed) {
-      if (prev) {
+      if (
+        prev &&
+        (this.lastDeletedEpoch.get(prev.nativeId) ?? 0) <= preDeleteEpoch
+      ) {
         this.activeTails.delete(prev.nativeId);
         this.onSessionCb?.({
           type: "session_removed",
@@ -7187,6 +8651,17 @@ export class ClaudeDriver implements AgentDriver {
       }
       return;
     }
+
+    if ((this.lastDeletedEpoch.get(indexed.nativeId) ?? 0) > preDeleteEpoch) {
+      if (this.metaCache.get(filePath) === indexed) {
+        this.metaCache.delete(filePath);
+        if (this.idToPath.get(indexed.nativeId) === filePath) {
+          this.idToPath.delete(indexed.nativeId);
+        }
+      }
+      return;
+    }
+    const genAfterIndex = this.deleteGeneration.get(indexed.nativeId) ?? 0;
 
     const active = this.activeTails.get(indexed.nativeId);
     if (active) {
@@ -7205,6 +8680,9 @@ export class ClaudeDriver implements AgentDriver {
     }
 
     const owners = await this.scanExternalSessionOwners();
+    if ((this.deleteGeneration.get(indexed.nativeId) ?? 0) !== genAfterIndex) {
+      return;
+    }
     const decorated = this.decorateSession(
       indexed.session,
       indexed.lastTurnSignal,
@@ -7277,8 +8755,20 @@ export class ClaudeDriver implements AgentDriver {
       const recentFiles = await this.collectRecentSessionFiles(12);
       for (const filePath of recentFiles) {
         const prev = this.metaCache.get(filePath);
+        const preDeleteEpoch = this.deleteEpoch;
         const indexed = await this.indexFileMetadata(filePath);
         if (!indexed) {
+          continue;
+        }
+        if (
+          (this.lastDeletedEpoch.get(indexed.nativeId) ?? 0) > preDeleteEpoch
+        ) {
+          if (this.metaCache.get(filePath) === indexed) {
+            this.metaCache.delete(filePath);
+            if (this.idToPath.get(indexed.nativeId) === filePath) {
+              this.idToPath.delete(indexed.nativeId);
+            }
+          }
           continue;
         }
 

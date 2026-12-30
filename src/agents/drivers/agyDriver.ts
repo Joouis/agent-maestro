@@ -17,6 +17,11 @@ import type { AgentDriver, ProbeOptions } from "../driver";
 import { readQuestions } from "../interactionSignals";
 import { JsonlTailer } from "../jsonlTailer";
 import {
+  type TurnJournal,
+  createJournalFactory,
+  createTurnStarter,
+} from "../turnJournal";
+import {
   type AgentCapabilities,
   AgentControlError,
   type AgentInfo,
@@ -37,6 +42,7 @@ import {
   type SessionStatus,
   type SessionStreamEvent,
   type ToolKind,
+  type TurnFinishedEvent,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
@@ -64,6 +70,7 @@ import {
   FORK_SIDECAR_MAX_BYTES,
   type SerializedCwdIdentity,
   assertSafeDescendantDir,
+  checkExactCaseEntry,
   deriveForkTitle,
   isCrossOsStorageHome,
   isSafeNativeId,
@@ -84,6 +91,8 @@ const READ_ONLY_AGY_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: false,
   createSession: false,
+  deleteSession: false,
+  queueMessage: false,
 };
 
 const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -97,6 +106,8 @@ const DISCOVERED_AGY_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
+  queueMessage: true,
 };
 
 const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
@@ -110,6 +121,8 @@ const MANAGED_AGY_CAPABILITIES: AgentCapabilities = {
   renameSession: false,
   configureSession: true,
   createSession: true,
+  deleteSession: true,
+  queueMessage: true,
 };
 
 const AGY_BYPASS_PERMISSION_MODE = "bypassPermissions";
@@ -233,6 +246,8 @@ const CLI_MODELS_FAILURE_BACKOFF_MS = 30_000;
 const MAX_TITLE_LENGTH = 140;
 const AGY_FORK_MARKER_FILENAME = ".podium-fork.json";
 const AGY_FORK_CLOSE_TIMEOUT_MS = 2_000;
+const AGY_CLEAN_TIMEOUT_MS = 30_000;
+const AGY_CLEAN_KILL_GRACE_MS = 2_000;
 
 interface AgyForkMarker {
   forkedFrom: string;
@@ -308,6 +323,8 @@ const ANNOTATION_TITLE_PATTERN = /^title:\s*"((?:[^"\\]|\\.)*)"/m;
 export interface AgyDriverOptions {
   /** Resolves the Antigravity CLI data dir (defaults to `~/.gemini/antigravity-cli`). */
   getAgyHome?: () => string;
+  /** Override home directory used to detect default Antigravity home (for tests). */
+  getHomeDir?: () => string;
   /** Override `agy` binary path/name (default `"agy"`). */
   agyCommand?: string;
   /** Override fallback poll interval (ms) while watching. */
@@ -330,6 +347,31 @@ export interface AgyDriverOptions {
     cwd: string,
     options?: { bypassPermissions?: boolean },
   ) => AcpTransport;
+  /** Override `agy conversations clean` timeout (ms) for tests. */
+  deleteTimeoutMs?: number;
+  /** Injectable `agy conversations clean` runner for unit tests. */
+  runDeleteCommand?: (
+    nativeId: string,
+    timeoutMs: number,
+  ) => Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }>;
+  /** Injectable fail-closed presence lock probe for unit tests. */
+  probePresenceLockForDelete?: (
+    lockPath: string,
+    nativeId: string,
+  ) => Promise<"locked" | "unlocked" | "unknown">;
+  /** Injectable `flock` availability check for tests. */
+  flockAvailable?: boolean;
+  /** Injectable `execFile` runner for tests (used by flock / conversations list). */
+  execFileFn?: (
+    command: string,
+    args: string[],
+    timeoutMs: number,
+  ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 }
 
 interface AgySharedCatalog {
@@ -345,10 +387,20 @@ interface HistoryEntryMeta {
 }
 
 interface AgyNormalizerState {
+  unresolved?: number;
+  anonymousResults?: number;
+  overlap?: "waiting" | "batch" | "unverified";
+  nativeOnly?: Map<string, string | null>;
+  batch?: number;
+  hasPrompt?: boolean;
+  finalStep?: number;
+  contentStep?: number;
   seq: number;
+  visibleEvents?: Set<string>;
   pendingToolCallIds: Array<{
     callId: string;
     name: string;
+    nativeId?: string;
     question?: boolean;
   }>;
   firstUserText?: string;
@@ -364,11 +416,19 @@ interface AgyNormalizerState {
     | "error";
 }
 
+interface AgyTranscript {
+  filePath: string;
+  stat: fs.Stats;
+  kind: "full" | "compact";
+}
+
 interface AgySessionTail {
   nativeId: string;
-  transcriptPath: string;
   tailer: JsonlTailer;
+  fileStat: fs.Stats;
+  rejected: Partial<Record<AgyTranscript["kind"], fs.Stats>>;
   normalizer: AgyNormalizerState;
+  journal: TurnJournal;
   events: UnifiedEvent[];
   lastMtimeMs: number;
   polling?: Promise<void>;
@@ -528,6 +588,30 @@ function summarizeAgyToolCall(
   return summary ? truncateTitle(summary) : toolName;
 }
 
+// Retire positional matches without discarding an outstanding native ID.
+function retainAgyCallIds(state: AgyNormalizerState): void {
+  for (const { nativeId, callId } of state.pendingToolCallIds) {
+    if (nativeId) {
+      const retained = (state.nativeOnly ??= new Map());
+      retained.set(nativeId, retained.has(nativeId) ? null : callId);
+    }
+  }
+}
+
+function clearAgyCalls(state: AgyNormalizerState): void {
+  if (state.overlap !== "unverified") {
+    const remaining = Math.max(
+      0,
+      state.pendingToolCallIds.length - (state.anonymousResults ?? 0),
+    );
+    state.unresolved = (state.unresolved ?? 0) + remaining;
+    state.overlap = state.unresolved ? "waiting" : undefined;
+  }
+  retainAgyCallIds(state);
+  state.anonymousResults = 0;
+  state.pendingToolCallIds = [];
+}
+
 function createAgyNormalizerState(): AgyNormalizerState {
   return {
     seq: 0,
@@ -536,7 +620,7 @@ function createAgyNormalizerState(): AgyNormalizerState {
 }
 
 /**
- * Normalizes a single line from Antigravity's `transcript.jsonl` into zero or
+ * Normalizes a single line from an Antigravity transcript into zero or
  * more `UnifiedEvent` records.
  */
 export function normalizeAgyTranscriptLine(
@@ -575,6 +659,10 @@ export function normalizeAgyTranscriptLine(
 
   const out: UnifiedEvent[] = [];
   const push = (ev: UnifiedEventInput) => {
+    // A planner step can include thinking, a reply and several tool calls.
+    // Text may differ across logs, but switching must preserve each event.
+    const id = ev.type === "tool_call" ? ev.callId : stepIndex;
+    (state.visibleEvents ??= new Set()).add(`${ev.type}:${id}`);
     state.seq += 1;
     out.push({ ...ev, seq: state.seq } as UnifiedEvent);
   };
@@ -592,7 +680,10 @@ export function normalizeAgyTranscriptLine(
       if (!state.firstUserText) {
         state.firstUserText = text;
       }
-      state.pendingToolCallIds = [];
+      clearAgyCalls(state);
+      state.hasPrompt = true;
+      state.contentStep = undefined;
+      state.finalStep = undefined;
       state.lastStepKind = "user";
       push({
         ts,
@@ -604,6 +695,7 @@ export function normalizeAgyTranscriptLine(
     }
 
     case "PLANNER_RESPONSE": {
+      state.finalStep = undefined;
       const rawModel = asString(entry.model);
       if (rawModel) {
         const split = splitAgyModelAndEffort(rawModel);
@@ -615,6 +707,26 @@ export function normalizeAgyTranscriptLine(
       const rawContent =
         typeof entry.content === "string" ? entry.content.trim() : "";
       const rawTools = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      if (state.overlap === "unverified" || state.overlap === "batch") {
+        retainAgyCallIds(state);
+        // A missing result makes later positional matches unprovable on this client.
+        if (state.overlap === "batch") {
+          state.overlap =
+            state.unresolved ||
+            state.pendingToolCallIds.length > (state.anonymousResults ?? 0)
+              ? "unverified"
+              : undefined;
+        }
+        state.pendingToolCallIds = [];
+        state.unresolved = undefined;
+        state.anonymousResults = 0;
+      }
+      if (rawTools.length) {
+        state.batch = stepIndex;
+        if (state.overlap === "waiting") {
+          state.overlap = "batch";
+        }
+      }
 
       if (rawThinking) {
         push({
@@ -626,6 +738,9 @@ export function normalizeAgyTranscriptLine(
       }
 
       if (rawContent) {
+        state.contentStep = Number.isSafeInteger(entry.step_index)
+          ? stepIndex
+          : undefined;
         // Tag `commentary` when tool calls accompany this message; leave
         // `phase` omitted otherwise so TranscriptItem promotes pre-tool prose
         // into the Work Log and keeps trailing replies as `assistant_final`.
@@ -662,6 +777,7 @@ export function normalizeAgyTranscriptLine(
           state.pendingToolCallIds.push({
             callId,
             name: toolName,
+            nativeId: asString(tc?.id),
             ...(readQuestions("antigravity", toolName, args)
               ? { question: true }
               : {}),
@@ -669,6 +785,9 @@ export function normalizeAgyTranscriptLine(
         }
       } else if (rawContent) {
         state.lastStepKind = "planner_final";
+        if (status === "DONE" && Number.isSafeInteger(entry.step_index)) {
+          state.finalStep = stepIndex;
+        }
         push({
           ts,
           type: "turn_status",
@@ -682,11 +801,42 @@ export function normalizeAgyTranscriptLine(
       if (source && source !== "MODEL") {
         break;
       }
-      // Always pop from FIFO queue: agy appends one permanent GENERIC line per
-      // tool call (including backgrounded `status: "RUNNING"` tasks), never
-      // updating lines in-place.
-      const paired = state.pendingToolCallIds.shift();
-      const callId = paired?.callId ?? `agy-result-${stepIndex}`;
+      // Positional matches are unsafe after cancellation until every candidate
+      // has drained. A native match remains valid even across an overlap.
+      const nativeId = asString(entry.tool_call_id);
+      const index = nativeId
+        ? state.pendingToolCallIds.findIndex((c) => c.nativeId === nativeId)
+        : 0;
+      const retained = nativeId ? state.nativeOnly?.get(nativeId) : undefined;
+      const uncertain = !nativeId && !!state.overlap;
+      let matched: string | undefined;
+      if (nativeId && retained !== undefined) {
+        if (index < 0 && retained !== null) {
+          matched = retained;
+          state.nativeOnly?.delete(nativeId);
+        }
+      } else if (!uncertain && index >= 0) {
+        matched = state.pendingToolCallIds.splice(index, 1)[0]?.callId;
+      }
+      if (
+        (uncertain || (matched && matched === retained)) &&
+        state.overlap !== "unverified"
+      ) {
+        if (state.unresolved) {
+          state.unresolved--;
+          if (!state.unresolved && state.overlap === "waiting") {
+            state.overlap = undefined;
+          }
+        } else if (uncertain) {
+          // Anonymous results do not establish which native IDs are still pending.
+          state.anonymousResults = (state.anonymousResults ?? 0) + 1;
+        }
+      }
+      const callId =
+        matched ??
+        (state.overlap === "unverified"
+          ? "agy-batch-" + state.batch + "-result-" + stepIndex
+          : "agy-result-" + stepIndex);
       const rawContent = typeof entry.content === "string" ? entry.content : "";
       const cleaned = rawContent
         .replace(TRANSCRIPT_TIMESTAMP_HEADER_PATTERN, "")
@@ -701,6 +851,7 @@ export function normalizeAgyTranscriptLine(
       const isError =
         status === "ERROR" ||
         status === "CANCELED" ||
+        status === "INVALID" ||
         (exitCode !== undefined && exitCode !== 0);
 
       state.lastStepKind = state.pendingToolCallIds.some(
@@ -717,13 +868,19 @@ export function normalizeAgyTranscriptLine(
         callId,
         output: cleaned,
         isError,
+        ...(status === "RUNNING"
+          ? { backgrounded: true }
+          : ["DONE", "CANCELED", "ERROR", "INVALID"].includes(status ?? "")
+            ? { backgrounded: false }
+            : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
       });
       break;
     }
 
     case "ERROR_MESSAGE": {
-      state.pendingToolCallIds = [];
+      const owned = state.hasPrompt && !state.overlap;
+      clearAgyCalls(state);
       state.lastStepKind = "error";
       const errText =
         asString(entry.error) ??
@@ -732,6 +889,7 @@ export function normalizeAgyTranscriptLine(
         ts,
         type: "turn_status",
         status: "error",
+        ...(owned ? { completion: { outcome: "failed" as const } } : {}),
         ...(errText ? { error: errText } : {}),
       });
       break;
@@ -804,24 +962,80 @@ function runExecFile(
   });
 }
 
-function parseAgyConversationsListActiveIds(stdout: string): Set<string> {
+function parseAgyConversationsListActiveIds(stdout: string): {
+  active: Set<string>;
+  complete: boolean;
+} {
   const active = new Set<string>();
-  for (const rawLine of stdout.split(/\r?\n/)) {
+  const nonEmptyLines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (nonEmptyLines.length === 0) {
+    // Empty stdout from `agy conversations list` is not a confirmed empty listing.
+    return { active, complete: false };
+  }
+  let parsedRows = 0;
+  let declaredCount: number | undefined;
+  let explicitEmpty = false;
+  let complete = true;
+  for (const line of nonEmptyLines) {
     // Format: `<uuid>  <size>  <YYYY-MM-DD HH:MM>  <status>  <title>`
     const match =
       /^([A-Za-z0-9._-]{8,})\s+\S+(?:\s+\S+)?\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+(\S+)/.exec(
-        rawLine.trim(),
+        line,
       );
-    if (match && match[2].toLowerCase() === "active") {
-      active.add(match[1]);
+    if (match) {
+      const status = match[2].toLowerCase();
+      if (status === "active") {
+        parsedRows += 1;
+        active.add(match[1]);
+      } else if (status === "idle") {
+        parsedRows += 1;
+      } else {
+        complete = false;
+      }
+      continue;
     }
+    if (/^no conversations(?:\s+found)?\.?$/i.test(line)) {
+      explicitEmpty = true;
+      continue;
+    }
+    const savedMatch = /^saved conversations:\s*(\d+)\b/i.exec(line);
+    if (savedMatch) {
+      const nextCount = Number.parseInt(savedMatch[1], 10);
+      if (declaredCount !== undefined && declaredCount !== nextCount) {
+        complete = false;
+      }
+      declaredCount = nextCount;
+      continue;
+    }
+    if (
+      /^id\s+size\s+modified\s+status\b/i.test(line) ||
+      /^[-=─\s]{3,}$/.test(line)
+    ) {
+      continue;
+    }
+    // Any unrecognized non-empty line marks the listing incomplete (delete fails closed
+    // while ordinary mutations still retain any active IDs we did parse).
+    complete = false;
   }
-  return active;
+  if (explicitEmpty && (parsedRows > 0 || (declaredCount ?? 0) > 0)) {
+    complete = false;
+  } else if (declaredCount !== undefined) {
+    if (parsedRows !== declaredCount) {
+      complete = false;
+    }
+  } else if (parsedRows === 0 && !explicitEmpty) {
+    // Header-only or separator-only output without an explicit zero-conversation confirmation.
+    complete = false;
+  }
+  return { active, complete };
 }
 
 /**
  * Antigravity CLI (`agy`) driver for Podium:
- * - Passive live watch via `<agyHome>/brain/<id>/.system_generated/logs/transcript.jsonl`
+ * - Passive live watch via the full or compact transcript in `<agyHome>/brain/<id>/.system_generated/logs/`
  * - Plain-text metadata (`annotations/<id>.pbtxt`, `history.jsonl`, optional cached ACP `session/list`)
  * - Non-blocking presence lock detection (`presence/<id>.lock` via `flock -n` or `agy conversations list`)
  * - Managed control (prompts, inline ACP approvals, cancel) via `agy acp --stdio`
@@ -830,6 +1044,7 @@ export class AgyDriver implements AgentDriver {
   readonly id = "antigravity" as const;
 
   private readonly getAgyHome: () => string;
+  private readonly getHomeDir: () => string;
   private readonly agyCommand: string;
   private readonly pollIntervalMs: number;
   private readonly platform: NodeJS.Platform;
@@ -841,6 +1056,27 @@ export class AgyDriver implements AgentDriver {
     lockPath: string,
     nativeId: string,
   ) => Promise<boolean>;
+  private readonly probePresenceLockForDeleteOverride?: (
+    lockPath: string,
+    nativeId: string,
+  ) => Promise<"locked" | "unlocked" | "unknown">;
+  private readonly runDeleteCommandOverride?: (
+    nativeId: string,
+    timeoutMs: number,
+  ) => Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }>;
+  private readonly execFileFn: (
+    command: string,
+    args: string[],
+    timeoutMs: number,
+  ) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+  private readonly deleteTimeoutMs: number;
+  private readonly deleteGeneration = new Map<string, number>();
+  private readonly closingDeleteHelpers = new Map<string, Set<Promise<void>>>();
   private readonly fetchAcpSessionListOverride?: () => Promise<
     AcpSessionSummary[]
   >;
@@ -883,7 +1119,7 @@ export class AgyDriver implements AgentDriver {
     string,
     Promise<AgySessionTail | undefined>
   >();
-  /** Fileless/newly-created sessions tracked until canonical transcript.jsonl lands. */
+  /** Fileless/newly-created sessions tracked until a transcript lands. */
   private readonly createdSessions = new Map<
     string,
     { cwd: string; title: string; createdAt: string; config?: SessionConfig }
@@ -937,9 +1173,10 @@ export class AgyDriver implements AgentDriver {
   private rescanInFlight?: Promise<void>;
 
   constructor(options: AgyDriverOptions = {}) {
+    this.getHomeDir = options.getHomeDir ?? os.homedir;
     this.getAgyHome =
       options.getAgyHome ??
-      (() => path.join(os.homedir(), ".gemini", "antigravity-cli"));
+      (() => path.join(this.getHomeDir(), ".gemini", "antigravity-cli"));
     this.agyCommand = options.agyCommand ?? "agy";
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.platform = options.platform ?? process.platform;
@@ -954,6 +1191,14 @@ export class AgyDriver implements AgentDriver {
         : () => probeCliVersion(this.agyCommand, { platform: this.platform }));
     this.getCliVersionCached = createCliVersionCache(rawVersionProbe);
     this.isPresenceLockedOverride = options.isPresenceLocked;
+    this.probePresenceLockForDeleteOverride =
+      options.probePresenceLockForDelete;
+    this.runDeleteCommandOverride = options.runDeleteCommand;
+    this.execFileFn = options.execFileFn ?? runExecFile;
+    this.deleteTimeoutMs = options.deleteTimeoutMs ?? AGY_CLEAN_TIMEOUT_MS;
+    if (options.flockAvailable !== undefined) {
+      this.flockAvailableCache = options.flockAvailable;
+    }
     this.fetchAcpSessionListOverride = options.fetchAcpSessionList;
     this.createTransportFn = options.createTransport;
 
@@ -1319,6 +1564,11 @@ export class AgyDriver implements AgentDriver {
       onConfigUpdate: (nativeId, update) => {
         this.applyAgyConfigUpdate(nativeId, update, true);
       },
+      beginTurn: createTurnStarter(
+        this.activeTails,
+        (nativeId) => this.getTurnJournal(nativeId),
+        this.newJournal,
+      ),
       onTurnStart: (nativeId) => {
         this.idleConfigs.forget(nativeId);
         this.lastErrorBySession.delete(nativeId);
@@ -1351,9 +1601,7 @@ export class AgyDriver implements AgentDriver {
           Boolean(closeOpts?.silent),
         );
       },
-      onPollDisk: async (nativeId) => {
-        await this.pollSessionTail(nativeId, true);
-      },
+      onPollDisk: (nativeId) => this.pollSessionTail(nativeId, true),
       onSessionChanged: async (nativeId) => {
         await this.emitSessionUpdate(nativeId);
       },
@@ -1367,6 +1615,14 @@ export class AgyDriver implements AgentDriver {
     this.managed.setOnPendingInteractionsChanged(cb);
   }
 
+  setOnTurnFinished(cb: (event: TurnFinishedEvent) => void): void {
+    this.managed.setOnTurnFinished(cb);
+  }
+
+  hasActiveManagedTurn(nativeId: string): boolean {
+    return this.managed.hasActiveTurn(nativeId);
+  }
+
   async probe(options?: ProbeOptions): Promise<AgentInfo> {
     const agyHome = this.getAgyHome();
     const brainDir = path.join(agyHome, "brain");
@@ -1375,7 +1631,7 @@ export class AgyDriver implements AgentDriver {
     const cliVersionPromise = cliAvailable
       ? this.getCliVersionCached(Boolean(options?.refresh))
       : Promise.resolve(undefined);
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
 
     const warnings: string[] = [];
     let storageReadable = false;
@@ -1442,7 +1698,11 @@ export class AgyDriver implements AgentDriver {
       storageReadable,
       sessionCount,
       capabilities: canControl
-        ? { ...DISCOVERED_AGY_CAPABILITIES, forkSession: true }
+        ? {
+            ...DISCOVERED_AGY_CAPABILITIES,
+            forkSession: true,
+            deleteSession: homeFlags.isDefault,
+          }
         : { ...READ_ONLY_AGY_CAPABILITIES },
       warnings,
     };
@@ -1506,6 +1766,21 @@ export class AgyDriver implements AgentDriver {
       return undefined;
     }
     return this.buildSessionSnapshot(nativeId, true);
+  }
+
+  getTurnJournal(nativeId: string): TurnJournal | undefined {
+    return (
+      this.activeTails.get(nativeId)?.journal ??
+      this.managed.getTurnJournal(nativeId)
+    );
+  }
+
+  private readonly newJournal = createJournalFactory(() => this.onEventCb);
+
+  private attachJournal(nativeId: string): TurnJournal {
+    return this.managed.attachTurnJournal(nativeId, () =>
+      this.newJournal(nativeId),
+    );
   }
 
   async getEvents(nativeId: string, afterSeq = 0): Promise<UnifiedEvent[]> {
@@ -1647,7 +1922,7 @@ export class AgyDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     if (!this.createTransportFn && !homeFlags.supported) {
       throw new AgentControlError(
         "unsupported",
@@ -1657,6 +1932,7 @@ export class AgyDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
 
     const verifiedCwd = await verifyAuthorizedDirectoryIdentity(
       input.canonicalCwd,
@@ -1888,7 +2164,7 @@ export class AgyDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     if (!this.createTransportFn && !homeFlags.supported) {
       throw new AgentControlError(
         "unsupported",
@@ -1990,7 +2266,7 @@ export class AgyDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     if (!this.createTransportFn && !homeFlags.supported) {
       throw new AgentControlError(
         "unsupported",
@@ -2000,6 +2276,7 @@ export class AgyDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
 
     let session = await this.buildSessionSnapshot(nativeId, true);
     if (!session) {
@@ -2071,6 +2348,799 @@ export class AgyDriver implements AgentDriver {
         this.sendAdmissions.set(nativeId, remaining);
       }
     }
+  }
+
+  private retainClosingDeleteHelper(
+    nativeId: string,
+    waitPromise: Promise<void>,
+  ): void {
+    let set = this.closingDeleteHelpers.get(nativeId);
+    if (!set) {
+      set = new Set();
+      this.closingDeleteHelpers.set(nativeId, set);
+    }
+    set.add(waitPromise);
+    void waitPromise
+      .catch(() => undefined)
+      .finally(() => {
+        const current = this.closingDeleteHelpers.get(nativeId);
+        if (!current) {
+          return;
+        }
+        current.delete(waitPromise);
+        if (current.size === 0) {
+          this.closingDeleteHelpers.delete(nativeId);
+        }
+      });
+  }
+
+  private async inspectAgyExactCasePresence(
+    nativeId: string,
+    options?: { strict?: boolean },
+  ): Promise<{
+    hasExact: boolean;
+    hasCaseMismatch: boolean;
+  }> {
+    const agyHome = this.getAgyHome();
+    const brainDir = path.join(agyHome, "brain");
+    const convDir = path.join(agyHome, "conversations");
+    let hasExact = false;
+    let hasCaseMismatch = false;
+
+    try {
+      const brainMatch = await checkExactCaseEntry(brainDir, nativeId);
+      if (brainMatch === "exact") {
+        hasExact = true;
+      } else if (brainMatch === "case_mismatch") {
+        hasCaseMismatch = true;
+      }
+    } catch (error) {
+      if (
+        options?.strict &&
+        (error as NodeJS.ErrnoException)?.code !== "ENOENT"
+      ) {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to inspect Antigravity brain directory before deletion",
+        );
+      }
+    }
+
+    try {
+      const names = await fsPromises.readdir(convDir);
+      const exactPrefix = `${nativeId}.`;
+      const lowerPrefix = exactPrefix.toLowerCase();
+      for (const name of names) {
+        if (name.startsWith(exactPrefix)) {
+          hasExact = true;
+        } else if (name.toLowerCase().startsWith(lowerPrefix)) {
+          hasCaseMismatch = true;
+        }
+      }
+    } catch (error) {
+      if (
+        options?.strict &&
+        (error as NodeJS.ErrnoException)?.code !== "ENOENT"
+      ) {
+        throw new AgentControlError(
+          "session_busy",
+          "Unable to inspect Antigravity conversations directory before deletion",
+        );
+      }
+    }
+
+    return { hasExact, hasCaseMismatch };
+  }
+
+  private async assertNotCaseMismatchedMutation(
+    nativeId: string,
+  ): Promise<void> {
+    if (this.createdSessions.has(nativeId)) {
+      return;
+    }
+    const { hasExact, hasCaseMismatch } =
+      await this.inspectAgyExactCasePresence(nativeId);
+    if (!hasExact && hasCaseMismatch) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+  }
+
+  private async checkPresenceLockedForDelete(
+    nativeId: string,
+  ): Promise<"locked" | "unlocked" | "unknown"> {
+    const lockPath = path.join(
+      this.getAgyHome(),
+      "presence",
+      `${nativeId}.lock`,
+    );
+
+    if (this.probePresenceLockForDeleteOverride) {
+      try {
+        return await this.probePresenceLockForDeleteOverride(
+          lockPath,
+          nativeId,
+        );
+      } catch {
+        return "unknown";
+      }
+    }
+
+    if (this.isPresenceLockedOverride) {
+      try {
+        return (await this.isPresenceLockedOverride(lockPath, nativeId))
+          ? "locked"
+          : "unlocked";
+      } catch {
+        return "unknown";
+      }
+    }
+
+    let lockExists = false;
+    try {
+      const st = await fsPromises.lstat(lockPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return "unknown";
+      }
+      lockExists = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        lockExists = false;
+      } else {
+        return "unknown";
+      }
+    }
+
+    if (!lockExists) {
+      return "unlocked";
+    }
+
+    if (this.platform !== "win32") {
+      if (this.flockAvailableCache === undefined) {
+        this.flockAvailableCache = await isCliAvailable(
+          "flock",
+          this.platform,
+        ).catch(() => false);
+      }
+      if (this.flockAvailableCache) {
+        const res = await this.execFileFn(
+          "flock",
+          ["-n", lockPath, "true"],
+          LOCK_PROBE_TIMEOUT_MS,
+        );
+        if (res.code === 0) {
+          return "unlocked";
+        }
+        if (res.code === 1) {
+          return "locked";
+        }
+        return "unknown";
+      }
+    }
+
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
+    if (homeFlags.isDefault && (await this.isCliAvailableCached())) {
+      const res = await this.execFileFn(
+        this.agyCommand,
+        ["conversations", "list", "--limit", "0"],
+        CONVERSATIONS_LIST_TIMEOUT_MS,
+      );
+      if (res.code !== 0) {
+        return "unknown";
+      }
+      const parsed = parseAgyConversationsListActiveIds(res.stdout);
+      if (parsed.active.has(nativeId)) {
+        return "locked";
+      }
+      if (!parsed.complete) {
+        return "unknown";
+      }
+      return "unlocked";
+    }
+
+    return "unknown";
+  }
+
+  private runAgyCleanCommand(
+    nativeId: string,
+    timeoutMs: number,
+  ): Promise<{
+    code: number | null;
+    timedOut: boolean;
+    stderr: string;
+    waitForExit?: () => Promise<void>;
+  }> {
+    if (this.runDeleteCommandOverride) {
+      return this.runDeleteCommandOverride(nativeId, timeoutMs);
+    }
+    return new Promise((resolve) => {
+      const spawnSpec = buildCliSpawnSpec(
+        this.agyCommand,
+        ["conversations", "clean", "--yes", nativeId],
+        { cwd: os.homedir(), platform: this.platform },
+      );
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: spawnSpec.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        ...(spawnSpec.windowsVerbatimArguments
+          ? { windowsVerbatimArguments: true }
+          : {}),
+      });
+
+      let stderr = "";
+      let exited = false;
+      let settled = false;
+      let exitResolve: (() => void) | undefined;
+      const exitPromise = new Promise<void>((res) => {
+        exitResolve = res;
+      });
+
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        if (stderr.length < 16_384) {
+          stderr += String(chunk);
+        }
+      });
+
+      const finishExit = (code: number | null) => {
+        if (!exited) {
+          exited = true;
+          exitResolve?.();
+        }
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ code, timedOut: false, stderr });
+        }
+      };
+
+      child.once("error", (err) => {
+        stderr = stderr || err.message;
+        finishExit(-1);
+      });
+      child.once("close", (code) => {
+        finishExit(code);
+      });
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        terminateChildProcess(child, {
+          platform: this.platform,
+          usesWindowsCmdWrapper: spawnSpec.usesWindowsCmdWrapper,
+        });
+        const waitGrace = Promise.race([
+          exitPromise.then(() => true),
+          new Promise<boolean>((r) => {
+            const g = setTimeout(() => r(false), AGY_CLEAN_KILL_GRACE_MS);
+            g.unref();
+          }),
+        ]);
+        void waitGrace.then((didExit) => {
+          resolve({
+            code: null,
+            timedOut: true,
+            stderr,
+            ...(didExit ? {} : { waitForExit: () => exitPromise }),
+          });
+        });
+      }, timeoutMs);
+      timer.unref();
+    });
+  }
+
+  private async removeSafeDescendantTree(
+    canonicalRoot: string,
+    targetDir: string,
+  ): Promise<void> {
+    try {
+      await fsPromises.lstat(targetDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    await assertSafeDescendantDir(canonicalRoot, targetDir, this.platform);
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsPromises.readdir(targetDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    for (const entry of entries) {
+      const childPath = path.join(targetDir, entry.name);
+      let lst: fs.Stats;
+      try {
+        lst = await fsPromises.lstat(childPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          continue;
+        }
+        throw error;
+      }
+      if (lst.isSymbolicLink()) {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete symlink inside Antigravity session directory",
+        );
+      }
+      if (lst.isDirectory()) {
+        await this.removeSafeDescendantTree(canonicalRoot, childPath);
+      } else if (lst.isFile()) {
+        try {
+          await fsPromises.unlink(childPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      } else {
+        throw new AgentControlError(
+          "unsupported",
+          "Refusing to delete special file inside Antigravity session directory",
+        );
+      }
+    }
+    try {
+      await fsPromises.rmdir(targetDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+
+  private async hasAgyConversationFiles(
+    canonicalAgyHome: string,
+    nativeId: string,
+  ): Promise<"present" | "absent" | "inconclusive"> {
+    const convDir = path.join(canonicalAgyHome, "conversations");
+    const exactPrefix = `${nativeId}.`;
+    try {
+      const convEntries = await fsPromises.readdir(convDir);
+      return convEntries.some((name) => name.startsWith(exactPrefix))
+        ? "present"
+        : "absent";
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+        ? "absent"
+        : "inconclusive";
+    }
+  }
+
+  private async removeOrphanBrainOnlySession(
+    canonicalAgyHome: string,
+    nativeId: string,
+  ): Promise<boolean> {
+    if (
+      (await this.hasAgyConversationFiles(canonicalAgyHome, nativeId)) !==
+      "absent"
+    ) {
+      return false;
+    }
+    const brainDir = path.join(canonicalAgyHome, "brain", nativeId);
+    let brainStat: fs.Stats;
+    try {
+      brainStat = await fsPromises.lstat(brainDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return false;
+      }
+      throw error;
+    }
+    if (brainStat.isSymbolicLink() || !brainStat.isDirectory()) {
+      return false;
+    }
+    await this.removeSafeDescendantTree(canonicalAgyHome, brainDir);
+
+    // Best-effort cleanup of optional orphan annotation file when regular & safe.
+    const annotationsDir = path.join(canonicalAgyHome, "annotations");
+    const annotationFile = path.join(annotationsDir, `${nativeId}.pbtxt`);
+    try {
+      await assertSafeDescendantDir(
+        canonicalAgyHome,
+        annotationsDir,
+        this.platform,
+      );
+      const st = await fsPromises.lstat(annotationFile);
+      if (st.isFile() && !st.isSymbolicLink()) {
+        await fsPromises.unlink(annotationFile);
+      }
+    } catch {
+      // Ignore absent or inaccessible optional annotation file.
+    }
+    return true;
+  }
+
+  private async reconcileAgyDeleteArtifacts(
+    canonicalAgyHome: string,
+    nativeId: string,
+    options?: { allowCleanup?: boolean },
+  ): Promise<"absent" | "present" | "inconclusive"> {
+    // 1. First verify `conversations/<id>.*` is completely absent via error-propagating readdir.
+    //    `ENOENT` on `conversations/` itself confirms absence (brain-only sessions).
+    const convPresence = await this.hasAgyConversationFiles(
+      canonicalAgyHome,
+      nativeId,
+    );
+    if (convPresence !== "absent") {
+      // Preserve `brain/<id>/.podium-fork.json` untouched while conversation files survive!
+      return convPresence;
+    }
+
+    // 2. Only after `conversations/<id>.*` is confirmed absent — and only when
+    //    the caller has verified a fresh `unlocked` presence-lock result — clean up
+    //    a leftover `brain/<id>/` directory if it contains ONLY Podium's `.podium-fork.json`.
+    const brainDir = path.join(canonicalAgyHome, "brain");
+    const sessionBrainDir = path.join(brainDir, nativeId);
+    let brainStat: fs.Stats | undefined;
+    try {
+      brainStat = await fsPromises.lstat(sessionBrainDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return "absent";
+      }
+      return "inconclusive";
+    }
+
+    if (brainStat.isSymbolicLink()) {
+      return "inconclusive";
+    }
+    if (brainStat.isDirectory() && options?.allowCleanup === true) {
+      try {
+        await assertSafeDescendantDir(
+          canonicalAgyHome,
+          sessionBrainDir,
+          this.platform,
+        );
+        const entries = await fsPromises.readdir(sessionBrainDir);
+        if (entries.length === 1 && entries[0] === AGY_FORK_MARKER_FILENAME) {
+          const markerPath = path.join(
+            sessionBrainDir,
+            AGY_FORK_MARKER_FILENAME,
+          );
+          const markerStat = await fsPromises.lstat(markerPath);
+          if (markerStat.isFile() && !markerStat.isSymbolicLink()) {
+            await fsPromises.unlink(markerPath);
+            await fsPromises.rmdir(sessionBrainDir);
+          }
+        }
+      } catch {
+        // Fall through to authoritative absence verification below.
+      }
+    }
+
+    // 3. Verify `brain/<id>` is absent.
+    try {
+      await fsPromises.lstat(sessionBrainDir);
+      return "present";
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return "absent";
+      }
+      return "inconclusive";
+    }
+  }
+
+  private finalizeDeletedAgySession(nativeId: string): void {
+    this.deleteGeneration.set(
+      nativeId,
+      (this.deleteGeneration.get(nativeId) ?? 0) + 1,
+    );
+    this.activeTails.delete(nativeId);
+    this.pendingTails.delete(nativeId);
+    this.viewedNativeIds.delete(nativeId);
+    this.lastEmittedState.delete(nativeId);
+    this.lockProbeCache.delete(nativeId);
+    this.createdSessions.delete(nativeId);
+    this.stagedCreatedSessions.delete(nativeId);
+    this.createdCwdBySession.delete(nativeId);
+    this.sessionBypassEnabled.delete(nativeId);
+    this.runtimeBypassFlag.delete(nativeId);
+    this.pendingConfigOverrides.delete(nativeId);
+    this.acpConfigBySession.delete(nativeId);
+    this.lastErrorBySession.delete(nativeId);
+    this.idleConfigs.forget(nativeId);
+    this.acpListCache = undefined;
+  }
+
+  async deleteSession(nativeId: string): Promise<void> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Antigravity driver has been disposed",
+      );
+    }
+    if (!isSafeNativeId(nativeId)) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const agyHome = this.getAgyHome();
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
+    if (!homeFlags.isDefault) {
+      throw new AgentControlError(
+        "unsupported",
+        "Antigravity session deletion is only supported for the default Antigravity home directory",
+      );
+    }
+    if (
+      !this.runDeleteCommandOverride &&
+      !(await this.isCliAvailableCached())
+    ) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    if ((this.closingDeleteHelpers.get(nativeId)?.size ?? 0) > 0) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous Antigravity delete helper is still shutting down; try again shortly",
+      );
+    }
+    if (this.managed.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous session process is still closing; wait a moment before delete",
+      );
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+      );
+    }
+    if (
+      this.configChains.has(nativeId) ||
+      (this.activeConfigUpdates.get(nativeId)?.size ?? 0) > 0
+    ) {
+      throw new AgentControlError(
+        "session_busy",
+        "Another operation is currently in progress on this session",
+      );
+    }
+
+    let canonicalAgyHome: string;
+    try {
+      canonicalAgyHome = await fsPromises.realpath(agyHome);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (this.createdSessions.has(nativeId)) {
+          throw new AgentControlError(
+            "unsupported",
+            "Session has no persisted history on disk yet",
+          );
+        }
+        throw new AgentControlError("session_not_found", "Session not found");
+      }
+      throw new AgentControlError(
+        "session_busy",
+        "Unable to inspect Antigravity home directory before deletion",
+      );
+    }
+
+    const { hasExact, hasCaseMismatch } =
+      await this.inspectAgyExactCasePresence(nativeId, { strict: true });
+    if (!hasExact) {
+      if (!hasCaseMismatch && this.createdSessions.has(nativeId)) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session has no persisted history on disk yet",
+        );
+      }
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const lockBefore = await this.checkPresenceLockedForDelete(nativeId);
+    if (lockBefore !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        lockBefore === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock before deletion",
+      );
+    }
+
+    const hadRuntime = this.managed.hasRuntime(nativeId);
+    const released = await this.managed.releaseIdleRuntime(nativeId, "delete", {
+      silent: true,
+    });
+    const runtimeReleased = hadRuntime || released;
+    const postOpts = runtimeReleased ? { runtimeReleased: true } : undefined;
+
+    if (this.managed.hasClosingRuntime(nativeId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Previous session process is still closing; wait a moment before delete",
+        postOpts,
+      );
+    }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.hasActiveTurn(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot delete a session while a turn or pending request is active",
+        postOpts,
+      );
+    }
+
+    const lockAfter = await this.checkPresenceLockedForDelete(nativeId);
+    if (lockAfter !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        lockAfter === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock before deletion",
+        postOpts,
+      );
+    }
+
+    const cleanRes = await this.runAgyCleanCommand(
+      nativeId,
+      this.deleteTimeoutMs,
+    );
+
+    if (cleanRes.timedOut) {
+      if (cleanRes.waitForExit) {
+        this.retainClosingDeleteHelper(nativeId, cleanRes.waitForExit());
+        throw new AgentControlError(
+          "endpoint_outcome_unknown",
+          "Antigravity delete timed out and the helper process is still running. Refresh to check whether the session was deleted.",
+          postOpts,
+        );
+      }
+      const timeoutLock = await this.checkPresenceLockedForDelete(nativeId);
+      if (timeoutLock === "unlocked") {
+        const outcome = await this.reconcileAgyDeleteArtifacts(
+          canonicalAgyHome,
+          nativeId,
+          { allowCleanup: true },
+        );
+        if (outcome === "absent") {
+          this.finalizeDeletedAgySession(nativeId);
+          return;
+        }
+      }
+      throw new AgentControlError(
+        "endpoint_outcome_unknown",
+        "Antigravity delete timed out before confirmation. Refresh to check whether the session was deleted.",
+        postOpts,
+      );
+    }
+
+    const postCleanLock = await this.checkPresenceLockedForDelete(nativeId);
+    if (postCleanLock !== "unlocked") {
+      throw new AgentControlError(
+        "session_busy",
+        postCleanLock === "locked"
+          ? BUSY_LOCK_REASON
+          : "Unable to verify Antigravity session lock after delete attempt",
+        postOpts,
+      );
+    }
+
+    const convPresence = await this.hasAgyConversationFiles(
+      canonicalAgyHome,
+      nativeId,
+    );
+    if (cleanRes.code === 0 && convPresence === "absent") {
+      // `agy conversations clean` removes `conversations/<id>.db`, `annotations/<id>.pbtxt`,
+      // and `presence/<id>.lock`, but intentionally leaves `brain/<id>/` (transcripts,
+      // scratch, artifacts, `.podium-fork.json`) on disk. Once `agy` succeeds, the
+      // session is still unlocked, and `conversations/<id>.*` is confirmed absent,
+      // safely remove `brain/<id>/` so the session is actually gone from Podium and disk.
+      try {
+        await this.removeOrphanBrainOnlySession(canonicalAgyHome, nativeId);
+      } catch (err) {
+        if (err instanceof AgentControlError) {
+          throw new AgentControlError(err.code, err.message, postOpts);
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `Antigravity conversation deleted, but removing session files under brain/ failed: ${detail}`,
+          postOpts,
+        );
+      }
+    }
+
+    const outcome = await this.reconcileAgyDeleteArtifacts(
+      canonicalAgyHome,
+      nativeId,
+      { allowCleanup: cleanRes.code === 0 },
+    );
+    if (cleanRes.code === 0 && outcome === "absent") {
+      this.finalizeDeletedAgySession(nativeId);
+      return;
+    }
+
+    const detail = cleanRes.stderr.trim();
+    if (cleanRes.code !== 0) {
+      if (/not found|does not exist/i.test(detail)) {
+        if (outcome === "absent") {
+          this.finalizeDeletedAgySession(nativeId);
+          throw new AgentControlError(
+            "session_not_found",
+            "Session not found",
+            postOpts,
+          );
+        }
+        // Historical brain-only Antigravity sessions have no `conversations/<id>.*`
+        // entry, so `agy conversations clean` reports "not found" while leaving
+        // `brain/<id>/` intact. Once unlocked and confirmed absent from
+        // `conversations/`, safely remove the orphaned `brain/<id>/` directory.
+        if (outcome === "present") {
+          const orphanLock = await this.checkPresenceLockedForDelete(nativeId);
+          if (orphanLock !== "unlocked") {
+            throw new AgentControlError(
+              "session_busy",
+              orphanLock === "locked"
+                ? BUSY_LOCK_REASON
+                : "Unable to verify Antigravity session lock after delete attempt",
+              postOpts,
+            );
+          }
+          let removed = false;
+          try {
+            removed = await this.removeOrphanBrainOnlySession(
+              canonicalAgyHome,
+              nativeId,
+            );
+          } catch (err) {
+            if (err instanceof AgentControlError) {
+              throw new AgentControlError(err.code, err.message, postOpts);
+            }
+            const errDetail = err instanceof Error ? err.message : String(err);
+            throw new AgentControlError(
+              "runtime_unavailable",
+              `Failed to remove orphaned Antigravity session files under brain/: ${errDetail}`,
+              postOpts,
+            );
+          }
+          if (removed) {
+            const afterOrphanCleanup = await this.reconcileAgyDeleteArtifacts(
+              canonicalAgyHome,
+              nativeId,
+            );
+            if (afterOrphanCleanup === "absent") {
+              this.finalizeDeletedAgySession(nativeId);
+              return;
+            }
+          }
+        }
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        detail
+          ? `Antigravity delete failed: ${detail}`
+          : `Antigravity delete exited with code ${String(cleanRes.code)}`,
+        postOpts,
+      );
+    }
+
+    // Exit 0, unlocked, yet session artifacts remain on disk -> surface explicit reason.
+    throw new AgentControlError(
+      "runtime_unavailable",
+      convPresence === "present"
+        ? "Antigravity delete exited 0, but conversation files still remain on disk"
+        : "Antigravity delete completed, but session files under brain/ could not be fully removed",
+      postOpts,
+    );
   }
 
   async interruptTurn(nativeId: string): Promise<void> {
@@ -2281,12 +3351,7 @@ export class AgyDriver implements AgentDriver {
   }
 
   private async hasDiskTranscript(nativeId: string): Promise<boolean> {
-    try {
-      const st = await fsPromises.lstat(this.getTranscriptPath(nativeId));
-      return st.isFile() && !st.isSymbolicLink() && st.size > 0;
-    } catch {
-      return false;
-    }
+    return Boolean((await this.resolveTranscript(nativeId))?.stat.size);
   }
 
   private async handlePostRuntimeClose(
@@ -2389,7 +3454,10 @@ export class AgyDriver implements AgentDriver {
       if (this.createTransportFn || this.disposed) {
         return [];
       }
-      const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+      const homeFlags = resolveAgyHomeCliFlags(
+        this.getAgyHome(),
+        this.getHomeDir(),
+      );
       if (!homeFlags.supported) {
         return [];
       }
@@ -2521,7 +3589,7 @@ export class AgyDriver implements AgentDriver {
   async getConfigOptions(nativeId?: string): Promise<SessionConfigOptions> {
     const agyHome = this.getAgyHome();
     const crossOs = await this.isCrossOsHomeCanonical();
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     const cliAvailable =
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     let session: UnifiedSession | undefined;
@@ -2680,7 +3748,7 @@ export class AgyDriver implements AgentDriver {
     if (await this.isCrossOsHomeCanonical()) {
       throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
     }
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     if (!homeFlags.supported && !this.createTransportFn) {
       throw new AgentControlError(
         "unsupported",
@@ -2690,6 +3758,7 @@ export class AgyDriver implements AgentDriver {
     if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
       throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
     }
+    await this.assertNotCaseMismatchedMutation(nativeId);
     if (
       patch.permissionMode !== undefined &&
       !AGY_VALID_MODES.has(patch.permissionMode)
@@ -2942,7 +4011,10 @@ export class AgyDriver implements AgentDriver {
         ...callbacks,
       });
     }
-    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
     const args = [
       "acp",
       "--stdio",
@@ -2974,22 +4046,77 @@ export class AgyDriver implements AgentDriver {
     return value;
   }
 
-  private getTranscriptPath(nativeId: string): string {
-    return path.join(
+  // Undefined means absent or ineligible. Null means the filesystem could not
+  // establish whether a fallback was available, so a rewrite must wait.
+  private async inspectTranscript(
+    nativeId: string,
+    kind: AgyTranscript["kind"],
+    active?: JsonlTailer,
+  ): Promise<AgyTranscript | undefined | null> {
+    const filePath = path.join(
       this.getAgyHome(),
       "brain",
       nativeId,
       ".system_generated",
       "logs",
-      "transcript.jsonl",
+      kind === "full" ? "transcript_full.jsonl" : "transcript.jsonl",
+    );
+    try {
+      const stat = await fsPromises.lstat(filePath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        return undefined;
+      }
+      await fsPromises.access(filePath, fs.constants.R_OK);
+      return { filePath, stat, kind };
+    } catch (error) {
+      // A recreated file may reuse both the inode and the old byte length.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return null;
+      }
+      if (active?.filePath === filePath) {
+        active.reset();
+      }
+      return undefined;
+    }
+  }
+
+  private async resolveTranscript(
+    nativeId: string,
+    active?: JsonlTailer,
+  ): Promise<AgyTranscript | undefined> {
+    // The compact log can replace the middle of a reply with <truncated N bytes>.
+    const full = await this.inspectTranscript(nativeId, "full", active);
+    if (full && (full.stat.size || active?.filePath === full.filePath)) {
+      return full;
+    }
+    // Keep an empty file watchable without treating it as persisted history.
+    return (
+      (await this.inspectTranscript(nativeId, "compact", active)) ??
+      full ??
+      undefined
+    );
+  }
+
+  private async latestTranscriptMtimeMs(
+    nativeId: string,
+  ): Promise<number | undefined> {
+    // The compact log can advance first, even while full supplies the text.
+    const [full, compact] = await Promise.all([
+      this.inspectTranscript(nativeId, "full"),
+      this.inspectTranscript(nativeId, "compact"),
+    ]);
+    if (!full?.stat.size && !compact?.stat.size) {
+      return undefined;
+    }
+    return Math.max(
+      full?.stat.size ? full.stat.mtimeMs : 0,
+      compact?.stat.size ? compact.stat.mtimeMs : 0,
     );
   }
 
   private async discoverBrainSessions(
     throwOnError = false,
-  ): Promise<
-    Array<{ nativeId: string; transcriptPath: string; mtimeMs: number }>
-  > {
+  ): Promise<Array<{ nativeId: string; mtimeMs: number }>> {
     const agyHome = this.getAgyHome();
     const brainDir = path.join(agyHome, "brain");
     let entries: fs.Dirent[];
@@ -3007,11 +4134,7 @@ export class AgyDriver implements AgentDriver {
     // lock nor a history entry.
     const knownMainIds = await this.collectMainConversationIds(agyHome);
 
-    const found: Array<{
-      nativeId: string;
-      transcriptPath: string;
-      mtimeMs: number;
-    }> = [];
+    const found: Array<{ nativeId: string; mtimeMs: number }> = [];
 
     for (const entry of entries) {
       if (entry.name.startsWith(".") || !isSafeNativeId(entry.name)) {
@@ -3023,38 +4146,22 @@ export class AgyDriver implements AgentDriver {
       if (knownMainIds && !knownMainIds.has(entry.name)) {
         continue;
       }
-      const transcriptPath = this.getTranscriptPath(entry.name);
-      try {
-        const st = await fsPromises.lstat(transcriptPath);
-        if (!st.isFile() || st.isSymbolicLink() || st.size === 0) {
-          throw new Error("missing or empty transcript");
+      const transcriptMtimeMs = await this.latestTranscriptMtimeMs(entry.name);
+      if (transcriptMtimeMs !== undefined) {
+        found.push({ nativeId: entry.name, mtimeMs: transcriptMtimeMs });
+      } else if (await this.hasForkMarkerWithDb(entry.name)) {
+        // Only marked Podium forks qualify before the first transcript arrives.
+        let mtimeMs = Date.now();
+        try {
+          const [markerStat, dbStat] = await Promise.all([
+            fsPromises.lstat(this.getForkMarkerPath(entry.name)),
+            fsPromises.lstat(this.getConversationDbPath(entry.name)),
+          ]);
+          mtimeMs = Math.max(markerStat.mtimeMs, dbStat.mtimeMs);
+        } catch {
+          // Use current timestamp fallback.
         }
-        found.push({
-          nativeId: entry.name,
-          transcriptPath,
-          mtimeMs: st.mtimeMs,
-        });
-      } catch {
-        // Also admit pre-transcript Podium forks that have BOTH a valid
-        // `.podium-fork.json` marker AND a non-empty `conversations/<id>.db`
-        // (cleanly excluding internal `.db`-only subagents).
-        if (await this.hasForkMarkerWithDb(entry.name)) {
-          let mtimeMs = Date.now();
-          try {
-            const [markerStat, dbStat] = await Promise.all([
-              fsPromises.lstat(this.getForkMarkerPath(entry.name)),
-              fsPromises.lstat(this.getConversationDbPath(entry.name)),
-            ]);
-            mtimeMs = Math.max(markerStat.mtimeMs, dbStat.mtimeMs);
-          } catch {
-            // Use current timestamp fallback.
-          }
-          found.push({
-            nativeId: entry.name,
-            transcriptPath,
-            mtimeMs,
-          });
-        }
+        found.push({ nativeId: entry.name, mtimeMs });
       }
     }
 
@@ -3199,7 +4306,10 @@ export class AgyDriver implements AgentDriver {
 
     // Never spawn `agy acp --stdio` for discovery metadata when `agyHome` is
     // overridden to any non-default directory (unless a test injected a loader).
-    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
     if (!this.fetchAcpSessionListOverride && !homeFlags.isDefault) {
       return this.acpListCache?.byId ?? new Map();
     }
@@ -3322,7 +4432,7 @@ export class AgyDriver implements AgentDriver {
         ).catch(() => false);
       }
       if (this.flockAvailableCache) {
-        const res = await runExecFile(
+        const res = await this.execFileFn(
           "flock",
           ["-n", lockPath, "true"],
           LOCK_PROBE_TIMEOUT_MS,
@@ -3335,7 +4445,10 @@ export class AgyDriver implements AgentDriver {
 
     // Fallback when `flock` binary is unavailable (e.g. macOS without GNU flock / Windows):
     // query `agy conversations list --limit 0` (throttled & single-flight) if default home.
-    const homeFlags = resolveAgyHomeCliFlags(this.getAgyHome());
+    const homeFlags = resolveAgyHomeCliFlags(
+      this.getAgyHome(),
+      this.getHomeDir(),
+    );
     if (homeFlags.isDefault && (await this.isCliAvailableCached())) {
       const activeIds = await this.getActiveIdsViaConversationsList(fresh);
       const locked = activeIds.has(nativeId);
@@ -3362,14 +4475,14 @@ export class AgyDriver implements AgentDriver {
       return this.activeIdsFallbackInFlight;
     }
     const run = async (): Promise<Set<string>> => {
-      const res = await runExecFile(
+      const res = await this.execFileFn(
         this.agyCommand,
         ["conversations", "list", "--limit", "0"],
         CONVERSATIONS_LIST_TIMEOUT_MS,
       );
       const activeIds =
         res.code === 0
-          ? parseAgyConversationsListActiveIds(res.stdout)
+          ? parseAgyConversationsListActiveIds(res.stdout).active
           : new Set<string>();
       this.activeIdsFallbackCache = { fetchedAt: Date.now(), activeIds };
       return activeIds;
@@ -3391,14 +4504,14 @@ export class AgyDriver implements AgentDriver {
     if (pending) {
       return pending;
     }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const task = (async (): Promise<AgySessionTail | undefined> => {
-      const transcriptPath = this.getTranscriptPath(nativeId);
-      try {
-        const st = await fsPromises.lstat(transcriptPath);
-        if (!st.isFile() || st.isSymbolicLink()) {
-          return undefined;
-        }
-      } catch {
+      const transcript = await this.resolveTranscript(nativeId);
+      if (
+        !transcript ||
+        this.disposed ||
+        (this.deleteGeneration.get(nativeId) ?? 0) !== gen
+      ) {
         return undefined;
       }
 
@@ -3409,9 +4522,11 @@ export class AgyDriver implements AgentDriver {
 
       const tail: AgySessionTail = {
         nativeId,
-        transcriptPath,
-        tailer: new JsonlTailer(transcriptPath),
+        tailer: new JsonlTailer(transcript.filePath),
+        fileStat: transcript.stat,
+        rejected: {},
         normalizer: createAgyNormalizerState(),
+        journal: this.attachJournal(nativeId),
         events: [],
         lastMtimeMs: 0,
         pendingEmitEvents: false,
@@ -3430,16 +4545,118 @@ export class AgyDriver implements AgentDriver {
   private async pollSessionTail(
     nativeId: string,
     emitEvents: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const tail = await this.ensureTail(nativeId);
     if (!tail) {
-      return;
+      return false;
     }
     // An overlapping watcher may have sampled the file before the final append.
     if (tail.polling) {
       await tail.polling;
     }
-    await this.pollTail(tail, emitEvents);
+    return this.pollTail(tail, emitEvents);
+  }
+
+  // Null marks a known incomplete copy. An unavailable read (undefined)
+  // can still display the fallback, but cannot establish a send cursor.
+  private async readTranscriptUpdate(
+    tail: AgySessionTail,
+    transcript: AgyTranscript,
+  ) {
+    const switched = transcript.filePath !== tail.tailer.filePath;
+    if (
+      !switched &&
+      (transcript.stat.dev !== tail.fileStat.dev ||
+        transcript.stat.ino !== tail.fileStat.ino ||
+        transcript.stat.size < tail.tailer.offset)
+    ) {
+      tail.tailer.reset();
+    }
+    const initialFull = transcript.kind === "full" && !tail.events.length;
+    const restarting = tail.tailer.offset === 0 && tail.events.length > 0;
+    // Recheck eligibility every poll, but don't repeatedly parse an unchanged
+    // replacement that is still missing steps from the current transcript.
+    const rejected = tail.rejected[transcript.kind];
+    if (
+      (switched || initialFull || (restarting && transcript.stat.size > 0)) &&
+      rejected?.dev === transcript.stat.dev &&
+      rejected.ino === transcript.stat.ino &&
+      rejected.size === transcript.stat.size &&
+      rejected.mtimeMs === transcript.stat.mtimeMs &&
+      rejected.ctimeMs === transcript.stat.ctimeMs
+    ) {
+      return null;
+    }
+    const reader =
+      switched || initialFull
+        ? new JsonlTailer(transcript.filePath)
+        : tail.tailer;
+    const start = reader.offset;
+    let result;
+    try {
+      result = await reader.readNewLines();
+      if (reader.offset !== start || result.truncated) {
+        // A rename between selection and opening can make this a suffix of
+        // another log. Discard it before feeding any events to the normalizer.
+        const current = await fsPromises.lstat(transcript.filePath);
+        if (
+          !current.isFile() ||
+          current.dev !== transcript.stat.dev ||
+          current.ino !== transcript.stat.ino ||
+          current.size < reader.offset
+        ) {
+          reader.reset();
+          return;
+        }
+      }
+    } catch (error) {
+      if (
+        reader.offset !== start ||
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+      ) {
+        reader.reset();
+      }
+      logger.debug("AgyDriver failed to read transcript", error);
+      return;
+    }
+    if (!result.mtimeMs && !result.size) {
+      reader.reset();
+      return;
+    }
+    // Normalize a replacement separately. A newline can end a malformed or
+    // internal record, and a full log being populated can trail the live log.
+    const reset = switched || restarting || result.truncated;
+    const normalizer =
+      reset || initialFull ? createAgyNormalizerState() : tail.normalizer;
+    const events = result.lines.flatMap((line) =>
+      normalizeAgyTranscriptLine(line, normalizer),
+    );
+    const incomplete =
+      reset &&
+      (!events.length ||
+        Array.from(tail.normalizer.visibleEvents ?? []).some(
+          (id) => !normalizer.visibleEvents?.has(id),
+        ));
+    const stable =
+      result.size === transcript.stat.size &&
+      result.mtimeMs === transcript.stat.mtimeMs;
+    if ((switched && incomplete) || (initialFull && !events.length)) {
+      if (stable) {
+        tail.rejected[transcript.kind] = transcript.stat;
+        return null;
+      }
+      return;
+    }
+    return {
+      reader,
+      fileStat: transcript.stat,
+      normalizer,
+      events,
+      reset,
+      incomplete,
+      stable,
+      mtimeMs: result.mtimeMs,
+    };
   }
 
   private async pollTail(
@@ -3453,41 +4670,94 @@ export class AgyDriver implements AgentDriver {
       await tail.polling;
       return false;
     }
-    let changed = false;
+    let verified = false;
     const run = async () => {
-      const result = await tail.tailer.readNewLines();
+      const transcript = await this.resolveTranscript(
+        tail.nativeId,
+        tail.tailer,
+      );
+      if (!transcript) {
+        tail.pendingEmitEvents = false;
+        return;
+      }
+      let update = await this.readTranscriptUpdate(tail, transcript);
+      const sourceChecked = update === null || update?.stable === true;
+      if (transcript.kind === "full" && (!update || update.incomplete)) {
+        const compact = await this.inspectTranscript(
+          tail.nativeId,
+          "compact",
+          tail.tailer,
+        );
+        if (
+          compact === null ||
+          (compact &&
+            (compact.stat.size || compact.filePath === tail.tailer.filePath))
+        ) {
+          // A read can observe a shrink after selection. If neither copy has
+          // caught up, keep the displayed history and retry from byte zero.
+          if (update?.incomplete) {
+            update.reader.reset();
+            if (update.stable) {
+              tail.rejected.full = transcript.stat;
+            }
+          }
+          update = compact
+            ? await this.readTranscriptUpdate(tail, compact)
+            : undefined;
+        } else if (
+          !update &&
+          tail.events.length &&
+          tail.tailer.filePath === transcript.filePath
+        ) {
+          // A previously lagging compact copy is gone. Reconsider a shorter
+          // full-only history as an authoritative truncation on the next poll.
+          delete tail.rejected.full;
+        }
+      }
       const shouldEmit =
         emitEvents ||
         tail.pendingEmitEvents ||
         this.viewedNativeIds.has(tail.nativeId);
       tail.pendingEmitEvents = false;
-      if (result.truncated) {
+      if (!update || this.activeTails.get(tail.nativeId) !== tail) {
+        return;
+      }
+      tail.tailer = update.reader;
+      tail.fileStat = update.fileStat;
+      tail.normalizer = update.normalizer;
+      tail.lastMtimeMs = update.mtimeMs;
+      if (update.reset && tail.events.length) {
+        tail.rejected = {};
         tail.events = [];
-        tail.normalizer = createAgyNormalizerState();
-        changed = true;
+        tail.journal = this.attachJournal(tail.nativeId);
         if (shouldEmit) {
           this.onEventCb?.(tail.nativeId, { kind: "reset" });
         }
       }
-      if (result.mtimeMs > 0) {
-        tail.lastMtimeMs = result.mtimeMs;
-      }
-      for (const line of result.lines) {
-        const normalized = normalizeAgyTranscriptLine(line, tail.normalizer);
-        for (const ev of normalized) {
-          tail.events.push(ev);
-          changed = true;
-          if (shouldEmit) {
-            this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
-          }
+      for (const ev of update.events) {
+        tail.events.push(ev);
+        if (shouldEmit) {
+          this.onEventCb?.(tail.nativeId, { kind: "event", event: ev });
         }
       }
+      verified =
+        sourceChecked &&
+        update.stable &&
+        !update.incomplete &&
+        update.reader.offset === update.fileStat.size;
+      tail.journal.reconcile(
+        this.id,
+        tail.events,
+        tail.tailer.hasPartialLine,
+        tail.normalizer.finalStep,
+        tail.normalizer.contentStep,
+      );
     };
     tail.polling = run().finally(() => {
       tail.polling = undefined;
     });
     await tail.polling;
-    return changed;
+    return verified && this.activeTails.get(tail.nativeId) === tail;
   }
 
   private async buildSessionSnapshot(
@@ -3529,7 +4799,7 @@ export class AgyDriver implements AgentDriver {
 
     const agyHome = this.getAgyHome();
     const crossOs = await this.isCrossOsHomeCanonical();
-    const homeFlags = resolveAgyHomeCliFlags(agyHome);
+    const homeFlags = resolveAgyHomeCliFlags(agyHome, this.getHomeDir());
     const cliAvailable =
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     const runtime = this.managed.getRuntime(nativeId);
@@ -3579,10 +4849,21 @@ export class AgyDriver implements AgentDriver {
       !crossOs &&
       cliAvailable &&
       (homeFlags.supported || Boolean(this.createTransportFn));
+    const transcriptMtimeMs =
+      tail && (await this.latestTranscriptMtimeMs(nativeId));
     const hasPersistedHistory =
-      (tail !== undefined && (await this.hasDiskTranscript(nativeId))) ||
+      transcriptMtimeMs !== undefined ||
       (await this.hasNonEmptyConversationDb(nativeId));
     const canFork = canForkBase && hasPersistedHistory;
+    const isBusyOrActive =
+      externallyLocked ||
+      status === "running" ||
+      status === "waiting_approval" ||
+      status === "waiting_question" ||
+      this.managed.hasActiveTurn(nativeId) ||
+      pendingInteractions.length > 0;
+    const canDelete =
+      !crossOs && cliAvailable && homeFlags.isDefault && !isBusyOrActive;
 
     if (runtime) {
       if (externallyLocked) {
@@ -3593,6 +4874,7 @@ export class AgyDriver implements AgentDriver {
           forkSession: canFork,
           interruptTurn: this.managed.hasActiveTurn(nativeId),
           approveInteraction: pendingInteractions.length > 0,
+          deleteSession: false,
         };
       } else {
         lockState = "available";
@@ -3602,6 +4884,7 @@ export class AgyDriver implements AgentDriver {
           configureSession:
             !this.managed.hasActiveTurn(nativeId) &&
             pendingInteractions.length === 0,
+          deleteSession: canDelete,
         };
       }
     } else if (crossOs) {
@@ -3619,12 +4902,14 @@ export class AgyDriver implements AgentDriver {
       capabilities = {
         ...READ_ONLY_AGY_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: false,
       };
     } else {
       lockState = "available";
       capabilities = {
         ...DISCOVERED_AGY_CAPABILITIES,
         forkSession: canFork,
+        deleteSession: canDelete,
       };
     }
 
@@ -3660,7 +4945,7 @@ export class AgyDriver implements AgentDriver {
       ? Date.parse(forkMarker.createdAt)
       : NaN;
     const latestMs = Math.max(
-      tail?.lastMtimeMs ?? 0,
+      transcriptMtimeMs ?? tail?.lastMtimeMs ?? 0,
       histMeta?.timestampMs ?? 0,
       Number.isNaN(acpUpdatedMs) ? 0 : acpUpdatedMs,
       Number.isNaN(forkCreatedMs) ? 0 : forkCreatedMs,
@@ -3728,9 +5013,10 @@ export class AgyDriver implements AgentDriver {
     if (!this.watching || !this.onSessionCb) {
       return;
     }
+    const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const wasCreatedBefore = this.createdSessions.has(nativeId);
     const session = await this.buildSessionSnapshot(nativeId, false);
-    if (!session) {
+    if (!session || (this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
       return;
     }
     // Guard against an in-flight snapshot racing with fileless close cleanup:
@@ -3749,6 +5035,7 @@ export class AgyDriver implements AgentDriver {
       session.status,
       session.controlMode,
       session.lockState,
+      session.capabilities.deleteSession,
       session.lastError,
       session.updatedAt,
       session.config?.model,

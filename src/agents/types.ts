@@ -13,12 +13,14 @@ export interface AgentCapabilities {
   sendMessage: boolean;
   replyToExternalSession?: boolean;
   steerTurn: boolean;
+  queueMessage?: boolean;
   approveInteraction: boolean;
   interruptTurn: boolean;
   forkSession: boolean;
   renameSession: boolean;
   configureSession: boolean;
   createSession: boolean;
+  deleteSession?: boolean;
 }
 
 export interface SessionConfigOption {
@@ -264,7 +266,10 @@ export type AgentControlErrorCode =
   | "turn_in_progress"
   | "interaction_not_found"
   | "turn_not_running"
-  | "runtime_unavailable";
+  | "queue_item_not_found"
+  | "queue_conflict"
+  | "runtime_unavailable"
+  | "endpoint_outcome_unknown";
 
 export interface AgentControlErrorOptions {
   /**
@@ -275,12 +280,19 @@ export interface AgentControlErrorOptions {
   uncertainDispatch?: boolean;
   /** Known session ID (`${agentId}:${nativeId}`) when an uncertain error occurred post-init. */
   sessionId?: string;
+  /**
+   * True when a destructive operation (e.g. `deleteSession`) already began
+   * tearing down an idle managed runtime before failing, so SessionHub should
+   * run a best-effort recovery `getSession` upsert rather than skipping it.
+   */
+  runtimeReleased?: boolean;
 }
 
 export class AgentControlError extends Error {
   readonly code: AgentControlErrorCode;
   readonly uncertainDispatch?: boolean;
   readonly sessionId?: string;
+  readonly runtimeReleased?: boolean;
 
   constructor(
     code: AgentControlErrorCode,
@@ -292,6 +304,7 @@ export class AgentControlError extends Error {
     this.code = code;
     this.uncertainDispatch = options?.uncertainDispatch;
     this.sessionId = options?.sessionId;
+    this.runtimeReleased = options?.runtimeReleased;
   }
 }
 
@@ -313,6 +326,8 @@ export interface UnifiedSession {
   externalReplyToken?: string;
   /** Selected detail only. Retry the external check without attempting a managed resume. */
   externalReplyBlockedReason?: string;
+  /** Selected detail only. Keep the host-formatted transcript age separate from the live announcement. */
+  externalReplyUpdateAge?: string;
   lockState?: SessionLockState;
   lockReason?: string;
   /** Most recent terminal runtime error (e.g. turn-1 prompt rejection or session_id mismatch), cleared on next turn start. */
@@ -343,6 +358,25 @@ export type ToolKind =
   | "other";
 
 export type AssistantMessagePhase = "commentary" | "final";
+
+export interface TurnCompletion {
+  outcome: "completed" | "failed" | "interrupted";
+  durationMs?: number;
+}
+
+export interface TurnAnchor {
+  id: string;
+  seq: number;
+}
+
+export interface TurnOutcome {
+  generation: string;
+  opener: TurnAnchor;
+  content?: TurnAnchor;
+  phase: "reconciling" | "confirmed";
+  completion: TurnCompletion;
+  reason?: string;
+}
 
 export type UnifiedEvent =
   | {
@@ -391,6 +425,7 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "tool_result";
+      backgrounded?: boolean;
       callId: string;
       output: string;
       questionAnswers?: Record<string, string>;
@@ -406,7 +441,10 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "turn_status";
+      sessionEnded?: boolean;
+      completion?: TurnCompletion;
       status: SessionStatus;
+      aborted?: boolean;
       error?: string;
     };
 
@@ -416,13 +454,91 @@ export interface SessionDelta {
   sessionId: string;
   /** Optional human-readable reason when a fileless session is removed after a terminal failure. */
   reason?: string;
+  /** True when the session was explicitly deleted by the user (disables startup-failure recovery in other tabs). */
+  deleted?: true;
+}
+
+export type TurnFinishOutcome = "completed" | "failed" | "interrupted";
+
+export interface TurnFinishedEvent {
+  nativeId: string;
+  outcome: TurnFinishOutcome;
+  reason?: string;
+}
+
+export type QueueBackend = "native" | "host";
+
+export type QueuedItemStatus = "queued" | "dispatching";
+
+export type QueuePauseReason =
+  | "turn_failed"
+  | "interrupted"
+  | "session_busy"
+  | "dispatch_failed"
+  | "restarted"
+  | "delivery_uncertain"
+  | "read_only_owner"
+  | "native_resumes_on_load";
+
+export interface QueuedMessageItem {
+  id: string;
+  text: string;
+  status: QueuedItemStatus;
+  createdAt?: string;
+  updatedAt?: string;
+  /** True when Host-side dispatch did not confirm outcome before error/restart. */
+  deliveryUncertain?: boolean;
+  /** False for Codex native items with non-text UserInput parts, text_elements, or truncated display text. */
+  editable: boolean;
+  /** Optional summary note when native attachments exist or oversized native text was truncated for display. */
+  attachmentSummary?: string;
+}
+
+export interface SessionQueueSnapshot {
+  sessionId: string;
+  backend: QueueBackend;
+  /** Instance generation ID; clients compare `revision` only within the same generation. */
+  generation: string;
+  /** Monotonic per-session revision within `generation`. */
+  revision: number;
+  items: QueuedMessageItem[];
+  paused: boolean;
+  pauseReason?: QueuePauseReason;
+  lastError?: string;
+  canResume: boolean;
+  writable: boolean;
+  canEnqueue: boolean;
+  error?: string;
+}
+
+export interface EnqueueSessionMessageInput {
+  text: string;
+  clientRequestId?: string;
+}
+
+export interface EnqueueSessionMessageResult {
+  item: QueuedMessageItem;
+  queue: SessionQueueSnapshot;
+  deduplicated?: boolean;
+}
+
+export interface UpdateSessionQueueItemResult {
+  item: QueuedMessageItem;
+  queue: SessionQueueSnapshot;
+}
+
+export interface ResumeSessionQueueInput {
+  confirmUncertainHead?: boolean;
+  expectedUncertainItemId?: string;
 }
 
 export type SessionStreamEvent =
+  | { kind: "turn_outcome"; outcome: TurnOutcome }
   | { kind: "event"; event: UnifiedEvent }
   | { kind: "reset" }
   | { kind: "interaction_request"; interaction: PendingInteraction }
-  | { kind: "interaction_resolved"; resolution: InteractionResolution };
+  | { kind: "interaction_resolved"; resolution: InteractionResolution }
+  | { kind: "queue_state"; queue: SessionQueueSnapshot };
 
 export function makeSessionId(agentId: AgentId, nativeId: string): string {
   return `${agentId}:${nativeId}`;
@@ -555,6 +671,7 @@ export interface EndpointPublicView {
 export interface EndpointStatusEvent {
   privateTunnel?: boolean;
   endpointId: string;
+  hasApiKey?: boolean;
   status: EndpointStatus;
   latencyMs?: number;
   lastError?: string;
@@ -589,6 +706,11 @@ export interface EndpointSessionsSyncEvent {
    * Stripped before serializing browser SSE frames.
    */
   bufferedRemovedErrors?: Array<{ sessionId: string; reason: string }>;
+  /**
+   * Explicitly deleted federated session IDs folded from `syncBuffer` during a
+   * live reconnect snapshot sync so browser tabs clear selected/created rows.
+   */
+  bufferedDeletedIds?: string[];
 }
 
 export interface EndpointRemovedEvent {

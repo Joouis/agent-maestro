@@ -49,7 +49,7 @@ Antigravity CLI reads its API key and base URL only from environment variables, 
 - **macOS:** a `com.agent-maestro.env` LaunchAgent, which macOS reports as a new login item, plus the shell files below.
 - **macOS and Linux shells:** an Agent Maestro section (between `# >>> agent-maestro >>>` markers) in shell files that already exist (`~/.bashrc`, the bash login file, `~/.profile`, zsh, nushell `env.nu`, PowerShell profiles), and `agent-maestro.fish` in an existing fish `conf.d`. Agent Maestro never creates shell profiles; if none exist, it shows lines to add yourself.
 
-Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. With only an Admin API Key, local agy keeps using a placeholder. If both keys are identical, choose a separate LLM API Key first. An existing `GEMINI_API_KEY` is replaced; the confirmation says so.
+Open a new terminal before running `agy`. If you have set an Agent Maestro LLM API Key, the configurator writes it, since agy needs it to authenticate; otherwise it writes a placeholder. With only an Admin API Key, local agy keeps using a placeholder. If both keys are identical, choose a separate LLM API Key first. Setup replaces existing `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL` values. On macOS and Linux, saving a real key restricts the listed shell profiles to the owner. Removing the variables leaves those permissions in place. If a shell profile or its parent directory is a symbolic link, setup stops before writing the key. Use a regular file in a private, unlinked directory and run Configure again. For `XDG_CONFIG_HOME` or `ZDOTDIR` outside your home directory, use the physical path.
 
 Gemini CLI and Google GenAI SDKs read the same variables, and environment variables take precedence over Gemini CLI `.env` files; the confirmation warns when a `.env` setting would be overridden. If you change the API server port, run the command again. Run **Agent Maestro: Remove Antigravity CLI Environment** to undo. It removes the user-level variables only if Agent Maestro set them, and leaves `settings.json` unchanged. Restart VS Code and open terminals afterward, since running processes keep the old values.
 
@@ -61,7 +61,22 @@ The configurator also sets `CLAUDE_CODE_AUTO_MODE_SERVER=0`. Agent Maestro canno
 
 #### Client authentication
 
-If you have enabled AM's optional LLM API key, apply the [client authentication settings](#access-and-authentication) before the first request. Otherwise, the generated placeholder credentials are sufficient for the default local setup.
+The Codex and Claude Code setup commands target the default personal paths in the table above. If you use a custom `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, review the destination before continuing. Podium home overrides do not redirect these commands.
+
+Run the client’s Configure command after setting, changing, or clearing the **LLM API Key**. AM only updates client settings when you run the command. For user settings, a single confirmation covers the configuration update and any replacement of credentials. It identifies the destination before saving the key in plain text. Cancel to leave the configuration unchanged.
+
+| Client          | LLM key destination                                                 |
+| --------------- | ------------------------------------------------------------------- |
+| Claude Code     | `env.ANTHROPIC_API_KEY` in user settings                            |
+| Claude Desktop  | `inferenceGatewayApiKey` sent in the `x-api-key` header             |
+| Codex           | `experimental_bearer_token` under `[model_providers.agent-maestro]` |
+| Gemini CLI      | `GEMINI_API_KEY` in `~/.gemini/.env`                                |
+| Antigravity CLI | `GEMINI_API_KEY` in the user environment                            |
+| Grok Build      | `api_key` under `[model.agent-maestro]`                             |
+
+**User Settings** appears first for Claude Code and Gemini CLI. **Project Settings** never copies the AM key into the workspace. If authentication is enabled, provide `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` privately in the launching environment. Check for conflicting settings in the project. Before saving a key, AM checks the resolved personal directory against all open workspaces, including subprojects and the workspace root. If the directory is linked, check the resolved location in the confirmation and cancel if it is shared or synced. If your home directory is open as a workspace, open another folder and run Configure again. Otherwise, keep the personal settings directory outside the workspace.
+
+After you clear the key, running Configure again removes or replaces the matching key previously saved by AM. If you switch profiles using a symbolic link, switch back to the original profile to clear its key. If Gemini setup reports duplicate or multiline assignments, keep each setting on its own line and remove duplicates before retrying. Antigravity CLI replaces its user environment value with a placeholder. Restart your client after setup. With only an Admin key, direct local model requests need no key.
 
 ### 3. Get Your First Response
 
@@ -104,9 +119,11 @@ These paths have different contracts: Gemini has no hosted-search integration he
 
 ## Models and Context Windows
 
-- **Claude Code:** Setup writes the selected model's compaction window and defaults the compaction threshold to 85% unless you already set one. For the supported 1M tier, it adds the client-side `[1m]` marker.
-- **Codex:** Setup writes `model_context_window` from the selected model's advertised `maxInputTokens`.
-- **Grok Build:** Setup writes `context_window` from the selected model's advertised `maxInputTokens`. Grok Build keeps its own client web search; the command does not point that tool at the proxy.
+Client configurators no longer write context-window or auto-compaction overrides, so new setups use each client's built-in defaults. Existing values in your client config files are left untouched when rerunning setup; if an earlier Agent Maestro version wrote them and you want the client's defaults, remove them manually:
+
+- **Claude Code:** For the supported 1M tier, setup still adds the client-side `[1m]` marker to `ANTHROPIC_MODEL`. Existing `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` entries in `~/.claude/settings.json` or `.claude/settings.json` are preserved.
+- **Codex:** Existing `model_context_window` values in `~/.codex/config.toml` are preserved.
+- **Grok Build:** Existing `context_window` values under `[model."agent-maestro"]` are preserved. Grok Build keeps its own client web search; the command does not point that tool at the proxy.
 
 AM prefers Copilot-provided usage metadata when available and estimates token counts otherwise. A local estimate can differ from provider usage; see [context-window handling](claude-code-context-window.md) for the exact configuration and limits.
 
@@ -134,9 +151,9 @@ The `AGENT_MAESTRO_PROXY_PORT` environment variable overrides the port setting. 
 
 ### Gemini Settings and Existing Overrides
 
-The configurator writes `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL`, and `GEMINI_TELEMETRY_ENABLED=false` to the chosen `.gemini/.env`, preserving an existing API key. It also sets `security.auth.selectedType` to `gemini-api-key` in the adjacent `settings.json`.
+The configurator writes `GOOGLE_GEMINI_BASE_URL`, `GEMINI_MODEL`, and `GEMINI_TELEMETRY_ENABLED=false` to the chosen `.gemini/.env`. Only user settings receive the [AM LLM key](#client-authentication). It also sets `security.auth.selectedType` to `gemini-api-key` in the adjacent `settings.json`.
 
-The configurator warns about a workspace-root `.env` that can override user settings. If Gemini still connects to an old endpoint, check that file and the launching environment as well as `.gemini/.env`.
+The configurator warns when a workspace `.gemini/.env` or `.env` file may override user settings. If Gemini still connects to an old endpoint, check that file and the launching environment as well as `.gemini/.env`.
 
 ## Podium (Remote Companion UI)
 
@@ -186,7 +203,9 @@ In both New Chat and replies, `Enter` starts a new line on touch-first devices. 
 
 An idle session can still belong to another client. Look for **Work with** and the agent name when a reply is available. If Send is unavailable, check the [agent matrix](podium/drivers.md#capability-matrix) for the client holding the session. For [Codex on macOS](podium/drivers.md#codex-external-replies), check that **Environment Doctor** can find the Codex CLI, even when using Desktop. See also [Copilot connector setup](#copilot-external-replies) and [Claude Code approvals](#opt-in-claude-code-remote-approvals--away-mode).
 
-If Podium cannot confirm that Codex is idle, check the original client and choose **Retry**. This checks the session again without sending your draft. If Codex is still working or already has a queued message, wait for it to finish. After a Desktop restart, late command results from earlier turns no longer prevent a reply when Codex confirms that the latest turn finished and the queue is empty.
+**Codex may still be working (last update 4m ago).** This notice means the transcript last changed four minutes ago and Podium has yet to see the turn finish. Podium rechecks automatically while the conversation is visible and connected.
+
+If Podium cannot confirm that Codex is idle, check the original client and choose **Retry** to check again without sending your draft. If Codex is still working or already has a queued message, wait for it to finish. After a Desktop restart, late command results from earlier turns no longer prevent a reply when Codex confirms that the latest turn finished and the queue is empty.
 
 **Sending and retrying.** Type in the full-width text area. Model, effort and permission controls share the bottom row with the action button in both New Chat and replies. You can draft an external Codex reply while recent history loads. After you send, a dashed message appears immediately. It pulses after acceptance and turns solid when the transcript catches up. The input stays blank and disabled while the button shows progress. During execution the button offers Stop where supported. Animations respect reduced motion. Screen readers announce acceptance for Codex and Copilot.
 
@@ -212,11 +231,12 @@ A renewed offer for the same verified client and idle turn keeps your draft read
 
 In the sample login session, open [the file beside the conversation](../website/public/demo/desktop.png) to see the line the agent changed. Then compare [the diff and sign-in diagram](../assets/demo/review.png) in the same thread.
 
-- **Preview a file.** Tap a local link in an agent reply to read the current Markdown, static HTML, image or source file. On a phone, go Back to return to your message. On wider screens, read alongside the conversation. **Raw** shows the source. Standalone HTML can include inline CSS and embedded images up to a total of 4 MiB. Scripts stay off. By default, Podium can preview supported files in any open VS Code folder on the session’s computer. For files elsewhere, signed-in admins can choose **Review access**, check the computer and permissions, then select **Enable and retry**. Podium saves `agent-maestro.allowOutsideWorkspaceAccess` in that computer’s VS Code user settings and retries the preview. This also expands access for writes, New Chat and workspace changes. Without an Admin key, copy the setting ID and change it in VS Code. [Preview limits](podium/experience.md#local-file-previews) still apply. Local server links offer a copy action without opening or forwarding a port.
+- **Preview a file.** Tap a local link in an agent reply to read the current Markdown, static HTML, image or source file. On a phone, go Back to return to your message. On wider screens, read alongside the conversation. **Raw** shows the source. Standalone HTML can include inline CSS and embedded images up to a total of 4 MiB. Scripts stay off. When you connect directly to localhost on the session computer, Podium can preview supported files outside open folders without changing any settings. For remote connections and paired sessions, previews are limited by default to folders open in VS Code on the session computer. To preview files outside those folders, signed-in admins can choose **Review access**, check the computer and permissions, then select **Enable and retry**. Podium saves `agent-maestro.allowOutsideWorkspaceAccess` in that computer’s VS Code user settings and retries the preview. This also expands access for writes, New Chat and workspace changes. If **Review access** is unavailable, copy the setting ID and change it in VS Code on the session computer. [Preview limits](podium/experience.md#local-file-previews) still apply. Local server links offer a copy action without opening or forwarding a port.
 
+- **Open a Codex visualization.** Choose [Interactive preview](podium/experience.md#codex-interactive-previews) in a final answer to open the current file in an isolated panel. Browsers that cannot confirm network isolation show a static preview or the HTML source. This works on paired computers without changing workspace access. Use **Raw** to inspect the HTML. Closing or refreshing the preview resets its controls.
 - **History.** Podium opens the latest five turns, including work in progress. Recent messages and steps appear together, or in batches on slower connections. Scroll up near the top or choose **Load earlier messages** for ten earlier turns. Update paired hosts to limit the initial transfer. **Turns** jumps to a prompt or steps through prompts.
 - **Reading position.** Scroll up to pause automatic following. **Scroll to latest** resumes it. Returning to a session in this tab restores the visible message and loads intervening turns, or follows the latest reply if you left at the bottom. Reloading clears saved positions.
-- **Steps.** An expanded log uses up to half the screen. Scroll inside it while the heading stays in place. At either end, keep scrolling to move through the conversation. Return to the bottom to follow new steps. The inner scrollbar is hidden and the conversation scrollbar appears briefly while scrolling.
+- **Activity.** Follow progress in the conversation. A single tool opens directly. Expand a summary to see consecutive calls, including those still running. **Working…** covers gaps between updates and can share the same line with a call count. Progress messages separate groups. Failed calls and requests stay visible during execution. Tap a tool to see the full input, output or diff, including text shortened with an ellipsis. Use **Copy input** or **Copy output** to copy that block. The exit code, when available, appears at the bottom right of the output. Once Podium can confirm the result, the work closes under a single line such as **Worked for 2m 34s**, **Failed** or **Stopped**. The answer, any failure reason and file links stay visible. Opening a tool or reading earlier work keeps it open. If timing is missing, use **View activity**. Older records and sessions open in another client can lack completion evidence. Their work can stay open for manual review.
 - **Files changed.** Expand the summary at the end of a turn to jump to recognized edits. Counts appear only for a single edit with reliable line statistics. File edits and fenced `diff` or `patch` blocks support **Diff / Raw**, collapsing large patches and copying.
 - **Diagrams.** Mermaid renders offline on demand in light and dark themes. Use **Source / Diagram** or open the zoomable preview. See [how Podium renders diffs and diagrams](podium/experience.md#diffs-and-diagrams).
 
@@ -282,7 +302,7 @@ VS Code SecretStorage holds two optional keys.
 - **Agent Maestro: Set LLM API Key** grants only the LLM routes. Choose **Generate a random key** (copied to the clipboard and not shown again), enter one manually, or clear it.
 - **Agent Maestro: Set Admin API Key** grants every route, including `/api/v1` (files, workspace, model discovery). Choose **Generate a random key** (copied to the clipboard and not shown again), enter one manually (at least 16 printable ASCII characters, no spaces), or clear it.
 
-Generated placeholder client keys do not configure the server keys. Use separate values; AM warns if both keys are identical. The Antigravity and Grok Build configurators refuse to write a model credential that matches the Admin key.
+Generated placeholder client keys do not configure the server keys. Use separate values; AM warns if both keys are identical. Client setup refuses to copy an LLM key that matches the Admin key.
 
 | Configured keys | Local model API  | Remote model API | Local Podium and control API | Remote Podium and control API |
 | --------------- | ---------------- | ---------------- | ---------------------------- | ----------------------------- |
@@ -308,9 +328,7 @@ See [complete request examples](llm-compatibility.md#request-examples).
 
 ### Claude Code with Authentication Enabled
 
-If you set an AM LLM key, provide it as `ANTHROPIC_API_KEY` in the environment of the Claude Code process you launch for AM. Confirm that `ANTHROPIC_BASE_URL` points to your AM server. **Keep real keys out of the shared project file `.claude/settings.json`.** You can save the model and endpoint there and supply the key privately at launch. See [Claude Code settings scopes](https://code.claude.com/docs/en/settings).
-
-Remove `ANTHROPIC_AUTH_TOKEN` from the selected settings file’s `env` section and the launching environment for this client. AM reads `x-api-key` on Anthropic routes. The token setting sends a bearer header and can reappear after you rerun the configurator. [Claude Code gateway authentication](https://code.claude.com/docs/en/llm-gateway-rollout)
+Choose **User Settings** to save the LLM key in `~/.claude/settings.json`. This replaces `ANTHROPIC_AUTH_TOKEN` with `ANTHROPIC_API_KEY` so Claude Code sends the `x-api-key` header. For **Project Settings**, provide the key privately at launch. Remove any conflicting `ANTHROPIC_AUTH_TOKEN` from the launching environment or project settings. See [Claude Code settings scopes](https://code.claude.com/docs/en/settings) and [gateway authentication](https://code.claude.com/docs/en/llm-gateway-rollout).
 
 ### Remote Access
 
@@ -353,6 +371,26 @@ The default HTTP origin is `http://127.0.0.1:23333`. Inspect the running instanc
 | Model discovery         | `/api/v1/lm/chatModels`, `/api/v1/lm/tools`                                                                                | Running OpenAPI document                                                                                       |
 
 `PATCH /api/v1/podium/settings/workspace-access` sets `allowOutsideWorkspaceAccess` to `true` or `false`. Supply the target `ownerNodeId` and, for a paired computer, its `endpointId`. This persistent change [requires Admin authentication](podium/experience.md#local-file-previews) even on localhost.
+
+### Reload the VS Code window
+
+`POST /api/v1/workspace/reloadWindow` runs **Developer: Reload Window** in the VS Code window serving the request, even if another window has focus. It takes no request body and follows the [control API access rules](#access-and-authentication).
+
+For a direct local connection without an Admin key, run
+
+```bash
+curl -X POST http://127.0.0.1:23333/api/v1/workspace/reloadWindow
+```
+
+If an Admin key is configured, add `-H "Authorization: Bearer $AM_ADMIN_KEY"`. AM sends `202 Accepted` before asking VS Code to reload and runs at most one reload command at a time. Reloading interrupts connections and can stop active turns managed by Podium. If you use a tunnel, you may need to [forward the port again](#reconnect-after-a-vs-code-window-reload).
+
+Scripts can check when a new AM instance is ready. The old instance can still answer `GET /health` just after the POST.
+
+1. Before the POST, record `serverInstanceId` from `GET /api/v1/podium/settings`.
+2. After the POST, poll the same endpoint until the ID changes. Allow for temporary connection failures and set a timeout. If it expires, check VS Code for a pending save prompt and the **Agent Maestro** Output channel for errors.
+3. If several windows share a port, another window may take over during reload. The `workspace` field in `GET /api/v1/info` gives only the first folder. Resume workspace operations automatically only if that folder uniquely identifies the expected workspace. Otherwise, pause and verify the serving window manually.
+
+### Command Palette
 
 Use these Command Palette actions to manage the extension:
 

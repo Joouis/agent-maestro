@@ -26,11 +26,13 @@ function parseArgs(argv) {
     claudeHome: "",
     copilotHome: "",
     agyHome: "",
+    queueHome: "",
     workspace: "",
     hostname: "e2e-remote-peer",
     nodeId: randomUUID(),
     allowOutside: false,
     allowLoopbackPush: false,
+    multiEndpoint: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -64,6 +66,10 @@ function parseArgs(argv) {
         args.agyHome = String(next ?? "");
         i++;
         break;
+      case "--queue-home":
+        args.queueHome = String(next ?? "");
+        i++;
+        break;
       case "--workspace":
         args.workspace = String(next ?? "");
         i++;
@@ -81,6 +87,9 @@ function parseArgs(argv) {
         break;
       case "--allow-loopback-push":
         args.allowLoopbackPush = true;
+        break;
+      case "--multi-endpoint":
+        args.multiEndpoint = true;
         break;
       default:
         break;
@@ -119,7 +128,8 @@ const codexHome = config.codexHome || path.join(emptyHome, "codex");
 const claudeHome = config.claudeHome || path.join(emptyHome, "claude");
 const copilotHome = config.copilotHome || path.join(emptyHome, "copilot");
 const agyHome = config.agyHome || path.join(emptyHome, "agy");
-for (const dir of [codexHome, claudeHome, copilotHome, agyHome]) {
+const queueHome = config.queueHome || path.join(emptyHome, "queue-home");
+for (const dir of [codexHome, claudeHome, copilotHome, agyHome, queueHome]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -235,6 +245,8 @@ const server = new ProxyServer(config.port, fakeContext, {
   getClaudeHome: () => claudeHome,
   getCopilotHome: () => copilotHome,
   getAgyHome: () => agyHome,
+  queueHome,
+  getMultiEndpoint: () => config.multiEndpoint,
   getWorkspaceFolders: () =>
     workspaceFolders.map((w) => ({ name: w.name, path: w.uri.fsPath })),
   getAllowOutsideWorkspaceAccess: () => config.allowOutside,

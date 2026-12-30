@@ -10,6 +10,38 @@ import {
 } from "./podiumSetupGuide";
 
 const CHECK_INTERVAL_MS = 500;
+const SETUP_VIEW_TYPE = "agent-maestro.podiumSetup";
+
+function isSetupTab(tab: vscode.Tab): boolean {
+  const input = tab.input;
+  // VS Code can expose the workbench's prefixed view type in TabInputWebview.
+  return (
+    input instanceof vscode.TabInputWebview &&
+    (input.viewType === SETUP_VIEW_TYPE ||
+      input.viewType === `mainThreadWebview-${SETUP_VIEW_TYPE}`)
+  );
+}
+
+function findSetupTab(): vscode.Tab | undefined {
+  return vscode.window.tabGroups.all
+    .flatMap((group) => group.tabs)
+    .find(isSetupTab);
+}
+
+async function revealSetupTab(tab: vscode.Tab): Promise<void> {
+  // openEditorAtIndex operates only on the active group.
+  const groupCount = vscode.window.tabGroups.all.length;
+  for (let i = 1; i < groupCount && !tab.group.isActive; i++) {
+    await vscode.commands.executeCommand("workbench.action.focusNextGroup");
+  }
+  const index = tab.group.tabs.indexOf(tab);
+  if (tab.group.isActive && index >= 0) {
+    await vscode.commands.executeCommand(
+      "workbench.action.openEditorAtIndex",
+      index,
+    );
+  }
+}
 
 interface AddressLookup {
   interval?: NodeJS.Timeout;
@@ -65,6 +97,8 @@ export function registerPodiumSetupCommands(
     "assets",
   );
   let panel: vscode.WebviewPanel | undefined;
+  let revealing: Promise<void> | undefined;
+  let offeredReopen: { tab: vscode.Tab; address?: string } | undefined;
   let address: string | undefined;
   let step: "forward" | "manual" = "forward";
   let lookup: AddressLookup | undefined;
@@ -109,7 +143,44 @@ export function registerPodiumSetupCommands(
     }
   }
 
-  function open() {
+  // After an extension host restart a Tab can survive without a WebviewPanel.
+  // VS Code lets us select it but cannot reattach its controls.
+  const offerReopen = createCommandHandler(
+    async (tab: vscode.Tab, nextAddress?: string) => {
+      if (offeredReopen?.tab === tab) {
+        offeredReopen.address = nextAddress ?? offeredReopen.address;
+        return;
+      }
+      const offer = { tab, address: nextAddress };
+      offeredReopen = offer;
+      try {
+        const reopen = "Reopen Setup";
+        const choice = await vscode.window.showInformationMessage(
+          "Agent Maestro restarted. Reopen Podium Setup to reconnect its controls.",
+          reopen,
+        );
+        if (
+          choice === reopen &&
+          !panel &&
+          findSetupTab() === tab &&
+          (await vscode.window.tabGroups.close(tab))
+        ) {
+          if (offer.address) {
+            await open(offer.address);
+          } else {
+            await vscode.commands.executeCommand(guideCommands.open);
+          }
+        }
+      } finally {
+        if (offeredReopen === offer) {
+          offeredReopen = undefined;
+        }
+      }
+    },
+    "Could not reopen Podium Setup",
+  );
+
+  async function open(nextAddress?: string): Promise<void> {
     if (vscode.env.remoteName) {
       void vscode.window.showInformationMessage(
         "Open Podium Setup in the local VS Code window running Agent Maestro.",
@@ -117,10 +188,22 @@ export function registerPodiumSetupCommands(
       return;
     }
     if (panel) {
-      panel.reveal();
+      panel.reveal(panel.viewColumn);
     } else {
+      const existing = findSetupTab();
+      if (existing) {
+        // Overlapping group navigation can move focus past the target.
+        revealing ??= revealSetupTab(existing).finally(() => {
+          revealing = undefined;
+        });
+        await revealing;
+        if (!panel && findSetupTab() === existing) {
+          void offerReopen(existing, nextAddress);
+        }
+        return;
+      }
       panel = vscode.window.createWebviewPanel(
-        "agent-maestro.podiumSetup",
+        SETUP_VIEW_TYPE,
         "Podium Setup",
         vscode.ViewColumn.Active,
         {
@@ -169,6 +252,7 @@ export function registerPodiumSetupCommands(
         );
       });
     }
+    address = nextAddress ?? address;
     render();
   }
 
@@ -206,7 +290,7 @@ export function registerPodiumSetupCommands(
     }
     if (!next) {
       if (!panel) {
-        open();
+        await open();
       }
       void vscode.window.showWarningMessage(
         `Select the local Dev Tunnel row for port ${port}, or use Paste Forwarded Address in Podium Setup.`,
@@ -214,8 +298,7 @@ export function registerPodiumSetupCommands(
       return;
     }
     cancelLookup();
-    address = next;
-    open();
+    await open(next);
   }
 
   function isCurrent(attempt: AddressLookup) {
@@ -355,7 +438,7 @@ export function registerPodiumSetupCommands(
     vscode.commands.registerCommand(
       guideCommands.open,
       createCommandHandler(async () => {
-        open();
+        await open();
         // Unlocking the OS keychain does not change the stored value.
         if (
           panel &&

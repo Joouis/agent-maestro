@@ -3,13 +3,19 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import type { AcpTransport } from "../../agents/drivers/acpClient";
+import { AcpClient, type AcpTransport } from "../../agents/drivers/acpClient";
+import { AcpManagedSessionController } from "../../agents/drivers/acpManagedController";
 import {
   CopilotDriver,
   parseCopilotWorkspaceYaml,
   updateCopilotWorkspaceYamlTitle,
 } from "../../agents/drivers/copilotDriver";
-import { AgentControlError, type SessionStreamEvent } from "../../agents/types";
+import { TurnJournal } from "../../agents/turnJournal";
+import {
+  AgentControlError,
+  type SessionStreamEvent,
+  type UnifiedEvent,
+} from "../../agents/types";
 
 class ScriptedAcpTransport implements AcpTransport {
   readonly pid?: number;
@@ -163,6 +169,223 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
   teardown(async () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  test("Copilot cannot match an unread identical prompt after a failed refresh", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const file = path.join(
+      await seedCopilotSession(tmpDir, id, workspaceDir),
+      "events.jsonl",
+    );
+    const transport = new ScriptedAcpTransport({ pid: 5500 });
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => transport,
+    });
+    const append = (interactionId: string) =>
+      fs.appendFile(
+        file,
+        JSON.stringify({
+          type: "user.message",
+          id: interactionId,
+          data: { messageId: interactionId, interactionId, content: "same" },
+        }) + "\n",
+      );
+    try {
+      await driver.getEvents(id);
+      const reader = driver["activeTails"].get(id)!.tailer;
+      const read = reader.readNewLines.bind(reader);
+      let failed = false;
+      reader.readNewLines = async () => {
+        if (!driver["managed"].hasRuntime(id) || failed) {
+          return read();
+        }
+        failed = true;
+        await append("A");
+        throw new Error("EIO");
+      };
+      assert.equal(
+        (await driver.sendMessage(id, { text: "same" })).action,
+        "started",
+      );
+      assert.ok(failed);
+      assert.equal(driver["managed"].getTurnJournal(id), undefined);
+      transport.resolvePrompt();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(
+        (await driver.getEvents(id)).some(
+          (e) => e.type === "user_message" && e.id === "A",
+        ),
+      );
+      await driver.sendMessage(id, { text: "same" });
+      assert.ok(driver["managed"].getTurnJournal(id));
+      await append("B");
+      transport.resolvePrompt("cancelled");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await driver.getEvents(id);
+      const before = driver.getTurnJournal(id)?.snapshot();
+      await append("C");
+      await driver.getEvents(id);
+      assert.deepStrictEqual(
+        [before, driver.getTurnJournal(id)?.snapshot()],
+        [[], []],
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+  test("rebuilds a managed Copilot transcript under a new generation after disconnect", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const dir = await seedCopilotSession(tmpDir, id, workspaceDir);
+    const file = path.join(dir, "events.jsonl");
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => new ScriptedAcpTransport({ pid: 5500 }),
+    });
+    try {
+      const cursor = (await driver.getEvents(id)).at(-1)!.seq;
+      await driver.sendMessage(id, { text: "work" });
+      const previous = driver.getTurnJournal(id)!;
+      assert.equal(driver["managed"].getTurnJournal(id), previous);
+      const retiring = driver["activeTails"].get(id)!;
+      await retiring.polling;
+      let finishRead!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        finishRead = resolve;
+      });
+      retiring.tailer.readNewLines = async () => {
+        await blocked;
+        return { lines: [], truncated: true, mtimeMs: 1, size: 0 };
+      };
+      const pending = driver["pollTail"](retiring, true);
+      driver.stopWatching();
+      const replacement = Array.from({ length: cursor + 2 }, (_, i) => ({
+        type: "user.message",
+        id: "new-" + i,
+        data: { content: "New prompt " + i },
+      }));
+      await fs.writeFile(
+        file + ".new",
+        replacement.map((x) => JSON.stringify(x)).join("\n") + "\n",
+      );
+      await fs.rename(file + ".new", file);
+      const resumed = await driver.getEvents(id, cursor);
+      assert.equal(resumed.length, 2);
+      const current = driver.getTurnJournal(id)!;
+      assert.notEqual(current.generation, previous.generation);
+      finishRead();
+      await pending;
+      assert.equal(driver["managed"].getTurnJournal(id), current);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("Copilot pre-send refresh reads past an earlier watcher's snapshot", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    await seedCopilotSession(tmpDir, id, workspaceDir);
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+    });
+    try {
+      await driver.getEvents(id);
+      const tail = driver["activeTails"].get(id)!;
+      const read = tail.tailer.readNewLines.bind(tail.tailer);
+      let sampled!: () => void, release!: () => void;
+      const snapshot = new Promise<void>((resolve) => {
+        sampled = resolve;
+      });
+      const resume = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      tail.tailer.readNewLines = async () => {
+        tail.tailer.readNewLines = read;
+        const stale = await read();
+        sampled();
+        await resume;
+        return stale;
+      };
+      const watcher = driver["pollTail"](tail, false);
+      await snapshot;
+      await fs.appendFile(
+        tail.eventsPath,
+        JSON.stringify({
+          id: "old",
+          type: "user.message",
+          data: { content: "same" },
+        }) + "\n",
+      );
+      const refresh = driver["pollSessionTail"](id, true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release();
+      await Promise.all([watcher, refresh]);
+      const last = tail.events.at(-1);
+      assert.ok(last?.type === "user_message" && last.text === "same");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("a failed pre-send refresh skips only this dispatch's journal", async () => {
+    const transport = new ScriptedAcpTransport();
+    let unavailable = false;
+    const journal = new TurnJournal(() => {});
+    const events: UnifiedEvent[] = [];
+    const controller = new AcpManagedSessionController({
+      agentId: "copilot",
+      displayName: "Copilot",
+      busyLockReason: "busy",
+      createClient: (_id, _cwd, callbacks) =>
+        new AcpClient({ label: "test", transport, ...callbacks }),
+      assertNotExternallyLocked: async () => {},
+      onSessionChanged: async () => {},
+      onStreamEvent: () => {},
+      onPollDisk: async () => {
+        if (unavailable) {
+          throw new Error("EACCES");
+        }
+        return true;
+      },
+      beginTurn: (_id, text, verified) =>
+        journal.begin(events, text, { verified }),
+    });
+    try {
+      for (const text of ["first", "during error", "recovered"]) {
+        unavailable = text === "during error";
+        const result = await controller.sendMessage("demo", workspaceDir, {
+          text,
+        });
+        assert.equal(result.action, "started");
+        assert.equal(!!controller.getTurnJournal("demo"), !unavailable);
+        events.push({
+          type: "user_message",
+          id: text,
+          seq: events.length + 1,
+          ts: new Date().toISOString(),
+          text,
+          turnId: "copilot-interaction:" + text,
+        });
+        transport.resolvePrompt("cancelled");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        journal.reconcile("copilot", events, false);
+      }
+      assert.deepStrictEqual(
+        journal.snapshot().map((o) => o.opener.id),
+        ["first", "recovered"],
+      );
+      assert.equal(
+        transport.sent.filter((m) => m.method === "session/prompt").length,
+        3,
+      );
+    } finally {
+      controller.dispose();
+    }
   });
 
   test("lazy spawn, non-blocking sendMessage, single-turn 409, steer 400, permissions (accept/accept_session/decline/cancel), unified interruptTurn, and idle release", async () => {
@@ -1234,6 +1457,95 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       const afterExternal = await driver.getSession(sessA);
       assert.strictEqual(afterExternal?.config?.model, "gpt-5.4");
       assert.strictEqual(afterExternal?.config?.effort, "low");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CopilotDriver emits onTurnFinished outcomes (completed/interrupted/failed) and distinguishes post-write uncertainDispatch from pre-write close", async () => {
+    const sessId = "57575757-5757-4575-8575-575757575757";
+    await seedCopilotSession(tmpDir, sessId, workspaceDir);
+
+    const finished: Array<import("../../agents/types").TurnFinishedEvent> = [];
+    let promptFailureMode: "none" | "write-error" | "pre-write-closed" = "none";
+    const transports: ScriptedAcpTransport[] = [];
+
+    const driver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 6100 + transports.length,
+          onSend(msg) {
+            if (msg.method === "session/prompt") {
+              if (promptFailureMode === "write-error") {
+                throw new Error("EPIPE during write");
+              }
+              if (promptFailureMode === "pre-write-closed") {
+                t.simulateCrash("transport closed before write");
+                throw new Error("transport closed");
+              }
+            }
+            return false;
+          },
+        });
+        transports.push(t);
+        return t;
+      },
+    });
+    driver.setOnTurnFinished((ev) => finished.push(ev));
+
+    try {
+      // 1. Clean end_turn -> completed.
+      await driver.sendMessage(sessId, { text: "Turn 1" });
+      assert.strictEqual(driver.hasActiveManagedTurn(sessId), true);
+      const snap = await driver.getSession(sessId);
+      assert.strictEqual(snap?.capabilities.queueMessage, true);
+      transports[0].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(driver.hasActiveManagedTurn(sessId), false);
+      assert.strictEqual(finished.at(-1)?.outcome, "completed");
+
+      // 2. Cancelled stopReason -> interrupted.
+      await driver.sendMessage(sessId, { text: "Turn 2" });
+      transports[0].resolvePrompt("cancelled");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(finished.at(-1)?.outcome, "interrupted");
+
+      // 3. Non-end_turn stopReason (max_tokens) -> failed.
+      await driver.sendMessage(sessId, { text: "Turn 3" });
+      transports[0].resolvePrompt("max_tokens");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(finished.at(-1)?.outcome, "failed");
+
+      // 4. Write error during session/prompt sets uncertainDispatch: true so Host queue
+      //    pauses as deliveryUncertain instead of auto-retrying.
+      promptFailureMode = "write-error";
+      await assert.rejects(
+        driver.sendMessage(sessId, { text: "Turn 4 uncertain" }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable" &&
+          err.uncertainDispatch === true,
+      );
+
+      // 5. Definite pre-write closed client does NOT mark uncertainDispatch.
+      promptFailureMode = "none";
+      await driver.sendMessage(sessId, { text: "Warm new child" });
+      const live2 = transports[transports.length - 1];
+      live2.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+      live2.simulateCrash("exited before next write");
+      await new Promise((r) => setTimeout(r, 15));
+      // Next sendMessage spawns a fresh client cleanly instead of throwing uncertainDispatch.
+      const res = await driver.sendMessage(sessId, {
+        text: "Fresh after crash",
+      });
+      assert.strictEqual(res.action, "started");
+      transports[transports.length - 1].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 15));
     } finally {
       driver.dispose();
     }

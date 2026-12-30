@@ -20,6 +20,12 @@ const LARGE_DIFF_THRESHOLD = 120;
 const LARGE_DIFF_PREVIEW_LINES = 80;
 const AUTO_EXPAND_MAX_FILES = 3;
 
+interface DiffChoice {
+  open: boolean;
+  expandedAll?: boolean;
+}
+export type DiffChoices = Map<string, DiffChoice>;
+
 const STATUS_BADGE: Record<
   DiffFileStatus,
   { label: string; className: string }
@@ -61,26 +67,38 @@ const STATUS_BADGE: Record<
 
 function DiffFileSection({
   file,
+  choices,
+  fileKey,
   defaultOpen,
   fileIndex,
   reveal,
   copyText,
   showCopy,
   hasRawToggle,
+  compact,
 }: {
   file: DiffFile;
+  choices?: DiffChoices;
+  fileKey: string;
   defaultOpen: boolean;
   fileIndex: number;
   reveal?: object;
   copyText?: string;
   showCopy: boolean;
   hasRawToggle: boolean;
+  compact: boolean;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [local, setLocal] = useState<DiffChoice>();
+  const saved = choices ? choices.get(fileKey) : local;
+  const open = saved?.open ?? defaultOpen;
+  const expandedAll = saved?.expandedAll ?? false;
+  function remember(next: DiffChoice) {
+    choices?.set(fileKey, next);
+    setLocal(next);
+  }
   useLayoutEffect(() => {
-    if (reveal) setOpen(true);
-  }, [reveal]);
-  const [expandedAll, setExpandedAll] = useState(false);
+    if (reveal) remember({ ...saved, open: true });
+  }, [reveal, choices, fileKey]);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
     "idle",
   );
@@ -136,40 +154,54 @@ function DiffFileSection({
       : file.path;
 
   return (
-    <div className="overflow-hidden rounded-lg border border-slate-200/90 bg-white dark:border-slate-800 dark:bg-slate-950/90">
+    <div className="@container/diff overflow-hidden rounded-lg border border-slate-200/90 bg-white dark:border-slate-800 dark:bg-slate-950/90">
       <div
         data-testid="diff-file-header"
-        className="flex items-center gap-1.5 border-b border-slate-200/80 bg-slate-50/90 px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900/90"
+        className="flex flex-wrap items-center gap-x-1.5 border-b border-slate-200 bg-slate-50 px-2 text-xs dark:border-slate-800 dark:bg-slate-900"
       >
         <button
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => remember({ ...saved, open: !open })}
           aria-expanded={open}
           data-diff-index={fileIndex}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+          className={
+            "flex min-w-0 flex-1 basis-28 items-center gap-1.5 rounded text-left focus-visible:-outline-offset-2 " +
+            (compact
+              ? "min-h-8 py-0.5 pointer-fine:min-h-7"
+              : "min-h-11 py-1 pointer-fine:min-h-9")
+          }
         >
           {open ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <ChevronDown
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-slate-500 dark:text-slate-400"
+            />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <ChevronRight
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-slate-500 dark:text-slate-400"
+            />
           )}
-          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <FileCode2
+            aria-hidden="true"
+            className="hidden size-3.5 shrink-0 text-slate-500 @min-[22rem]/diff:block dark:text-slate-400"
+          />
           <span
             title={displayTitle}
-            className="min-w-0 truncate font-mono font-medium text-slate-700 dark:text-slate-200"
+            className="min-w-0 font-mono font-medium wrap-anywhere text-slate-700 dark:text-slate-200"
           >
             {displayTitle}
           </span>
         </button>
 
         <span
-          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${badge.className}`}
+          className={`shrink-0 rounded px-1.5 py-0.5 text-xs font-medium ${badge.className}`}
         >
           {badge.label}
         </span>
 
         {file.badgeNote && (
-          <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+          <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
             {file.badgeNote}
           </span>
         )}
@@ -177,7 +209,7 @@ function DiffFileSection({
         {file.hasExactDiffStats && (
           <span
             data-testid="diff-file-stats"
-            className="flex shrink-0 items-center gap-1 font-mono text-[10px] font-semibold tabular-nums"
+            className="flex shrink-0 items-center gap-1 font-mono text-xs font-medium tabular-nums"
           >
             {file.additions > 0 && (
               <span className="text-emerald-700 dark:text-emerald-400">
@@ -205,7 +237,12 @@ function DiffFileSection({
                   ? "Copy failed"
                   : "Copy diff"
             }
-            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            className={
+              "-me-1 inline-flex shrink-0 items-center justify-center rounded-md text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 focus-visible:-outline-offset-2 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200 " +
+              (compact
+                ? "size-8 pointer-fine:size-7"
+                : "size-11 pointer-fine:size-8")
+            }
           >
             {copyState === "copied" ? (
               <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
@@ -227,9 +264,19 @@ function DiffFileSection({
       </div>
 
       {open && (
-        <div className="overflow-x-auto font-mono text-[11px] leading-5">
+        <div
+          className={
+            "overflow-x-auto font-mono text-xs " +
+            (compact ? "leading-snug" : "leading-5")
+          }
+        >
           {visibleLines.length === 0 ? (
-            <div className="px-3 py-2 text-[11px] italic text-slate-500 dark:text-slate-400">
+            <div
+              className={
+                "px-3 text-xs italic text-slate-500 dark:text-slate-400 " +
+                (compact ? "py-1.5" : "py-2")
+              }
+            >
               {file.status === "deleted"
                 ? "File deleted (deleted contents omitted in patch)."
                 : file.status === "renamed"
@@ -244,7 +291,10 @@ function DiffFileSection({
                     <div
                       key={idx}
                       data-diff-kind="hunk"
-                      className="flex bg-indigo-50/75 px-2.5 py-0.5 text-indigo-700 dark:bg-indigo-950/45 dark:text-indigo-300"
+                      className={
+                        "flex bg-indigo-50/75 px-2.5 text-indigo-700 dark:bg-indigo-950/45 dark:text-indigo-300 " +
+                        (compact ? "py-px" : "py-0.5")
+                      }
                     >
                       <span className="whitespace-pre">{line.text}</span>
                     </div>
@@ -255,7 +305,10 @@ function DiffFileSection({
                     <div
                       key={idx}
                       data-diff-kind="meta"
-                      className="flex bg-slate-50/80 px-2.5 py-0.5 italic text-slate-500 dark:bg-slate-900/60 dark:text-slate-400"
+                      className={
+                        "flex bg-slate-50/80 px-2.5 italic text-slate-500 dark:bg-slate-900/60 dark:text-slate-400 " +
+                        (compact ? "py-px" : "py-0.5")
+                      }
                     >
                       <span className="whitespace-pre">{line.text}</span>
                     </div>
@@ -318,12 +371,22 @@ function DiffFileSection({
           )}
 
           {isLarge && (
-            <div className="border-t border-slate-200/80 bg-slate-50/80 px-2.5 py-1.5 text-center dark:border-slate-800 dark:bg-slate-900/70">
+            <div
+              className={
+                "border-t border-slate-200/80 bg-slate-50/80 px-2.5 text-center dark:border-slate-800 dark:bg-slate-900/70 " +
+                (compact ? "py-1" : "py-1.5")
+              }
+            >
               <button
                 type="button"
                 data-testid="diff-expand-all"
-                onClick={() => setExpandedAll((v) => !v)}
-                className="font-sans text-[11px] font-medium text-indigo-600 transition hover:text-indigo-800 dark:text-indigo-400 dark:hover:text-indigo-300"
+                onClick={() => remember({ open, expandedAll: !expandedAll })}
+                className={
+                  "rounded font-sans text-xs font-medium text-indigo-700 hover:underline focus-visible:-outline-offset-2 dark:text-indigo-300 " +
+                  (compact
+                    ? "min-h-8 pointer-fine:min-h-7"
+                    : "min-h-11 pointer-fine:min-h-8")
+                }
               >
                 {expandedAll
                   ? "Collapse diff"
@@ -333,7 +396,7 @@ function DiffFileSection({
           )}
 
           {file.truncated && (
-            <div className="border-t border-amber-200/80 bg-amber-50/70 px-2.5 py-1 font-sans text-[10px] text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300">
+            <div className="border-t border-amber-200/80 bg-amber-50/70 px-2.5 py-1 font-sans text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300">
               {hasRawToggle
                 ? "Diff truncated for safe rendering — switch to Raw to inspect the full payload."
                 : "Diff truncated for safe rendering — use Copy to inspect the full diff."}
@@ -346,27 +409,38 @@ function DiffFileSection({
 }
 
 export interface DiffViewProps {
+  choices?: DiffChoices;
   reveal?: { index?: number };
   diff: ParsedDiff;
   /** Optional raw unified diff text to copy verbatim (e.g. from a Markdown fence). */
   rawText?: string;
   /** True when rendered inside a tool card that provides a Raw toggle. */
   hasRawToggle?: boolean;
+  /** Use denser vertical rhythm inside expanded tool details. */
+  compact?: boolean;
 }
 
 export function DiffView({
+  choices,
   diff,
   rawText,
   hasRawToggle = false,
+  compact = false,
   reveal,
 }: DiffViewProps) {
   const isSingleFile = diff.files.length === 1;
 
   return (
-    <div data-testid="diff-view" className="my-2 space-y-2">
+    <div
+      data-testid="diff-view"
+      data-compact={compact ? "" : undefined}
+      className={compact ? "my-1.5 space-y-1.5" : "my-2 space-y-2"}
+    >
       {diff.files.map((file, index) => (
         <DiffFileSection
           key={`${file.path}-${index}`}
+          fileKey={`${file.path}-${index}`}
+          choices={choices}
           file={file}
           fileIndex={index}
           defaultOpen={index < AUTO_EXPAND_MAX_FILES}
@@ -374,10 +448,11 @@ export function DiffView({
           copyText={isSingleFile ? rawText : undefined}
           showCopy={true}
           hasRawToggle={hasRawToggle}
+          compact={compact}
         />
       ))}
       {diff.truncated && !diff.files.some((f) => f.truncated) && (
-        <div className="rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1 text-[10px] text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300">
+        <div className="rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300">
           Additional diff content was truncated for safe rendering.
         </div>
       )}

@@ -1010,7 +1010,7 @@ export function NewChatPane({
               onKeyDown={(event) => submitOnEnter(event, handleSubmit)}
               placeholder="What would you like to work on?"
               aria-label="Initial prompt"
-              className="max-h-40 min-h-[44px] min-w-0 flex-1 resize-none bg-transparent text-base sm:text-sm leading-relaxed text-slate-900 outline-none placeholder:text-slate-600 disabled:opacity-60 dark:text-slate-100 dark:placeholder:text-slate-400"
+              className="podium-composer-input max-h-40 min-h-[44px] min-w-0 flex-1 resize-none bg-transparent text-base sm:text-[15px] leading-relaxed text-slate-900 outline-none disabled:opacity-60 dark:text-slate-100"
             />
           </ComposerBox>
         </div>

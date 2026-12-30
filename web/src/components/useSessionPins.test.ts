@@ -112,3 +112,211 @@ it("lets fast pins resolve past a slow peer and reports errors while learning pr
     set.mockRestore();
   }
 });
+
+it("pruneDeletedPins removes only explicitly deleted IDs without clearing unrelated unavailable pins", async () => {
+  const peer = {
+    id: "ep1",
+    nodeId: "peer-node",
+    enabled: false,
+    status: "unreachable",
+  } as EndpointPublicView;
+  const list = vi
+    .spyOn(api, "fetchPins")
+    .mockResolvedValue([
+      { sessionId: "codex:del" },
+      { sessionId: "codex:keep" },
+      { sessionId: "codex:peer-offline", nodeId: "peer-node" },
+    ]);
+  const get = vi
+    .spyOn(api, "fetchSession")
+    .mockImplementation(async (id) => ({ id }) as UnifiedSession);
+  const rows = [
+    { id: "codex:del" } as UnifiedSession,
+    { id: "codex:keep" } as UnifiedSession,
+  ];
+  const endpoints = [peer];
+  const retired = () => false;
+  const { result, rerender, unmount } = renderHook(
+    ({
+      selected,
+      listRows,
+    }: {
+      selected: string | null;
+      listRows: UnifiedSession[];
+    }) =>
+      useSessionPins(
+        true,
+        "local-node",
+        endpoints,
+        listRows,
+        selected,
+        0,
+        retired,
+      ),
+    {
+      initialProps: { selected: "codex:del" as string | null, listRows: rows },
+    },
+  );
+  try {
+    await waitFor(() =>
+      expect(result.current.byId.has("codex:del")).toBe(true),
+    );
+    expect(result.current.recent.some((s) => s.id === "codex:del")).toBe(true);
+    expect(result.current.unavailable.length).toBe(1);
+
+    act(() => {
+      result.current.pruneDeletedPins(["codex:del"]);
+    });
+    // Selected session and rows update as App clears the deleted session.
+    rerender({ selected: null, listRows: [rows[1]] });
+
+    expect(result.current.byId.has("codex:del")).toBe(false);
+    expect(result.current.byId.has("codex:keep")).toBe(true);
+    expect(result.current.recent.some((s) => s.id === "codex:del")).toBe(false);
+    // Disabled/offline peer pin remains intact in unavailable pins.
+    expect(result.current.unavailable).toEqual([
+      { sessionId: "codex:peer-offline", nodeId: "peer-node" },
+    ]);
+  } finally {
+    unmount();
+    list.mockRestore();
+    get.mockRestore();
+  }
+});
+
+it("keeps deleted sessions filtered across fetchPins refreshes and in-flight setPin responses until cleared", async () => {
+  const peer = {
+    id: "ep1",
+    nodeId: "peer-node",
+    enabled: true,
+    status: "connected",
+  } as EndpointPublicView;
+  const staleServerPins = [
+    { sessionId: "codex:del" },
+    { sessionId: "codex:peer-del", nodeId: "peer-node" },
+    { sessionId: "codex:keep" },
+  ];
+  const list = vi.spyOn(api, "fetchPins").mockResolvedValue(staleServerPins);
+  const get = vi
+    .spyOn(api, "fetchSession")
+    .mockRejectedValue(new api.ApiError(404, "Not found"));
+  let resolveSetPin!: (pins: api.SessionPin[]) => void;
+  const set = vi.spyOn(api, "setPin").mockImplementation(
+    () =>
+      new Promise<api.SessionPin[]>((resolve) => {
+        resolveSetPin = resolve;
+      }),
+  );
+  const initialRows = [
+    { id: "codex:del" } as UnifiedSession,
+    { id: "ep:ep1:codex:peer-del", endpointId: "ep1" } as UnifiedSession,
+    { id: "codex:keep" } as UnifiedSession,
+    { id: "codex:other" } as UnifiedSession,
+  ];
+  const endpoints = [peer];
+  const retired = () => false;
+  const { result, rerender, unmount } = renderHook(
+    ({
+      listRows,
+      revision,
+      eps,
+    }: {
+      listRows: UnifiedSession[];
+      revision: number;
+      eps: EndpointPublicView[];
+    }) =>
+      useSessionPins(
+        true,
+        "local-node",
+        eps,
+        listRows,
+        null,
+        revision,
+        retired,
+      ),
+    { initialProps: { listRows: initialRows, revision: 0, eps: endpoints } },
+  );
+  try {
+    await waitFor(() => {
+      expect(result.current.byId.has("codex:del")).toBe(true);
+      expect(result.current.byId.has("ep:ep1:codex:peer-del")).toBe(true);
+    });
+
+    // Start an in-flight setPin for another session before deletions arrive.
+    act(() => {
+      result.current.toggle({ id: "codex:other" } as UnifiedSession);
+    });
+
+    // Delete both local and remote sessions (e.g. deleted directly on paired owner).
+    act(() => {
+      result.current.pruneDeletedPins(["codex:del", "ep:ep1:codex:peer-del"]);
+    });
+    const remainingRows = [initialRows[2], initialRows[3]];
+    rerender({ listRows: remainingRows, revision: 0, eps: endpoints });
+
+    // Stale in-flight setPin resolves with the old pins still present.
+    await act(async () => {
+      resolveSetPin([...staleServerPins, { sessionId: "codex:other" }]);
+    });
+    expect(result.current.byId.has("codex:del")).toBe(false);
+    expect(result.current.byId.has("ep:ep1:codex:peer-del")).toBe(false);
+    expect(result.current.unavailable).toEqual([]);
+
+    // Subsequent fetchPins refresh (e.g. visibilitychange/SSE reconnect) still omits them.
+    rerender({ listRows: remainingRows, revision: 1, eps: endpoints });
+    await waitFor(() =>
+      expect(list.mock.calls.length).toBeGreaterThanOrEqual(2),
+    );
+    expect(result.current.byId.has("codex:del")).toBe(false);
+    expect(result.current.byId.has("ep:ep1:codex:peer-del")).toBe(false);
+    expect(result.current.unavailable).toEqual([]);
+
+    // Even if the peer temporarily disconnects, the pruned remote pin stays suppressed.
+    const offlinePeer = { ...peer, status: "unreachable" as const };
+    rerender({ listRows: remainingRows, revision: 2, eps: [offlinePeer] });
+    await waitFor(() =>
+      expect(list.mock.calls.length).toBeGreaterThanOrEqual(3),
+    );
+    expect(result.current.unavailable).toEqual([]);
+
+    // Re-adding the same peer (same nodeId) with a brand-new endpoint ID must keep
+    // the deleted remote pin suppressed across refreshes until cleared under the new ID.
+    const readdedPeer = {
+      id: "ep2",
+      nodeId: "peer-node",
+      enabled: true,
+      status: "connected",
+    } as EndpointPublicView;
+    rerender({ listRows: remainingRows, revision: 3, eps: [readdedPeer] });
+    await waitFor(() =>
+      expect(list.mock.calls.length).toBeGreaterThanOrEqual(4),
+    );
+    expect(result.current.byId.has("ep:ep2:codex:peer-del")).toBe(false);
+    expect(result.current.unavailable).toEqual([]);
+
+    // Clearing via the new federated ID clears the old stable-reference marker too.
+    act(() => {
+      result.current.clearPrunedSessionId("codex:del");
+      result.current.clearPrunedSessionId("ep:ep2:codex:peer-del");
+    });
+    rerender({
+      listRows: [
+        initialRows[0],
+        { id: "ep:ep2:codex:peer-del", endpointId: "ep2" } as UnifiedSession,
+        initialRows[2],
+        initialRows[3],
+      ],
+      revision: 4,
+      eps: [readdedPeer],
+    });
+    await waitFor(() => {
+      expect(result.current.byId.has("codex:del")).toBe(true);
+      expect(result.current.byId.has("ep:ep2:codex:peer-del")).toBe(true);
+    });
+  } finally {
+    unmount();
+    list.mockRestore();
+    get.mockRestore();
+    set.mockRestore();
+  }
+});

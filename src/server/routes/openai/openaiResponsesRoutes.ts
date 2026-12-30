@@ -17,11 +17,11 @@ import {
 } from "../../../utils/chatModels";
 import { logger } from "../../../utils/logger";
 import { CommonResponseError } from "../../schemas/openai";
-import { handleErrorWithLogging } from "../../utils/errorDiagnostics";
 import {
-  prepareMessagesForLanguageModel,
-  sendLanguageModelRequest,
-} from "../../utils/languageModelRequest";
+  handleErrorWithLogging,
+  logMissingToolCallBoundaryDiagnostic,
+} from "../../utils/errorDiagnostics";
+import { sendLanguageModelRequest } from "../../utils/languageModelRequest";
 import {
   LanguageModelClientDisconnectedError,
   LanguageModelRequestLifecycle,
@@ -204,6 +204,8 @@ export function registerOpenaiResponsesRoutes(
     let lmChatMessages: vscode.LanguageModelChatMessage[] | undefined;
     let requestedModelId = "";
     let inputTokens = 0;
+    let streamPartArrived = false;
+    let usesWebSearchLoop = false;
     let requestLifecycle: LanguageModelRequestLifecycle | undefined;
 
     try {
@@ -358,10 +360,7 @@ export function registerOpenaiResponsesRoutes(
       );
 
       // 6. Convert input to VSCode messages
-      const vsCodeMessages = prepareMessagesForLanguageModel(
-        client,
-        convertResponsesInputToVSCode(input, instructions),
-      );
+      const vsCodeMessages = convertResponsesInputToVSCode(input, instructions);
       const imageWork = createImageWorkBudget();
       if (client.vendor === "copilot") {
         await shrinkHistoryImages(vsCodeMessages, cancellationToken, {
@@ -389,6 +388,7 @@ export function registerOpenaiResponsesRoutes(
       );
 
       if (preparedTools.usesWebSearchLoop) {
+        usesWebSearchLoop = true;
         return await handleOpenAIResponsesWebSearch({
           c,
           client,
@@ -424,6 +424,9 @@ export function registerOpenaiResponsesRoutes(
               copilotConfiguration,
               lifecycle,
               resolve: resolveChatModelClient,
+              onPreparedMessages: (prepared) => {
+                lmChatMessages = prepared;
+              },
             });
             client = sent.client;
             for await (const part of interruptibleLanguageModelStream(
@@ -431,6 +434,7 @@ export function registerOpenaiResponsesRoutes(
               lifecycle,
             )) {
               started = true;
+              streamPartArrived = true;
               yield part;
             }
             return;
@@ -891,6 +895,11 @@ export function registerOpenaiResponsesRoutes(
             return;
           }
 
+          logMissingToolCallBoundaryDiagnostic(
+            error,
+            lmChatMessages,
+            streamPartArrived,
+          );
           logger.error("✕ /v1/responses (stream) |", error);
 
           try {
@@ -995,6 +1004,13 @@ export function registerOpenaiResponsesRoutes(
         );
       }
 
+      if (!usesWebSearchLoop) {
+        logMissingToolCallBoundaryDiagnostic(
+          error,
+          lmChatMessages,
+          streamPartArrived,
+        );
+      }
       logger.error("✕ /v1/responses |", error);
 
       const logFilePath = await handleErrorWithLogging({

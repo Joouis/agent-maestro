@@ -1,5 +1,9 @@
 import { AGENT_DISPLAY, needsExternalReplyProbe } from "../agentMeta";
-import type { ConnectionState, UnifiedSession } from "../types";
+import type {
+  ConnectionState,
+  SessionQueueSnapshot,
+  UnifiedSession,
+} from "../types";
 import { messageShortcuts } from "../utils/messageInput";
 import type { ReplyDraft } from "./replyDrafts";
 
@@ -7,9 +11,16 @@ const SUBMITTED_STATUS =
   "Submitted to the original client. Waiting for the conversation to update.";
 const CHECKING_IDLE_ROUTE = "checking-idle";
 const DEFAULT_LOCK_HINT = "Open in another window — live watch only";
+const CODEX_COLD_QUEUE_NOTICE =
+  "Codex has queued messages that start when this session resumes. Use Start next or clear the queue above.";
+
+export function makeQueueRoute(sessionId: string): string {
+  return JSON.stringify(["queue", sessionId]);
+}
 
 interface ComposerInput {
   session: UnifiedSession;
+  queue?: SessionQueueSnapshot | null;
   revision: ReplyDraft;
   globalConnectionState: ConnectionState;
   ownerReady: boolean;
@@ -26,6 +37,7 @@ interface ComposerInput {
 
 export function getComposerState({
   session,
+  queue = null,
   revision,
   globalConnectionState,
   ownerReady,
@@ -62,24 +74,63 @@ export function getComposerState({
     session.capabilities.steerTurn &&
     !hasPendingInteractions;
   const isRunning = session.status === "running" || steerableQuestion;
-  const mode: "externalReply" | "steer" | "start" = external
+
+  const queueRoute = makeQueueRoute(session.id);
+  const queueCapable = session.capabilities.queueMessage === true;
+  const queueWritable = queue ? queue.writable : true;
+  const queueAllowsEnqueue = queue ? queue.canEnqueue : true;
+  const coldCodexQueueBlocking =
+    session.agentId === "codex" &&
+    !isRunning &&
+    !external &&
+    !!queue &&
+    queue.items.length > 0 &&
+    queue.pauseReason === "native_resumes_on_load";
+
+  const isQueueRunning =
+    isRunning && !session.capabilities.steerTurn && queueCapable;
+  // Identify uncertain queue retries from the retained queue route as well as
+  // `revision.attempt` so editing an uncertain queue draft (which clears
+  // `attempt` to renew `clientRequestId`) keeps the queue retry action on both
+  // steerable (Codex) and non-steerable sessions even if the turn finishes.
+  const uncertainQueueRetry =
+    !!revision.uncertain &&
+    (revision.attempt?.action === "queue" || revision.route === queueRoute);
+
+  const mode: "externalReply" | "steer" | "queue" | "start" = external
     ? "externalReply"
     : isRunning
-      ? "steer"
+      ? session.capabilities.steerTurn
+        ? "steer"
+        : queueCapable
+          ? "queue"
+          : "steer"
       : "start";
-  const route = JSON.stringify([
-    session.controlMode,
-    mode,
-    mode === "steer" ? session.activeTurnId : observation,
-  ]);
+
+  // An idle Agy process can be released while the user types. Starting the
+  // next turn still goes through Podium's managed ACP controller.
+  const resumeAgy =
+    session.agentId === "antigravity" &&
+    mode === "start" &&
+    session.controlMode === "discovered";
+  const route =
+    mode === "queue"
+      ? queueRoute
+      : JSON.stringify([
+          resumeAgy ? "managed" : session.controlMode,
+          mode,
+          mode === "steer" ? session.activeTurnId : observation,
+        ]);
+
+  const baseConnectionVerified =
+    ownerReady && deliveryReady && globalConnectionState === "connected";
   const routeVerified =
-    ownerReady &&
-    deliveryReady &&
-    globalConnectionState === "connected" &&
+    baseConnectionVerified &&
     (mode !== "steer" ||
       !session.capabilities.steerTurn ||
       !!session.activeTurnId);
   const ready = routeVerified && streamConnected;
+  const queueReady = baseConnectionVerified && streamConnected;
   const pausedForSessionReconnect =
     routeVerified && !streamConnected && !sending && !awaitingEcho;
   const idleLookup = needsExternalReplyProbe(session);
@@ -104,7 +155,17 @@ export function getComposerState({
     !!session.externalReplyContext &&
     revision.failure?.busy === true &&
     revision.route === JSON.stringify(["discovered", "start", null]);
-  const needsBinding = !revision.route || firstLookup || recoveredReply;
+  // If a non-uncertain draft was typed while queueing on a non-steerable agent
+  // and the turn finishes cleanly, smoothly transition it to a normal send.
+  // NEVER auto-convert an uncertain queue draft into `start` (would risk double-send).
+  const finishedQueueToStart =
+    !revision.uncertain &&
+    !sending &&
+    mode === "start" &&
+    !coldCodexQueueBlocking &&
+    revision.route === queueRoute;
+  const needsBinding =
+    !revision.route || firstLookup || recoveredReply || finishedQueueToStart;
   const staleDraft =
     !!revision.uncertain ||
     (ready && !needsBinding && revision.route !== route);
@@ -130,11 +191,23 @@ export function getComposerState({
         (!isBusyLocked &&
           (session.capabilities.sendMessage || retryUnlocked))));
 
+  const canEnqueueNow =
+    canSend &&
+    queueCapable &&
+    queueWritable &&
+    queueAllowsEnqueue &&
+    !awaitingEcho &&
+    !isWaitingInteraction &&
+    !coldCodexQueueBlocking;
+
   const canSubmitNow =
     canSend &&
     !awaitingEcho &&
     !isWaitingInteraction &&
-    (!isRunning || session.capabilities.steerTurn);
+    !coldCodexQueueBlocking &&
+    (!isRunning ||
+      session.capabilities.steerTurn ||
+      (isQueueRunning && queueWritable && queueAllowsEnqueue));
   const canInterrupt =
     session.capabilities.interruptTurn && (isRunning || isWaitingInteraction);
   const hasDraftText = !!draft.trim();
@@ -181,14 +254,45 @@ export function getComposerState({
     waitingForUpdate ||
     checkingReply ||
     waitingForTurn;
-  const showSteer = isRunning && canSubmitNow && hasDraftText;
+  const showSteer =
+    isRunning && session.capabilities.steerTurn && canSubmitNow && hasDraftText;
+  const showQueuePrimary = isQueueRunning && canSubmitNow && hasDraftText;
+  const showQueueSecondary =
+    isRunning &&
+    session.capabilities.steerTurn &&
+    canEnqueueNow &&
+    hasDraftText &&
+    !uncertainQueueRetry;
+  const showStopSecondary = showQueuePrimary && canInterrupt && !showRetry;
   const canDispatch =
     ready && canSubmitNow && !sendBusy && !waitingForHistory && !configUpdating;
+  const canDispatchQueue =
+    queueReady &&
+    canEnqueueNow &&
+    !sending &&
+    !previewBusy &&
+    !waitingForUpdate &&
+    !checkingReply &&
+    !waitingForHistory &&
+    !configUpdating;
   const composerReady = canDispatch && !staleDraft;
+  const canResendQueue =
+    uncertainQueueRetry &&
+    revision.route === queueRoute &&
+    canDispatchQueue &&
+    hasDraftText;
+  const canResend = uncertainQueueRetry
+    ? canResendQueue
+    : !!revision.uncertain &&
+      revision.route === route &&
+      canDispatch &&
+      hasDraftText;
   const placeholder =
     session.status === "idle" && composerReady
       ? `Work with ${AGENT_DISPLAY[session.agentId].label}`
-      : "";
+      : isQueueRunning && composerReady
+        ? "Queue a follow-up message…"
+        : "";
   const lockHint =
     showLock && !waitingForUpdate && !revision.preview
       ? session.externalReplyBlockedReason ||
@@ -198,9 +302,11 @@ export function getComposerState({
 
   const sendLabel = showSteer
     ? "Steer turn"
-    : canSubmitNow || sendBusy
-      ? "Send message"
-      : "Reply unavailable";
+    : showQueuePrimary
+      ? "Queue message"
+      : canSubmitNow || sendBusy
+        ? "Send message"
+        : "Reply unavailable";
   let sendTitle = sendLabel;
   if (previewBusy) {
     sendTitle = sending
@@ -216,19 +322,28 @@ export function getComposerState({
     sendTitle = SUBMITTED_STATUS;
   } else if (waitingForTurn) {
     sendTitle = "Running…";
+  } else if (coldCodexQueueBlocking) {
+    sendTitle = CODEX_COLD_QUEUE_NOTICE;
   } else if (canSubmitNow) {
     sendTitle += ` ${messageShortcuts()}`;
   } else if (lockHint) {
     sendTitle = lockHint;
   }
+
   return {
     draft,
     route,
+    queueRoute,
     mode,
     replyToken,
     observation,
     editRoute,
     bindDraft,
+    canInterrupt,
+    uncertainQueueRetry,
+    coldCodexQueueNotice: coldCodexQueueBlocking
+      ? CODEX_COLD_QUEUE_NOTICE
+      : undefined,
     recheckOwner: !!submitted,
     queued,
     recheckReceipt:
@@ -247,7 +362,10 @@ export function getComposerState({
         : waitingForUpdate
           ? SUBMITTED_STATUS
           : undefined,
-    showDiscard: showLock && hasDraftText && !sending,
+    showDiscard:
+      (showLock || (uncertainQueueRetry && !canResendQueue)) &&
+      hasDraftText &&
+      !sending,
     showChecking:
       !probeFailed &&
       !waitingForUpdate &&
@@ -256,26 +374,50 @@ export function getComposerState({
       (hasDraftText || (!ownerReady && !checkingReply)) &&
       !sending,
     showReview: staleDraft && !sending,
-    canResend:
-      !!revision.uncertain &&
-      revision.route === route &&
-      canDispatch &&
-      hasDraftText,
-    canReview: canSubmitNow && ready && !sending,
+    canResend,
+    canReview:
+      (uncertainQueueRetry
+        ? canEnqueueNow && queueReady
+        : canSubmitNow && ready) && !sending,
     showClaudeHint: session.lockState === "busy" && !isWaitingInteraction,
     configDisabled:
       sending || isBusyLocked || isWaitingInteraction || isRunning,
     input: {
       disabled:
-        !ownerReady || sending || (!canSubmitNow && (!draft || isBusyLocked)),
+        !ownerReady ||
+        sending ||
+        (!canSubmitNow && !canEnqueueNow && (!draft || isBusyLocked)) ||
+        (coldCodexQueueBlocking && !draft),
       checking: checkingReply && !probeFailed,
       placeholder,
       lockHint,
-      readOnly: !canSend,
-      compact: (!canSend || previewBusy) && !hasDraftText,
+      readOnly: !canSend || coldCodexQueueBlocking,
+      compact:
+        (!canSend || previewBusy || coldCodexQueueBlocking) && !hasDraftText,
     },
+    secondaryAction: showQueueSecondary
+      ? {
+          kind: "queue" as const,
+          canSubmit: canDispatchQueue && hasDraftText,
+          busy: sending,
+          label: "Queue message",
+          title: "Queue message for after the current turn",
+        }
+      : showStopSecondary
+        ? {
+            kind: "stop" as const,
+            canSubmit: true,
+            busy: false,
+            label: "Stop turn",
+            title: "Stop current turn",
+          }
+        : undefined,
     action: {
-      kind: showRetry ? "retry" : canInterrupt && !showSteer ? "stop" : "send",
+      kind: showRetry
+        ? "retry"
+        : canInterrupt && !showSteer && !showQueuePrimary
+          ? "stop"
+          : "send",
       canSubmit: composerReady && hasDraftText,
       busy: sendBusy,
       label: sendLabel,

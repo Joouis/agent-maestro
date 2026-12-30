@@ -26,6 +26,25 @@ interface Attempt {
 const MAX_ENTRIES = 512;
 const RETENTION_MS = 120_000;
 
+// Use the session host's clock, including for replies through a paired endpoint.
+function lastUpdateAge(updatedAt: string, now: number): string | undefined {
+  const minutes = Math.floor((now - Date.parse(updatedAt)) / 60_000);
+  if (!Number.isFinite(minutes) || minutes < 0) {
+    return undefined;
+  }
+  if (minutes === 0) {
+    return "just now";
+  }
+  const hours = Math.floor(minutes / 60);
+  const age =
+    hours === 0
+      ? `${minutes}m`
+      : hours < 24
+        ? `${hours}h`
+        : `${Math.floor(hours / 24)}d`;
+  return `${age} ago`;
+}
+
 /** In-memory, per host. No background replay, including after an ambiguous write. */
 export class ExternalReplies {
   private readonly instanceId = randomUUID();
@@ -65,7 +84,11 @@ export class ExternalReplies {
       ...(offer.questionId ? { status: "waiting_question" as const } : {}),
       externalReplyContext: this.context(session, offer),
       externalReplyToken: offer.token,
-      capabilities: { ...session.capabilities, replyToExternalSession: true },
+      capabilities: {
+        ...session.capabilities,
+        replyToExternalSession: true,
+        deleteSession: false,
+      },
     };
   }
 
@@ -108,6 +131,7 @@ export class ExternalReplies {
         approveInteraction: false,
         configureSession: false,
         renameSession: false,
+        deleteSession: false,
       },
     };
     if (current?.until === Infinity) {
@@ -131,6 +155,12 @@ export class ExternalReplies {
       // still needs the blocked reason to route Retry through the owner check.
       if (s.status === "idle") {
         locked.externalReplyBlockedReason = state.blockedReason;
+        if (state.showLastUpdate) {
+          locked.externalReplyUpdateAge = lastUpdateAge(
+            s.updatedAt,
+            this.now(),
+          );
+        }
       }
       return locked;
     }
@@ -183,6 +213,24 @@ export class ExternalReplies {
     this.prune();
     const current = this.offers.get(id);
     return !!current?.pending && current.until > this.now();
+  }
+
+  clearSession(id: string): void {
+    this.offers.delete(id);
+    const prefix = `${JSON.stringify([id, ""])}`;
+    // Remove attempts belonging to this session id.
+    for (const key of Array.from(this.attempts.keys())) {
+      try {
+        const parsed = JSON.parse(key) as unknown;
+        if (Array.isArray(parsed) && parsed[0] === id) {
+          this.attempts.delete(key);
+        }
+      } catch {
+        if (key.startsWith(prefix)) {
+          this.attempts.delete(key);
+        }
+      }
+    }
   }
 
   async status(

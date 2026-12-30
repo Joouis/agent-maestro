@@ -28,6 +28,7 @@ import {
   resolveLocalRealpath,
 } from "../agents/drivers/cwdValidation";
 import { SessionHub } from "../agents/sessionHub";
+import { QUEUE_OWNER_HEADER } from "../agents/sessionQueue";
 import { AgentControlError, type PodiumSettings } from "../agents/types";
 import {
   CONFIG_KEYS,
@@ -121,6 +122,8 @@ export interface ProxyServerOptions {
   getCopilotHome?: () => string;
   /** Override `<agyHome>` resolution (useful in tests). */
   getAgyHome?: () => string;
+  /** Override directory containing `podium-queues.json` (useful in tests). */
+  queueHome?: string;
   /** Override open local workspace folders (useful in tests). */
   getWorkspaceFolders?: () => Array<{ name: string; path: string }>;
   /** Override `agent-maestro.allowOutsideWorkspaceAccess` (useful in tests). */
@@ -219,6 +222,7 @@ export class ProxyServer {
   private readonly customGetClaudeHome?: () => string;
   private readonly customGetCopilotHome?: () => string;
   private readonly customGetAgyHome?: () => string;
+  private readonly customQueueHome?: string;
   private readonly customGetWorkspaceFolders?: () => Array<{
     name: string;
     path: string;
@@ -269,6 +273,7 @@ export class ProxyServer {
     this.customGetClaudeHome = options.getClaudeHome;
     this.customGetCopilotHome = options.getCopilotHome;
     this.customGetAgyHome = options.getAgyHome;
+    this.customQueueHome = options.queueHome;
     this.customGetWorkspaceFolders = options.getWorkspaceFolders;
     this.customGetAllowOutsideWorkspaceAccess =
       options.getAllowOutsideWorkspaceAccess;
@@ -429,7 +434,17 @@ export class ProxyServer {
     this.app.use(createConditionalCompressMiddleware());
 
     // Port-conflict detection probes this route, so it needs no key.
-    this.app.get(HEALTH_PATH, (c) => c.json({ name: "Agent Maestro" }));
+    // Direct non-forwarded loopback callers also receive the queue-owner header
+    // so sibling local processes can distinguish a live owner from a dead PID.
+    this.app.get(HEALTH_PATH, (c) => {
+      if (
+        isDirectLocalRequest(c) &&
+        !hasProxyForwardingHeader(c.req.raw.headers)
+      ) {
+        c.header(QUEUE_OWNER_HEADER, this.sessionHub.queueOwnerId);
+      }
+      return c.json({ name: "Agent Maestro" });
+    });
 
     this.app.use("/api/anthropic/*", createAnthropicAuthMiddleware(getApiKeys));
     this.app.use("/api/openai/*", createOpenAIAuthMiddleware(getApiKeys));
@@ -1205,29 +1220,32 @@ export class ProxyServer {
   }
 
   private createDefaultSessionHub(): SessionHub {
-    const hub = new SessionHub([
-      new CodexDriver({
-        getCodexHome: () => this.resolveCodexHome(),
-        platform: this.platformOverride,
-      }),
-      new ClaudeDriver({
-        getClaudeHome: () => this.resolveClaudeHome(),
-        platform: this.platformOverride,
-        isAwayModeActive: () => this.isAwayModeEffective(),
-        getHookSecretGeneration: () => this.claudeHookSecretGeneration,
-        isTrustedWorkspacePath: (canonicalCwd) =>
-          this.isTrustedLocalWorkspacePath(canonicalCwd),
-      }),
-      new CopilotDriver({
-        connector: this.connector,
-        getCopilotHome: () => this.resolveCopilotHome(),
-        platform: this.platformOverride,
-      }),
-      new AgyDriver({
-        getAgyHome: () => this.resolveAgyHome(),
-        platform: this.platformOverride,
-      }),
-    ]);
+    const hub = new SessionHub(
+      [
+        new CodexDriver({
+          getCodexHome: () => this.resolveCodexHome(),
+          platform: this.platformOverride,
+        }),
+        new ClaudeDriver({
+          getClaudeHome: () => this.resolveClaudeHome(),
+          platform: this.platformOverride,
+          isAwayModeActive: () => this.isAwayModeEffective(),
+          getHookSecretGeneration: () => this.claudeHookSecretGeneration,
+          isTrustedWorkspacePath: (canonicalCwd) =>
+            this.isTrustedLocalWorkspacePath(canonicalCwd),
+        }),
+        new CopilotDriver({
+          connector: this.connector,
+          getCopilotHome: () => this.resolveCopilotHome(),
+          platform: this.platformOverride,
+        }),
+        new AgyDriver({
+          getAgyHome: () => this.resolveAgyHome(),
+          platform: this.platformOverride,
+        }),
+      ],
+      this.customQueueHome ? { queueHome: this.customQueueHome } : undefined,
+    );
     return hub;
   }
 
@@ -1269,6 +1287,7 @@ export class ProxyServer {
       getWorkspaceFolders: () => this.getOpenLocalWorkspaceFolders(),
       getAllowOutsideWorkspaceAccess: () =>
         this.getAllowOutsideWorkspaceAccess(),
+      getCodexHome: () => this.resolveCodexHome(),
       getAgentHomes: () => [
         this.resolveCodexHome(),
         this.resolveClaudeHome(),
@@ -1434,6 +1453,9 @@ export class ProxyServer {
           this.server = server;
           this.isRunning = true;
           this.podiumStatusChanged.fire();
+          void this.sessionHub.armQueueManager(this.port).catch((err) => {
+            logger.warn("Failed to arm Podium session queue manager:", err);
+          });
           void this.notificationManager.start(this.sessionHub).catch((err) => {
             logger.warn(
               "Failed to initialize Podium notification manager:",
@@ -1496,13 +1518,17 @@ export class ProxyServer {
     this.closeClientSseStreams();
     const pendingEndpoints = this.endpointManager.stop();
     this.connector.reset();
+    // Disarm the Host-side queue synchronously before disposing drivers so
+    // tearing down child processes never starts draining another queued turn.
+    this.sessionHub.disarmQueueManager();
     this.sessionHub.dispose();
     this.hubDisposed = true;
 
-    // The next port owner must read a settled snapshot of pairings and notification settings.
+    // The next port owner must read a settled snapshot of pairings, queue state, and notification settings.
     await Promise.all([
       pendingEndpoints,
       this.notificationManager.waitForIdleMutations(),
+      this.sessionHub.waitForIdleQueueMutations(),
     ]);
 
     if (!this.isRunning) {

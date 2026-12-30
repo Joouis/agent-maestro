@@ -1,5 +1,9 @@
 import type { ReplyStatus } from "../../src/agents/types";
 import type {
+  SessionPreview,
+  SessionPreviewRequest,
+} from "../../src/server/schemas/podium";
+import type {
   AgentId,
   AgentInfo,
   AuthStatus,
@@ -9,6 +13,8 @@ import type {
   EndpointPublicView,
   EndpointTestResult,
   EndpointsListResponse,
+  EnqueueSessionMessageInput,
+  EnqueueSessionMessageResult,
   ForkSessionInput,
   ForkSessionResult,
   InteractionReply,
@@ -21,13 +27,17 @@ import type {
   PodiumWorkspacesResponse,
   PushSubscriptionPublicView,
   PushTestResult,
+  ResumeSessionQueueInput,
   SendMessageMode,
   SendMessageResult,
   SessionConfigOptions,
+  SessionQueueSnapshot,
+  TurnOutcome,
   UnifiedEvent,
   UnifiedSession,
   UpdateEndpointInput,
   UpdateSessionConfigInput,
+  UpdateSessionQueueItemResult,
   UpsertPushSubscriptionInput,
 } from "./types";
 
@@ -336,10 +346,18 @@ export function fetchEarlierTurns(
   sessionId: string,
   beforeSeq: number,
   signal: AbortSignal,
-): Promise<UnifiedEvent[]> {
+  generation?: string,
+) {
   const encodedId = encodeURIComponent(sessionId);
-  return requestJson<UnifiedEvent[]>(
-    `/api/v1/sessions/${encodedId}/events?turnLimit=${EARLIER_TURNS}&beforeSeq=${beforeSeq}`,
+  const extra = generation
+    ? "&includeOutcomes=1&generation=" + encodeURIComponent(generation)
+    : "";
+  return requestJson<
+    | UnifiedEvent[]
+    | { generation: string; events: UnifiedEvent[]; outcomes: TurnOutcome[] }
+  >(
+    `/api/v1/sessions/${encodedId}/events?turnLimit=${EARLIER_TURNS}&beforeSeq=${beforeSeq}` +
+      extra,
     { signal },
   );
 }
@@ -353,18 +371,21 @@ export function getSessionEventsStreamUrl(
   afterSeq: number,
   includeSeq?: number,
   anchorKey?: string,
+  outcomeFrom?: number,
 ): string {
   const encodedId = encodeURIComponent(sessionId);
   const params = new URLSearchParams({
     stream: "1",
     afterSeq: String(afterSeq),
   });
+  if (afterSeq && outcomeFrom) params.set("outcomeFrom", String(outcomeFrom));
   if (!afterSeq) {
     params.set("turnLimit", String(INITIAL_TURNS));
     if (includeSeq) {
       params.set("includeSeq", String(includeSeq));
-      if (anchorKey && anchorKey.length <= 512)
-        params.set("anchorKey", anchorKey);
+      // A group header is local to the UI. Replay from its first tool call.
+      const key = anchorKey?.replace(/^tools:/, "tool:");
+      if (key && key.length <= 512) params.set("anchorKey", key);
     }
   }
   return `/api/v1/sessions/${encodedId}/events?${params}`;
@@ -372,12 +393,19 @@ export function getSessionEventsStreamUrl(
 
 // Leave time for a peer's 75s mutation deadline. Aborting the wait cannot
 // establish whether the host already acted, so never replay the request.
-async function requestTurnAction<T>(path: string, body?: object): Promise<T> {
+async function requestTurnAction<T>(
+  path: string,
+  body?: object,
+  options?: {
+    method?: "POST" | "PATCH" | "DELETE";
+    timeoutTarget?: "conversation" | "session list";
+  },
+): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 90_000);
   try {
     return await requestJson<T>(path, {
-      method: "POST",
+      method: options?.method ?? "POST",
       signal: controller.signal,
       ...(body
         ? {
@@ -389,7 +417,8 @@ async function requestTurnAction<T>(path: string, body?: object): Promise<T> {
   } catch (error) {
     if (controller.signal.aborted) {
       const where =
-        path === "/api/v1/sessions" ? "session list" : "conversation";
+        options?.timeoutTarget ??
+        (path === "/api/v1/sessions" ? "session list" : "conversation");
       throw new Error(`Request timed out. Check the ${where} before retrying.`);
     }
     throw error;
@@ -461,6 +490,95 @@ export function respondToInteraction(
     `/api/v1/sessions/${encodedId}/interactions/${encodedRequestId}`,
     reply,
   );
+}
+
+export function fetchSessionQueue(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  return requestJson<SessionQueueSnapshot>(
+    `/api/v1/sessions/${encodedId}/queue`,
+    { cache: "no-store", signal },
+  );
+}
+
+export function enqueueSessionMessage(
+  sessionId: string,
+  input: EnqueueSessionMessageInput,
+): Promise<EnqueueSessionMessageResult> {
+  const encodedId = encodeURIComponent(sessionId);
+  return requestTurnAction<EnqueueSessionMessageResult>(
+    `/api/v1/sessions/${encodedId}/queue`,
+    {
+      text: input.text,
+      clientRequestId: input.clientRequestId ?? generateClientRequestId(),
+    },
+  );
+}
+
+export function updateSessionQueueItem(
+  sessionId: string,
+  itemId: string,
+  text: string,
+): Promise<UpdateSessionQueueItemResult> {
+  const encodedId = encodeURIComponent(sessionId);
+  const encodedItemId = encodeURIComponent(itemId);
+  return requestTurnAction<UpdateSessionQueueItemResult>(
+    `/api/v1/sessions/${encodedId}/queue/${encodedItemId}`,
+    { text },
+    { method: "PATCH" },
+  );
+}
+
+export async function deleteSessionQueueItem(
+  sessionId: string,
+  itemId: string,
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  const encodedItemId = encodeURIComponent(itemId);
+  const result = await requestTurnAction<{ queue: SessionQueueSnapshot }>(
+    `/api/v1/sessions/${encodedId}/queue/${encodedItemId}`,
+    undefined,
+    { method: "DELETE" },
+  );
+  return result.queue;
+}
+
+export async function reorderSessionQueue(
+  sessionId: string,
+  itemIds: string[],
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  const result = await requestTurnAction<{ queue: SessionQueueSnapshot }>(
+    `/api/v1/sessions/${encodedId}/queue/reorder`,
+    { itemIds },
+  );
+  return result.queue;
+}
+
+export async function resumeSessionQueue(
+  sessionId: string,
+  input?: ResumeSessionQueueInput,
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  const result = await requestTurnAction<{ queue: SessionQueueSnapshot }>(
+    `/api/v1/sessions/${encodedId}/queue/resume`,
+    input ?? {},
+  );
+  return result.queue;
+}
+
+export async function clearSessionQueue(
+  sessionId: string,
+): Promise<SessionQueueSnapshot> {
+  const encodedId = encodeURIComponent(sessionId);
+  const result = await requestTurnAction<{ queue: SessionQueueSnapshot }>(
+    `/api/v1/sessions/${encodedId}/queue`,
+    undefined,
+    { method: "DELETE" },
+  );
+  return result.queue;
 }
 
 export function configureCopilot(action: "install" | "repair" | "uninstall") {
@@ -537,20 +655,11 @@ export function fetchAgentConfigOptions(
   );
 }
 
-export type FilePreview =
-  | { kind: "markdown" | "html" | "text"; path: string; content: string }
-  | {
-      kind: "image";
-      path: string;
-      mime: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-      content: string;
-    };
+export type FilePreview = SessionPreview;
 
 export function fetchPreview(
   sessionId: string,
-  ownerNodeId: string,
-  path: string,
-  relativeTo: string | undefined,
+  request: SessionPreviewRequest,
   signal: AbortSignal,
 ): Promise<FilePreview> {
   return requestJson<FilePreview>(
@@ -560,7 +669,7 @@ export function fetchPreview(
       cache: "no-store",
       signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ownerNodeId, path, relativeTo }),
+      body: JSON.stringify(request),
     },
   );
 }
@@ -602,11 +711,24 @@ export function forkSession(
     ...(input?.title !== undefined ? { title: input.title } : {}),
     clientRequestId: input?.clientRequestId ?? generateClientRequestId(),
   };
-  return requestJson<ForkSessionResult>(`/api/v1/sessions/${encodedId}/fork`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  return requestTurnAction<ForkSessionResult>(
+    `/api/v1/sessions/${encodedId}/fork`,
+    body,
+    { method: "POST", timeoutTarget: "session list" },
+  );
+}
+
+export function deleteSession(
+  sessionId: string,
+  ownerNodeId: string,
+): Promise<{ deleted: true; sessionId: string }> {
+  const encodedId = encodeURIComponent(sessionId);
+  const params = new URLSearchParams({ ownerNodeId });
+  return requestTurnAction<{ deleted: true; sessionId: string }>(
+    `/api/v1/sessions/${encodedId}?${params.toString()}`,
+    undefined,
+    { method: "DELETE", timeoutTarget: "session list" },
+  );
 }
 
 export function fetchPodiumWorkspaces(options?: {

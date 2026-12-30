@@ -307,3 +307,326 @@ export async function handleErrorWithLogging(
     return undefined;
   }
 }
+
+const MISSING_TOOL_CALL_PREFIX_PATTERN =
+  /No tool call found for function call output with call_id\s+/i;
+const MISSING_TOOL_CALL_ID_QUOTED_PATTERNS = [
+  /No tool call found for function call output with call_id\s+"([^"\r\n]+)"/i,
+  /No tool call found for function call output with call_id\s+'([^'\r\n]+)'/i,
+  /No tool call found for function call output with call_id\s+`([^`\r\n]+)`/i,
+];
+const MAX_ERROR_CAUSE_DEPTH = 4;
+
+export interface MissingToolCallBoundaryDiagnostic {
+  callPresent: boolean;
+  resultPresent: boolean;
+  pairedAtLmBoundary: boolean;
+  callCount: number;
+  resultCount: number;
+  callOrdinal: number | null;
+  callMessageIndex: number | null;
+  callPartIndex: number | null;
+  callGroupSize: number | null;
+  resultMessageIndex: number | null;
+  resultPartIndex: number | null;
+  resultGroupSize: number | null;
+  messageDelta: number | null;
+  resultInAdjacentMessage: boolean | null;
+  totalCalls: number;
+  totalResults: number;
+  totalPairedCalls: number;
+  totalMessages: number;
+  streamPartArrived: boolean;
+}
+
+const decodeEmbeddedJsonErrorMessage = (
+  message: string,
+): string | undefined => {
+  const jsonStart = message.indexOf("{");
+  if (jsonStart === -1) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(message.slice(jsonStart)) as {
+      message?: unknown;
+      error?: { message?: unknown };
+    };
+    if (typeof parsed?.error?.message === "string") {
+      return parsed.error.message;
+    }
+    if (typeof parsed?.message === "string") {
+      return parsed.message;
+    }
+  } catch {
+    // Not valid JSON; fall back to parsing the raw message string.
+  }
+  return undefined;
+};
+
+const extractMissingToolCallIdFromPlainMessage = (
+  message: string,
+): string | undefined => {
+  for (const pattern of MISSING_TOOL_CALL_ID_QUOTED_PATTERNS) {
+    const quotedMatch = pattern.exec(message);
+    if (quotedMatch?.[1]) {
+      return quotedMatch[1];
+    }
+  }
+  const prefixMatch = MISSING_TOOL_CALL_PREFIX_PATTERN.exec(message);
+  if (!prefixMatch) {
+    return undefined;
+  }
+  const tail = message.slice(prefixMatch.index + prefixMatch[0].length);
+  const token = tail.match(/^[^\s\r\n]+/)?.[0];
+  if (!token) {
+    return undefined;
+  }
+  const trimmed = token.endsWith(".") ? token.slice(0, -1) : token;
+  return trimmed || undefined;
+};
+
+const extractMissingToolCallIdFromMessage = (
+  message: string,
+): string | undefined => {
+  const decoded = decodeEmbeddedJsonErrorMessage(message);
+  if (decoded !== undefined) {
+    return extractMissingToolCallIdFromPlainMessage(decoded);
+  }
+  return extractMissingToolCallIdFromPlainMessage(message);
+};
+
+/**
+ * Extracts the rejected `call_id` from Copilot's Responses 400 rejection:
+ * `No tool call found for function call output with call_id <id>`.
+ * Walks a bounded `cause` chain to handle wrapped VS Code LanguageModelError instances.
+ */
+export function extractMissingToolCallId(error: unknown): string | undefined {
+  try {
+    let current: unknown = error;
+    const visited = new Set<unknown>();
+
+    for (
+      let depth = 0;
+      depth <= MAX_ERROR_CAUSE_DEPTH &&
+      current !== null &&
+      current !== undefined;
+      depth++
+    ) {
+      if (typeof current === "string") {
+        return extractMissingToolCallIdFromMessage(current);
+      }
+      if (typeof current !== "object" || visited.has(current)) {
+        return undefined;
+      }
+      visited.add(current);
+
+      const record = current as { message?: unknown; cause?: unknown };
+      if (typeof record.message === "string") {
+        const matched = extractMissingToolCallIdFromMessage(record.message);
+        if (matched) {
+          return matched;
+        }
+      }
+      current = record.cause;
+    }
+  } catch {
+    return undefined;
+  }
+
+  return undefined;
+}
+
+/**
+ * Inspects the prepared VS Code LM messages actually dispatched to `sendRequest`
+ * and builds a content-free structural summary for the rejected `call_id`.
+ * Never includes raw IDs, tool names, arguments, outputs, or message contents.
+ */
+export function inspectMissingToolCallAtLmBoundary(
+  messages: readonly vscode.LanguageModelChatMessage[],
+  rejectedCallId: string,
+  streamPartArrived: boolean,
+): MissingToolCallBoundaryDiagnostic {
+  const callStats = new Map<
+    string,
+    {
+      count: number;
+      firstMessageIndex: number;
+      firstRole: vscode.LanguageModelChatMessageRole;
+    }
+  >();
+  const resultStats = new Map<
+    string,
+    {
+      count: number;
+      firstMessageIndex: number;
+      firstRole: vscode.LanguageModelChatMessageRole;
+    }
+  >();
+  let totalCalls = 0;
+  let totalResults = 0;
+  let callCount = 0;
+  let resultCount = 0;
+  let callOrdinal: number | null = null;
+  let callMessageIndex: number | null = null;
+  let callMessageRole: vscode.LanguageModelChatMessageRole | null = null;
+  let callPartIndex: number | null = null;
+  let callGroupSize: number | null = null;
+  let resultMessageIndex: number | null = null;
+  let resultMessageRole: vscode.LanguageModelChatMessageRole | null = null;
+  let resultPartIndex: number | null = null;
+  let resultGroupSize: number | null = null;
+
+  for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+    const message = messages[messageIndex];
+    const content = message.content;
+    let messageCallCount = 0;
+    let messageResultCount = 0;
+    let matchedCallInMessage = false;
+    let matchedResultInMessage = false;
+
+    for (let partIndex = 0; partIndex < content.length; partIndex++) {
+      const part = content[partIndex];
+      if (part instanceof vscode.LanguageModelToolCallPart) {
+        messageCallCount++;
+        totalCalls++;
+        const existingCall = callStats.get(part.callId);
+        if (existingCall) {
+          existingCall.count++;
+        } else {
+          callStats.set(part.callId, {
+            count: 1,
+            firstMessageIndex: messageIndex,
+            firstRole: message.role,
+          });
+        }
+        if (part.callId === rejectedCallId) {
+          callCount++;
+          if (callOrdinal === null) {
+            callOrdinal = totalCalls;
+            callMessageIndex = messageIndex;
+            callMessageRole = message.role;
+            callPartIndex = partIndex;
+            matchedCallInMessage = true;
+          }
+        }
+      } else if (part instanceof vscode.LanguageModelToolResultPart) {
+        messageResultCount++;
+        totalResults++;
+        const existingResult = resultStats.get(part.callId);
+        if (existingResult) {
+          existingResult.count++;
+        } else {
+          resultStats.set(part.callId, {
+            count: 1,
+            firstMessageIndex: messageIndex,
+            firstRole: message.role,
+          });
+        }
+        if (part.callId === rejectedCallId) {
+          resultCount++;
+          if (resultMessageIndex === null) {
+            resultMessageIndex = messageIndex;
+            resultMessageRole = message.role;
+            resultPartIndex = partIndex;
+            matchedResultInMessage = true;
+          }
+        }
+      }
+    }
+
+    if (matchedCallInMessage) {
+      callGroupSize = messageCallCount;
+    }
+    if (matchedResultInMessage) {
+      resultGroupSize = messageResultCount;
+    }
+  }
+
+  let totalPairedCalls = 0;
+  for (const [id, callStat] of callStats) {
+    const resultStat = resultStats.get(id);
+    if (
+      resultStat &&
+      callStat.count === 1 &&
+      resultStat.count === 1 &&
+      callStat.firstRole === vscode.LanguageModelChatMessageRole.Assistant &&
+      resultStat.firstRole === vscode.LanguageModelChatMessageRole.User &&
+      resultStat.firstMessageIndex > callStat.firstMessageIndex
+    ) {
+      totalPairedCalls++;
+    }
+  }
+
+  const callPresent = callCount > 0;
+  const resultPresent = resultCount > 0;
+  const messageDelta =
+    callMessageIndex !== null && resultMessageIndex !== null
+      ? resultMessageIndex - callMessageIndex
+      : null;
+  const pairedAtLmBoundary =
+    callCount === 1 &&
+    resultCount === 1 &&
+    callMessageRole === vscode.LanguageModelChatMessageRole.Assistant &&
+    resultMessageRole === vscode.LanguageModelChatMessageRole.User &&
+    messageDelta !== null &&
+    messageDelta > 0;
+  const resultInAdjacentMessage =
+    messageDelta !== null ? messageDelta === 1 : null;
+
+  return {
+    callPresent,
+    resultPresent,
+    pairedAtLmBoundary,
+    callCount,
+    resultCount,
+    callOrdinal,
+    callMessageIndex,
+    callPartIndex,
+    callGroupSize,
+    resultMessageIndex,
+    resultPartIndex,
+    resultGroupSize,
+    messageDelta,
+    resultInAdjacentMessage,
+    totalCalls,
+    totalResults,
+    totalPairedCalls,
+    totalMessages: messages.length,
+    streamPartArrived,
+  };
+}
+
+/**
+ * Emits a content-free warning diagnostic when the LM backend rejects a
+ * Responses request with `No tool call found for function call output with call_id …`.
+ */
+export function logMissingToolCallBoundaryDiagnostic(
+  error: unknown,
+  messages: readonly vscode.LanguageModelChatMessage[] | undefined,
+  streamPartArrived: boolean,
+): MissingToolCallBoundaryDiagnostic | undefined {
+  if (!messages) {
+    return undefined;
+  }
+  try {
+    const rejectedCallId = extractMissingToolCallId(error);
+    if (!rejectedCallId) {
+      return undefined;
+    }
+    const diagnostic = inspectMissingToolCallAtLmBoundary(
+      messages,
+      rejectedCallId,
+      streamPartArrived,
+    );
+    logger.warn(
+      `OpenAI Responses missing tool call at VS Code LM boundary: ${JSON.stringify(diagnostic)}`,
+    );
+    return diagnostic;
+  } catch (diagnosticError) {
+    logger.debug(
+      "Failed to emit missing tool call boundary diagnostic:",
+      diagnosticError,
+    );
+    return undefined;
+  }
+}

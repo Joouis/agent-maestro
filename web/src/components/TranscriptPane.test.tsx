@@ -80,6 +80,7 @@ function pane(
     previewCovering?: boolean;
     earlierTurns?: EarlierTurns;
     replayComplete?: boolean;
+    history?: React.ComponentProps<typeof TranscriptPane>["history"];
     deliveryReady?: boolean;
     ownerReady?: boolean;
     connectionState?: ConnectionState;
@@ -106,6 +107,7 @@ function pane(
       previewCovering={options.previewCovering}
       earlierTurns={options.earlierTurns}
       replayComplete={options.replayComplete}
+      history={options.history}
       deliveryReady={options.deliveryReady}
       ownerReady={options.ownerReady ?? true}
       session={session}
@@ -139,7 +141,14 @@ it("shows a Codex error once outside the collapsed work log and keeps it after r
   const ts = "2026-12-15T12:00:00Z";
   const error = "413 failed to parse request";
   const events: UnifiedEvent[] = [
-    { type: "user_message", seq: 1, ts, id: "first", text: "First prompt" },
+    {
+      type: "user_message",
+      seq: 1,
+      ts,
+      id: "first",
+      turnId: "one",
+      text: "First prompt",
+    },
     {
       type: "tool_call",
       seq: 2,
@@ -149,7 +158,15 @@ it("shows a Codex error once outside the collapsed work log and keeps it after r
       kind: "command",
       status: "done",
     },
-    { type: "turn_status", seq: 3, ts, turnId: "one", status: "idle", error },
+    {
+      type: "turn_status",
+      seq: 3,
+      ts,
+      turnId: "one",
+      status: "idle",
+      error,
+      completion: { outcome: "failed" },
+    },
   ];
   const { rerender } = renderPane(events, {
     session: makeSession({
@@ -186,7 +203,14 @@ it("shows a Codex error once outside the collapsed work log and keeps it after r
   rerender(
     pane(
       [
-        { type: "user_message", seq: 1, ts, id: "first", text: "First prompt" },
+        {
+          type: "user_message",
+          seq: 1,
+          ts,
+          id: "first",
+          turnId: "one",
+          text: "First prompt",
+        },
         { type: "turn_status", seq: 3, ts, status: "idle", error },
         { type: "turn_status", seq: 4, ts, turnId: "two", status: "running" },
       ],
@@ -389,7 +413,7 @@ it("keeps the active turn work log intact when a delayed earlier Codex turn fail
   expect(container.querySelectorAll("[data-reading-group]")).toHaveLength(1);
 });
 
-it("does not render inline turn_error blocks for non-Codex agents", () => {
+it("keeps recorded errors visible across drivers", () => {
   const ts = "2026-12-15T12:00:00Z";
   const events: UnifiedEvent[] = [
     { type: "user_message", seq: 1, ts, id: "u1", text: "Hello" },
@@ -405,7 +429,7 @@ it("does not render inline turn_error blocks for non-Codex agents", () => {
   renderPane(events, {
     session: makeSession({ id: "claude:1", agentId: "claude" }),
   });
-  expect(screen.queryByText("Claude error text")).toBeNull();
+  expect(screen.getByText("Claude error text")).toBeTruthy();
 });
 
 it("keeps healthy session headers focused on the agent and folder", () => {
@@ -565,11 +589,14 @@ describe("Recorded Codex questions", () => {
       onSendMessage: vi.fn().mockResolvedValue(undefined),
     };
     const view = renderPane([call, message, accepted], options);
-    const custom = screen.getByLabelText("Custom answer 2");
-    fireEvent.change(custom, { target: { value: "Temporary" } });
-    fireEvent.change(custom, { target: { value: "" } });
+    expect(screen.getByText("Question 1 of 2")).toBeTruthy();
+    const custom1 = screen.getByLabelText("Custom answer 1");
+    fireEvent.change(custom1, { target: { value: "Temporary" } });
+    fireEvent.change(custom1, { target: { value: "" } });
     expect(replyDrafts.hasUnsavedWork()).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+    // Picking an option on Q1 automatically advances to Q2.
+    fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Custom answer 2"), {
       target: { value: "Keep this" },
     });
@@ -581,15 +608,38 @@ describe("Recorded Codex questions", () => {
     });
     expect(replyDrafts.hasUnsavedWork()).toBe(true);
     resumed.rerender(pane([call, message, accepted], options));
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
     expect(screen.getByLabelText("Custom answer 2")).toHaveProperty(
       "value",
       "Keep this",
     );
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
     expect(
       screen
-        .getByRole("button", { name: /1 Yes/ })
+        .getByRole("button", { name: /^Yes$/ })
         .getAttribute("aria-pressed"),
     ).toBe("true");
+    // Keyboard focus alone keeps the preset selection; clicking "Other answer…" clears it immediately.
+    const otherInput = screen.getByLabelText("Custom answer 1");
+    fireEvent.focus(otherInput);
+    expect(
+      screen
+        .getByRole("button", { name: /^Yes$/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    fireEvent.pointerDown(otherInput);
+    expect(
+      screen
+        .getByRole("button", { name: /^Yes$/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(screen.getByRole("button", { name: "Next" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(screen.queryByRole("button", { name: "Queue answer" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Queue answer" }));
     });
@@ -627,7 +677,7 @@ describe("Recorded Codex questions", () => {
       };
       const open = () => renderPane([call, message, accepted], options);
       const view = open();
-      fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
       fireEvent.change(screen.getByLabelText("Custom answer 2"), {
         target: { value: "keep" },
       });
@@ -717,7 +767,7 @@ describe("Recorded Codex questions", () => {
         ),
     };
     const view = renderPane([call, message, accepted], opts);
-    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
     fireEvent.change(screen.getByLabelText("Custom answer 2"), {
       target: { value: "docs" },
     });
@@ -764,10 +814,16 @@ describe("Recorded Codex questions", () => {
       deliveryReady: true,
     };
     const { rerender } = renderPane([call, message, accepted], options);
+    expect(screen.getByText("Question 1 of 2")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Next" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
     const submit = screen.getByRole("button", { name: "Queue answer" });
     expect(submit).toHaveProperty("disabled", true);
-    fireEvent.click(screen.getByRole("button", { name: /1 Yes/ }));
-    expect(onSendMessage).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText("Custom answer 2"), {
       target: { value: "Sample <one>" },
     });
@@ -809,27 +865,1036 @@ describe("Recorded Codex questions", () => {
   });
 
   it.each(["discovered", "managed"] as const)(
-    "never revives an old question on an idle %s session",
-    (controlMode) => {
+    "keeps an idle %s session question read-only without a completed turn signal, and submits via start once the turn completes",
+    async (controlMode) => {
+      const onSendMessage = vi.fn().mockResolvedValue(undefined);
       const session = makeSession({
         controlMode,
         status: "idle",
-        externalReplyToken: "idle",
+        externalReplyToken: controlMode === "discovered" ? "idle" : undefined,
         capabilities: {
           ...makeSession().capabilities,
           replyToExternalSession: controlMode === "discovered",
         },
       });
-      renderPane([call, message], {
+      const { rerender } = renderPane([call, message], {
         session,
+        onSendMessage,
         ownerReady: true,
         deliveryReady: true,
       });
       expect(
-        screen.queryByRole("button", { name: /^(Send|Queue) answer$/ }),
+        screen.queryByRole("button", { name: /^(Submit|Queue answer|Next)$/ }),
       ).toBeNull();
+      expect(screen.queryByLabelText("Custom answer 1")).toBeNull();
+      // An aborted trailing turn must also remain read-only.
+      rerender(
+        pane(
+          [
+            call,
+            message,
+            accepted,
+            { type: "turn_status", status: "idle", aborted: true, seq: 4, ts },
+          ],
+          {
+            session,
+            onSendMessage,
+            ownerReady: true,
+            deliveryReady: true,
+          },
+        ),
+      );
+      expect(screen.queryByRole("button", { name: "Next" })).toBeNull();
+      expect(screen.queryByLabelText("Custom answer 1")).toBeNull();
+      // Once the turn finishes idle with no user reply, the card becomes interactive.
+      const completed: UnifiedEvent[] = [
+        call,
+        message,
+        accepted,
+        { type: "turn_status", status: "idle", seq: 4, ts },
+      ];
+      rerender(
+        pane(completed, {
+          session,
+          onSendMessage,
+          ownerReady: true,
+          deliveryReady: true,
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+      fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+        target: { value: "src" },
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: controlMode === "discovered" ? "Queue answer" : "Submit",
+          }),
+        );
+      });
+      expect(onSendMessage).toHaveBeenCalledWith(
+        expect.stringContaining("call_1"),
+        controlMode === "discovered" ? "externalReply" : "start",
+        ...(controlMode === "discovered" ? ["idle"] : []),
+      );
     },
   );
+
+  it("submits a single-question async Codex prompt immediately on option click", async () => {
+    const singleCall: UnifiedEvent = {
+      type: "tool_call",
+      callId: "call_single",
+      name: "request_user_input_async",
+      seq: 1,
+      ts,
+      status: "running",
+      kind: "other",
+      input: {
+        questions: [{ title: "Continue?", options: ["Yes", "No"] }],
+      },
+    };
+    const singleMessage: UnifiedEvent = {
+      type: "assistant_text",
+      id: "call_single",
+      phase: "final",
+      seq: 2,
+      ts,
+      text: "Continue?\n- Yes\n- No",
+    };
+    const singleAccepted: UnifiedEvent = {
+      type: "tool_result",
+      callId: "call_single",
+      seq: 3,
+      ts,
+      output: '{"accepted":true}',
+    };
+    const idle: UnifiedEvent = {
+      type: "turn_status",
+      status: "idle",
+      seq: 4,
+      ts,
+    };
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    renderPane([singleCall, singleMessage, singleAccepted, idle], {
+      session: makeSession({ controlMode: "discovered", status: "idle" }),
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    expect(screen.queryByText(/Question 1 of/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
+    });
+    expect(onSendMessage).toHaveBeenCalledOnce();
+    const [replyText, mode] = onSendMessage.mock.calls[0];
+    expect(mode).toBe("start");
+    expect(JSON.parse(replyText.split("\n")[1])).toEqual([
+      {
+        questionItemId: JSON.stringify([
+          "request_user_input_async",
+          "call_single",
+          0,
+        ]),
+        question: "Continue?",
+        answer: "Yes",
+      },
+    ]);
+  });
+
+  it("merges multiple request_user_input_async calls in one turn into a stepped prompt and serializes each callId", async () => {
+    const opener: UnifiedEvent = {
+      type: "user_message",
+      id: "u1",
+      seq: 1,
+      ts,
+      turnId: "t1",
+      text: "Prepare release",
+    };
+    const editCall: UnifiedEvent = {
+      type: "tool_call",
+      callId: "edit_1",
+      name: "apply_patch",
+      seq: 2,
+      ts,
+      turnId: "t1",
+      status: "running",
+      kind: "file_edit",
+      input: {
+        patch:
+          "*** Begin Patch\n*** Update File: src/app.ts\n@@\n-a\n+b\n*** End Patch",
+      },
+    };
+    const editResult: UnifiedEvent = {
+      type: "tool_result",
+      callId: "edit_1",
+      seq: 3,
+      ts,
+      turnId: "t1",
+      output: "Success. Updated the following files:\nM src/app.ts",
+    };
+    const call1: UnifiedEvent = {
+      type: "tool_call",
+      callId: "call_a",
+      name: "request_user_input_async",
+      seq: 4,
+      ts,
+      turnId: "t1",
+      status: "running",
+      kind: "other",
+      input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+    };
+    const msg1: UnifiedEvent = {
+      type: "assistant_text",
+      id: "call_a",
+      phase: "final",
+      seq: 5,
+      ts,
+      turnId: "t1",
+      text: "Target?\n- Local\n- CI",
+    };
+    const res1: UnifiedEvent = {
+      type: "tool_result",
+      callId: "call_a",
+      seq: 6,
+      ts,
+      turnId: "t1",
+      output: '{"accepted":true}',
+    };
+    const call2: UnifiedEvent = {
+      type: "tool_call",
+      callId: "call_b",
+      name: "request_user_input_async",
+      seq: 7,
+      ts,
+      turnId: "t1",
+      status: "running",
+      kind: "other",
+      input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+    };
+    const msg2: UnifiedEvent = {
+      type: "assistant_text",
+      id: "call_b",
+      phase: "final",
+      seq: 8,
+      ts,
+      turnId: "t1",
+      text: "Format?\n- JSON\n- Text",
+    };
+    const res2: UnifiedEvent = {
+      type: "tool_result",
+      callId: "call_b",
+      seq: 9,
+      ts,
+      turnId: "t1",
+      output: '{"accepted":true}',
+    };
+    const done: UnifiedEvent = {
+      type: "turn_status",
+      status: "idle",
+      seq: 10,
+      ts,
+      turnId: "t1",
+      completion: { outcome: "completed", durationMs: 2000 },
+    };
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    renderPane(
+      [
+        opener,
+        editCall,
+        editResult,
+        call1,
+        msg1,
+        res1,
+        call2,
+        msg2,
+        res2,
+        done,
+      ],
+      {
+        session: makeSession({ controlMode: "discovered", status: "idle" }),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      },
+    );
+    expect(screen.getByText(/Files changed · 1/)).toBeTruthy();
+    expect(
+      screen.getAllByRole("group", { name: "Codex questions" }),
+    ).toHaveLength(1);
+    const clipboard = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    const copyButtons = screen.getAllByRole("button", { name: "Copy message" });
+    await act(async () => {
+      fireEvent.click(copyButtons[copyButtons.length - 1]);
+    });
+    expect(clipboard).toHaveBeenCalledWith(`${msg1.text}\n\n${msg2.text}`);
+    clipboard.mockRestore();
+    expect(screen.getByText("Question 1 of 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(screen.getByText("Question 2 of 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    expect(onSendMessage).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    });
+    expect(onSendMessage).toHaveBeenCalledOnce();
+    const [replyText, mode] = onSendMessage.mock.calls[0];
+    expect(mode).toBe("start");
+    expect(JSON.parse(replyText.split("\n")[1])).toEqual([
+      {
+        questionItemId: JSON.stringify([
+          "request_user_input_async",
+          "call_a",
+          0,
+        ]),
+        question: "Target?",
+        answer: "CI",
+      },
+      {
+        questionItemId: JSON.stringify([
+          "request_user_input_async",
+          "call_b",
+          0,
+        ]),
+        question: "Format?",
+        answer: "JSON",
+      },
+    ]);
+  });
+
+  it("keeps idle Codex async questions read-only when completion outcome is failed or interrupted", () => {
+    const events: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_failed",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t_fail",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Deploy?", options: ["Yes", "No"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_failed",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t_fail",
+        text: "Deploy?\n- Yes\n- No",
+      },
+      {
+        type: "tool_result",
+        callId: "call_failed",
+        seq: 3,
+        ts,
+        turnId: "t_fail",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "turn_status",
+        status: "idle",
+        seq: 4,
+        ts,
+        turnId: "t_fail",
+        completion: { outcome: "failed" },
+      },
+    ];
+    renderPane(events, {
+      session: makeSession({ controlMode: "discovered", status: "idle" }),
+      onSendMessage: vi.fn(),
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    expect(screen.queryByRole("button", { name: /^Yes$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+  });
+
+  it("preserves an in-flight joined Codex draft when a session update announces the next call before its transcript arrives", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const events: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_a",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI",
+      },
+      {
+        type: "tool_result",
+        callId: "call_a",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "request_user_input_async",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_b",
+        phase: "final",
+        seq: 5,
+        ts,
+        turnId: "t1",
+        text: "Format?\n- JSON\n- Text",
+      },
+      {
+        type: "tool_result",
+        callId: "call_b",
+        seq: 6,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    let resolveSend!: () => void;
+    const onSendMessage = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const managedSession = (observedRequestId: string) =>
+      makeSession({
+        controlMode: "managed",
+        status: "waiting_question",
+        observedRequestId,
+        activeTurnId: "t1",
+        capabilities: {
+          ...makeSession().capabilities,
+          steerTurn: true,
+        },
+      });
+    const { rerender } = renderPane(events, {
+      replyDrafts,
+      session: managedSession("call_b"),
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(onSendMessage).toHaveBeenCalledOnce();
+    const joinedSignature = JSON.stringify([
+      {
+        title: "Target?",
+        options: ["Local", "CI"],
+      },
+      {
+        title: "Format?",
+        options: ["JSON", "Text"],
+      },
+    ]);
+    // Session update announces call_c before call_c's transcript block arrives.
+    rerender(
+      pane(events, {
+        replyDrafts,
+        session: managedSession("call_c"),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(
+      replyDrafts.readRequest("codex:s1", "call_a+call_b", joinedSignature)
+        ?.phase,
+    ).toBe("sending");
+    await act(async () => {
+      resolveSend();
+    });
+    expect(
+      replyDrafts.readRequest("codex:s1", "call_a+call_b", joinedSignature)
+        ?.phase,
+    ).toBe("sent");
+  });
+
+  it("keeps delivery-unconfirmed warning visible and blocks resubmission when call_c arrives after an uncertain call_a+call_b reply", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const eventsAB: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_a",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI",
+      },
+      {
+        type: "tool_result",
+        callId: "call_a",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "request_user_input_async",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_b",
+        phase: "final",
+        seq: 5,
+        ts,
+        turnId: "t1",
+        text: "Format?\n- JSON\n- Text",
+      },
+      {
+        type: "tool_result",
+        callId: "call_b",
+        seq: 6,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const eventsABC: UnifiedEvent[] = [
+      ...eventsAB,
+      {
+        type: "tool_call",
+        callId: "call_c",
+        name: "request_user_input_async",
+        seq: 7,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Color?", options: ["Blue", "Green"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_c",
+        phase: "final",
+        seq: 8,
+        ts,
+        turnId: "t1",
+        text: "Color?\n- Blue\n- Green",
+      },
+      {
+        type: "tool_result",
+        callId: "call_c",
+        seq: 9,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    let rejectSend!: (err: Error) => void;
+    const onSendMessage = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectSend = reject;
+        }),
+    );
+    const managedSession = (observedRequestId: string) =>
+      makeSession({
+        controlMode: "managed",
+        status: "waiting_question",
+        observedRequestId,
+        activeTurnId: "t1",
+        capabilities: {
+          ...makeSession().capabilities,
+          steerTurn: true,
+        },
+      });
+    const { rerender } = renderPane(eventsAB, {
+      replyDrafts,
+      session: managedSession("call_b"),
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(onSendMessage).toHaveBeenCalledOnce();
+
+    // call_c arrives while call_a+call_b is still in flight — form must show
+    // Sending answer… and must not render a fresh enabled form.
+    rerender(
+      pane(eventsABC, {
+        replyDrafts,
+        session: managedSession("call_c"),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(screen.getByText(/Sending answer/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+
+    // Submission fails with an uncertain transport error.
+    await act(async () => {
+      rejectSend(new TypeError("Failed to fetch"));
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Delivery unconfirmed",
+    );
+    // Walk through the merged 3-question form — Submit must stay disabled until
+    // the user explicitly clicks "Enable retry".
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Blue$/ }));
+    const submitBtn = screen.getByRole("button", {
+      name: "Submit",
+    }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    // Explicit review clears the overlap uncertainty and unlocks Submit.
+    fireEvent.click(screen.getByRole("button", { name: "Enable retry" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+
+  it("does not apply a settled sent receipt from call_a+call_b to newly arrived call_c", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const eventsAB: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_a",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI",
+      },
+      {
+        type: "tool_result",
+        callId: "call_a",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "request_user_input_async",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_b",
+        phase: "final",
+        seq: 5,
+        ts,
+        turnId: "t1",
+        text: "Format?\n- JSON\n- Text",
+      },
+      {
+        type: "tool_result",
+        callId: "call_b",
+        seq: 6,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const eventsABC: UnifiedEvent[] = [
+      ...eventsAB,
+      {
+        type: "tool_call",
+        callId: "call_c",
+        name: "request_user_input_async",
+        seq: 7,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Color?", options: ["Blue", "Green"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_c",
+        phase: "final",
+        seq: 8,
+        ts,
+        turnId: "t1",
+        text: "Color?\n- Blue\n- Green",
+      },
+      {
+        type: "tool_result",
+        callId: "call_c",
+        seq: 9,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const onSendMessage = vi.fn().mockResolvedValue(undefined);
+    const managedSession = (observedRequestId: string) =>
+      makeSession({
+        controlMode: "managed",
+        status: "waiting_question",
+        observedRequestId,
+        activeTurnId: "t1",
+        capabilities: {
+          ...makeSession().capabilities,
+          steerTurn: true,
+        },
+      });
+    const { rerender } = renderPane(eventsAB, {
+      replyDrafts,
+      session: managedSession("call_b"),
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^JSON$/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    });
+    expect(screen.getByText("Answer sent.")).toBeTruthy();
+
+    // call_c arrives before the user-message echo: the expanded card must stay
+    // interactive instead of inheriting call_a+call_b's settled "sent" receipt.
+    rerender(
+      pane(eventsABC, {
+        replyDrafts,
+        session: managedSession("call_c"),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(screen.queryByText("Answer sent.")).toBeNull();
+    expect(screen.getByRole("button", { name: /^Local$/ })).toBeTruthy();
+  });
+
+  it("migrates unsent prefix answers when another async call arrives mid-edit", () => {
+    const replyDrafts = new ReplyDrafts();
+    const eventsA: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_a",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: {
+          questions: [
+            { title: "Target?", options: ["Local", "CI"] },
+            { title: "Note?" },
+          ],
+        },
+      },
+      {
+        type: "assistant_text",
+        id: "call_a",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI\n\nNote?",
+      },
+      {
+        type: "tool_result",
+        callId: "call_a",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const eventsAB: UnifiedEvent[] = [
+      ...eventsA,
+      {
+        type: "tool_call",
+        callId: "call_b",
+        name: "request_user_input_async",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Format?", options: ["JSON", "Text"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_b",
+        phase: "final",
+        seq: 5,
+        ts,
+        turnId: "t1",
+        text: "Format?\n- JSON\n- Text",
+      },
+      {
+        type: "tool_result",
+        callId: "call_b",
+        seq: 6,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+    ];
+    const managedSession = (observedRequestId: string) =>
+      makeSession({
+        controlMode: "managed",
+        status: "waiting_question",
+        observedRequestId,
+        activeTurnId: "t1",
+        capabilities: {
+          ...makeSession().capabilities,
+          steerTurn: true,
+        },
+      });
+    const { rerender } = renderPane(eventsA, {
+      replyDrafts,
+      session: managedSession("call_a"),
+      onSendMessage: vi.fn().mockResolvedValue(undefined),
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    // Select Q1 ("CI") and type Q2 ("keep me") without submitting yet.
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    fireEvent.change(screen.getByLabelText("Custom answer 2"), {
+      target: { value: "keep me" },
+    });
+
+    // call_b arrives in the same turn; Q1 and Q2 answers must survive migration
+    // and the merged card should resume on the first unanswered question (Q3).
+    rerender(
+      pane(eventsAB, {
+        replyDrafts,
+        session: managedSession("call_b"),
+        onSendMessage: vi.fn().mockResolvedValue(undefined),
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(screen.getByText("Question 3 of 3")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+    expect(
+      (screen.getByLabelText("Custom answer 2") as HTMLInputElement).value,
+    ).toBe("keep me");
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+    expect(
+      screen.getByRole("button", { name: /^CI$/ }).getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
+  it("keeps delivery-unconfirmed warning visible when an idle async answer switches the session to running before settling", async () => {
+    const replyDrafts = new ReplyDrafts();
+    const events: UnifiedEvent[] = [
+      {
+        type: "tool_call",
+        callId: "call_idle",
+        name: "request_user_input_async",
+        seq: 1,
+        ts,
+        turnId: "t1",
+        status: "running",
+        kind: "other",
+        input: { questions: [{ title: "Target?", options: ["Local", "CI"] }] },
+      },
+      {
+        type: "assistant_text",
+        id: "call_idle",
+        phase: "final",
+        seq: 2,
+        ts,
+        turnId: "t1",
+        text: "Target?\n- Local\n- CI",
+      },
+      {
+        type: "tool_result",
+        callId: "call_idle",
+        seq: 3,
+        ts,
+        turnId: "t1",
+        output: '{"accepted":true}',
+      },
+      {
+        type: "turn_status",
+        seq: 4,
+        ts,
+        turnId: "t1",
+        status: "idle",
+      },
+    ];
+    let rejectSend!: (err: Error) => void;
+    const onSendMessage = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectSend = reject;
+        }),
+    );
+    const idleSession = makeSession({
+      controlMode: "managed",
+      status: "idle",
+      observedRequestId: undefined,
+      capabilities: {
+        ...makeSession().capabilities,
+        sendMessage: true,
+      },
+    });
+    const { rerender } = renderPane(events, {
+      replyDrafts,
+      session: idleSession,
+      onSendMessage,
+      ownerReady: true,
+      deliveryReady: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^CI$/ }));
+    expect(onSendMessage).toHaveBeenCalledOnce();
+
+    // Session transitions to running before HTTP response or user_message echo arrives.
+    rerender(
+      pane(events, {
+        replyDrafts,
+        session: makeSession({
+          controlMode: "managed",
+          status: "running",
+          observedRequestId: undefined,
+          activeTurnId: "t2",
+          capabilities: {
+            ...makeSession().capabilities,
+            sendMessage: true,
+          },
+        }),
+        onSendMessage,
+        ownerReady: true,
+        deliveryReady: true,
+      }),
+    );
+    expect(screen.getByText(/Sending answer/i)).toBeTruthy();
+
+    await act(async () => {
+      rejectSend(new TypeError("Failed to fetch"));
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Delivery unconfirmed",
+    );
+  });
+
+  it("renders recorded blocking Codex request_user_input prompts and answers", () => {
+    const blockingCall: UnifiedEvent = {
+      seq: 2,
+      ts,
+      type: "tool_call",
+      callId: "blocking_1",
+      name: "request_user_input",
+      kind: "other",
+      status: "running",
+      input: {
+        questions: [
+          {
+            id: "env",
+            header: "Env",
+            question: "Which env?",
+            options: [
+              { label: "Staging", description: "Pre-prod" },
+              { label: "Prod", description: "Live" },
+            ],
+          },
+          {
+            id: "mode",
+            header: "Mode",
+            question: "Dry run?",
+            options: [{ label: "Yes" }, { label: "No" }],
+          },
+        ],
+      },
+    };
+    const blockingResult: UnifiedEvent = {
+      seq: 3,
+      ts,
+      type: "tool_result",
+      callId: "blocking_1",
+      output: JSON.stringify({
+        answers: {
+          env: { answers: ["Staging"] },
+          mode: { answers: ["Yes"] },
+        },
+      }),
+    };
+    const { container } = renderPane(
+      [
+        { seq: 1, type: "user_message", ts, id: "u1", text: "Deploy" },
+        blockingCall,
+        blockingResult,
+        { seq: 4, type: "turn_status", status: "idle", ts },
+      ],
+      { session: makeSession() },
+    );
+    const card = screen.getByRole("group", { name: "Codex questions" });
+    expect(card.textContent).toContain("Which env?");
+    expect(card.textContent).toContain("Pre-prod");
+    expect(card.textContent).toContain("Dry run?");
+    expect(
+      Array.from(container.querySelectorAll("dl dd"), (el) => el.textContent),
+    ).toEqual(["Staging", "Yes"]);
+    expect(screen.queryByText(/Worked/)).toBeNull();
+  });
 
   it("requires the verified current turn and a completed replay to steer an answer", async () => {
     const session = makeSession({
@@ -850,7 +1915,9 @@ describe("Recorded Codex questions", () => {
       [call, { ...message, turnId: "old" }],
       opts,
     );
-    const action = () => screen.queryByRole("button", { name: "Send answer" });
+    const action = () => screen.queryByRole("button", { name: "Submit" });
+    const interactive = () => screen.queryByLabelText("Custom answer 1");
+    expect(interactive()).toBeNull();
     expect(action()).toBeNull();
     const events = [call, { ...message, turnId: "new" }];
     rerender(
@@ -859,13 +1926,14 @@ describe("Recorded Codex questions", () => {
         session: { ...session, observedRequestId: "newer" },
       }),
     );
-    expect(action()).toBeNull();
+    expect(interactive()).toBeNull();
     rerender(pane(events, { ...opts, replayComplete: false }));
-    expect(action()).toBeNull();
+    expect(interactive()).toBeNull();
     rerender(pane(events, { ...opts, ownerReady: false }));
-    expect(action()).toBeNull();
+    expect(interactive()).toBeNull();
     rerender(pane(events, opts));
-    fireEvent.click(screen.getByRole("button", { name: /2 No/ }));
+    expect(interactive()).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^No$/ }));
     fireEvent.change(screen.getByLabelText("Custom answer 2"), {
       target: { value: "demo" },
     });
@@ -1665,11 +2733,13 @@ it("keeps mobile approval details in the conversation, and actions and stop in t
       },
     ],
   });
-  const { container, rerender } = render(pane([]));
+  const { container, rerender } = render(
+    pane([], { onRenameSession: vi.fn() }),
+  );
   fireEvent.change(screen.getByLabelText("Message input"), {
     target: { value: "keep this" },
   });
-  rerender(pane([], { session }));
+  rerender(pane([], { session, onRenameSession: vi.fn() }));
   const transcript = container.querySelector(".podium-transcript")!;
   expect(transcript.contains(screen.getByText("pnpm lint"))).toBe(true);
   const allow = screen.getByRole("button", { name: "Allow once" });
@@ -1769,7 +2839,7 @@ it("keeps the answer in place when a phone user expands session actions", () => 
       },
     ],
   });
-  renderPane([], { session });
+  renderPane([], { session, onRenameSession: vi.fn() });
   const actions = screen.getByRole("button", { name: "Session actions" });
   expect(actions.getAttribute("aria-expanded")).toBe("false");
   fireEvent.change(screen.getByLabelText("Which view?"), {
@@ -1819,10 +2889,11 @@ it("removes resolved requests without disturbing a draft or a later request", ()
   expect(screen.getByDisplayValue("unfinished")).toBeTruthy();
 });
 
-it("shows progress beside the step count and reserves title badges for requests", () => {
+it("shows progress in the conversation and reserves title badges for requests", () => {
   const events: UnifiedEvent[] = [
     {
-      type: "assistant_thinking",
+      type: "assistant_text",
+      phase: "commentary",
       seq: 1,
       ts: "2026-12-15T16:30:00Z",
       id: "t1",
@@ -1835,23 +2906,20 @@ it("shows progress beside the step count and reserves title badges for requests"
   const header = container.querySelector("header")!;
   expect(header.textContent).not.toContain("Running");
   expect(header.querySelector(".animate-spin")).toBeNull();
-  const summary = screen.getByRole("button", { name: /Working.*1 step/ });
-  expect(summary.textContent).toMatch(/^1 step · 1 thought/);
-  fireEvent.click(summary);
-  expect(summary.getAttribute("aria-expanded")).toBe("false");
-  expect(
-    screen
-      .getByRole("img", { name: "Working" })
-      .classList.contains("motion-safe:animate-podium-breathe"),
-  ).toBe(true);
+  const activity = screen.getByText("Working…");
+  expect(activity.closest('[role="status"]')).toBeTruthy();
+  expect(activity.classList.contains("podium-sweep")).toBe(true);
+  expect(activity.closest("button")).toBeNull();
+  expect(screen.getByText("Checking the changes")).toBeTruthy();
+  expect(container.querySelector("[data-work-steps]")).toBeNull();
   rerender(show("waiting_approval"));
   expect(header.textContent).toContain("Approval needed");
-  expect(screen.queryByRole("img", { name: "Working" })).toBeNull();
+  expect(screen.queryByText("Working…")).toBeNull();
   rerender(show("waiting_question"));
   expect(header.textContent).toContain("Input needed");
   rerender(show("idle"));
-  expect(screen.getByRole("button", { name: /Worked · 1 step/ })).toBeTruthy();
-  expect(screen.queryByRole("img", { name: "Working" })).toBeNull();
+  expect(screen.getByText("Checking the changes")).toBeTruthy();
+  expect(screen.queryByText("Working…")).toBeNull();
 });
 
 describe("Transcript reading position", () => {
@@ -1907,7 +2975,8 @@ describe("Transcript reading position", () => {
       )!;
       const rows = view.lastElementChild!.children;
       let top = 0,
-        extra = 0;
+        extra = 0,
+        growingRow = 0;
       Object.defineProperties(view, {
         clientHeight: { value: 200 },
         scrollHeight: { get: () => rows.length * 100 + extra },
@@ -1926,6 +2995,7 @@ describe("Transcript reading position", () => {
         HTMLElement.prototype,
         "getBoundingClientRect",
       ).mockImplementation(function (this: HTMLElement) {
+        if (this === view) return new DOMRect(0, 0, 300, view.clientHeight);
         if (this.hasAttribute("data-reading-step")) {
           const parent = this.closest("[data-reading-key]")!;
           return new DOMRect(
@@ -1940,9 +3010,9 @@ describe("Transcript reading position", () => {
           ? new DOMRect()
           : new DOMRect(
               0,
-              index * 100 + (index > 0 ? extra : 0) - view.scrollTop,
+              index * 100 + (index > growingRow ? extra : 0) - view.scrollTop,
               300,
-              index === 0 ? 100 + extra : 100,
+              index === growingRow ? 100 + extra : 100,
             );
       });
       return {
@@ -1959,8 +3029,9 @@ describe("Transcript reading position", () => {
           view.scrollTop = y;
           fireEvent.scroll(view);
         },
-        grow: (px: number) => {
+        grow: (px: number, row = 0) => {
           extra = px;
+          growingRow = row;
           // Deliver the preceding scroll after layout changed, before the resize callback.
           fireEvent.scroll(view);
           act(() => resize());
@@ -2047,6 +3118,7 @@ describe("Transcript reading position", () => {
     vi.useFakeTimers();
     const page = fixture().open();
     page.load(10, true);
+    expect(page.view.classList.contains("scrollbar-auto-hide")).toBe(true);
     fireEvent.scroll(page.view);
     expect(page.view.hasAttribute("data-scrolling")).toBe(false);
 
@@ -2158,11 +3230,12 @@ describe("Transcript reading position", () => {
     ];
     const rest = [prompt(5), prompt(6), prompt(7), prompt(8)];
     a.show([...start, ...rest]);
-    a.scroll(222);
+    // A manual disclosure precedes the work for the bounded first request.
+    a.scroll(322);
     expect(positions.get("codex:s1")?.key).toBe("assistant:intro");
     a.show([...start, tool(4), ...rest]);
     expect(positions.get("codex:s1")?.key).toBe("assistant:intro");
-    expect(a.view.scrollTop).toBe(100);
+    expect(a.view.scrollTop).toBe(192);
     a.show([
       prompt(1),
       { ...tool(2), seq: 7 },
@@ -2203,12 +3276,15 @@ describe("Transcript reading position", () => {
       ts,
     }));
     a.show([...start, ...rest]);
-    fireEvent.click(screen.getByRole("button", { name: /Worked/ }));
+    expect(screen.queryByRole("button", { name: /Worked/ })).toBeNull();
     a.scroll(123);
     a.show([...start, tool(3), ...rest]);
-    expect(screen.getByText("partial reply").getBoundingClientRect().top).toBe(
-      -23,
-    );
+    expect(
+      screen
+        .getByText("partial reply")
+        .closest("[data-reading-step]")!
+        .getBoundingClientRect().top,
+    ).toBe(-23);
     expect(positions.get("codex:s1")?.key).toBe("assistant:fragment");
     // The first tool still occupies the same row after a rewrite removes the trailing tool.
     a.show([...start, ...rest]);
@@ -2219,7 +3295,7 @@ describe("Transcript reading position", () => {
     expect(a.view.scrollTop).toBe(23);
   });
 
-  it("distinguishes a work log from its first step even when they share a key", () => {
+  it("keeps leading activity without a loaded opener visible and anchored", () => {
     const { open, positions } = fixture();
     const a = open();
     const ts = new Date().toISOString();
@@ -2250,16 +3326,11 @@ describe("Transcript reading position", () => {
       })),
     ];
     a.show(events);
-    const toggle = screen.getByRole("button", { name: /Worked/ });
-    fireEvent.click(toggle);
+    expect(screen.queryByRole("button", { name: /Worked/ })).toBeNull();
     a.grow(400);
     a.scroll(90);
     expect(positions.get("codex:s1")?.key).toBe("assistant:short");
-    fireEvent.click(toggle);
-    a.grow(0);
-    expect(a.view.scrollTop).toBe(0);
-    fireEvent.click(toggle);
-    a.grow(400);
+    a.grow(520);
     expect(a.view.scrollTop).toBe(90);
 
     // Outside the short comment, the offset belongs to the whole group.
@@ -2272,7 +3343,78 @@ describe("Transcript reading position", () => {
     expect(a.view.scrollTop).toBe(280);
   });
 
-  it("anchors the transcript to the card when its steps scroll independently", () => {
+  it("pins a single tool when opening long details while following the end", () => {
+    const { open, positions } = fixture();
+    const session = makeSession({ status: "running" });
+    const page = open(session);
+    const ts = session.createdAt;
+    page.show([
+      { type: "user_message", id: "prompt", seq: 1, ts, text: "Check" },
+      {
+        type: "tool_call",
+        name: "shell",
+        kind: "command",
+        seq: 2,
+        ts,
+        callId: "a",
+        input: { command: "pnpm test" },
+        status: "done",
+      },
+      {
+        type: "tool_result",
+        seq: 3,
+        ts,
+        callId: "a",
+        output: "long output".repeat(500),
+      },
+    ]);
+    const button = screen.getByRole("button", { name: "Working… 1 command" });
+    fireEvent.click(screen.getByText("Working…"));
+    expect(positions.get(session.id)?.key).toBe("tool:a");
+    const row = button.closest("[data-reading-step]")!;
+    const top = row.getBoundingClientRect().top;
+    page.grow(500, 1);
+    expect(row.getBoundingClientRect().top).toBe(top);
+    const pinned = positions.get(session.id);
+    fireEvent.click(screen.getByText("long output".repeat(500)));
+    expect(positions.get(session.id)).toBe(pinned);
+  });
+
+  it("keeps a tool summary anchored across a history prepend", () => {
+    const { open, positions } = fixture();
+    const t = makeSession({ status: "running" });
+    const page = open(t);
+    const ts = t.createdAt;
+    const events: UnifiedEvent[] = [
+      { type: "user_message", ts, id: "u", seq: 1, text: "check" },
+      ...["a", "b"].map((callId, i): UnifiedEvent => ({
+        type: "tool_call",
+        kind: "command",
+        name: "shell",
+        seq: i + 2,
+        callId,
+        status: "done",
+        ts,
+        input: callId,
+      })),
+    ];
+    page.show(events);
+    page.grow(600);
+    const group = page.view.querySelector<HTMLElement>(
+      '[data-reading-step="tools:a"]',
+    )!;
+    fireEvent.click(group);
+    expect(positions.get(t.id)?.key).toBe("tools:a");
+    const y = group.getBoundingClientRect().top;
+    page.show([
+      { type: "user_message", ts, id: "older", seq: 0, text: "older" },
+      ...events,
+    ]);
+    expect(group.getBoundingClientRect().top).toBe(y);
+    expect(positions.get(t.id)?.key).toBe("tools:a");
+  });
+
+  it("anchors a long inline range in the transcript", () => {
     const { open, positions } = fixture();
     const page = open();
     const steps = Array.from({ length: 12 }, (_, seq): UnifiedEvent => ({
@@ -2285,19 +3427,14 @@ describe("Transcript reading position", () => {
       status: "running",
     }));
     page.show(steps);
-    const list = screen.getByRole("region", { name: "Work steps" });
-    Object.defineProperties(list, {
-      clientHeight: { value: 180 },
-      scrollHeight: { value: 540 },
-    });
+    expect(page.view.querySelectorAll("[data-reading-step]")).toHaveLength(12);
+    expect(page.view.querySelector("[data-work-steps]")).toBeNull();
     page.grow(400);
     page.scroll(85);
-    expect(positions.get("codex:s1")?.groupHeader).toBe(true);
-    list.scrollTop = 150;
-    fireEvent.scroll(list);
+    expect(positions.get("codex:s1")?.key).toBe("tool:read0");
+
     page.show([...steps]);
     expect(page.view.scrollTop).toBe(85);
-    expect(list.scrollTop).toBe(150);
   });
 
   it("anchors a later tool when output grows above it in the same log", () => {
@@ -2717,32 +3854,31 @@ describe("TranscriptPane", () => {
     expect(onRestore).toHaveBeenCalledTimes(1);
   });
 
-  it("renders header Fork button when capabilities.forkSession is true, shows Antigravity forkedFrom empty banner, and displays inline error on rejection", async () => {
-    const onFork = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("Workspace not trusted"))
-      .mockResolvedValueOnce(undefined);
+  it("exposes Fork inside the header Session actions menu when capabilities.forkSession is true, shows Antigravity forkedFrom empty banner, and displays controlled fallback forkError", () => {
+    const onFork = vi.fn();
+    const onDismissForkError = vi.fn();
+    const forkSession = makeSession({
+      id: "antigravity:fork-1",
+      agentId: "antigravity",
+      nativeId: "fork-1",
+      forkedFrom: "antigravity:src-1",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: true,
+        renameSession: false,
+        configureSession: true,
+        createSession: true,
+      },
+    });
 
     const { rerender } = render(
       <TranscriptPane
-        session={makeSession({
-          id: "antigravity:fork-1",
-          agentId: "antigravity",
-          nativeId: "fork-1",
-          forkedFrom: "antigravity:src-1",
-          capabilities: {
-            discoverSessions: true,
-            liveTail: true,
-            sendMessage: true,
-            steerTurn: false,
-            approveInteraction: true,
-            interruptTurn: true,
-            forkSession: true,
-            renameSession: false,
-            configureSession: true,
-            createSession: true,
-          },
-        })}
+        session={forkSession}
         events={[]}
         pendingInteractions={[]}
         loading={false}
@@ -2751,6 +3887,8 @@ describe("TranscriptPane", () => {
         podiumSettings={null}
         onBackMobile={vi.fn()}
         onForkSession={onFork}
+        forkError={{ message: "Workspace not trusted" }}
+        onDismissForkError={onDismissForkError}
         onRefreshSession={vi.fn()}
         onSendMessage={vi.fn()}
         onInterruptTurn={vi.fn()}
@@ -2760,27 +3898,27 @@ describe("TranscriptPane", () => {
       />,
     );
 
-    const forkBtn = screen.getByTestId("fork-session-button");
-    expect(forkBtn).toBeTruthy();
-    expect(forkBtn.getAttribute("aria-label")).toBe("Fork session");
-    // Button must NOT sit inside a `hidden sm:flex` container (must stay visible on mobile).
-    expect(forkBtn.closest(".hidden")).toBeNull();
+    // Fork is no longer a standalone header button; it lives inside Session actions.
+    expect(screen.queryByTestId("fork-session-button")).toBeNull();
+    const actionsBtn = screen.getByTestId("session-actions-button");
+    expect(actionsBtn.closest(".hidden")).toBeNull();
 
     // Pre-first-turn forked empty state banner
     expect(screen.getByTestId("forked-empty-banner").textContent).toContain(
       "prior context is preserved in memory",
     );
 
-    // Clicking Fork when rejected displays inline error banner
-    fireEvent.click(forkBtn);
-    await waitFor(() => {
-      expect(screen.getByTestId("fork-error-banner").textContent).toContain(
-        "Workspace not trusted",
-      );
-    });
-    expect(onFork).toHaveBeenCalledWith("antigravity:fork-1");
+    // Fallback fork error banner renders when supplied by App.
+    expect(screen.getByTestId("fork-error-banner").textContent).toContain(
+      "Workspace not trusted",
+    );
 
-    // Disabled when capabilities.forkSession is false
+    // Opening Session actions menu exposes Fork and invokes onForkSession(session).
+    fireEvent.click(actionsBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
+    expect(onFork).toHaveBeenCalledWith(forkSession);
+
+    // Hidden when no menu actions remain (capabilities.forkSession is false, no rename/pin/delete).
     rerender(
       <TranscriptPane
         session={makeSession({
@@ -2813,48 +3951,42 @@ describe("TranscriptPane", () => {
         onOpenRemoteApprovalModal={vi.fn()}
       />,
     );
-    expect(screen.queryByTestId("fork-session-button")).toBeNull();
+    expect(screen.queryByTestId("session-actions-button")).toBeNull();
   });
 
-  it("scopes Fork errors to the active session epoch and offers Open fork action when ApiError carries a sessionId", async () => {
-    let rejectPending!: (err: unknown) => void;
-    const onFork = vi.fn(
-      () =>
-        new Promise<void>((_res, rej) => {
-          rejectPending = rej;
-        }),
-    );
+  it("renders Open fork action when forkError carries an uncertain sessionId", () => {
     const onSelect = vi.fn();
-
-    const makeForkable = (id: string) =>
-      makeSession({
-        id,
-        nativeId: id,
-        capabilities: {
-          discoverSessions: true,
-          liveTail: true,
-          sendMessage: true,
-          steerTurn: false,
-          approveInteraction: true,
-          interruptTurn: true,
-          forkSession: true,
-          renameSession: false,
-          configureSession: true,
-          createSession: true,
-        },
-      });
-
-    const { rerender } = render(
+    render(
       <TranscriptPane
-        session={makeForkable("codex:sess-A")}
+        session={makeSession({
+          id: "codex:sess-B",
+          nativeId: "sess-B",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: false,
+            configureSession: true,
+            createSession: true,
+          },
+        })}
         events={[]}
         pendingInteractions={[]}
         loading={false}
         connectionState="connected"
         globalConnectionState="connected"
         podiumSettings={null}
+        forkError={{
+          message: "Fork did not settle cleanly",
+          sessionId: "codex:child-99",
+        }}
+        onDismissForkError={vi.fn()}
         onBackMobile={vi.fn()}
-        onForkSession={onFork}
+        onForkSession={vi.fn()}
         onSelectSession={onSelect}
         onRefreshSession={vi.fn()}
         onSendMessage={vi.fn()}
@@ -2865,51 +3997,11 @@ describe("TranscriptPane", () => {
       />,
     );
 
-    // Click Fork on session A, then switch to session B before rejection arrives.
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-    rerender(
-      <TranscriptPane
-        session={makeForkable("codex:sess-B")}
-        events={[]}
-        pendingInteractions={[]}
-        loading={false}
-        connectionState="connected"
-        globalConnectionState="connected"
-        podiumSettings={null}
-        onBackMobile={vi.fn()}
-        onForkSession={onFork}
-        onSelectSession={onSelect}
-        onRefreshSession={vi.fn()}
-        onSendMessage={vi.fn()}
-        onInterruptTurn={vi.fn()}
-        onRespondInteraction={vi.fn()}
-        onToggleAwayMode={vi.fn()}
-        onOpenRemoteApprovalModal={vi.fn()}
-      />,
-    );
-
-    rejectPending(new Error("Stale error from session A"));
-    await Promise.resolve();
-    expect(screen.queryByTestId("fork-error-banner")).toBeNull();
-
-    // Now fail on session B with ApiError carrying an uncertain child sessionId.
-    onFork.mockRejectedValueOnce(
-      new ApiError(
-        503,
-        "Fork did not settle cleanly",
-        "runtime_unavailable",
-        "codex:child-99",
-      ),
-    );
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("open-uncertain-fork-button")).toBeTruthy();
-    });
     fireEvent.click(screen.getByTestId("open-uncertain-fork-button"));
     expect(onSelect).toHaveBeenCalledWith("codex:child-99");
   });
 
-  it("disables Fork triggers globally via forkDisabled without showing a spinner on an unrelated session", () => {
+  it("disables Fork inside Session actions via forkDisabled without showing a busy header button", () => {
     render(
       <TranscriptPane
         session={makeSession({
@@ -2947,15 +4039,18 @@ describe("TranscriptPane", () => {
       />,
     );
 
+    fireEvent.click(screen.getByTestId("session-actions-button"));
     expect(
-      (screen.getByTestId("fork-session-button") as HTMLButtonElement).disabled,
-    ).toBe(true);
+      screen
+        .getByRole("menuitem", { name: /Fork/ })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
     expect(screen.queryByTestId("busy-fork-button")).toBeNull();
   });
 
-  it("retains the latest edit when copying an unsent draft to a fork", async () => {
+  it("retains the latest edit when copying an unsent draft to a fork", () => {
     const replyDrafts = new ReplyDrafts();
-    const onFork1 = vi.fn().mockResolvedValue(undefined);
+    const onFork1 = vi.fn();
     const makeForkable = (id: string) =>
       makeSession({
         id,
@@ -2974,6 +4069,8 @@ describe("TranscriptPane", () => {
         },
       });
 
+    const s1 = makeForkable("codex:s1");
+    const s2 = makeForkable("codex:s2");
     const baseProps = {
       events: [],
       pendingInteractions: [],
@@ -2992,30 +4089,23 @@ describe("TranscriptPane", () => {
       onOpenRemoteApprovalModal: vi.fn(),
     };
 
-    const { rerender } = render(
-      <TranscriptPane {...baseProps} session={makeForkable("codex:s1")} />,
-    );
+    const { rerender } = render(<TranscriptPane {...baseProps} session={s1} />);
 
     const textarea1 = screen.getByLabelText(
       "Message input",
     ) as HTMLTextAreaElement;
     fireEvent.change(textarea1, { target: { value: "Initial draft" } });
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-    await waitFor(() => {
-      expect(onFork1).toHaveBeenCalledWith("codex:s1");
-    });
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
+    expect(onFork1).toHaveBeenCalledWith(s1);
     // The fork receives the most recent unsent text at completion.
     fireEvent.change(textarea1, {
       target: { value: "Initial draft + in-flight edit" },
     });
     replyDrafts.copy("codex:s1", "codex:s2");
-    const onFork2 = vi.fn().mockResolvedValue(undefined);
+    const onFork2 = vi.fn();
     rerender(
-      <TranscriptPane
-        {...baseProps}
-        session={makeForkable("codex:s2")}
-        onForkSession={onFork2}
-      />,
+      <TranscriptPane {...baseProps} session={s2} onForkSession={onFork2} />,
     );
 
     const textarea2 = screen.getByLabelText(
@@ -3023,13 +4113,623 @@ describe("TranscriptPane", () => {
     ) as HTMLTextAreaElement;
     expect(textarea2.value).toBe("Initial draft + in-flight edit");
 
-    fireEvent.click(screen.getByTestId("fork-session-button"));
-    await waitFor(() => {
-      expect(onFork2).toHaveBeenCalledWith("codex:s2");
-      expect(replyDrafts.read("codex:s1").text).toEqual(
-        "Initial draft + in-flight edit",
-      );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
+    expect(onFork2).toHaveBeenCalledWith(s2);
+    expect(replyDrafts.read("codex:s1").text).toEqual(
+      "Initial draft + in-flight edit",
+    );
+  });
+
+  it("enforces three-state Delete precedence and launches TurnNavigator from compact mobile sheet", () => {
+    // 1. deleteSession: undefined -> omitted from menu.
+    const onDelete = vi.fn();
+    const { rerender } = render(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: false,
+            deleteSession: undefined,
+            configureSession: true,
+            createSession: true,
+          },
+        })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onForkSession={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    expect(screen.queryByRole("menuitem", { name: /Delete/ })).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 1b. Clicking Pin in the popover restores focus to the trigger button.
+    const onTogglePinReady = vi.fn();
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: false,
+            renameSession: false,
+            deleteSession: false,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: "node-1",
+          ownerName: "Local",
+          ready: true,
+          primaryReady: true,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onTogglePin={onTogglePinReady}
+        canPin
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    const triggerBtn = screen.getByTestId("session-actions-button");
+    fireEvent.click(triggerBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Pin$/ }));
+    expect(onTogglePinReady).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(triggerBtn);
+
+    // 2. deleteSession: false + attached + running -> attached reason wins over running.
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          controlMode: "attached",
+          status: "running",
+          lockReason: "Open in another Codex terminal",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: false,
+            steerTurn: false,
+            approveInteraction: false,
+            interruptTurn: false,
+            forkSession: false,
+            renameSession: false,
+            deleteSession: false,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const busyDelete = screen.getByRole("menuitem", {
+      name: /Delete/,
+    }) as HTMLButtonElement;
+    expect(busyDelete.getAttribute("aria-disabled")).toBe("true");
+    expect(busyDelete.textContent).toContain("Open in another Codex terminal");
+    fireEvent.click(busyDelete);
+    expect(onDelete).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3. Host offline -> single unified status strip, all session actions disabled without repeated subtext.
+    const onRenameOffline = vi.fn();
+    const onTogglePinOffline = vi.fn();
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: true,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: undefined,
+          ownerName: "Local",
+          ready: false,
+          primaryReady: false,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="offline"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={onRenameOffline}
+        onTogglePin={onTogglePinOffline}
+        canPin
+        onForkSession={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    // Title-click rename is disabled while host is offline.
+    expect(screen.queryByRole("button", { name: /Rename session/ })).toBeNull();
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const offlineStrip = screen.getByTestId("session-actions-host-status");
+    expect(offlineStrip.textContent).toContain("Host offline");
+    for (const pattern of [/^Rename$/, /^Pin$/, /^Fork$/, /^Delete$/]) {
+      const item = screen.getByRole("menuitem", { name: pattern });
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+      expect(item.textContent).not.toContain("Host offline");
+    }
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Rename$/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Pin$/ }));
+    expect(onRenameOffline).not.toHaveBeenCalled();
+    expect(onTogglePinOffline).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3b. Reconnecting -> single "Reconnecting…" strip, no duplicate per-row subtext.
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: true,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: undefined,
+          ownerName: "Local",
+          ready: false,
+          primaryReady: false,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="reconnecting"
+        globalConnectionState="reconnecting"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={onRenameOffline}
+        onTogglePin={onTogglePinOffline}
+        canPin
+        onForkSession={vi.fn()}
+        forkDisabled
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const reconnectingStrip = screen.getByTestId("session-actions-host-status");
+    expect(reconnectingStrip.textContent).toContain("Reconnecting…");
+    expect(
+      screen.getByRole("menuitem", { name: /^Fork$/ }).textContent,
+    ).not.toContain("Reconnecting…");
+    expect(
+      screen.getByRole("menuitem", { name: /^Delete$/ }).textContent,
+    ).not.toContain("Reconnecting…");
+    // Keyboard arrow navigation still traverses aria-disabled items.
+    const menuEl = screen.getByRole("menu", { name: "Session actions" });
+    expect(document.activeElement).toBe(
+      screen.getByRole("menuitem", { name: /^Rename$/ }),
+    );
+    fireEvent.keyDown(menuEl, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(
+      screen.getByRole("menuitem", { name: /^Pin$/ }),
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3c. Remote machine offline -> single strip names the remote machine, all actions disabled.
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          id: "ep:peer1:codex:s1",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: true,
+            renameSession: true,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "peer1",
+          isRemote: true,
+          ownerNodeId: "node-peer-1",
+          ownerName: "Mac Studio",
+          ready: false,
+          primaryReady: true,
+          peerStatus: "unreachable",
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={onRenameOffline}
+        onTogglePin={onTogglePinOffline}
+        canPin={false}
+        onForkSession={vi.fn()}
+        forkDisabled
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    expect(
+      screen.getByTestId("session-actions-host-status").textContent,
+    ).toContain("Mac Studio offline");
+    expect(
+      screen
+        .getByRole("menuitem", { name: /^Delete$/ })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
+    expect(
+      screen
+        .getByRole("menuitem", { name: /^Fork$/ })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
+    expect(
+      screen
+        .getByRole("menuitem", { name: /^Pin$/ })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 3d. Connected while primary identity verification is still pending -> "Checking connection…".
+    rerender(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: false,
+            renameSession: false,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: "node-1",
+          ownerName: "Local",
+          ready: false,
+          primaryReady: false,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    expect(
+      screen.getByTestId("session-actions-host-status").textContent,
+    ).toContain("Checking connection…");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 4. Compact mobile sheet exposes Turns above the divider and opens TurnNavigator.
+    const media = window.matchMedia("(width < 64rem)");
+    vi.spyOn(media, "matches", "get").mockReturnValue(true);
+    vi.spyOn(window, "matchMedia").mockReturnValue(media);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
     });
+    const pendingSession = makeSession({
+      status: "waiting_approval",
+      pendingInteractions: [
+        {
+          requestId: "req-1",
+          sessionId: "codex:s1",
+          ts: "2026-12-15T12:00:00Z",
+          kind: "command_approval",
+          title: "Run tests",
+          actions: ["accept", "decline"],
+        },
+      ],
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: false,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+        renameSession: false,
+        deleteSession: false,
+        configureSession: false,
+        createSession: false,
+      },
+    });
+    cleanup();
+    render(
+      <TranscriptPane
+        session={pendingSession}
+        events={[
+          {
+            seq: 1,
+            ts: "2026-12-15T12:00:00Z",
+            id: "u1",
+            type: "user_message",
+            text: "First prompt",
+          },
+        ]}
+        pendingInteractions={pendingSession.pendingInteractions!}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onDeleteSession={onDelete}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const sheetDialog = screen.getByRole("dialog", { name: "Session actions" });
+    expect(sheetDialog.textContent).toContain(pendingSession.title);
+    const turnsBtn = screen.getByRole("button", { name: "Turns" });
+    fireEvent.click(turnsBtn);
+    expect(
+      screen.getByRole("dialog", { name: "Turn navigation" }),
+    ).toBeTruthy();
+
+    // 5. Coarse-pointer / narrow header disables direct title-tap rename (menu Rename remains available).
+    cleanup();
+    render(
+      <TranscriptPane
+        session={makeSession({
+          title: "Touch Session",
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: false,
+            renameSession: true,
+            deleteSession: false,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: "node-1",
+          ownerName: "Local",
+          ready: true,
+          primaryReady: true,
+          hasApiKey: true,
+        }}
+        events={[]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onRenameSession={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Rename session/ })).toBeNull();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Touch Session" }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByTestId("session-actions-button"));
+    const renameBtn = screen.getByRole("button", { name: "Rename" });
+    expect(renameBtn).toBeTruthy();
+
+    // Choosing Rename from the menu on a narrow/coarse header and cancelling
+    // must restore focus to the overflow actions trigger instead of document.body.
+    fireEvent.click(renameBtn);
+    const renameInput = screen.getByLabelText("Session title");
+    expect(document.activeElement).toBe(renameInput);
+    fireEvent.keyDown(renameInput, { key: "Escape" });
+    expect(document.activeElement).toBe(
+      screen.getByTestId("session-actions-button"),
+    );
+  });
+
+  it("uses compact spacing for right-side header actions and inline rename controls", () => {
+    const { container } = render(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: false,
+            renameSession: true,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: "node-1",
+          ownerName: "Local",
+          ready: true,
+          primaryReady: true,
+          hasApiKey: true,
+        }}
+        events={[
+          {
+            seq: 1,
+            ts: "2026-12-10T23:55:00.000Z",
+            type: "user_message",
+            id: "u1",
+            text: "Hello",
+          },
+        ]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onNextPending={vi.fn()}
+        onRenameSession={vi.fn()}
+        onDeleteSession={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    const actions = container.querySelector("#session-actions");
+    expect(actions?.classList.contains("gap-0")).toBe(true);
+    expect(actions?.classList.contains("md:gap-0.5")).toBe(true);
+
+    const turnsBtn = screen.getByRole("button", { name: "Turns" });
+    const nextPendingBtn = screen.getByRole("button", {
+      name: "Next pending request",
+    });
+    const actionsBtn = screen.getByTestId("session-actions-button");
+    expect(turnsBtn.classList.contains("podium-session-icon-action")).toBe(
+      true,
+    );
+    expect(turnsBtn.textContent).toBe("");
+    expect(turnsBtn.getAttribute("title")).toBe("Turns");
+    expect(
+      nextPendingBtn.classList.contains("podium-session-icon-action"),
+    ).toBe(true);
+    expect(actionsBtn.classList.contains("podium-session-icon-action")).toBe(
+      true,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Rename session/ }));
+    const saveBtn = screen.getByRole("button", { name: "Save title" });
+    const cancelBtn = screen.getByRole("button", { name: "Cancel rename" });
+    expect(saveBtn.classList.contains("size-9")).toBe(true);
+    expect(saveBtn.classList.contains("md:pointer-fine:size-8")).toBe(true);
+    expect(cancelBtn.classList.contains("size-9")).toBe(true);
+    expect(cancelBtn.classList.contains("md:pointer-fine:size-8")).toBe(true);
   });
 
   it("clips approval card dock horizontally and wraps long titles/commands without page overflow", () => {
@@ -3096,5 +4796,1997 @@ describe("TranscriptPane", () => {
       expect(pre.className).toContain("overflow-y-auto");
       expect(pre.className).toContain("max-h-[8lh]");
     }
+  });
+});
+
+describe("inline turn disclosure", () => {
+  const ts = "2026-12-23T00:00:00Z";
+  const start: UnifiedEvent[] = [
+    {
+      seq: 1,
+      ts,
+      type: "user_message",
+      id: "u",
+      text: "Check files",
+      turnId: "a",
+    },
+    {
+      seq: 2,
+      ts,
+      type: "assistant_text",
+      phase: "commentary",
+      id: "t",
+      text: "Looking at files",
+      turnId: "a",
+    },
+    {
+      seq: 3,
+      ts,
+      type: "tool_call",
+      kind: "command",
+      name: "Shell",
+      input: { command: "pnpm test" },
+      callId: "c",
+      status: "running",
+      turnId: "a",
+    },
+    {
+      seq: 4,
+      ts,
+      type: "tool_result",
+      callId: "c",
+      output: "42 passing",
+      turnId: "a",
+    },
+    {
+      seq: 5,
+      ts,
+      type: "assistant_text",
+      phase: "final",
+      id: "a",
+      text: "First finding",
+      turnId: "a",
+    },
+  ];
+  const end = (
+    outcome: "completed" | "failed" | "interrupted",
+  ): UnifiedEvent => ({
+    seq: 9,
+    ts,
+    type: "turn_status",
+    status: "idle",
+    turnId: "a",
+    completion: { outcome, durationMs: 154000 },
+  });
+  const command = (
+    seq: number,
+    status: "running" | "done" = "done",
+  ): UnifiedEvent => ({
+    type: "tool_call",
+    seq,
+    ts,
+    turnId: "a",
+    callId: "cmd-" + seq,
+    kind: "command",
+    name: "shell",
+    status,
+    input: { command: "check " + seq },
+  });
+  const result = (
+    seq: number,
+    call: number,
+    isError = false,
+  ): Extract<UnifiedEvent, { type: "tool_result" }> => ({
+    type: "tool_result",
+    seq,
+    ts,
+    turnId: "a",
+    callId: "cmd-" + call,
+    output: "result " + call,
+    isError,
+  });
+  const running = {
+    session: makeSession({ status: "running", activeTurnId: "a" }),
+  };
+
+  it("shows tool input and output scrollbars independently of each other and the transcript", () => {
+    vi.useFakeTimers();
+    const { container } = renderPane(start, running);
+    fireEvent.click(screen.getByRole("button", { name: "Ran pnpm test" }));
+    const input = screen
+      .getByRole("group", { name: "Input" })
+      .querySelector("pre")!;
+    const output = screen
+      .getByRole("group", { name: "Output" })
+      .querySelector("pre")!;
+    expect(input.classList.contains("scrollbar-auto-hide")).toBe(true);
+    expect(output.classList.contains("scrollbar-auto-hide")).toBe(true);
+    const scrolling = () =>
+      Array.from(container.querySelectorAll("[data-scrolling]"));
+    expect(scrolling()).toEqual([]);
+    fireEvent.scroll(input);
+    expect(scrolling()).toEqual([input]);
+    vi.advanceTimersByTime(300);
+    fireEvent.scroll(output);
+    expect(scrolling()).toEqual([input, output]);
+    vi.advanceTimersByTime(300);
+    expect(scrolling()).toEqual([output]);
+    vi.advanceTimersByTime(300);
+    expect(scrolling()).toEqual([]);
+  });
+
+  it.each(["failed", "interrupted"] as const)(
+    "preserves the focused tool when Claude promotes a partial reply on %s",
+    (outcome) => {
+      const session = makeSession({
+        id: "claude:s1",
+        agentId: "claude",
+        status: "running",
+      });
+      const events: UnifiedEvent[] = [start[0]];
+      if (outcome === "failed") events.push(command(2));
+      events.push({ ...start[1], seq: 3 }, command(4, "running"), result(5, 4));
+      const { rerender } = renderPane(events, {
+        session,
+        history: { generation: "g" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: /Working.*1 command/ }),
+      );
+      const copy = screen.getByRole("button", { name: "Copy output" });
+      const output = screen.getByText("result 4");
+      copy.focus();
+      rerender(
+        pane(events, {
+          session: { ...session, status: "idle" },
+          history: {
+            generation: "g",
+            outcomes: [
+              {
+                generation: "g",
+                opener: { id: "u", seq: 1 },
+                content: { id: "t", seq: 3 },
+                phase: "confirmed",
+                completion: { outcome },
+              },
+            ],
+          },
+        }),
+      );
+      expect(
+        screen.getByText("Looking at files").closest("[data-reading-step]"),
+      ).toBeNull();
+      expect(screen.getByText("result 4") === output).toBe(true);
+      expect(document.activeElement === copy).toBe(true);
+    },
+  );
+
+  it("jumps to the delayed Codex prompt when a disclosure shares its sequence", () => {
+    const positions = new Map<string, ReadingPosition>();
+    const { container } = renderPane(
+      [
+        { type: "turn_status", seq: 1, ts, turnId: "a", status: "running" },
+        command(2, "running"),
+        { ...start[0], seq: 3 },
+        result(4, 2),
+        start[4],
+        end("completed"),
+      ],
+      { readingPositions: positions },
+    );
+    expect(
+      container
+        .querySelector('[data-reading-seq="3"]')
+        ?.getAttribute("data-reading-key"),
+    ).toBe("activity:u");
+    fireEvent.click(screen.getByRole("button", { name: "Turns" }));
+    fireEvent.click(screen.getByRole("button", { name: /Check files/ }));
+    expect(positions.get("codex:s1")).toMatchObject({ key: "user:u", seq: 3 });
+  });
+
+  it("keeps one live label across parallel calls, partial completion and a result-only gap", () => {
+    const events = [
+      start[0],
+      command(2),
+      command(3, "running"),
+      command(4, "running"),
+    ];
+    const { container, rerender } = renderPane(events, running);
+    function cue(label: string) {
+      const live = container.querySelectorAll(".podium-sweep");
+      expect(live).toHaveLength(1);
+      expect(live[0].textContent).toBe(label);
+    }
+    const group = screen.getByRole("button", { name: "Running 2 tools" });
+    cue("Running 2 tools");
+    expect(screen.queryByText("Working…")).toBeNull();
+    expect(screen.queryByText("check 2")).toBeNull();
+    fireEvent.click(group);
+    cue("Runningcheck 4");
+    expect(group.textContent).toBe("3 tool calls");
+    fireEvent.click(group);
+    events.push(result(5, 4));
+    rerender(pane(events.slice(), running));
+    cue("Runningcheck 3");
+    expect(
+      screen.getByRole("button", { name: "Running check 3 3 calls" }),
+    ).toBe(group);
+    events.push(result(6, 3));
+    rerender(pane(events.slice(), running));
+    cue("Working…");
+    expect(screen.getByRole("button", { name: "Working… 3 calls" })).toBe(
+      group,
+    );
+    events.push({ ...start[1], seq: 7 });
+    rerender(pane(events.slice(), running));
+    expect(group.textContent).toBe("Ran 3 commands");
+    expect(screen.getByText("Looking at files")).toBeTruthy();
+    cue("Working…");
+    expect(screen.getByText("Working…").closest("button")).toBeNull();
+  });
+
+  it("keeps a focused single tool in place when a group forms or splits on a late failure", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender, container } = renderPane(events, running);
+    const first = screen.getByRole("button", { name: "Running check 2" });
+    fireEvent.click(first);
+    first.focus();
+    events.push(
+      command(3, "running"),
+      command(4, "running"),
+      command(5, "running"),
+    );
+    rerender(pane(events.slice(), running));
+    expect(document.activeElement).toBe(first);
+    expect(first.getAttribute("aria-expanded")).toBe("true");
+    const inspected = screen.getByRole("button", { name: "Running check 4" });
+    fireEvent.click(inspected);
+    inspected.focus();
+    events.push(result(6, 3, true));
+    rerender(pane(events.slice(), running));
+    expect(screen.getByRole("button", { name: "Failed check 3" })).toBeTruthy();
+    expect(document.activeElement).toBe(inspected);
+    expect(inspected.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelectorAll(".podium-sweep")).toHaveLength(1);
+  });
+
+  it("does not infer active work from thinking, completed commands or background results", () => {
+    const events: UnifiedEvent[] = [
+      start[0],
+      {
+        seq: 2,
+        ts,
+        type: "assistant_thinking",
+        id: "hidden",
+        text: "private",
+        turnId: "a",
+      },
+    ];
+    const { container, rerender } = renderPane(events, running);
+    expect(screen.queryByText(/Thinking|private/)).toBeNull();
+    expect(screen.getByText("Working…").closest("button")).toBeNull();
+    expect(container.querySelector("[data-working-row]")).toBeTruthy();
+    events.push(command(3), result(4, 3));
+    rerender(pane(events.slice(), running));
+    expect(container.querySelector("[data-working-row]")).toBeNull();
+    const single = screen.getByRole("button", { name: "Working… 1 command" });
+    fireEvent.click(single);
+    expect(screen.getByText("result 3")).toBeTruthy();
+    events.push(command(5, "running"), {
+      type: "tool_result",
+      seq: 6,
+      turnId: "a",
+      ts,
+      callId: "cmd-5",
+      output: "queued",
+      backgrounded: true,
+    });
+    rerender(pane(events.slice(), running));
+    expect(screen.getByText("Started in background")).toBeTruthy();
+    expect(screen.getByText("Working…").closest("button")).toBeNull();
+    expect(screen.queryByText("Running")).toBeNull();
+  });
+
+  it("pauses live cues for replay, requests, disconnection and confirmed outcomes", () => {
+    const events = [start[0], command(2, "running")];
+    const { container, rerender } = renderPane(events, running);
+    expect(container.querySelector(".podium-sweep")).toBeTruthy();
+    const stopped = () => {
+      expect(container.querySelector(".podium-sweep")).toBeNull();
+      expect(screen.queryByText("Working…")).toBeNull();
+    };
+    rerender(pane(events, { ...running, replayComplete: false }));
+    stopped();
+    rerender(pane(events, { ...running, connectionState: "reconnecting" }));
+    stopped();
+    expect(screen.getByText("Status unknown")).toBeTruthy();
+    rerender(
+      pane(events, { session: makeSession({ status: "waiting_question" }) }),
+    );
+    stopped();
+    rerender(
+      pane(events, { session: makeSession({ status: "waiting_approval" }) }),
+    );
+    stopped();
+    rerender(
+      pane([...events, result(3, 2), start[4], end("completed")], running),
+    );
+    stopped();
+    rerender(pane([...events, result(3, 2), start[4], end("completed")]));
+    stopped();
+    expect(
+      screen
+        .getByRole("button", { name: /Worked for/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+  it.each(["codex", "claude", "copilot", "antigravity"] as const)(
+    "folds %s calls without introductory prose while running and keeps an inspected group open",
+    (agentId) => {
+      const turnId = agentId === "copilot" ? "copilot-interaction:a" : "a";
+      const session = makeSession({ id: agentId + ":s1", agentId });
+      const events: UnifiedEvent[] = [
+        { ...start[0], turnId },
+        { ...command(2), turnId },
+        {
+          type: "assistant_thinking",
+          turnId,
+          ts,
+          id: "hidden",
+          seq: 3,
+          text: "Internal note",
+        },
+        { ...start[2], turnId, seq: 4 },
+        {
+          type: "tool_result",
+          turnId,
+          ts,
+          callId: "c",
+          seq: 5,
+          output: "42 passing",
+          backgrounded: false,
+        },
+        { ...start[4], turnId, seq: 6 },
+      ];
+      const { rerender } = renderPane(events, {
+        session: { ...session, status: "running" },
+        history: { generation: "g" },
+      });
+      const findCommand = () =>
+        screen.getByRole("button", { name: "Ran pnpm test" });
+      const findGroup = () =>
+        screen.getByRole("button", { name: "Ran 2 commands" });
+      expect(findGroup().getAttribute("aria-expanded")).toBe("false");
+      expect(screen.queryByText("pnpm test")).toBeNull();
+      fireEvent.click(findGroup());
+      const inspected = findCommand();
+      fireEvent.click(inspected);
+      rerender(
+        pane([...events, { ...end("completed"), turnId }], {
+          session,
+          history: { generation: "g" },
+        }),
+      );
+      expect(findCommand()).toBe(inspected);
+      const turn = screen.getByRole("button", { name: /Worked for/ });
+      fireEvent.click(turn);
+      fireEvent.click(turn);
+      expect(findGroup().getAttribute("aria-expanded")).toBe("true");
+      expect(screen.queryByText("Internal note")).toBeNull();
+      expect(screen.getByText("42 passing")).toBeTruthy();
+      fireEvent.click(findGroup());
+      expect(screen.queryByText("42 passing")).toBeNull();
+      fireEvent.click(findGroup());
+      expect(screen.getByText("42 passing")).toBeTruthy();
+      fireEvent.click(findCommand());
+      expect(screen.queryByText("42 passing")).toBeNull();
+      fireEvent.click(turn);
+      fireEvent.click(turn);
+      expect(findGroup().getAttribute("aria-expanded")).toBe("true");
+      expect(findCommand().getAttribute("aria-expanded")).toBe("false");
+    },
+  );
+
+  it("keeps Copilot tools live across a queued prompt and follows the latest pending call", () => {
+    const a = "copilot-interaction:a";
+    const b = "copilot-interaction:b";
+    const session = makeSession({
+      id: "copilot:queue",
+      agentId: "copilot",
+      status: "running",
+    });
+    const events: UnifiedEvent[] = [
+      { ...start[0], turnId: a },
+      { type: "turn_status", seq: 2, ts, status: "running", turnId: a },
+      { ...command(3, "running"), turnId: a },
+      { type: "user_message", id: "b", text: "Queued", seq: 4, ts, turnId: b },
+      { ...command(5, "running"), turnId: a },
+    ];
+    const { rerender, container } = renderPane(events, { session });
+    function cue(n: number) {
+      expect(screen.queryByText("No result recorded")).toBeNull();
+      const active = container.querySelectorAll(".podium-sweep");
+      expect(active).toHaveLength(1);
+      expect(active[0].textContent).toBe("Runningcheck " + n);
+    }
+    cue(5);
+    events.push(
+      { type: "turn_status", seq: 6, ts, status: "idle", turnId: a },
+      { type: "turn_status", seq: 7, ts, status: "running", turnId: b },
+      { ...command(8, "running"), turnId: b },
+    );
+    rerender(pane(events.slice(), { session }));
+    cue(8);
+    events.push({ ...result(9, 8), turnId: b });
+    rerender(pane(events.slice(), { session }));
+    cue(5);
+    events.push({ ...result(10, 5), turnId: a });
+    rerender(pane(events.slice(), { session }));
+    cue(3);
+  });
+
+  it("keeps adjacent Copilot tools together across model steps and pins the toggle", () => {
+    const turnId = "copilot-interaction:a";
+    const readingPositions = new Map<string, ReadingPosition>();
+    renderPane(
+      [
+        { ...start[0], turnId },
+        { ...command(2), turnId },
+        { type: "turn_status", ts, seq: 3, status: "idle", turnId },
+        { type: "turn_status", ts, seq: 4, status: "running", turnId },
+        { ...command(5, "running"), turnId },
+      ],
+      {
+        readingPositions,
+        session: makeSession({
+          id: "copilot:live",
+          agentId: "copilot",
+          status: "running",
+        }),
+      },
+    );
+    const group = screen.getByRole("button", {
+      name: "Running check 5 2 calls",
+    });
+    fireEvent.click(group);
+    expect(readingPositions.get("copilot:live")?.key).toBe("tools:cmd-2");
+    expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+    expect(screen.queryByText("Working…")).toBeNull();
+  });
+
+  it("preserves keyboard focus when another call is appended", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, running);
+    const focus = screen.getByRole("button", { name: "Running check 2" });
+    focus.focus();
+    expect(document.activeElement === focus).toBe(true);
+    rerender(pane([...events, command(3, "running")], running));
+    expect(document.activeElement === focus).toBe(true);
+  });
+  it("defers the first automatic group fold until replay completes", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { container, rerender } = renderPane(events, {
+      ...running,
+      replayComplete: false,
+    });
+    expect(
+      container.querySelectorAll('[data-reading-step^="tool:"]').length,
+    ).toBe(2);
+    rerender(pane(events, running));
+    expect(
+      container.querySelectorAll('[data-reading-step^="tool:"]').length,
+    ).toBe(0);
+  });
+  it("returns the working indicator when a new turn starts before its prompt", () => {
+    const events = [...start, end("completed")];
+    const { container, rerender } = renderPane(events);
+    rerender(
+      pane(
+        [
+          ...events,
+          { type: "turn_status", turnId: "b", seq: 10, ts, status: "running" },
+        ],
+        { session: makeSession({ status: "running", activeTurnId: "b" }) },
+      ),
+    );
+    expect(container.querySelectorAll(".podium-sweep").length).toBe(1);
+    expect(screen.queryByText(/Worked for/)).toBeTruthy();
+  });
+  it("clears reused tool state on generation replacement", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, {
+      ...running,
+      history: { generation: "before" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Running check 2" }));
+    rerender(pane(events, { ...running, history: { generation: "after" } }));
+    expect(
+      screen
+        .getByRole("button", { name: "Running check 2" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+  it("keeps an opened tool when its group splits then grows", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { rerender } = renderPane(events, running);
+    const group = screen.getByRole("button", { name: "Running 2 tools" });
+    fireEvent.click(group);
+    fireEvent.click(group);
+    events.push(result(4, 2, true));
+    rerender(pane(events.slice(), running));
+    const last = screen.getByRole("button", { name: "Running check 3" });
+    fireEvent.click(last);
+    expect(last.getAttribute("aria-expanded")).toBe("true");
+    rerender(pane([...events, command(5, "running")], running));
+    expect(last.isConnected).toBe(true);
+  });
+  it("restores a fourth-file jump and expanded lines after the tools are hidden", async () => {
+    const patch = [
+      "*** Begin Patch",
+      ...["a", "b", "c", "d"].map(
+        (name, i) =>
+          "*** Add File: " +
+          name +
+          ".ts\n" +
+          Array(i === 3 ? 140 : 1)
+            .fill("+const x = 1;")
+            .join("\n"),
+      ),
+      "*** End Patch",
+    ].join("\n");
+    const events: UnifiedEvent[] = [
+      start[0],
+      {
+        seq: 2,
+        ts,
+        turnId: "a",
+        type: "tool_call",
+        name: "apply_patch",
+        kind: "file_edit",
+        status: "done",
+        callId: "cmd-2",
+        input: patch,
+      },
+      { ...result(3, 2), exitCode: 0 },
+      command(4),
+      start[4],
+      end("completed"),
+    ];
+    const { container } = renderPane(events);
+    fireEvent.click(container.querySelector("[data-turn-files] summary")!);
+    fireEvent.click(screen.getByRole("button", { name: "Diff for d.ts" }));
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-diff-index")).toBe("3"),
+    );
+    fireEvent.click(screen.getByTestId("diff-expand-all"));
+    const group = screen.getByRole("button", { name: "1 edit, 1 command" });
+    fireEvent.click(group);
+    fireEvent.click(group);
+    expect(
+      container
+        .querySelector('[data-diff-index="3"]')
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(screen.getByTestId("diff-expand-all").textContent).toBe(
+      "Collapse diff",
+    );
+  });
+
+  it("retains a focused group header at completion", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { rerender } = renderPane(events, running);
+    const toggle = screen.getByRole("button", { name: "Running 2 tools" });
+    toggle.focus();
+    rerender(
+      pane([
+        ...events,
+        result(4, 2),
+        result(5, 3),
+        { ...start[4], seq: 6 },
+        end("completed"),
+      ]),
+    );
+    expect(document.activeElement === toggle).toBe(true);
+  });
+  it("keeps open details from the partial replay as its generation is confirmed", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { rerender } = renderPane(events, {
+      ...running,
+      replayComplete: false,
+    });
+    const f = screen.getByRole("button", { name: "Running check 3" });
+    fireEvent.click(f);
+    f.focus();
+    rerender(
+      pane(events, {
+        ...running,
+        history: { generation: "g" },
+        replayComplete: true,
+      }),
+    );
+    expect(f.isConnected).toBe(true);
+    expect(f.getAttribute("aria-expanded")).toBe("true");
+  });
+  it("keeps Files changed anchored to the opener when stopped work is folded", () => {
+    const events: UnifiedEvent[] = [
+      start[0],
+      {
+        type: "tool_call",
+        turnId: "a",
+        ts,
+        seq: 2,
+        kind: "file_edit",
+        name: "Edit",
+        status: "done",
+        input: { file_path: "login.ts" },
+        callId: "cmd-2",
+      },
+      result(3, 2),
+      end("interrupted"),
+    ];
+    const { container } = renderPane(events);
+    const header = screen.getByRole("button", { name: /Stopped/ });
+    const files = container.querySelector("[data-turn-files]")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    for (const open of [false, true]) {
+      if (open) fireEvent.click(header);
+      const anchor = files.closest("[data-reading-key]");
+      expect(anchor?.getAttribute("data-reading-key")).toBe("files:u");
+      expect(anchor?.getAttribute("data-reading-seq")).toBe("1");
+      expect(anchor?.parentElement === header.parentElement).toBe(true);
+    }
+  });
+
+  it("anchors supplemental failures to the recorded prompt across renumbering", () => {
+    const show = (seq: number) =>
+      pane([{ type: "user_message", seq, id: "stable", ts, text: "request" }], {
+        history: {
+          generation: "g",
+          outcomes: [
+            {
+              generation: "g",
+              opener: { seq, id: "stable" },
+              phase: "confirmed",
+              completion: { outcome: "failed" },
+              reason: "Recorded failure",
+            },
+          ],
+        },
+      });
+    const { rerender } = render(show(1));
+    for (const seq of [1, 23]) {
+      rerender(show(seq));
+      const row = screen
+        .getByText("Recorded failure")
+        .closest("[data-reading-key]");
+      expect(row?.getAttribute("data-reading-key")).toBe("outcome:stable");
+      expect(row?.getAttribute("data-reading-seq")).toBe(String(seq));
+    }
+  });
+
+  it("keeps a pinned group focused as disconnect exposes its tools", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const { rerender } = renderPane(events, running);
+    const toggle = screen.getByRole("button", { name: "Running 2 tools" });
+    fireEvent.click(toggle);
+    rerender(pane(events, { ...running, connectionState: "reconnecting" }));
+    expect(!!document.activeElement?.closest("[data-reading-step]")).toBe(true);
+  });
+  it("avoids a stale active label on an inactive turn missing a result", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, running);
+    rerender(
+      pane(
+        [
+          ...events,
+          {
+            type: "turn_status",
+            turnId: "a",
+            status: "error",
+            error: "lost connection",
+            seq: 4,
+            ts,
+          },
+        ],
+        { session: makeSession({ status: "error" }) },
+      ),
+    );
+    expect(screen.queryByText("Running") === null).toBe(true);
+  });
+  it("selects live tools in a new owner following an older late result", () => {
+    const records: UnifiedEvent[] = [
+      start[0],
+      command(2, "running"),
+      {
+        type: "user_message",
+        text: "Second request",
+        ts,
+        turnId: "b",
+        id: "b",
+        seq: 3,
+      },
+      { ...command(4, "running"), turnId: "b" },
+      result(5, 2),
+    ];
+    const { container } = renderPane(records, {
+      session: makeSession({ status: "running", activeTurnId: "b" }),
+    });
+    expect(container.querySelector(".podium-sweep")?.textContent).toBe(
+      "Runningcheck 4",
+    );
+  });
+  const agyLive = {
+    session: makeSession({
+      agentId: "antigravity",
+      id: "antigravity:s1",
+      status: "running",
+    }),
+    history: { generation: "g" },
+  };
+  const agyCall = (
+    seq: number,
+    batch: number,
+    idx: number,
+  ): Extract<UnifiedEvent, { type: "tool_call" }> => ({
+    type: "tool_call",
+    seq,
+    ts,
+    name: "run_command",
+    kind: "command",
+    status: "running",
+    input: { command: "check " + seq },
+    callId: "agy-step-" + batch + "-" + idx,
+  });
+  const agyOutput = (
+    seq: number,
+    callId: string,
+  ): Extract<UnifiedEvent, { type: "tool_result" }> => ({
+    type: "tool_result",
+    seq,
+    ts,
+    callId,
+    output: "output " + seq,
+    backgrounded: false,
+  });
+  for (const index of [0, 1, 2]) {
+    it.each([
+      [{ isError: true }, "Failed"],
+      [{ backgrounded: true }, "Started in background"],
+      [{ backgrounded: undefined }, "Status unknown"],
+    ] as const)(
+      `keeps the inspected Agy result grouped when call ${index} receives %j`,
+      (flags, label) => {
+        const events = [
+          start[0],
+          agyCall(2, 12, 0),
+          agyCall(3, 12, 1),
+          agyCall(4, 12, 2),
+          agyOutput(5, "agy-batch-12-result-13"),
+        ];
+        const { rerender } = renderPane(events, agyLive);
+        fireEvent.click(
+          screen.getByRole("button", { name: "3 tool calls · 1 result" }),
+        );
+        const row = screen.getByRole("button", { name: "Unpaired result 13" });
+        fireEvent.click(row);
+        row.focus();
+        rerender(
+          pane(
+            [...events, { ...agyOutput(6, "agy-step-12-" + index), ...flags }],
+            agyLive,
+          ),
+        );
+        expect(
+          screen.getByRole("button", { name: label + " check " + (index + 2) }),
+        ).toBeTruthy();
+        const toggle = screen.getByRole("button", {
+          name: "2 tool calls · 1 result",
+        });
+        expect(document.activeElement).toBe(row);
+        expect(screen.getByText("output 5")).toBeTruthy();
+        fireEvent.click(toggle);
+        expect(screen.queryByText("Unpaired result")).toBeNull();
+      },
+    );
+  }
+  it("preserves normal grouping for consecutive single Agy calls with exact results", () => {
+    renderPane(
+      [
+        start[0],
+        agyCall(2, 9, 0),
+        agyOutput(3, "agy-step-9-0"),
+        agyCall(4, 12, 0),
+        agyOutput(5, "agy-step-12-0"),
+      ],
+      agyLive,
+    );
+    const group = screen.getByRole("button", { name: /2 (calls|tools)/ });
+    fireEvent.click(group);
+    expect(screen.queryByText(/Unpaired result/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Ran check 4" })).toBeTruthy();
+  });
+  it.each(["complete", "reopen", "unconfirmed replay"])(
+    "folds matched Agy calls around a background handoff on %s",
+    (mode) => {
+      const calls = Array.from({ length: 5 }, (_, i) => agyCall(i + 2, 12, i));
+      const events = [
+        start[0],
+        ...calls,
+        ...calls.map((c, i) => ({
+          ...agyOutput(i + 7, c.callId),
+          backgrounded: i === 2,
+        })),
+      ];
+      const done = [
+        ...events,
+        { ...start[4], seq: 12 },
+        {
+          ...end("completed"),
+          seq: 13,
+          ...(mode === "unconfirmed replay" ? { completion: undefined } : {}),
+        },
+      ];
+      const idle = {
+        ...agyLive,
+        session: { ...agyLive.session, status: "idle" as const },
+      };
+      const { container, rerender } =
+        mode === "complete"
+          ? renderPane(events, agyLive)
+          : renderPane(done, idle);
+      if (mode === "complete") rerender(pane(done, idle));
+      const handoff = screen.getByRole("button", {
+        name: "Started in background check 4",
+      });
+      if (mode === "unconfirmed replay") {
+        expect(
+          screen.getAllByRole("button", { name: "Ran 2 commands" }),
+        ).toHaveLength(2);
+        fireEvent.click(screen.getByRole("button", { name: "Hide activity" }));
+      }
+      expect(
+        container.querySelectorAll('[data-reading-step^="tool:"]'),
+      ).toHaveLength(1);
+      const turn = screen.getByRole("button", {
+        name: /Worked for|View activity/,
+      });
+      expect(turn.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(handoff);
+      fireEvent.click(turn);
+      expect(screen.getByText("output 9")).toBeTruthy();
+      expect(
+        screen.getAllByRole("button", { name: "Ran 2 commands" }),
+      ).toHaveLength(2);
+      fireEvent.click(turn);
+      expect(handoff.isConnected).toBe(true);
+      expect(screen.getByText("output 9")).toBeTruthy();
+    },
+  );
+  it("keeps the unknown status of a trailing Agy result alongside the live cue", () => {
+    renderPane(
+      [
+        start[0],
+        agyCall(2, 12, 0),
+        agyCall(3, 12, 1),
+        agyOutput(4, "agy-step-12-0"),
+        { ...agyOutput(5, "agy-step-12-1"), backgrounded: undefined },
+      ],
+      agyLive,
+    );
+    expect(
+      screen.getByRole("button", { name: "Status unknown check 3" }),
+    ).toBeTruthy();
+    expect(screen.getByText("Working…")).toBeTruthy();
+  });
+  it.each([1, 2])(
+    "keeps a focused Agy input when an adjacent step gets its first unpaired result (call count %i)",
+    (count) => {
+      const events = [
+        start[0],
+        agyCall(2, 9, 0),
+        agyCall(3, 12, 0),
+        ...(count === 2 ? [agyCall(4, 12, 1)] : []),
+      ];
+      const { rerender } = renderPane(events, agyLive);
+      if (count === 2)
+        fireEvent.click(
+          screen.getByRole("button", { name: "Running 2 tools" }),
+        );
+      const input = screen.getByRole("button", { name: "Running check 3" });
+      fireEvent.click(input);
+      input.focus();
+      rerender(
+        pane([...events, agyOutput(5, "agy-batch-12-result-13")], agyLive),
+      );
+      expect(screen.getByText(/"command": "check 3"/)).toBeTruthy();
+      expect(document.activeElement === input).toBe(true);
+    },
+  );
+  it("keeps the reading position at the second Agy handoff when the turn folds", () => {
+    const calls = [agyCall(2, 12, 0), agyCall(3, 12, 1), agyCall(4, 12, 2)];
+    const events = [
+      start[0],
+      ...calls,
+      ...calls.map((c, i) => ({
+        ...agyOutput(i + 5, c.callId),
+        backgrounded: i > 0,
+      })),
+    ];
+    const readingPositions = new Map<string, ReadingPosition>();
+    const options = { ...agyLive, readingPositions };
+    const { container, rerender } = renderPane(events, options);
+    const view = container.querySelector("main .overflow-y-auto")!;
+    Object.defineProperty(view, "clientHeight", { value: 200 });
+    const handoff = screen.getByRole("button", {
+      name: "Started in background check 4",
+    });
+    fireEvent.click(handoff);
+    expect(readingPositions.get(agyLive.session.id)?.seq).toBe(4);
+    const done = [
+      ...events,
+      { ...start[4], seq: 8 },
+      { ...end("completed"), seq: 9 },
+    ];
+    const idle = {
+      ...options,
+      session: { ...agyLive.session, status: "idle" as const },
+    };
+    rerender(pane(done, idle));
+    const turn = screen.getByRole("button", { name: /Worked for/ });
+    expect(turn.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("output 7")).toBeTruthy();
+    const position = readingPositions.get(agyLive.session.id)!;
+    expect(position.seq).toBe(4);
+
+    // The viewport edge is in the gap above the first visible handoff.
+    const log = handoff.closest<HTMLElement>("[data-reading-group]")!;
+    readingPositions.set(agyLive.session.id, {
+      ...position,
+      key: log.dataset.readingKey!,
+      seq: Number(log.dataset.readingSeq),
+      groupHeader: true,
+    });
+    rerender(pane([...done], idle));
+    expect(turn.getAttribute("aria-expanded")).toBe("false");
+  });
+  it("groups all Agy steps consistently on the first unconfirmed replay with a handoff", () => {
+    const calls = Array.from({ length: 4 }, (_, i) => agyCall(i + 2, 9, i));
+    const events = [
+      start[0],
+      ...calls,
+      ...calls.map((c, i) => agyOutput(i + 6, c.callId)),
+      agyCall(10, 15, 0),
+      agyCall(11, 15, 1),
+      agyOutput(12, "agy-step-15-0"),
+      { ...agyOutput(13, "agy-step-15-1"), backgrounded: true },
+      { ...start[4], seq: 14 },
+      { ...end("completed"), seq: 15, completion: undefined },
+    ];
+    const options = {
+      ...agyLive,
+      session: { ...agyLive.session, status: "idle" as const },
+    };
+    const { rerender } = renderPane(events, options);
+    const group = screen.queryByRole("button", { name: "Ran 4 commands" });
+    rerender(pane([...events], options));
+    expect(
+      screen.getByRole("button", { name: "Ran 4 commands" }) === group,
+    ).toBe(true);
+  });
+  it("keeps a focused Agy input when only the preceding call has an exact match", () => {
+    const events = [
+      start[0],
+      agyCall(2, 9, 0),
+      agyOutput(3, "agy-step-9-0"),
+      agyCall(4, 12, 0),
+    ];
+    const { rerender } = renderPane(events, agyLive);
+    fireEvent.click(screen.getByRole("button", { name: /2 calls/ }));
+    const input = screen.getByRole("button", { name: "Running check 4" });
+    fireEvent.click(input);
+    input.focus();
+    rerender(
+      pane([...events, agyOutput(5, "agy-batch-12-result-13")], agyLive),
+    );
+    expect(document.activeElement === input).toBe(true);
+    expect(screen.getByText(/"command": "check 4"/)).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "1 tool call · 1 result" }),
+    );
+    expect(screen.queryByText("Unpaired result")).toBeNull();
+    expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+  });
+  it.each(["streaming", "partial replay"])(
+    "keeps the first Agy input focused as its planner step becomes parallel during %s",
+    (mode) => {
+      const events = [
+        start[0],
+        agyCall(2, 9, 0),
+        agyOutput(3, "agy-step-9-0"),
+        agyCall(4, 12, 0),
+      ];
+      const options = { ...agyLive, replayComplete: mode === "streaming" };
+      const { rerender } = renderPane(events, options);
+      if (options.replayComplete)
+        fireEvent.click(screen.getByRole("button", { name: /2 calls/ }));
+      const input = screen.getByRole("button", { name: "Running check 4" });
+      fireEvent.click(input);
+      input.focus();
+
+      const parallel = [...events, agyCall(5, 12, 1)];
+      rerender(pane(parallel, options));
+      if (!options.replayComplete) {
+        expect(document.activeElement === input).toBe(true);
+        rerender(pane(parallel, agyLive));
+      }
+      expect(document.activeElement === input).toBe(true);
+      expect(screen.getByText(/"command": "check 4"/)).toBeTruthy();
+      const summary = screen.getByRole("button", { name: "2 tool calls" });
+      expect(summary.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(summary);
+      expect(screen.getByRole("button", { name: "Ran check 2" })).toBeTruthy();
+      expect(input.isConnected).toBe(false);
+    },
+  );
+  it("keeps the Agy input mounted when a native handoff arrives before the unpaired result", () => {
+    const events = [
+      start[0],
+      agyCall(2, 12, 0),
+      agyCall(3, 12, 1),
+      { ...agyOutput(4, "agy-step-12-0"), backgrounded: true },
+    ];
+    const { rerender } = renderPane(events, agyLive);
+    const input = screen.getByRole("button", { name: "Running check 3" });
+    fireEvent.click(input);
+    input.focus();
+    rerender(
+      pane([...events, agyOutput(5, "agy-batch-12-result-13")], agyLive),
+    );
+    expect(
+      screen
+        .getByRole("button", { name: "1 tool call · 1 result" })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(document.activeElement === input).toBe(true);
+    expect(screen.getByText(/"command": "check 3"/)).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Started in background check 2" }),
+    ).toBeTruthy();
+  });
+  it("keeps an Agy batch folded while a managed stop is reconciling", () => {
+    const events = [
+      start[0],
+      agyCall(2, 12, 0),
+      agyCall(3, 12, 1),
+      agyOutput(4, "agy-batch-12-result-13"),
+    ];
+    const { rerender } = renderPane(events, agyLive);
+    const group = screen.getByRole("button", {
+      name: "2 tool calls · 1 result",
+    });
+    rerender(
+      pane(events, {
+        session: { ...agyLive.session, status: "idle", controlMode: "managed" },
+        history: {
+          generation: "g",
+          outcomes: [
+            {
+              generation: "g",
+              opener: { seq: 1, id: "u" },
+              phase: "reconciling",
+              completion: { outcome: "interrupted" },
+              reason: "Stopped by user",
+            },
+          ],
+        },
+      }),
+    );
+    expect(group.isConnected).toBe(true);
+    expect(screen.queryByText("Unpaired result")).toBeNull();
+    expect(screen.getByText("Stopped by user")).toBeTruthy();
+    fireEvent.click(group);
+    expect(
+      screen.getByRole("button", { name: "Unpaired result 13" }),
+    ).toBeTruthy();
+  });
+  it("keeps new unpaired output in an existing Agy disclosure during partial replay", () => {
+    const events = [start[0], agyCall(2, 12, 0), agyCall(3, 12, 1)];
+    const { rerender } = renderPane(events, agyLive);
+    const group = screen.getByRole("button", { name: "Running 2 tools" });
+    rerender(
+      pane([...events, agyOutput(4, "agy-batch-12-result-13")], {
+        ...agyLive,
+        replayComplete: false,
+      }),
+    );
+    expect(group.textContent).toContain("2 tool calls · 1 result");
+    expect(screen.queryByText("Unpaired result")).toBeNull();
+    fireEvent.click(group);
+    expect(
+      screen.getByRole("button", { name: "Unpaired result 13" }),
+    ).toBeTruthy();
+  });
+  it("keeps a scroll-only Agy result anchor in the second batch as replay completes", () => {
+    const events = [
+      start[0],
+      agyCall(2, 9, 0),
+      agyOutput(3, "agy-batch-9-result-10"),
+      agyCall(4, 12, 0),
+      agyCall(5, 12, 1),
+      agyOutput(6, "agy-batch-12-result-13"),
+    ];
+    const readingPositions = new Map<string, ReadingPosition>();
+    const options = { ...agyLive, readingPositions };
+    const { rerender, container } = renderPane(events, {
+      ...options,
+      replayComplete: false,
+    });
+    const view = container.querySelector("main .overflow-y-auto")!;
+    Object.defineProperty(view, "clientHeight", { value: 200 });
+    const row = screen
+      .getByRole("button", { name: "Unpaired result 13" })
+      .closest("[data-reading-group]")!;
+    readingPositions.set(agyLive.session.id, {
+      key: "result:agy-batch-12-result-13",
+      seq: 6,
+      offset: 0,
+      groupHeader: false,
+      row: {
+        key: row.getAttribute("data-reading-key")!,
+        index: Array.from(row.parentElement!.children).indexOf(row),
+      },
+    });
+    rerender(pane(events, options));
+    const summary = screen.getByRole("button", {
+      name: "2 tool calls · 1 result",
+    });
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    expect(readingPositions.get(agyLive.session.id)?.seq).toBe(4);
+  });
+  it("keeps an interrupted Agy batch and its handoff visible outside finished activity", () => {
+    const events = [
+      start[0],
+      start[1],
+      agyCall(3, 12, 0),
+      agyCall(4, 12, 1),
+      agyOutput(5, "agy-batch-12-result-13"),
+      { ...agyOutput(6, "agy-step-12-1"), backgrounded: true },
+    ];
+    const options = {
+      ...agyLive,
+      session: { ...agyLive.session, status: "idle" as const },
+    };
+    const { rerender } = renderPane([...events, end("interrupted")], options);
+    expect(
+      screen.getByRole("button", { name: "1 tool call · 1 result" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Started in background check 4" }),
+    ).toBeTruthy();
+    rerender(
+      pane(
+        [
+          ...events,
+          { ...agyOutput(7, "agy-step-12-0"), isError: true },
+          end("interrupted"),
+        ],
+        options,
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "Unpaired result 13" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Failed check 3" })).toBeTruthy();
+    expect(screen.queryByText(/tool calls? ·/)).toBeNull();
+  });
+  it("keeps focus on a partially replayed Agy result and leaves older unresolved tools inactive", () => {
+    const events = [
+      start[0],
+      agyCall(2, 9, 0),
+      agyCall(3, 12, 0),
+      agyCall(4, 12, 1),
+      agyOutput(5, "agy-batch-12-result-13"),
+    ];
+    const { rerender, container } = renderPane(events, {
+      ...agyLive,
+      replayComplete: false,
+    });
+    const row = screen.getByRole("button", { name: "Unpaired result 13" });
+    row.focus();
+    rerender(pane(events, agyLive));
+    expect(document.activeElement).toBe(row);
+    expect(container.querySelector(".podium-sweep")?.textContent).toBe(
+      "Working…",
+    );
+  });
+  it("keeps unpaired Agy results inside their own tool batch during live updates and replay", () => {
+    const session = makeSession({
+      id: "antigravity:s1",
+      agentId: "antigravity",
+    });
+    const events: UnifiedEvent[] = [start[0]];
+    function batch(step: number, count: number) {
+      for (let i = 0; i < count; i++)
+        events.push(agyCall(events.length + 1, step, i));
+      return Array.from({ length: count }, (_, i) => ({
+        ...agyOutput(
+          events.length + 1 + i,
+          "agy-batch-" + step + "-result-" + (step + 1 + i),
+        ),
+        output: "output " + (step + 1 + i),
+      }));
+    }
+    const outputs = batch(4269, 10);
+    const { rerender, container } = renderPane(events.slice(), agyLive);
+    const toggle = screen.getByRole("button", { name: "Running 10 tools" });
+    events.push(outputs[0]);
+    rerender(pane(events.slice(), agyLive));
+    expect(screen.queryByText(/agy-batch-/)).toBeNull();
+    expect(toggle.textContent).toContain("10 tool calls");
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: /Input check 2$/ }));
+    expect(screen.getByText(/"command": "check 2"/)).toBeTruthy();
+    expect(screen.queryByText("output 4270")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Unpaired result 4270" }),
+    );
+    events.push(...outputs.slice(1));
+    const next = batch(4280, 6);
+    events.push(...next);
+    rerender(pane(events.slice(), agyLive));
+    expect(screen.getByText("output 4270")).toBeTruthy();
+    expect(
+      container.querySelectorAll('[data-reading-step^="result:"]'),
+    ).toHaveLength(10);
+    fireEvent.click(toggle);
+    rerender(pane(events.slice(), { session, history: agyLive.history }));
+    expect(
+      container.querySelectorAll('[data-reading-step^="result:"]'),
+    ).toHaveLength(0);
+    expect(
+      screen.getByRole("button", { name: "10 tool calls · 10 results" }),
+    ).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "6 tool calls · 6 results" }),
+    );
+    expect(
+      container.querySelectorAll('[data-reading-step^="result:"]'),
+    ).toHaveLength(6);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Unpaired result 4286" }),
+    );
+    expect(screen.getByText("output 4286")).toBeTruthy();
+    expect(screen.queryByText(/agy-batch-/)).toBeNull();
+  });
+  it("never labels Agy output as successful if the handoff flag is missing", () => {
+    const records: UnifiedEvent[] = [
+      start[0],
+      command(2, "running"),
+      result(3, 2),
+    ];
+    renderPane(records, {
+      session: makeSession({ agentId: "antigravity", status: "running" }),
+    });
+    expect(screen.getByText("Status unknown")).toBeTruthy();
+    expect(screen.queryByText("Ran")).toBeNull();
+  });
+  it("does not use an old choice while a replacement generation replays", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, {
+      ...running,
+      history: { generation: "old" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Running check 2" }));
+    for (const replayComplete of [false, true]) {
+      rerender(
+        pane(events, {
+          ...running,
+          history: { generation: "new" },
+          replayComplete,
+        }),
+      );
+      expect(
+        screen
+          .getByRole("button", { name: "Running check 2" })
+          .getAttribute("aria-expanded"),
+      ).toBe("false");
+    }
+  });
+  it("does not fold a new group when reconnect adds another call until replay completes", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender, container } = renderPane(events, running);
+    events.push(command(3, "running"));
+    rerender(pane(events.slice(), { ...running, replayComplete: false }));
+    expect(
+      container.querySelectorAll('[data-reading-step^="tool:"]'),
+    ).toHaveLength(2);
+    rerender(pane(events.slice(), running));
+    expect(
+      screen
+        .getByRole("button", { name: "Running 2 tools" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    rerender(pane(events.slice(), { ...running, replayComplete: false }));
+    expect(
+      container.querySelectorAll('[data-reading-step^="tool:"]'),
+    ).toHaveLength(0);
+  });
+  it("keeps a pending new start across a named late terminal from a previous turn", () => {
+    const events: UnifiedEvent[] = [
+      ...start,
+      { type: "turn_status", ts, turnId: "b", seq: 8, status: "running" },
+      end("completed"),
+    ];
+    const session = makeSession({ status: "running" });
+    const { rerender, container } = renderPane(events, { session });
+    expect(screen.getByText("Working…")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Worked for/ })).toBeTruthy();
+    rerender(
+      pane(
+        [
+          ...events,
+          { type: "user_message", seq: 10, ts, text: "next", id: "b" },
+          { ...command(11, "running"), turnId: "b" },
+        ],
+        { session },
+      ),
+    );
+    expect(container.querySelector(".podium-sweep")?.textContent).toBe(
+      "Runningcheck 11",
+    );
+  });
+
+  it("keeps the reader on a tool reopened during a slow revisit to a known session", () => {
+    const events = [start[0], command(2, "running"), command(3, "running")];
+    const confirmed = { ...running, history: { generation: "g" } };
+    const { rerender } = renderPane(events, confirmed);
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(events, { ...running, replayComplete: false }));
+    const inspected = screen.getByRole("button", { name: "Running check 3" });
+    fireEvent.click(inspected);
+    inspected.focus();
+    rerender(pane(events, confirmed));
+    expect(inspected.isConnected).toBe(true);
+    expect(inspected.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement === inspected).toBe(true);
+  });
+
+  it("restores a saved open detail after confirming a previously visited session", () => {
+    const events = [start[0], command(2, "running")];
+    const confirmed = { ...running, history: { generation: "g" } };
+    const { rerender } = renderPane(events, {
+      ...running,
+      replayComplete: false,
+    });
+    rerender(pane(events, confirmed));
+    const read = () => screen.getByRole("button", { name: "Running check 2" });
+    fireEvent.click(read());
+    expect(read().getAttribute("aria-expanded")).toBe("true");
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(events, { ...running, replayComplete: false }));
+    expect(read().getAttribute("aria-expanded")).toBe("false");
+    rerender(pane(events, confirmed));
+    expect(read().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it.each(["reopen", "select Diff", "toggle file", "new generation"])(
+    "restores only untouched patch choices during slow replay (%s)",
+    (action) => {
+      const patch = [
+        "*** Begin Patch",
+        "*** Add File: file.ts",
+        ...Array(140).fill("+let x = 1;"),
+        "*** End Patch",
+      ].join("\n");
+      const events: UnifiedEvent[] = [
+        start[0],
+        {
+          seq: 2,
+          ts,
+          turnId: "a",
+          type: "tool_call",
+          name: "apply_patch",
+          kind: "file_edit",
+          status: "done",
+          callId: "cmd-2",
+          input: patch,
+        },
+        result(3, 2),
+        start[4],
+        end("completed"),
+      ];
+      const { rerender, container } = renderPane(events, {
+        history: { generation: "g" },
+      });
+      const edit = () => screen.getByRole("button", { name: "Edited file.ts" });
+      const file = () =>
+        container.querySelector<HTMLElement>('[data-diff-index="0"]')!;
+      const diff = () => screen.getByRole("button", { name: "Diff" });
+      fireEvent.click(screen.getByRole("button", { name: /Worked for/ }));
+      fireEvent.click(edit());
+      fireEvent.click(screen.getByTestId("diff-expand-all"));
+      fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+
+      rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+      rerender(pane(events.slice(0, 3), { replayComplete: false }));
+      fireEvent.click(edit());
+      if (action === "select Diff") fireEvent.click(diff());
+      if (action === "toggle file") fireEvent.click(file());
+      const generation = action === "new generation" ? "new" : "g";
+      rerender(pane(events, { history: { generation } }));
+
+      expect(diff().getAttribute("aria-pressed")).toBe(
+        String(action !== "reopen"),
+      );
+      if (action === "reopen") fireEvent.click(diff());
+      if (action === "toggle file") {
+        expect(file().getAttribute("aria-expanded")).toBe("false");
+        fireEvent.click(file());
+      }
+      expect(screen.getByTestId("diff-expand-all").textContent).toBe(
+        action === "new generation"
+          ? "Show all 140 lines (60 hidden)"
+          : "Collapse diff",
+      );
+    },
+  );
+
+  it("moves group focus to the first available detail after a split", () => {
+    const first = { ...command(2, "running"), input: undefined };
+    const events = [start[0], first, command(3, "running")];
+    const { rerender } = renderPane(events, running);
+    const toggle = screen.getByRole("button", { name: "Running 2 tools" });
+    toggle.focus();
+    rerender(pane([...events, result(4, 3, true)], running));
+    expect(
+      document.activeElement ===
+        screen.getByRole("button", { name: "Failed check 3" }),
+    ).toBe(true);
+  });
+
+  it("binds pending choices to the first known generation", () => {
+    const events = [start[0], command(2, "running")];
+    const partial = { ...running, replayComplete: false };
+    const { rerender } = renderPane(events, partial);
+    const read = () => screen.getByRole("button", { name: "Running check 2" });
+    fireEvent.click(read());
+    rerender(pane(events, { ...partial, history: { generation: "g" } }));
+    expect(read().getAttribute("aria-expanded")).toBe("true");
+    rerender(pane(events, { ...partial, history: { generation: "next" } }));
+    expect(read().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("respects details closed during replay while restoring untouched choices", () => {
+    const events = [
+      start[0],
+      command(2, "running"),
+      { ...start[1], seq: 3 },
+      command(4, "running"),
+    ];
+    const confirmed = { ...running, history: { generation: "g" } };
+    const { rerender } = renderPane(events, confirmed);
+    const read = (n: number) =>
+      screen.getByRole("button", { name: "Running check " + n });
+    fireEvent.click(read(2));
+    fireEvent.click(read(4));
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(events, { ...running, replayComplete: false }));
+    fireEvent.click(read(2));
+    fireEvent.click(read(2));
+    rerender(pane(events, confirmed));
+    expect(read(2).getAttribute("aria-expanded")).toBe("false");
+    expect(read(4).getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("keeps a detail clicked during replay open even if the turn was previously closed", () => {
+    const events = [...start, end("completed")];
+    const confirmed = { history: { generation: "g" } };
+    const { rerender } = renderPane(events, confirmed);
+    const outer = () => screen.getByRole("button", { name: /Worked for/ });
+    fireEvent.click(outer());
+    fireEvent.click(outer());
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(start, { replayComplete: false }));
+    const inspected = screen.getByRole("button", { name: "Ran pnpm test" });
+    fireEvent.click(inspected);
+    rerender(pane(events, confirmed));
+    expect(outer().getAttribute("aria-expanded")).toBe("true");
+    expect(inspected.isConnected).toBe(true);
+  });
+
+  it("waits for the replay marker before restoring choices from a legacy peer", () => {
+    const events = [start[0], command(2, "running")];
+    const { rerender } = renderPane(events, running);
+    const read = () => screen.getByRole("button", { name: "Running check 2" });
+    fireEvent.click(read());
+    rerender(pane([], { session: makeSession({ id: "codex:other" }) }));
+    rerender(pane(events, { ...running, replayComplete: false }));
+    expect(read().getAttribute("aria-expanded")).toBe("false");
+    rerender(pane(events, { ...running, history: { generation: "g" } }));
+    expect(read().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("keeps commentary, single calls and errors outside neighboring groups", () => {
+    renderPane([
+      start[0],
+      command(2),
+      { ...start[1], seq: 3 },
+      command(4),
+      command(5),
+      {
+        type: "tool_result",
+        ts,
+        seq: 6,
+        turnId: "a",
+        callId: "cmd-5",
+        output: "oops",
+        exitCode: 1,
+      },
+      command(7),
+      command(8),
+      { ...start[4], seq: 9 },
+      { ...end("completed"), seq: 10 },
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /Worked for/ }));
+    expect(screen.getByText("Looking at files")).toBeTruthy();
+    for (const name of [
+      "Ran check 2",
+      "Ran check 4",
+      "Failed check 5",
+      "Ran 2 commands",
+    ])
+      expect(screen.getByRole("button", { name })).toBeTruthy();
+    expect(screen.queryByText("check 7")).toBeNull();
+  });
+
+  it("keeps raw details open after jumping to an edit without a diff", async () => {
+    const { container } = renderPane([
+      start[0],
+      {
+        seq: 2,
+        ts,
+        turnId: "a",
+        type: "tool_call",
+        name: "Edit",
+        kind: "file_edit",
+        status: "done",
+        callId: "cmd-2",
+        input: { file_path: "login.ts" },
+      },
+      result(3, 2),
+      start[4],
+      end("completed"),
+    ]);
+    fireEvent.click(container.querySelector("[data-turn-files] summary")!);
+    fireEvent.click(screen.getByRole("button", { name: "Raw for login.ts" }));
+    const edit = screen.getByRole("button", { name: "Edited login.ts" });
+    await waitFor(() => expect(document.activeElement === edit).toBe(true));
+    expect(edit.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("result 2")).toBeTruthy();
+    expect(screen.queryByTestId("tool-diff-toggle")).toBeNull();
+  });
+
+  it("reveals the first edit in a collapsed group and focuses the actual diff", async () => {
+    const { container } = renderPane([
+      start[0],
+      {
+        type: "tool_call",
+        seq: 2,
+        ts,
+        turnId: "a",
+        callId: "edit",
+        name: "apply_patch",
+        kind: "file_edit",
+        status: "done",
+        input:
+          "*** Begin Patch\n*** Update File: login.ts\n@@\n-old\n+new\n*** End Patch",
+      },
+      {
+        type: "tool_result",
+        seq: 3,
+        ts,
+        turnId: "a",
+        callId: "edit",
+        output: "ok",
+        exitCode: 0,
+      },
+      command(4),
+      start[4],
+      end("completed"),
+    ]);
+    fireEvent.click(container.querySelector("[data-turn-files] summary")!);
+    fireEvent.click(screen.getByRole("button", { name: "Diff for login.ts" }));
+    expect(
+      screen
+        .getByRole("button", { name: "1 edit, 1 command" })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      screen
+        .getByRole("button", { name: "Ran check 4" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-diff-index")).toBe("0"),
+    );
+  });
+
+  it("omits thinking between visible progress and a tool, even on expansion", () => {
+    const records: UnifiedEvent[] = [
+      ...start.slice(0, 2),
+      {
+        type: "assistant_thinking",
+        seq: 3,
+        ts,
+        id: "hidden",
+        text: "Internal note",
+        turnId: "a",
+      },
+      ...start.slice(2).map((event) => ({ ...event, seq: event.seq + 1 })),
+    ];
+    const { container, rerender } = renderPane(records, {
+      session: makeSession({ status: "running" }),
+    });
+    const expectProgressAndTool = () => {
+      expect(screen.queryByText("Reasoning")).toBeNull();
+      expect(screen.queryByText("Internal note")).toBeNull();
+      expect(
+        Array.from(container.querySelectorAll("[data-reading-step]"), (row) =>
+          row.getAttribute("data-reading-step"),
+        ),
+      ).toEqual(["assistant:t", "tool:c"]);
+      expect(screen.getByText("Looking at files")).toBeTruthy();
+      expect(screen.getByText("First finding")).toBeTruthy();
+    };
+    expectProgressAndTool();
+    rerender(pane([...records, end("completed")]));
+    fireEvent.click(screen.getByRole("button", { name: "Worked for 2m 34s" }));
+    expectProgressAndTool();
+  });
+  it.each([
+    ["completed", "Worked for"],
+    ["failed", "Failed after"],
+    ["interrupted", "Stopped after"],
+  ] as const)(
+    "folds %s once and keeps both replies on opposite sides of a steer",
+    (outcome, verb) => {
+      const { rerender } = renderPane(start, {
+        session: makeSession({ status: "running" }),
+      });
+      expect(screen.getByText("Looking at files")).toBeTruthy();
+      const before = screen.getByText("First finding");
+      const records: UnifiedEvent[] = [
+        ...start,
+        {
+          type: "user_message",
+          ts,
+          seq: 6,
+          id: "s",
+          turnId: "a",
+          text: "And tests",
+        },
+        {
+          type: "assistant_text",
+          phase: "commentary",
+          seq: 7,
+          ts,
+          turnId: "a",
+          id: "more",
+          text: "More work",
+        },
+        {
+          type: "assistant_text",
+          seq: 8,
+          ts,
+          turnId: "a",
+          id: "next",
+          text: "Second finding",
+        },
+        end(outcome),
+      ];
+      rerender(pane(records));
+      const button = screen.getByRole("button", { name: verb + " 2m 34s" });
+      expect(button.firstChild?.textContent).toBe(verb + " 2m 34s");
+      expect(button.lastChild).toBe(
+        button.querySelector('svg[aria-hidden="true"]'),
+      );
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(
+        button
+          .getAttribute("aria-controls")
+          ?.split(" ")
+          .map((id) => document.getElementById(id)?.hidden),
+      ).toEqual([true, true]);
+      expect(screen.queryByText("Looking at files")).toBeNull();
+      expect(screen.getByText("First finding")).toBe(before);
+      expect(screen.getByText("Second finding")).toBeTruthy();
+      fireEvent.click(button);
+      const steer = screen.getByText("And tests");
+      expect(
+        steer.compareDocumentPosition(screen.getByText("More work")) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: /Ran pnpm test/ }));
+      expect(screen.getByText("42 passing")).toBeTruthy();
+      fireEvent.click(button);
+      expect(screen.queryByText("42 passing")).toBeNull();
+      fireEvent.click(button);
+      expect(screen.getByText("42 passing")).toBeTruthy();
+    },
+  );
+  it("protects inspection and defers the fold through replay and outstanding requests", () => {
+    const done = [...start, end("completed")];
+    const { rerender } = renderPane(done, { replayComplete: false });
+    expect(screen.queryByText(/Worked/)).toBeNull();
+    rerender(
+      pane(done, {
+        session: makeSession({
+          pendingInteractions: [
+            {
+              ts,
+              title: "Allow",
+              requestId: "q",
+              kind: "command_approval",
+              sessionId: "codex:s1",
+              turnId: "a",
+            },
+          ],
+        }),
+      }),
+    );
+    expect(screen.queryByText(/Worked/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Ran pnpm test/ }));
+    rerender(pane(done));
+    expect(screen.getByText("42 passing")).toBeTruthy();
+    expect(
+      screen
+        .getByRole("button", { name: /Worked/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+  });
+  it("leaves cold history open and scopes a manual choice to the transcript generation", () => {
+    const records: UnifiedEvent[] = [
+      ...start,
+      { ts, seq: 6, type: "turn_status", turnId: "a", status: "idle" },
+    ];
+    const show = (generation: string) =>
+      pane(records, { history: { generation } });
+    const { rerender } = render(show("one"));
+    fireEvent.click(screen.getByRole("button", { name: "Hide activity" }));
+    rerender(show("one"));
+    expect(screen.queryByText("Looking at files")).toBeNull();
+    rerender(show("two"));
+    expect(screen.getByText("Looking at files")).toBeTruthy();
+  });
+  it.each([true, false])(
+    "keeps a runtime-only disclosure through a provisional correction, opened %s",
+    (opened) => {
+      const session = makeSession({ agentId: "claude", id: "claude:managed" });
+      const record = {
+        generation: "g",
+        opener: { seq: 1, id: "u" },
+        content: { seq: 5, id: "a" },
+        phase: "confirmed" as const,
+        completion: { outcome: "completed" as const },
+      };
+      const { rerender } = renderPane(start, {
+        session,
+        history: { generation: "g", outcomes: [record] },
+      });
+      if (opened)
+        fireEvent.click(screen.getByRole("button", { name: "View activity" }));
+      rerender(
+        pane(start, {
+          session,
+          history: {
+            generation: "g",
+            outcomes: [
+              {
+                ...record,
+                phase: "reconciling",
+                completion: { outcome: "failed" },
+                reason: "Process exited",
+              },
+            ],
+          },
+        }),
+      );
+      expect(
+        screen
+          .getByRole("button", { name: "Failed" })
+          .getAttribute("aria-expanded"),
+      ).toBe(String(opened));
+      expect(screen.getByText("First finding")).toBeTruthy();
+      expect(screen.getByText("Process exited")).toBeTruthy();
+    },
+  );
+  it.each([true, false])(
+    "keeps a manual disclosure through a provisional failure, opened %s",
+    (opened) => {
+      const session = makeSession({ agentId: "claude", id: "claude:cold" });
+      const events: UnifiedEvent[] = [
+        ...start,
+        {
+          type: "user_message",
+          id: "b",
+          text: "Next request",
+          ts,
+          seq: 6,
+          turnId: "b",
+        },
+      ];
+      const { rerender } = renderPane(events, {
+        session,
+        history: { generation: "g" },
+      });
+      if (!opened)
+        fireEvent.click(screen.getByRole("button", { name: "Hide activity" }));
+      rerender(
+        pane(events, {
+          session,
+          history: {
+            generation: "g",
+            outcomes: [
+              {
+                generation: "g",
+                opener: { seq: 1, id: "u" },
+                content: { seq: 5, id: "a" },
+                phase: "reconciling",
+                completion: { outcome: "failed" },
+                reason: "Process exited",
+              },
+            ],
+          },
+        }),
+      );
+      expect(
+        screen
+          .getByRole("button", { name: "Failed" })
+          .getAttribute("aria-expanded"),
+      ).toBe(String(opened));
+      expect(!!screen.queryByText("Looking at files")).toBe(opened);
+      expect(screen.getByText("Process exited")).toBeTruthy();
+    },
+  );
+  it("announces all failures delivered in the same render", () => {
+    const { rerender } = renderPane(start);
+    rerender(
+      pane([
+        ...start,
+        {
+          type: "turn_status",
+          seq: 6,
+          ts,
+          status: "error",
+          error: "First issue",
+        },
+        {
+          type: "turn_status",
+          seq: 7,
+          ts,
+          status: "error",
+          error: "Second issue",
+        },
+      ]),
+    );
+    expect(screen.getByTestId("live-turn-error-announcer").textContent).toBe(
+      "Error: First issue\nError: Second issue",
+    );
+  });
+  it("keeps existing folds across reconnect and relabels a corrected result without announcing twice", () => {
+    const events = [...start, end("completed")];
+    const { rerender } = renderPane(events, { history: { generation: "g" } });
+    rerender(
+      pane(events, { history: { generation: "g" }, replayComplete: false }),
+    );
+    expect(screen.queryByText("Looking at files")).toBeNull();
+    rerender(pane(events, { history: { generation: "g" } }));
+    const fact = {
+      generation: "g",
+      opener: { seq: 1, id: "u" },
+      content: { seq: 5, id: "a" },
+      phase: "reconciling" as const,
+      completion: { outcome: "failed" as const },
+      reason: "Worker exited",
+    };
+    rerender(pane(events, { history: { generation: "g", outcomes: [fact] } }));
+    expect(
+      screen
+        .getByRole("button", { name: "Failed" })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    const alert = screen.getByTestId("live-turn-error-announcer");
+    expect(alert.textContent).toContain("Worker exited");
+    const announced = alert.querySelector("span");
+    rerender(
+      pane(events, {
+        history: {
+          generation: "g",
+          outcomes: [{ ...fact, phase: "confirmed" }],
+        },
+      }),
+    );
+    expect(alert.querySelector("span")).toBe(announced);
+    rerender(
+      pane(
+        [
+          ...start,
+          {
+            seq: 10,
+            ts,
+            type: "turn_status",
+            turnId: "a",
+            status: "error",
+            completion: { outcome: "failed" },
+            error: "Worker exited",
+          },
+        ],
+        {
+          history: {
+            generation: "g",
+            outcomes: [{ ...fact, phase: "confirmed" }],
+          },
+        },
+      ),
+    );
+    expect(screen.getAllByText("Worker exited")).toHaveLength(1);
+    expect(alert.querySelector("span")).toBe(announced);
+  });
+  it("renders an exceptional reason immediately and waits for the referenced reply", () => {
+    const history = {
+      generation: "g",
+      outcomes: [
+        {
+          generation: "g",
+          opener: { seq: 1, id: "u" },
+          content: { seq: 5, id: "a" },
+          phase: "confirmed" as const,
+          completion: { outcome: "failed" as const },
+          reason: "Network failed",
+        },
+      ],
+    };
+    const { rerender } = renderPane(start.slice(0, 4), { history });
+    expect(screen.getByText("Network failed")).toBeTruthy();
+    expect(screen.getByText("Looking at files")).toBeTruthy();
+    rerender(pane(start, { history }));
+    expect(screen.getByRole("button", { name: "Failed" })).toBeTruthy();
+    expect(screen.getAllByText("Network failed")).toHaveLength(1);
+    expect(screen.queryByText("Looking at files")).toBeNull();
+  });
+
+  it("marks data-turn-continues only when a folded turn has trailing same-turn content", () => {
+    const { rerender } = renderPane([
+      ...start.slice(0, 4),
+      end("interrupted"),
+      {
+        seq: 10,
+        ts,
+        type: "user_message",
+        id: "u2",
+        turnId: "b",
+        text: "Next question",
+      },
+    ]);
+    const stopped = screen.getByRole("button", { name: /Stopped/ });
+    expect(stopped.hasAttribute("data-turn-continues")).toBe(false);
+
+    rerender(
+      pane([
+        ...start,
+        end("completed"),
+        {
+          seq: 10,
+          ts,
+          type: "user_message",
+          id: "u2",
+          turnId: "b",
+          text: "Next question",
+        },
+      ]),
+    );
+    const worked = screen.getByRole("button", { name: /Worked for/ });
+    expect(worked.hasAttribute("data-turn-continues")).toBe(true);
   });
 });

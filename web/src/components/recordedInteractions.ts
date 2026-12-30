@@ -8,6 +8,7 @@ import type { QuestionReply } from "./userMessage";
 type Result = Extract<UnifiedEvent, { type: "tool_result" }>;
 export interface RecordedPrompt {
   agent: AgentId;
+  tool?: string;
   questions: RecordedQuestion[];
   text: string;
   replies?: QuestionReply[];
@@ -17,9 +18,41 @@ function answers(
   prompt: RecordedPrompt,
   result: Result,
 ): QuestionReply[] | undefined {
-  const { agent, questions } = prompt;
+  const { agent, tool, questions } = prompt;
   let values: string[];
-  if (agent === "claude") {
+  if (agent === "codex" && tool === "request_user_input") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.output);
+    } catch {
+      return;
+    }
+    const data =
+      parsed && typeof parsed === "object" && "answers" in parsed
+        ? (parsed as { answers?: unknown }).answers
+        : undefined;
+    if (
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data) ||
+      questions.some((q) => !q.id) ||
+      new Set(questions.map((q) => q.id)).size !== questions.length ||
+      Object.keys(data).length !== questions.length
+    )
+      return;
+    values = questions.map((q) => {
+      const entry = (data as Record<string, unknown>)[q.id!];
+      const list =
+        entry && typeof entry === "object" && "answers" in entry
+          ? (entry as { answers?: unknown }).answers
+          : undefined;
+      if (!Array.isArray(list) || !list.length) return "";
+      const parts = list.filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      );
+      return parts.length === list.length ? parts.join("\n") : "";
+    });
+  } else if (agent === "claude") {
     const data = result.questionAnswers;
     if (
       !data ||
@@ -73,13 +106,18 @@ export function recordedQuestions(events: UnifiedEvent[], agent: AgentId) {
           [title, ...(options ?? []).map((option) => "- " + option)].join("\n"),
         )
         .join("\n\n");
-      calls.set(event.callId, { agent, questions, text });
+      calls.set(event.callId, { agent, tool: event.name, questions, text });
     } else if (
       event.type === "assistant_text" &&
       agent === "codex" &&
       event.phase === "final"
     ) {
-      if (calls.get(event.id)?.text === event.text) mirrors.add(event.id);
+      const prompt = calls.get(event.id);
+      if (
+        prompt?.tool === "request_user_input_async" &&
+        prompt.text === event.text
+      )
+        mirrors.add(event.id);
     } else if (event.type === "tool_result") {
       const prompt = calls.get(event.callId);
       if (!prompt) continue;
@@ -87,7 +125,7 @@ export function recordedQuestions(events: UnifiedEvent[], agent: AgentId) {
         calls.delete(event.callId);
         continue;
       }
-      if (agent === "codex") {
+      if (agent === "codex" && prompt.tool === "request_user_input_async") {
         if (event.output.trim() !== '{"accepted":true}')
           calls.delete(event.callId);
       } else {
@@ -97,7 +135,9 @@ export function recordedQuestions(events: UnifiedEvent[], agent: AgentId) {
     }
   }
   if (agent === "codex")
-    for (const id of calls.keys()) if (!mirrors.has(id)) calls.delete(id);
+    for (const [id, prompt] of calls)
+      if (prompt.tool === "request_user_input_async" && !mirrors.has(id))
+        calls.delete(id);
   return calls;
 }
 

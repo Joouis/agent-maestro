@@ -1,6 +1,13 @@
+import * as os from "node:os";
+
+import { PodiumQueueStore } from "../server/utils/podiumQueueStore";
 import { logger } from "../utils/logger";
 import type { AgentDriver, ProbeOptions } from "./driver";
 import { ExternalReplies } from "./externalReplies";
+import {
+  SessionQueueManager,
+  type SessionQueueManagerOptions,
+} from "./sessionQueue";
 import {
   AgentControlError,
   type AgentId,
@@ -8,22 +15,28 @@ import {
   type AuthorizedCwdIdentity,
   type CreateSessionInput,
   type CreateSessionResult,
+  type EnqueueSessionMessageInput,
+  type EnqueueSessionMessageResult,
   type ForkSessionResult,
   type InteractionReply,
   MAX_SESSION_TITLE_LENGTH,
   type PendingInteraction,
   type PodiumSettings,
+  type QueuedMessageItem,
   type ReplyLookup,
   type ReplyStatus,
+  type ResumeSessionQueueInput,
   type SendMessageInput,
   type SendMessageResult,
   type SessionConfig,
   type SessionConfigOptions,
   type SessionDelta,
+  type SessionQueueSnapshot,
   type SessionStreamEvent,
   type UnifiedEvent,
   type UnifiedSession,
   type UpdateSessionConfigInput,
+  type UpdateSessionQueueItemResult,
   makeSessionId,
   normalizeSessionTitle,
   parseSessionId,
@@ -46,6 +59,15 @@ interface MutationIdempotencyEntry<
   expiresAt?: number;
 }
 
+interface NativeQueueIdempotencyEntry {
+  fingerprint: string;
+  status: "in_flight" | "succeeded";
+  promise?: Promise<EnqueueSessionMessageResult>;
+  item?: QueuedMessageItem;
+  expiresAt?: number;
+  timer?: NodeJS.Timeout;
+}
+
 export interface SessionHubOptions {
   /** Idle grace period after the last SSE subscriber disconnects before stopping driver watchers. */
   idleGraceMs?: number;
@@ -53,6 +75,14 @@ export interface SessionHubOptions {
   createIdempotencyTtlMs?: number;
   /** Clock injection for unit tests. */
   now?: () => number;
+  /** Override directory containing `podium-queues.json` (for isolated tests). */
+  queueHome?: string;
+  /** Inject a custom `PodiumQueueStore` instance (for unit tests). */
+  queueStore?: PodiumQueueStore;
+  /** Additional overrides forwarded to `SessionQueueManager` (for unit tests). */
+  queueManagerOptions?: Partial<
+    Omit<SessionQueueManagerOptions, "store" | "deps">
+  >;
 }
 
 function normalizeCreateConfig(
@@ -108,6 +138,11 @@ type SessionEventListener = (event: SessionStreamEvent) => void;
  */
 export class SessionHub {
   private readonly externalReplies: ExternalReplies;
+  private readonly queueManager: SessionQueueManager;
+  private readonly nativeQueueIdempotency = new Map<
+    string,
+    NativeQueueIdempotencyEntry
+  >();
   private readonly drivers = new Map<AgentId, AgentDriver>();
   private readonly globalListeners = new Map<
     GlobalListener,
@@ -127,6 +162,9 @@ export class SessionHub {
     string,
     MutationIdempotencyEntry<CreateSessionResult | ForkSessionResult>
   >();
+  private readonly inFlightDeletes = new Set<string>();
+  private readonly activeMutations = new Map<string, number>();
+  private readonly suppressedDeleteDeltas = new Map<string, SessionDelta>();
   private readonly idleGraceMs: number;
   private readonly createIdempotencyTtlMs: number;
   private readonly now: () => number;
@@ -140,9 +178,78 @@ export class SessionHub {
       options.createIdempotencyTtlMs ?? DEFAULT_CREATE_IDEMPOTENCY_TTL_MS;
     this.now = options.now ?? (() => Date.now());
     this.externalReplies = new ExternalReplies(this.now);
+    const queueStore =
+      options.queueStore ??
+      new PodiumQueueStore(options.queueHome ?? os.homedir());
+    this.queueManager = new SessionQueueManager({
+      store: queueStore,
+      now: this.now,
+      ...options.queueManagerOptions,
+      deps: {
+        getSession: (id) => this.getSession(id),
+        getPendingInteractions: (id) => this.getPendingInteractions(id),
+        hasActiveManagedTurn: (id) => this.hasActiveManagedTurn(id),
+        sendMessage: (id, input) => this.sendMessage(id, input),
+        interruptTurnDriver: (id) => this.interruptTurnDriverOnly(id),
+        emitQueueState: (id, snapshot) =>
+          this.emitSessionEvent(id, { kind: "queue_state", queue: snapshot }),
+      },
+    });
     for (const driver of drivers) {
       this.registerDriver(driver);
     }
+  }
+
+  /** Dedicated random queue-owner ID exposed on loopback `/health` responses. */
+  get queueOwnerId(): string {
+    return this.queueManager.instanceId;
+  }
+
+  /** Arms the Host message queue manager strictly after HTTP port binding. */
+  armQueueManager(port: number): Promise<void> {
+    return this.queueManager.arm(port);
+  }
+
+  /** Synchronously stops new Host queue auto-drains on shutdown. */
+  disarmQueueManager(): void {
+    this.queueManager.disarm();
+  }
+
+  /** Waits for active Host queue dispatches/writes and releases queue ownership (shutdown only). */
+  waitForIdleQueueMutations(): Promise<void> {
+    return this.queueManager.waitForIdleAndRelease();
+  }
+
+  /** Waits for in-flight Host queue drains/pauses/writes without disarming. */
+  waitForHostQueueIdle(): Promise<void> {
+    return this.queueManager.waitForIdle();
+  }
+
+  /**
+   * Synchronous read of cached Host queue state for non-blocking SSE replay.
+   * Always returns a snapshot for Host-backed sessions (including empty healthy
+   * queues) so reconnecting browser tabs clear stale drained queue state.
+   */
+  getCachedHostQueueSnapshot(
+    sessionId: string,
+    session?: UnifiedSession,
+  ): SessionQueueSnapshot | undefined {
+    const parsed = parseSessionId(sessionId);
+    const driver = parsed ? this.drivers.get(parsed.agentId) : undefined;
+    if (driver?.getSessionQueue) {
+      return undefined;
+    }
+    return this.queueManager.getCachedSnapshot(sessionId, session);
+  }
+
+  hasActiveManagedTurn(sessionId: string): boolean {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      return false;
+    }
+    return Boolean(
+      this.drivers.get(parsed.agentId)?.hasActiveManagedTurn?.(parsed.nativeId),
+    );
   }
 
   registerDriver(driver: AgentDriver): void {
@@ -154,6 +261,17 @@ export class SessionHub {
     this.drivers.set(driver.id, driver);
     driver.setOnPendingInteractionsChanged?.(() => {
       this.notifyPendingInteractionsChanged();
+    });
+    driver.setOnTurnFinished?.((event) => {
+      const sessionId = makeSessionId(driver.id, event.nativeId);
+      this.queueManager.handleTurnFinished(sessionId, event);
+    });
+    driver.setOnQueueStateChanged?.((nativeId, snapshot) => {
+      const sessionId = makeSessionId(driver.id, nativeId);
+      this.emitSessionEvent(sessionId, {
+        kind: "queue_state",
+        queue: snapshot,
+      });
     });
     if (this.watching) {
       this.startDriverWatcher(driver);
@@ -217,6 +335,8 @@ export class SessionHub {
               renameSession: false,
               configureSession: false,
               createSession: false,
+              deleteSession: false,
+              queueMessage: false,
             },
             warnings: [error instanceof Error ? error.message : String(error)],
           };
@@ -292,6 +412,13 @@ export class SessionHub {
     return driver.getEvents(parsed.nativeId, afterSeq);
   }
 
+  getTurnJournal(sessionId: string) {
+    const parsed = parseSessionId(sessionId);
+    return parsed
+      ? this.drivers.get(parsed.agentId)?.getTurnJournal?.(parsed.nativeId)
+      : undefined;
+  }
+
   getPendingInteractions(sessionId: string): PendingInteraction[] {
     const parsed = parseSessionId(sessionId);
     if (!parsed) {
@@ -312,37 +439,68 @@ export class SessionHub {
     return this.externalReplies.status(driver, sessionId, nativeId, input);
   }
 
+  private enterSessionMutation(sessionId: string): () => void {
+    if (this.inFlightDeletes.has(sessionId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Session deletion is currently in progress",
+      );
+    }
+    this.activeMutations.set(
+      sessionId,
+      (this.activeMutations.get(sessionId) ?? 0) + 1,
+    );
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const next = (this.activeMutations.get(sessionId) ?? 1) - 1;
+      if (next <= 0) {
+        this.activeMutations.delete(sessionId);
+      } else {
+        this.activeMutations.set(sessionId, next);
+      }
+    };
+  }
+
   async sendMessage(
     sessionId: string,
     input: SendMessageInput,
   ): Promise<SendMessageResult> {
-    if (input.mode === "externalReply") {
-      const parsed = parseSessionId(sessionId);
-      const driver = parsed && this.drivers.get(parsed.agentId);
-      if (!parsed || !driver) {
-        throw new AgentControlError("session_not_found", "Session not found");
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      if (input.mode === "externalReply") {
+        const parsed = parseSessionId(sessionId);
+        const driver = parsed && this.drivers.get(parsed.agentId);
+        if (!parsed || !driver) {
+          throw new AgentControlError("session_not_found", "Session not found");
+        }
+        return await this.externalReplies.send(
+          driver,
+          sessionId,
+          parsed.nativeId,
+          input,
+        );
       }
-      return this.externalReplies.send(
-        driver,
-        sessionId,
-        parsed.nativeId,
-        input,
-      );
+      if (this.externalReplies.pending(sessionId)) {
+        throw new AgentControlError(
+          "session_busy",
+          "Waiting for the external client to pick up the previous message",
+        );
+      }
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.sendMessage) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support sending messages`,
+        );
+      }
+      return await driver.sendMessage(nativeId, input);
+    } finally {
+      releaseMutation();
     }
-    if (this.externalReplies.pending(sessionId)) {
-      throw new AgentControlError(
-        "session_busy",
-        "Waiting for the external client to pick up the previous message",
-      );
-    }
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.sendMessage) {
-      throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support sending messages`,
-      );
-    }
-    return driver.sendMessage(nativeId, input);
   }
 
   async createSession(input: CreateSessionInput): Promise<CreateSessionResult> {
@@ -629,22 +787,27 @@ export class SessionHub {
     const clientRequestId = input.clientRequestId?.trim() || undefined;
 
     const executeFork = async (): Promise<ForkSessionResult> => {
-      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-      if (!driver.forkSession) {
-        throw new AgentControlError(
-          "unsupported",
-          `Agent "${driver.id}" does not support forking sessions`,
-        );
+      const releaseMutation = this.enterSessionMutation(sessionId);
+      try {
+        const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+        if (!driver.forkSession) {
+          throw new AgentControlError(
+            "unsupported",
+            `Agent "${driver.id}" does not support forking sessions`,
+          );
+        }
+        const forkedSession = await driver.forkSession(nativeId, {
+          ...(normalizedTitle ? { title: normalizedTitle } : {}),
+          canonicalCwd: input.canonicalCwd,
+          cwdIdentity: input.cwdIdentity,
+        });
+        return {
+          session: forkedSession,
+          forkedFrom: sessionId,
+        };
+      } finally {
+        releaseMutation();
       }
-      const forkedSession = await driver.forkSession(nativeId, {
-        ...(normalizedTitle ? { title: normalizedTitle } : {}),
-        canonicalCwd: input.canonicalCwd,
-        cwdIdentity: input.cwdIdentity,
-      });
-      return {
-        session: forkedSession,
-        forkedFrom: sessionId,
-      };
     };
 
     if (!clientRequestId) {
@@ -715,7 +878,7 @@ export class SessionHub {
     return promise;
   }
 
-  async interruptTurn(sessionId: string): Promise<void> {
+  private async interruptTurnDriverOnly(sessionId: string): Promise<void> {
     const { driver, nativeId } = await this.requireSessionDriver(sessionId);
     if (!driver.interruptTurn) {
       throw new AgentControlError(
@@ -726,46 +889,209 @@ export class SessionHub {
     return driver.interruptTurn(nativeId);
   }
 
+  async interruptTurn(sessionId: string): Promise<void> {
+    const parsed = parseSessionId(sessionId);
+    const knownDriver = parsed ? this.drivers.get(parsed.agentId) : undefined;
+    // Synchronously mark Host queue interrupt BEFORE any `await` so a concurrent
+    // turn completion or active queue dispatch cannot race past Stop.
+    const absorbingDispatch =
+      knownDriver && !knownDriver.getSessionQueue
+        ? this.queueManager.requestInterrupt(sessionId)
+        : false;
+
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.interruptTurn) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support interrupting turns`,
+        );
+      }
+      try {
+        return await driver.interruptTurn(nativeId);
+      } catch (error) {
+        if (
+          absorbingDispatch &&
+          error instanceof AgentControlError &&
+          error.code === "turn_not_running"
+        ) {
+          // Stop cancelled an in-flight Host queue dispatch before the driver
+          // registered a running turn; treat as a clean interrupt.
+          return;
+        }
+        throw error;
+      }
+    } finally {
+      releaseMutation();
+    }
+  }
+
   async respondInteraction(
     sessionId: string,
     requestId: string,
     reply: InteractionReply,
   ): Promise<void> {
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.respondInteraction) {
-      throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support responding to interactions`,
-      );
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.respondInteraction) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support responding to interactions`,
+        );
+      }
+      return await driver.respondInteraction(nativeId, requestId, reply);
+    } finally {
+      releaseMutation();
     }
-    return driver.respondInteraction(nativeId, requestId, reply);
   }
 
   async renameSession(
     sessionId: string,
     title: string,
   ): Promise<UnifiedSession> {
-    const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.renameSession) {
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.renameSession) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support renaming sessions`,
+        );
+      }
+      const normalized = normalizeSessionTitle(title);
+      if (!normalized) {
+        throw new AgentControlError(
+          "unsupported",
+          "Session title cannot be empty",
+        );
+      }
+      if (normalized.length > MAX_SESSION_TITLE_LENGTH) {
+        throw new AgentControlError(
+          "unsupported",
+          `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+        );
+      }
+      return await driver.renameSession(nativeId, normalized);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    if (this.disposed) {
       throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support renaming sessions`,
+        "runtime_unavailable",
+        "Session hub has been disposed",
       );
     }
-    const normalized = normalizeSessionTitle(title);
-    if (!normalized) {
+    const parsed = parseSessionId(sessionId);
+    if (!parsed) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    const driver = this.drivers.get(parsed.agentId);
+    if (!driver) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+    if (!driver.deleteSession) {
       throw new AgentControlError(
         "unsupported",
-        "Session title cannot be empty",
+        `Agent "${driver.id}" does not support deleting sessions`,
       );
     }
-    if (normalized.length > MAX_SESSION_TITLE_LENGTH) {
+    // Perform all preflight checks and reserve `inFlightDeletes` strictly
+    // BEFORE entering `try / finally`, so a rejected concurrent Delete never
+    // clears the first caller's reservation.
+    if (
+      this.inFlightDeletes.has(sessionId) ||
+      (this.activeMutations.get(sessionId) ?? 0) > 0
+    ) {
       throw new AgentControlError(
-        "unsupported",
-        `Session title must be ${MAX_SESSION_TITLE_LENGTH} characters or fewer`,
+        "session_busy",
+        "Another operation is currently in progress for this session",
       );
     }
-    return driver.renameSession(nativeId, normalized);
+    if (this.externalReplies.pending(sessionId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "Waiting for the external client to pick up the previous message",
+      );
+    }
+    if (this.queueManager.isDispatching(sessionId)) {
+      throw new AgentControlError(
+        "session_busy",
+        "A queued message is currently being sent for this session",
+      );
+    }
+
+    this.inFlightDeletes.add(sessionId);
+    this.suppressedDeleteDeltas.delete(sessionId);
+
+    let succeeded = false;
+    let caughtError: unknown;
+    let hasError = false;
+    let recovered: UnifiedSession | undefined;
+    let bufferedDelta: SessionDelta | undefined;
+
+    try {
+      try {
+        await driver.deleteSession(parsed.nativeId);
+        succeeded = true;
+        this.externalReplies.clearSession(sessionId);
+        this.suppressedDeleteDeltas.delete(sessionId);
+        if (!driver.getSessionQueue) {
+          await this.queueManager.clearSessionOnDelete(sessionId);
+        }
+      } catch (error: unknown) {
+        caughtError = error;
+        hasError = true;
+        const shouldRecover =
+          !(error instanceof AgentControlError) ||
+          error.runtimeReleased === true;
+        if (shouldRecover) {
+          try {
+            recovered = await driver.getSession(parsed.nativeId);
+          } catch (recoverErr) {
+            logger.warn(
+              `SessionHub deleteSession recovery getSession failed for ${sessionId}:`,
+              recoverErr,
+            );
+          }
+        }
+        bufferedDelta = this.suppressedDeleteDeltas.get(sessionId);
+        this.suppressedDeleteDeltas.delete(sessionId);
+      }
+    } finally {
+      this.inFlightDeletes.delete(sessionId);
+      this.suppressedDeleteDeltas.delete(sessionId);
+    }
+
+    // Emit strictly AFTER `try / finally` releases `inFlightDeletes` once, so
+    // synchronous globalListeners starting another Delete cannot have their
+    // new reservation cleared by an outer `finally`.
+    if (succeeded) {
+      this.emitGlobal({
+        type: "session_removed",
+        sessionId,
+        deleted: true,
+      });
+      return;
+    }
+
+    if (recovered && recovered.id === sessionId) {
+      this.emitGlobal({
+        type: "session_upsert",
+        sessionId,
+        session: recovered,
+      });
+    } else if (bufferedDelta) {
+      this.emitGlobal(bufferedDelta);
+    }
+
+    if (hasError) {
+      throw caughtError;
+    }
   }
 
   async getAgentConfigOptions(agentId: AgentId): Promise<SessionConfigOptions> {
@@ -803,24 +1129,275 @@ export class SessionHub {
     sessionId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (!driver.updateSessionConfig) {
+        throw new AgentControlError(
+          "unsupported",
+          `Agent "${driver.id}" does not support changing session configuration`,
+        );
+      }
+      if (
+        patch.model === undefined &&
+        patch.effort === undefined &&
+        patch.permissionMode === undefined
+      ) {
+        throw new AgentControlError(
+          "unsupported",
+          "At least one configuration field (model, effort, or permissionMode) must be provided",
+        );
+      }
+      return await driver.updateSessionConfig(nativeId, patch);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async getSessionQueue(sessionId: string): Promise<SessionQueueSnapshot> {
     const { driver, nativeId } = await this.requireSessionDriver(sessionId);
-    if (!driver.updateSessionConfig) {
+    if (driver.getSessionQueue) {
+      return driver.getSessionQueue(nativeId);
+    }
+    return this.queueManager.getSessionQueue(sessionId);
+  }
+
+  async enqueueSessionMessage(
+    sessionId: string,
+    input: EnqueueSessionMessageInput,
+  ): Promise<EnqueueSessionMessageResult> {
+    if (this.disposed) {
       throw new AgentControlError(
-        "unsupported",
-        `Agent "${driver.id}" does not support changing session configuration`,
+        "runtime_unavailable",
+        "Session hub has been disposed",
       );
     }
-    if (
-      patch.model === undefined &&
-      patch.effort === undefined &&
-      patch.permissionMode === undefined
-    ) {
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (driver.enqueueSessionMessage) {
+        const trimmedText = input.text.trim();
+        if (!trimmedText) {
+          throw new AgentControlError(
+            "unsupported",
+            "Message text cannot be empty",
+          );
+        }
+        const clientRequestId = input.clientRequestId?.trim() || undefined;
+        if (!clientRequestId) {
+          return await driver.enqueueSessionMessage(nativeId, {
+            text: trimmedText,
+          });
+        }
+        this.pruneExpiredNativeQueueIdempotency();
+        const key = `${sessionId}:${clientRequestId}`;
+        const fingerprint = JSON.stringify({ sessionId, text: trimmedText });
+        const existing = this.nativeQueueIdempotency.get(key);
+        if (existing) {
+          if (existing.fingerprint !== fingerprint) {
+            throw new AgentControlError(
+              "idempotency_conflict",
+              "clientRequestId was already used with a different queued message",
+            );
+          }
+          if (existing.status === "in_flight" && existing.promise) {
+            const joined = await existing.promise;
+            return { ...joined, deduplicated: true };
+          }
+          if (existing.status === "succeeded" && existing.item) {
+            const latest = driver.getSessionQueue
+              ? await driver.getSessionQueue(nativeId)
+              : await this.queueManager.getSessionQueue(sessionId);
+            return {
+              item: existing.item,
+              queue: latest,
+              deduplicated: true,
+            };
+          }
+        }
+        if (
+          this.nativeQueueIdempotency.size >= MAX_ACTIVE_IDEMPOTENCY_ENTRIES
+        ) {
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Too many concurrent or recently settled queue requests; please retry shortly",
+          );
+        }
+        const entry: NativeQueueIdempotencyEntry = {
+          fingerprint,
+          status: "in_flight",
+        };
+        const promise = driver
+          .enqueueSessionMessage(nativeId, {
+            text: trimmedText,
+            clientRequestId,
+          })
+          .then((result) => {
+            if (this.nativeQueueIdempotency.get(key) === entry) {
+              if (this.disposed || this.createIdempotencyTtlMs <= 0) {
+                this.deleteNativeQueueIdempotencyEntry(key, entry);
+              } else {
+                entry.status = "succeeded";
+                entry.item = result.item;
+                entry.promise = undefined;
+                entry.expiresAt = this.now() + this.createIdempotencyTtlMs;
+                const timer = setTimeout(() => {
+                  this.deleteNativeQueueIdempotencyEntry(key, entry);
+                }, this.createIdempotencyTtlMs);
+                timer.unref?.();
+                entry.timer = timer;
+              }
+            }
+            return result;
+          })
+          .catch((error: unknown) => {
+            this.deleteNativeQueueIdempotencyEntry(key, entry);
+            throw error;
+          });
+        entry.promise = promise;
+        this.nativeQueueIdempotency.set(key, entry);
+        return await promise;
+      }
+      return await this.queueManager.enqueueMessage(sessionId, input);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async updateSessionQueueItem(
+    sessionId: string,
+    itemId: string,
+    text: string,
+  ): Promise<UpdateSessionQueueItemResult> {
+    if (this.disposed) {
       throw new AgentControlError(
-        "unsupported",
-        "At least one configuration field (model, effort, or permissionMode) must be provided",
+        "runtime_unavailable",
+        "Session hub has been disposed",
       );
     }
-    return driver.updateSessionConfig(nativeId, patch);
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (driver.updateSessionQueueItem) {
+        return await driver.updateSessionQueueItem(nativeId, itemId, text);
+      }
+      return await this.queueManager.updateQueueItem(sessionId, itemId, text);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async deleteSessionQueueItem(
+    sessionId: string,
+    itemId: string,
+  ): Promise<SessionQueueSnapshot> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session hub has been disposed",
+      );
+    }
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (driver.deleteSessionQueueItem) {
+        return await driver.deleteSessionQueueItem(nativeId, itemId);
+      }
+      return await this.queueManager.deleteQueueItem(sessionId, itemId);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async reorderSessionQueue(
+    sessionId: string,
+    itemIds: string[],
+  ): Promise<SessionQueueSnapshot> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session hub has been disposed",
+      );
+    }
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (driver.reorderSessionQueue) {
+        return await driver.reorderSessionQueue(nativeId, itemIds);
+      }
+      return await this.queueManager.reorderQueue(sessionId, itemIds);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async resumeSessionQueue(
+    sessionId: string,
+    input?: ResumeSessionQueueInput,
+  ): Promise<SessionQueueSnapshot> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session hub has been disposed",
+      );
+    }
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (driver.resumeSessionQueue) {
+        return await driver.resumeSessionQueue(nativeId, input);
+      }
+      return await this.queueManager.resumeQueue(sessionId, input);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  async clearSessionQueue(sessionId: string): Promise<SessionQueueSnapshot> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Session hub has been disposed",
+      );
+    }
+    const releaseMutation = this.enterSessionMutation(sessionId);
+    try {
+      const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      if (driver.clearSessionQueue) {
+        return await driver.clearSessionQueue(nativeId);
+      }
+      return await this.queueManager.clearQueue(sessionId);
+    } finally {
+      releaseMutation();
+    }
+  }
+
+  private deleteNativeQueueIdempotencyEntry(
+    key: string,
+    entry?: NativeQueueIdempotencyEntry,
+  ): void {
+    const current = this.nativeQueueIdempotency.get(key);
+    if (!current || (entry && current !== entry)) {
+      return;
+    }
+    if (current.timer) {
+      clearTimeout(current.timer);
+      current.timer = undefined;
+    }
+    this.nativeQueueIdempotency.delete(key);
+  }
+
+  private pruneExpiredNativeQueueIdempotency(): void {
+    const now = this.now();
+    for (const [key, entry] of this.nativeQueueIdempotency.entries()) {
+      if (
+        entry.status !== "in_flight" &&
+        entry.expiresAt !== undefined &&
+        entry.expiresAt <= now
+      ) {
+        this.deleteNativeQueueIdempotencyEntry(key, entry);
+      }
+    }
   }
 
   private async requireSessionDriver(
@@ -939,6 +1516,7 @@ export class SessionHub {
     if (this.disposed) {
       return;
     }
+    this.queueManager.onPendingInteractionsSettled();
     this.maybeScheduleStop();
   }
 
@@ -1003,6 +1581,7 @@ export class SessionHub {
   /** Immediately stop all watchers, clear pending timers, and dispose driver runtimes. */
   dispose(): void {
     this.disposed = true;
+    this.queueManager.disarm();
     if (this.stopTimer) {
       clearTimeout(this.stopTimer);
       this.stopTimer = undefined;
@@ -1025,6 +1604,9 @@ export class SessionHub {
     this.sessionListeners.clear();
     this.externalReplies.dispose();
     this.mutationIdempotency.clear();
+    for (const key of Array.from(this.nativeQueueIdempotency.keys())) {
+      this.deleteNativeQueueIdempotencyEntry(key);
+    }
     for (const cb of Array.from(this.disposeListeners)) {
       this.disposeListeners.delete(cb);
       try {
@@ -1142,6 +1724,15 @@ export class SessionHub {
   }
 
   private emitGlobal(delta: SessionDelta): void {
+    if (
+      this.inFlightDeletes.has(delta.sessionId) &&
+      !(delta.type === "session_removed" && delta.deleted === true)
+    ) {
+      // Buffer only the latest suppressed frame while delete is in flight so
+      // concurrent approvals / external removals can be replayed if delete fails.
+      this.suppressedDeleteDeltas.set(delta.sessionId, delta);
+      return;
+    }
     if (delta.type === "session_removed") {
       for (const entry of this.mutationIdempotency.values()) {
         if (
@@ -1154,6 +1745,13 @@ export class SessionHub {
           }
         }
       }
+    }
+    if (
+      delta.type === "session_upsert" &&
+      delta.session &&
+      this.sessionListeners.has(delta.sessionId)
+    ) {
+      this.queueManager.notifySessionStateChanged(delta.session);
     }
     for (const listener of this.globalListeners.keys()) {
       try {

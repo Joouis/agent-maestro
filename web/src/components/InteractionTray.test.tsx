@@ -356,8 +356,12 @@ it("keeps a pending response across a detour and ignores completion after an own
       />,
     );
   const view = show();
+  // Single-choice question submits immediately when an option is clicked.
   fireEvent.click(screen.getByText("Second"));
-  fireEvent.click(screen.getByText("Submit"));
+  expect(respond).toHaveBeenCalledExactlyOnceWith("second", {
+    kind: "user_input",
+    answers: { q: ["b"] },
+  });
   view.unmount();
   const restored = show();
   expect(screen.getByText("Submit")).toHaveProperty("disabled", true);
@@ -403,10 +407,11 @@ it.each([false, true])(
         />,
       );
     const view = open();
-    fireEvent.click(screen.getByText("Second"));
-    fireEvent.click(
-      screen.getByRole("button", { name: cancel ? "Stop turn" : "Submit" }),
-    );
+    if (cancel) {
+      fireEvent.click(screen.getByRole("button", { name: "Stop turn" }));
+    } else {
+      fireEvent.click(screen.getByText("Second"));
+    }
     view.unmount();
     open();
     await act(async () => finish());
@@ -549,7 +554,7 @@ it("combines checked options with a custom answer and keeps selections after a f
   });
 });
 
-it("keeps a typed answer with its own question and waits for every required answer", () => {
+it("steps through multi-question prompts one at a time, supports going back, and waits for every required answer", () => {
   const respond = vi.fn().mockResolvedValue(undefined);
   const request: PendingInteraction = {
     ...choose,
@@ -565,23 +570,39 @@ it("keeps a typed answer with its own question and waits for every required answ
     ],
   };
   render(<InteractionTray interactions={[request]} onRespond={respond} />);
+  expect(screen.getByText("Question 1 of 2")).toBeTruthy();
   const folder = within(screen.getByRole("group", { name: /Which folder/ }));
   expect(folder.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole("group", { name: /What name/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Previous" })).toBeNull();
+  // Answering Q1 automatically advances to Q2 without submitting yet.
+  fireEvent.click(folder.getByRole("button", { name: "Second" }));
+  expect(respond).not.toHaveBeenCalled();
+  expect(screen.getByText("Question 2 of 2")).toBeTruthy();
   const name = within(
     screen.getByRole("group", { name: /What name/ }),
   ).getByRole("textbox");
-  fireEvent.change(name, { target: { value: "draft" } });
   const submit = screen.getByRole("button", { name: "Submit" });
   expect(submit).toHaveProperty("disabled", true);
-  fireEvent.click(folder.getByRole("button", { name: "Second" }));
-  fireEvent.click(submit);
+  fireEvent.change(name, { target: { value: "draft" } });
+  expect(submit).toHaveProperty("disabled", false);
+  // Navigating back to Q1 preserves the choice and allows changing it.
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+  expect(screen.getByText("Question 1 of 2")).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: "Second" }).getAttribute("aria-pressed"),
+  ).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "First" }));
+  expect(screen.getByText("Question 2 of 2")).toBeTruthy();
+  expect(screen.getByLabelText("What name?")).toHaveProperty("value", "draft");
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   expect(respond).toHaveBeenCalledExactlyOnceWith("second", {
     kind: "user_input",
-    answers: { q: ["b"], name: ["draft"] },
+    answers: { q: ["a"], name: ["draft"] },
   });
 });
 
-it("waits for an explicit choice and restores only matching nonsecret question fields", () => {
+it("restores only matching nonsecret question fields across multi-question steps", () => {
   const drafts = new ReplyDrafts();
   const respond = vi.fn().mockResolvedValue(undefined);
   const item = {
@@ -605,57 +626,140 @@ it("waits for an explicit choice and restores only matching nonsecret question f
         onRespond={respond}
       />,
     );
-  const a = show(choose);
-  expect(screen.getByText("Submit")).toHaveProperty("disabled", true);
+  const a = show(item);
+  expect(screen.getByText("Question 1 of 2")).toBeTruthy();
   fireEvent.click(screen.getByText("Second"));
+  expect(respond).not.toHaveBeenCalled();
+  expect(screen.getByText("Question 2 of 2")).toBeTruthy();
+  expect(screen.getByText("Submit")).toHaveProperty("disabled", true);
+  fireEvent.change(screen.getByLabelText("Private answer"), {
+    target: { value: "test only" },
+  });
   expect(screen.getByText("Submit")).toHaveProperty("disabled", false);
   a.unmount();
-  const b = show(choose);
+  // Remounting restores Q1 selection and lands on unanswered secret Q2.
+  const b = show(item);
+  expect(screen.getByText("Question 2 of 2")).toBeTruthy();
+  expect(screen.getByLabelText("Private answer")).toHaveProperty("value", "");
+  expect(screen.getByText("Submit")).toHaveProperty("disabled", true);
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
   expect(
     screen.getByRole("button", { name: "Second" }).getAttribute("aria-pressed"),
   ).toBe("true");
   b.unmount();
-  const c = show(item);
+  // A different question signature drops the saved draft.
+  const c = show(choose);
   expect(
     screen.getByRole("button", { name: "Second" }).getAttribute("aria-pressed"),
   ).toBe("false");
-  fireEvent.change(screen.getByLabelText("Which folder?"), {
-    target: { value: "docs" },
-  });
-  fireEvent.change(screen.getByLabelText("Private answer"), {
-    target: { value: "test only" },
-  });
   c.unmount();
-  const d = show(item);
-  expect(screen.getByLabelText("Which folder?")).toHaveProperty(
-    "value",
-    "docs",
-  );
-  expect(screen.getByLabelText("Private answer")).toHaveProperty("value", "");
-  expect(screen.getByText("Submit")).toHaveProperty("disabled", true);
+  // A different session does not share answers.
+  const d = show({ ...item, sessionId: "codex:other" });
+  expect(screen.getByText("Question 1 of 2")).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: "Second" }).getAttribute("aria-pressed"),
+  ).toBe("false");
   d.unmount();
-  const e = show({ ...item, sessionId: "codex:other" });
-  expect(screen.getByLabelText("Which folder?")).toHaveProperty("value", "");
-  e.unmount();
   drafts.clear();
   show(item);
-  expect(screen.getByLabelText("Which folder?")).toHaveProperty("value", "");
+  expect(screen.getByText("Question 1 of 2")).toBeTruthy();
   expect(respond).not.toHaveBeenCalled();
 });
 
-it("clears the previous single choice when a custom answer is edited or erased", async () => {
+it("clears the previous single choice when a custom answer is edited or erased in a multi-question prompt", async () => {
   const onRespond = vi.fn().mockResolvedValue(undefined);
-  render(<InteractionTray interactions={[choose]} onRespond={onRespond} />);
+  const twoStep: PendingInteraction = {
+    ...choose,
+    questions: [
+      choose.questions![0],
+      {
+        id: "second_q",
+        header: "Mode",
+        question: "Which mode?",
+        options: [
+          { id: "fast", label: "Fast" },
+          { id: "safe", label: "Safe" },
+        ],
+      },
+    ],
+  };
+  render(<InteractionTray interactions={[twoStep]} onRespond={onRespond} />);
   fireEvent.click(screen.getByText("First"));
+  // Advances to step 2; step back to step 1.
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+  expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
   const input = screen.getByLabelText("Which folder?");
+  // Keyboard focus alone keeps the selected option intact; clicking into the input clears it.
+  fireEvent.focus(input);
+  expect(
+    screen.getByRole("button", { name: "First" }).getAttribute("aria-pressed"),
+  ).toBe("true");
+  fireEvent.pointerDown(input);
+  expect(
+    screen.getByRole("button", { name: "First" }).getAttribute("aria-pressed"),
+  ).toBe("false");
+  expect(screen.getByRole("button", { name: "Next" })).toHaveProperty(
+    "disabled",
+    true,
+  );
   fireEvent.change(input, { target: { value: "notes" } });
   fireEvent.change(input, { target: { value: "" } });
-  expect(screen.getByText("Submit")).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "Next" })).toHaveProperty(
+    "disabled",
+    true,
+  );
   fireEvent.click(screen.getByText("Second"));
+  expect(screen.getByText("Question 2 of 2")).toBeTruthy();
+  fireEvent.click(screen.getByText("Safe"));
+  expect(onRespond).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Submit"));
   expect(onRespond).toHaveBeenCalledExactlyOnceWith("second", {
     kind: "user_input",
+    answers: { q: ["b"], second_q: ["safe"] },
+  });
+});
+
+it("does not re-submit a single-choice question on option click while delivery is uncertain", async () => {
+  const drafts = new ReplyDrafts();
+  const onRespond = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("lost response"))
+    .mockResolvedValue(undefined);
+  render(
+    <InteractionTray
+      drafts={drafts}
+      interactions={[choose]}
+      onRespond={onRespond}
+    />,
+  );
+  fireEvent.click(screen.getByText("First"));
+  await screen.findByText(/Delivery unconfirmed/);
+  expect(onRespond).toHaveBeenCalledOnce();
+  expect(screen.getByText("Second").closest("button")).toHaveProperty(
+    "disabled",
+    true,
+  );
+  fireEvent.click(screen.getByText("Enable retry"));
+  fireEvent.click(screen.getByText("Second"));
+  await screen.findByText("Answer sent.");
+  expect(onRespond).toHaveBeenLastCalledWith("second", {
+    kind: "user_input",
     answers: { q: ["b"] },
+  });
+});
+
+it("hides Submit on a single-choice question without a custom answer input", () => {
+  const onRespond = vi.fn().mockResolvedValue(undefined);
+  const presetOnly: PendingInteraction = {
+    ...choose,
+    questions: [{ ...choose.questions![0], allowCustomAnswer: false }],
+  };
+  render(<InteractionTray interactions={[presetOnly]} onRespond={onRespond} />);
+  expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "First" }));
+  expect(onRespond).toHaveBeenCalledExactlyOnceWith("second", {
+    kind: "user_input",
+    answers: { q: ["a"] },
   });
 });
 

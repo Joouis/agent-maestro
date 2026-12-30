@@ -42,6 +42,75 @@ afterEach(() => {
 });
 
 describe("Podium turn paging", () => {
+  it("resets a generation-bound request when a peer returns a legacy array", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(page(1, 2)));
+    const reset = vi.fn(),
+      commit = vi.fn();
+    const { result } = renderHook(() => {
+      const [events, set] = useState([event(3)]);
+      const earlier = useEarlierTurns(
+        "ep:p:codex:s",
+        3,
+        set,
+        undefined,
+        "g",
+        commit,
+        reset,
+      );
+      return { events, earlier };
+    });
+    await act(async () => result.current.earlier?.load());
+    expect(reset).toHaveBeenCalledOnce();
+    expect(commit).not.toHaveBeenCalled();
+    expect(result.current.events).toEqual([event(3)]);
+  });
+
+  it("rejects a mismatched page and ignores an old subscription on a delayed response", async () => {
+    const late = deferredPage();
+    const fetchPage = vi
+      .fn()
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(
+        Response.json({ generation: "old", events: [event(1)], outcomes: [] }),
+      );
+    vi.stubGlobal("fetch", fetchPage);
+    const commit = vi.fn(),
+      reset = vi.fn();
+    const { result, rerender } = renderHook(
+      (generation: string) => {
+        const [events, setEvents] = useState([event(3)]);
+        const earlier = useEarlierTurns(
+          "codex:local",
+          3,
+          setEvents,
+          undefined,
+          generation,
+          commit,
+          reset,
+        );
+        return { events, earlier };
+      },
+      { initialProps: "old" },
+    );
+    let pending: Promise<void> | undefined;
+    act(() => {
+      pending = result.current.earlier?.load();
+    });
+    rerender("new");
+    await act(async () => {
+      late.resolve(
+        Response.json({ generation: "old", events: [event(2)], outcomes: [] }),
+      );
+      await pending;
+    });
+    await act(async () => result.current.earlier?.load());
+    expect(fetchPage.mock.calls[1][0]).toContain(
+      "includeOutcomes=1&generation=new",
+    );
+    expect(result.current.events.map((e) => e.seq)).toEqual([3]);
+    expect(commit).not.toHaveBeenCalled();
+    expect(reset).toHaveBeenCalledOnce();
+  });
   it("limits cold replays, extends for a saved anchor, and never clips reconnects", () => {
     const path = "/api/v1/sessions/codex%3Alocal/events?stream=1&afterSeq=";
     expect(getSessionEventsStreamUrl("codex:local", 0)).toBe(
@@ -49,6 +118,9 @@ describe("Podium turn paging", () => {
     );
     expect(getSessionEventsStreamUrl("codex:local", 0, 29, "user:a&b")).toBe(
       path + "0&turnLimit=5&includeSeq=29&anchorKey=user%3Aa%26b",
+    );
+    expect(getSessionEventsStreamUrl("codex:local", 0, 29, "tools:edit")).toBe(
+      path + "0&turnLimit=5&includeSeq=29&anchorKey=tool%3Aedit",
     );
     expect(getSessionEventsStreamUrl("codex:local", 0, 29)).toBe(
       path + "0&turnLimit=5&includeSeq=29",

@@ -30,6 +30,7 @@ import {
   type AgentControlErrorCode,
   type PodiumSettings,
   type SessionDelta,
+  type SessionQueueSnapshot,
   type SessionStreamEvent,
   isValidEndpointId,
   parseFederatedSessionId,
@@ -42,6 +43,7 @@ import {
   MAX_UNIFIED_SESSIONS,
 } from "../endpoints/endpointManager";
 import type { PeerSseStreamControls } from "../endpoints/safePeerTransport";
+import { isDirectLocalRequest } from "../middleware/localRequest";
 import { getEffectiveBrowserOrigin } from "../middleware/originMiddleware";
 import {
   type NotificationManager,
@@ -58,9 +60,13 @@ import {
   CreateSessionResponseSchema,
   DeleteEndpointResponseSchema,
   DeletePushSubscriptionResponseSchema,
+  DeleteSessionQuerySchema,
+  DeleteSessionResponseSchema,
   EndpointPublicViewSchema,
   EndpointTestResponseSchema,
   EndpointsListResponseSchema,
+  EnqueueSessionMessageRequestSchema,
+  EnqueueSessionMessageResponseSchema,
   ForkSessionRequestSchema,
   ForkSessionResponseSchema,
   InteractionReplyRequestSchema,
@@ -77,21 +83,28 @@ import {
   PushSubscriptionPublicViewSchema,
   PushTestResponseSchema,
   RenameSessionRequestSchema,
+  ReorderSessionQueueRequestSchema,
   ReplyLookupSchema,
   ReplyStatusSchema,
+  ResumeSessionQueueRequestSchema,
   SendMessageRequestSchema,
   SendMessageResponseSchema,
   SessionConfigOptionsSchema,
   SessionPreviewRequestSchema,
   SessionPreviewSchema,
   SessionProjectsSchema,
+  SessionQueueMutationResponseSchema,
+  SessionQueueSnapshotSchema,
   TestEndpointRequestSchema,
+  TranscriptPageSchema,
   UnifiedEventSchema,
   UnifiedSessionSchema,
   UpdateEndpointRequestSchema,
   UpdatePodiumSettingsRequestSchema,
   UpdatePushSubscriptionRequestSchema,
   UpdateSessionConfigRequestSchema,
+  UpdateSessionQueueItemRequestSchema,
+  UpdateSessionQueueItemResponseSchema,
   UpdateWorkspaceAccessSchema,
   UpsertPushSubscriptionRequestSchema,
   VapidKeyResponseSchema,
@@ -104,7 +117,10 @@ import {
   modelPreferencesSchema,
   pinSchema,
 } from "../utils/podiumPreferences";
-import { readSessionPreview } from "../utils/sessionPreview";
+import {
+  readCodexVisualization,
+  readSessionPreview,
+} from "../utils/sessionPreview";
 import { sessionProjects } from "../utils/sessionProjects";
 import { transcriptWindow } from "../utils/transcriptWindow";
 
@@ -203,6 +219,7 @@ export interface PodiumRoutesOptions {
   setAllowOutsideWorkspaceAccess?: (enabled: boolean) => Promise<void>;
   /** Returns resolved agent storage homes (excluded from eligible recent dirs). */
   getAgentHomes?: () => string[];
+  getCodexHome?: () => string;
   /** Optional platform override for deterministic cross-platform tests. */
   platform?: NodeJS.Platform;
   /** Optional homedir override for deterministic tests. */
@@ -761,7 +778,7 @@ const previewSessionRoute = createRoute({
   method: "post",
   path: "/sessions/{id}/preview",
   tags: ["Podium"],
-  summary: "Preview a current workspace file on the session owner",
+  summary: "Preview a file on the session owner",
   request: {
     params: z.object({ id: z.string().min(1) }),
     body: {
@@ -865,6 +882,30 @@ const renameSessionRoute = createRoute({
   },
 });
 
+const deleteSessionRoute = createRoute({
+  method: "delete",
+  path: "/sessions/{id}",
+  tags: ["Podium"],
+  summary: "Permanently delete an agent session from its native storage",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    query: DeleteSessionQuerySchema,
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: DeleteSessionResponseSchema,
+        },
+      },
+      description: "Session permanently deleted",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
 const getSessionConfigOptionsRoute = createRoute({
   method: "get",
   path: "/sessions/{id}/config-options",
@@ -931,6 +972,9 @@ const getSessionEventsRoute = createRoute({
     }),
     query: z.object({
       afterSeq: z.coerce.number().int().min(0).optional(),
+      outcomeFrom: z.coerce.number().int().positive().optional(),
+      includeOutcomes: z.literal("1").optional(),
+      generation: z.string().min(1).max(128).optional(),
       stream: z.string().optional(),
       turnLimit: z.coerce.number().int().min(1).max(50).optional().openapi({
         description:
@@ -954,7 +998,7 @@ const getSessionEventsRoute = createRoute({
     200: {
       content: {
         "application/json": {
-          schema: z.array(UnifiedEventSchema),
+          schema: z.union([z.array(UnifiedEventSchema), TranscriptPageSchema]),
         },
         "text/event-stream": {
           schema: z.string(),
@@ -1090,6 +1134,210 @@ const respondInteractionRoute = createRoute({
         },
       },
       description: "Interaction response delivered",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const getSessionQueueRoute = createRoute({
+  method: "get",
+  path: "/sessions/{id}/queue",
+  tags: ["Podium"],
+  summary: "Get the current queued messages snapshot for a session",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: SessionQueueSnapshotSchema,
+        },
+      },
+      description: "Current session queue snapshot",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const enqueueSessionMessageRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/queue",
+  tags: ["Podium"],
+  summary: "Append a follow-up message to a session queue",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: EnqueueSessionMessageRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: EnqueueSessionMessageResponseSchema,
+        },
+      },
+      description:
+        "Idempotent replay of an already queued message and updated queue snapshot",
+    },
+    201: {
+      content: {
+        "application/json": {
+          schema: EnqueueSessionMessageResponseSchema,
+        },
+      },
+      description: "Newly queued message item and updated queue snapshot",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const updateSessionQueueItemRoute = createRoute({
+  method: "patch",
+  path: "/sessions/{id}/queue/{itemId}",
+  tags: ["Podium"],
+  summary: "Edit the text of a queued message",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+      itemId: z.string().min(1).max(256),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: UpdateSessionQueueItemRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: UpdateSessionQueueItemResponseSchema,
+        },
+      },
+      description: "Updated queued message item and queue snapshot",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const deleteSessionQueueItemRoute = createRoute({
+  method: "delete",
+  path: "/sessions/{id}/queue/{itemId}",
+  tags: ["Podium"],
+  summary: "Remove a queued message from a session queue",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+      itemId: z.string().min(1).max(256),
+    }),
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: SessionQueueMutationResponseSchema,
+        },
+      },
+      description: "Updated session queue snapshot",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const reorderSessionQueueRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/queue/reorder",
+  tags: ["Podium"],
+  summary: "Reorder queued messages for a session",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: ReorderSessionQueueRequestSchema,
+        },
+      },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: SessionQueueMutationResponseSchema,
+        },
+      },
+      description: "Reordered session queue snapshot",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const resumeSessionQueueRoute = createRoute({
+  method: "post",
+  path: "/sessions/{id}/queue/resume",
+  tags: ["Podium"],
+  summary: "Resume a paused host queue or start the next native queued message",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+    body: {
+      content: {
+        "application/json": {
+          schema: ResumeSessionQueueRequestSchema,
+        },
+      },
+      required: false,
+    },
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: SessionQueueMutationResponseSchema,
+        },
+      },
+      description: "Updated session queue snapshot after resume/start",
+    },
+    ...FEDERATION_ERROR_RESPONSES,
+  },
+});
+
+const clearSessionQueueRoute = createRoute({
+  method: "delete",
+  path: "/sessions/{id}/queue",
+  tags: ["Podium"],
+  summary: "Clear queued messages for a session",
+  request: {
+    params: z.object({
+      id: z.string().min(1),
+    }),
+  },
+  responses: {
+    200: {
+      content: {
+        "application/json": {
+          schema: SessionQueueMutationResponseSchema,
+        },
+      },
+      description: "Cleared session queue snapshot",
     },
     ...FEDERATION_ERROR_RESPONSES,
   },
@@ -1281,9 +1529,10 @@ const uninstallClaudeHookRoute = createRoute({
 
 function controlErrorStatus(
   code: AgentControlErrorCode,
-): 400 | 403 | 404 | 409 | 503 {
+): 400 | 403 | 404 | 409 | 503 | 504 {
   switch (code) {
     case "session_not_found":
+    case "queue_item_not_found":
       return 404;
     case "unsupported":
     case "invalid_cwd":
@@ -1295,10 +1544,13 @@ function controlErrorStatus(
     case "interaction_not_found":
     case "turn_not_running":
     case "turn_in_progress":
+    case "queue_conflict":
       return 409;
     case "delivery_unconfirmed":
     case "runtime_unavailable":
       return 503;
+    case "endpoint_outcome_unknown":
+      return 504;
   }
 }
 
@@ -1453,7 +1705,7 @@ function toHookConfigErrorResponse(
   if (error instanceof AgentControlError) {
     const status = controlErrorStatus(error.code);
     return {
-      status: status === 403 || status === 404 ? 500 : status,
+      status: status === 403 || status === 404 || status === 504 ? 500 : status,
       body: { message: error.message, code: error.code },
     };
   }
@@ -2665,12 +2917,22 @@ export function registerPodiumRoutes(
           404,
         );
       }
+      if ("kind" in input) {
+        const preview = await readCodexVisualization(
+          options.getCodexHome?.(),
+          row,
+          input,
+          () => resolveHub().getEvents(target.localSessionId),
+        );
+        return c.json(preview, 200);
+      }
       const preview = await readSessionPreview(
         row.cwd,
         input,
         getWorkspaceFolders(),
         {
           allowOutside: getAllowOutsideWorkspaceAccess(),
+          directLocal: isDirectLocalRequest(c),
           host: owner.hostname,
         },
       );
@@ -2715,13 +2977,16 @@ export function registerPodiumRoutes(
     }
   });
 
-  // Normalize empty/whitespace POST bodies on `/sessions/:id/fork` before
-  // `@hono/zod-openapi` runs JSON validation so callers can send empty bodies
-  // with or without `Content-Type: application/json`. Uses a single-pass peek
-  // (up to 1024 bytes) and forwards any unread chunks cleanly without `.clone()`
-  // tee cancellation deadlocks on chunked requests.
-  const FORK_EMPTY_BODY_PEEK_BYTES = 1024;
-  app.use("/sessions/:id/fork", async (c, next) => {
+  // Normalize empty/whitespace POST bodies on optional-body routes (`/sessions/:id/fork`
+  // and `/sessions/:id/queue/resume`) before `@hono/zod-openapi` runs JSON validation
+  // so callers can send empty bodies with or without `Content-Type: application/json`.
+  // Uses a single-pass peek (up to 1024 bytes) and forwards any unread chunks cleanly
+  // without `.clone()` tee cancellation deadlocks on chunked requests.
+  const OPTIONAL_JSON_BODY_PEEK_BYTES = 1024;
+  const normalizeOptionalJsonBody: Parameters<typeof app.use>[1] = async (
+    c,
+    next,
+  ) => {
     if (c.req.method === "POST") {
       const contentLengthHeader = c.req.raw.headers
         .get("content-length")
@@ -2753,7 +3018,7 @@ export function registerPodiumRoutes(
         replaceRawRequest(buildEmptyJsonRequest());
       } else if (
         Number.isNaN(declaredLen) ||
-        (declaredLen > 0 && declaredLen <= FORK_EMPTY_BODY_PEEK_BYTES)
+        (declaredLen > 0 && declaredLen <= OPTIONAL_JSON_BODY_PEEK_BYTES)
       ) {
         const reader = c.req.raw.body.getReader();
         let readBytes = 0;
@@ -2772,7 +3037,7 @@ export function registerPodiumRoutes(
             }
             chunks.push(value);
             readBytes += value.byteLength;
-            if (readBytes > FORK_EMPTY_BODY_PEEK_BYTES) {
+            if (readBytes > OPTIONAL_JSON_BODY_PEEK_BYTES) {
               exceeded = true;
               break;
             }
@@ -2836,7 +3101,9 @@ export function registerPodiumRoutes(
       }
     }
     await next();
-  });
+  };
+  app.use("/sessions/:id/fork", normalizeOptionalJsonBody);
+  app.use("/sessions/:id/queue/resume", normalizeOptionalJsonBody);
 
   app.openapi(forkSessionRoute, async (c) => {
     const { id } = c.req.valid("param");
@@ -2941,6 +3208,81 @@ export function registerPodiumRoutes(
         error,
         `Failed to rename session ${id}`,
         "Failed to rename session",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(deleteSessionRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const { ownerNodeId } = c.req.valid("query");
+    const peerScoped = isPeerScopedRequest(c);
+    try {
+      const target = resolveSessionTarget(c, id);
+      if ((target.scope === "remote" || peerScoped) && !ownerNodeId) {
+        return c.json(
+          {
+            message: "ownerNodeId query parameter is required",
+            code: "invalid_request",
+          },
+          400,
+        );
+      }
+
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyDeleteSession(
+          target.endpointId,
+          target.remoteSessionId,
+          ownerNodeId!,
+        );
+        try {
+          await preferences.setPin(
+            { sessionId: target.remoteSessionId, nodeId: result.ownerNodeId },
+            false,
+          );
+        } catch (err) {
+          logger.warn(
+            `Failed to clear pin after remote session delete (${result.sessionId}):`,
+            err,
+          );
+        }
+        return c.json(
+          { deleted: true as const, sessionId: result.sessionId },
+          200,
+        );
+      }
+
+      if (ownerNodeId !== undefined) {
+        const localNodeId = endpointManager?.getLocalNodeInfo()?.nodeId;
+        if (!localNodeId || localNodeId !== ownerNodeId) {
+          return c.json(
+            {
+              message: "The session owner changed. Refresh the session list.",
+              code: "endpoint_modified",
+            },
+            409,
+          );
+        }
+      }
+
+      await resolveHub().deleteSession(target.localSessionId);
+      try {
+        await preferences.setPin({ sessionId: target.localSessionId }, false);
+      } catch (err) {
+        logger.warn(
+          `Failed to clear pin after local session delete (${target.localSessionId}):`,
+          err,
+        );
+      }
+      return c.json(
+        { deleted: true as const, sessionId: target.localSessionId },
+        200,
+      );
+    } catch (error) {
+      const err = toMutationErrorResponse(
+        error,
+        `Failed to delete session ${id}`,
+        "Failed to delete session",
       );
       return c.json(err.body, err.status);
     }
@@ -3239,6 +3581,9 @@ export function registerPodiumRoutes(
     const { id } = c.req.valid("param");
     const {
       afterSeq: queryAfterSeq,
+      includeOutcomes,
+      generation,
+      outcomeFrom,
       stream: streamParam,
       turnLimit,
       beforeSeq,
@@ -3254,6 +3599,8 @@ export function registerPodiumRoutes(
     const lastEventIdSeq = parseNonNegativeInt(c.req.header("last-event-id"));
     const afterSeq = Math.max(queryAfterSeq ?? 0, lastEventIdSeq);
     if (
+      (includeOutcomes &&
+        (wantsSse || !generation || !turnLimit || afterSeq > 0)) ||
       (anchorKey !== undefined && includeSeq === undefined) ||
       (beforeSeq !== undefined &&
         (wantsSse || afterSeq > 0 || includeSeq !== undefined)) ||
@@ -3267,7 +3614,13 @@ export function registerPodiumRoutes(
     }
     const page =
       turnLimit !== undefined && afterSeq === 0
-        ? { turnLimit, beforeSeq, includeSeq, anchorKey }
+        ? {
+            turnLimit,
+            beforeSeq,
+            includeSeq,
+            anchorKey,
+            ...(includeOutcomes ? { generation } : {}),
+          }
         : undefined;
     const resetPage = turnLimit ? { turnLimit } : undefined;
 
@@ -3531,6 +3884,7 @@ export function registerPodiumRoutes(
             prepared,
             remoteSessionId: target.remoteSessionId,
             afterSeq,
+            outcomeFrom,
             page: page ?? resetPage,
             signal: streamAbort.signal,
             onOpen: (controls) => {
@@ -3558,11 +3912,39 @@ export function registerPodiumRoutes(
     const localId = target.localSessionId;
 
     if (!wantsSse) {
+      const before = hub.getTurnJournal?.(localId);
       const events = await hub.getEvents(localId, afterSeq);
       if (events === undefined) {
         return c.json({ message: "Session not found" }, 404);
       }
-      return c.json(transcriptWindow(events, page), 200);
+      const rows = transcriptWindow(events, page);
+      if (includeOutcomes) {
+        const journal = hub.getTurnJournal?.(localId);
+        if (
+          journal &&
+          journal === before &&
+          generation === journal.generation
+        ) {
+          const openers = new Set(
+            rows.filter((e) => e.type === "user_message").map((e) => e.seq),
+          );
+          return c.json(
+            {
+              generation: journal.generation,
+              events: rows,
+              outcomes: journal
+                .snapshot(rows[0]?.seq, rows.at(-1)?.seq)
+                .filter((o) => openers.has(o.opener.seq)),
+            },
+            200,
+          );
+        }
+        return c.json(
+          { message: "Transcript changed", code: "transcript_reset" },
+          409,
+        );
+      }
+      return c.json(rows, 200);
     }
 
     const session = await hub.getSession(localId);
@@ -3586,7 +3968,16 @@ export function registerPodiumRoutes(
       let sawReset = false;
       let highestSentSeq = afterSeq;
       let buffering = true;
+      // During replacement, retain the highest published sequence instead of
+      // buffering the entire history. Zero starts a new sequence space.
+      let pendingResetHead: number | undefined;
+      const needsRevisionReplay = () =>
+        hub
+          .getDriver(session.agentId)
+          ?.requiresReplayOnResume?.(session.nativeId);
       const liveBuffer: Array<{ item: SessionStreamEvent; bytes: number }> = [];
+      const hasQueuedReset = () =>
+        liveBuffer.some((entry) => entry.item.kind === "reset");
       let writeChain: Promise<void> = Promise.resolve();
       let unsubscribeSession: (() => void) | undefined;
       let unregisterClientCloser: (() => void) | undefined;
@@ -3832,6 +4223,14 @@ export function registerPodiumRoutes(
           enqueue(formatSseFrame("interaction_resolved", item.resolution));
           return;
         }
+        if (item.kind === "turn_outcome") {
+          enqueue(formatSseFrame("turn_outcome", item.outcome));
+          return;
+        }
+        if (item.kind === "queue_state") {
+          enqueue(formatSseFrame("queue_state", item.queue));
+          return;
+        }
         if (item.event.seq <= highestSentSeq) {
           return;
         }
@@ -3883,6 +4282,26 @@ export function registerPodiumRoutes(
         // and run catch-up after `replay_complete` (or after a buffered `reset`).
         unsubscribeSession = hub.subscribeSession(localId, (item) => {
           if (closed) {
+            return;
+          }
+          // A live revert can replace many MiB in one synchronous burst. Use
+          // the snapshot writer so the reset itself survives queue pressure.
+          if (
+            !snapshotPhase &&
+            item.kind === "reset" &&
+            session.agentId === "codex"
+          ) {
+            pendingResetHead = 0;
+            if (!buffering) {
+              sawReset = true;
+              buffering = true;
+              liveBuffer.push({ item, bytes: 0 });
+              void drainBuffer().catch(done);
+              return;
+            }
+          }
+          if (pendingResetHead !== undefined && item.kind === "event") {
+            pendingResetHead = Math.max(pendingResetHead, item.event.seq);
             return;
           }
           if (buffering) {
@@ -3974,7 +4393,8 @@ export function registerPodiumRoutes(
         let initialEvents =
           (await hub.getEvents(localId, Math.max(0, afterSeq - 1))) ?? [];
         const replaceSnapshot =
-          sawReset || (afterSeq > 0 && !initialEvents.length);
+          sawReset ||
+          (afterSeq > 0 && (!initialEvents.length || needsRevisionReplay()));
         if (replaceSnapshot) {
           highestSentSeq = 0;
           snapshotHeadSeq = 0;
@@ -4022,9 +4442,29 @@ export function registerPodiumRoutes(
           }
         };
         // Only a reset starts a new window on resume. Normal catch-up is unbounded.
-        await replayEvents(
-          transcriptWindow(initialEvents, replaceSnapshot ? resetPage : page),
+        const windowEvents = transcriptWindow(
+          initialEvents,
+          replaceSnapshot ? resetPage : page,
         );
+        const journal = hub.getTurnJournal?.(localId);
+        const replayedOutcomes = new Set<string>();
+        await replayEvents(windowEvents);
+        if (journal && !sawReset) {
+          const first =
+            replaceSnapshot || !afterSeq ? windowEvents[0]?.seq : outcomeFrom;
+          for (const outcome of journal.snapshot(first, snapshotHeadSeq)) {
+            replayedOutcomes.add(JSON.stringify(outcome));
+            if (
+              closed ||
+              sawReset ||
+              !(await writeChunkWithBackpressure(
+                formatSseFrame("turn_outcome", outcome),
+              ))
+            ) {
+              break;
+            }
+          }
+        }
 
         // Replay any currently pending interactions without advancing `highestSentSeq`.
         const initialPending = hub.getPendingInteractions(localId);
@@ -4043,13 +4483,105 @@ export function registerPodiumRoutes(
           }
         }
 
+        // Replay cached Host-side queue state synchronously (never blocking on RPC)
+        // before `replay_complete`. Native Codex queues are queried asynchronously
+        // after `replay_complete` so opening a transcript never stalls on app-server.
+        const nativeQueueDriver = Boolean(
+          hub.getDriver(session.agentId)?.getSessionQueue,
+        );
+        const replayedCachedHostQueue =
+          !closed && !nativeQueueDriver
+            ? hub.getCachedHostQueueSnapshot(localId, session)
+            : undefined;
+        if (!closed && replayedCachedHostQueue) {
+          await writeChunkWithBackpressure(
+            formatSseFrame("queue_state", replayedCachedHostQueue),
+          );
+        }
+
         if (!closed) {
           await writeChunkWithBackpressure(
             formatSseFrame("replay_complete", {
               sessionId: localId,
               headSeq: highestSentSeq,
+              ...(journal
+                ? { generation: journal.generation, outcomePages: true }
+                : {}),
             }),
           );
+        }
+
+        if (!closed) {
+          const emitOrBufferQueueState = (
+            queueSnapshot: SessionQueueSnapshot,
+          ): void => {
+            if (closed) {
+              return;
+            }
+            const item: SessionStreamEvent = {
+              kind: "queue_state",
+              queue: queueSnapshot,
+            };
+            if (buffering) {
+              const bytes = estimateStreamItemBytes(item);
+              if (liveBufferBytes + bytes > MAX_LOCAL_LIVE_BUFFER_BYTES) {
+                evictClient("after exceeding live replay buffer limit");
+                return;
+              }
+              liveBuffer.push({ item, bytes });
+              liveBufferBytes += bytes;
+              enforceGlobalSseMemoryBudget();
+            } else {
+              emitStreamEvent(item);
+            }
+          };
+
+          if (nativeQueueDriver) {
+            void hub
+              .getSessionQueue(localId)
+              .then((queueSnapshot) => {
+                emitOrBufferQueueState(queueSnapshot);
+              })
+              .catch((err) => {
+                logger.debug(
+                  `Async native queue snapshot failed for ${localId}:`,
+                  err,
+                );
+              });
+          } else {
+            // Asynchronously refresh Host-backed queue state from the shared
+            // disk store so a secondary Host viewing a peer-owned queue stays
+            // consistent on SSE reconnect even when its in-memory cache lagged.
+            void hub
+              .getSessionQueue(localId)
+              .then((freshQueue) => {
+                if (closed) {
+                  return;
+                }
+                const sameAsCached =
+                  replayedCachedHostQueue &&
+                  replayedCachedHostQueue.paused === freshQueue.paused &&
+                  replayedCachedHostQueue.pauseReason ===
+                    freshQueue.pauseReason &&
+                  replayedCachedHostQueue.writable === freshQueue.writable &&
+                  replayedCachedHostQueue.canResume === freshQueue.canResume &&
+                  replayedCachedHostQueue.canEnqueue ===
+                    freshQueue.canEnqueue &&
+                  replayedCachedHostQueue.error === freshQueue.error &&
+                  replayedCachedHostQueue.lastError === freshQueue.lastError &&
+                  JSON.stringify(replayedCachedHostQueue.items) ===
+                    JSON.stringify(freshQueue.items);
+                if (!sameAsCached) {
+                  emitOrBufferQueueState(freshQueue);
+                }
+              })
+              .catch((err) => {
+                logger.debug(
+                  `Async host queue refresh failed for ${localId}:`,
+                  err,
+                );
+              });
+          }
         }
 
         // If `snapshotPhase` overflowed and no `reset` is pending in `liveBuffer`,
@@ -4057,75 +4589,119 @@ export function registerPodiumRoutes(
         // `replay_complete` so live `turn_status` transitions preserve the client's
         // post-replay boundary. If a `reset` is queued, catch-up runs from seq 0
         // right after the `reset` frame is emitted in the drain loop below.
-        if (
-          snapshotOverflowed &&
-          !closed &&
-          !liveBuffer.some((entry) => entry.item.kind === "reset")
-        ) {
+        if (snapshotOverflowed && !closed && !hasQueuedReset()) {
           const catchupEvents =
             (await hub.getEvents(localId, highestSentSeq)) ?? [];
           await replayEvents(catchupEvents);
           pruneBufferedEventsUpTo(highestSentSeq);
         }
 
-        // Keep `buffering = true` across every async drain step so newly arriving
-        // live events stay strictly ordered behind buffered events; flip to false
-        // synchronously only once `liveBuffer` is completely empty.
-        while (!closed && liveBuffer.length > 0) {
-          const entry = liveBuffer.shift()!;
-          liveBufferBytes = Math.max(0, liveBufferBytes - entry.bytes);
-          const buffered = entry.item;
-          if (
-            buffered.kind === "interaction_request" &&
-            replayedPendingIds.has(buffered.interaction.requestId)
-          ) {
-            continue;
-          }
-          if (buffered.kind === "reset") {
-            highestSentSeq = 0;
+        async function drainBuffer(): Promise<void> {
+          // Keep `buffering = true` across every async drain step so newly arriving
+          // live events stay strictly ordered behind buffered events; flip to false
+          // synchronously only once `liveBuffer` is completely empty.
+          while (!closed && liveBuffer.length > 0) {
+            const entry = liveBuffer.shift()!;
+            liveBufferBytes = Math.max(0, liveBufferBytes - entry.bytes);
+            const buffered = entry.item;
             if (
-              !(await writeChunkWithBackpressure(
-                formatSseFrame("reset", { sessionId: localId }),
-              ))
+              buffered.kind === "interaction_request" &&
+              replayedPendingIds.has(buffered.interaction.requestId)
             ) {
-              break;
-            }
-            if ((snapshotOverflowed || resetPage) && !closed) {
-              const postResetEvents = (await hub.getEvents(localId, 0)) ?? [];
-              await replayEvents(transcriptWindow(postResetEvents, resetPage));
-              pruneBufferedEventsUpTo(highestSentSeq);
-            }
-          } else if (buffered.kind === "interaction_request") {
-            if (
-              !(await writeChunkWithBackpressure(
-                formatSseFrame("interaction_request", buffered.interaction),
-              ))
-            ) {
-              break;
-            }
-          } else if (buffered.kind === "interaction_resolved") {
-            if (
-              !(await writeChunkWithBackpressure(
-                formatSseFrame("interaction_resolved", buffered.resolution),
-              ))
-            ) {
-              break;
-            }
-          } else {
-            if (buffered.event.seq <= highestSentSeq) {
               continue;
             }
-            highestSentSeq = buffered.event.seq;
-            if (
-              !(await writeChunkWithBackpressure(
-                formatSseFrame("event", buffered.event, buffered.event.seq),
-              ))
-            ) {
-              break;
+            if (buffered.kind === "reset") {
+              highestSentSeq = 0;
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("reset", { sessionId: localId }),
+                ))
+              ) {
+                break;
+              }
+              if (
+                (pendingResetHead !== undefined ||
+                  snapshotOverflowed ||
+                  resetPage) &&
+                !closed &&
+                (pendingResetHead === undefined || !hasQueuedReset())
+              ) {
+                const postResetEvents = (await hub.getEvents(localId, 0)) ?? [];
+                if (pendingResetHead !== undefined && hasQueuedReset()) {
+                  continue;
+                }
+                const suppressedThrough = pendingResetHead ?? 0;
+                pendingResetHead = undefined;
+                await replayEvents(
+                  transcriptWindow(postResetEvents, resetPage),
+                );
+                // getEvents can capture a snapshot before the driver finishes
+                // publishing it. Recover any append that raced that read.
+                if (
+                  !closed &&
+                  suppressedThrough > highestSentSeq &&
+                  !hasQueuedReset()
+                ) {
+                  const appends =
+                    (await hub.getEvents(localId, highestSentSeq)) ?? [];
+                  if (!hasQueuedReset()) {
+                    await replayEvents(appends);
+                  }
+                }
+                pruneBufferedEventsUpTo(highestSentSeq);
+              }
+            } else if (buffered.kind === "interaction_request") {
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("interaction_request", buffered.interaction),
+                ))
+              ) {
+                break;
+              }
+            } else if (buffered.kind === "turn_outcome") {
+              if (replayedOutcomes.has(JSON.stringify(buffered.outcome))) {
+                continue;
+              }
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("turn_outcome", buffered.outcome),
+                ))
+              ) {
+                break;
+              }
+            } else if (buffered.kind === "interaction_resolved") {
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("interaction_resolved", buffered.resolution),
+                ))
+              ) {
+                break;
+              }
+            } else if (buffered.kind === "queue_state") {
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("queue_state", buffered.queue),
+                ))
+              ) {
+                break;
+              }
+            } else {
+              if (buffered.event.seq <= highestSentSeq) {
+                continue;
+              }
+              highestSentSeq = buffered.event.seq;
+              if (
+                !(await writeChunkWithBackpressure(
+                  formatSseFrame("event", buffered.event, buffered.event.seq),
+                ))
+              ) {
+                break;
+              }
             }
           }
+          buffering = false;
         }
-        buffering = false;
+        await drainBuffer();
 
         await finishPromise;
         if (!evicted && !closed) {
@@ -4259,6 +4835,197 @@ export function registerPodiumRoutes(
         error,
         `Failed to respond to interaction ${requestId} for session ${id}`,
         "Failed to respond to interaction",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(getSessionQueueRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const snapshot = await target.manager.proxyGetSessionQueue(
+          target.endpointId,
+          target.remoteSessionId,
+        );
+        return c.json(snapshot, 200);
+      }
+      const snapshot = await resolveHub().getSessionQueue(
+        target.localSessionId,
+      );
+      return c.json(snapshot, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to read queue for session ${id}`,
+        "Failed to read session queue",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(enqueueSessionMessageRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const body = c.req.valid("json");
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyEnqueueSessionMessage(
+          target.endpointId,
+          target.remoteSessionId,
+          body,
+        );
+        return c.json(result, result.deduplicated ? 200 : 201);
+      }
+      const result = await resolveHub().enqueueSessionMessage(
+        target.localSessionId,
+        body,
+      );
+      return c.json(result, result.deduplicated ? 200 : 201);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to enqueue message for session ${id}`,
+        "Failed to queue message",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(updateSessionQueueItemRoute, async (c) => {
+    const { id, itemId } = c.req.valid("param");
+    const body = c.req.valid("json");
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const result = await target.manager.proxyUpdateSessionQueueItem(
+          target.endpointId,
+          target.remoteSessionId,
+          itemId,
+          body.text,
+        );
+        return c.json(result, 200);
+      }
+      const result = await resolveHub().updateSessionQueueItem(
+        target.localSessionId,
+        itemId,
+        body.text,
+      );
+      return c.json(result, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to update queued item ${itemId} for session ${id}`,
+        "Failed to update queued message",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(deleteSessionQueueItemRoute, async (c) => {
+    const { id, itemId } = c.req.valid("param");
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const snapshot = await target.manager.proxyDeleteSessionQueueItem(
+          target.endpointId,
+          target.remoteSessionId,
+          itemId,
+        );
+        return c.json({ queue: snapshot }, 200);
+      }
+      const snapshot = await resolveHub().deleteSessionQueueItem(
+        target.localSessionId,
+        itemId,
+      );
+      return c.json({ queue: snapshot }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to delete queued item ${itemId} for session ${id}`,
+        "Failed to delete queued message",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(reorderSessionQueueRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const body = c.req.valid("json");
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const snapshot = await target.manager.proxyReorderSessionQueue(
+          target.endpointId,
+          target.remoteSessionId,
+          body.itemIds,
+        );
+        return c.json({ queue: snapshot }, 200);
+      }
+      const snapshot = await resolveHub().reorderSessionQueue(
+        target.localSessionId,
+        body.itemIds,
+      );
+      return c.json({ queue: snapshot }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to reorder queue for session ${id}`,
+        "Failed to reorder queued messages",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(resumeSessionQueueRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    const body = c.req.valid("json") ?? {};
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const snapshot = await target.manager.proxyResumeSessionQueue(
+          target.endpointId,
+          target.remoteSessionId,
+          body,
+        );
+        return c.json({ queue: snapshot }, 200);
+      }
+      const snapshot = await resolveHub().resumeSessionQueue(
+        target.localSessionId,
+        body,
+      );
+      return c.json({ queue: snapshot }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to resume queue for session ${id}`,
+        "Failed to resume session queue",
+      );
+      return c.json(err.body, err.status);
+    }
+  });
+
+  app.openapi(clearSessionQueueRoute, async (c) => {
+    const { id } = c.req.valid("param");
+    try {
+      const target = resolveSessionTarget(c, id);
+      if (target.scope === "remote") {
+        const snapshot = await target.manager.proxyClearSessionQueue(
+          target.endpointId,
+          target.remoteSessionId,
+        );
+        return c.json({ queue: snapshot }, 200);
+      }
+      const snapshot = await resolveHub().clearSessionQueue(
+        target.localSessionId,
+      );
+      return c.json({ queue: snapshot }, 200);
+    } catch (error) {
+      const err = toControlErrorResponse(
+        error,
+        `Failed to clear queue for session ${id}`,
+        "Failed to clear session queue",
       );
       return c.json(err.body, err.status);
     }

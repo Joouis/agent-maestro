@@ -31,6 +31,10 @@ export class JsonlTailer {
     this.filePath = filePath;
   }
 
+  get hasPartialLine(): boolean {
+    return this.partialLine.length > 0;
+  }
+
   get offset(): number {
     return this.byteOffset;
   }

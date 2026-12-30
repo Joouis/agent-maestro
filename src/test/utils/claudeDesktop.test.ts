@@ -71,10 +71,17 @@ suite("Claude Desktop Configuration Test Suite", () => {
     assert.strictEqual(metadata.entries, entries);
   });
 
+  test("configures the Anthropic API key header on authenticated setup", () => {
+    const config = createClaudeDesktopGatewayConfig(45678, "example");
+    assert.strictEqual(config.inferenceGatewayAuthScheme, "x-api-key");
+    assert.strictEqual(config.inferenceGatewayApiKey, "example");
+  });
+
   test("creates the expected gateway settings", () => {
     assert.deepStrictEqual(createClaudeDesktopGatewayConfig(45678), {
       inferenceGatewayBaseUrl: "http://127.0.0.1:45678/api/anthropic",
       inferenceGatewayApiKey: "Powered by Agent Maestro",
+      inferenceGatewayAuthScheme: "x-api-key",
       inferenceProvider: "gateway",
       inferenceCredentialKind: "static",
     });

@@ -4,18 +4,24 @@ import type {
   CreateSessionInput,
   CreateSessionResult,
   DriverForkSessionInput,
+  EnqueueSessionMessageInput,
+  EnqueueSessionMessageResult,
   InteractionReply,
   PendingInteraction,
   ReplyLookup,
   ReplyStatus,
+  ResumeSessionQueueInput,
   SendMessageInput,
   SendMessageResult,
   SessionConfigOptions,
   SessionDelta,
+  SessionQueueSnapshot,
   SessionStreamEvent,
+  TurnFinishedEvent,
   UnifiedEvent,
   UnifiedSession,
   UpdateSessionConfigInput,
+  UpdateSessionQueueItemResult,
 } from "./types";
 
 export interface ProbeOptions {
@@ -24,19 +30,59 @@ export interface ProbeOptions {
 }
 
 /** Only a verified writer observation can yield a new offer. A queued reply keeps the session locked. */
-export type ExternalReplyState = string | { blockedReason: string } | undefined;
+export type ExternalReplyState =
+  string | { blockedReason: string; showLastUpdate?: boolean } | undefined;
 
 export interface AgentDriver {
+  getTurnJournal?(
+    nativeId: string,
+  ): import("./turnJournal").TurnJournal | undefined;
   readonly id: AgentId;
   probe(options?: ProbeOptions): Promise<AgentInfo>;
   listSessions(limit?: number): Promise<UnifiedSession[]>;
   getSession(nativeId: string): Promise<UnifiedSession | undefined>;
   getEvents(nativeId: string, afterSeq?: number): Promise<UnifiedEvent[]>;
+  /** A numeric cursor can overlap events replaced while the client was offline. */
+  requiresReplayOnResume?(nativeId: string): boolean;
   getPendingInteractions?(nativeId: string): PendingInteraction[];
   /** Returns true while the driver holds any pending interactions that require watchers to stay active. */
   hasPendingInteractions?(): boolean;
   /** Optional hook invoked when pending interactions settle so SessionHub can wind down idle watchers. */
   setOnPendingInteractionsChanged?(cb: (() => void) | undefined): void;
+  /** Optional hook invoked when a Podium-managed turn finishes (used by Host-side SessionQueueManager). */
+  setOnTurnFinished?(
+    cb: ((event: TurnFinishedEvent) => void) | undefined,
+  ): void;
+  /** Optional hook invoked when a native-queue driver observes a live queue change. */
+  setOnQueueStateChanged?(
+    cb: ((nativeId: string, queue: SessionQueueSnapshot) => void) | undefined,
+  ): void;
+  /** Returns true when this driver currently has a live managed turn running for `nativeId`. */
+  hasActiveManagedTurn?(nativeId: string): boolean;
+  /** Native queue backend methods (implemented by CodexDriver). */
+  getSessionQueue?(nativeId: string): Promise<SessionQueueSnapshot>;
+  enqueueSessionMessage?(
+    nativeId: string,
+    input: EnqueueSessionMessageInput,
+  ): Promise<EnqueueSessionMessageResult>;
+  updateSessionQueueItem?(
+    nativeId: string,
+    itemId: string,
+    text: string,
+  ): Promise<UpdateSessionQueueItemResult>;
+  deleteSessionQueueItem?(
+    nativeId: string,
+    itemId: string,
+  ): Promise<SessionQueueSnapshot>;
+  reorderSessionQueue?(
+    nativeId: string,
+    itemIds: string[],
+  ): Promise<SessionQueueSnapshot>;
+  resumeSessionQueue?(
+    nativeId: string,
+    input?: ResumeSessionQueueInput,
+  ): Promise<SessionQueueSnapshot>;
+  clearSessionQueue?(nativeId: string): Promise<SessionQueueSnapshot>;
   externalReplyState?(
     nativeId: string,
     questionId?: string,
@@ -73,6 +119,7 @@ export interface AgentDriver {
     reply: InteractionReply,
   ): Promise<void>;
   renameSession?(nativeId: string, title: string): Promise<UnifiedSession>;
+  deleteSession?(nativeId: string): Promise<void>;
   /**
    * Returns selectable models, efforts, and permission modes for this agent
    * (optionally scoped to a specific session). Used by Podium session switchers

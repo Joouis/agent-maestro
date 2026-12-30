@@ -73,8 +73,71 @@ export function useSessionPins(
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<Set<string>>(new Set());
+  const [prunedIds, setPrunedIds] = useState<Set<string>>(new Set());
+  const prunedIdsRef = useRef<Set<string>>(new Set());
+  const prunedPinsRef = useRef<Map<string, SessionPin>>(new Map());
   const epoch = useRef(0);
   const primary = useRef(node);
+  const endpointsRef = useRef(endpoints);
+  endpointsRef.current = endpoints;
+  const resolvePrunedPinRef = (
+    sessionId: string,
+    eps: EndpointPublicView[],
+  ): SessionPin | undefined => {
+    if (sessionId.startsWith("ep:")) {
+      const secondColon = sessionId.indexOf(":", 3);
+      if (secondColon > 3) {
+        const epId = sessionId.slice(3, secondColon);
+        const rawSessionId = sessionId.slice(secondColon + 1);
+        const epNodeId = eps.find((ep) => ep.id === epId)?.nodeId;
+        if (epNodeId && rawSessionId) {
+          return { sessionId: rawSessionId, nodeId: epNodeId };
+        }
+      }
+      return undefined;
+    }
+    return { sessionId };
+  };
+  const samePinRef = (a: SessionPin, b: SessionPin): boolean =>
+    a.sessionId === b.sessionId &&
+    (a.nodeId ?? undefined) === (b.nodeId ?? undefined);
+  const matchesPrunedPin = (
+    pin: SessionPin,
+    pruned: Set<string>,
+    eps: EndpointPublicView[],
+  ): boolean => {
+    const target = pinTarget(pin, eps);
+    if (target && pruned.has(target)) return true;
+    for (const ref of prunedPinsRef.current.values()) {
+      if (samePinRef(ref, pin)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const isSessionIdPruned = (
+    sessionId: string,
+    eps: EndpointPublicView[],
+  ): boolean => {
+    if (prunedIdsRef.current.has(sessionId)) return true;
+    const resolved = resolvePrunedPinRef(sessionId, eps);
+    if (!resolved) return false;
+    for (const ref of prunedPinsRef.current.values()) {
+      if (samePinRef(ref, resolved)) return true;
+    }
+    return false;
+  };
+  const filterPrunedPins = (
+    list: SessionPin[],
+    pruned: Set<string>,
+    eps: EndpointPublicView[],
+  ): SessionPin[] => {
+    if ((!pruned.size && !prunedPinsRef.current.size) || !list.length) {
+      return list;
+    }
+    const next = list.filter((p) => !matchesPrunedPin(p, pruned, eps));
+    return next.length === list.length ? list : next;
+  };
   const machines = JSON.stringify(
     endpoints.map((e) => [e.id, e.nodeId, e.enabled, e.status]).sort(),
   );
@@ -83,6 +146,9 @@ export function useSessionPins(
     if (!active || node) primary.current = node;
     if (active && !replaced) return;
     epoch.current++;
+    prunedIdsRef.current.clear();
+    prunedPinsRef.current.clear();
+    setPrunedIds((prev) => (prev.size ? new Set() : prev));
     setPins(undefined);
     setExtra([]);
     setRecent([]);
@@ -115,14 +181,18 @@ export function useSessionPins(
     return () =>
       document.removeEventListener("visibilitychange", refreshOnFocus);
   }, []);
+  const activePins = useMemo(
+    () => (pins ? filterPrunedPins(pins, prunedIds, endpoints) : undefined),
+    [pins, prunedIds, endpoints],
+  );
   const byId = useMemo(() => {
     const result = new Map<string, SessionPin>();
-    for (const pin of pins ?? []) {
+    for (const pin of activePins ?? []) {
       const id = pinTarget(pin, endpoints);
       if (id) result.set(id, pin);
     }
     return result;
-  }, [pins, endpoints]);
+  }, [activePins, endpoints]);
   const primaryIds = useMemo(
     () => new Set(sessions.map((s) => s.id)),
     [sessions],
@@ -176,14 +246,21 @@ export function useSessionPins(
     [sessions, extra, byId, primaryIds, retired],
   );
   const available = new Set(visible.filter(sidebarEligible).map((s) => s.id));
-  const unavailable = (pins ?? []).filter((p) => {
+  const unavailable = (activePins ?? []).filter((p) => {
     const id = pinTarget(p, endpoints);
     return !id || (!available.has(id) && !pending.has(id));
   });
   useEffect(() => {
     if (!active) return;
-    setRecent((prev) => visits(prev, visible, selected, retired));
-  }, [visible, selected, node, active, retired]);
+    setRecent((prev) =>
+      visits(
+        prev,
+        visible,
+        selected,
+        (id) => retired(id) || isSessionIdPruned(id, endpointsRef.current),
+      ),
+    );
+  }, [visible, selected, node, active, retired, prunedIds]);
   const change = async (
     pin: SessionPin,
     pinned: boolean,
@@ -194,7 +271,31 @@ export function useSessionPins(
     setSaving(true);
     setError("");
     try {
-      await setPin(pin, pinned, endpointId);
+      if (pinned) {
+        const target = pinTarget(pin, endpointsRef.current);
+        const removedTarget = target
+          ? prunedIdsRef.current.delete(target)
+          : false;
+        let removedRef = false;
+        if (target && prunedPinsRef.current.delete(target)) {
+          removedRef = true;
+        }
+        for (const [id, ref] of prunedPinsRef.current.entries()) {
+          if (samePinRef(ref, pin)) {
+            prunedPinsRef.current.delete(id);
+            prunedIdsRef.current.delete(id);
+            removedRef = true;
+          }
+        }
+        if (removedTarget || removedRef) {
+          setPrunedIds(new Set(prunedIdsRef.current));
+        }
+      }
+      const updated = await setPin(pin, pinned, endpointId);
+      if (stamp === epoch.current && Array.isArray(updated)) {
+        setPins(updated);
+        setReadingError("");
+      }
     } catch (err) {
       if (stamp === epoch.current)
         setError(
@@ -223,6 +324,64 @@ export function useSessionPins(
       if (ref) void change(ref, !byId.has(s.id), getSessionEndpointId(s));
     },
     unpin: (pin: SessionPin) => void change(pin, false),
+    clearPrunedSessionId: (sessionId: string) => {
+      let changed = prunedIdsRef.current.delete(sessionId);
+      const savedRef = prunedPinsRef.current.get(sessionId);
+      if (prunedPinsRef.current.delete(sessionId)) {
+        changed = true;
+      }
+      const matchRef =
+        savedRef ?? resolvePrunedPinRef(sessionId, endpointsRef.current);
+      if (matchRef) {
+        for (const [id, ref] of prunedPinsRef.current.entries()) {
+          if (samePinRef(ref, matchRef)) {
+            prunedPinsRef.current.delete(id);
+            prunedIdsRef.current.delete(id);
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        setPrunedIds(new Set(prunedIdsRef.current));
+      }
+    },
+    pruneDeletedPins: (sessionIds: readonly string[]) => {
+      if (!sessionIds.length) return;
+      const targets = new Set(sessionIds);
+      let changed = false;
+      for (const id of targets) {
+        if (!prunedIdsRef.current.has(id)) {
+          prunedIdsRef.current.add(id);
+          changed = true;
+        }
+        const ref =
+          byId.get(id) ?? resolvePrunedPinRef(id, endpointsRef.current);
+        if (ref) {
+          const prevRef = prunedPinsRef.current.get(id);
+          if (!prevRef || !samePinRef(prevRef, ref)) {
+            prunedPinsRef.current.set(id, ref);
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        setPrunedIds(new Set(prunedIdsRef.current));
+      }
+      setPins((prev) => {
+        if (!prev?.length) return prev;
+        return filterPrunedPins(
+          prev,
+          prunedIdsRef.current,
+          endpointsRef.current,
+        );
+      });
+      setExtra((prev) =>
+        prev.filter((s) => !isSessionIdPruned(s.id, endpointsRef.current)),
+      );
+      setRecent((prev) =>
+        prev.filter((s) => !isSessionIdPruned(s.id, endpointsRef.current)),
+      );
+    },
   };
 }
 export type SessionPins = ReturnType<typeof useSessionPins>;

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 
 import type { ExternalReplyState } from "../driver";
-import { readQuestions } from "../interactionSignals";
+import { type RecordedQuestion, readQuestions } from "../interactionSignals";
 import {
   AgentControlError,
   type ReplyLookup,
@@ -61,10 +61,14 @@ export function isDesktopCodexWriter(exe: string, parent: string): boolean {
   );
 }
 
+const RECENT_LINES_BYTES = 512 * 1024;
+const QUESTION_SCAN_CHUNK_BYTES = 512 * 1024;
+const QUESTION_SCAN_MAX_BYTES = 8 * 1024 * 1024;
+
 async function recentLines(file: string) {
   const { fh, size } = await openSafeRegularFile(file, Number.MAX_SAFE_INTEGER);
   try {
-    const count = Math.min(size, 512 * 1024);
+    const count = Math.min(size, RECENT_LINES_BYTES);
     const buf = Buffer.alloc(count);
     if (
       !count ||
@@ -82,67 +86,195 @@ async function recentLines(file: string) {
   }
 }
 
-/** Recheck the open question on disk right before dispatch. Never resume the owner's thread. */
-export async function pendingCodexQuestion(file: string, callId: string) {
+/** Yield complete lines newest-first in bounded chunks up to `maxBytes` from EOF. */
+async function* reverseLines(
+  file: string,
+  maxBytes: number = QUESTION_SCAN_MAX_BYTES,
+  chunkBytes: number = QUESTION_SCAN_CHUNK_BYTES,
+): AsyncGenerator<string> {
+  const { fh, size } = await openSafeRegularFile(file, Number.MAX_SAFE_INTEGER);
   try {
-    const finished = new Set<string>();
-    for (const line of await recentLines(file)) {
+    if (!size) {
+      return;
+    }
+    const scanFloor = Math.max(0, size - maxBytes);
+    let chunkEnd = size;
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    while (chunkEnd > scanFloor) {
+      const chunkStart = Math.max(scanFloor, chunkEnd - chunkBytes);
+      const chunkLen = chunkEnd - chunkStart;
+      const chunkBuf = Buffer.allocUnsafe(chunkLen);
+      const { bytesRead } = await fh.read(chunkBuf, 0, chunkLen, chunkStart);
+      if (bytesRead !== chunkLen) {
+        return;
+      }
+      const combined = carry.length
+        ? Buffer.concat([chunkBuf, carry])
+        : chunkBuf;
+      let completeStart = 0;
+      if (chunkStart > 0) {
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl >= 0) {
+          carry = Buffer.from(combined.subarray(0, firstNl));
+          completeStart = firstNl + 1;
+        } else {
+          carry = Buffer.from(combined);
+          completeStart = combined.length;
+        }
+      } else {
+        carry = Buffer.alloc(0);
+      }
+      if (completeStart < combined.length) {
+        const lines = combined
+          .subarray(completeStart)
+          .toString("utf8")
+          .split("\n");
+        for (let i = lines.length - 1; i >= 0; i--) {
+          yield lines[i];
+        }
+      }
+      chunkEnd = chunkStart;
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
+export interface PendingCodexQuestionPrompt {
+  callId: string;
+  turnId: string;
+  questions: RecordedQuestion[];
+}
+
+export interface PendingCodexQuestions {
+  turnId: string;
+  finished: boolean;
+  prompts: PendingCodexQuestionPrompt[];
+}
+
+/**
+ * Recheck all unanswered async questions in the latest turn on disk right before dispatch.
+ * Stops at the most recent user message or turn boundary. When `allowFinished` is true,
+ * questions asked in a completed trailing turn remain eligible for a `turn/start` reply.
+ */
+export async function pendingCodexQuestions(
+  file: string,
+  options?: { allowFinished?: boolean },
+): Promise<PendingCodexQuestions | undefined> {
+  try {
+    const allowFinished = options?.allowFinished ?? false;
+    const completed = new Set<string>();
+    const aborted = new Set<string>();
+    const rejected = new Set<string>();
+    const reversed: PendingCodexQuestionPrompt[] = [];
+    let turnId: string | undefined;
+    // Scan backward in bounded chunks up to QUESTION_SCAN_MAX_BYTES until the
+    // trailing turn boundary so large tool outputs between async question calls
+    // in the same turn don't drop earlier prompts from the verified set.
+    for await (const line of reverseLines(file)) {
       if (!line.trim()) {
+        continue;
+      }
+      if (
+        !/"(?:message|function_call_output|task_complete|turn_aborted|task_started|user_message|UserMessage|questions)"/.test(
+          line,
+        )
+      ) {
         continue;
       }
       const record = JSON.parse(line);
       const ev = record?.payload;
-      if (
-        record?.type === "response_item" &&
-        ev?.type === "function_call_output" &&
-        ev.call_id === callId &&
-        ev.output?.trim() !== '{"accepted":true}'
-      ) {
-        return;
+      if (record?.type === "response_item") {
+        if (ev?.type === "message" && ev.role === "user") {
+          break;
+        }
+        if (
+          ev?.type === "function_call_output" &&
+          typeof ev.call_id === "string"
+        ) {
+          const accepted =
+            typeof ev.output === "string" &&
+            ev.output.trim() === '{"accepted":true}';
+          if (!accepted) {
+            rejected.add(ev.call_id);
+          }
+        }
+        continue;
       }
       if (record?.type !== "event_msg") {
         continue;
       }
       if (ev?.type === "task_complete" || ev?.type === "turn_aborted") {
-        if (typeof ev.turn_id !== "string" || !ev.turn_id) {
+        if (
+          typeof ev.turn_id !== "string" ||
+          !ev.turn_id ||
+          ev.turn_id !== ev.turn_id.trim()
+        ) {
           return;
         }
-        finished.add(ev.turn_id);
+        if (ev.type === "turn_aborted" || ev.error) {
+          aborted.add(ev.turn_id);
+        } else {
+          completed.add(ev.turn_id);
+        }
         continue;
       }
       if (ev?.type === "task_started" || ev?.type === "user_message") {
-        return;
+        break;
       }
       if (ev?.type !== "item_completed") {
         continue;
       }
       const item = ev.item;
       if (item?.type === "UserMessage") {
-        return;
+        break;
       }
       if (item?.type !== "AgentMessage" || !item.questions?.length) {
         continue;
       }
       if (
-        finished.has(ev.turn_id) ||
-        item.id !== callId ||
         item.delivery !== "async" ||
+        typeof item.id !== "string" ||
+        !item.id ||
         typeof ev.turn_id !== "string" ||
         !ev.turn_id
       ) {
+        continue;
+      }
+      if (rejected.has(item.id)) {
+        continue;
+      }
+      if (aborted.has(ev.turn_id)) {
         return;
+      }
+      if (completed.has(ev.turn_id) && !allowFinished) {
+        return;
+      }
+      if (turnId && ev.turn_id !== turnId) {
+        break;
       }
       const questions = readQuestions(
         "codex",
         "request_user_input_async",
         item,
       );
-      return questions ? { turnId: ev.turn_id, questions } : undefined;
+      if (!questions) {
+        continue;
+      }
+      turnId = ev.turn_id;
+      reversed.push({ callId: item.id, turnId: ev.turn_id, questions });
     }
+    if (!turnId || !reversed.length || aborted.has(turnId)) {
+      return;
+    }
+    return {
+      turnId,
+      finished: completed.has(turnId),
+      prompts: reversed.reverse(),
+    };
   } catch {
     return;
   }
-  return;
 }
 
 /** Lines are newest first. A delayed task_complete can belong to a different turn. */
@@ -213,8 +345,8 @@ export async function probeRolloutCompletion(
     const end = latestCompletion(lines);
     if (end === "unfinished") {
       return {
-        blockedReason:
-          "Codex hasn't reported this turn as finished. Podium will check again automatically.",
+        blockedReason: "Codex may still be working.",
+        showLastUpdate: true,
       };
     }
     if (!end) {
@@ -284,6 +416,206 @@ export async function probeRolloutCompletion(
     return metadata.size ? undefined : end.id;
   } catch {
     return;
+  }
+}
+
+export type CodexWriterProbeResult =
+  | { status: "locked"; writer?: string }
+  | { status: "unlocked" }
+  | { status: "unknown" };
+
+export interface CodexWriterProbeDeps {
+  platform?: NodeJS.Platform;
+  getuid?: () => number | undefined;
+  /** PID of an idle Podium-managed child currently owned by this driver (excluded during pre-teardown check). */
+  ignorePid?: number;
+  execute?: (
+    file: string,
+    args: readonly string[],
+    options: { timeout: number; maxBuffer: number },
+  ) => Promise<{ stdout: string; stderr: string }>;
+}
+
+/**
+ * Fail-closed external writer probe for destructive Codex session deletion on macOS.
+ * Only confirmed absence of the lock file/directory (`ENOENT`) or confirmed absence of
+ * any open `codex` writer (`lsof` exit 1 with empty stdout/stderr, or empty stdout) returns
+ * `"unlocked"`. All other filesystem, `lsof`, or `ps` errors and unrecognized `lsof` output
+ * return `"unknown"`.
+ */
+export async function probeCodexWriterForDelete(
+  home: string,
+  id: string,
+  deps?: CodexWriterProbeDeps,
+): Promise<CodexWriterProbeResult> {
+  const platform = deps?.platform ?? process.platform;
+  if (platform !== "darwin") {
+    return { status: "unlocked" };
+  }
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) {
+    return { status: "unlocked" };
+  }
+  const execFn = deps?.execute ?? execute;
+  const uid = deps?.getuid ? deps.getuid() : process.getuid?.();
+  const ignorePidStr =
+    deps?.ignorePid !== undefined ? String(deps.ignorePid) : undefined;
+
+  let root: string;
+  try {
+    root = await realpath(home);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { status: "unlocked" }
+      : { status: "unknown" };
+  }
+
+  const dir = path.join(root, "thread-writer-locks");
+  try {
+    await assertSafeDescendantDir(root, dir, platform);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { status: "unlocked" }
+      : { status: "unknown" };
+  }
+
+  const lock = path.join(dir, id + ".lock");
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(lock);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { status: "unlocked" }
+      : { status: "unknown" };
+  }
+  if (!st.isFile() || (uid !== undefined && st.uid !== uid)) {
+    return { status: "unknown" };
+  }
+
+  let lsofStdout = "";
+  try {
+    const res = await execFn("/usr/sbin/lsof", ["-nP", "-Fpcfa", lock], limits);
+    lsofStdout = res.stdout;
+  } catch (error) {
+    const err = error as {
+      code?: unknown;
+      stdout?: unknown;
+      stderr?: unknown;
+      killed?: boolean;
+      signal?: unknown;
+    };
+    const stdoutStr = typeof err.stdout === "string" ? err.stdout.trim() : "";
+    const stderrStr = typeof err.stderr === "string" ? err.stderr.trim() : "";
+    // On macOS, `lsof <file>` exits 1 with empty stdout/stderr when no process holds the file open.
+    if (
+      err.code === 1 &&
+      !err.killed &&
+      !err.signal &&
+      !stdoutStr &&
+      !stderrStr
+    ) {
+      return { status: "unlocked" };
+    }
+    return { status: "unknown" };
+  }
+
+  if (!lsofStdout.trim()) {
+    return { status: "unlocked" };
+  }
+
+  // Strictly parse `-Fpcfa` field records (`p<pid>`, `c<cmd>`, `f<fd>`, `a<access>`).
+  // Track access mode per descriptor so a PID with both `f7/aw` and `f8/ar` cannot
+  // have its write descriptor masked by a later read descriptor. Any unrecognized
+  // line or descriptor without a valid access mode fails closed as `"unknown"`.
+  const holders: Array<{
+    pid: string;
+    command?: string;
+    descriptors: Array<{ fd: string; access?: string }>;
+  }> = [];
+  let current:
+    | {
+        pid: string;
+        command?: string;
+        descriptors: Array<{ fd: string; access?: string }>;
+      }
+    | undefined;
+  let currentFd: { fd: string; access?: string } | undefined;
+  for (const rawLine of lsofStdout.split(/\r?\n/)) {
+    if (!rawLine) {
+      continue;
+    }
+    const tag = rawLine[0];
+    const value = rawLine.slice(1);
+    if (tag === "p" && /^[0-9]+$/.test(value)) {
+      current = { pid: value, descriptors: [] };
+      currentFd = undefined;
+      holders.push(current);
+    } else if (tag === "c" && current) {
+      current.command = value;
+    } else if (tag === "f" && current) {
+      currentFd = { fd: value };
+      current.descriptors.push(currentFd);
+    } else if (tag === "a" && current && currentFd) {
+      currentFd.access = value;
+    } else {
+      return { status: "unknown" };
+    }
+  }
+  if (holders.length === 0) {
+    return { status: "unknown" };
+  }
+
+  const externalHolders = holders.filter((h) => h.pid !== ignorePidStr);
+  if (externalHolders.length === 0) {
+    return { status: "unlocked" };
+  }
+  // Every external holder must have at least one descriptor and every descriptor
+  // must declare a recognized access mode (`w`/`u` = writer, `r`/` ` = read-only).
+  const writeHolders: Array<{ pid: string; command?: string }> = [];
+  for (const holder of externalHolders) {
+    if (holder.descriptors.length === 0) {
+      return { status: "unknown" };
+    }
+    let hasWriteDescriptor = false;
+    for (const desc of holder.descriptors) {
+      if (!desc.access) {
+        return { status: "unknown" };
+      }
+      if (desc.access === "w" || desc.access === "u") {
+        hasWriteDescriptor = true;
+      } else if (desc.access !== "r" && desc.access !== " ") {
+        return { status: "unknown" };
+      }
+    }
+    if (hasWriteDescriptor) {
+      writeHolders.push(holder);
+    }
+  }
+  if (writeHolders.length === 0) {
+    return { status: "unlocked" };
+  }
+  if (writeHolders.length !== 1 || writeHolders[0].command !== "codex") {
+    return { status: "unknown" };
+  }
+
+  const pid = writeHolders[0].pid;
+  try {
+    const ps = await execFn(
+      "/bin/ps",
+      ["-p", pid, "-o", "ppid=,comm="],
+      limits,
+    );
+    const [, parentPid, exe] = ps.stdout.trim().match(/^(\d+)\s+(.+)$/) ?? [];
+    if (!exe || path.basename(exe) !== "codex") {
+      return { status: "unknown" };
+    }
+    // For npm/wrapper-launched Codex on macOS, Podium's spawned child (`ignorePid`)
+    // is the launcher whose direct child is the native `codex` binary holding `.lock`.
+    if (ignorePidStr !== undefined && parentPid === ignorePidStr) {
+      return { status: "unlocked" };
+    }
+    return { status: "locked" };
+  } catch {
+    return { status: "unknown" };
   }
 }
 

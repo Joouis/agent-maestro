@@ -1,8 +1,19 @@
 import { ArrowDown, ArrowUp, List, X } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import type { Prompt } from "./promptIndex";
 import type { EarlierTurns } from "./useEarlierTurns";
+
+export interface TurnNavigatorHandle {
+  open: (returnFocusTo?: HTMLElement | null) => void;
+}
 
 export function TurnNavigator({
   prompts,
@@ -10,15 +21,20 @@ export function TurnNavigator({
   current,
   jump,
   remember,
+  hideTrigger = false,
+  navigatorRef,
 }: {
   prompts: Prompt[];
   earlier?: EarlierTurns;
   current: () => number | undefined;
   jump: (prompt: Prompt) => void;
   remember: () => void;
+  hideTrigger?: boolean;
+  navigatorRef?: RefObject<TurnNavigatorHandle | null>;
 }) {
   const button = useRef<HTMLButtonElement>(null);
   const modal = useRef<HTMLDialogElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const [selected, select] = useState<Prompt>();
   const [open, setOpen] = useState(false);
   const index = prompts.findIndex(
@@ -31,6 +47,23 @@ export function TurnNavigator({
       select(undefined);
     }
   }, [available, index, selected]);
+  const openDialog = useCallback(
+    (returnFocusTo?: HTMLElement | null) => {
+      if (!available) return;
+      returnFocusRef.current = returnFocusTo ?? null;
+      const seq = current();
+      select(prompts.find((p) => p.seq === seq) ?? prompts.at(-1));
+      setOpen(true);
+    },
+    [available, current, prompts],
+  );
+  useImperativeHandle(
+    navigatorRef,
+    () => ({
+      open: openDialog,
+    }),
+    [openDialog],
+  );
   const count = prompts.at(-1)?.turn ?? 0;
   const choose = (prompt: Prompt) => {
     modal.current?.close();
@@ -48,29 +81,28 @@ export function TurnNavigator({
     entry?.scrollIntoView?.({ block: "center" });
     return () => {
       menu.close?.();
-      button.current?.focus({ preventScroll: true });
+      const target = returnFocusRef.current ?? button.current;
+      returnFocusRef.current = null;
+      target?.focus({ preventScroll: true });
     };
   }, [open]);
   if (!prompts.length && !earlier) return null;
   return (
     <>
-      <button
-        ref={button}
-        type="button"
-        aria-label="Turns"
-        title="Turns"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        className="inline-flex h-9 min-w-9 items-center justify-center gap-1 rounded-lg text-xs text-slate-600 hover:bg-indigo-50 hover:text-indigo-700 md:px-2 dark:text-slate-300 dark:hover:bg-slate-800"
-        onClick={() => {
-          const seq = current();
-          select(prompts.find((p) => p.seq === seq) ?? prompts.at(-1));
-          setOpen(true);
-        }}
-      >
-        <List className="size-4" />
-        <span className="hidden md:inline">Turns</span>
-      </button>
+      {!hideTrigger && (
+        <button
+          ref={button}
+          type="button"
+          aria-label="Turns"
+          title="Turns"
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          className="podium-session-icon-action"
+          onClick={() => openDialog()}
+        >
+          <List className="size-4" strokeWidth={1.75} />
+        </button>
+      )}
       {open && (
         <dialog
           ref={modal}

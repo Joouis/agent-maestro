@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "child_process";
+import { randomUUID } from "crypto";
 import { StringDecoder } from "string_decoder";
 
 import {
@@ -12,7 +13,16 @@ import { logger } from "../../utils/logger";
 export interface ClaudeStreamTransport {
   readonly pid?: number;
   send(line: string): void;
+  /**
+   * Writes a single NDJSON line and resolves once the underlying stream's
+   * write callback completes (rejecting with `ClaudePreWriteClosedError` if
+   * closed before attempting any bytes, or `ClaudePromptWriteError` if the
+   * write fails partway through).
+   */
+  sendAsync?(line: string): Promise<void>;
   close(): void;
+  closeAndWait?(timeoutMs?: number): Promise<boolean>;
+  waitForExit?(): Promise<void>;
   onLine(handler: (line: string) => void): void;
   onClose(handler: (reason?: string) => void): void;
 }
@@ -30,10 +40,23 @@ export interface ClaudeControlRequestMessage {
 }
 
 export interface ClaudeResultMessage {
+  terminalReason?: string;
+  stopReason?: string;
   subtype?: string;
   isError: boolean;
   result?: string;
   sessionId?: string;
+  /** Plural user-message UUID list emitted by Claude Code when attributing a turn result. */
+  userMessageUuids?: string[];
+  /** Singular user-message UUID emitted by some Claude Code builds. */
+  userMessageUuid?: string;
+  /** Origin kind (e.g. `"human"`, `"task-notification"`) when reported on result frames. */
+  originKind?: string;
+}
+
+export interface ClaudeInterruptReceipt {
+  cancelled?: string[];
+  stillQueued?: string[];
 }
 
 export interface ClaudeStreamClientOptions {
@@ -78,6 +101,29 @@ export class ClaudeStreamError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ClaudeStreamError";
+  }
+}
+
+/**
+ * Thrown when a Claude stdio transport refuses a write BEFORE attempting to
+ * send any bytes (e.g. already closed or stdin already destroyed), so retrying
+ * is guaranteed safe and never duplicates a turn.
+ */
+export class ClaudePreWriteClosedError extends ClaudeStreamError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ClaudePreWriteClosedError";
+  }
+}
+
+/**
+ * Thrown when `stdin.write` fails partway through writing a user prompt frame,
+ * leaving turn delivery uncertain.
+ */
+export class ClaudePromptWriteError extends ClaudeStreamError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ClaudePromptWriteError";
   }
 }
 
@@ -152,6 +198,11 @@ export function buildClaudeSpawnSpec(
       : CLAUDE_STRIPPED_ENV_VARS;
   const setEnv: Record<string, string> = {
     [CLAUDE_MANAGED_SESSION_ENV_VAR]: "1",
+    // Without an explicit entrypoint, Claude CLI stamps new `-p --input-format stream-json`
+    // transcripts as `sdk-cli`, which Podium's sidebar hides by default.
+    ...(options.mode === "create" && !options.noSessionPersistence
+      ? { CLAUDE_CODE_ENTRYPOINT: "podium" }
+      : {}),
     ...(typeof options.claudeHome === "string" && options.claudeHome.length > 0
       ? { CLAUDE_CONFIG_DIR: options.claudeHome }
       : {}),
@@ -183,10 +234,16 @@ class ClaudeStdioTransport implements ClaudeStreamTransport {
   private readonly stderrDecoder = new StringDecoder("utf8");
   private stderrTail = "";
   private closed = false;
+  private exited = false;
+  private readonly exitPromise: Promise<void>;
+  private resolveExit!: () => void;
   private killTimer?: NodeJS.Timeout;
 
   constructor(spec: ResolvedSpawnSpec) {
     this.usesWindowsCmdWrapper = Boolean(spec.usesWindowsCmdWrapper);
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
     this.child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,
@@ -220,15 +277,25 @@ class ClaudeStdioTransport implements ClaudeStreamTransport {
     });
 
     this.child.once("error", (err) => {
+      if (this.child.pid === undefined) {
+        this.markExited();
+      }
       this.emitClose(`spawn error: ${err.message}`);
     });
 
     this.child.once("exit", (code, signal) => {
+      this.markExited();
       const detail = this.stderrTail.trim();
       const suffix = detail ? ` (${detail.split("\n").pop()})` : "";
       this.emitClose(
         `exited with code=${code ?? "null"} signal=${signal ?? "null"}${suffix}`,
       );
+    });
+
+    this.child.once("close", () => {
+      if (this.child.pid === undefined) {
+        this.markExited();
+      }
     });
   }
 
@@ -238,13 +305,68 @@ class ClaudeStdioTransport implements ClaudeStreamTransport {
 
   send(line: string): void {
     if (this.closed || !this.child.stdin || this.child.stdin.destroyed) {
-      throw new ClaudeStreamError("Claude stream transport is closed");
+      throw new ClaudePreWriteClosedError("Claude stream transport is closed");
     }
     this.child.stdin.write(`${line}\n`);
   }
 
+  sendAsync(line: string): Promise<void> {
+    if (this.closed || !this.child.stdin || this.child.stdin.destroyed) {
+      return Promise.reject(
+        new ClaudePreWriteClosedError("Claude stream transport is closed"),
+      );
+    }
+    const stdin = this.child.stdin;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: Error | null) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        stdin.off("error", onError);
+        stdin.off("close", onClose);
+        if (err) {
+          reject(
+            err instanceof ClaudeStreamError
+              ? err
+              : new ClaudePromptWriteError(
+                  `Claude stdin write failed: ${err.message}`,
+                ),
+          );
+        } else {
+          resolve();
+        }
+      };
+      const onError = (err: Error) => finish(err);
+      const onClose = () =>
+        finish(
+          new ClaudePromptWriteError("Claude transport closed during write"),
+        );
+      stdin.once("error", onError);
+      stdin.once("close", onClose);
+      try {
+        stdin.write(`${line}\n`, (err) => {
+          finish(err ?? null);
+        });
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   close(): void {
     if (this.closed) {
+      if (!this.exited) {
+        if (this.killTimer) {
+          clearTimeout(this.killTimer);
+          this.killTimer = undefined;
+        }
+        this.killTimer = terminateChildProcess(this.child, {
+          usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
+          graceMs: 250,
+        });
+      }
       return;
     }
     this.closed = true;
@@ -252,6 +374,69 @@ class ClaudeStdioTransport implements ClaudeStreamTransport {
       usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
       graceMs: CHILD_KILL_GRACE_MS,
     });
+  }
+
+  async closeAndWait(timeoutMs = CHILD_KILL_GRACE_MS): Promise<boolean> {
+    const budget = Math.max(50, timeoutMs);
+    const graceMs = Math.max(25, Math.floor(budget / 2));
+    if (!this.closed) {
+      this.closed = true;
+      this.killTimer = terminateChildProcess(this.child, {
+        usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
+        graceMs,
+      });
+    } else if (!this.exited) {
+      if (this.killTimer) {
+        clearTimeout(this.killTimer);
+        this.killTimer = undefined;
+      }
+      this.killTimer = terminateChildProcess(this.child, {
+        usesWindowsCmdWrapper: this.usesWindowsCmdWrapper,
+        graceMs,
+      });
+    }
+    if (
+      this.exited ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    ) {
+      this.markExited();
+      return true;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.exitPromise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), budget);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  waitForExit(): Promise<void> {
+    if (
+      this.exited ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    ) {
+      this.markExited();
+      return Promise.resolve();
+    }
+    return this.exitPromise;
+  }
+
+  private markExited(): void {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.resolveExit();
   }
 
   private closeWithReason(reason: string): void {
@@ -375,9 +560,9 @@ export class ClaudeStreamClient {
     }
   }
 
-  sendUserMessage(text: string): void {
+  sendUserMessage(text: string, uuid = randomUUID()): string {
     if (this.closed || !this.transport) {
-      throw new ClaudeStreamError(
+      throw new ClaudePreWriteClosedError(
         this.closeReason
           ? `Claude process closed: ${this.closeReason}`
           : "Claude stream client is not connected",
@@ -386,13 +571,67 @@ export class ClaudeStreamClient {
     this.transport.send(
       JSON.stringify({
         type: "user",
+        uuid,
         message: { role: "user", content: text },
       }),
     );
+    return uuid;
   }
 
-  async sendInterrupt(): Promise<void> {
-    await this.sendControlRequest({ subtype: "interrupt" });
+  async sendUserMessageConfirmed(
+    text: string,
+    uuid = randomUUID(),
+  ): Promise<string> {
+    if (this.closed || !this.transport) {
+      throw new ClaudePreWriteClosedError(
+        this.closeReason
+          ? `Claude process closed: ${this.closeReason}`
+          : "Claude stream client is not connected",
+      );
+    }
+    const payload = JSON.stringify({
+      type: "user",
+      uuid,
+      message: { role: "user", content: text },
+    });
+    if (this.transport.sendAsync) {
+      try {
+        await this.transport.sendAsync(payload);
+      } catch (error) {
+        if (error instanceof ClaudePreWriteClosedError) {
+          throw error;
+        }
+        if (error instanceof ClaudePromptWriteError) {
+          throw error;
+        }
+        throw new ClaudePromptWriteError(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    } else {
+      this.transport.send(payload);
+    }
+    return uuid;
+  }
+
+  async sendInterrupt(options?: {
+    cancelQueued?: boolean;
+  }): Promise<ClaudeInterruptReceipt> {
+    const res = await this.sendControlRequest({
+      subtype: "interrupt",
+      ...(options?.cancelQueued ? { cancel_queued: true } : {}),
+    });
+    const toStringList = (val: unknown): string[] | undefined =>
+      Array.isArray(val)
+        ? val.filter((entry): entry is string => typeof entry === "string")
+        : undefined;
+    const cancelled = toStringList(res.cancelled) ?? toStringList(res.canceled);
+    const stillQueued =
+      toStringList(res.still_queued) ?? toStringList(res.stillQueued);
+    return {
+      ...(cancelled ? { cancelled } : {}),
+      ...(stillQueued ? { stillQueued } : {}),
+    };
   }
 
   async setModel(model: string): Promise<string | undefined> {
@@ -501,13 +740,38 @@ export class ClaudeStreamClient {
 
   close(): void {
     if (this.closed) {
+      this.transport?.close();
       return;
     }
     this.closed = true;
     this.connected = false;
     this.rejectAllPending(this.sessionMismatchError ?? "closed by client");
     this.transport?.close();
-    this.transport = undefined;
+  }
+
+  async closeAndWait(timeoutMs = CHILD_KILL_GRACE_MS): Promise<boolean> {
+    if (!this.closed) {
+      this.closed = true;
+      this.connected = false;
+      this.rejectAllPending(this.sessionMismatchError ?? "closed by client");
+    }
+    const transport = this.transport;
+    if (!transport) {
+      return true;
+    }
+    if (transport.closeAndWait) {
+      return transport.closeAndWait(timeoutMs);
+    }
+    transport.close();
+    return true;
+  }
+
+  waitForExit(): Promise<void> {
+    const transport = this.transport;
+    if (transport?.waitForExit) {
+      return transport.waitForExit();
+    }
+    return Promise.resolve();
   }
 
   private createDefaultStdioTransport(): ClaudeStreamTransport {
@@ -636,12 +900,37 @@ export class ClaudeStreamClient {
     }
 
     if (type === "result") {
+      const rawUuids = Array.isArray(msg.user_message_uuids)
+        ? msg.user_message_uuids.filter(
+            (entry): entry is string => typeof entry === "string",
+          )
+        : undefined;
+      const rawOrigin = asRecord(msg.origin);
+      const originKind =
+        typeof rawOrigin?.kind === "string"
+          ? rawOrigin.kind
+          : typeof msg.origin === "string"
+            ? msg.origin
+            : typeof msg.origin_kind === "string"
+              ? msg.origin_kind
+              : undefined;
       const resultMsg: ClaudeResultMessage = {
+        terminalReason:
+          typeof msg.terminal_reason === "string"
+            ? msg.terminal_reason
+            : undefined,
+        stopReason:
+          typeof msg.stop_reason === "string" ? msg.stop_reason : undefined,
         subtype: typeof msg.subtype === "string" ? msg.subtype : undefined,
         isError: Boolean(msg.is_error),
         result: typeof msg.result === "string" ? msg.result : undefined,
         sessionId:
           typeof msg.session_id === "string" ? msg.session_id : undefined,
+        ...(rawUuids ? { userMessageUuids: rawUuids } : {}),
+        ...(typeof msg.user_message_uuid === "string"
+          ? { userMessageUuid: msg.user_message_uuid }
+          : {}),
+        ...(originKind ? { originKind } : {}),
       };
       this.options.onResult?.(resultMsg);
       this.options.onStreamActivity?.(type, msg);

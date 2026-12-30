@@ -15,6 +15,11 @@ interface ExternalAttempt {
   previewAfterSeq?: number;
 }
 
+export interface ReplyAttempt {
+  action: "send" | "steer" | "queue" | "externalReply";
+  clientRequestId: string;
+}
+
 export interface ReplyDraft {
   text: string;
   route?: string;
@@ -24,6 +29,7 @@ export interface ReplyDraft {
   lookup?: ExternalAttempt;
   queued?: { text: string; route?: string; lookup: ExternalAttempt };
   edited?: ExternalAttempt;
+  attempt?: ReplyAttempt;
   uncertain?: boolean;
   failure?: { message: string; busy: boolean };
 }
@@ -108,6 +114,17 @@ export class ReplyDrafts {
   readRequest(sessionId: string, requestId: string, signature: string) {
     const draft = this.requests.get(sessionId)?.get(requestId);
     return draft?.signature === signature ? draft : undefined;
+  }
+  findRequest(
+    sessionId: string,
+    match: (requestId: string, draft: RequestDraft) => boolean,
+  ): { requestId: string; draft: RequestDraft } | undefined {
+    const requests = this.requests.get(sessionId);
+    if (!requests) return undefined;
+    for (const [requestId, draft] of requests) {
+      if (match(requestId, draft)) return { requestId, draft };
+    }
+    return undefined;
   }
   editRequest(
     sessionId: string,
@@ -237,9 +254,11 @@ export class ReplyDrafts {
   edit(id: string, text: string, route?: string) {
     const prev = this.read(id);
     if (prev.pending) return;
+    const textChanged = text !== prev.text;
     this.put(id, {
       text,
       route: text.trim() ? (prev.route ?? route) : undefined,
+      attempt: text.trim() && !textChanged ? prev.attempt : undefined,
       uncertain: !!text.trim() && prev.uncertain,
       failure: text.trim() && prev.failure?.busy ? prev.failure : undefined,
     });
@@ -329,18 +348,25 @@ export class ReplyDrafts {
     send: () => Promise<void>,
     external?: ExternalAttempt,
     retry = false,
+    options?: {
+      attempt?: ReplyAttempt;
+      rebindToRoute?: boolean;
+    },
   ) {
+    const allowRebind =
+      options?.rebindToRoute === true && !revision.uncertain && !retry;
     if (
       !revision.text.trim() ||
       revision.pending ||
       (revision.uncertain && !retry) ||
       this.read(id) !== revision ||
-      (revision.route && revision.route !== route)
+      (!allowRebind && revision.route && revision.route !== route)
     )
       return false;
     const preview = previewFor(revision.text, external);
     const pending = Symbol();
-    this.put(id, { text: revision.text, route, pending, preview });
+    const attempt = options?.attempt;
+    this.put(id, { text: revision.text, route, pending, preview, attempt });
     try {
       await send();
       if (this.read(id).pending !== pending) return false;
@@ -375,6 +401,7 @@ export class ReplyDrafts {
       this.put(id, {
         text: revision.text,
         route,
+        attempt,
         uncertain,
         lookup:
           uncertain && external

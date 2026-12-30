@@ -1,6 +1,6 @@
 # API Authentication and Origin Policy, 2026-11-15
 
-> **Historical v2 design.** The [current v3 access rules](../README.md#access-and-authentication) supersede this document’s key matrix, remote access and source assumptions. v3 removed the MCP server. Baseline: `fe46d2a` (v2.16.0). Dependency behavior verified against the locked versions `hono@4.8.9`, `@hono/zod-openapi@1.0.2`, `fastmcp@3.5.0`, `mcp-proxy@5.1.1`.
+> **Superseded in v3.** Use the [current access matrix](../../README.md#access-and-authentication) for key requirements, remote access and request origins. This v2 design assumes an MCP server, which v3 removed. The baseline was `fe46d2a` (v2.16.0). Dependency behavior verified against the locked versions `hono@4.8.9`, `@hono/zod-openapi@1.0.2`, `fastmcp@3.5.0`, `mcp-proxy@5.1.1`.
 
 ## Problem
 

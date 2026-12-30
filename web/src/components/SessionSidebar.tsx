@@ -15,7 +15,6 @@ import {
   Loader2,
   LogOut,
   MessageCircleQuestion,
-  Pencil,
   Pin,
   PinOff,
   RefreshCw,
@@ -59,6 +58,15 @@ import {
 import type { NotificationBellStatus } from "../utils/notifications";
 import { BrandIcon } from "./BrandIcon";
 import {
+  type ResolvedSessionOwner,
+  type SessionActionMenuModel,
+  SessionActionMenuSurface,
+  getSessionDeleteActionState,
+  getSessionForkDisabledReason,
+  getSessionHostStatus,
+  hasAnySessionMenuAction,
+} from "./SessionActionMenu";
+import {
   type PendingTarget,
   type SessionGroup,
   type SessionView,
@@ -69,6 +77,7 @@ import {
   useUnreadResults,
   waiting,
 } from "./sessionViews";
+import { useAutoHideScrollbar } from "./useAutoHideScrollbar";
 import { useNarrowLayout } from "./useNarrowLayout";
 import { type SessionPins, sidebarEligible } from "./useSessionPins";
 
@@ -103,6 +112,11 @@ interface SessionSidebarProps {
     sessionId: string,
     title: string,
   ) => Promise<UnifiedSession>;
+  onForkSession?: (session: UnifiedSession) => void;
+  onDeleteSession?: (session: UnifiedSession) => void;
+  forkingSessionId?: string | null;
+  forkInFlight?: boolean;
+  resolveOwner?: (sessionId: string) => ResolvedSessionOwner;
   onRefresh: () => void;
   onLogout: () => void;
   onToggleAwayMode: (awayMode: boolean) => Promise<void>;
@@ -162,6 +176,7 @@ function SessionList({
   onRefresh: () => void;
 }) {
   const list = useRef<HTMLDivElement>(null);
+  const showScrollbar = useAutoHideScrollbar();
   const [pull, setPull] = useState<number | "released">(0);
   const refresh = useEffectEvent(onRefresh);
   useEffect(() => {
@@ -238,14 +253,15 @@ function SessionList({
   const offset = refreshing ? 36 : 112 * (1 - Math.exp(-distance / 140));
   const settle = distance
     ? ""
-    : "motion-safe:transition-transform motion-safe:duration-300 motion-safe:ease-out";
+    : "max-md:motion-safe:transition-transform max-md:motion-safe:duration-300 max-md:motion-safe:ease-out";
   return (
     <div className="relative min-h-0 flex-1 overflow-hidden">
       <div
         ref={list}
         role="region"
         aria-label="Session list"
-        className={`h-full overflow-x-hidden overflow-y-auto p-2 max-md:overscroll-y-none ${settle}`}
+        onScroll={(event) => showScrollbar(event.currentTarget)}
+        className={`h-full overflow-x-hidden overflow-y-auto p-2 max-md:overscroll-y-none md:scrollbar-auto-hide ${settle}`}
         style={{ transform: `translateY(${offset}px)` }}
       >
         {children}
@@ -306,6 +322,11 @@ export function SessionSidebar({
   theme,
   onSelectSession,
   onRenameSession,
+  onForkSession,
+  onDeleteSession,
+  forkingSessionId,
+  forkInFlight = false,
+  resolveOwner,
   onRefresh,
   onLogout,
   onToggleAwayMode,
@@ -379,10 +400,20 @@ export function SessionSidebar({
   const [renameDraft, setRenameDraft] = useState("");
   const [renameSaving, setRenameSaving] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
+  const [openRowMenu, setOpenRowMenu] = useState<{
+    sessionId: string;
+    triggerEl: HTMLElement | null;
+    pointX?: number;
+    pointY?: number;
+  } | null>(null);
   const awaySettingsEpochRef = useRef(0);
   const renameEpochRef = useRef(0);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const restoreFocusSessionIdRef = useRef<string | null>(null);
+  const pendingMenuFocusRef = useRef<{
+    sessionId: string;
+    wasPinned: boolean;
+  } | null>(null);
   const mountedRef = useRef(true);
   const themeMeta = THEME_META[theme];
   const ThemeIcon = themeMeta.Icon;
@@ -404,9 +435,9 @@ export function SessionSidebar({
             ? CSS.escape(restoreId)
             : restoreId.replace(/["\\]/g, "\\$&");
         const trigger = document.querySelector<HTMLElement>(
-          `[data-rename-trigger="${escaped}"]`,
+          `[data-session-actions-trigger="${escaped}"]`,
         );
-        // A narrower layout can hide the pencil while the title is being edited.
+        // A narrower layout can hide the overflow trigger while the title is being edited.
         trigger?.focus();
         if (!trigger || document.activeElement !== trigger) {
           document
@@ -584,6 +615,55 @@ export function SessionSidebar({
     });
 
   useEffect(() => {
+    const pending = pendingMenuFocusRef.current;
+    if (!pending) return;
+    const isNowPinned = Boolean(pinned?.has(pending.sessionId));
+    const pinChanged = isNowPinned !== pending.wasPinned;
+    const focusOnBody =
+      !document.activeElement ||
+      document.activeElement === document.body ||
+      document.activeElement === document.documentElement;
+    if (pinChanged) {
+      pendingMenuFocusRef.current = null;
+      if (!focusOnBody) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(pending.sessionId)
+          : pending.sessionId.replace(/["\\]/g, "\\$&");
+      const trigger = document.querySelector<HTMLElement>(
+        `[data-session-actions-trigger="${escaped}"]`,
+      );
+      if (trigger?.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
+      return;
+    }
+    // Cancel pending restoration once pin saving finishes without a change or
+    // if the user moves focus to another control while saving is in flight.
+    if (!pins?.saving) {
+      pendingMenuFocusRef.current = null;
+    } else if (!focusOnBody) {
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(pending.sessionId)
+          : pending.sessionId.replace(/["\\]/g, "\\$&");
+      const ownTrigger = document.querySelector<HTMLElement>(
+        `[data-session-actions-trigger="${escaped}"]`,
+      );
+      if (document.activeElement !== ownTrigger) {
+        pendingMenuFocusRef.current = null;
+      }
+    }
+  }, [pinned, pins?.saving, groups]);
+
+  useEffect(() => {
+    if (!openRowMenu) return;
+    if (!filtered.some((s) => s.id === openRowMenu.sessionId)) {
+      setOpenRowMenu(null);
+    }
+  }, [filtered, openRowMenu]);
+
+  useEffect(() => {
     if (!editingSessionId) {
       return;
     }
@@ -701,14 +781,73 @@ export function SessionSidebar({
     }
   };
 
+  const buildRowMenuModel = (
+    session: UnifiedSession,
+  ): SessionActionMenuModel => {
+    const owner = resolveOwner?.(session.id);
+    const hostStatus = getSessionHostStatus(owner, connectionState);
+    const hostBlocked = Boolean(hostStatus);
+    const isPinned = pinned?.has(session.id);
+    const showPin = Boolean(
+      pins?.enabled && (isPinned || pins.canPin(session) || hostBlocked),
+    );
+    const canRename = Boolean(
+      onRenameSession && session.capabilities.renameSession,
+    );
+    const canFork = Boolean(onForkSession && session.capabilities.forkSession);
+    const forkState = getSessionForkDisabledReason({
+      sessionId: session.id,
+      forkingSessionId,
+      forkDisabled: forkInFlight,
+      hostBlocked,
+    });
+    const deleteState = getSessionDeleteActionState(
+      session,
+      owner,
+      connectionState,
+    );
+    return {
+      session,
+      ownerName: owner?.ownerName,
+      hostStatus,
+      canRename,
+      renameDisabled: hostBlocked,
+      onRename: canRename ? () => startRename(session) : undefined,
+      showPin,
+      isPinned,
+      pinDisabled: Boolean(pins?.saving || hostBlocked),
+      onTogglePin:
+        showPin && pins
+          ? () => {
+              pendingMenuFocusRef.current = {
+                sessionId: session.id,
+                wasPinned: Boolean(isPinned),
+              };
+              pins.toggle(session);
+            }
+          : undefined,
+      canFork,
+      forkDisabled: forkState.disabled,
+      forkDisabledReason: forkState.reason,
+      onFork: canFork ? () => onForkSession?.(session) : undefined,
+      deleteState,
+      onDelete:
+        deleteState.visible && onDeleteSession
+          ? () => onDeleteSession(session)
+          : undefined,
+    };
+  };
+
   const renderSession = (session: UnifiedSession) => {
     const isSelected = session.id === selectedSessionId;
     const isPinned = pinned?.has(session.id);
     const showPin = pins?.enabled && (isPinned || pins.canPin(session));
     const isEditing = editingSessionId === session.id;
-    const canRename = Boolean(
-      onRenameSession && session.capabilities.renameSession,
-    );
+    const rowMenuModel = buildRowMenuModel(session);
+    const rowHostStatus = rowMenuModel.hostStatus;
+    const rowHostBlocked = Boolean(rowHostStatus);
+    const showOverflowMenu = hasAnySessionMenuAction(rowMenuModel);
+    const isRowMenuOpen = openRowMenu?.sessionId === session.id;
     const isWaiting = waiting(session);
     const isQuestion =
       isWaiting &&
@@ -765,7 +904,7 @@ export function SessionSidebar({
                 disabled={renameSaving || !session.capabilities.renameSession}
                 aria-label="Save title"
                 title="Save title"
-                className="shrink-0 rounded-md p-1 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+                className="grid size-11 shrink-0 place-items-center rounded-md text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 md:size-7 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
               >
                 {renameSaving ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -779,7 +918,7 @@ export function SessionSidebar({
                 disabled={renameSaving}
                 aria-label="Cancel rename"
                 title="Cancel rename"
-                className="shrink-0 rounded-md p-1 text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+                className="grid size-11 shrink-0 place-items-center rounded-md text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 disabled:opacity-50 md:size-7 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -787,14 +926,42 @@ export function SessionSidebar({
             {renameError && (
               <p
                 role="alert"
-                className="mt-1 text-[11px] text-red-600 dark:text-red-400"
+                className="mt-1 text-xs text-red-600 dark:text-red-400"
               >
                 {renameError}
               </p>
             )}
           </form>
         ) : (
-          <div className="group relative">
+          <div
+            className="group relative"
+            onContextMenu={(event) => {
+              if (!showOverflowMenu || editingSessionId === session.id) {
+                return;
+              }
+              if (
+                typeof window.matchMedia === "function" &&
+                (window.matchMedia("(width < 48rem)").matches ||
+                  window.matchMedia("(pointer: coarse)").matches)
+              ) {
+                return;
+              }
+              event.preventDefault();
+              setOpenRowMenu({
+                sessionId: session.id,
+                triggerEl: event.currentTarget.querySelector<HTMLElement>(
+                  `[data-session-actions-trigger="${
+                    typeof CSS !== "undefined" &&
+                    typeof CSS.escape === "function"
+                      ? CSS.escape(session.id)
+                      : session.id.replace(/["\\]/g, "\\$&")
+                  }"]`,
+                ),
+                pointX: event.clientX,
+                pointY: event.clientY,
+              });
+            }}
+          >
             <button
               type="button"
               data-session-row={session.id}
@@ -802,9 +969,9 @@ export function SessionSidebar({
               onClick={() => onSelectSession(session.id)}
               className={`relative min-h-[68px] w-full rounded-xl py-2.5 pl-3 text-left transition-colors duration-150 ${
                 showPin
-                  ? "pr-10"
-                  : canRename
-                    ? "pr-3 md:[@media(any-hover:hover)]:pr-10 md:group-has-focus-visible:pr-10"
+                  ? "pr-12 md:pr-10"
+                  : showOverflowMenu
+                    ? "pr-3 md:pr-10"
                     : "pr-3"
               } ${
                 isSelected
@@ -910,29 +1077,51 @@ export function SessionSidebar({
             {showPin && pins && (
               <button
                 type="button"
-                title={isPinned ? "Unpin session" : "Pin session"}
+                title={
+                  rowHostBlocked && rowHostStatus
+                    ? rowHostStatus.label
+                    : isPinned
+                      ? "Unpin session"
+                      : "Pin session"
+                }
                 aria-label={`${isPinned ? "Unpin" : "Pin"} ${session.title}`}
                 data-pin-session={session.id}
                 aria-pressed={!!isPinned}
-                disabled={pins.saving}
+                disabled={pins.saving || rowHostBlocked}
                 onClick={() => pins.toggle(session)}
-                className={`absolute right-0.5 top-0.5 grid size-8 place-items-center rounded-lg hover:bg-indigo-100 hover:text-indigo-700 focus-visible:opacity-100 disabled:opacity-50 dark:hover:bg-indigo-950 dark:hover:text-indigo-200 ${isPinned ? "text-indigo-600 dark:text-indigo-300" : "text-slate-500 dark:text-slate-400 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}
+                className={`absolute right-0.5 top-0.5 grid size-11 place-items-center rounded-lg enabled:hover:bg-indigo-100 enabled:hover:text-indigo-700 focus-visible:opacity-100 disabled:opacity-50 md:size-7 dark:enabled:hover:bg-indigo-950 dark:enabled:hover:text-indigo-200 ${isPinned ? "text-indigo-600 dark:text-indigo-300" : "text-slate-500 dark:text-slate-400 md:opacity-0 md:group-hover:opacity-100 md:group-has-focus-visible:opacity-100 [@media(hover:none)]:opacity-100"}`}
               >
                 <Pin
                   className={`size-3.5 rotate-35 ${isPinned ? "fill-current" : ""}`}
                 />
               </button>
             )}
-            {canRename && (
+            {showOverflowMenu && (
               <button
                 type="button"
-                data-rename-trigger={session.id}
-                onClick={() => startRename(session)}
-                aria-label={`Rename ${session.title}`}
-                title="Rename session"
-                className="absolute bottom-0.5 right-0.5 hidden size-8 place-items-center rounded-md p-1.5 text-slate-400 opacity-0 transition md:grid pointer-events-none [@media(any-hover:hover)]:group-[:hover]:pointer-events-auto [@media(any-hover:hover)]:group-[:hover]:opacity-100 group-has-focus-visible:pointer-events-auto group-has-focus-visible:opacity-100 hover:bg-slate-200/80 hover:text-slate-800 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-indigo-500/30 dark:text-slate-500 dark:hover:bg-slate-700/80 dark:hover:text-slate-100"
+                data-session-actions-trigger={session.id}
+                aria-haspopup="menu"
+                aria-expanded={isRowMenuOpen}
+                aria-label={`Session actions for ${session.title}`}
+                title="Session actions"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (isRowMenuOpen) {
+                    setOpenRowMenu(null);
+                  } else {
+                    setOpenRowMenu({
+                      sessionId: session.id,
+                      triggerEl: event.currentTarget,
+                    });
+                  }
+                }}
+                className={`absolute bottom-0.5 right-0.5 hidden size-7 place-items-center rounded-md p-1 text-slate-500 transition md:grid hover:bg-slate-200/80 hover:text-slate-800 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-indigo-500/30 dark:text-slate-400 dark:hover:bg-slate-700/80 dark:hover:text-slate-100 ${
+                  isRowMenuOpen
+                    ? "pointer-events-auto opacity-100 bg-slate-200/80 text-slate-800 dark:bg-slate-700/80 dark:text-slate-100"
+                    : "pointer-events-none opacity-0 [@media(any-hover:hover)]:group-[:hover]:pointer-events-auto [@media(any-hover:hover)]:group-[:hover]:opacity-100 group-has-focus-visible:pointer-events-auto group-has-focus-visible:opacity-100"
+                }`}
               >
-                <Pencil className="h-3.5 w-3.5" />
+                <Ellipsis className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
@@ -940,6 +1129,10 @@ export function SessionSidebar({
       </li>
     );
   };
+
+  const activeRowMenuSession = openRowMenu
+    ? filtered.find((s) => s.id === openRowMenu.sessionId)
+    : undefined;
 
   return (
     <aside className="flex h-full w-full flex-col border-slate-200/80 bg-white md:w-80 md:shrink-0 md:border-r dark:border-slate-800/80 dark:bg-slate-900">
@@ -1577,11 +1770,17 @@ export function SessionSidebar({
                   </span>
                   <button
                     type="button"
-                    title="Unpin"
+                    title={
+                      connectionState === "reconnecting"
+                        ? "Reconnecting…"
+                        : connectionState === "offline"
+                          ? "Host offline"
+                          : "Unpin"
+                    }
                     aria-label={`Unpin ${pin.sessionId} on ${pin.nodeId ?? "Local"}`}
                     onClick={() => pins.unpin(pin)}
-                    disabled={pins.saving}
-                    className="rounded-lg p-2 hover:text-indigo-500"
+                    disabled={pins.saving || connectionState !== "connected"}
+                    className="rounded-lg p-2 hover:text-indigo-500 disabled:opacity-50"
                   >
                     <PinOff className="size-4" />
                   </button>
@@ -1844,6 +2043,30 @@ export function SessionSidebar({
           </button>
         )}
       </footer>
+      {activeRowMenuSession && openRowMenu && (
+        <SessionActionMenuSurface
+          open
+          mode="popover"
+          anchor={
+            openRowMenu.pointX !== undefined && openRowMenu.pointY !== undefined
+              ? { pointX: openRowMenu.pointX, pointY: openRowMenu.pointY }
+              : undefined
+          }
+          triggerElement={openRowMenu.triggerEl}
+          model={buildRowMenuModel(activeRowMenuSession)}
+          onClose={(restoreFocus) => {
+            const trigger = openRowMenu.triggerEl;
+            setOpenRowMenu(null);
+            if (!restoreFocus) {
+              pendingMenuFocusRef.current = null;
+              return;
+            }
+            if (trigger?.isConnected) {
+              trigger.focus({ preventScroll: true });
+            }
+          }}
+        />
+      )}
     </aside>
   );
 }

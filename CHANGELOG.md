@@ -1,5 +1,42 @@
 # Changelog
 
+## v3.2.0 - 2026.12.29
+
+### Podium
+
+- Queue follow-up messages across all four agents (including updated paired machines), with plain-text editing, reordering and clearing above the composer, while keeping mid-turn Codex steering. Claude Code, Copilot and Antigravity CLI queues persist across restarts and pause on errors, stops or external locks for manual resume or retry; Codex queues require a CLI with native queue support.
+- Permanently delete sessions across all four agents from **Session actions** (`…`). Deleted sessions can’t be resumed from the agent’s CLI. Antigravity CLI requires its default home directory; Codex requires native thread deletion and queue support, removes idle subagent sessions, and may delete the synced ChatGPT copy if cloud sync deletion is enabled.
+- Open interactive Codex visualizations from final replies in an isolated preview without expanding workspace access, falling back to a static preview or HTML source if network isolation can’t be confirmed.
+- Step through multi-question prompts one at a time, answer Codex async questions left open after a turn finishes, and view past blocking Codex questions with their answers.
+- Make tool calls and activity more compact, show tool-detail and desktop session-list scrollbars only while scrolling, and prevent accidental double-tap or input-focus zoom on touch devices (pinch-to-zoom still works in the browser, not the installed app).
+- Group unmatched Antigravity CLI tool results with calls from the same batch after an interruption.
+- Keep new Claude Code chats started from Podium and resumed CLI sessions visible by default instead of hiding them under **Show SDK & Exec** (existing Podium-created Claude chats stay under **Show SDK & Exec**).
+
+### Client setup and proxy
+
+- Save your **LLM API Key** to personal client settings or environment variables during setup after confirming plain-text storage (never project settings). Re-run the client’s Configure command after changing or clearing it.
+- Log a warning without conversation content when Copilot rejects an OpenAI Responses tool result for a missing tool call.
+
+## v3.1.0 - 2026.12.24
+
+### Podium
+
+- Group consecutive tool calls and collapse completed activity into a summary showing the outcome and elapsed time when available. Keep replies and errors visible while hiding assistant thinking.
+- Simplify the conversation header and composer across screen sizes, with more room for tool details on narrow screens. Expanded tool calls now include **Copy input**, **Copy output** and the exit code when available.
+- Keep the message you’ve scrolled to in view as new activity arrives. Preserve expanded tool calls and fix mismatched approvals, tool results and turn outcomes after reconnects, retries and stops.
+- Keep Podium in sync when you edit and resend a message in Codex Desktop. Show complete Antigravity CLI replies and Markdown tables when the full transcript is available.
+- Allow read-only previews of supported files outside the workspace over a direct localhost connection on the session computer. Workspace limits for remote previews, file writes and **New Chat** are unchanged.
+- **Set Up Podium Anywhere** now selects the existing Podium Setup tab. After an extension host restart, run the command again and choose **Reopen Setup** to reconnect its controls.
+
+### Workspace API and client setup
+
+- Add `POST /api/v1/workspace/reloadWindow` to reload the VS Code window running Agent Maestro. The server returns `202 Accepted` before requesting the reload, which may interrupt active Podium turns.
+- Stop writing context window and auto-compaction overrides when configuring Claude Code, Codex or Grok Build. Existing overrides are preserved and can be removed manually to restore client defaults.
+
+## v3.0.1 - 2026.12.21
+
+- Honor Claude Code effort settings on supported Claude models when thinking is enabled through the Anthropic Messages API.
+
 ## v3.0.0 - 2026.12.20
 
 ### Breaking Changes & Migration

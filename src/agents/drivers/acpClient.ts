@@ -19,6 +19,8 @@ export interface AcpTransport {
   close(): void;
   /** Closes the transport and awaits confirmed child process exit (returns true if exited within timeoutMs). */
   closeAndWait?(timeoutMs?: number): Promise<boolean>;
+  /** Resolves once the underlying OS process actually exits (even after `closeAndWait` times out). */
+  waitForExit?(): Promise<void>;
   onLine(handler: (line: string) => void): void;
   onClose(handler: (reason?: string) => void): void;
 }
@@ -345,6 +347,18 @@ class StdioAcpTransport implements AcpTransport {
         clearTimeout(timer);
       }
     }
+  }
+
+  waitForExit(): Promise<void> {
+    if (
+      this.exited ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    ) {
+      this.markExited();
+      return Promise.resolve();
+    }
+    return this.exitPromise;
   }
 
   private markExited(): void {
@@ -734,6 +748,13 @@ export class AcpClient {
     }
     this.transport.close();
     return true;
+  }
+
+  waitForExit(): Promise<void> {
+    if (this.transport.waitForExit) {
+      return this.transport.waitForExit();
+    }
+    return Promise.resolve();
   }
 
   private sendRequest(

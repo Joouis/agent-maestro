@@ -1,6 +1,6 @@
 # Agent Maestro v3 Pre-Release Checklist
 
-**December 19, 2026 · 49 of 49 pre-release checks passed. Release preparation awaits owner approval.**
+> **Historical snapshot · December 19, 2026.** All 49 checks passed for the v3 launch. [v3.0.0](https://github.com/Joouis/agent-maestro/releases/tag/v3.0.0) has since shipped. For a new candidate, follow the [release procedure](../.claude/commands/release.md) and [release validation steps](testing.md#release-validation).
 
 | Area                                                | Completed |
 | --------------------------------------------------- | --------: |
@@ -8,11 +8,11 @@
 | [P1 — Recommended](#p1--recommended-before-release) |     6 / 6 |
 | [Launch materials](#v3-launch-materials)            |     8 / 8 |
 
-The [performance comparison](#7-performance-and-optimization) closed P0. The latest local package includes the cleanup on top of `e4e3cfb` (Podium build `2ee70103`). Its manifest still declares `2.18.1` pending the release PR. The preview draft last checked on December 19 contained `3.0.0-afcf008` (Podium build `4499c49c`). No release PR or `v3.0.0` tag existed at that check.
+The [performance comparison](#7-performance-and-optimization) closed P0. The December 19 local package included the cleanup on top of `e4e3cfb` (Podium build `2ee70103`). Its manifest still declared `2.18.1` pending the release PR. The preview draft last checked on December 19 contained `3.0.0-afcf008` (Podium build `4499c49c`). No release PR or `v3.0.0` tag existed at that check.
 
 The totals include checked items in the expandable evidence sections. The results span several builds. The owner confirmed everyday phone use and basic push delivery. The [Chrome regression](#chrome-regression), [remote access](#3-remote-access-and-permissions), [client lifecycle](#2-idle-resources-and-shutdown), [platform checks](#4-operating-systems-and-browsers), [external replies](#6-external-idle-replies) and [live proxy regression](#5-v2-upgrade-and-model-proxy) each identify the scope tested. The latest [P1 checks](#p1--recommended-before-release) used `e4e3cfb`.
 
-After sign-off, follow [release preparation](#release-preparation). Verify the stable VSIX and repeat affected checks on the release commit before publishing.
+The [release preparation notes](#release-preparation) document the remaining work at sign-off. See [release PR #323](https://github.com/Joouis/agent-maestro/pull/323) for the final version change and validation.
 
 ## P0 — Required before release
 
@@ -232,12 +232,11 @@ Both builds loaded 376,590 encoded body bytes for the initial Podium assets, inc
 
 ## Release preparation
 
-The [release procedure](../.claude/commands/release.md) starts from `main`. Before generating version files, confirm that `main` includes the reviewed v3 work, the [user guide](user-guide.md) and all README media in [assets/demo](../assets/demo) and [website/public/demo](../website/public/demo). The release PR and publication each require separate approval.
+The December 19 rehearsal used `origin/v3` at `e4e3cfb`, which included `origin/main` at `d545a78`. The plan called for the reviewed v3 changes, the [user guide](user-guide.md) and the README media in [assets/demo](../assets/demo) and [website/public/demo](../website/public/demo) to land on `main` before versioning.
 
-1. Fetch `origin/main` before every rehearsal and release PR. Merge any missing commits into the release branch and confirm `git merge-base --is-ancestor origin/main HEAD` succeeds. On December 19, `origin/v3` matched `e4e3cfb` and included `origin/main` at `d545a78`.
-2. The `pnpm changeset status --since=origin/main` plan for `e4e3cfb` targets `3.0.0` with 99 committed changesets (2 major, 19 minor, 78 patch). The Zod and bundle cleanup patches bring the local total to 101. Once the v3 work is on an up-to-date local `main`, run `pnpm changeset status` before versioning. Omit `--since` to include pending changesets already on `origin/main`. Lead with the [removed task APIs and MCP server](../README.md#migrating-from-roo-cline-or-mcp-task-orchestration) and [authentication changes](../README.md#access-and-authentication). Review four older phase labels and the duplicate list prefix produced when the [formatter](../.changeset/changelog.js) processes `podium-dark-mode-toggle.md`.
-3. When a release is authorized, generate and review the version files in the dedicated release PR. Confirm `3.0.0 → 2.18.1 → 2.18.0`, prior history, [Gated Build](../.github/workflows/gated-build.yml) and affected checks. Review the final stable VSIX and rerun the web tests separately from the PR workflow.
-4. Keep publication separate. The [publish workflow](../.github/workflows/publish.yml) publishes to both stores on manual dispatch or a `v*` tag push. Pushing a matching tag also creates a GitHub release with automatically generated notes. Add the [reviewed introduction](#draft-release-introduction) to that release and verify that the upgrade warning appears above the generated notes. [Website deployment](../.github/workflows/deploy-website.yml) is a separate manual action.
+- At `e4e3cfb`, `pnpm changeset status --since=origin/main` targeted `3.0.0` with 99 committed changesets (2 major, 19 minor, 78 patch). The Zod and bundle cleanup patches brought the local total to 101. The final [release PR](https://github.com/Joouis/agent-maestro/pull/323) consumed 107 changesets.
+- The launch plan highlighted the [removed task APIs and MCP server](../README.md#migrating-from-roo-cline-or-mcp-task-orchestration) and [authentication changes](../README.md#access-and-authentication). Review items included four older phase labels, a duplicate list prefix from the [formatter](../.changeset/changelog.js) for `podium-dark-mode-toggle.md` and the changelog sequence `3.0.0 → 2.18.1 → 2.18.0`.
+- The release PR recorded the [Gated Build](../.github/workflows/gated-build.yml), separate web tests and stable VSIX checks. The plan paired the [draft introduction](#draft-release-introduction) with generated release notes from the [publish workflow](../.github/workflows/publish.yml). [Website deployment](../.github/workflows/deploy-website.yml) was a separate manual step.
 
 ## Chrome regression
 

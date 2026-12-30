@@ -6,16 +6,36 @@ export function normalizeSessionTitle(raw: string): string {
   return raw.replace(/\s+/g, " ").trim();
 }
 
+export function deriveForkTitle(
+  sourceTitle: string | undefined,
+  explicitTitle?: string,
+): string {
+  if (explicitTitle) {
+    const normalized = normalizeSessionTitle(explicitTitle);
+    if (normalized.length > 0) {
+      return normalized.slice(0, MAX_SESSION_TITLE_LENGTH);
+    }
+  }
+  const base = normalizeSessionTitle(sourceTitle ?? "") || "Untitled session";
+  const suffix = " (fork)";
+  const maxBaseLen = Math.max(1, MAX_SESSION_TITLE_LENGTH - suffix.length);
+  const clipped =
+    base.length > maxBaseLen ? base.slice(0, maxBaseLen).trimEnd() : base;
+  return `${clipped || "Session"}${suffix}`;
+}
+
 export interface AgentCapabilities {
   discoverSessions: boolean;
   liveTail: boolean;
   sendMessage: boolean;
+  queueMessage?: boolean;
   replyToExternalSession?: boolean;
   steerTurn: boolean;
   approveInteraction: boolean;
   interruptTurn: boolean;
   forkSession: boolean;
   renameSession: boolean;
+  deleteSession?: boolean;
   configureSession: boolean;
   createSession: boolean;
 }
@@ -138,6 +158,67 @@ export interface SendMessageResult {
   turnId?: string;
 }
 
+export type QueueBackend = "native" | "host";
+
+export type QueuedItemStatus = "queued" | "dispatching";
+
+export type QueuePauseReason =
+  | "turn_failed"
+  | "interrupted"
+  | "session_busy"
+  | "dispatch_failed"
+  | "restarted"
+  | "delivery_uncertain"
+  | "read_only_owner"
+  | "native_resumes_on_load";
+
+export interface QueuedMessageItem {
+  id: string;
+  text: string;
+  status: QueuedItemStatus;
+  createdAt?: string;
+  updatedAt?: string;
+  deliveryUncertain?: boolean;
+  editable: boolean;
+  attachmentSummary?: string;
+}
+
+export interface SessionQueueSnapshot {
+  sessionId: string;
+  backend: QueueBackend;
+  generation: string;
+  revision: number;
+  items: QueuedMessageItem[];
+  paused: boolean;
+  pauseReason?: QueuePauseReason;
+  lastError?: string;
+  canResume: boolean;
+  writable: boolean;
+  canEnqueue: boolean;
+  error?: string;
+}
+
+export interface EnqueueSessionMessageInput {
+  text: string;
+  clientRequestId?: string;
+}
+
+export interface EnqueueSessionMessageResult {
+  item: QueuedMessageItem;
+  queue: SessionQueueSnapshot;
+  deduplicated?: boolean;
+}
+
+export interface UpdateSessionQueueItemResult {
+  item: QueuedMessageItem;
+  queue: SessionQueueSnapshot;
+}
+
+export interface ResumeSessionQueueInput {
+  confirmUncertainHead?: boolean;
+  expectedUncertainItemId?: string;
+}
+
 export interface CreateSessionInput {
   agentId: AgentId;
   cwd: string;
@@ -210,6 +291,8 @@ export interface UnifiedSession {
   externalReplyToken?: string;
   /** Selected detail only. Retry the external check without attempting a managed resume. */
   externalReplyBlockedReason?: string;
+  /** Selected detail only. Keep the host-formatted transcript age separate from the live announcement. */
+  externalReplyUpdateAge?: string;
   lockState?: SessionLockState;
   lockReason?: string;
   lastError?: string;
@@ -236,6 +319,25 @@ export type ToolKind =
   | "other";
 
 export type AssistantMessagePhase = "commentary" | "final";
+
+export interface TurnCompletion {
+  outcome: "completed" | "failed" | "interrupted";
+  durationMs?: number;
+}
+
+export interface TurnAnchor {
+  id: string;
+  seq: number;
+}
+
+export interface TurnOutcome {
+  generation: string;
+  opener: TurnAnchor;
+  content?: TurnAnchor;
+  phase: "reconciling" | "confirmed";
+  completion: TurnCompletion;
+  reason?: string;
+}
 
 export type UnifiedEvent =
   | {
@@ -284,6 +386,7 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "tool_result";
+      backgrounded?: boolean;
       callId: string;
       output: string;
       questionAnswers?: Record<string, string>;
@@ -299,7 +402,10 @@ export type UnifiedEvent =
       ts: string;
       turnId?: string;
       type: "turn_status";
+      sessionEnded?: boolean;
+      completion?: TurnCompletion;
       status: SessionStatus;
+      aborted?: boolean;
       error?: string;
     };
 
@@ -308,6 +414,7 @@ export interface SessionDelta {
   session?: UnifiedSession;
   sessionId: string;
   reason?: string;
+  deleted?: true;
 }
 
 export interface AuthStatus {
@@ -487,6 +594,7 @@ export interface UpdateEndpointInput {
 
 export interface EndpointStatusEvent {
   privateTunnel?: boolean;
+  hasApiKey?: boolean;
   endpointId: string;
   status: EndpointStatus;
   latencyMs?: number;
@@ -498,6 +606,7 @@ export interface EndpointStatusEvent {
 export interface EndpointSessionsSyncEvent {
   stale?: boolean;
   liveRequestKeys?: string[];
+  bufferedDeletedIds?: string[];
   endpointId: string;
   generation: number;
   sessions: UnifiedSession[];

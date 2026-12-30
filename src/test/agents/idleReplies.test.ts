@@ -27,8 +27,8 @@ import { SendMessageRequestSchema } from "../../server/schemas/podium";
 
 suite("External reply transports", () => {
   const unfinishedTurn = {
-    blockedReason:
-      "Codex hasn't reported this turn as finished. Podium will check again automatically.",
+    blockedReason: "Codex may still be working.",
+    showLastUpdate: true,
   };
 
   test("native queue requires a finished turn, no pending work and a valid submission receipt", async () => {
@@ -465,7 +465,8 @@ suite("External reply transports", () => {
           },
         }) as unknown as CodexAppServerClient,
     });
-    const hub = new SessionHub([driver]);
+    let clock = Date.now();
+    const hub = new SessionHub([driver], { now: () => clock });
     const key = "codex:" + id;
     const detail = async () => (await hub.getSessionDetail(key))!;
     const send = (token: string) =>
@@ -558,16 +559,29 @@ suite("External reply transports", () => {
       assert.strictEqual(blocked.capabilities.sendMessage, false);
       assert.match(blocked.externalReplyBlockedReason ?? "", /confirm.*idle/i);
       await fs.appendFile(file, event("task_started", "new"));
-      await fs.utimes(file, 1, 1);
+      const updated = Math.floor(clock / 1000) - 4 * 60;
+      await fs.utimes(file, updated, updated);
       const beforeProbe = connections;
-      const quiet = await detail();
+      for (const [minutes, age] of [
+        [-1, undefined],
+        [0, "just now"],
+        [4, "4m ago"],
+        [5, "5m ago"],
+        [60, "1h ago"],
+        [1440, "1d ago"],
+      ] as const) {
+        clock = updated * 1000 + minutes * 60_000;
+        const quiet = await detail();
+        assert.strictEqual(quiet.externalReplyToken, undefined);
+        assert.strictEqual(quiet.capabilities.sendMessage, false);
+        assert.strictEqual(
+          quiet.externalReplyBlockedReason,
+          unfinishedTurn.blockedReason,
+        );
+        assert.strictEqual(quiet.externalReplyUpdateAge, age);
+      }
       assert.strictEqual(connections, beforeProbe);
-      assert.strictEqual(quiet.externalReplyToken, undefined);
-      assert.strictEqual(quiet.capabilities.sendMessage, false);
-      assert.match(
-        quiet.externalReplyBlockedReason ?? "",
-        /check again automatically/i,
-      );
+      assert.strictEqual(submissions, 0);
       await fs.appendFile(
         file,
         record("event_msg", {
@@ -577,7 +591,10 @@ suite("External reply transports", () => {
         }),
       );
       turn = { id: "new", status: "failed" };
-      const token = (await detail()).externalReplyToken;
+      const finished = await detail();
+      assert.strictEqual(finished.externalReplyBlockedReason, undefined);
+      assert.strictEqual(finished.externalReplyUpdateAge, undefined);
+      const token = finished.externalReplyToken;
       assert.ok(token);
       await fs.appendFile(file, cleanup);
       await send(token);
