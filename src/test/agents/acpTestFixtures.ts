@@ -36,7 +36,11 @@ export interface ScriptedAcpConfigSpec {
   state: Record<string, string>;
   /** Builds the `configOptions` array echoed on `session/load`, `session/new`, and `session/set_config_option`. */
   build: (state: Record<string, string>) => unknown[];
-  /** Optional session ID factory for `session/new` auto-replies. */
+  /**
+   * Optional session ID factory enabling `session/new` auto-replies.
+   * Omitted on load-only transports so unexpected `session/new` RPCs are not
+   * silently answered.
+   */
   newSessionId?: () => string;
   /**
    * When true, replies synchronously inside `send()` instead of scheduling a
@@ -126,15 +130,12 @@ export class ScriptedAcpTransport implements AcpTransport {
     } else if (
       method === "session/new" &&
       id !== undefined &&
-      this.configSpec
+      this.configSpec?.newSessionId
     ) {
-      const result: Record<string, unknown> = {
-        ...(this.configSpec.newSessionId
-          ? { sessionId: this.configSpec.newSessionId() }
-          : {}),
+      this.deliverConfigReply(id, {
+        sessionId: this.configSpec.newSessionId(),
         configOptions: this.configSpec.build(this.configSpec.state),
-      };
-      this.deliverConfigReply(id, result);
+      });
     } else if (method === "session/load" && id !== undefined) {
       if (this.configSpec) {
         this.deliverConfigReply(id, {
@@ -150,7 +151,11 @@ export class ScriptedAcpTransport implements AcpTransport {
     ) {
       const spec = this.configSpec;
       const params = msg.params as { configId?: string; value?: string };
-      if (params?.configId && params.value !== undefined) {
+      if (
+        params?.configId &&
+        params.value !== undefined &&
+        Object.prototype.hasOwnProperty.call(spec.state, params.configId)
+      ) {
         spec.state[params.configId] = params.value;
       }
       if (
