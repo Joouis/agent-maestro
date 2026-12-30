@@ -149,7 +149,7 @@ Version 3 removes the Roo and Cline task APIs and the MCP task server. The model
 
 - **Server unreachable?** The server starts automatically on port `23333` unless you change the port. Run **Agent Maestro: Get API Server Status** to check the port. If the server is stopped, run **Agent Maestro: Start API Server**.
 - **No models in the picker?** Check Copilot sign-in and model availability in the serving VS Code window.
-- **Missing a session?** Check **Environment Doctor** for the client and its history directory. Use **Show SDK & Exec** in the filters for automated sessions.
+- **Missing a session?** Check **Environment Doctor** for the client and its history directory. Use **Automated runs** in the filters for CLI exec, print-mode, and SDK sessions.
 - **Sharing a log?** Review it first. Diagnostics can include prompts, responses and file contents. [Logging details](docs/llm-compatibility.md#diagnostic-logs)
 
 [User guide](docs/user-guide.md) · [Documentation index](docs/README.md) · [Testing](docs/testing.md) · [Contributing](AGENTS.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/Joouis/agent-maestro/issues)

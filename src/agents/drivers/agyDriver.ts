@@ -243,6 +243,7 @@ const CONVERSATIONS_LIST_TIMEOUT_MS = 5_000;
 const ACP_LIST_CACHE_MS = 60_000;
 const ACP_LIST_FAILURE_BACKOFF_MS = 60_000;
 const CLI_MODELS_FAILURE_BACKOFF_MS = 30_000;
+const SUMMARY_DB_FAILURE_BACKOFF_MS = 5_000;
 const MAX_TITLE_LENGTH = 140;
 const AGY_FORK_MARKER_FILENAME = ".podium-fork.json";
 
@@ -408,6 +409,18 @@ interface HistoryEntryMeta {
   workspace?: string;
   display?: string;
   timestampMs: number;
+}
+
+interface ConversationSummaryMeta {
+  nonTopLevel: boolean;
+  nestingDepth: number;
+  parentConversationId?: string;
+}
+
+interface ConversationSummariesCache {
+  dbPath: string;
+  fingerprint: string;
+  byId: Map<string, ConversationSummaryMeta>;
 }
 
 interface AgyNormalizerState {
@@ -1191,6 +1204,8 @@ export class AgyDriver implements AgentDriver {
     size: number;
     byId: Map<string, HistoryEntryMeta>;
   };
+  private summaryDbCache?: ConversationSummariesCache;
+  private summaryDbFailed?: { dbPath: string; failedAt: number };
   private acpListCache?: {
     fetchedAt: number;
     byId: Map<string, AcpSessionSummary>;
@@ -2125,9 +2140,12 @@ export class AgyDriver implements AgentDriver {
         );
         const dirs = await this.discoverBrainSessions(true);
         storageReadable = true;
+        const summaryIndex = await this.readConversationSummaries();
         let validCount = 0;
         for (const dir of dirs) {
-          if (await this.buildSessionSnapshot(dir.nativeId, false)) {
+          if (
+            await this.buildSessionSnapshot(dir.nativeId, false, summaryIndex)
+          ) {
             validCount++;
           }
         }
@@ -2195,7 +2213,10 @@ export class AgyDriver implements AgentDriver {
       false,
     );
 
-    const historyMap = await this.readHistoryIndex();
+    const [historyMap, summaryIndex] = await Promise.all([
+      this.readHistoryIndex(),
+      this.readConversationSummaries(),
+    ]);
     const missingCwd = candidates.some(
       (c) =>
         !historyMap.get(c.nativeId)?.workspace &&
@@ -2211,7 +2232,11 @@ export class AgyDriver implements AgentDriver {
       if (sessions.length >= boundedLimit) {
         break;
       }
-      const session = await this.buildSessionSnapshot(item.nativeId, false);
+      const session = await this.buildSessionSnapshot(
+        item.nativeId,
+        false,
+        summaryIndex,
+      );
       if (session) {
         sessions.push(session);
         seenIds.add(item.nativeId);
@@ -2222,7 +2247,11 @@ export class AgyDriver implements AgentDriver {
       if (seenIds.has(nativeId)) {
         continue;
       }
-      const session = await this.buildSessionSnapshot(nativeId, false);
+      const session = await this.buildSessionSnapshot(
+        nativeId,
+        false,
+        summaryIndex,
+      );
       if (session) {
         sessions.push(session);
         seenIds.add(nativeId);
@@ -3780,6 +3809,8 @@ export class AgyDriver implements AgentDriver {
     this.latestAcpCatalog = undefined;
     this.cliModelsCache = undefined;
     this.cliModelsInFlight = undefined;
+    this.summaryDbCache = undefined;
+    this.summaryDbFailed = undefined;
     this.stopWatching();
   }
 
@@ -3924,7 +3955,12 @@ export class AgyDriver implements AgentDriver {
     if (terminalError) {
       this.lastErrorBySession.set(nativeId, terminalError);
     }
-    this.lastEmittedState.delete(nativeId);
+    if (this.lastEmittedState.has(nativeId)) {
+      // Force the post-close update to emit while retaining awareness that the
+      // session was previously emitted so a late subagent reclassification can
+      // still retract it with `session_removed`.
+      this.lastEmittedState.set(nativeId, "");
+    }
     if (!silent) {
       await this.emitSessionUpdate(nativeId);
     }
@@ -5112,6 +5148,172 @@ export class AgyDriver implements AgentDriver {
     return byId;
   }
 
+  private async readConversationSummaries(): Promise<
+    Map<string, ConversationSummaryMeta>
+  > {
+    const agyHome = this.getAgyHome();
+    const dbPath = path.join(agyHome, "conversation_summaries.db");
+    // Include `-wal` in the cache fingerprint because `agy` keeps the summary
+    // DB in WAL mode and writes new frames to `-wal` (including in-place
+    // overwrites after checkpoints, which still update `-wal` mtime/ctime).
+    // Reject symlinked or non-regular `-wal` / `-shm` sidecars before SQLite
+    // opens them, but keep `-shm` out of the fingerprint because SQLite's own
+    // read-only open rebuilds `-shm` and bumps its timestamps on every idle open.
+    // Normalize absent and empty (`size === 0`) `-wal` files to the same token
+    // so SQLite's first read-only open creating a 0-byte `-wal` still hits cache
+    // without post-read fingerprint re-sampling (which could mask concurrent writes).
+    const statSidecar = async (
+      sidecarPath: string,
+      normalizeEmpty: boolean,
+    ): Promise<string | "unsafe"> => {
+      try {
+        const st = await fsPromises.lstat(sidecarPath);
+        if (!st.isFile() || st.isSymbolicLink()) {
+          return "unsafe";
+        }
+        if (normalizeEmpty && st.size === 0) {
+          return "0:0:0:0";
+        }
+        return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return "0:0:0:0";
+        }
+        return "unsafe";
+      }
+    };
+    const computeFingerprint = async (): Promise<string | "unsafe"> => {
+      let curDbStat: fs.Stats;
+      try {
+        curDbStat = await fsPromises.lstat(dbPath);
+        if (!curDbStat.isFile() || curDbStat.isSymbolicLink()) {
+          return "unsafe";
+        }
+      } catch {
+        return "unsafe";
+      }
+      const [walFp, shmFp] = await Promise.all([
+        statSidecar(`${dbPath}-wal`, true),
+        statSidecar(`${dbPath}-shm`, false),
+      ]);
+      if (walFp === "unsafe" || shmFp === "unsafe") {
+        return "unsafe";
+      }
+      return `${dbPath}|${curDbStat.dev}:${curDbStat.ino}:${curDbStat.mtimeMs}:${curDbStat.ctimeMs}:${curDbStat.size}|${walFp}`;
+    };
+
+    const fingerprint = await computeFingerprint();
+    if (fingerprint === "unsafe") {
+      this.summaryDbCache = undefined;
+      this.summaryDbFailed = undefined;
+      return new Map();
+    }
+    if (this.summaryDbCache?.fingerprint === fingerprint) {
+      return this.summaryDbCache.byId;
+    }
+
+    const sameDbCached =
+      this.summaryDbCache?.dbPath === dbPath
+        ? this.summaryDbCache.byId
+        : new Map<string, ConversationSummaryMeta>();
+    if (
+      this.summaryDbFailed?.dbPath === dbPath &&
+      Date.now() - this.summaryDbFailed.failedAt < SUMMARY_DB_FAILURE_BACKOFF_MS
+    ) {
+      return sameDbCached;
+    }
+
+    const getBuiltin = (
+      process as unknown as {
+        getBuiltinModule?: (id: string) => unknown;
+      }
+    ).getBuiltinModule;
+    if (typeof getBuiltin !== "function") {
+      return new Map();
+    }
+    let sqlite:
+      | {
+          DatabaseSync?: new (
+            location: string,
+            options?: { readOnly?: boolean; timeout?: number },
+          ) => {
+            prepare: (sql: string) => {
+              all: () => Array<Record<string, unknown>>;
+            };
+            close: () => void;
+          };
+        }
+      | undefined;
+    try {
+      sqlite = getBuiltin("node:sqlite") as typeof sqlite;
+    } catch {
+      return new Map();
+    }
+    if (typeof sqlite?.DatabaseSync !== "function") {
+      return new Map();
+    }
+
+    const byId = new Map<string, ConversationSummaryMeta>();
+    let db: InstanceType<NonNullable<typeof sqlite.DatabaseSync>> | undefined;
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+      const cols = new Set(
+        db
+          .prepare("PRAGMA table_info(conversation_summaries)")
+          .all()
+          .map((row) => asString(row.name) ?? "")
+          .filter(Boolean),
+      );
+      if (!cols.has("conversation_id") || !cols.has("non_top_level")) {
+        this.summaryDbFailed = undefined;
+        this.summaryDbCache = { dbPath, fingerprint, byId };
+        return byId;
+      }
+      const depthCol = cols.has("nesting_depth") ? "nesting_depth" : "0";
+      const parentCol = cols.has("parent_conversation_id")
+        ? "parent_conversation_id"
+        : "''";
+      const rows = db
+        .prepare(
+          `SELECT conversation_id, non_top_level, ${depthCol} AS nesting_depth, ${parentCol} AS parent_conversation_id FROM conversation_summaries`,
+        )
+        .all();
+      for (const row of rows) {
+        const id = asString(row.conversation_id);
+        if (!id) {
+          continue;
+        }
+        const nonTopLevel = Number(row.non_top_level) === 1;
+        const depthNum = Number(row.nesting_depth);
+        const nestingDepth =
+          Number.isFinite(depthNum) && depthNum > 0 ? Math.floor(depthNum) : 0;
+        const parentId = asString(row.parent_conversation_id)?.trim();
+        byId.set(id, {
+          nonTopLevel,
+          nestingDepth,
+          ...(parentId ? { parentConversationId: parentId } : {}),
+        });
+      }
+    } catch (error) {
+      this.summaryDbFailed = { dbPath, failedAt: Date.now() };
+      logger.debug(
+        "AgyDriver failed to read conversation_summaries.db:",
+        error,
+      );
+      return sameDbCached;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+
+    this.summaryDbFailed = undefined;
+    this.summaryDbCache = { dbPath, fingerprint, byId };
+    return byId;
+  }
+
   private async readAnnotationTitle(
     nativeId: string,
   ): Promise<string | undefined> {
@@ -5606,16 +5808,48 @@ export class AgyDriver implements AgentDriver {
     return verified && this.activeTails.get(tail.nativeId) === tail;
   }
 
+  private isConfirmedNestedSubagent(
+    summaryMeta: ConversationSummaryMeta | undefined,
+  ): boolean {
+    return (
+      Boolean(summaryMeta) &&
+      (summaryMeta!.nestingDepth > 0 ||
+        Boolean(summaryMeta!.parentConversationId))
+    );
+  }
+
   private async buildSessionSnapshot(
     nativeId: string,
     freshLockCheck: boolean,
+    preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
   ): Promise<UnifiedSession | undefined> {
-    const tail = await this.ensureTail(nativeId);
     const created = this.createdSessions.get(nativeId);
-    const forkMarker = await this.readForkMarker(nativeId);
+    const isPodiumCreated =
+      Boolean(created) || this.createdCwdBySession.has(nativeId);
+    const [forkMarker, summaryIndex] = await Promise.all([
+      this.readForkMarker(nativeId),
+      preloadedSummaryIndex
+        ? Promise.resolve(preloadedSummaryIndex)
+        : this.readConversationSummaries(),
+    ]);
     const hasForkDb = forkMarker
       ? await this.hasNonEmptyConversationDb(nativeId)
       : false;
+    const summaryMeta = summaryIndex.get(nativeId);
+
+    // Filter out internal subagent conversations before opening or polling a
+    // transcript tail so confirmed nested subagents incur no transcript I/O.
+    // Podium-owned created/forked/managed sessions are never hidden.
+    const isSubagentSession =
+      this.isConfirmedNestedSubagent(summaryMeta) &&
+      !isPodiumCreated &&
+      !hasForkDb &&
+      !this.managed.hasRuntime(nativeId);
+    if (isSubagentSession) {
+      return undefined;
+    }
+
+    const tail = await this.ensureTail(nativeId);
     if (tail) {
       await this.pollTail(tail, false);
     } else if (!created && !hasForkDb) {
@@ -5629,8 +5863,6 @@ export class AgyDriver implements AgentDriver {
     const histMeta = historyIndex.get(nativeId);
     const acpMeta = this.acpListCache?.byId.get(nativeId);
 
-    // Filter out internal subagent conversations (whose transcripts start with
-    // SYSTEM_MESSAGE and have no USER_EXPLICIT prompt, annotation, history, or ACP entry).
     const isUserSession =
       Boolean(tail?.normalizer.firstUserText) ||
       Boolean(annotationTitle) ||
@@ -5642,6 +5874,19 @@ export class AgyDriver implements AgentDriver {
     if (!isUserSession) {
       return undefined;
     }
+
+    // Antigravity CLI (verified on v1.6.6) marks headless `-p` / print-mode
+    // invocations in `conversation_summaries.db` with `non_top_level = 1` and
+    // `nesting_depth = 0` (no parent conversation). Surface them as `exec` so
+    // Podium's Automated runs filter handles them consistently with Codex Exec
+    // and Claude SDK. Keep provenance stable even while a managed Podium
+    // follow-up runtime is active, and keep Podium-created (`createdCwdBySession`)
+    // and forked sessions classified as `cli` even after `createdSessions`
+    // finishes hydrating.
+    const source =
+      summaryMeta?.nonTopLevel && !isPodiumCreated && !hasForkDb
+        ? "exec"
+        : "cli";
 
     const agyHome = this.getAgyHome();
     const crossOs = await this.isCrossOsHomeCanonical();
@@ -5869,7 +6114,7 @@ export class AgyDriver implements AgentDriver {
       nativeId,
       title,
       cwd,
-      source: "cli",
+      source,
       controlMode,
       status,
       capabilities,
@@ -5885,14 +6130,39 @@ export class AgyDriver implements AgentDriver {
     };
   }
 
-  private async emitSessionUpdate(nativeId: string): Promise<void> {
+  private async emitSessionUpdate(
+    nativeId: string,
+    preloadedSummaryIndex?: Map<string, ConversationSummaryMeta>,
+  ): Promise<void> {
     if (!this.watching || !this.onSessionCb) {
       return;
     }
     const gen = this.deleteGeneration.get(nativeId) ?? 0;
     const wasCreatedBefore = this.createdSessions.has(nativeId);
-    const session = await this.buildSessionSnapshot(nativeId, false);
-    if (!session || (this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
+    const summaryIndex =
+      preloadedSummaryIndex ?? (await this.readConversationSummaries());
+    const session = await this.buildSessionSnapshot(
+      nativeId,
+      false,
+      summaryIndex,
+    );
+    if ((this.deleteGeneration.get(nativeId) ?? 0) !== gen) {
+      return;
+    }
+    if (!session) {
+      // If a previously emitted session is later confirmed in
+      // `conversation_summaries.db` as a nested internal subagent, retract it
+      // from live viewers rather than leaving a stale sidebar entry.
+      if (this.isConfirmedNestedSubagent(summaryIndex.get(nativeId))) {
+        this.activeTails.delete(nativeId);
+        if (this.lastEmittedState.has(nativeId)) {
+          this.lastEmittedState.delete(nativeId);
+          this.onSessionCb({
+            type: "session_removed",
+            sessionId: makeSessionId(this.id, nativeId),
+          });
+        }
+      }
       return;
     }
     // Guard against an in-flight snapshot racing with fileless close cleanup:
@@ -5908,6 +6178,7 @@ export class AgyDriver implements AgentDriver {
     }
     const fingerprint = JSON.stringify([
       session.title,
+      session.source,
       session.status,
       session.controlMode,
       session.lockState,
@@ -5967,15 +6238,49 @@ export class AgyDriver implements AgentDriver {
         (id) => !this.managed.hasActiveTurn(id),
       );
       await this.probePresenceLocksBatch(probeIds, false);
+      const summaryIndex = await this.readConversationSummaries();
       for (const nativeId of hotIds) {
         if (!this.watching) {
           break;
         }
-        const tail = await this.ensureTail(nativeId);
-        if (tail) {
-          await this.pollTail(tail, true);
+        // Skip transcript tailing and live event emission for confirmed nested
+        // subagents (unless Podium owns the session via create/fork/runtime);
+        // `emitSessionUpdate` still runs to clean up any prior tail and emit a
+        // one-time `session_removed` retraction if previously visible.
+        let skipTail = false;
+        if (
+          this.isConfirmedNestedSubagent(summaryIndex.get(nativeId)) &&
+          !this.createdSessions.has(nativeId) &&
+          !this.createdCwdBySession.has(nativeId) &&
+          !this.managed.hasRuntime(nativeId)
+        ) {
+          const forkMarker = await this.readForkMarker(nativeId);
+          const hasForkDb = forkMarker
+            ? await this.hasNonEmptyConversationDb(nativeId)
+            : false;
+          skipTail = !hasForkDb;
         }
-        await this.emitSessionUpdate(nativeId);
+        if (!skipTail) {
+          const tail = await this.ensureTail(nativeId);
+          if (tail) {
+            await this.pollTail(tail, true);
+          }
+        }
+        await this.emitSessionUpdate(nativeId, summaryIndex);
+      }
+      // Also retract previously emitted sessions that aged past `MAX_HOT_TAILS`
+      // before `conversation_summaries.db` confirmed them as nested subagents.
+      for (const emittedId of Array.from(this.lastEmittedState.keys())) {
+        if (!this.watching) {
+          break;
+        }
+        if (
+          hotIds.has(emittedId) ||
+          !this.isConfirmedNestedSubagent(summaryIndex.get(emittedId))
+        ) {
+          continue;
+        }
+        await this.emitSessionUpdate(emittedId, summaryIndex);
       }
       this.pruneInactiveTails(hotIds);
     };

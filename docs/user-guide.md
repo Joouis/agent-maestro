@@ -173,7 +173,7 @@ Podium opens in **Activity**. A green ring marks a running session. **Approval**
 | **All**        | Sessions across selected machines and agents, with pinned sessions first.                                                                      |
 | **By project** | The same pins, followed by sessions grouped by machine and checkout root. Podium falls back to the workspace or working directory outside Git. |
 
-- **Filters.** Podium hides SDK and Exec sessions by default. Use **Show SDK & Exec** to include them across all four agents, views, pins and recent visits in this tab. Automated runs recorded as CLI stay visible. Codex subagents stay out of the list regardless of this switch.
+- **Filters.** Podium hides automated runs (`sdk`, `sdk-cli`, and `exec` sources, including Antigravity CLI print-mode runs) by default and never places them in **New results**. Use **Automated runs** in the filter panel to include them across all four agents, views, pins and recent visits in this tab. Automated runs recorded only as CLI stay visible. Codex and Antigravity internal subagents stay out of the list regardless of this toggle.
 - **Pins and recent visits.** Copy `~/.agent-maestro/podium.json` to move pins to a new host. **Recently visited** keeps three shortcuts in this tab.
 - **Refresh.** On a phone, pull down from the top of the sessions list and release to refresh it. The refresh button works on all screens. Both keep your filters and drafts.
 - **Selection.** A list refresh keeps the open conversation visible until its removal is confirmed. Forks and independent sessions with the same title stay separate. On a phone, the back gesture or header arrow returns to the list in one step.

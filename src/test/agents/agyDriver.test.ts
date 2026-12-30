@@ -994,4 +994,388 @@ suite("AgyDriver Discovery, Normalizer & Live Tail Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("classifies Antigravity print-mode sessions as exec and excludes nested subagents via conversation_summaries.db", async function () {
+    const sqlite = (
+      process as unknown as {
+        getBuiltinModule?: (id: string) => {
+          DatabaseSync?: new (location: string) => {
+            exec: (sql: string) => void;
+            prepare: (sql: string) => {
+              run: (...args: unknown[]) => unknown;
+            };
+            close: () => void;
+          };
+        };
+      }
+    ).getBuiltinModule?.("node:sqlite");
+    if (typeof sqlite?.DatabaseSync !== "function") {
+      this.skip();
+      return;
+    }
+
+    const interactiveId = "11111111-1111-4111-8111-111111111111";
+    const printModeId = "22222222-2222-4222-8222-222222222222";
+    const subagentId = "33333333-3333-4333-8333-333333333333";
+    const forkWithParentId = "44444444-4444-4444-8444-444444444444";
+    const userPrompt = (text: string) => [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        created_at: "2026-12-30T06:00:00.000Z",
+        content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>`,
+      },
+    ];
+
+    await seedAgySession(tmpDir, interactiveId, {
+      annotationTitle: "Interactive chat",
+      transcript: userPrompt("Interactive work"),
+    });
+    await seedAgySession(tmpDir, printModeId, {
+      transcript: userPrompt("Read the review brief"),
+    });
+    // Even if a nested subagent had a USER_EXPLICIT step, nesting_depth > 0 /
+    // parent_conversation_id must exclude it from discovery and direct snapshots.
+    await seedAgySession(tmpDir, subagentId, {
+      transcript: userPrompt("Internal subagent prompt"),
+    });
+    // A Podium-marked fork must stay visible as `cli` even if a future CLI links
+    // its source conversation in `parent_conversation_id`.
+    await seedAgySession(tmpDir, forkWithParentId, {
+      transcript: userPrompt("Forked conversation"),
+    });
+    await fs.writeFile(
+      path.join(tmpDir, "brain", forkWithParentId, ".podium-fork.json"),
+      JSON.stringify({
+        forkedFrom: `antigravity:${interactiveId}`,
+        title: "Forked chat",
+        cwd: tmpDir,
+        safePermissionMode: "default",
+        createdAt: "2026-12-30T06:05:00.000Z",
+      }),
+      "utf8",
+    );
+
+    const dbPath = path.join(tmpDir, "conversation_summaries.db");
+    const db = new sqlite.DatabaseSync(dbPath);
+    try {
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          non_top_level NUMERIC NOT NULL DEFAULT 0,
+          nesting_depth INTEGER NOT NULL DEFAULT 0,
+          parent_conversation_id TEXT NOT NULL DEFAULT ''
+        );
+      `);
+      const insert = db.prepare(
+        "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?)",
+      );
+      insert.run(interactiveId, 0, 0, "");
+      insert.run(printModeId, 1, 0, "");
+      insert.run(subagentId, 1, 1, interactiveId);
+      insert.run(forkWithParentId, 0, 0, interactiveId);
+    } finally {
+      db.close();
+    }
+
+    let currentAgyHome = tmpDir;
+    const driver = new AgyDriver({
+      getAgyHome: () => currentAgyHome,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [],
+      pollIntervalMs: 60_000,
+    });
+    try {
+      const listed = await driver.listSessions(20);
+      const byNative = new Map(listed.map((s) => [s.nativeId, s]));
+      assert.strictEqual(byNative.get(interactiveId)?.source, "cli");
+      assert.strictEqual(byNative.get(printModeId)?.source, "exec");
+      assert.strictEqual(byNative.get(forkWithParentId)?.source, "cli");
+      assert.strictEqual(byNative.has(subagentId), false);
+      assert.strictEqual(await driver.getSession(subagentId), undefined);
+      // Snapshot path must reject confirmed nested subagents before opening a tail.
+      assert.strictEqual(
+        (
+          driver as unknown as { activeTails: Map<string, unknown> }
+        ).activeTails.has(subagentId),
+        false,
+      );
+
+      // Consecutive reads of an unchanged idle WAL DB must hit the cache and
+      // return the exact same Map instance — including right after the very
+      // first read-only open when SQLite creates an empty 0-byte `-wal` and
+      // rebuilds `-shm` on every open.
+      const readSummaries = () =>
+        (
+          driver as unknown as {
+            readConversationSummaries(): Promise<Map<string, unknown>>;
+          }
+        ).readConversationSummaries();
+      const firstMap = await readSummaries();
+      const secondMap = await readSummaries();
+      assert.strictEqual(secondMap, firstMap);
+
+      // Fresh driver reading an idle WAL DB that currently has no `-wal` file
+      // must still hit cache on the second read even if SQLite creates a 0-byte `-wal`.
+      const freshDriver = new AgyDriver({
+        getAgyHome: () => currentAgyHome,
+        checkCliAvailable: async () => true,
+        isPresenceLocked: async () => false,
+        fetchAcpSessionList: async () => [],
+        pollIntervalMs: 60_000,
+      });
+      try {
+        await fs.rm(`${dbPath}-wal`, { force: true });
+        await fs.rm(`${dbPath}-shm`, { force: true });
+        const freshRead = () =>
+          (
+            freshDriver as unknown as {
+              readConversationSummaries(): Promise<Map<string, unknown>>;
+            }
+          ).readConversationSummaries();
+        const freshFirst = await freshRead();
+        const freshSecond = await freshRead();
+        assert.strictEqual(freshSecond, freshFirst);
+      } finally {
+        freshDriver.dispose();
+      }
+
+      // Keep a WAL writer open with auto-checkpoint disabled so inserts land
+      // only in `-wal`/`-shm` (not the main `.db` file), proving WAL fingerprint
+      // invalidation for both late `exec` reclassification and late subagent retraction.
+      const lateExecId = "55555555-5555-4555-8555-555555555555";
+      const lateSubagentId = "66666666-6666-4666-8666-666666666666";
+      const coldSubagentId = "77777777-7777-4777-8777-777777777777";
+      await seedAgySession(tmpDir, lateExecId, {
+        transcript: userPrompt("Late-indexed print run"),
+      });
+      await seedAgySession(tmpDir, lateSubagentId, {
+        transcript: userPrompt("Late-indexed subagent run"),
+      });
+      const coldTranscriptPath = await seedAgySession(tmpDir, coldSubagentId, {
+        transcript: userPrompt("Cold late-indexed subagent"),
+      });
+      const upserts: Array<{ nativeId: string; source: string }> = [];
+      const removed: Array<{ sessionId: string; deleted?: boolean }> = [];
+      const emittedEventsByNative = new Map<string, number>();
+      driver.startWatching(
+        (delta) => {
+          if (delta.type === "session_upsert" && delta.session) {
+            upserts.push({
+              nativeId: delta.session.nativeId,
+              source: delta.session.source,
+            });
+          } else if (delta.type === "session_removed") {
+            removed.push({
+              sessionId: delta.sessionId,
+              deleted: delta.deleted,
+            });
+          }
+        },
+        (nativeId) => {
+          emittedEventsByNative.set(
+            nativeId,
+            (emittedEventsByNative.get(nativeId) ?? 0) + 1,
+          );
+        },
+      );
+      await (
+        driver as unknown as { triggerRescan(): Promise<void> }
+      ).triggerRescan();
+      assert.strictEqual(
+        upserts.filter((d) => d.nativeId === lateExecId).at(-1)?.source,
+        "cli",
+      );
+      assert.strictEqual(
+        upserts.filter((d) => d.nativeId === lateSubagentId).at(-1)?.source,
+        "cli",
+      );
+      assert.strictEqual(
+        upserts.filter((d) => d.nativeId === coldSubagentId).at(-1)?.source,
+        "cli",
+      );
+      // Pre-confirmed nested subagent must never be tailed or replay events.
+      const activeTails = (
+        driver as unknown as { activeTails: Map<string, unknown> }
+      ).activeTails;
+      assert.strictEqual(activeTails.has(subagentId), false);
+      assert.strictEqual(emittedEventsByNative.get(subagentId) ?? 0, 0);
+
+      const writer = new sqlite.DatabaseSync(dbPath);
+      try {
+        writer.exec("PRAGMA wal_autocheckpoint = 0;");
+        const dbStatBefore = await fs.lstat(dbPath);
+        writer
+          .prepare(
+            "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?)",
+          )
+          .run(lateExecId, 1, 0, "");
+        writer
+          .prepare(
+            "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?)",
+          )
+          .run(lateSubagentId, 1, 1, interactiveId);
+        const dbStatAfter = await fs.lstat(dbPath);
+        assert.strictEqual(dbStatAfter.size, dbStatBefore.size);
+        assert.strictEqual(dbStatAfter.mtimeMs, dbStatBefore.mtimeMs);
+        const walStat = await fs.lstat(`${dbPath}-wal`);
+        assert.ok(walStat.size > 0);
+
+        await (
+          driver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+        assert.strictEqual(
+          upserts.filter((d) => d.nativeId === lateExecId).at(-1)?.source,
+          "exec",
+        );
+        assert.deepStrictEqual(
+          removed.filter(
+            (r) => r.sessionId === `antigravity:${lateSubagentId}`,
+          ),
+          [{ sessionId: `antigravity:${lateSubagentId}`, deleted: undefined }],
+        );
+        // Subsequent rescans must neither duplicate session_removed nor recreate
+        // tails / replay historical events for confirmed nested subagents.
+        const lateSubagentEventsBefore =
+          emittedEventsByNative.get(lateSubagentId) ?? 0;
+        await (
+          driver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+        await (
+          driver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+        assert.strictEqual(
+          removed.filter((r) => r.sessionId === `antigravity:${lateSubagentId}`)
+            .length,
+          1,
+        );
+        assert.strictEqual(activeTails.has(subagentId), false);
+        assert.strictEqual(activeTails.has(lateSubagentId), false);
+        assert.strictEqual(emittedEventsByNative.get(subagentId) ?? 0, 0);
+        assert.strictEqual(
+          emittedEventsByNative.get(lateSubagentId) ?? 0,
+          lateSubagentEventsBefore,
+        );
+
+        // A previously emitted session that falls outside the top 12 hot-tail
+        // window before being classified as a nested subagent must still be
+        // retracted via `session_removed` on the next rescan.
+        // Age `coldSubagentId`'s transcript behind 12 newer conversations
+        // (13+ total) so it drops out of `hotIds` before the DB marks it nested.
+        const oldTime = new Date("2025-01-01T00:00:00.000Z");
+        await fs.utimes(coldTranscriptPath, oldTime, oldTime);
+        const newerTime = new Date(Date.now() + 60_000);
+        for (let i = 1; i <= 12; i++) {
+          const fillerId = `88888888-8888-4888-8888-${String(i).padStart(12, "0")}`;
+          const fillerTranscriptPath = await seedAgySession(tmpDir, fillerId, {
+            transcript: userPrompt(`Newer conversation ${i}`),
+          });
+          await fs.utimes(fillerTranscriptPath, newerTime, newerTime);
+        }
+
+        // Flush any fs.watch rescan triggered while seeding the 12 fillers.
+        await (
+          driver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+
+        // Confirm `coldSubagentId` is strictly outside the top 12 hot window.
+        const discoveredAfterAging = await (
+          driver as unknown as {
+            discoverBrainSessions(): Promise<Array<{ nativeId: string }>>;
+          }
+        ).discoverBrainSessions();
+        assert.strictEqual(
+          discoveredAfterAging
+            .slice(0, 12)
+            .some((d) => d.nativeId === coldSubagentId),
+          false,
+        );
+
+        writer
+          .prepare(
+            "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?)",
+          )
+          .run(coldSubagentId, 1, 1, interactiveId);
+
+        const coldEventsBefore = emittedEventsByNative.get(coldSubagentId) ?? 0;
+        await (
+          driver as unknown as { triggerRescan(): Promise<void> }
+        ).triggerRescan();
+        assert.deepStrictEqual(
+          removed.filter(
+            (r) => r.sessionId === `antigravity:${coldSubagentId}`,
+          ),
+          [{ sessionId: `antigravity:${coldSubagentId}`, deleted: undefined }],
+        );
+        assert.strictEqual(activeTails.has(coldSubagentId), false);
+        assert.strictEqual(
+          emittedEventsByNative.get(coldSubagentId) ?? 0,
+          coldEventsBefore,
+        );
+      } finally {
+        writer.close();
+      }
+      driver.stopWatching();
+
+      // Switching agyHome to a directory with a corrupt DB must not leak the
+      // previous home's cached summaries on error.
+      const otherHome = await fs.mkdtemp(
+        path.join(os.tmpdir(), "am-agy-other-home-"),
+      );
+      try {
+        await seedAgySession(otherHome, printModeId, {
+          transcript: userPrompt("Same ID in another home"),
+        });
+        await fs.writeFile(
+          path.join(otherHome, "conversation_summaries.db"),
+          "not a sqlite database",
+          "utf8",
+        );
+        currentAgyHome = otherHome;
+        assert.strictEqual(
+          (await driver.getSession(printModeId))?.source,
+          "cli",
+        );
+      } finally {
+        currentAgyHome = tmpDir;
+        await fs.rm(otherHome, { recursive: true, force: true });
+      }
+
+      // Reject a symlinked `-wal` sidecar rather than letting SQLite follow it.
+      if (process.platform !== "win32") {
+        const symlinkHome = await fs.mkdtemp(
+          path.join(os.tmpdir(), "am-agy-wal-symlink-"),
+        );
+        try {
+          await seedAgySession(symlinkHome, printModeId, {
+            transcript: userPrompt("Print run"),
+          });
+          await fs.copyFile(
+            dbPath,
+            path.join(symlinkHome, "conversation_summaries.db"),
+          );
+          const decoy = path.join(symlinkHome, "decoy.txt");
+          await fs.writeFile(decoy, "", "utf8");
+          await fs.symlink(
+            decoy,
+            path.join(symlinkHome, "conversation_summaries.db-wal"),
+          );
+          currentAgyHome = symlinkHome;
+          assert.strictEqual(
+            (await driver.getSession(printModeId))?.source,
+            "cli",
+          );
+        } finally {
+          currentAgyHome = tmpDir;
+          await fs.rm(symlinkHome, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      driver.dispose();
+    }
+  });
 });

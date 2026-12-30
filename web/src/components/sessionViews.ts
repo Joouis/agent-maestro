@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { isProgrammaticSource } from "../agentMeta";
 import { fetchSessionProjects } from "../api";
 import {
   type EndpointPublicView,
@@ -72,6 +73,11 @@ export function observeResults(
   const active = new Set(last.active),
     unread = new Set(last.unread);
   for (const s of rows) {
+    if (isProgrammaticSource(s.source)) {
+      active.delete(s.id);
+      unread.delete(s.id);
+      continue;
+    }
     if (waiting(s) || s.status === "running") {
       active.add(s.id);
       unread.delete(s.id);
