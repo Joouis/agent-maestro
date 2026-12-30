@@ -4648,6 +4648,90 @@ describe("TranscriptPane", () => {
     );
   });
 
+  it("uses compact spacing for right-side header actions and inline rename controls", () => {
+    const { container } = render(
+      <TranscriptPane
+        session={makeSession({
+          capabilities: {
+            discoverSessions: true,
+            liveTail: true,
+            sendMessage: true,
+            steerTurn: false,
+            approveInteraction: true,
+            interruptTurn: true,
+            forkSession: false,
+            renameSession: true,
+            deleteSession: true,
+            configureSession: false,
+            createSession: false,
+          },
+        })}
+        sessionOwner={{
+          endpointId: "local",
+          isRemote: false,
+          ownerNodeId: "node-1",
+          ownerName: "Local",
+          ready: true,
+          primaryReady: true,
+          hasApiKey: true,
+        }}
+        events={[
+          {
+            seq: 1,
+            ts: "2026-12-10T23:55:00.000Z",
+            type: "user_message",
+            id: "u1",
+            text: "Hello",
+          },
+        ]}
+        pendingInteractions={[]}
+        loading={false}
+        connectionState="connected"
+        globalConnectionState="connected"
+        podiumSettings={null}
+        onBackMobile={vi.fn()}
+        onNextPending={vi.fn()}
+        onRenameSession={vi.fn()}
+        onDeleteSession={vi.fn()}
+        onRefreshSession={vi.fn()}
+        onSendMessage={vi.fn()}
+        onInterruptTurn={vi.fn()}
+        onRespondInteraction={vi.fn()}
+        onToggleAwayMode={vi.fn()}
+        onOpenRemoteApprovalModal={vi.fn()}
+      />,
+    );
+
+    const actions = container.querySelector("#session-actions");
+    expect(actions?.classList.contains("gap-0")).toBe(true);
+    expect(actions?.classList.contains("md:gap-0.5")).toBe(true);
+
+    const turnsBtn = screen.getByRole("button", { name: "Turns" });
+    const nextPendingBtn = screen.getByRole("button", {
+      name: "Next pending request",
+    });
+    const actionsBtn = screen.getByTestId("session-actions-button");
+    expect(turnsBtn.classList.contains("podium-session-icon-action")).toBe(
+      true,
+    );
+    expect(turnsBtn.textContent).toBe("");
+    expect(turnsBtn.getAttribute("title")).toBe("Turns");
+    expect(
+      nextPendingBtn.classList.contains("podium-session-icon-action"),
+    ).toBe(true);
+    expect(actionsBtn.classList.contains("podium-session-icon-action")).toBe(
+      true,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Rename session/ }));
+    const saveBtn = screen.getByRole("button", { name: "Save title" });
+    const cancelBtn = screen.getByRole("button", { name: "Cancel rename" });
+    expect(saveBtn.classList.contains("size-9")).toBe(true);
+    expect(saveBtn.classList.contains("md:pointer-fine:size-8")).toBe(true);
+    expect(cancelBtn.classList.contains("size-9")).toBe(true);
+    expect(cancelBtn.classList.contains("md:pointer-fine:size-8")).toBe(true);
+  });
+
   it("clips approval card dock horizontally and wraps long titles/commands without page overflow", () => {
     const longCmd =
       "python3 -c 'print(\"x\" * 500)' && curl https://example.com/" +

@@ -1372,7 +1372,7 @@ export function TranscriptPane({
 
   return (
     <main className="@container/session relative flex h-full min-w-0 flex-1 flex-col bg-white dark:bg-slate-950">
-      <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-1 p-1.5 md:gap-x-2 md:py-2 md:pr-3 md:pl-6">
+      <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-1 p-1.5 pr-2 md:gap-x-2 md:py-2 md:pr-3 md:pl-6">
         <button
           type="button"
           data-modal-focus-fallback=""
@@ -1391,7 +1391,7 @@ export function TranscriptPane({
                   e.preventDefault();
                   void submitHeaderRename();
                 }}
-                className="flex items-center gap-1"
+                className="flex items-center gap-0.5 md:gap-1"
               >
                 <input
                   ref={titleInputRef}
@@ -1420,7 +1420,7 @@ export function TranscriptPane({
                   disabled={titleSaving || !session.capabilities.renameSession}
                   aria-label="Save title"
                   title="Save title"
-                  className="grid size-11 shrink-0 place-items-center rounded-lg text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 md:size-8 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
+                  className="grid size-9 shrink-0 place-items-center rounded-lg text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 md:pointer-fine:size-8 dark:text-emerald-400 dark:hover:bg-emerald-950/60"
                 >
                   {titleSaving ? (
                     <Loader2 className="size-4 animate-spin" />
@@ -1434,7 +1434,7 @@ export function TranscriptPane({
                   disabled={titleSaving}
                   aria-label="Cancel rename"
                   title="Cancel rename"
-                  className="grid size-11 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 md:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  className="grid size-9 shrink-0 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 md:pointer-fine:size-8 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
                 >
                   <X className="size-4" />
                 </button>
@@ -1552,10 +1552,10 @@ export function TranscriptPane({
         )}
         <div
           id="session-actions"
-          className={`${compactRequest ? "hidden" : "flex"} shrink-0 flex-wrap items-center gap-0.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
+          className={`${compactRequest ? "hidden" : "flex"} shrink-0 flex-wrap items-center gap-0 md:gap-0.5 ${waitingForApproval || waitingForQuestion ? "@max-[36rem]/session:w-full" : "@max-[19rem]/session:w-full @max-[19rem]/session:justify-end"}`}
         >
           {!compactRequest && (waitingForApproval || waitingForQuestion) && (
-            <span className="mr-auto inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium leading-tight text-podium-status ring-1 ring-sky-200/80 dark:bg-indigo-400/10 dark:ring-indigo-400/30">
+            <span className="mr-auto inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium leading-tight text-podium-status ring-1 ring-sky-200/80 @min-[36rem]/session:mr-1.5 dark:bg-indigo-400/10 dark:ring-indigo-400/30">
               <ShieldAlert className="podium-pending-icon size-3 shrink-0" />
               {waitingForApproval ? "Approval needed" : "Input needed"}
             </span>

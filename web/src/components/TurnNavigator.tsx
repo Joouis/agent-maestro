@@ -97,11 +97,10 @@ export function TurnNavigator({
           title="Turns"
           aria-haspopup="dialog"
           aria-expanded={open}
-          className="podium-session-action"
+          className="podium-session-icon-action"
           onClick={() => openDialog()}
         >
           <List className="size-4" strokeWidth={1.75} />
-          <span className="hidden md:inline">Turns</span>
         </button>
       )}
       {open && (
