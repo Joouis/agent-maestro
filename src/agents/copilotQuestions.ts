@@ -55,7 +55,7 @@ export function readCopilotForm(input: unknown): AcpForm | undefined {
   ) {
     return;
   }
-  const requiredIds = required ? new Set(required) : undefined;
+  const requiredIds = new Set(required ?? []);
   const entries = Object.entries(properties);
   const questions: InteractionQuestion[] = [];
   const fields = new Map<string, { type: string; optional: boolean }>();
@@ -83,7 +83,7 @@ export function readCopilotForm(input: unknown): AcpForm | undefined {
     } else if (type !== "string" && type !== "integer" && type !== "number") {
       return;
     }
-    const optional = requiredIds ? !requiredIds.has(id) : false;
+    const optional = !requiredIds.has(id);
     const label = [title, description].filter(hasText).join(" — ");
     questions.push({
       id,
@@ -175,14 +175,11 @@ export function copilotQuestionAnswers(
       return;
     }
   }
-  const hasExplicitRequired = Array.isArray(
-    (response.requestedSchema as Record<string, unknown>).required,
-  );
   const answers: Record<string, string> = Object.create(null);
   let answeredCount = 0;
   for (const { id, options, optional } of form.questions) {
     if (!Object.prototype.hasOwnProperty.call(response.content, id)) {
-      if (hasExplicitRequired && !optional) {
+      if (!optional) {
         return;
       }
       continue;

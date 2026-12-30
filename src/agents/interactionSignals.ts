@@ -9,8 +9,6 @@ export interface RecordedQuestion {
   descriptions?: (string | undefined)[];
   multiSelect?: boolean;
   optional?: boolean;
-  /** True when the recorded schema explicitly listed `required` fields (distinguishes absent `required` from all-required). */
-  hasExplicitRequired?: boolean;
 }
 
 function hasText(value: unknown): value is string {
@@ -42,10 +40,6 @@ export function readQuestions(
     if (!form) {
       return;
     }
-    const schema = (input as { requestedSchema?: unknown }).requestedSchema;
-    const hasExplicitRequired =
-      Boolean(schema && typeof schema === "object") &&
-      Array.isArray((schema as Record<string, unknown>).required);
     const single = form.questions.length === 1;
     return form.questions.map(
       ({ id, header, question, options, multiSelect, optional }) => ({
@@ -55,7 +49,6 @@ export function readQuestions(
         options: options.map((o) => o.label),
         multiSelect,
         ...(optional ? { optional: true } : {}),
-        ...(hasExplicitRequired ? { hasExplicitRequired: true } : {}),
       }),
     );
   }

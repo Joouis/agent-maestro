@@ -1822,6 +1822,53 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         { jsonrpc: "2.0", id: 23, result: { action: "cancel" } },
       );
 
+      // Form omitting `requestedSchema.required` treats all properties as optional per JSON Schema,
+      // while still requiring at least one answered field.
+      t.emit({
+        jsonrpc: "2.0",
+        id: 25,
+        method: "elicitation/create",
+        params: {
+          sessionId: sessId,
+          mode: "form",
+          message: "Optional details",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              color: { type: "string", title: "Color", enum: ["Blue", "Red"] },
+              note: { type: "string", title: "Note" },
+            },
+          },
+        },
+      });
+      const omittedReqPending = driver.getPendingInteractions(sessId);
+      assert.strictEqual(omittedReqPending.length, 1);
+      assert.strictEqual(omittedReqPending[0].questions?.[0].optional, true);
+      assert.strictEqual(omittedReqPending[0].questions?.[1].optional, true);
+      await assert.rejects(
+        driver.respondInteraction(sessId, omittedReqPending[0].requestId, {
+          kind: "user_input",
+          answers: {},
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      await driver.respondInteraction(sessId, omittedReqPending[0].requestId, {
+        kind: "user_input",
+        answers: { color: ["Blue"] },
+      });
+      assert.deepStrictEqual(
+        t.sent.find((m) => m.id === 25),
+        {
+          jsonrpc: "2.0",
+          id: 25,
+          result: {
+            action: "accept",
+            content: { color: "Blue" },
+          },
+        },
+      );
+
       // Second form (single untitled field falls back to message; interruptTurn clears waiting_question immediately).
       t.emit({
         jsonrpc: "2.0",

@@ -74,7 +74,7 @@ function answers(
     const replies: QuestionReply[] = [];
     for (const q of questions) {
       if (!Object.prototype.hasOwnProperty.call(data, q.id!)) {
-        if (q.hasExplicitRequired && !q.optional) return;
+        if (!q.optional) return;
         continue;
       }
       const value = data[q.id!];

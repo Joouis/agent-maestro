@@ -379,7 +379,7 @@ export function RecordedQuestions({
                 <div className="podium-markdown podium-question-markdown font-medium leading-[1.45] tracking-[-0.015em] text-slate-800 dark:text-slate-200">
                   <MarkdownContent text={title} resolvedTheme={resolvedTheme} />
                 </div>
-                {optional && (
+                {optional && prompt.questions.length > 1 && (
                   <p className="mt-0.5 text-xs font-normal text-slate-500 dark:text-slate-400">
                     Optional
                   </p>

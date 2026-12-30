@@ -370,6 +370,7 @@ function QuestionBlock({
   selectedOptions,
   disabled,
   singleChoiceHint,
+  showOptional,
   titleRef,
   onToggleOption,
   children,
@@ -378,6 +379,7 @@ function QuestionBlock({
   selectedOptions: string[];
   disabled: boolean;
   singleChoiceHint?: boolean;
+  showOptional?: boolean;
   titleRef?: React.RefObject<HTMLSpanElement | null>;
   onToggleOption: (value: string) => void;
   children?: ReactNode;
@@ -396,7 +398,7 @@ function QuestionBlock({
           className="block wrap-anywhere text-[0.9375rem] font-medium leading-[1.45] tracking-[-0.015em] text-slate-900 outline-none dark:text-slate-50"
         >
           {question.question}
-          {question.optional && (
+          {showOptional && (
             <span className="ml-1.5 text-xs font-normal text-slate-500 dark:text-slate-400">
               (optional)
             </span>
@@ -699,6 +701,7 @@ function UserInputCard({
             question={activeQuestion}
             selectedOptions={fields[activeQuestion.id]?.selected ?? []}
             singleChoiceHint={singleChoiceAutoSubmit}
+            showOptional={Boolean(activeQuestion.optional && !single)}
             titleRef={stepTitleRef}
             disabled={
               isBusy ||
