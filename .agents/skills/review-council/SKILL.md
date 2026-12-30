@@ -63,7 +63,7 @@ Use `--effort high` as the default for routine and incremental rounds so reviews
 ```bash
 codex exec --ephemeral --sandbox read-only \
   --disable computer_use --disable apps --disable plugins \
-  --model gpt-6.2-astra -c 'model_reasoning_effort="xhigh"' \
+  --model gpt-6.3-astra -c 'model_reasoning_effort="xhigh"' \
   -C "<REPO_DIR>" -o "<OUT_FILE>" "<PROMPT>"
 ```
 
