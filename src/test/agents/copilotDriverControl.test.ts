@@ -5851,9 +5851,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       effortDriver.dispose();
     }
 
-    // 2. Ambiguous `allow_all` timeout in `beforePrompt` must close the idle
-    //    child so a subsequent retry spawns a fresh child instead of reusing one
-    //    that may have silently switched to Allow All.
+    // 2. Ambiguous `allow_all` timeout in both deferred `beforePrompt` and idle
+    //    PATCH must close the child AND preserve the prior Manual (`"off"`)
+    //    restriction so a replacement child whose `session/load` defaults to
+    //    `"on"` explicitly replays `allow_all=off` before dispatching.
     const timeoutId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f102";
     await seedCopilotSession(tmpDir, timeoutId, workspaceDir);
     const timeoutTransports: ScriptedAcpTransport[] = [];
@@ -5863,27 +5864,47 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       checkCliAvailable: async () => true,
       isPidAlive: () => false,
       createTransport: () => {
+        const spawnIdx = timeoutTransports.length;
+        // First child loads in Manual (`off`); replacement children default to
+        // permissive `on` so the test proves Manual is explicitly replayed.
+        let childPerm = spawnIdx === 0 ? "off" : "on";
+        const makePermOpts = () => [
+          {
+            id: "allow_all",
+            category: "mode",
+            currentValue: childPerm,
+            options: [
+              { value: "off", name: "Manual" },
+              { value: "on", name: "Allow All" },
+            ],
+          },
+        ];
         const t = new ScriptedAcpTransport({
-          pid: 9200 + timeoutTransports.length,
+          pid: 9200 + spawnIdx,
           onSend: (msg, tr) => {
             if (msg.method === "session/load" && typeof msg.id === "number") {
               queueMicrotask(() => {
                 tr.emit({
                   jsonrpc: "2.0",
                   id: msg.id,
-                  result: {
-                    configOptions: [
-                      {
-                        id: "allow_all",
-                        category: "mode",
-                        currentValue: "off",
-                        options: [
-                          { value: "off", name: "Manual" },
-                          { value: "on", name: "Allow All" },
-                        ],
-                      },
-                    ],
-                  },
+                  result: { configOptions: makePermOpts() },
+                });
+              });
+              return true;
+            }
+            if (
+              msg.method === "session/set_config_option" &&
+              typeof msg.id === "number"
+            ) {
+              const p = msg.params as { configId?: string; value?: string };
+              if (p.configId === "allow_all" && p.value) {
+                childPerm = p.value;
+              }
+              queueMicrotask(() => {
+                tr.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { configOptions: makePermOpts() },
                 });
               });
               return true;
@@ -5903,8 +5924,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       timeoutTransports[0].resolvePrompt("end_turn");
       await new Promise((r) => setTimeout(r, 25));
 
-      // Stub `applyCopilotAcpConfigPatch` on the first flush to simulate a
-      // timed-out ACP permission RPC (`AcpRpcError` with `timedOut: true`).
+      // Stub `applyCopilotAcpConfigPatch` on the first flush and later on an
+      // idle PATCH to simulate a timed-out ACP permission RPC (`timedOut: true`).
       const origApply = (
         timeoutDriver as unknown as {
           applyCopilotAcpConfigPatch: (
@@ -5916,7 +5937,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           ) => Promise<Record<string, unknown>>;
         }
       ).applyCopilotAcpConfigPatch.bind(timeoutDriver);
-      let timedOutOnce = false;
+      let failNextOnUpgrade = true;
       (
         timeoutDriver as unknown as {
           applyCopilotAcpConfigPatch: (
@@ -5934,8 +5955,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         appliedOut,
         failureState,
       ) => {
-        if (!timedOutOnce && patch.permissionMode === "on") {
-          timedOutOnce = true;
+        if (failNextOnUpgrade && patch.permissionMode === "on") {
+          failNextOnUpgrade = false;
           if (failureState) {
             failureState.failedField = "permissionMode";
           }
@@ -5969,6 +5990,46 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         timeoutTransports.length,
         2,
         "retry after timed-out permission RPC must spawn a fresh child",
+      );
+      const retrySetCalls = timeoutTransports[1].sent
+        .filter((m) => m.method === "session/set_config_option")
+        .map((m) => m.params as { configId: string; value: string })
+        .map((c) => `${c.configId}=${c.value}`);
+      assert.deepStrictEqual(
+        retrySetCalls,
+        ["allow_all=off"],
+        "replacement child after deferred permission timeout must replay Manual (off) when session/load defaults to on",
+      );
+
+      // Finish Turn 2 (now idle in Manual after `onPromptDispatched` cleared caches),
+      // then hit an ambiguous timeout during an idle PATCH to `on`.
+      timeoutTransports[1].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 25));
+      failNextOnUpgrade = true;
+      await assert.rejects(
+        timeoutDriver.updateSessionConfig(timeoutId, {
+          permissionMode: "on",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        timeoutTransports[1].closed,
+        true,
+        "timed-out permissionMode RPC in idle PATCH must close the idle child",
+      );
+      await timeoutDriver.sendMessage(timeoutId, {
+        text: "Turn 3 after idle PATCH permission timeout",
+      });
+      assert.strictEqual(timeoutTransports.length, 3);
+      const turn3SetCalls = timeoutTransports[2].sent
+        .filter((m) => m.method === "session/set_config_option")
+        .map((m) => m.params as { configId: string; value: string })
+        .map((c) => `${c.configId}=${c.value}`);
+      assert.deepStrictEqual(
+        turn3SetCalls,
+        ["allow_all=off"],
+        "replacement child after idle PATCH permission timeout must also replay Manual (off)",
       );
     } finally {
       timeoutDriver.dispose();

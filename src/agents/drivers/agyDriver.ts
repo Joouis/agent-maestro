@@ -1718,6 +1718,10 @@ export class AgyDriver implements AgentDriver {
           ? (forkMarker.explicitPermissionMode ?? forkMarker.safePermissionMode)
           : undefined;
         const confirmedPerm = this.confirmedLivePermission.get(nativeId);
+        const preRequestPerm =
+          confirmedPerm ??
+          this.acpConfigBySession.get(nativeId)?.current?.permissionMode ??
+          idlePerm;
         const expectedPerm =
           pending?.permissionMode ??
           confirmedPerm ??
@@ -1880,6 +1884,12 @@ export class AgyDriver implements AgentDriver {
             delete applied.effort;
             delete applied.permissionMode;
             if (ambiguousPermTimeout) {
+              if (preRequestPerm === "plan") {
+                // Preserve the last confirmed Plan mode across replacement
+                // `session/load` in case the server defaults broader (e.g.
+                // `"default"`), since `client.close()` bypasses `prepareIdleRelease`.
+                this.confirmedLivePermission.set(nativeId, "plan");
+              }
               client.close();
             }
             if (
@@ -1908,6 +1918,20 @@ export class AgyDriver implements AgentDriver {
                 clearStaleEffort:
                   applied.model !== undefined && pending.effort === undefined,
               });
+            }
+          }
+          if (
+            ambiguousPermTimeout &&
+            preRequestPerm === "plan" &&
+            this.pendingConfigOverrides.get(nativeId)?.permissionMode ===
+              undefined
+          ) {
+            const restored = applySessionSelection(
+              this.pendingConfigOverrides.get(nativeId),
+              { permissionMode: "plan" },
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
             }
           }
           if (!abortedForExternalLock) {
@@ -4549,6 +4573,10 @@ export class AgyDriver implements AgentDriver {
       }
     } else {
       const existingPending = this.pendingConfigOverrides.get(nativeId);
+      const preRequestCurrent = this.acpConfigBySession.get(nativeId)?.current;
+      const preRequestPerm =
+        this.confirmedLivePermission.get(nativeId) ??
+        preRequestCurrent?.permissionMode;
       const livePatch: UpdateSessionConfigInput = {
         ...(effectiveSelection.model !== undefined
           ? { model: effectiveSelection.model }
@@ -4593,6 +4621,9 @@ export class AgyDriver implements AgentDriver {
           delete appliedLive.effort;
           delete appliedLive.permissionMode;
           if (ambiguousPermTimeout) {
+            if (preRequestPerm === "plan") {
+              this.confirmedLivePermission.set(nativeId, "plan");
+            }
             await this.managed
               .releaseIdleRuntime(
                 nativeId,
@@ -4625,6 +4656,16 @@ export class AgyDriver implements AgentDriver {
               appliedLive.model !== undefined &&
               normalizedPatch.effort === undefined,
           });
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+        }
+        if (ambiguousPermTimeout && preRequestPerm === "plan") {
+          const revision = this.getPersistedTailRevision(nativeId);
+          const restoredIdle = mergeConfigValues(
+            this.idleConfigs.get(nativeId, revision) ?? preRequestCurrent,
+            { permissionMode: "plan" },
+          );
+          this.idleConfigs.remember(nativeId, revision, restoredIdle);
           this.lastEmittedState.delete(nativeId);
           void this.emitSessionUpdate(nativeId);
         }

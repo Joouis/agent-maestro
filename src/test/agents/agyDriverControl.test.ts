@@ -4202,12 +4202,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       effortDriver.dispose();
     }
 
-    // 2. Ambiguous `mode` timeout in `beforePrompt` must close the idle child
-    //    so a subsequent retry spawns a fresh child instead of reusing one that
-    //    may have silently switched from Plan to Accept Edits.
+    // 2. Ambiguous `mode` timeout in both deferred `beforePrompt` and idle
+    //    PATCH must close the child AND preserve the prior Plan (`"plan"`)
+    //    restriction so a replacement child whose `session/load` defaults to
+    //    `"default"` explicitly replays `mode=plan` before dispatching.
     const timeoutId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f202";
     await seedAgyManagedSession(tmpDir, timeoutId);
-    liveMode = "plan";
     const timeoutTransports: ResettingAgyTransport[] = [];
     const timeoutDriver = new AgyDriver({
       getAgyHome: () => tmpDir,
@@ -4219,6 +4219,9 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         { sessionId: timeoutId, cwd: workspaceDir, title: "Perm Timeout" },
       ],
       createTransport: () => {
+        // First child loads in Plan; replacement children default to `"default"`
+        // so the test proves Plan is explicitly replayed on replacement.
+        liveMode = timeoutTransports.length === 0 ? "plan" : "default";
         const t = new ResettingAgyTransport(9400 + timeoutTransports.length);
         timeoutTransports.push(t);
         return t;
@@ -4243,7 +4246,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
           ) => Promise<Record<string, unknown>>;
         }
       ).applyAgyAcpConfigPatch.bind(timeoutDriver);
-      let timedOutOnce = false;
+      let failNextAcceptEdits = true;
       (
         timeoutDriver as unknown as {
           applyAgyAcpConfigPatch: (
@@ -4261,8 +4264,8 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         appliedOut,
         failureState,
       ) => {
-        if (!timedOutOnce && patch.permissionMode === "accept-edits") {
-          timedOutOnce = true;
+        if (failNextAcceptEdits && patch.permissionMode === "accept-edits") {
+          failNextAcceptEdits = false;
           if (failureState) {
             failureState.failedField = "permissionMode";
           }
@@ -4296,6 +4299,48 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         timeoutTransports.length,
         2,
         "retry after timed-out permission RPC must spawn a fresh child",
+      );
+      const retryModeCalls = timeoutTransports[1].sent
+        .filter((m) => m.method === "session/set_config_option")
+        .map((m) => m.params as { configId: string; value: string })
+        .filter((c) => c.configId === "mode")
+        .map((c) => `${c.configId}=${c.value}`);
+      assert.deepStrictEqual(
+        retryModeCalls,
+        ["mode=plan"],
+        "replacement child after deferred permission timeout must replay Plan when session/load defaults to default",
+      );
+
+      // Finish Turn 2 (now idle in Plan after `onPromptDispatched` cleared caches),
+      // then hit an ambiguous timeout during an idle PATCH to `accept-edits`.
+      timeoutTransports[1].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 25));
+      failNextAcceptEdits = true;
+      await assert.rejects(
+        timeoutDriver.updateSessionConfig(timeoutId, {
+          permissionMode: "accept-edits",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        timeoutTransports[1].closed,
+        true,
+        "timed-out permissionMode RPC in idle PATCH must close the idle child",
+      );
+      await timeoutDriver.sendMessage(timeoutId, {
+        text: "Turn 3 after idle PATCH permission timeout",
+      });
+      assert.strictEqual(timeoutTransports.length, 3);
+      const turn3ModeCalls = timeoutTransports[2].sent
+        .filter((m) => m.method === "session/set_config_option")
+        .map((m) => m.params as { configId: string; value: string })
+        .filter((c) => c.configId === "mode")
+        .map((c) => `${c.configId}=${c.value}`);
+      assert.deepStrictEqual(
+        turn3ModeCalls,
+        ["mode=plan"],
+        "replacement child after idle PATCH permission timeout must also replay Plan",
       );
     } finally {
       timeoutDriver.dispose();

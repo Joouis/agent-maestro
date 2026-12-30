@@ -1846,6 +1846,10 @@ export class CopilotDriver implements AgentDriver {
             "off")
           : undefined;
         const confirmedPerm = this.confirmedLivePermission.get(nativeId);
+        const preRequestPerm =
+          confirmedPerm ??
+          this.acpConfigBySession.get(nativeId)?.current?.permissionMode ??
+          idlePerm;
         const expectedPerm =
           pending?.permissionMode ??
           confirmedPerm ??
@@ -1973,6 +1977,12 @@ export class CopilotDriver implements AgentDriver {
             delete applied.effort;
             delete applied.permissionMode;
             if (ambiguousPermTimeout) {
+              if (preRequestPerm === "off") {
+                // Preserve the last confirmed Manual (`"off"`) mode across the
+                // replacement `session/load` in case the server defaults broader
+                // (e.g. `"on"`), since `client.close()` bypasses `prepareIdleRelease`.
+                this.confirmedLivePermission.set(nativeId, "off");
+              }
               client.close();
             }
             if (
@@ -2001,6 +2011,20 @@ export class CopilotDriver implements AgentDriver {
                 clearStaleEffort:
                   applied.model !== undefined && pending.effort === undefined,
               });
+            }
+          }
+          if (
+            ambiguousPermTimeout &&
+            preRequestPerm === "off" &&
+            this.pendingConfigOverrides.get(nativeId)?.permissionMode ===
+              undefined
+          ) {
+            const restored = applySessionSelection(
+              this.pendingConfigOverrides.get(nativeId),
+              { permissionMode: "off" },
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
             }
           }
           if (!abortedForExternalLock) {
@@ -5381,6 +5405,9 @@ export class CopilotDriver implements AgentDriver {
     if (!isRunningTurn) {
       const existingPending = this.pendingConfigOverrides.get(nativeId);
       const livePatch = applySessionSelection(existingPending, patch) ?? patch;
+      const preRequestPerm =
+        this.confirmedLivePermission.get(nativeId) ??
+        this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
       const failureState: { failedField?: keyof SessionConfig } = {};
       try {
         activeApply = await this.managed.withActiveClient(
@@ -5406,6 +5433,9 @@ export class CopilotDriver implements AgentDriver {
           delete appliedLive.effort;
           delete appliedLive.permissionMode;
           if (ambiguousPermTimeout) {
+            if (preRequestPerm === "off") {
+              this.confirmedLivePermission.set(nativeId, "off");
+            }
             await this.managed
               .releaseIdleRuntime(
                 nativeId,
@@ -5438,6 +5468,14 @@ export class CopilotDriver implements AgentDriver {
               appliedLive.model !== undefined && patch.effort === undefined,
           });
           await this.pollSessionTail(nativeId, true).catch(() => undefined);
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+        }
+        if (ambiguousPermTimeout && preRequestPerm === "off") {
+          const revision = this.getCopilotIdleRevision(nativeId);
+          this.idleConfigs.remember(nativeId, revision, {
+            permissionMode: "off",
+          });
           this.lastEmittedState.delete(nativeId);
           void this.emitSessionUpdate(nativeId);
         }
