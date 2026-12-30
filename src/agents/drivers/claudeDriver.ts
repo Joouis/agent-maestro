@@ -4326,6 +4326,8 @@ export class ClaudeDriver implements AgentDriver {
       if (owners.has(nativeId)) {
         this.clearIdleTimer(currentRuntime);
         this.runtimes.delete(nativeId);
+        this.runtimeConfigSnapshots.delete(nativeId);
+        this.unconfirmedFlushConfig.delete(nativeId);
         this.retainClosingClient(nativeId, currentRuntime.client);
         currentRuntime.client.close();
         void this.emitSessionUpdateForThread(nativeId);
@@ -6926,6 +6928,20 @@ export class ClaudeDriver implements AgentDriver {
         if (nextRuntimeConfig) {
           this.runtimeConfigSnapshots.set(nativeId, nextRuntimeConfig);
         }
+        // Retain live-applied overrides until a prompt is actually dispatched
+        // (or the runtime gracefully releases via `scheduleIdleRelease`, which
+        // hands them off to `idleConfigs`). That way, if a partial flush
+        // confirms `permissionMode: "plan"` and a later field rejects while the
+        // child stays open, an unexpected child exit before retry still
+        // restores the accepted selection instead of silently reverting to
+        // broader permissions.
+        const nextUnconfirmed = applySessionSelection(
+          this.unconfirmedFlushConfig.get(nativeId),
+          applied,
+        );
+        if (nextUnconfirmed) {
+          this.unconfirmedFlushConfig.set(nativeId, nextUnconfirmed);
+        }
       }
       const existingPending = this.pendingConfigOverrides.get(nativeId);
       if (existingPending) {
@@ -6988,6 +7004,7 @@ export class ClaudeDriver implements AgentDriver {
             this.clearIdleTimer(runtime);
             this.runtimes.delete(nativeId);
             this.runtimeConfigSnapshots.delete(nativeId);
+            this.unconfirmedFlushConfig.delete(nativeId);
             this.retainClosingClient(nativeId, runtime.client);
             runtime.client.close();
             throw Object.assign(permErr, { runtimeEvicted: true });
@@ -7022,6 +7039,7 @@ export class ClaudeDriver implements AgentDriver {
             this.clearIdleTimer(runtime);
             this.runtimes.delete(nativeId);
             this.runtimeConfigSnapshots.delete(nativeId);
+            this.unconfirmedFlushConfig.delete(nativeId);
             this.retainClosingClient(nativeId, runtime.client);
             runtime.client.close();
             runtimeEvicted = true;
@@ -8108,6 +8126,7 @@ export class ClaudeDriver implements AgentDriver {
         runtime.idleMessageId,
         this.runtimeConfigSnapshots.get(runtime.nativeId),
       );
+      this.unconfirmedFlushConfig.delete(runtime.nativeId);
       this.runtimes.delete(runtime.nativeId);
       this.runtimeConfigSnapshots.delete(runtime.nativeId);
       this.retainClosingClient(runtime.nativeId, runtime.client);

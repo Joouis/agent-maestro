@@ -3925,5 +3925,111 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     } finally {
       partialCrashDriver.dispose();
     }
+
+    // 5. Partial flush where `set_permission_mode("plan")` succeeds and
+    //    `apply_flag_settings` rejects with an RPC error while the child stays
+    //    open, and the child THEN exits unexpectedly before retry: the accepted
+    //    Plan restriction must still be restored to `pendingConfigOverrides` so
+    //    the replacement child spawns in Plan instead of broader permissions.
+    const partialRejectId = "abababab-abab-4bab-8bab-ababababab05";
+    await writeClaudeSession(tmpDir, partialRejectId, { cwd: workspaceDir });
+    const partialRejectTransports: ScriptedClaudeTransport[] = [];
+    const partialRejectSpawns: Array<{
+      permissionMode?: string;
+      model?: string;
+      effort?: string;
+    }> = [];
+    const partialRejectDriver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      managedIdleTimeoutMs: 60_000,
+      createStreamClient: (opts) => {
+        const idx = partialRejectTransports.length;
+        partialRejectSpawns.push({
+          permissionMode: opts.initialPermissionMode,
+          model: opts.initialModel,
+          effort: opts.initialEffort,
+        });
+        const tr = new ScriptedClaudeTransport({
+          pid: 7800 + idx,
+          initializePid: 7800 + idx,
+          onControlSend: (req, reqId, transport) => {
+            if (req.subtype === "set_permission_mode") {
+              queueMicrotask(() => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { mode: req.mode },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "apply_flag_settings") {
+              queueMicrotask(() => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "error",
+                    request_id: reqId,
+                    error: "effort level unsupported",
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        partialRejectTransports.push(tr);
+        return new ClaudeStreamClient({ ...opts, transport: tr });
+      },
+    });
+    try {
+      await partialRejectDriver.sendMessage(partialRejectId, {
+        text: "Turn 1",
+      });
+      await partialRejectDriver.updateSessionConfig(partialRejectId, {
+        permissionMode: "plan",
+        effort: "high",
+      });
+      partialRejectTransports[0].emitResult({ subtype: "success" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Effort rejects while child stays open; Plan was confirmed on the child.
+      await assert.rejects(
+        partialRejectDriver.sendMessage(partialRejectId, {
+          text: "Turn 2 partial flush rejects effort",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(partialRejectTransports[0].closed, false);
+
+      // Child then exits unexpectedly before retry or idle release.
+      partialRejectTransports[0].simulateCrash(
+        "child exited after partial flush error",
+      );
+      await new Promise((r) => setTimeout(r, 20));
+
+      const snapAfterExit =
+        await partialRejectDriver.getSession(partialRejectId);
+      assert.strictEqual(
+        snapAfterExit?.config?.permissionMode,
+        "plan",
+        "accepted Plan restriction must survive unexpected child exit after effort rejection",
+      );
+
+      await partialRejectDriver.sendMessage(partialRejectId, {
+        text: "Turn 2 retry spawns with preserved Plan restriction",
+      });
+      assert.strictEqual(partialRejectTransports.length, 2);
+      assert.strictEqual(partialRejectSpawns[1]?.permissionMode, "plan");
+    } finally {
+      partialRejectDriver.dispose();
+    }
   });
 });
