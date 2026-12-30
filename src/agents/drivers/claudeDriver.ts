@@ -6917,7 +6917,10 @@ export class ClaudeDriver implements AgentDriver {
     },
   ): Promise<SessionConfig> {
     const applied: SessionConfig = {};
+    const preRequestPermissionMode =
+      this.runtimeConfigSnapshots.get(nativeId)?.permissionMode;
     let failedField: keyof SessionConfig | undefined;
+    let ambiguousPermissionTimeout = false;
     this.clearIdleTimer(runtime);
     const recordApplied = () => {
       if (applied.model || applied.effort || applied.permissionMode) {
@@ -6998,6 +7001,7 @@ export class ClaudeDriver implements AgentDriver {
             permErr.code === "timeout" &&
             this.runtimes.get(nativeId) === runtime
           ) {
+            ambiguousPermissionTimeout = true;
             delete applied.model;
             delete applied.effort;
             delete applied.permissionMode;
@@ -7079,6 +7083,23 @@ export class ClaudeDriver implements AgentDriver {
       // Persist any fields that succeeded before a later field failed so
       // Podium stays synchronized with the live Claude process.
       recordApplied();
+      if (
+        ambiguousPermissionTimeout &&
+        preRequestPermissionMode === "plan" &&
+        this.pendingConfigOverrides.get(nativeId)?.permissionMode === undefined
+      ) {
+        // Evicting a timed-out child drops its live `plan` snapshot (and
+        // `idleConfigs` is cleared on prompt dispatch). Preserve `plan` as a
+        // pending override so the replacement child restores Plan instead of
+        // spawning with broader default permissions.
+        const restored = applySessionSelection(
+          this.pendingConfigOverrides.get(nativeId),
+          { permissionMode: "plan" },
+        );
+        if (restored) {
+          this.pendingConfigOverrides.set(nativeId, restored);
+        }
+      }
       if (
         runtimeClosed ||
         applied.model ||

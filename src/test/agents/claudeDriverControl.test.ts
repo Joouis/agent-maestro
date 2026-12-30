@@ -3613,12 +3613,15 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       extDriver.dispose();
     }
 
-    // 2. Ambiguous `set_permission_mode` timeout during deferred flush closes
-    //    the potentially diverged idle child so a subsequent Send spawns a fresh
-    //    child with the explicit safe baseline rather than reusing it.
+    // 2. Ambiguous `set_permission_mode` timeout during deferred flush (and
+    //    direct idle edit) closes the potentially diverged idle child AND
+    //    preserves a previously confirmed `plan` restriction so the replacement
+    //    child spawns with `initialPermissionMode: "plan"` rather than
+    //    silently falling back to broader default permissions.
     const timeoutSessId = "abababab-abab-4bab-8bab-ababababab02";
     await writeClaudeSession(tmpDir, timeoutSessId, { cwd: workspaceDir });
     const timeoutTransports: ScriptedClaudeTransport[] = [];
+    const timeoutSpawns: Array<{ permissionMode?: string }> = [];
     const timeoutDriver = new ClaudeDriver({
       getClaudeHome: () => tmpDir,
       checkCliAvailable: async () => true,
@@ -3626,13 +3629,16 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       managedIdleTimeoutMs: 60_000,
       createStreamClient: (opts) => {
         const idx = timeoutTransports.length;
+        timeoutSpawns.push({ permissionMode: opts.initialPermissionMode });
         const tr = new ScriptedClaudeTransport({
           pid: 7500 + idx,
           initializePid: 7500 + idx,
           onControlSend: (req, reqId, transport) => {
             if (req.subtype === "set_permission_mode") {
-              if (idx === 0 && req.mode === "acceptEdits") {
-                // Swallow response so `sendControlRequest` hits its timeout.
+              if (req.mode === "acceptEdits") {
+                // Swallow response so `sendControlRequest` hits its timeout
+                // on both the deferred-flush (child 0) and idle-edit (child 1)
+                // paths.
                 return true;
               }
               queueMicrotask(() => {
@@ -3659,7 +3665,14 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       },
     });
     try {
+      // Establish confirmed Plan mode on the non-fork live child before Turn 1.
+      await timeoutDriver.updateSessionConfig(timeoutSessId, {
+        permissionMode: "plan",
+      });
       await timeoutDriver.sendMessage(timeoutSessId, { text: "Turn 1" });
+      assert.strictEqual(timeoutSpawns[0]?.permissionMode, "plan");
+
+      // Queue a mid-turn upgrade to `acceptEdits`, then finish Turn 1.
       await timeoutDriver.updateSessionConfig(timeoutSessId, {
         permissionMode: "acceptEdits",
       });
@@ -3678,9 +3691,16 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         true,
         "ambiguous set_permission_mode timeout must close the idle child",
       );
+      const snapAfterDeferredTimeout =
+        await timeoutDriver.getSession(timeoutSessId);
+      assert.strictEqual(
+        snapAfterDeferredTimeout?.config?.permissionMode,
+        "plan",
+        "snapshot must retain Plan after timed-out deferred acceptEdits upgrade",
+      );
 
-      // Retry spawns a fresh child initialized with the safe baseline instead
-      // of reusing the timed-out child.
+      // Retry spawns a fresh child initialized with Plan instead of broader
+      // defaults.
       await timeoutDriver.sendMessage(timeoutSessId, {
         text: "Turn 2 retry on fresh child",
       });
@@ -3688,6 +3708,46 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
         timeoutTransports.length,
         2,
         "retry after timed-out permission upgrade must spawn a fresh child",
+      );
+      assert.strictEqual(
+        timeoutSpawns[1]?.permissionMode,
+        "plan",
+        "replacement child after deferred permission timeout must restore Plan",
+      );
+      timeoutTransports[1].emitResult({ subtype: "success" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Direct idle edit path: session is idle in confirmed Plan, and an idle
+      // PATCH to `acceptEdits` times out -> child 1 is closed, Plan is
+      // preserved, and Turn 3 spawns child 2 with `initialPermissionMode: "plan"`.
+      await assert.rejects(
+        timeoutDriver.updateSessionConfig(timeoutSessId, {
+          permissionMode: "acceptEdits",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        timeoutTransports[1].closed,
+        true,
+        "ambiguous idle set_permission_mode timeout must close the idle child",
+      );
+      const snapAfterIdleTimeout =
+        await timeoutDriver.getSession(timeoutSessId);
+      assert.strictEqual(
+        snapAfterIdleTimeout?.config?.permissionMode,
+        "plan",
+        "snapshot must retain Plan after timed-out idle acceptEdits edit",
+      );
+
+      await timeoutDriver.sendMessage(timeoutSessId, {
+        text: "Turn 3 after idle permission timeout",
+      });
+      assert.strictEqual(timeoutTransports.length, 3);
+      assert.strictEqual(
+        timeoutSpawns[2]?.permissionMode,
+        "plan",
+        "replacement child after idle permission timeout must restore Plan",
       );
     } finally {
       timeoutDriver.dispose();
