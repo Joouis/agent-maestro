@@ -3822,5 +3822,108 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     } finally {
       crashFlushDriver.dispose();
     }
+
+    // 4. Child exits partway through a deferred `{ permissionMode: "plan",
+    //    effort: "high" }` flush (after `set_permission_mode` succeeds, while
+    //    `apply_flag_settings` is in flight): `recordApplied()` must NOT
+    //    discard Plan or effort on the dead child, so retry spawns with Plan
+    //    and effort rather than silently restoring broader permissions.
+    const partialCrashId = "abababab-abab-4bab-8bab-ababababab04";
+    await writeClaudeSession(tmpDir, partialCrashId, { cwd: workspaceDir });
+    const partialCrashTransports: ScriptedClaudeTransport[] = [];
+    const partialSpawnCalls: Array<{
+      permissionMode?: string;
+      model?: string;
+      effort?: string;
+    }> = [];
+    const partialCrashDriver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      managedIdleTimeoutMs: 60_000,
+      createStreamClient: (opts) => {
+        const idx = partialCrashTransports.length;
+        partialSpawnCalls.push({
+          permissionMode: opts.initialPermissionMode,
+          model: opts.initialModel,
+          effort: opts.initialEffort,
+        });
+        const tr = new ScriptedClaudeTransport({
+          pid: 7700 + idx,
+          initializePid: 7700 + idx,
+          onControlSend: (req, reqId, transport) => {
+            if (req.subtype === "set_permission_mode") {
+              queueMicrotask(() => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { mode: req.mode },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "apply_flag_settings") {
+              if (idx === 0) {
+                // Child crashes mid-flush after Plan was acknowledged.
+                queueMicrotask(() => {
+                  transport.simulateCrash("child crashed during effort flush");
+                });
+                return true;
+              }
+              queueMicrotask(() => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: {},
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        partialCrashTransports.push(tr);
+        return new ClaudeStreamClient({ ...opts, transport: tr });
+      },
+    });
+    try {
+      await partialCrashDriver.sendMessage(partialCrashId, { text: "Turn 1" });
+      await partialCrashDriver.updateSessionConfig(partialCrashId, {
+        permissionMode: "plan",
+        effort: "high",
+      });
+      partialCrashTransports[0].emitResult({ subtype: "success" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      await assert.rejects(
+        partialCrashDriver.sendMessage(partialCrashId, {
+          text: "Turn 2 crashes mid-flush during effort",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+
+      // Both Plan and effort must still be pending for the replacement child.
+      const snapAfterPartial =
+        await partialCrashDriver.getSession(partialCrashId);
+      assert.strictEqual(snapAfterPartial?.config?.permissionMode, "plan");
+      assert.strictEqual(snapAfterPartial?.config?.effort, "high");
+
+      await partialCrashDriver.sendMessage(partialCrashId, {
+        text: "Turn 2 retry spawns with Plan and high effort",
+      });
+      assert.strictEqual(partialCrashTransports.length, 2);
+      assert.strictEqual(partialSpawnCalls[1]?.permissionMode, "plan");
+      assert.strictEqual(partialSpawnCalls[1]?.effort, "high");
+    } finally {
+      partialCrashDriver.dispose();
+    }
   });
 });

@@ -7044,10 +7044,25 @@ export class ClaudeDriver implements AgentDriver {
       recordApplied();
       return applied;
     } catch (error) {
+      const runtimeClosed =
+        this.runtimes.get(nativeId) !== runtime || !runtime.client.isOpen;
+      if (runtimeClosed) {
+        // The child exited mid-flush (e.g. after confirming `permissionMode: "plan"`
+        // and before/during `applyFlagSettings`). Preserve acknowledged fields —
+        // and on a transport close error also keep the interrupted field — in
+        // `pendingConfigOverrides` so a retry spawns with the full requested config.
+        delete applied.model;
+        delete applied.effort;
+        delete applied.permissionMode;
+        if (error instanceof ClaudeStreamError && error.code === "closed") {
+          failedField = undefined;
+        }
+      }
       // Persist any fields that succeeded before a later field failed so
       // Podium stays synchronized with the live Claude process.
       recordApplied();
       if (
+        runtimeClosed ||
         applied.model ||
         applied.effort ||
         applied.permissionMode ||
@@ -7064,8 +7079,10 @@ export class ClaudeDriver implements AgentDriver {
       if (error instanceof AgentControlError) {
         throw error;
       }
+      const isTransportClose =
+        error instanceof ClaudeStreamError && error.code === "closed";
       throw new AgentControlError(
-        "unsupported",
+        isTransportClose ? "runtime_unavailable" : "unsupported",
         error instanceof Error
           ? error.message
           : "Failed to apply Claude configuration change",

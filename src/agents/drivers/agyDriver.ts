@@ -1870,11 +1870,26 @@ export class AgyDriver implements AgentDriver {
             failureState.failedField === "permissionMode" &&
             error instanceof AcpRpcError &&
             error.timedOut === true;
-          if (ambiguousPermTimeout) {
+          // If the child closed partway through `beforePrompt` (including on a
+          // timed-out `permissionMode` RPC), preserve acknowledged fields in
+          // `pendingConfigOverrides` so a retry reloads with the full selection.
+          const runtimeClosed =
+            client.isClosed || !this.managed.hasRuntime(nativeId);
+          if (ambiguousPermTimeout || runtimeClosed) {
             delete applied.model;
             delete applied.effort;
             delete applied.permissionMode;
-            client.close();
+            if (ambiguousPermTimeout) {
+              client.close();
+            }
+            if (
+              runtimeClosed &&
+              !ambiguousPermTimeout &&
+              !(error instanceof AgentControlError) &&
+              !(error instanceof AcpRpcError && typeof error.code === "number")
+            ) {
+              failureState.failedField = undefined;
+            }
           }
           if (pending && !preserveAllPending) {
             const toConsume: SessionConfig = { ...applied };
@@ -4572,17 +4587,28 @@ export class AgyDriver implements AgentDriver {
           failureState.failedField === "permissionMode" &&
           error instanceof AcpRpcError &&
           error.timedOut === true;
-        if (ambiguousPermTimeout) {
+        const runtimeClosed = !this.managed.hasRuntime(nativeId);
+        if (ambiguousPermTimeout || runtimeClosed) {
           delete appliedLive.model;
           delete appliedLive.effort;
           delete appliedLive.permissionMode;
-          await this.managed
-            .releaseIdleRuntime(
-              nativeId,
-              "closing runtime after timed-out permission update",
-              { silent: true, preserveFileless: true },
-            )
-            .catch(() => undefined);
+          if (ambiguousPermTimeout) {
+            await this.managed
+              .releaseIdleRuntime(
+                nativeId,
+                "closing runtime after timed-out permission update",
+                { silent: true, preserveFileless: true },
+              )
+              .catch(() => undefined);
+          }
+          if (
+            runtimeClosed &&
+            !ambiguousPermTimeout &&
+            !(error instanceof AgentControlError) &&
+            !(error instanceof AcpRpcError && typeof error.code === "number")
+          ) {
+            failureState.failedField = undefined;
+          }
         }
         const toConsume: SessionConfig = { ...appliedLive };
         if (
