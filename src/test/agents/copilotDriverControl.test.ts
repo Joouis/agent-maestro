@@ -3603,14 +3603,22 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         createTransport: () =>
           new ScriptedAcpTransport({
             pid: 7500,
-            config: {
-              state: {
-                model: "claude-sonnet-4.6",
-                reasoning_effort: "high",
-                allow_all: "off",
-              },
-              build: buildRichOptions,
-              syncReply: true,
+            onSend: (msg, t) => {
+              if (msg.method === "session/load") {
+                t.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    configOptions: buildRichOptions({
+                      model: "claude-sonnet-4.6",
+                      reasoning_effort: "high",
+                      allow_all: "off",
+                    }),
+                  },
+                });
+                return true;
+              }
+              return false;
             },
           }),
       });

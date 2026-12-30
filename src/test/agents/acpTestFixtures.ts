@@ -173,15 +173,32 @@ export class ScriptedAcpTransport implements AcpTransport {
           return;
         }
         if (hookResult instanceof Promise) {
-          void hookResult.then((handled) => {
-            if (handled !== false && !this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: { configOptions: spec.build(spec.state) },
-              });
-            }
-          });
+          void hookResult.then(
+            (handled) => {
+              if (handled !== false && !this.closed) {
+                this.emit({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { configOptions: spec.build(spec.state) },
+                });
+              }
+            },
+            (err: unknown) => {
+              if (!this.closed) {
+                this.emit({
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32603,
+                    message:
+                      err instanceof Error
+                        ? err.message
+                        : `afterSetConfig rejected: ${String(err)}`,
+                  },
+                });
+              }
+            },
+          );
           return;
         }
       }
