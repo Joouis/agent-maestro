@@ -66,7 +66,7 @@ importers:
         specifier: ^22.20.7
         version: 22.20.7
       "@types/pngjs":
-        specifier: ^6.0.5
+        specifier: 6.0.5
         version: 6.0.5
       "@types/vscode":
         specifier: ^1.140.0

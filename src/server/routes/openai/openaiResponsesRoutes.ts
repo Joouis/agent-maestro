@@ -71,6 +71,7 @@ import {
 } from "../../utils/openaiResponsesWebSearch";
 import {
   createImageWorkBudget,
+  normalizeStreamError,
   payloadError,
   shrinkHistoryImages,
 } from "../../utils/responseImages";
@@ -206,6 +207,7 @@ export function registerOpenaiResponsesRoutes(
     let inputTokens = 0;
     let streamPartArrived = false;
     let usesWebSearchLoop = false;
+    let dispatchedToModel = false;
     let requestLifecycle: LanguageModelRequestLifecycle | undefined;
 
     try {
@@ -367,6 +369,9 @@ export function registerOpenaiResponsesRoutes(
           tools: preparedTools.tools,
           work: imageWork,
         });
+        if (requestLifecycle.signal.aborted) {
+          throw requestLifecycle.signal.reason;
+        }
       }
       lmChatMessages = vsCodeMessages;
 
@@ -389,6 +394,7 @@ export function registerOpenaiResponsesRoutes(
 
       if (preparedTools.usesWebSearchLoop) {
         usesWebSearchLoop = true;
+        dispatchedToModel = true;
         return await handleOpenAIResponsesWebSearch({
           c,
           client,
@@ -417,6 +423,7 @@ export function registerOpenaiResponsesRoutes(
         for (let attempt = 0; ; attempt++) {
           let started = false;
           try {
+            dispatchedToModel = true;
             const sent = await sendLanguageModelRequest({
               client,
               messages: vsCodeMessages,
@@ -439,18 +446,31 @@ export function registerOpenaiResponsesRoutes(
             }
             return;
           } catch (error) {
+            if (lifecycle.signal.aborted) {
+              throw lifecycle.signal.reason;
+            }
             // Never replay a partially streamed response or resend unchanged input.
             if (
               attempt > 0 ||
               started ||
               client.vendor !== "copilot" ||
               !payloadError(error) ||
-              cancellationToken.isCancellationRequested ||
-              !(await shrinkHistoryImages(vsCodeMessages, cancellationToken, {
+              cancellationToken.isCancellationRequested
+            ) {
+              throw error;
+            }
+            const reduced = await shrinkHistoryImages(
+              vsCodeMessages,
+              cancellationToken,
+              {
                 retry: true,
                 work: imageWork,
-              }))
-            ) {
+              },
+            );
+            if (lifecycle.signal.aborted) {
+              throw lifecycle.signal.reason;
+            }
+            if (!reduced) {
               throw error;
             }
             logger.warn(
@@ -547,345 +567,360 @@ export function registerOpenaiResponsesRoutes(
       return streamSSE(
         c,
         async (sseStream) => {
-          const writeSSE: ResponseSSEWriter = (message) =>
-            requestLifecycle!.waitFor(sseStream.writeSSE(message));
+          try {
+            const writeSSE: ResponseSSEWriter = (message) =>
+              requestLifecycle!.waitFor(sseStream.writeSSE(message));
 
-          const buildResponseEnvelope = (
-            status: OpenAIResponsesStatus,
-            output: OutputItem[],
-            usage: ResponseUsage | null = null,
-            completedAt: number | null = null,
-          ) =>
-            buildOpenAIResponsesEnvelope({
-              id: responseId,
-              createdAt,
-              model: client.id,
-              metadata,
-              parallelToolCalls: parallel_tool_calls,
-              toolChoice: tool_choice,
-              tools: tools ?? [],
-              status,
-              output,
-              usage,
-              completedAt,
+            const buildResponseEnvelope = (
+              status: OpenAIResponsesStatus,
+              output: OutputItem[],
+              usage: ResponseUsage | null = null,
+              completedAt: number | null = null,
+            ) =>
+              buildOpenAIResponsesEnvelope({
+                id: responseId,
+                createdAt,
+                model: client.id,
+                metadata,
+                parallelToolCalls: parallel_tool_calls,
+                toolChoice: tool_choice,
+                tools: tools ?? [],
+                status,
+                output,
+                usage,
+                completedAt,
+              });
+
+            // Emit response.created
+            await writeSSE({
+              event: "response.created",
+              data: JSON.stringify({
+                type: "response.created",
+                response: buildResponseEnvelope("in_progress", []),
+                sequence_number: sequenceNumberRef.value++,
+              }),
             });
 
-          // Emit response.created
-          await writeSSE({
-            event: "response.created",
-            data: JSON.stringify({
-              type: "response.created",
-              response: buildResponseEnvelope("in_progress", []),
-              sequence_number: sequenceNumberRef.value++,
-            }),
-          });
+            // Emit response.in_progress
+            await writeSSE({
+              event: "response.in_progress",
+              data: JSON.stringify({
+                type: "response.in_progress",
+                response: buildResponseEnvelope("in_progress", []),
+                sequence_number: sequenceNumberRef.value++,
+              }),
+            });
 
-          // Emit response.in_progress
-          await writeSSE({
-            event: "response.in_progress",
-            data: JSON.stringify({
-              type: "response.in_progress",
-              response: buildResponseEnvelope("in_progress", []),
-              sequence_number: sequenceNumberRef.value++,
-            }),
-          });
+            const { output, responseUsage } =
+              await withOpenAIResponsesHeartbeat(
+                writeSSE,
+                sequenceNumberRef,
+                async (writeSSE) => {
+                  // Process stream
+                  const output: OutputItem[] = [];
+                  const reasoning = new ReasoningItems("provider");
+                  let outputIndex = 0;
+                  let contentIndex = 0;
+                  let currentMessageId: string | null = null;
+                  let accumulatedText = "";
+                  // Buffer whitespace before opening a new message so Copilot's
+                  // pre-tool spacer (" ") never becomes a standalone empty message.
+                  let pendingLeadingWhitespace = "";
+                  // Mirror JSON fallback when an entire response only emits whitespace
+                  // around thinking boundaries and produces no other output items.
+                  let fallbackWhitespace = "";
+                  // Defer closing an open message across thinking parts until the
+                  // next output arrives or the stream ends so `phase` is exact.
+                  let pendingThinkingBoundary = false;
+                  const pendingReasoningItems: Array<
+                    NonNullable<ReturnType<typeof thinkingToResponseReasoning>>
+                  > = [];
+                  let totalOutputText = ""; // Track all output for token counting
+                  let responseUsage: ResponseUsage | undefined;
 
-          const { output, responseUsage } = await withOpenAIResponsesHeartbeat(
-            writeSSE,
-            sequenceNumberRef,
-            async (writeSSE) => {
-              // Process stream
-              const output: OutputItem[] = [];
-              const reasoning = new ReasoningItems("provider");
-              let outputIndex = 0;
-              let contentIndex = 0;
-              let currentMessageId: string | null = null;
-              let accumulatedText = "";
-              // Buffer whitespace before opening a new message so Copilot's
-              // pre-tool spacer (" ") never becomes a standalone empty message.
-              let pendingLeadingWhitespace = "";
-              // Mirror JSON fallback when an entire response only emits whitespace
-              // around thinking boundaries and produces no other output items.
-              let fallbackWhitespace = "";
-              // Defer closing an open message across thinking parts until the
-              // next output arrives or the stream ends so `phase` is exact.
-              let pendingThinkingBoundary = false;
-              const pendingReasoningItems: Array<
-                NonNullable<ReturnType<typeof thinkingToResponseReasoning>>
-              > = [];
-              let totalOutputText = ""; // Track all output for token counting
-              let responseUsage: ResponseUsage | undefined;
-
-              const flushPendingReasoning = async () => {
-                while (pendingReasoningItems.length > 0) {
-                  const reasoningItem = pendingReasoningItems.shift()!;
-                  output.push(reasoningItem);
-                  await writeReasoningOutputItem(
-                    writeSSE,
-                    reasoningItem,
-                    outputIndex++,
-                    sequenceNumberRef,
-                  );
-                }
-              };
-
-              const closeOpenMessage = async (
-                phase: "commentary" | "final_answer",
-              ) => {
-                if (!currentMessageId) {
-                  return;
-                }
-                const outputItem = await closeMessageOutputItem(
-                  writeSSE,
-                  currentMessageId,
-                  outputIndex++,
-                  contentIndex,
-                  accumulatedText,
-                  sequenceNumberRef,
-                  { phase },
-                );
-                output.push(outputItem);
-                currentMessageId = null;
-                accumulatedText = "";
-              };
-
-              for await (const chunk of responseParts()) {
-                if (chunk instanceof vscode.LanguageModelTextPart) {
-                  if (!chunk.value) {
-                    continue;
-                  }
-                  if (pendingThinkingBoundary) {
-                    if (!chunk.value.trim()) {
-                      pendingLeadingWhitespace += chunk.value;
-                      continue;
+                  const flushPendingReasoning = async () => {
+                    while (pendingReasoningItems.length > 0) {
+                      const reasoningItem = pendingReasoningItems.shift()!;
+                      output.push(reasoningItem);
+                      await writeReasoningOutputItem(
+                        writeSSE,
+                        reasoningItem,
+                        outputIndex++,
+                        sequenceNumberRef,
+                      );
                     }
-                    await closeOpenMessage("commentary");
-                    await flushPendingReasoning();
-                    pendingThinkingBoundary = false;
-                  } else if (!currentMessageId && !chunk.value.trim()) {
-                    pendingLeadingWhitespace += chunk.value;
-                    continue;
+                  };
+
+                  const closeOpenMessage = async (
+                    phase: "commentary" | "final_answer",
+                  ) => {
+                    if (!currentMessageId) {
+                      return;
+                    }
+                    const outputItem = await closeMessageOutputItem(
+                      writeSSE,
+                      currentMessageId,
+                      outputIndex++,
+                      contentIndex,
+                      accumulatedText,
+                      sequenceNumberRef,
+                      { phase },
+                    );
+                    output.push(outputItem);
+                    currentMessageId = null;
+                    accumulatedText = "";
+                  };
+
+                  for await (const chunk of responseParts()) {
+                    if (chunk instanceof vscode.LanguageModelTextPart) {
+                      if (!chunk.value) {
+                        continue;
+                      }
+                      if (pendingThinkingBoundary) {
+                        if (!chunk.value.trim()) {
+                          pendingLeadingWhitespace += chunk.value;
+                          continue;
+                        }
+                        await closeOpenMessage("commentary");
+                        await flushPendingReasoning();
+                        pendingThinkingBoundary = false;
+                      } else if (!currentMessageId && !chunk.value.trim()) {
+                        pendingLeadingWhitespace += chunk.value;
+                        continue;
+                      }
+
+                      const delta = pendingLeadingWhitespace + chunk.value;
+                      pendingLeadingWhitespace = "";
+                      fallbackWhitespace = "";
+                      if (!currentMessageId) {
+                        await flushPendingReasoning();
+                        currentMessageId = generateMessageId();
+                        contentIndex = 0;
+                        await openMessageOutputItem(
+                          writeSSE,
+                          currentMessageId,
+                          outputIndex,
+                          contentIndex,
+                          sequenceNumberRef,
+                        );
+                      }
+
+                      accumulatedText += delta;
+                      totalOutputText += delta;
+                      await writeMessageOutputTextDelta(
+                        writeSSE,
+                        currentMessageId,
+                        outputIndex,
+                        contentIndex,
+                        delta,
+                        sequenceNumberRef,
+                      );
+                    } else if (
+                      chunk instanceof vscode.LanguageModelToolCallPart
+                    ) {
+                      // Drop any Copilot whitespace spacer right before tool calls.
+                      pendingLeadingWhitespace = "";
+                      fallbackWhitespace = "";
+                      pendingThinkingBoundary = false;
+                      await closeOpenMessage("commentary");
+                      await flushPendingReasoning();
+
+                      totalOutputText += JSON.stringify(chunk);
+
+                      const toolInfo = preparedTools.toolMap.get(chunk.name);
+                      const toolName = toolInfo?.name ?? chunk.name;
+                      const toolNamespace = toolInfo?.namespace;
+
+                      if (toolInfo?.isToolSearch) {
+                        const item = buildToolSearchCall(
+                          chunk.callId,
+                          chunk.input,
+                        );
+                        output.push(item);
+                        await writeToolSearchCallOutputItem(
+                          writeSSE,
+                          item,
+                          outputIndex++,
+                          sequenceNumberRef,
+                        );
+                        continue;
+                      }
+
+                      if (toolInfo?.isCustom) {
+                        const ctcId = generateCustomToolCallId();
+                        const callId = chunk.callId;
+                        const inputStr = customToolCallInput(chunk.input);
+                        const customItem: ResponseCustomToolCall = {
+                          type: "custom_tool_call",
+                          id: ctcId,
+                          call_id: callId,
+                          name: toolName,
+                          input: inputStr,
+                          ...(toolNamespace
+                            ? { namespace: toolNamespace }
+                            : {}),
+                        };
+                        output.push(customItem);
+                        await writeCustomToolCallOutputItem(
+                          writeSSE,
+                          customItem,
+                          outputIndex,
+                          sequenceNumberRef,
+                        );
+                        outputIndex++;
+                        continue;
+                      }
+
+                      const fcId = generateFunctionCallId();
+                      const callId = chunk.callId;
+                      const argsStr = JSON.stringify(chunk.input ?? {});
+                      const functionItem: PlaintextResponseFunctionToolCall = {
+                        type: "function_call",
+                        id: fcId,
+                        call_id: callId,
+                        name: toolName,
+                        arguments: argsStr,
+                        status: "completed",
+                        ...(toolNamespace ? { namespace: toolNamespace } : {}),
+                        ...plaintextFunctionCallMetadata(toolInfo),
+                      };
+                      output.push(functionItem);
+                      await writeFunctionToolCallOutputItem(
+                        writeSSE,
+                        functionItem,
+                        outputIndex,
+                        sequenceNumberRef,
+                      );
+                      outputIndex++;
+                    } else if (isThinkingPart(chunk)) {
+                      if (pendingLeadingWhitespace) {
+                        if (
+                          !currentMessageId &&
+                          output.length === 0 &&
+                          !fallbackWhitespace
+                        ) {
+                          fallbackWhitespace = pendingLeadingWhitespace;
+                        }
+                        pendingLeadingWhitespace = "";
+                      }
+                      if (currentMessageId) {
+                        pendingThinkingBoundary = true;
+                      }
+                      const item = thinkingToResponseReasoning(chunk);
+                      if (
+                        !item ||
+                        !reasoning.accept(item.id, item.encrypted_content)
+                      ) {
+                        continue;
+                      }
+                      if (currentMessageId) {
+                        pendingReasoningItems.push(item);
+                      } else {
+                        output.push(item);
+                        await writeReasoningOutputItem(
+                          writeSSE,
+                          item,
+                          outputIndex++,
+                          sequenceNumberRef,
+                        );
+                      }
+                    } else if (chunk instanceof vscode.LanguageModelDataPart) {
+                      responseUsage =
+                        extractOpenAIResponsesUsage(chunk) ?? responseUsage;
+                    }
                   }
 
-                  const delta = pendingLeadingWhitespace + chunk.value;
-                  pendingLeadingWhitespace = "";
-                  fallbackWhitespace = "";
-                  if (!currentMessageId) {
-                    await flushPendingReasoning();
-                    currentMessageId = generateMessageId();
+                  // Close any remaining message
+                  const trailingFallback =
+                    pendingLeadingWhitespace || fallbackWhitespace;
+                  if (currentMessageId) {
+                    await closeOpenMessage("final_answer");
+                  } else if (output.length === 0 && trailingFallback) {
+                    const whitespaceMessageId = generateMessageId();
                     contentIndex = 0;
                     await openMessageOutputItem(
                       writeSSE,
-                      currentMessageId,
+                      whitespaceMessageId,
                       outputIndex,
                       contentIndex,
                       sequenceNumberRef,
                     );
+                    totalOutputText += trailingFallback;
+                    await writeMessageOutputTextDelta(
+                      writeSSE,
+                      whitespaceMessageId,
+                      outputIndex,
+                      contentIndex,
+                      trailingFallback,
+                      sequenceNumberRef,
+                    );
+                    const outputItem = await closeMessageOutputItem(
+                      writeSSE,
+                      whitespaceMessageId,
+                      outputIndex++,
+                      contentIndex,
+                      trailingFallback,
+                      sequenceNumberRef,
+                      { phase: "final_answer" },
+                    );
+                    output.push(outputItem);
                   }
-
-                  accumulatedText += delta;
-                  totalOutputText += delta;
-                  await writeMessageOutputTextDelta(
-                    writeSSE,
-                    currentMessageId,
-                    outputIndex,
-                    contentIndex,
-                    delta,
-                    sequenceNumberRef,
-                  );
-                } else if (chunk instanceof vscode.LanguageModelToolCallPart) {
-                  // Drop any Copilot whitespace spacer right before tool calls.
-                  pendingLeadingWhitespace = "";
-                  fallbackWhitespace = "";
-                  pendingThinkingBoundary = false;
-                  await closeOpenMessage("commentary");
                   await flushPendingReasoning();
 
-                  totalOutputText += JSON.stringify(chunk);
-
-                  const toolInfo = preparedTools.toolMap.get(chunk.name);
-                  const toolName = toolInfo?.name ?? chunk.name;
-                  const toolNamespace = toolInfo?.namespace;
-
-                  if (toolInfo?.isToolSearch) {
-                    const item = buildToolSearchCall(chunk.callId, chunk.input);
-                    output.push(item);
-                    await writeToolSearchCallOutputItem(
-                      writeSSE,
-                      item,
-                      outputIndex++,
-                      sequenceNumberRef,
-                    );
-                    continue;
-                  }
-
-                  if (toolInfo?.isCustom) {
-                    const ctcId = generateCustomToolCallId();
-                    const callId = chunk.callId;
-                    const inputStr = customToolCallInput(chunk.input);
-                    const customItem: ResponseCustomToolCall = {
-                      type: "custom_tool_call",
-                      id: ctcId,
-                      call_id: callId,
-                      name: toolName,
-                      input: inputStr,
-                      ...(toolNamespace ? { namespace: toolNamespace } : {}),
+                  if (!responseUsage) {
+                    const [fallbackInputTokens, outputTokens] =
+                      await requestLifecycle!.waitFor(
+                        Promise.all([
+                          client.countTokens(
+                            JSON.stringify(requestBody),
+                            cancellationToken,
+                          ),
+                          client.countTokens(
+                            totalOutputText,
+                            cancellationToken,
+                          ),
+                        ]),
+                      );
+                    inputTokens = fallbackInputTokens;
+                    responseUsage = {
+                      input_tokens: fallbackInputTokens,
+                      input_tokens_details: {
+                        cached_tokens: 0,
+                        cache_write_tokens: 0,
+                      },
+                      output_tokens: outputTokens,
+                      output_tokens_details: { reasoning_tokens: 0 },
+                      total_tokens: fallbackInputTokens + outputTokens,
                     };
-                    output.push(customItem);
-                    await writeCustomToolCallOutputItem(
-                      writeSSE,
-                      customItem,
-                      outputIndex,
-                      sequenceNumberRef,
-                    );
-                    outputIndex++;
-                    continue;
                   }
 
-                  const fcId = generateFunctionCallId();
-                  const callId = chunk.callId;
-                  const argsStr = JSON.stringify(chunk.input ?? {});
-                  const functionItem: PlaintextResponseFunctionToolCall = {
-                    type: "function_call",
-                    id: fcId,
-                    call_id: callId,
-                    name: toolName,
-                    arguments: argsStr,
-                    status: "completed",
-                    ...(toolNamespace ? { namespace: toolNamespace } : {}),
-                    ...plaintextFunctionCallMetadata(toolInfo),
-                  };
-                  output.push(functionItem);
-                  await writeFunctionToolCallOutputItem(
-                    writeSSE,
-                    functionItem,
-                    outputIndex,
-                    sequenceNumberRef,
-                  );
-                  outputIndex++;
-                } else if (isThinkingPart(chunk)) {
-                  if (pendingLeadingWhitespace) {
-                    if (
-                      !currentMessageId &&
-                      output.length === 0 &&
-                      !fallbackWhitespace
-                    ) {
-                      fallbackWhitespace = pendingLeadingWhitespace;
-                    }
-                    pendingLeadingWhitespace = "";
-                  }
-                  if (currentMessageId) {
-                    pendingThinkingBoundary = true;
-                  }
-                  const item = thinkingToResponseReasoning(chunk);
-                  if (
-                    !item ||
-                    !reasoning.accept(item.id, item.encrypted_content)
-                  ) {
-                    continue;
-                  }
-                  if (currentMessageId) {
-                    pendingReasoningItems.push(item);
-                  } else {
-                    output.push(item);
-                    await writeReasoningOutputItem(
-                      writeSSE,
-                      item,
-                      outputIndex++,
-                      sequenceNumberRef,
-                    );
-                  }
-                } else if (chunk instanceof vscode.LanguageModelDataPart) {
-                  responseUsage =
-                    extractOpenAIResponsesUsage(chunk) ?? responseUsage;
-                }
-              }
+                  return { output, responseUsage };
+                },
+                options.heartbeatIntervalMs,
+              );
 
-              // Close any remaining message
-              const trailingFallback =
-                pendingLeadingWhitespace || fallbackWhitespace;
-              if (currentMessageId) {
-                await closeOpenMessage("final_answer");
-              } else if (output.length === 0 && trailingFallback) {
-                const whitespaceMessageId = generateMessageId();
-                contentIndex = 0;
-                await openMessageOutputItem(
-                  writeSSE,
-                  whitespaceMessageId,
-                  outputIndex,
-                  contentIndex,
-                  sequenceNumberRef,
-                );
-                totalOutputText += trailingFallback;
-                await writeMessageOutputTextDelta(
-                  writeSSE,
-                  whitespaceMessageId,
-                  outputIndex,
-                  contentIndex,
-                  trailingFallback,
-                  sequenceNumberRef,
-                );
-                const outputItem = await closeMessageOutputItem(
-                  writeSSE,
-                  whitespaceMessageId,
-                  outputIndex++,
-                  contentIndex,
-                  trailingFallback,
-                  sequenceNumberRef,
-                  { phase: "final_answer" },
-                );
-                output.push(outputItem);
-              }
-              await flushPendingReasoning();
+            // Emit response.completed
+            await writeSSE({
+              event: "response.completed",
+              data: JSON.stringify({
+                type: "response.completed",
+                response: buildResponseEnvelope(
+                  "completed",
+                  output,
+                  responseUsage,
+                  getCurrentTimestamp(),
+                ),
+                sequence_number: sequenceNumberRef.value++,
+              }),
+            });
 
-              if (!responseUsage) {
-                const [fallbackInputTokens, outputTokens] =
-                  await requestLifecycle!.waitFor(
-                    Promise.all([
-                      client.countTokens(
-                        JSON.stringify(requestBody),
-                        cancellationToken,
-                      ),
-                      client.countTokens(totalOutputText, cancellationToken),
-                    ]),
-                  );
-                inputTokens = fallbackInputTokens;
-                responseUsage = {
-                  input_tokens: fallbackInputTokens,
-                  input_tokens_details: {
-                    cached_tokens: 0,
-                    cache_write_tokens: 0,
-                  },
-                  output_tokens: outputTokens,
-                  output_tokens_details: { reasoning_tokens: 0 },
-                  total_tokens: fallbackInputTokens + outputTokens,
-                };
-              }
-
-              return { output, responseUsage };
-            },
-            options.heartbeatIntervalMs,
-          );
-
-          // Emit response.completed
-          await writeSSE({
-            event: "response.completed",
-            data: JSON.stringify({
-              type: "response.completed",
-              response: buildResponseEnvelope(
-                "completed",
-                output,
-                responseUsage,
-                getCurrentTimestamp(),
-              ),
-              sequence_number: sequenceNumberRef.value++,
-            }),
-          });
-
-          logger.info(
-            `← /v1/responses (stream) | input: ${responseUsage?.input_tokens} | cache_read: ${responseUsage?.input_tokens_details?.cached_tokens} | cache_write: ${responseUsage?.input_tokens_details?.cache_write_tokens} | output: ${responseUsage?.output_tokens}`,
-          );
-          requestLifecycle?.dispose();
+            logger.info(
+              `← /v1/responses (stream) | input: ${responseUsage?.input_tokens} | cache_read: ${responseUsage?.input_tokens_details?.cached_tokens} | cache_write: ${responseUsage?.input_tokens_details?.cache_write_tokens} | output: ${responseUsage?.output_tokens}`,
+            );
+            requestLifecycle?.dispose();
+          } catch (error) {
+            throw normalizeStreamError(error);
+          }
         },
         async (error, sseStream) => {
           if (error instanceof LanguageModelClientDisconnectedError) {
@@ -993,15 +1028,21 @@ export function registerOpenaiResponsesRoutes(
         return new Response(null, { status: 499 });
       }
 
-      const oversized = payloadError(error);
-      if (oversized) {
-        logger.warn("/v1/responses |", oversized.message);
-        return c.json(
-          {
-            error: { ...oversized, type: "invalid_request_error", param: null },
-          },
-          413,
-        );
+      if (dispatchedToModel) {
+        const oversized = payloadError(error);
+        if (oversized) {
+          logger.warn("/v1/responses |", oversized.message);
+          return c.json(
+            {
+              error: {
+                ...oversized,
+                type: "invalid_request_error",
+                param: null,
+              },
+            },
+            413,
+          );
+        }
       }
 
       if (!usesWebSearchLoop) {

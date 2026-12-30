@@ -278,21 +278,29 @@ suite("OpenAI Responses Server Web Search Test Suite", () => {
     assert.strictEqual(response.status, 400);
     assert.match(await response.text(), /HTTP 413/);
   });
-  test("preserves 413 guidance for hosted search in JSON and SSE", async () => {
+  test("preserves 413 guidance and runs initial image shrinking for hosted search in JSON and SSE", async () => {
     const data = encode(
-      { width: 800, height: 600, data: Buffer.alloc(800 * 600 * 4, 127) },
-      95,
+      { width: 1664, height: 1109, data: Buffer.alloc(1664 * 1109 * 4, 125) },
+      80,
     ).data;
     const image = {
       type: "input_image",
       image_url: "data:image/jpeg;base64," + data.toString("base64"),
       detail: "auto",
     };
+    const sixImages = Array.from({ length: 6 }, () => image);
     for (const stream of [false, true]) {
       const requests: Parameters<typeof createRoundModel>[1] = [];
       const app = createTestApp({
         requests,
-        rounds: [{ chunks: [], error: new Error("Request Failed: 413") }],
+        rounds: [
+          {
+            chunks: [],
+            error: stream
+              ? ({ status: 413 } as unknown as Error)
+              : new Error("Request Failed: 413"),
+          },
+        ],
         provider: createProvider(async () => []),
       });
       const response = await app.request("/v1/responses", {
@@ -303,7 +311,7 @@ suite("OpenAI Responses Server Web Search Test Suite", () => {
           input: [
             {
               role: "user",
-              content: [image, image, { type: "input_text", text: "Check" }],
+              content: [...sixImages, { type: "input_text", text: "Check" }],
             },
           ],
           tools: [webSearchTool()],
@@ -312,12 +320,17 @@ suite("OpenAI Responses Server Web Search Test Suite", () => {
       });
       const body = await response.text();
       assert.strictEqual(requests.length, 1);
-      assert.strictEqual(
-        requests[0].messages
-          .flatMap((m) => m.content)
-          .filter((p) => p instanceof vscode.LanguageModelDataPart).length,
-        2,
-      );
+      const imageParts = requests[0].messages
+        .flatMap((m) => m.content)
+        .filter(
+          (p): p is vscode.LanguageModelDataPart =>
+            p instanceof vscode.LanguageModelDataPart,
+        );
+      assert.strictEqual(imageParts.length, 6);
+      // Initial over-budget resize must shrink older screenshots and keep the newest intact.
+      assert.ok(imageParts[0].data.byteLength < data.byteLength);
+      assert.strictEqual(imageParts[0].mimeType, "image/jpeg");
+      assert.strictEqual(imageParts[5].data.byteLength, data.byteLength);
       assert.strictEqual(response.status, stream ? 200 : 413);
       const events = stream ? parseSseData(body) : [];
       if (stream) {

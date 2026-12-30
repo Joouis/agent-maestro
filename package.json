@@ -279,7 +279,7 @@
     "@trivago/prettier-plugin-sort-imports": "^6.1.0",
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.20.7",
-    "@types/pngjs": "^6.0.5",
+    "@types/pngjs": "6.0.5",
     "@types/vscode": "^1.140.0",
     "@typescript-eslint/eslint-plugin": "^8.75.0",
     "@typescript-eslint/parser": "^8.75.0",

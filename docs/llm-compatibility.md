@@ -56,7 +56,7 @@ curl --fail-with-body http://127.0.0.1:23333/api/openai/v1/responses \
   -d '{"model":"gpt-5.5","input":"Reply with OK.","max_output_tokens":64}'
 ```
 
-Copilot Responses estimates a 16 MiB image budget and a 20 MiB combined budget including normalized text, tool schemas and projected JPEG expansion. Agent Maestro reduces older PNG and JPEG screenshots first and preserves the newest image. It skips progressive JPEGs, JPEGs requiring EXIF transforms, and interlaced or non-8-bit PNGs. Across both passes it limits decoding to 32 megapixels and 32 MiB of compressed input per request.
+Copilot Responses estimates a 16 MiB image budget and a 20 MiB combined budget including normalized text, tool schemas and projected non-PNG image expansion. Agent Maestro reduces older PNG and JPEG screenshots first and preserves the newest image. It skips progressive JPEGs, multi-frame JPEGs before EOI (trailing bytes after EOI are ignored), images requiring EXIF orientation transforms, images exceeding 16,384 px on a side, and interlaced or non-8-bit PNGs. Across both passes it limits fresh decoding to 32 megapixels and 32 MiB of compressed input per request, and reuses recent thumbnails from a bounded in-memory LRU cache (16 MiB) so long screenshot histories advance across turns without repeatedly decoding the same older images.
 
 If Copilot returns HTTP 413 before producing any output, ordinary Responses requests retry once when older images can be reduced further. Hosted search only gets the initial resizing pass. These estimates cannot guarantee acceptance. If you receive `request_too_large`, compact the conversation or reduce the images and tool output.
 
