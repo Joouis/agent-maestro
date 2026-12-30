@@ -65,6 +65,7 @@ const CompletionUsage = z.object({
 
 // Response error schemas
 const ResponseErrorCode = z.enum([
+  "request_too_large",
   "server_error",
   "rate_limit_exceeded",
   "invalid_prompt",

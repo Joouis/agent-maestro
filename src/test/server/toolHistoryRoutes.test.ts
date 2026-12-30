@@ -3,6 +3,7 @@ import { GoogleGenAI } from "@google/genai";
 import { getRequestListener } from "@hono/node-server";
 import { OpenAPIHono } from "@hono/zod-openapi";
 import * as assert from "assert";
+import { encode } from "jpeg-js";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import OpenAI from "openai";
@@ -22,6 +23,7 @@ import {
   getThinkingRuntime,
 } from "../../server/utils/languageModelThinking";
 import { CLIENT_TOOL_SEARCH_LM_NAME } from "../../server/utils/openaiResponses";
+import { clearImageThumbnailCache } from "../../server/utils/responseImages";
 import { logger } from "../../utils/logger";
 
 suite("Normalized history through official SDKs", () => {
@@ -380,6 +382,147 @@ suite("Normalized history through official SDKs", () => {
     });
 
   for (const stream of [false, true]) {
+    for (const mode of ["send", "first chunk", "after output", "persistent"]) {
+      test(
+        "Responses limits 413 retries, " + mode + " stream=" + stream,
+        async () => {
+          const data = encode(
+            { width: 800, height: 600, data: Buffer.alloc(800 * 600 * 4, 127) },
+            95,
+          ).data;
+          const sizes: number[] = [];
+          const app = responsesApp({
+            ...modelMetadata,
+            sendRequest: async (
+              messages: vscode.LanguageModelChatMessage[],
+            ) => {
+              const part = messages
+                .flatMap((m) => m.content)
+                .find(
+                  (p) => p instanceof vscode.LanguageModelDataPart,
+                ) as vscode.LanguageModelDataPart;
+              sizes.push(part.data.byteLength);
+              const fail = new Error("Request Failed: 413");
+              if (
+                mode === "persistent" ||
+                (mode === "send" && sizes.length === 1)
+              ) {
+                throw fail;
+              }
+              return {
+                stream: (async function* () {
+                  if (sizes.length === 1) {
+                    if (mode === "after output") {
+                      yield new vscode.LanguageModelTextPart("partial");
+                    }
+                    throw fail;
+                  }
+                  yield new vscode.LanguageModelTextPart("done");
+                })(),
+                text: (async function* () {})(),
+              };
+            },
+          } as vscode.LanguageModelChat);
+          const image = {
+            type: "input_image",
+            image_url: "data:image/jpeg;base64," + data.toString("base64"),
+            detail: "auto",
+          };
+          const res = await app.request("/v1/responses", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: modelMetadata.id,
+              input: [{ role: "user", content: [image, image] }],
+              stream,
+            }),
+          });
+          const body = await res.text();
+          assert.strictEqual(sizes.length, mode === "after output" ? 1 : 2);
+          if (sizes.length === 2) {
+            assert.ok(sizes[1] < sizes[0]);
+          }
+          if (mode === "persistent" || mode === "after output") {
+            assert.match(body, /request_too_large/);
+          } else {
+            assert.match(body, /done/);
+            assert.ok(!body.includes("request_too_large"));
+          }
+        },
+      );
+    }
+    test(`Responses reports upstream 413 once (stream=${stream})`, async () => {
+      let attempts = 0;
+      const app = responsesApp({
+        ...modelMetadata,
+        sendRequest: async () => {
+          attempts++;
+          throw new Error(
+            'Request Failed: 413 {"error":{"message":"failed to parse request"}}',
+          );
+        },
+      } as vscode.LanguageModelChat);
+      const res = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: modelMetadata.id,
+          input: "hello",
+          stream,
+        }),
+      });
+      const body = await res.text();
+      assert.strictEqual(attempts, 1);
+      assert.strictEqual(res.status, stream ? 200 : 413);
+      const error = stream
+        ? JSON.parse(
+            body
+              .split("\n")
+              .filter((line) => line.startsWith("data: "))
+              .at(-1)!
+              .slice(6),
+          ).response.error
+        : JSON.parse(body).error;
+      assert.strictEqual(error.code, "request_too_large");
+      assert.match(error.message, /compact/i);
+    });
+    test(`Responses reports status-only and cause-wrapped 413 rejections cleanly (stream=${stream})`, async () => {
+      for (const rejection of [
+        { status: 413 },
+        new Error("Request Failed: request_too_large Payload exceeds limit"),
+        new Error("LanguageModelError: upstream error", {
+          cause: new Error("Request Failed: 413 Payload Too Large"),
+        }),
+      ]) {
+        const app = responsesApp({
+          ...modelMetadata,
+          sendRequest: async () => {
+            throw rejection;
+          },
+        } as vscode.LanguageModelChat);
+        const res = await app.request("/v1/responses", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: modelMetadata.id,
+            input: "hello",
+            stream,
+          }),
+        });
+        const body = await res.text();
+        assert.strictEqual(res.status, stream ? 200 : 413);
+        const error = stream
+          ? JSON.parse(
+              body
+                .split("\n")
+                .filter((line) => line.startsWith("data: "))
+                .at(-1)!
+                .slice(6),
+            ).response.error
+          : JSON.parse(body).error;
+        assert.strictEqual(error.code, "request_too_large");
+      }
+    });
     test(`Responses classifies provider reasoning conflicts correctly (stream=${stream})`, async () => {
       const runtime = getThinkingRuntime()!;
       const model = {
@@ -442,6 +585,207 @@ suite("Normalized history through official SDKs", () => {
       }
     });
   }
+
+  test("Responses proactively shrinks older images on attempt 1 only for Copilot and does not treat pre-dispatch JSON SyntaxError as 413", async () => {
+    clearImageThumbnailCache();
+    const large = encode(
+      { width: 1664, height: 1109, data: Buffer.alloc(1664 * 1109 * 4, 125) },
+      80,
+    ).data;
+    const image = {
+      type: "input_image",
+      image_url: "data:image/jpeg;base64," + large.toString("base64"),
+      detail: "auto",
+    };
+    const sixImages = Array.from({ length: 6 }, () => image);
+
+    for (const vendor of ["copilot", "other"] as const) {
+      let dispatchedParts: vscode.LanguageModelDataPart[] = [];
+      const app = responsesApp({
+        ...modelMetadata,
+        vendor,
+        sendRequest: async (messages: vscode.LanguageModelChatMessage[]) => {
+          dispatchedParts = messages
+            .flatMap((m) => m.content)
+            .filter(
+              (p): p is vscode.LanguageModelDataPart =>
+                p instanceof vscode.LanguageModelDataPart,
+            );
+          return {
+            stream: (async function* () {
+              yield new vscode.LanguageModelTextPart("ok");
+            })(),
+            text: (async function* () {})(),
+          };
+        },
+      } as vscode.LanguageModelChat);
+      const res = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: modelMetadata.id,
+          input: [{ role: "user", content: sixImages }],
+          stream: false,
+        }),
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(dispatchedParts.length, 6);
+      if (vendor === "copilot") {
+        assert.ok(dispatchedParts[0].data.byteLength < large.byteLength);
+        assert.strictEqual(dispatchedParts[0].mimeType, "image/jpeg");
+        assert.strictEqual(
+          dispatchedParts[5].data.byteLength,
+          large.byteLength,
+        );
+      } else {
+        assert.strictEqual(
+          dispatchedParts[0].data.byteLength,
+          large.byteLength,
+        );
+      }
+    }
+
+    // Malformed JSON containing "HTTP 413" must not be misclassified as upstream 413.
+    const syntaxApp = responsesApp({
+      ...modelMetadata,
+      sendRequest: async () => {
+        throw new Error("should not dispatch");
+      },
+    } as vscode.LanguageModelChat);
+    const badJsonRes = await syntaxApp.request("/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: '{"bad": HTTP 413',
+    });
+    assert.notStrictEqual(badJsonRes.status, 413);
+
+    // Client disconnect during initial image shrinking (triggered mid-loop on a
+    // setImmediate yield) returns 499 instead of opening an SSE 200 stream.
+    clearImageThumbnailCache();
+    const distinctLargeImages = [60, 90, 120, 150, 180, 210].map((fill) => ({
+      type: "input_image",
+      image_url:
+        "data:image/jpeg;base64," +
+        encode(
+          {
+            width: 1664,
+            height: 1109,
+            data: Buffer.alloc(1664 * 1109 * 4, fill),
+          },
+          80,
+        ).data.toString("base64"),
+      detail: "auto",
+    }));
+    let sentAfterAbort = false;
+    const abortController = new AbortController();
+    const abortApp = responsesApp({
+      ...modelMetadata,
+      sendRequest: async () => {
+        sentAfterAbort = true;
+        throw new Error("should not dispatch after disconnect");
+      },
+    } as vscode.LanguageModelChat);
+    const abortResPromise = abortApp.request("/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: modelMetadata.id,
+        input: [{ role: "user", content: distinctLargeImages }],
+        stream: true,
+      }),
+      signal: abortController.signal,
+    });
+    // Let JSON parsing and the first image resize start, then abort at the
+    // event-loop yield between images.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    abortController.abort();
+    const abortRes = await abortResPromise;
+    assert.strictEqual(abortRes.status, 499);
+    assert.strictEqual(sentAfterAbort, false);
+
+    // Client disconnect during 413 retry image shrinking takes precedence over the original 413
+    // even when older images are already within retry dimensions (so shrinkHistoryImages returns false).
+    clearImageThumbnailCache();
+    const alreadySmallForRetry = {
+      type: "input_image",
+      image_url:
+        "data:image/jpeg;base64," +
+        encode(
+          {
+            width: 400,
+            height: 300,
+            data: Buffer.alloc(400 * 300 * 4, 100),
+          },
+          80,
+        ).data.toString("base64"),
+      detail: "auto",
+    };
+    const retryAbortController = new AbortController();
+    let retrySendCalls = 0;
+    const retryAbortApp = responsesApp({
+      ...modelMetadata,
+      sendRequest: async () => {
+        retrySendCalls++;
+        setImmediate(() => retryAbortController.abort());
+        throw new Error("Request Failed: 413");
+      },
+    } as vscode.LanguageModelChat);
+    const retryAbortRes = await retryAbortApp.request("/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: modelMetadata.id,
+        input: [
+          {
+            role: "user",
+            content: [
+              alreadySmallForRetry,
+              alreadySmallForRetry,
+              alreadySmallForRetry,
+            ],
+          },
+        ],
+        stream: false,
+      }),
+      signal: retryAbortController.signal,
+    });
+    assert.strictEqual(retrySendCalls, 1);
+    assert.strictEqual(retryAbortRes.status, 499);
+
+    // Non-Error rejection during post-stream countTokens still emits SSE response.failed
+    // with a clean fallback message instead of "[object Object]".
+    const countTokensFailApp = responsesApp({
+      ...modelMetadata,
+      countTokens: () => Promise.reject({ status: 500 }),
+      sendRequest: async () => ({
+        stream: (async function* () {
+          yield new vscode.LanguageModelTextPart("hi");
+        })(),
+        text: (async function* () {})(),
+      }),
+    } as unknown as vscode.LanguageModelChat);
+    const ctRes = await countTokensFailApp.request("/v1/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: modelMetadata.id,
+        input: "hello",
+        stream: true,
+      }),
+    });
+    assert.strictEqual(ctRes.status, 200);
+    const ctBody = await ctRes.text();
+    const ctLast = JSON.parse(
+      ctBody
+        .split("\n")
+        .filter((line) => line.startsWith("data: "))
+        .at(-1)!
+        .slice(6),
+    );
+    assert.strictEqual(ctLast.type, "response.failed");
+    assert.strictEqual(ctLast.response.error.code, "server_error");
+    assert.strictEqual(ctLast.response.error.message, "Internal server error");
+  });
 
   test("Responses still classifies conflicting input reasoning as a client error", async () => {
     let requests = 0;

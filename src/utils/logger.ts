@@ -32,6 +32,11 @@ export class Logger {
     this.outputChannel.error(message, ...args);
   }
 
+  get debugEnabled(): boolean {
+    const level = this.outputChannel.logLevel;
+    return level === vscode.LogLevel.Trace || level === vscode.LogLevel.Debug;
+  }
+
   /**
    * Log a debug message
    */

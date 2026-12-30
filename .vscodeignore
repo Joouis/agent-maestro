@@ -8,6 +8,8 @@
 !CHANGELOG.md
 !LICENSE
 !assets/fonts/OFL.txt
+!assets/licenses/jpeg-js.txt
+!assets/licenses/pngjs.txt
 !assets/licenses/uqr.txt
 
 # Include package.json
