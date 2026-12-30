@@ -2202,40 +2202,63 @@ export class AcpManagedSessionController {
     }
     this.runtimes.delete(runtime.nativeId);
     this.resolvePendingForRuntime(runtime, "expired");
-    const exitDone = this.retainClosingClient(runtime.nativeId, runtime.client);
+    const nativeId = runtime.nativeId;
+    const prevGuard = this.closingRuntimes.get(nativeId);
+    let resolveGuard!: () => void;
+    const guardPromise = new Promise<void>((resolve) => {
+      resolveGuard = resolve;
+    });
+    this.closingRuntimes.set(nativeId, guardPromise);
+    const exitDone = this.retainClosingClient(nativeId, runtime.client);
     // Let `onRuntimeClosed` own the post-close notification (`session_removed`
     // for fileless sessions or `session_upsert` for persisted sessions) so a
     // concurrent `onSessionChanged` never resurrects a removed fileless row.
     const notifyClose = this.opts.onRuntimeClosed
       ? Promise.resolve(
           this.opts.onRuntimeClosed(
-            runtime.nativeId,
+            nativeId,
             runtime.client.pid,
             terminalError,
           ),
         )
-      : this.opts.onSessionChanged(runtime.nativeId);
+      : this.opts.onSessionChanged(nativeId);
     const closeSettled = Promise.all([
+      prevGuard?.catch(() => undefined),
       exitDone.catch(() => undefined),
       notifyClose.catch(() => undefined),
     ]).then(() => undefined);
     // Always expose the unexpected-close settlement promise so a concurrent
-    // `promptPromise.catch` waits for both child exit (`closingClients` cleared)
-    // and `onRuntimeClosed` before delivering `onTurnFinishedCb`.
+    // `promptPromise.catch` waits for child exit (`closingClients` cleared) and
+    // `onRuntimeClosed`, while `closingRuntimes` keeps `sendMessage()` waiting
+    // until cleanup AND `onTurnFinishedCb` have completed in strict turn order.
     if (!runtime.teardownPromise) {
-      runtime.teardownPromise = closeSettled;
+      runtime.teardownPromise = guardPromise;
     }
     void closeSettled.finally(() => {
-      if (this.disposed || !unexpectedEvent) {
-        return;
+      if (this.closingRuntimes.get(nativeId) === guardPromise) {
+        this.closingRuntimes.delete(nativeId);
       }
-      if (turnFinish) {
-        if (turnFinish.notified) {
-          return;
+      if (!this.disposed && unexpectedEvent) {
+        let shouldEmit = true;
+        if (turnFinish) {
+          if (turnFinish.notified) {
+            shouldEmit = false;
+          } else {
+            turnFinish.notified = true;
+          }
         }
-        turnFinish.notified = true;
+        if (shouldEmit) {
+          this.onTurnFinishedCb?.(unexpectedEvent);
+        }
       }
-      this.onTurnFinishedCb?.(unexpectedEvent);
+      resolveGuard();
+      if (
+        !this.disposed &&
+        !this.opts.onRuntimeClosed &&
+        !this.hasClosingRuntime(nativeId)
+      ) {
+        void this.opts.onSessionChanged(nativeId).catch(() => undefined);
+      }
     });
   }
 

@@ -5974,4 +5974,254 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       timeoutDriver.dispose();
     }
   });
+
+  test("unexpected close holds session closing guard until onRuntimeClosed and Turn 1 finish notify complete, and pre-dispatch close restores cold-replayed model/effort/permissionMode", async () => {
+    // 1. Unexpected close during Turn 1 where `client.waitForExit()` resolves
+    //    before a slow `onRuntimeClosed`: a concurrent replacement `sendMessage`
+    //    must wait until `onRuntimeClosed` AND Turn 1's `onTurnFinished("failed")`
+    //    have run so Turn 2 never finishes ahead of Turn 1's failure notification.
+    const orderId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f103";
+    await seedCopilotSession(tmpDir, orderId, workspaceDir);
+    const orderTransports: ScriptedAcpTransport[] = [];
+    const orderDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 9250 + orderTransports.length,
+        });
+        orderTransports.push(t);
+        return t;
+      },
+    });
+    try {
+      const outcomes: string[] = [];
+      orderDriver.setOnTurnFinished((event) => {
+        if (event.nativeId === orderId) {
+          outcomes.push(event.outcome);
+        }
+      });
+
+      let closeEnteredResolve!: () => void;
+      const closeEntered = new Promise<void>((resolve) => {
+        closeEnteredResolve = resolve;
+      });
+      let releaseClose!: () => void;
+      const closeGate = new Promise<void>((resolve) => {
+        releaseClose = resolve;
+      });
+      const origHandlePostClose = (
+        orderDriver as unknown as {
+          handlePostRuntimeClose: (
+            id: string,
+            terminalError: string | undefined,
+            silent: boolean,
+          ) => Promise<void>;
+        }
+      ).handlePostRuntimeClose.bind(orderDriver);
+      let holdFirstClose = true;
+      (
+        orderDriver as unknown as {
+          handlePostRuntimeClose: (
+            id: string,
+            terminalError: string | undefined,
+            silent: boolean,
+          ) => Promise<void>;
+        }
+      ).handlePostRuntimeClose = async (id, terminalError, silent) => {
+        if (id === orderId && holdFirstClose) {
+          holdFirstClose = false;
+          closeEnteredResolve();
+          await closeGate;
+        }
+        return origHandlePostClose(id, terminalError, silent);
+      };
+
+      await orderDriver.sendMessage(orderId, { text: "Turn 1 crashes" });
+      // Crash child: `waitForExit` resolves immediately while `onRuntimeClosed`
+      // is still paused on `closeGate`.
+      orderTransports[0].finishClose("child exited with code 1");
+      await closeEntered;
+      await new Promise((r) => setTimeout(r, 20));
+
+      let turn2Started = false;
+      const turn2Promise = orderDriver
+        .sendMessage(orderId, { text: "Turn 2 replacement" })
+        .then((res) => {
+          turn2Started = true;
+          return res;
+        });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.strictEqual(
+        turn2Started,
+        false,
+        "Turn 2 sendMessage must stay blocked on session closing guard while onRuntimeClosed is pending",
+      );
+      assert.deepStrictEqual(
+        outcomes,
+        [],
+        "Turn 1 failure notification must wait for onRuntimeClosed to finish",
+      );
+
+      releaseClose();
+      await turn2Promise;
+      assert.deepStrictEqual(
+        outcomes,
+        ["failed"],
+        "Turn 1 failure notification must fire BEFORE Turn 2 sendMessage resolves",
+      );
+
+      orderTransports[1].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepStrictEqual(
+        outcomes,
+        ["failed", "completed"],
+        "Turn 1 failure and Turn 2 completion must arrive strictly in turn order",
+      );
+    } finally {
+      orderDriver.dispose();
+    }
+
+    // 2. Cold replay of `{ model, effort, permissionMode }` where the child
+    //    closes during `onPollDisk` (after `afterLoad` consumed the overrides
+    //    but before `onPromptDispatched`): the replacement child on retry must
+    //    re-apply `model`, `effort`, and `permissionMode`, while a healthy send
+    //    does NOT repeat acknowledged RPCs on the same child.
+    const replayId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f104";
+    await seedCopilotSession(tmpDir, replayId, workspaceDir);
+    const replayTransports: ScriptedAcpTransport[] = [];
+    const replayDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 9260 + replayTransports.length,
+          onSend: (msg, tr) => {
+            if (msg.method === "session/load" && typeof msg.id === "number") {
+              queueMicrotask(() => {
+                // Stateless/partial-echo server: only `allow_all` is echoed
+                // (`model`/`reasoning_effort` are acknowledged without echo,
+                // so `afterLoad` consumption is required to avoid repeating
+                // them in `beforePrompt` on the same child).
+                tr.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    configOptions: [
+                      {
+                        id: "allow_all",
+                        category: "mode",
+                        currentValue: "off",
+                        options: [
+                          { value: "off", name: "Manual" },
+                          { value: "on", name: "Allow All" },
+                        ],
+                      },
+                    ],
+                  },
+                });
+              });
+              return true;
+            }
+            if (
+              msg.method === "session/set_config_option" &&
+              typeof msg.id === "number"
+            ) {
+              const p = msg.params as { configId?: string; value?: string };
+              queueMicrotask(() => {
+                // Partial echo (only `allow_all` echoed; `model`/`effort`
+                // rely on `afterLoad` consumption not to be re-sent on the same
+                // child in `beforePrompt`).
+                tr.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    configOptions:
+                      p.configId === "allow_all"
+                        ? [
+                            {
+                              id: "allow_all",
+                              category: "mode",
+                              currentValue: p.value ?? "off",
+                              options: [
+                                { value: "off", name: "Manual" },
+                                { value: "on", name: "Allow All" },
+                              ],
+                            },
+                          ]
+                        : [],
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        replayTransports.push(t);
+        return t;
+      },
+    });
+    try {
+      await replayDriver.updateSessionConfig(replayId, {
+        model: "gpt-5.4",
+        effort: "high",
+        permissionMode: "on",
+      });
+
+      const origPoll = (
+        replayDriver as unknown as {
+          pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
+        }
+      ).pollSessionTail.bind(replayDriver);
+      let crashOnFirstPostLoadPoll = true;
+      (
+        replayDriver as unknown as {
+          pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
+        }
+      ).pollSessionTail = async (id, emit) => {
+        if (
+          id === replayId &&
+          crashOnFirstPostLoadPoll &&
+          replayTransports.length === 1
+        ) {
+          crashOnFirstPostLoadPoll = false;
+          replayTransports[0].finishClose("child exited with code 1");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return origPoll(id, emit);
+      };
+
+      await assert.rejects(
+        replayDriver.sendMessage(replayId, {
+          text: "First attempt crashes during onPollDisk",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+
+      // Retry spawns a fresh child and must replay all three fields without
+      // duplicating acknowledged RPCs on that child.
+      await replayDriver.sendMessage(replayId, {
+        text: "Retry after pre-dispatch close",
+      });
+      assert.strictEqual(replayTransports.length, 2);
+      const retrySetCalls = replayTransports[1].sent
+        .filter((m) => m.method === "session/set_config_option")
+        .map((m) => m.params as { configId: string; value: string })
+        .map((c) => `${c.configId}=${c.value}`);
+      assert.deepStrictEqual(
+        retrySetCalls,
+        ["model=gpt-5.4", "reasoning_effort=high", "allow_all=on"],
+        "retry after pre-dispatch close must replay model, effort, and permissionMode exactly once",
+      );
+    } finally {
+      replayDriver.dispose();
+    }
+  });
 });

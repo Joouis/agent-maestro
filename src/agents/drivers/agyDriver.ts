@@ -1133,6 +1133,8 @@ export class AgyDriver implements AgentDriver {
   >();
   /** Permission mode already confirmed on the live runtime (via `afterLoad` or idle PATCH) that must fail closed if a trailing `session/update` reverts it before `startPrompt`. */
   private readonly confirmedLivePermission = new Map<string, string>();
+  /** Config fields replayed during `afterLoad` and consumed from `pendingConfigOverrides` so `beforePrompt` does not repeat RPCs, retained until `onPromptDispatched` so a pre-dispatch close restores them for retry. */
+  private readonly unconfirmedReplayConfig = new Map<string, SessionConfig>();
   private readonly idleConfigs = new IdleSessionConfigs();
   private readonly configChains = new Map<string, Promise<unknown>>();
   private readonly activeConfigUpdates = new Map<
@@ -1525,16 +1527,17 @@ export class AgyDriver implements AgentDriver {
           }
           this.confirmedLivePermission.set(nativeId, requiredPermissionMode);
         }
-        // Consume fields already applied during `afterLoad` (while
-        // `confirmedLivePermission` keeps guarding `permissionMode` across
-        // `onPollDisk` until `onPromptDispatched`) so `beforePrompt` does not
-        // redundantly re-send `model`/`effort` on stateless/partial-echo servers.
+        // Consume fields already applied during `afterLoad` so `beforePrompt`
+        // does not repeat acknowledged RPCs on the same child, while retaining
+        // them in `unconfirmedReplayConfig` (and `confirmedLivePermission`)
+        // until `onPromptDispatched` so a pre-dispatch close restores them.
         if (queued && this.pendingConfigOverrides.get(nativeId) === queued) {
           const toConsume: SessionConfig = { ...applied };
           if (requiredPermissionMode === AGY_BYPASS_PERMISSION_MODE) {
             toConsume.permissionMode = AGY_BYPASS_PERMISSION_MODE;
           }
           if (Object.keys(toConsume).length > 0) {
+            this.unconfirmedReplayConfig.set(nativeId, { ...toConsume });
             this.consumePendingOverrides(nativeId, toConsume, {
               clearStaleEffort:
                 applied.model !== undefined && queued.effort === undefined,
@@ -1931,6 +1934,7 @@ export class AgyDriver implements AgentDriver {
         const toConsume = this.pendingDispatchConsume.get(nativeId);
         this.pendingDispatchConsume.delete(nativeId);
         this.confirmedLivePermission.delete(nativeId);
+        this.unconfirmedReplayConfig.delete(nativeId);
         if (toConsume) {
           this.consumePendingOverrides(nativeId, toConsume.applied, {
             clearStaleEffort: toConsume.clearStaleEffort,
@@ -1973,30 +1977,48 @@ export class AgyDriver implements AgentDriver {
       onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
         const confirmedPerm = this.confirmedLivePermission.get(nativeId);
         this.confirmedLivePermission.delete(nativeId);
+        const replayed = this.unconfirmedReplayConfig.get(nativeId);
+        this.unconfirmedReplayConfig.delete(nativeId);
         this.acpConfigBySession.delete(nativeId);
         this.runtimeBypassFlag.delete(nativeId);
         this.pendingDispatchConsume.delete(nativeId);
         if (closeOpts?.externalLock) {
-          this.clearElevatedPendingOnExternalLock(nativeId);
-        } else if (
-          !closeOpts?.idleRelease &&
-          confirmedPerm !== undefined &&
-          this.pendingConfigOverrides.get(nativeId)?.permissionMode ===
-            undefined
-        ) {
-          // Unexpected close between an idle PATCH and the next `startPrompt`
-          // must re-queue the confirmed permissionMode for the replacement child.
-          const restored = applySessionSelection(
-            this.pendingConfigOverrides.get(nativeId),
-            { permissionMode: confirmedPerm },
-          );
-          if (restored) {
-            this.pendingConfigOverrides.set(nativeId, restored);
+          if (replayed) {
+            const restored = applySessionSelection(
+              replayed,
+              this.pendingConfigOverrides.get(nativeId),
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
           }
-          if (confirmedPerm === AGY_BYPASS_PERMISSION_MODE) {
-            this.sessionBypassEnabled.add(nativeId);
-          } else {
-            this.sessionBypassEnabled.delete(nativeId);
+          this.clearElevatedPendingOnExternalLock(nativeId);
+        } else if (!closeOpts?.idleRelease) {
+          // Unexpected close before `onPromptDispatched` must re-queue both
+          // cold-replayed config (`model`/`effort`/`permissionMode`) and any
+          // confirmed idle-PATCH `permissionMode` for the replacement child,
+          // with any newer `pendingConfigOverrides` winning over older replay.
+          const restoreBase = applySessionSelection(
+            replayed,
+            confirmedPerm !== undefined
+              ? { permissionMode: confirmedPerm }
+              : undefined,
+          );
+          if (restoreBase) {
+            const restored = applySessionSelection(
+              restoreBase,
+              this.pendingConfigOverrides.get(nativeId),
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+            if (restored?.permissionMode !== undefined) {
+              if (restored.permissionMode === AGY_BYPASS_PERMISSION_MODE) {
+                this.sessionBypassEnabled.add(nativeId);
+              } else {
+                this.sessionBypassEnabled.delete(nativeId);
+              }
+            }
           }
         }
         await this.handlePostRuntimeClose(
@@ -3308,6 +3330,7 @@ export class AgyDriver implements AgentDriver {
     this.pendingConfigOverrides.delete(nativeId);
     this.pendingDispatchConsume.delete(nativeId);
     this.confirmedLivePermission.delete(nativeId);
+    this.unconfirmedReplayConfig.delete(nativeId);
     this.acpConfigBySession.delete(nativeId);
     this.lastErrorBySession.delete(nativeId);
     this.idleConfigs.forget(nativeId);
@@ -3705,6 +3728,7 @@ export class AgyDriver implements AgentDriver {
     this.pendingConfigOverrides.clear();
     this.pendingDispatchConsume.clear();
     this.confirmedLivePermission.clear();
+    this.unconfirmedReplayConfig.clear();
     this.idleConfigs.clear();
     this.acpConfigBySession.clear();
     this.sessionBypassEnabled.clear();

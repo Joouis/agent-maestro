@@ -4301,4 +4301,152 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       timeoutDriver.dispose();
     }
   });
+
+  test("cold replay restores model, effort, and permissionMode when child closes before prompt dispatch without duplicating RPCs on retry", async () => {
+    const replayId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f203";
+    await seedAgyManagedSession(tmpDir, replayId);
+    class PartialEchoAgyTransport extends ScriptedAgyTransport {
+      constructor(pid: number) {
+        super(pid);
+      }
+      override send(line: string): void {
+        const msg = JSON.parse(line) as {
+          id?: number;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
+        if (msg.method === "session/load" && typeof msg.id === "number") {
+          this.sent.push(msg);
+          queueMicrotask(() => {
+            // Stateless/partial-echo server: only `mode` is echoed
+            // (`model`/`thought_level` are acknowledged without echo, so
+            // `afterLoad` consumption is required to avoid repeating them in
+            // `beforePrompt` on the same child).
+            this.emit({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                configOptions: [
+                  {
+                    id: "mode",
+                    category: "mode",
+                    currentValue: "default",
+                    options: [
+                      { value: "default", name: "Default" },
+                      { value: "plan", name: "Plan" },
+                      { value: "accept-edits", name: "Accept Edits" },
+                    ],
+                  },
+                ],
+              },
+            });
+          });
+          return;
+        }
+        if (
+          msg.method === "session/set_config_option" &&
+          typeof msg.id === "number"
+        ) {
+          this.sent.push(msg);
+          const p = msg.params as { configId?: string; value?: string };
+          queueMicrotask(() => {
+            this.emit({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                configOptions:
+                  p.configId === "mode"
+                    ? [
+                        {
+                          id: "mode",
+                          category: "mode",
+                          currentValue: p.value ?? "default",
+                          options: [
+                            { value: "default", name: "Default" },
+                            { value: "plan", name: "Plan" },
+                            { value: "accept-edits", name: "Accept Edits" },
+                          ],
+                        },
+                      ]
+                    : [],
+              },
+            });
+          });
+          return;
+        }
+        super.send(line);
+      }
+    }
+    const replayTransports: PartialEchoAgyTransport[] = [];
+    const replayDriver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      getHomeDir: () => os.tmpdir(),
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [
+        { sessionId: replayId, cwd: workspaceDir, title: "Replay Restore" },
+      ],
+      createTransport: () => {
+        const t = new PartialEchoAgyTransport(9450 + replayTransports.length);
+        replayTransports.push(t);
+        return t;
+      },
+    });
+    try {
+      await replayDriver.updateSessionConfig(replayId, {
+        model: "gemini-3-flash",
+        effort: "high",
+        permissionMode: "plan",
+      });
+
+      const origPoll = (
+        replayDriver as unknown as {
+          pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
+        }
+      ).pollSessionTail.bind(replayDriver);
+      let crashOnFirstPostLoadPoll = true;
+      (
+        replayDriver as unknown as {
+          pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
+        }
+      ).pollSessionTail = async (id, emit) => {
+        if (
+          id === replayId &&
+          crashOnFirstPostLoadPoll &&
+          replayTransports.length === 1
+        ) {
+          crashOnFirstPostLoadPoll = false;
+          replayTransports[0].simulateCrash("child exited with code 1");
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return origPoll(id, emit);
+      };
+
+      await assert.rejects(
+        replayDriver.sendMessage(replayId, {
+          text: "First attempt crashes during onPollDisk",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+
+      await replayDriver.sendMessage(replayId, {
+        text: "Retry after pre-dispatch close",
+      });
+      assert.strictEqual(replayTransports.length, 2);
+      const retrySetCalls = replayTransports[1].sent
+        .filter((m) => m.method === "session/set_config_option")
+        .map((m) => m.params as { configId: string; value: string })
+        .map((c) => `${c.configId}=${c.value}`);
+      assert.deepStrictEqual(
+        retrySetCalls,
+        ["model=gemini-3-flash", "thought_level=high", "mode=plan"],
+        "retry after pre-dispatch close must replay model, effort, and permissionMode exactly once",
+      );
+    } finally {
+      replayDriver.dispose();
+    }
+  });
 });

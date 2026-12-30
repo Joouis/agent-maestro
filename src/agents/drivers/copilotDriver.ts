@@ -1289,6 +1289,8 @@ export class CopilotDriver implements AgentDriver {
   >();
   /** Permission mode already confirmed on the live runtime (via `afterLoad` or idle PATCH) that must fail closed if a trailing `session/update` reverts it before `startPrompt`. */
   private readonly confirmedLivePermission = new Map<string, string>();
+  /** Config fields replayed during `afterLoad` and consumed from `pendingConfigOverrides` so `beforePrompt` does not repeat RPCs, retained until `onPromptDispatched` so a pre-dispatch close restores them for retry. */
+  private readonly unconfirmedReplayConfig = new Map<string, SessionConfig>();
   /** Turn-count-gated restrictive idle permissionMode (`"off"`) preserved across ordinary idle release when no external turn ran. */
   private readonly idleConfigs = new IdleSessionConfigs();
   /** Latest ACP configOptions state observed per live session. */
@@ -1627,13 +1629,13 @@ export class CopilotDriver implements AgentDriver {
             requiredForkPermissionMode,
           );
         }
-        // Consume fields already applied during `afterLoad` (while
-        // `confirmedLivePermission` keeps guarding `permissionMode` across
-        // `onPollDisk` until `onPromptDispatched`), EXCEPT keep
-        // `pendingConfigOverrides` untouched if any external/unexpected close
-        // is still possible via `onRuntimeClosed` restoring `confirmedLivePermission`.
+        // Consume fields already applied during `afterLoad` so `beforePrompt`
+        // does not repeat acknowledged RPCs on the same child, while retaining
+        // them in `unconfirmedReplayConfig` (and `confirmedLivePermission`)
+        // until `onPromptDispatched` so a pre-dispatch close restores them.
         if (queued && this.pendingConfigOverrides.get(nativeId) === queued) {
           if (Object.keys(replayApplied).length > 0) {
+            this.unconfirmedReplayConfig.set(nativeId, { ...replayApplied });
             this.consumePendingOverrides(nativeId, replayApplied, {
               clearStaleEffort:
                 replayApplied.model !== undefined &&
@@ -2009,6 +2011,7 @@ export class CopilotDriver implements AgentDriver {
         const toConsume = this.pendingDispatchConsume.get(nativeId);
         this.pendingDispatchConsume.delete(nativeId);
         this.confirmedLivePermission.delete(nativeId);
+        this.unconfirmedReplayConfig.delete(nativeId);
         if (toConsume) {
           this.consumePendingOverrides(nativeId, toConsume.applied, {
             clearStaleEffort: toConsume.clearStaleEffort,
@@ -2049,25 +2052,41 @@ export class CopilotDriver implements AgentDriver {
       onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
         const confirmedPerm = this.confirmedLivePermission.get(nativeId);
         this.confirmedLivePermission.delete(nativeId);
+        const replayed = this.unconfirmedReplayConfig.get(nativeId);
+        this.unconfirmedReplayConfig.delete(nativeId);
         this.extraOwnedPidsBySession.delete(nativeId);
         this.acpConfigBySession.delete(nativeId);
         this.pendingDispatchConsume.delete(nativeId);
         if (closeOpts?.externalLock) {
+          if (replayed) {
+            const restored = applySessionSelection(
+              replayed,
+              this.pendingConfigOverrides.get(nativeId),
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+          }
           this.clearElevatedPendingOnExternalLock(nativeId);
-        } else if (
-          !closeOpts?.idleRelease &&
-          confirmedPerm !== undefined &&
-          this.pendingConfigOverrides.get(nativeId)?.permissionMode ===
-            undefined
-        ) {
-          // Unexpected close between an idle PATCH and the next `startPrompt`
-          // must re-queue the confirmed permissionMode for the replacement child.
-          const restored = applySessionSelection(
-            this.pendingConfigOverrides.get(nativeId),
-            { permissionMode: confirmedPerm },
+        } else if (!closeOpts?.idleRelease) {
+          // Unexpected close before `onPromptDispatched` must re-queue both
+          // cold-replayed config (`model`/`effort`/`permissionMode`) and any
+          // confirmed idle-PATCH `permissionMode` for the replacement child,
+          // with any newer `pendingConfigOverrides` winning over older replay.
+          const restoreBase = applySessionSelection(
+            replayed,
+            confirmedPerm !== undefined
+              ? { permissionMode: confirmedPerm }
+              : undefined,
           );
-          if (restored) {
-            this.pendingConfigOverrides.set(nativeId, restored);
+          if (restoreBase) {
+            const restored = applySessionSelection(
+              restoreBase,
+              this.pendingConfigOverrides.get(nativeId),
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
           }
         }
         await this.handlePostRuntimeClose(
@@ -4297,6 +4316,7 @@ export class CopilotDriver implements AgentDriver {
     this.pendingConfigOverrides.delete(nativeId);
     this.pendingDispatchConsume.delete(nativeId);
     this.confirmedLivePermission.delete(nativeId);
+    this.unconfirmedReplayConfig.delete(nativeId);
     this.idleConfigs.forget(nativeId);
     this.acpConfigBySession.delete(nativeId);
   }
@@ -4705,6 +4725,7 @@ export class CopilotDriver implements AgentDriver {
     this.pendingConfigOverrides.clear();
     this.pendingDispatchConsume.clear();
     this.confirmedLivePermission.clear();
+    this.unconfirmedReplayConfig.clear();
     this.idleConfigs.clear();
     this.acpConfigBySession.clear();
     this.latestAcpCatalog = undefined;
