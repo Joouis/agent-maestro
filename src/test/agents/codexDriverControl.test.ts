@@ -18,6 +18,8 @@ import {
   normalizeCodexPermissionMode,
   parseCodexSessionIndex,
 } from "../../agents/drivers/codexDriver";
+import { captureDirectoryIdentity } from "../../agents/drivers/cwdValidation";
+import { serializeCwdIdentity } from "../../agents/drivers/pathSafety";
 import {
   AgentControlError,
   type SessionDelta,
@@ -2128,14 +2130,21 @@ suite("CodexDriver Interactive Control Test Suite", () => {
         sandboxPolicy: { type: "dangerFullAccess" },
       });
 
-      // Mid-turn updateSessionConfig rejects with 409 turn_in_progress and configureSession is false.
+      // Mid-turn updateSessionConfig on an open managed runtime is allowed and
+      // applies via `thread/settings/update` for subsequent/queued turns.
       const runningSnap = await driver.getSession(threadId);
-      assert.strictEqual(runningSnap?.capabilities.configureSession, false);
-      await assert.rejects(
-        driver.updateSessionConfig(threadId, { effort: "low" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+      assert.strictEqual(runningSnap?.capabilities.configureSession, true);
+      const midTurnUpdated = await driver.updateSessionConfig(threadId, {
+        effort: "low",
+      });
+      assert.strictEqual(midTurnUpdated.config?.effort, "low");
+      const settingsCall = activeTransport.calls.find(
+        (c) => c.method === "thread/settings/update",
       );
+      assert.deepStrictEqual(settingsCall?.params, {
+        threadId,
+        effort: "low",
+      });
     } finally {
       driver.dispose();
     }
@@ -4598,6 +4607,2055 @@ suite("CodexDriver Interactive Control Test Suite", () => {
       }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("CodexDriver mid-turn updateSessionConfig pushes thread/settings/update strictly, protects running runtime on error, resists Turn 1 turn_context clobber, and rejects pending interactions", async () => {
+    const threadId = "00000000-0000-4000-8000-0000000009a1";
+    const rolloutPath = await writeRollout(
+      tmpDir,
+      threadId,
+      "Mid-turn config thread",
+    );
+
+    let settingsBehavior: "ok" | "unsupported" | "timeout" = "ok";
+    const settingsCalls: Array<Record<string, unknown>> = [];
+    const transports: ScriptedTransport[] = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          if (method === "thread/resume") {
+            return {
+              result: {
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "on-request",
+                sandbox: { type: "workspaceWrite" },
+                thread: { status: { type: "idle" } },
+              },
+            };
+          }
+          if (method === "turn/start") {
+            return { result: { turn: { id: "turn_mt_1" } } };
+          }
+          if (method === "thread/settings/update") {
+            settingsCalls.push((params as Record<string, unknown>) ?? {});
+            if (settingsBehavior === "unsupported") {
+              return { error: { code: -32601, message: "Method not found" } };
+            }
+            if (settingsBehavior === "timeout") {
+              return {
+                error: { code: -32000, message: "Timed out waiting for reply" },
+              };
+            }
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        transports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      await driver.getEvents(threadId, 0);
+      await driver.sendMessage(threadId, { text: "Turn 1 active" });
+      const activeTransport = transports[0];
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.capabilities.configureSession,
+        true,
+      );
+
+      // 1. Mid-turn config update calls `thread/settings/update` and updates snapshot.
+      const updated = await driver.updateSessionConfig(threadId, {
+        model: "gpt-6-mini",
+        effort: "low",
+        permissionMode: "read-only",
+      });
+      assert.deepStrictEqual(updated.config, {
+        model: "gpt-6-mini",
+        effort: "low",
+        permissionMode: "read-only",
+      });
+      assert.strictEqual(settingsCalls.length, 1);
+      assert.deepStrictEqual(settingsCalls[0], {
+        threadId,
+        model: "gpt-6-mini",
+        effort: "low",
+        approvalPolicy: "on-request",
+        sandboxPolicy: { type: "readOnly" },
+      });
+
+      // 2. Active turn's older `turn_context` written to rollout must NOT revert the mid-turn update.
+      await fs.appendFile(
+        rolloutPath,
+        `${JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: "turn_context",
+          payload: {
+            model: "gpt-6.2-astra",
+            effort: "high",
+            approval_policy: "on-request",
+            sandbox_policy: { type: "workspaceWrite" },
+          },
+        })}\n`,
+        "utf8",
+      );
+      await driver.getEvents(threadId, 0);
+      assert.deepStrictEqual((await driver.getSession(threadId))?.config, {
+        model: "gpt-6-mini",
+        effort: "low",
+        permissionMode: "read-only",
+      });
+
+      // 3. `thread/settings/updated` notification updates runtime snapshot cleanly.
+      activeTransport.emitNotification("thread/settings/updated", {
+        threadId,
+        threadSettings: {
+          model: "gpt-6.2-astra",
+          effort: "medium",
+          approvalPolicy: "never",
+          sandboxPolicy: { type: "dangerFullAccess" },
+        },
+      });
+      assert.deepStrictEqual((await driver.getSession(threadId))?.config, {
+        model: "gpt-6.2-astra",
+        effort: "medium",
+        permissionMode: "full-access",
+      });
+
+      // 4. Unsupported CLI (`-32601`) fails closed mid-turn instead of silently accepting.
+      settingsBehavior = "unsupported";
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { effort: "xhigh" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.config?.effort,
+        "medium",
+      );
+
+      // 5. Ambiguous RPC error mid-turn MUST NOT close/evict the running runtime,
+      //    and must mark settingsUncertain so re-requesting the previous restrictive
+      //    mode forces an explicit thread/settings/update instead of skipping as a no-op.
+      settingsBehavior = "timeout";
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { effort: "low" }),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+      assert.strictEqual(activeTransport.closed, false);
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.status,
+        "running",
+      );
+      settingsBehavior = "ok";
+      const callsBeforeUncertainResync = settingsCalls.length;
+      await driver.updateSessionConfig(threadId, {
+        permissionMode: "full-access",
+      });
+      assert.strictEqual(
+        settingsCalls.length,
+        callsBeforeUncertainResync + 1,
+        "uncertain mid-turn settings must bypass cached-equality skip and send thread/settings/update",
+      );
+
+      // 6. Native Turn 2 auto-drain (`turn/started` before Turn 1's rollout `turn_context`
+      //    arrives) must NOT let Turn 1's older `turn_context` clobber confirmed mid-turn settings.
+      await driver.updateSessionConfig(threadId, {
+        model: "gpt-6-mini",
+        effort: "low",
+        permissionMode: "read-only",
+      });
+      activeTransport.emitNotification("turn/started", {
+        threadId,
+        turn: { id: "turn_mt_2" },
+      });
+      await fs.appendFile(
+        rolloutPath,
+        `${JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: "turn_context",
+          payload: {
+            model: "gpt-6.2-astra",
+            effort: "medium",
+            approval_policy: "never",
+            sandbox_policy: { type: "dangerFullAccess" },
+          },
+        })}\n`,
+        "utf8",
+      );
+      await driver.getEvents(threadId, 0);
+      assert.deepStrictEqual((await driver.getSession(threadId))?.config, {
+        model: "gpt-6-mini",
+        effort: "low",
+        permissionMode: "read-only",
+      });
+
+      // 7. Pending approval interaction disables configureSession and rejects with 409 turn_in_progress.
+      settingsBehavior = "ok";
+      activeTransport.emitServerRequest(
+        77,
+        "item/commandExecution/requestApproval",
+        {
+          threadId,
+          turnId: "turn_mt_2",
+          command: "rm -rf /tmp/demo",
+        },
+      );
+      const waitingSnap = await driver.getSession(threadId);
+      assert.strictEqual(waitingSnap?.status, "waiting_approval");
+      assert.strictEqual(waitingSnap?.capabilities.configureSession, false);
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { effort: "high" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+      await driver.respondInteraction(
+        threadId,
+        waitingSnap!.pendingInteractions![0].requestId,
+        { kind: "approval", decision: "accept" },
+      );
+
+      // 8. Fileless newly created session supports mid-turn updateSessionConfig during Turn 1.
+      const createdId = "00000000-0000-4000-8000-0000000009a2";
+      const filelessDriver = new CodexDriver({
+        getCodexHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        checkDaemonSocket: async () => false,
+        managedIdleTimeoutMs: 60_000,
+        createAppServerClient: (opts) => {
+          const transport = new ScriptedTransport((method, params) => {
+            if (method === "thread/start") {
+              return {
+                result: {
+                  thread: { id: createdId },
+                  model: "gpt-6.2-astra",
+                  reasoningEffort: "high",
+                  approvalPolicy: "on-request",
+                  sandbox: { type: "workspaceWrite" },
+                },
+              };
+            }
+            if (method === "turn/start") {
+              return { result: { turn: { id: "turn_new_1" } } };
+            }
+            if (method === "thread/settings/update") {
+              settingsCalls.push((params as Record<string, unknown>) ?? {});
+              return { result: {} };
+            }
+            return { result: {} };
+          });
+          return new CodexAppServerClient({ ...opts, transport });
+        },
+      });
+      try {
+        const created = await filelessDriver.createSession({
+          cwd: tmpDir,
+          text: "First fileless turn",
+        });
+        assert.strictEqual(created.session.capabilities.configureSession, true);
+        const updatedNew = await filelessDriver.updateSessionConfig(createdId, {
+          effort: "xhigh",
+        });
+        assert.strictEqual(updatedNew.config?.effort, "xhigh");
+      } finally {
+        filelessDriver.dispose();
+      }
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver preserves unpersisted mid-turn settings across idle release and blocks running attached daemon threads", async () => {
+    const threadId = "00000000-0000-4000-8000-0000000009a3";
+    const rolloutPath = await writeRollout(
+      tmpDir,
+      threadId,
+      "Idle release carry thread",
+    );
+    await fs.appendFile(
+      rolloutPath,
+      `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "turn_context",
+        payload: {
+          model: "gpt-6.2-astra",
+          effort: "high",
+          approval_policy: "never",
+          sandbox_policy: { type: "dangerFullAccess" },
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const resumeCalls: Array<Record<string, unknown>> = [];
+    const turnStartCalls: Array<Record<string, unknown>> = [];
+    const transports: ScriptedTransport[] = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 25,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            resumeCalls.push(p);
+            return {
+              result: {
+                thread: { id: threadId },
+                model: (p.model as string) ?? "gpt-6.2-astra",
+                reasoningEffort: (p.effort as string) ?? "high",
+                approvalPolicy: (p.approvalPolicy as string) ?? "never",
+                sandbox:
+                  p.sandbox === "read-only"
+                    ? { type: "readOnly" }
+                    : { type: "dangerFullAccess" },
+              },
+            };
+          }
+          if (method === "thread/queue/list") {
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "turn/start") {
+            turnStartCalls.push(p);
+            return {
+              result: { turn: { id: `turn_carry_${turnStartCalls.length}` } },
+            };
+          }
+          if (method === "thread/settings/update") {
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        transports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      await driver.getEvents(threadId, 0);
+      await driver.sendMessage(threadId, { text: "Turn 1" });
+      await driver.updateSessionConfig(threadId, {
+        model: "gpt-6-mini",
+        effort: "low",
+        permissionMode: "read-only",
+      });
+      transports[0].emitNotification("turn/completed", {
+        threadId,
+        turn: { id: "turn_carry_1", status: "completed" },
+      });
+      for (let i = 0; i < 60 && !transports[0].closed; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.strictEqual(transports[0].closed, true);
+
+      // Even after managed idle release (before any Turn 2 wrote a rollout turn_context),
+      // the confirmed mid-turn downgrade remains reflected and is sent on cold Turn 2.
+      assert.deepStrictEqual((await driver.getSession(threadId))?.config, {
+        model: "gpt-6-mini",
+        effort: "low",
+        permissionMode: "read-only",
+      });
+      await driver.sendMessage(threadId, { text: "Cold Turn 2" });
+      assert.strictEqual(transports.length, 2);
+      assert.strictEqual(resumeCalls[1]?.sandbox, "read-only");
+      assert.deepStrictEqual(turnStartCalls[1]?.sandboxPolicy, {
+        type: "readOnly",
+      });
+      assert.strictEqual(turnStartCalls[1]?.model, "gpt-6-mini");
+      assert.strictEqual(turnStartCalls[1]?.effort, "low");
+    } finally {
+      driver.dispose();
+    }
+
+    // Running daemon-attached thread must NOT allow mid-turn config mutation.
+    const attachedId = "00000000-0000-4000-8000-0000000009a4";
+    await writeRollout(tmpDir, attachedId, "Attached daemon thread");
+    const attachedDriver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => true,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method) => {
+          if (method === "thread/loaded/list") {
+            return { result: { data: [attachedId] } };
+          }
+          if (method === "thread/resume") {
+            return {
+              result: {
+                thread: {
+                  id: attachedId,
+                  status: { type: "active" },
+                  turns: [{ id: "turn_ext_1", status: "inProgress" }],
+                },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "on-request",
+                sandbox: { type: "workspaceWrite" },
+              },
+            };
+          }
+          if (method === "turn/steer") {
+            return { result: { turnId: "turn_ext_1" } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    try {
+      await attachedDriver.sendMessage(attachedId, { text: "Steer external" });
+      const snap = await attachedDriver.getSession(attachedId);
+      assert.strictEqual(snap?.controlMode, "attached");
+      assert.strictEqual(snap?.status, "running");
+      assert.strictEqual(snap?.capabilities.configureSession, false);
+      await assert.rejects(
+        attachedDriver.updateSessionConfig(attachedId, { effort: "low" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+    } finally {
+      attachedDriver.dispose();
+    }
+  });
+
+  test("CodexDriver re-emits configureSession=true after sendMessage and idle release, scopes uncertain settings per field, and preserves unpersisted settings across unexpected child crash", async () => {
+    const threadId = "00000000-0000-4000-8000-0000000009a5";
+    const rolloutPath = await writeRollout(
+      tmpDir,
+      threadId,
+      "Per-field uncertain & emit recovery thread",
+    );
+    await fs.appendFile(
+      rolloutPath,
+      `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "turn_context",
+        payload: {
+          model: "gpt-6.2-astra",
+          effort: "high",
+          approval_policy: "untrusted",
+          sandbox_policy: { type: "workspaceWrite" },
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const deltas: Array<import("../../agents/types").SessionDelta> = [];
+    const settingsUpdateParams: Array<Record<string, unknown>> = [];
+    const turnStartParams: Array<Record<string, unknown>> = [];
+    const transports: ScriptedTransport[] = [];
+    let failEffortTimeoutOnce = false;
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 25,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            return {
+              result: {
+                thread: { id: threadId },
+                model: (p.model as string) ?? "gpt-6.2-astra",
+                reasoningEffort: (p.effort as string) ?? "high",
+                approvalPolicy: (p.approvalPolicy as string) ?? "untrusted",
+                sandbox:
+                  p.sandbox === "read-only"
+                    ? { type: "readOnly" }
+                    : { type: "workspaceWrite" },
+              },
+            };
+          }
+          if (method === "thread/queue/list") {
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "turn/start") {
+            turnStartParams.push(p);
+            return {
+              result: { turn: { id: `turn_scope_${turnStartParams.length}` } },
+            };
+          }
+          if (method === "thread/settings/update") {
+            settingsUpdateParams.push(p);
+            if (failEffortTimeoutOnce && p.effort !== undefined) {
+              failEffortTimeoutOnce = false;
+              return { error: { code: -32000, message: "request timed out" } };
+            }
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        transports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+    driver.startWatching(
+      (delta) => deltas.push(delta),
+      () => undefined,
+    );
+
+    try {
+      await driver.getEvents(threadId, 0);
+      deltas.length = 0;
+      await driver.sendMessage(threadId, { text: "Turn 1" });
+      // Allow releaseAdmission's async emitSessionUpdateForThread to flush.
+      await new Promise((r) => setTimeout(r, 30));
+      const upsertsAfterSend = deltas.filter(
+        (d) => d.type === "session_upsert" && d.session?.nativeId === threadId,
+      );
+      assert.ok(upsertsAfterSend.length > 0);
+      assert.strictEqual(
+        upsertsAfterSend.at(-1)?.session?.capabilities.configureSession,
+        true,
+        "last session_upsert after sendMessage must restore configureSession=true",
+      );
+
+      // 1. Ambiguous effort-only timeout must NOT mark permissionMode uncertain
+      //    (so approvalPolicy: "untrusted" is never overwritten with "on-request").
+      failEffortTimeoutOnce = true;
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { effort: "low" }),
+      );
+      await driver.updateSessionConfig(threadId, { effort: "medium" });
+      const secondUpdate = settingsUpdateParams.at(-1);
+      assert.strictEqual(secondUpdate?.effort, "medium");
+      assert.strictEqual(
+        secondUpdate?.approvalPolicy,
+        undefined,
+        "effort-only timeout must not force approvalPolicy resend",
+      );
+
+      // 2. Idle release closes client + clears closingSessionGuards, and must
+      //    re-emit configureSession=true once the closing guard clears.
+      deltas.length = 0;
+      transports[0].emitNotification("turn/completed", {
+        threadId,
+        turn: { id: "turn_scope_1", status: "completed" },
+      });
+      for (let i = 0; i < 60 && !transports[0].closed; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.strictEqual(transports[0].closed, true);
+      await new Promise((r) => setTimeout(r, 40));
+      const upsertsAfterIdle = deltas.filter(
+        (d) => d.type === "session_upsert" && d.session?.nativeId === threadId,
+      );
+      assert.ok(upsertsAfterIdle.length > 0);
+      assert.strictEqual(
+        upsertsAfterIdle.at(-1)?.session?.capabilities.configureSession,
+        true,
+        "closingSessionGuards release must emit configureSession=true",
+      );
+
+      // 3. Unexpected child crash preserves confirmed mid-turn downgrade into
+      //    pendingConfigOverrides so recovery Turn 3 runs with the downgrade.
+      await driver.sendMessage(threadId, { text: "Turn 2" });
+      await driver.updateSessionConfig(threadId, {
+        permissionMode: "read-only",
+      });
+      // Simulate unexpected transport crash while Turn 2 is running.
+      transports[1].simulateCrash("unexpected crash");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.config?.permissionMode,
+        "read-only",
+        "unexpected child exit must carry unpersisted mid-turn downgrade into pendingConfigOverrides",
+      );
+      await driver.sendMessage(threadId, { text: "Turn 3 after crash" });
+      assert.deepStrictEqual(turnStartParams.at(-1)?.sandboxPolicy, {
+        type: "readOnly",
+      });
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver preserves untrusted approvalPolicy across permission timeout, preserves prior downgrade across second-edit crash/idle-eviction, blocks mid-turn pre-turn fork permission upgrade, and retains cold Start next unpersistedSettings", async () => {
+    const threadId = "00000000-0000-4000-8000-0000000009a6";
+    const rolloutPath = await writeRollout(
+      tmpDir,
+      threadId,
+      "R3 Codex safety regressions",
+    );
+    await fs.appendFile(
+      rolloutPath,
+      `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "turn_context",
+        payload: {
+          model: "gpt-6.2-astra",
+          effort: "high",
+          approval_policy: "untrusted",
+          sandbox_policy: { type: "workspaceWrite" },
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const turnStartParams: Array<Record<string, unknown>> = [];
+    const transports: ScriptedTransport[] = [];
+    let permTimeoutOnce = false;
+    let crashOnNextEffort = false;
+    let failOnNextIdleEffort = false;
+    let failQueueStartOnce = false;
+    let queuedItems: Array<{
+      id: string;
+      input: Array<{ type: string; text: string }>;
+    }> = [];
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            return {
+              result: {
+                thread: { id: threadId },
+                model: (p.model as string) ?? "gpt-6.2-astra",
+                reasoningEffort:
+                  ((p.config as Record<string, unknown>)
+                    ?.model_reasoning_effort as string) ?? "high",
+                approvalPolicy: (p.approvalPolicy as string) ?? "untrusted",
+                sandbox:
+                  p.sandbox === "read-only"
+                    ? { type: "readOnly" }
+                    : { type: "workspaceWrite" },
+              },
+            };
+          }
+          if (method === "thread/queue/list") {
+            return { result: { data: queuedItems, nextCursor: null } };
+          }
+          if (method === "thread/queue/start") {
+            if (failQueueStartOnce) {
+              failQueueStartOnce = false;
+              return { error: { code: -32000, message: "queue start failed" } };
+            }
+            return { result: {} };
+          }
+          if (method === "turn/start") {
+            turnStartParams.push(p);
+            return {
+              result: { turn: { id: `turn_r3_${turnStartParams.length}` } },
+            };
+          }
+          if (method === "thread/settings/update") {
+            if (permTimeoutOnce && p.sandboxPolicy !== undefined) {
+              permTimeoutOnce = false;
+              return { error: { code: -32000, message: "request timed out" } };
+            }
+            if (crashOnNextEffort && p.effort !== undefined) {
+              crashOnNextEffort = false;
+              queueMicrotask(() =>
+                transport.simulateCrash("crash during effort update"),
+              );
+              return {
+                error: { code: -32098, message: "transport closed" },
+              };
+            }
+            if (failOnNextIdleEffort && p.effort !== undefined) {
+              failOnNextIdleEffort = false;
+              return { error: { code: -32000, message: "rpc error" } };
+            }
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        transports.push(transport);
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // 1. Timed-out mid-turn permission edit on an `untrusted` thread must NOT
+      //    loosen approvalPolicy to `"on-request"` on the next turn.
+      await driver.sendMessage(threadId, { text: "Turn 1" });
+      permTimeoutOnce = true;
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { permissionMode: "read-only" }),
+      );
+      transports[0].emitNotification("turn/completed", {
+        threadId,
+        turn: { id: "turn_r3_1", status: "completed" },
+      });
+      await driver.sendMessage(threadId, { text: "Turn 2" });
+      assert.strictEqual(
+        turnStartParams.at(-1)?.approvalPolicy,
+        "untrusted",
+        "uncertain permission recovery must preserve confirmed untrusted approvalPolicy",
+      );
+
+      // 2. Crash during a second edit must NOT erase an earlier confirmed
+      //    mid-turn `read-only` downgrade.
+      await driver.updateSessionConfig(threadId, {
+        permissionMode: "read-only",
+      });
+      crashOnNextEffort = true;
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { effort: "low" }),
+      );
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.config?.permissionMode,
+        "read-only",
+        "crash during second edit must keep prior confirmed read-only downgrade",
+      );
+
+      // 3. Idle eviction after a failed second edit must ALSO carry prior
+      //    confirmed `read-only` downgrade into pendingConfigOverrides.
+      await driver.sendMessage(threadId, { text: "Turn 3" });
+      assert.deepStrictEqual(turnStartParams.at(-1)?.sandboxPolicy, {
+        type: "readOnly",
+      });
+      transports[1].emitNotification("turn/completed", {
+        threadId,
+        turn: { id: "turn_r3_3", status: "completed" },
+      });
+      failOnNextIdleEffort = true;
+      await assert.rejects(
+        driver.updateSessionConfig(threadId, { effort: "low" }),
+      );
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.config?.permissionMode,
+        "read-only",
+        "idle eviction on failed second edit must carry unpersisted read-only downgrade",
+      );
+
+      // 4. Cold `resumeSessionQueue` (`Start next`) that confirms settings via
+      //    `thread/resume` and then fails `thread/queue/start` + crashes must
+      //    retain those confirmed settings in `pendingConfigOverrides`.
+      queuedItems = [
+        { id: "q1", input: [{ type: "text", text: "Queued item" }] },
+      ];
+      failQueueStartOnce = true;
+      await assert.rejects(driver.resumeSessionQueue(threadId));
+      transports[2].simulateCrash("crash after failed queue start");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(
+        (await driver.getSession(threadId))?.config?.permissionMode,
+        "read-only",
+        "cold Start next must retain confirmed settings in unpersistedSettings until disk turn_context",
+      );
+
+      // 5. Mid-turn permission upgrade on a pre-turn fork must be rejected with
+      //    `turn_in_progress` before touching `thread/settings/update`.
+      const forkId = "00000000-0000-4000-8000-0000000009a7";
+      const forkWorkspaceDir = await fs.realpath(
+        await fs.mkdtemp(path.join(tmpDir, "fork-ws-")),
+      );
+      const forkRollout = await writeRollout(
+        tmpDir,
+        forkId,
+        "Pre-turn fork mid-turn guard",
+      );
+      const rolloutText = (await fs.readFile(forkRollout, "utf8")).replace(
+        '"cwd":"/workspace/demo"',
+        `"cwd":${JSON.stringify(forkWorkspaceDir)}`,
+      );
+      await fs.writeFile(forkRollout, rolloutText, "utf8");
+      const sidecarDir = path.join(tmpDir, ".podium-forks");
+      await fs.mkdir(sidecarDir, { recursive: true });
+      const cwdIdentity = await captureDirectoryIdentity(forkWorkspaceDir);
+      await fs.writeFile(
+        path.join(sidecarDir, `${forkId}.json`),
+        JSON.stringify({
+          safePermissionMode: "read-only",
+          baseSize: (await fs.stat(forkRollout)).size,
+          forkedFrom: `codex:${threadId}`,
+          canonicalCwd: forkWorkspaceDir,
+          cwdIdentity: serializeCwdIdentity(cwdIdentity),
+          createdAt: new Date().toISOString(),
+        }),
+        "utf8",
+      );
+      queuedItems = [];
+      await driver.sendMessage(forkId, { text: "Fork Turn 1" });
+      await assert.rejects(
+        driver.updateSessionConfig(forkId, { permissionMode: "full-access" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver R4 regressions: preserves untrusted on dangerFullAccess timeout, retains confirmedApprovalPolicy on failed fork rollback, tracks partial resume confirmation, and preserves mixed model+effort on fork sidecar failure", async () => {
+    const fullUntrustedId = "00000000-0000-4000-8000-0000000009a8";
+    const fullRollout = await writeRollout(
+      tmpDir,
+      fullUntrustedId,
+      "Full access + untrusted approval",
+    );
+    await fs.appendFile(
+      fullRollout,
+      `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "turn_context",
+        payload: {
+          model: "gpt-6.2-astra",
+          effort: "high",
+          approval_policy: "untrusted",
+          sandbox_policy: { type: "dangerFullAccess" },
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const partialId = "00000000-0000-4000-8000-0000000009a9";
+    const partialRollout = await writeRollout(
+      tmpDir,
+      partialId,
+      "Partial resume confirmation",
+    );
+    await fs.appendFile(
+      partialRollout,
+      `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "turn_context",
+        payload: {
+          model: "gpt-6.2-astra",
+          effort: "high",
+          approval_policy: "on-request",
+          sandbox_policy: { type: "workspaceWrite" },
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const forkId = "00000000-0000-4000-8000-0000000009aa";
+    const forkWs = await fs.realpath(
+      await fs.mkdtemp(path.join(tmpDir, "fork-r4-ws-")),
+    );
+    const forkRollout = await writeRollout(tmpDir, forkId, "R4 fork rollback");
+    const forkRolloutText = (await fs.readFile(forkRollout, "utf8")).replace(
+      '"cwd":"/workspace/demo"',
+      `"cwd":${JSON.stringify(forkWs)}`,
+    );
+    await fs.writeFile(forkRollout, forkRolloutText, "utf8");
+    const sidecarDir = path.join(tmpDir, ".podium-forks");
+    await fs.mkdir(sidecarDir, { recursive: true });
+    const forkCwdIdentity = await captureDirectoryIdentity(forkWs);
+    await fs.writeFile(
+      path.join(sidecarDir, `${forkId}.json`),
+      JSON.stringify({
+        safePermissionMode: "read-only",
+        explicitPermissionMode: "workspace-write",
+        baseSize: (await fs.stat(forkRollout)).size,
+        forkedFrom: `codex:${partialId}`,
+        canonicalCwd: forkWs,
+        cwdIdentity: serializeCwdIdentity(forkCwdIdentity),
+        createdAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+
+    const turnStartCalls: Array<Record<string, unknown>> = [];
+    const settingsCalls: Array<Record<string, unknown>> = [];
+    const resumedTransports = new Map<string, ScriptedTransport[]>();
+    const partialResumeCalls: Array<Record<string, unknown>> = [];
+    let timeoutPermOnce = false;
+    let failRollbackOnce = false;
+    let failQueueStartOnce = false;
+    let partialAutoStartRunning = false;
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            if (typeof p.threadId === "string") {
+              const list = resumedTransports.get(p.threadId) ?? [];
+              list.push(transport);
+              resumedTransports.set(p.threadId, list);
+            }
+            if (p.threadId === fullUntrustedId) {
+              return {
+                result: {
+                  thread: { id: fullUntrustedId },
+                  model: "gpt-6.2-astra",
+                  reasoningEffort: "high",
+                  approvalPolicy: "untrusted",
+                  sandbox: { type: "dangerFullAccess" },
+                },
+              };
+            }
+            if (p.threadId === partialId) {
+              partialResumeCalls.push(p);
+              // Confirm `read-only` sandbox, but omit requested `low` effort.
+              return {
+                result: {
+                  thread: {
+                    id: partialId,
+                    ...(partialAutoStartRunning
+                      ? { status: { type: "active" } }
+                      : { status: { type: "idle" } }),
+                  },
+                  model: "gpt-6.2-astra",
+                  reasoningEffort: "high",
+                  approvalPolicy: (p.approvalPolicy as string) ?? "on-request",
+                  sandbox:
+                    p.sandbox === "read-only"
+                      ? { type: "readOnly" }
+                      : { type: "workspaceWrite" },
+                },
+              };
+            }
+            return {
+              result: {
+                thread: { id: forkId },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "untrusted",
+                sandbox: { type: "workspaceWrite" },
+              },
+            };
+          }
+          if (method === "thread/queue/list") {
+            if (p.threadId === partialId) {
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "q-partial-1",
+                      input: [{ type: "text", text: "Queued partial" }],
+                    },
+                  ],
+                  nextCursor: null,
+                },
+              };
+            }
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "thread/queue/start") {
+            if (failQueueStartOnce) {
+              failQueueStartOnce = false;
+              return { error: { code: -32000, message: "queue start failed" } };
+            }
+            return { result: {} };
+          }
+          if (method === "turn/start") {
+            turnStartCalls.push(p);
+            return {
+              result: { turn: { id: `turn_r4_${turnStartCalls.length}` } },
+            };
+          }
+          if (method === "thread/settings/update") {
+            settingsCalls.push(p);
+            if (timeoutPermOnce && p.sandboxPolicy !== undefined) {
+              timeoutPermOnce = false;
+              return { error: { code: -32000, message: "request timed out" } };
+            }
+            if (
+              failRollbackOnce &&
+              p.threadId === forkId &&
+              (p.sandboxPolicy as { type?: string } | undefined)?.type ===
+                "workspaceWrite"
+            ) {
+              failRollbackOnce = false;
+              return { error: { code: -32000, message: "rollback failed" } };
+            }
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // 1. dangerFullAccess + untrusted thread: timed-out permission edit must
+      //    replay approvalPolicy: "untrusted" (not "never") on the next turn.
+      await driver.sendMessage(fullUntrustedId, { text: "Turn 1" });
+      timeoutPermOnce = true;
+      await assert.rejects(
+        driver.updateSessionConfig(fullUntrustedId, {
+          permissionMode: "read-only",
+        }),
+      );
+      resumedTransports
+        .get(fullUntrustedId)?.[0]
+        ?.emitNotification("turn/completed", {
+          threadId: fullUntrustedId,
+          turn: { id: "turn_r4_1", status: "completed" },
+        });
+      await driver.sendMessage(fullUntrustedId, { text: "Turn 2" });
+      assert.strictEqual(
+        turnStartCalls.at(-1)?.approvalPolicy,
+        "untrusted",
+        "dangerFullAccess timeout recovery must preserve confirmed untrusted approvalPolicy",
+      );
+      assert.deepStrictEqual(turnStartCalls.at(-1)?.sandboxPolicy, {
+        type: "dangerFullAccess",
+      });
+
+      // 2. Partial confirmation on cold Start next: thread/resume confirms
+      //    read-only but omits effort; follow-up RPC sets effort only. If
+      //    thread/queue/start fails and the managed `thread/resume` child exits
+      //    before turn_context, retry on a fresh child must send BOTH read-only
+      //    and low on the wire.
+      await driver.updateSessionConfig(partialId, {
+        permissionMode: "read-only",
+        effort: "low",
+      });
+      failQueueStartOnce = true;
+      await assert.rejects(driver.resumeSessionQueue(partialId));
+      const managedPartialTransport = resumedTransports.get(partialId)?.[0];
+      assert.ok(
+        managedPartialTransport,
+        "expected managed thread/resume transport for partialId",
+      );
+      managedPartialTransport.simulateCrash("exit after partial resume");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(
+        (driver as unknown as { runtimes: Map<string, unknown> }).runtimes.has(
+          partialId,
+        ),
+        false,
+        "crashing the thread/resume transport must evict the managed runtime",
+      );
+      const snapAfterPartial = await driver.getSession(partialId);
+      assert.strictEqual(
+        snapAfterPartial?.config?.permissionMode,
+        "read-only",
+        "partial resume confirmation must keep read-only pending after child exit",
+      );
+      assert.strictEqual(
+        snapAfterPartial?.config?.effort,
+        "low",
+        "follow-up effort update must stay pending after child exit",
+      );
+      const settingsBeforeRetry = settingsCalls.length;
+      await driver.resumeSessionQueue(partialId);
+      assert.strictEqual(
+        resumedTransports.get(partialId)?.length,
+        2,
+        "retry Start next must spawn a fresh managed child",
+      );
+      assert.strictEqual(
+        partialResumeCalls.at(-1)?.sandbox,
+        "read-only",
+        "fresh child thread/resume must re-send read-only sandbox",
+      );
+      assert.deepStrictEqual(
+        partialResumeCalls.at(-1)?.config,
+        { model_reasoning_effort: "low" },
+        "fresh child thread/resume must re-send low effort",
+      );
+      const retrySettings = settingsCalls
+        .slice(settingsBeforeRetry)
+        .filter((c) => c.threadId === partialId);
+      assert.strictEqual(
+        retrySettings.at(-1)?.effort,
+        "low",
+        "fresh child must follow up with thread/settings/update for unconfirmed low effort",
+      );
+
+      // 2b. RC-52: Cold Start next where `thread/resume` auto-starts a turn
+      //     (returns active status) while leaving `effort: "low"` unconfirmed
+      //     must still push `thread/settings/update` for subsequent turns AND
+      //     fail closed instead of succeeding cleanly.
+      resumedTransports
+        .get(partialId)?.[1]
+        ?.simulateCrash("close before auto-start test");
+      await new Promise((r) => setTimeout(r, 20));
+      await driver.updateSessionConfig(partialId, {
+        permissionMode: "read-only",
+        effort: "low",
+      });
+      partialAutoStartRunning = true;
+      const settingsBeforeAutoStart = settingsCalls.length;
+      await assert.rejects(
+        driver.resumeSessionQueue(partialId),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+        "cold Start next must fail closed when thread/resume auto-starts before confirming all overrides",
+      );
+      partialAutoStartRunning = false;
+      assert.strictEqual(
+        settingsCalls
+          .slice(settingsBeforeAutoStart)
+          .some((c) => c.threadId === partialId && c.effort === "low"),
+        true,
+        "unconfirmed effort must still be pushed via thread/settings/update for subsequent queued turns",
+      );
+
+      // 3. Starting a pre-turn fork whose resumed thread reports `untrusted` +
+      //    `workspaceWrite` (matching the fork sidecar) must preserve
+      //    `approvalPolicy: "untrusted"` on Fork Turn 1 itself — and when a
+      //    mixed model + permission downgrade fails persistForkSidecar AND
+      //    rollback RPC, confirmed model stays cached and Turn 2 re-asserts
+      //    rollbackMode with `"untrusted"`.
+      await driver.sendMessage(forkId, { text: "Fork Turn 1" });
+      assert.strictEqual(
+        turnStartCalls.at(-1)?.approvalPolicy,
+        "untrusted",
+        "Fork Turn 1 must preserve resumed approvalPolicy='untrusted' when reasserting the same sandbox",
+      );
+      assert.deepStrictEqual(turnStartCalls.at(-1)?.sandboxPolicy, {
+        type: "workspaceWrite",
+      });
+      const origPersistSidecar = (
+        driver as unknown as {
+          persistForkSidecar: (
+            id: string,
+            data: Record<string, unknown>,
+          ) => Promise<void>;
+        }
+      ).persistForkSidecar.bind(driver);
+      let failSidecarOnce = true;
+      (
+        driver as unknown as {
+          persistForkSidecar: (
+            id: string,
+            data: Record<string, unknown>,
+          ) => Promise<void>;
+        }
+      ).persistForkSidecar = async (
+        id: string,
+        data: Record<string, unknown>,
+      ) => {
+        if (failSidecarOnce && id === forkId) {
+          failSidecarOnce = false;
+          throw new Error("disk full");
+        }
+        return origPersistSidecar(id, data);
+      };
+      failRollbackOnce = true;
+      await assert.rejects(
+        driver.updateSessionConfig(forkId, {
+          model: "gpt-5.4",
+          permissionMode: "read-only",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+      const forkSnap = await driver.getSession(forkId);
+      assert.strictEqual(
+        forkSnap?.config?.model,
+        "gpt-5.4",
+        "confirmed model must be preserved when fork sidecar write fails",
+      );
+      assert.strictEqual(
+        forkSnap?.config?.permissionMode,
+        "workspace-write",
+        "unpersisted fork permission downgrade must be reverted in snapshot",
+      );
+      resumedTransports.get(forkId)?.[0]?.emitNotification("turn/completed", {
+        threadId: forkId,
+        turn: { id: "turn_r4_3", status: "completed" },
+      });
+      await driver.sendMessage(forkId, { text: "Fork Turn 2" });
+      assert.strictEqual(
+        turnStartCalls.at(-1)?.approvalPolicy,
+        "untrusted",
+        "failed fork rollback must restore confirmedApprovalPolicy='untrusted' for next turn recovery",
+      );
+      assert.deepStrictEqual(turnStartCalls.at(-1)?.sandboxPolicy, {
+        type: "workspaceWrite",
+      });
+
+      // 4. Idle fork sidecar failure with mixed model + permission must let
+      //    confirmed model supersede older previousPending model.
+      resumedTransports.get(forkId)?.[0]?.emitNotification("turn/completed", {
+        threadId: forkId,
+        turn: { id: "turn_r4_4", status: "completed" },
+      });
+      // Seed a stale previousPending model to verify precedence.
+      (
+        driver as unknown as {
+          pendingConfigOverrides: Map<string, Record<string, string>>;
+        }
+      ).pendingConfigOverrides.set(forkId, { model: "gpt-old-stale" });
+      failSidecarOnce = true;
+      await assert.rejects(
+        driver.updateSessionConfig(forkId, {
+          model: "gpt-6.2-astra",
+          permissionMode: "read-only",
+        }),
+      );
+      const pendingIdleFork = (
+        driver as unknown as {
+          pendingConfigOverrides: Map<string, Record<string, string>>;
+        }
+      ).pendingConfigOverrides.get(forkId);
+      assert.strictEqual(
+        pendingIdleFork?.model,
+        "gpt-6.2-astra",
+        "confirmed model must take precedence over stale previousPending on idle fork eviction",
+      );
+      assert.strictEqual(
+        pendingIdleFork?.permissionMode,
+        "workspace-write",
+        "idle fork eviction must carry prior confirmed permissionMode rather than the unpersisted read-only edit",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver R6 regressions: safe pre-turn fork excludes inherited approvalPolicy='never', and cold Start next reconciles activeTurnId for Stop and preserves 409 queue_conflict on deleted head", async () => {
+    const forkNeverId = "00000000-0000-4000-8000-0000000009b1";
+    const forkNeverWs = await fs.realpath(
+      await fs.mkdtemp(path.join(tmpDir, "fork-never-ws-")),
+    );
+    const forkNeverRollout = await writeRollout(
+      tmpDir,
+      forkNeverId,
+      "R6 fork never exclusion",
+    );
+    const forkNeverText = (await fs.readFile(forkNeverRollout, "utf8")).replace(
+      '"cwd":"/workspace/demo"',
+      `"cwd":${JSON.stringify(forkNeverWs)}`,
+    );
+    await fs.writeFile(forkNeverRollout, forkNeverText, "utf8");
+    const sidecarDir = path.join(tmpDir, ".podium-forks");
+    await fs.mkdir(sidecarDir, { recursive: true });
+    const forkNeverIdentity = await captureDirectoryIdentity(forkNeverWs);
+    await fs.writeFile(
+      path.join(sidecarDir, `${forkNeverId}.json`),
+      JSON.stringify({
+        safePermissionMode: "read-only",
+        explicitPermissionMode: "workspace-write",
+        baseSize: (await fs.stat(forkNeverRollout)).size,
+        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
+        canonicalCwd: forkNeverWs,
+        cwdIdentity: serializeCwdIdentity(forkNeverIdentity),
+        createdAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+
+    const autoActiveId = "00000000-0000-4000-8000-0000000009b2";
+    await writeRollout(
+      tmpDir,
+      autoActiveId,
+      "R6 cold auto-start already active",
+    );
+    const deletedHeadId = "00000000-0000-4000-8000-0000000009b3";
+    await writeRollout(tmpDir, deletedHeadId, "R6 cold deleted head");
+
+    const turnStartCalls: Array<Record<string, unknown>> = [];
+    const interruptCalls: Array<Record<string, unknown>> = [];
+    let deletedQueueItems: Array<Record<string, unknown>> = [
+      {
+        id: "del-q-1",
+        clientUserMessageId: "cid-del-q-1",
+        input: [{ type: "text", text: "Concurrently deleted" }],
+      },
+    ];
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            if (p.threadId === forkNeverId) {
+              // Simulate a CLI that returns matching workspaceWrite sandbox
+              // while retaining inherited approvalPolicy: "never".
+              return {
+                result: {
+                  thread: { id: forkNeverId },
+                  model: "gpt-6.2-astra",
+                  reasoningEffort: "high",
+                  approvalPolicy: "never",
+                  sandbox: { type: "workspaceWrite" },
+                },
+              };
+            }
+            if (p.threadId === autoActiveId) {
+              // Reports idle on resume, leaves requested `effort: "low"`
+              // unconfirmed, and then rejects `thread/queue/start` as already active.
+              return {
+                result: {
+                  thread: { id: autoActiveId, status: { type: "idle" } },
+                  model: "gpt-6.2-astra",
+                  reasoningEffort: "high",
+                  approvalPolicy: "on-request",
+                  sandbox: { type: "readOnly" },
+                },
+              };
+            }
+            if (p.threadId === deletedHeadId) {
+              deletedQueueItems = [];
+              return {
+                result: {
+                  thread: { id: deletedHeadId, status: { type: "idle" } },
+                  model: "gpt-6.2-astra",
+                  reasoningEffort: "high",
+                  approvalPolicy: "on-request",
+                  sandbox: { type: "readOnly" },
+                },
+              };
+            }
+          }
+          if (method === "thread/queue/list") {
+            if (p.threadId === autoActiveId) {
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "auto-q-1",
+                      clientUserMessageId: "cid-auto-q-1",
+                      input: [{ type: "text", text: "Auto-started head" }],
+                    },
+                  ],
+                  nextCursor: null,
+                },
+              };
+            }
+            if (p.threadId === deletedHeadId) {
+              return {
+                result: { data: deletedQueueItems, nextCursor: null },
+              };
+            }
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "thread/queue/start") {
+            if (p.threadId === autoActiveId) {
+              return {
+                error: {
+                  code: -32000,
+                  message: "thread already has an active or pending turn",
+                },
+              };
+            }
+            if (p.threadId === deletedHeadId) {
+              return { error: { code: -32000, message: "queue is empty" } };
+            }
+            return { result: {} };
+          }
+          if (method === "thread/turns/list") {
+            if (p.threadId === autoActiveId) {
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "turn_auto_active_1",
+                      status: "inProgress",
+                      items: [
+                        {
+                          type: "userMessage",
+                          clientId: "cid-auto-q-1",
+                          content: [
+                            { type: "text", text: "Auto-started head" },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              };
+            }
+            return { result: { data: [] } };
+          }
+          if (method === "turn/interrupt") {
+            interruptCalls.push(p);
+            return { result: {} };
+          }
+          if (method === "turn/start") {
+            turnStartCalls.push(p);
+            return { result: { turn: { id: "turn_fork_never_1" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // 1. RC-59: Safe pre-turn fork whose `thread/resume` returns matching
+      //    `workspaceWrite` + inherited `approvalPolicy: "never"` MUST still
+      //    force `approvalPolicy: "on-request"` on Fork Turn 1.
+      await driver.sendMessage(forkNeverId, { text: "Fork Turn 1 safe check" });
+      assert.strictEqual(
+        turnStartCalls.at(-1)?.approvalPolicy,
+        "on-request",
+        "safe pre-turn fork must never preserve inherited approvalPolicy='never'",
+      );
+      assert.deepStrictEqual(turnStartCalls.at(-1)?.sandboxPolicy, {
+        type: "workspaceWrite",
+      });
+
+      // 2. RC-58 (Stop after auto-start): Cold `Start next` with unconfirmed
+      //    `effort: "low"` where `thread/queue/start` reports already active
+      //    must reconcile `runtime.activeTurnId` BEFORE throwing `unsupported`
+      //    so `interruptTurn` (Stop) succeeds.
+      await driver.updateSessionConfig(autoActiveId, { effort: "low" });
+      await assert.rejects(
+        driver.resumeSessionQueue(autoActiveId),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      await driver.interruptTurn(autoActiveId);
+      assert.strictEqual(
+        interruptCalls.some(
+          (c) =>
+            c.threadId === autoActiveId && c.turnId === "turn_auto_active_1",
+        ),
+        true,
+        "interruptTurn (Stop) must succeed using reconciled activeTurnId after cold auto-start warning",
+      );
+
+      // 3. RC-58 (Deleted head): Cold `Start next` with unconfirmed `effort: "low"`
+      //    where the queue was concurrently deleted must throw `409 queue_conflict`,
+      //    NOT misreport it as `unsupported` auto-start.
+      await driver.updateSessionConfig(deletedHeadId, { effort: "low" });
+      await assert.rejects(
+        driver.resumeSessionQueue(deletedHeadId),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "queue_conflict",
+        "concurrently deleted head must surface 409 queue_conflict even when resume left overrides unconfirmed",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver R7 regressions: Start next enforces approvalPolicy='on-request' on safe fork despite matching workspaceWrite + 'never', and reconciles activeTurnId for Stop when settings update fails after cold auto-start", async () => {
+    const forkStartNextId = "00000000-0000-4000-8000-0000000009c1";
+    const forkWs = await fs.realpath(
+      await fs.mkdtemp(path.join(tmpDir, "fork-r7-ws-")),
+    );
+    const forkRollout = await writeRollout(
+      tmpDir,
+      forkStartNextId,
+      "R7 fork Start next never exclusion",
+    );
+    const forkText = (await fs.readFile(forkRollout, "utf8")).replace(
+      '"cwd":"/workspace/demo"',
+      `"cwd":${JSON.stringify(forkWs)}`,
+    );
+    await fs.writeFile(forkRollout, forkText, "utf8");
+    const sidecarDir = path.join(tmpDir, ".podium-forks");
+    await fs.mkdir(sidecarDir, { recursive: true });
+    const forkIdentity = await captureDirectoryIdentity(forkWs);
+    await fs.writeFile(
+      path.join(sidecarDir, `${forkStartNextId}.json`),
+      JSON.stringify({
+        safePermissionMode: "workspace-write",
+        baseSize: (await fs.stat(forkRollout)).size,
+        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
+        canonicalCwd: forkWs,
+        cwdIdentity: serializeCwdIdentity(forkIdentity),
+        createdAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+
+    const failedSettingsId = "00000000-0000-4000-8000-0000000009c2";
+    await writeRollout(
+      tmpDir,
+      failedSettingsId,
+      "R7 cold auto-start failed settings update",
+    );
+
+    const settingsUpdates: Array<Record<string, unknown>> = [];
+    const queueStarts: Array<Record<string, unknown>> = [];
+    const interruptCalls: Array<Record<string, unknown>> = [];
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            if (p.threadId === forkStartNextId) {
+              // Matching sandbox (`workspaceWrite`) but inherited `approvalPolicy: "never"`.
+              return {
+                result: {
+                  thread: { id: forkStartNextId, status: { type: "idle" } },
+                  model: "gpt-6.2-astra",
+                  reasoningEffort: "high",
+                  approvalPolicy: "never",
+                  sandbox: { type: "workspaceWrite" },
+                },
+              };
+            }
+            if (p.threadId === failedSettingsId) {
+              // Reports idle on resume while leaving `effort: "low"` unconfirmed;
+              // meanwhile the queued head actually auto-started on the CLI side.
+              return {
+                result: {
+                  thread: { id: failedSettingsId, status: { type: "idle" } },
+                  model: "gpt-6.2-astra",
+                  reasoningEffort: "high",
+                  approvalPolicy: "on-request",
+                  sandbox: { type: "readOnly" },
+                },
+              };
+            }
+          }
+          if (method === "thread/settings/update") {
+            settingsUpdates.push(p);
+            if (p.threadId === failedSettingsId) {
+              return {
+                error: {
+                  code: -32602,
+                  message: "invalid effort value for current session",
+                },
+              };
+            }
+            return { result: {} };
+          }
+          if (method === "thread/queue/list") {
+            if (p.threadId === forkStartNextId) {
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "fork-q-1",
+                      clientUserMessageId: "cid-fork-q-1",
+                      input: [{ type: "text", text: "Fork queued Turn 1" }],
+                    },
+                  ],
+                  nextCursor: null,
+                },
+              };
+            }
+            if (p.threadId === failedSettingsId) {
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "fail-q-1",
+                      clientUserMessageId: "cid-fail-q-1",
+                      input: [{ type: "text", text: "Auto-started head" }],
+                    },
+                  ],
+                  nextCursor: null,
+                },
+              };
+            }
+            return { result: { data: [], nextCursor: null } };
+          }
+          if (method === "thread/queue/start") {
+            queueStarts.push(p);
+            return { result: { turn: { id: "turn_fork_queue_1" } } };
+          }
+          if (method === "thread/turns/list") {
+            if (p.threadId === failedSettingsId) {
+              return {
+                result: {
+                  data: [
+                    {
+                      id: "turn_failed_settings_active_1",
+                      status: "inProgress",
+                      items: [
+                        {
+                          type: "userMessage",
+                          clientId: "cid-fail-q-1",
+                          content: [
+                            { type: "text", text: "Auto-started head" },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              };
+            }
+            return { result: { data: [] } };
+          }
+          if (method === "turn/interrupt") {
+            interruptCalls.push(p);
+            return { result: {} };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // 1. RC-63: Sidecar-only safe fork (`workspace-write`) where `thread/resume`
+      //    returns matching `workspaceWrite` + inherited `approvalPolicy: "never"`.
+      //    `resumeSessionQueue` (`Start next`) MUST NOT treat permissions as
+      //    confirmed; it must send `thread/settings/update` with
+      //    `approvalPolicy: "on-request"` before `thread/queue/start`.
+      await driver.resumeSessionQueue(forkStartNextId);
+      const forkSettingsUpdate = settingsUpdates.find(
+        (u) => u.threadId === forkStartNextId,
+      );
+      assert.ok(
+        forkSettingsUpdate,
+        "Start next on safe fork must call thread/settings/update when thread/resume returned approvalPolicy='never'",
+      );
+      assert.strictEqual(
+        forkSettingsUpdate?.approvalPolicy,
+        "on-request",
+        "safe fork Start next must override inherited approvalPolicy='never' with 'on-request'",
+      );
+      assert.deepStrictEqual(forkSettingsUpdate?.sandboxPolicy, {
+        type: "workspaceWrite",
+      });
+      assert.strictEqual(
+        queueStarts.some((s) => s.threadId === forkStartNextId),
+        true,
+        "thread/queue/start should run after thread/settings/update corrects approvalPolicy",
+      );
+
+      // 2. RC-64: Cold `Start next` where `thread/resume` reports idle while
+      //    auto-starting the head, and follow-up `thread/settings/update`
+      //    rejects. Driver must still reconcile `activeTurnId` so `interruptTurn`
+      //    (Stop) succeeds while preserving the settings failure for the caller.
+      await driver.updateSessionConfig(failedSettingsId, { effort: "low" });
+      await assert.rejects(
+        driver.resumeSessionQueue(failedSettingsId),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          /invalid effort value/i.test(err.message),
+        "must preserve the settings update failure for the caller",
+      );
+      await driver.interruptTurn(failedSettingsId);
+      assert.strictEqual(
+        interruptCalls.some(
+          (c) =>
+            c.threadId === failedSettingsId &&
+            c.turnId === "turn_failed_settings_active_1",
+        ),
+        true,
+        "interruptTurn (Stop) must succeed after failed settings correction reconciled the auto-started turn",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver R8 regression (RC-69): explicit cold permissionMode='workspace-write' edit on safe pre-turn fork still overrides inherited approvalPolicy='never' before Start next", async () => {
+    const forkId = "00000000-0000-4000-8000-0000000009c8";
+    const forkWs = await fs.realpath(
+      await fs.mkdtemp(path.join(tmpDir, "fork-r8-ws-")),
+    );
+    const forkRollout = await writeRollout(
+      tmpDir,
+      forkId,
+      "R8 safe fork explicit cold permission edit",
+    );
+    const forkText = (await fs.readFile(forkRollout, "utf8")).replace(
+      '"cwd":"/workspace/demo"',
+      `"cwd":${JSON.stringify(forkWs)}`,
+    );
+    await fs.writeFile(forkRollout, forkText, "utf8");
+    const sidecarDir = path.join(tmpDir, ".podium-forks");
+    await fs.mkdir(sidecarDir, { recursive: true });
+    const forkIdentity = await captureDirectoryIdentity(forkWs);
+    await fs.writeFile(
+      path.join(sidecarDir, `${forkId}.json`),
+      JSON.stringify({
+        safePermissionMode: "workspace-write",
+        baseSize: (await fs.stat(forkRollout)).size,
+        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
+        canonicalCwd: forkWs,
+        cwdIdentity: serializeCwdIdentity(forkIdentity),
+        createdAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+
+    const settingsUpdates: Array<Record<string, unknown>> = [];
+    const queueStarts: Array<Record<string, unknown>> = [];
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            return {
+              result: {
+                thread: { id: forkId, status: { type: "idle" } },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "never",
+                sandbox: { type: "workspaceWrite" },
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            settingsUpdates.push(p);
+            return { result: {} };
+          }
+          if (method === "thread/queue/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "fork-r8-q-1",
+                    clientUserMessageId: "cid-fork-r8-q-1",
+                    input: [{ type: "text", text: "Queued after cold PATCH" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (method === "thread/queue/start") {
+            queueStarts.push(p);
+            return { result: { turn: { id: "turn_fork_r8_1" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // Explicit cold permission edit keeps `pendingConfigOverrides.permissionMode = "workspace-write"`
+      // alongside the updated sidecar.
+      await driver.updateSessionConfig(forkId, {
+        permissionMode: "workspace-write",
+      });
+      await driver.resumeSessionQueue(forkId);
+
+      assert.strictEqual(
+        settingsUpdates.length,
+        1,
+        "Start next must still call thread/settings/update when explicit pending permissionMode matches sandbox but thread/resume returned approvalPolicy='never'",
+      );
+      assert.strictEqual(
+        settingsUpdates[0].approvalPolicy,
+        "on-request",
+        "safe fork Start next must force approvalPolicy='on-request' instead of inherited 'never'",
+      );
+      assert.deepStrictEqual(settingsUpdates[0].sandboxPolicy, {
+        type: "workspaceWrite",
+      });
+      assert.strictEqual(
+        queueStarts.length,
+        1,
+        "thread/queue/start must proceed after approvalPolicy correction",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver R9 regressions (RC-69): ordinary non-fork thread preserves confirmed approvalPolicy='never' across effort retry, while sidecar-only safe fork retry after settings timeout still forces approvalPolicy='on-request'", async () => {
+    // 1. Ordinary non-fork thread (already has rollout `turn_context`):
+    //    `thread/resume` returns `approvalPolicy: "never"`, `sandbox: workspaceWrite`.
+    //    Pending `{ effort: "low", permissionMode: "workspace-write" }` where
+    //    `permissionMode` already matches `currentConfig.permissionMode` must NOT
+    //    trigger `forkDisallowsNever` or overwrite `approvalPolicy: "never"`.
+    const normalId = "00000000-0000-4000-8000-0000000009c9";
+    const normalRollout = await writeRollout(
+      tmpDir,
+      normalId,
+      "R9 ordinary non-fork thread",
+    );
+    await fs.appendFile(
+      normalRollout,
+      `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "turn_context",
+        payload: {
+          model: "gpt-6.2-astra",
+          effort: "high",
+          approval_policy: "never",
+          sandbox_policy: { type: "workspaceWrite" },
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    // 2. Sidecar-only safe pre-turn fork (no rollout `turn_context`):
+    //    First `resumeSessionQueue` (`Start next`) times out on
+    //    `thread/settings/update` while Turn 1 is active (marking `permissionMode`
+    //    in `uncertainSettingsFields`). Second `resumeSessionQueue` retry MUST
+    //    still force `approvalPolicy: "on-request"` (NOT preserve `"never"`).
+    const forkRetryId = "00000000-0000-4000-8000-0000000009ca";
+    const forkWs = await fs.realpath(
+      await fs.mkdtemp(path.join(tmpDir, "fork-r9-ws-")),
+    );
+    const forkRollout = await writeRollout(
+      tmpDir,
+      forkRetryId,
+      "R9 sidecar-only safe fork timeout retry",
+    );
+    const forkText = (await fs.readFile(forkRollout, "utf8")).replace(
+      '"cwd":"/workspace/demo"',
+      `"cwd":${JSON.stringify(forkWs)}`,
+    );
+    await fs.writeFile(forkRollout, forkText, "utf8");
+    const sidecarDir = path.join(tmpDir, ".podium-forks");
+    await fs.mkdir(sidecarDir, { recursive: true });
+    const forkIdentity = await captureDirectoryIdentity(forkWs);
+    await fs.writeFile(
+      path.join(sidecarDir, `${forkRetryId}.json`),
+      JSON.stringify({
+        safePermissionMode: "workspace-write",
+        baseSize: (await fs.stat(forkRollout)).size,
+        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
+        canonicalCwd: forkWs,
+        cwdIdentity: serializeCwdIdentity(forkIdentity),
+        createdAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+
+    const settingsUpdates: Array<Record<string, unknown>> = [];
+    let failForkUpdateOnce = true;
+
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            const tid = p.threadId as string;
+            return {
+              result: {
+                thread: {
+                  id: tid,
+                  status: {
+                    type: tid === forkRetryId ? "active" : "idle",
+                  },
+                },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "never",
+                sandbox: { type: "workspaceWrite" },
+              },
+            };
+          }
+          if (method === "thread/turns/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "turn_fork_r9_active",
+                    status: "inProgress",
+                    input: [{ type: "text", text: "Existing active turn" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (method === "thread/queue/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "r9-q-1",
+                    clientUserMessageId: "cid-r9-q-1",
+                    input: [{ type: "text", text: "Queued message" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            settingsUpdates.push(p);
+            if (p.threadId === forkRetryId && failForkUpdateOnce) {
+              failForkUpdateOnce = false;
+              return { error: { code: -32000, message: "request timed out" } };
+            }
+            return { result: {} };
+          }
+          if (method === "thread/queue/start") {
+            return { result: { turn: { id: "turn_r9_started" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // Case 1: Ordinary non-fork thread with pending effort + matching permissionMode.
+      await driver.updateSessionConfig(normalId, {
+        effort: "low",
+        permissionMode: "workspace-write",
+      });
+      await driver.resumeSessionQueue(normalId);
+      const normalUpdate = settingsUpdates.find((u) => u.threadId === normalId);
+      assert.ok(normalUpdate, "expected effort update for ordinary thread");
+      assert.strictEqual(normalUpdate?.effort, "low");
+      assert.strictEqual(
+        normalUpdate?.approvalPolicy,
+        undefined,
+        "ordinary non-fork thread must NOT rewrite confirmed approvalPolicy='never' when correcting effort",
+      );
+
+      // Case 2: Sidecar-only safe fork — first Start next times out on
+      // `thread/settings/update` (marking permissionMode uncertain), second
+      // retry must STILL send `approvalPolicy: "on-request"`.
+      await assert.rejects(
+        driver.resumeSessionQueue(forkRetryId),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+      await driver.resumeSessionQueue(forkRetryId);
+      const forkUpdates = settingsUpdates.filter(
+        (u) => u.threadId === forkRetryId,
+      );
+      assert.strictEqual(forkUpdates.length, 2);
+      assert.strictEqual(
+        forkUpdates[0].approvalPolicy,
+        "on-request",
+        "initial safe fork correction must send approvalPolicy='on-request'",
+      );
+      assert.strictEqual(
+        forkUpdates[1].approvalPolicy,
+        "on-request",
+        "safe fork retry after ambiguous settings timeout must STILL force approvalPolicy='on-request' rather than preserving inherited 'never'",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("CodexDriver R10 regression (RC-80): manual Send on a sidecar-only safe fork after an ambiguous settings timeout still forces approvalPolicy='on-request' instead of preserving inherited 'never'", async () => {
+    const forkId = "00000000-0000-4000-8000-0000000009cb";
+    const forkWs = await fs.realpath(
+      await fs.mkdtemp(path.join(tmpDir, "fork-r10-ws-")),
+    );
+    const forkRollout = await writeRollout(
+      tmpDir,
+      forkId,
+      "R10 safe fork manual Send after settings timeout",
+    );
+    const forkText = (await fs.readFile(forkRollout, "utf8")).replace(
+      '"cwd":"/workspace/demo"',
+      `"cwd":${JSON.stringify(forkWs)}`,
+    );
+    await fs.writeFile(forkRollout, forkText, "utf8");
+    const sidecarDir = path.join(tmpDir, ".podium-forks");
+    await fs.mkdir(sidecarDir, { recursive: true });
+    const forkIdentity = await captureDirectoryIdentity(forkWs);
+    await fs.writeFile(
+      path.join(sidecarDir, `${forkId}.json`),
+      JSON.stringify({
+        safePermissionMode: "workspace-write",
+        baseSize: (await fs.stat(forkRollout)).size,
+        forkedFrom: "codex:00000000-0000-4000-8000-000000000999",
+        canonicalCwd: forkWs,
+        cwdIdentity: serializeCwdIdentity(forkIdentity),
+        createdAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+
+    let turnStartParams: Record<string, unknown> | undefined;
+    const driver = new CodexDriver({
+      getCodexHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      checkDaemonSocket: async () => false,
+      managedIdleTimeoutMs: 60_000,
+      createAppServerClient: (opts) => {
+        const transport = new ScriptedTransport((method, params) => {
+          const p = (params as Record<string, unknown>) ?? {};
+          if (method === "thread/resume") {
+            return {
+              result: {
+                thread: { id: forkId, status: { type: "active" } },
+                model: "gpt-6.2-astra",
+                reasoningEffort: "high",
+                approvalPolicy: "never",
+                sandbox: { type: "workspaceWrite" },
+              },
+            };
+          }
+          if (method === "thread/turns/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "turn_fork_r10_active",
+                    status: "inProgress",
+                    input: [{ type: "text", text: "Existing active turn" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (method === "thread/queue/list") {
+            return {
+              result: {
+                data: [
+                  {
+                    id: "r10-q-1",
+                    clientUserMessageId: "cid-r10-q-1",
+                    input: [{ type: "text", text: "Queued message" }],
+                  },
+                ],
+                nextCursor: null,
+              },
+            };
+          }
+          if (method === "thread/settings/update") {
+            return { error: { code: -32000, message: "request timed out" } };
+          }
+          if (method === "turn/start") {
+            turnStartParams = p;
+            return { result: { turn: { id: "turn_r10_manual" } } };
+          }
+          return { result: {} };
+        });
+        return new CodexAppServerClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      // 1. First `resumeSessionQueue` times out on `thread/settings/update`
+      //    while the thread is active, marking `permissionMode` uncertain.
+      await assert.rejects(
+        driver.resumeSessionQueue(forkId),
+        (err: unknown) => err instanceof AgentControlError,
+      );
+
+      // 2. Simulate the active turn finishing without writing rollout
+      //    `turn_context` so the fork sidecar remains authoritative, then
+      //    dispatch via manual `sendMessage` (`turn/start`).
+      const rt = (
+        driver as unknown as {
+          runtimes: Map<string, { status: string; activeTurnId?: string }>;
+        }
+      ).runtimes.get(forkId);
+      assert.ok(rt);
+      rt.status = "idle";
+      rt.activeTurnId = undefined;
+
+      await driver.sendMessage(forkId, { text: "Manual Send on safe fork" });
+      assert.ok(turnStartParams, "expected turn/start request");
+      assert.strictEqual(
+        turnStartParams.approvalPolicy,
+        "on-request",
+        "manual Send on a safe pre-turn fork after settings timeout must force approvalPolicy='on-request' rather than preserving inherited 'never'",
+      );
+    } finally {
+      driver.dispose();
     }
   });
 });

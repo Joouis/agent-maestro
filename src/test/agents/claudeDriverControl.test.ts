@@ -9,6 +9,8 @@ import {
   type ClaudeStreamClientOptions,
   type ClaudeStreamTransport,
 } from "../../agents/drivers/claudeStreamClient";
+import { captureDirectoryIdentity } from "../../agents/drivers/cwdValidation";
+import { serializeCwdIdentity } from "../../agents/drivers/pathSafety";
 import { AgentControlError, type SessionStreamEvent } from "../../agents/types";
 
 class ScriptedClaudeTransport implements ClaudeStreamTransport {
@@ -2198,15 +2200,23 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       assert.strictEqual(spawned[1].opts.initialEffort, "medium");
       assert.strictEqual(spawned[1].opts.initialPermissionMode, "plan");
 
-      // While running, updateSessionConfig rejects with 409 turn_in_progress.
-      await assert.rejects(
-        driver.updateSessionConfig(sessId, { effort: "low" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+      // While running, updateSessionConfig defers changes for the next turn
+      // (does NOT send live control requests during the active turn).
+      const runningSnap = await driver.getSession(sessId);
+      assert.strictEqual(runningSnap?.capabilities.configureSession, true);
+      const liveTransport = spawned[1].transport;
+      const sentCountBeforeMidTurn = liveTransport.sent.length;
+      const midTurnDeferred = await driver.updateSessionConfig(sessId, {
+        effort: "low",
+      });
+      assert.strictEqual(midTurnDeferred.config?.effort, "low");
+      assert.strictEqual(
+        liveTransport.sent.length,
+        sentCountBeforeMidTurn,
+        "mid-turn update must defer without sending control requests to running child",
       );
 
       // Finish turn -> live update sends set_model, set_permission_mode, apply_flag_settings.
-      const liveTransport = spawned[1].transport;
       liveTransport.emitResult({ subtype: "success" });
 
       const liveUpdated = await driver.updateSessionConfig(sessId, {
@@ -2994,6 +3004,524 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
 
       releaseWrite();
       await sendP;
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("defers mid-turn updateSessionConfig on managed Claude child, flushes before next turn on reused idle child, aborts on rejected permission, and rejects while awaiting approval", async () => {
+    const sessId = "99999999-9999-4999-8999-999999999991";
+    const dir = path.join(tmpDir, "projects", "-workspace-demo");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(
+      path.join(dir, `${sessId}.jsonl`),
+      `${JSON.stringify({
+        type: "user",
+        uuid: "u-mt-1",
+        sessionId: sessId,
+        cwd: workspaceDir,
+        entrypoint: "cli",
+        permissionMode: "default",
+        timestamp: "2026-12-11T08:00:00.000Z",
+        message: { role: "user", content: "Seed turn" },
+      })}\n`,
+      "utf8",
+    );
+
+    const alivePids = new Set<number>();
+    let rejectNextPermissionMode = false;
+    const spawned: ScriptedClaudeTransport[] = [];
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => alivePids.has(pid),
+      managedIdleTimeoutMs: 60_000,
+      createStreamClient: (opts) => {
+        const transport = new ScriptedClaudeTransport({
+          onControlSend: (req, reqId, tr) => {
+            if (req.subtype === "set_permission_mode") {
+              if (rejectNextPermissionMode) {
+                rejectNextPermissionMode = false;
+                tr.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "error",
+                    request_id: reqId,
+                    error: "Permission mode rejected",
+                  },
+                });
+                return true;
+              }
+              tr.emit({
+                type: "control_response",
+                response: {
+                  subtype: "success",
+                  request_id: reqId,
+                  response: { mode: req.mode },
+                },
+              });
+              return true;
+            }
+            if (req.subtype === "set_model") {
+              tr.emit({
+                type: "control_response",
+                response: {
+                  subtype: "success",
+                  request_id: reqId,
+                  response: { model: req.model },
+                },
+              });
+              return true;
+            }
+            if (req.subtype === "apply_flag_settings") {
+              tr.emit({
+                type: "control_response",
+                response: {
+                  subtype: "success",
+                  request_id: reqId,
+                  response: {},
+                },
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        spawned.push(transport);
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      await driver.sendMessage(sessId, { text: "Turn 1" });
+      assert.strictEqual(spawned.length, 1);
+      const t = spawned[0];
+      const sentBefore = t.sent.length;
+
+      // 1. Mid-turn config update defers all three fields without sending RPCs yet.
+      const deferred = await driver.updateSessionConfig(sessId, {
+        model: "claude-sonnet-5-5",
+        effort: "medium",
+        permissionMode: "plan",
+      });
+      assert.deepStrictEqual(deferred.config, {
+        model: "claude-sonnet-5-5",
+        effort: "medium",
+        permissionMode: "plan",
+      });
+      assert.strictEqual(t.sent.length, sentBefore);
+
+      // 2. While a pending approval interaction exists, configureSession is false and PATCH rejects 409.
+      t.emit({
+        type: "control_request",
+        request_id: "perm-mt-1",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "echo hi" },
+        },
+      });
+      const waitingSnap = await driver.getSession(sessId);
+      assert.strictEqual(waitingSnap?.status, "waiting_approval");
+      assert.strictEqual(waitingSnap?.capabilities.configureSession, false);
+      await assert.rejects(
+        driver.updateSessionConfig(sessId, { effort: "high" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+      await driver.respondInteraction(
+        sessId,
+        waitingSnap!.pendingInteractions![0].requestId,
+        { kind: "approval", decision: "accept" },
+      );
+
+      // 3. Finish Turn 1 -> reused idle child flushes deferred config BEFORE Turn 2 user message.
+      t.emitResult({ subtype: "success" });
+      const sentBeforeTurn2 = t.sent.length;
+      await driver.sendMessage(sessId, { text: "Queued Turn 2" });
+      assert.strictEqual(spawned.length, 1, "must reuse idle Claude child");
+      const turn2Msgs = t.sent.slice(sentBeforeTurn2);
+      const modelIdx = turn2Msgs.findIndex(
+        (m) =>
+          m.type === "control_request" &&
+          (m.request as Record<string, unknown>)?.subtype === "set_model" &&
+          (m.request as Record<string, unknown>)?.model === "claude-sonnet-5-5",
+      );
+      const permIdx = turn2Msgs.findIndex(
+        (m) =>
+          m.type === "control_request" &&
+          (m.request as Record<string, unknown>)?.subtype ===
+            "set_permission_mode" &&
+          (m.request as Record<string, unknown>)?.mode === "plan",
+      );
+      const effortIdx = turn2Msgs.findIndex(
+        (m) =>
+          m.type === "control_request" &&
+          (m.request as Record<string, unknown>)?.subtype ===
+            "apply_flag_settings",
+      );
+      const userIdx = turn2Msgs.findIndex((m) => m.type === "user");
+      assert.ok(
+        modelIdx >= 0 &&
+          permIdx >= 0 &&
+          effortIdx >= 0 &&
+          userIdx > modelIdx &&
+          userIdx > permIdx &&
+          userIdx > effortIdx,
+        "deferred model/permission/effort must apply before user prompt",
+      );
+
+      // 4. If applying a deferred mid-turn permission change fails before Turn 3,
+      //    sendMessage aborts without dispatching the user prompt and clears the rejected override.
+      await driver.updateSessionConfig(sessId, {
+        permissionMode: "bypassPermissions",
+      });
+      t.emitResult({ subtype: "success" });
+      rejectNextPermissionMode = true;
+      const sentBeforeTurn3 = t.sent.length;
+      await assert.rejects(
+        driver.sendMessage(sessId, { text: "Must abort before prompt" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      const turn3Msgs = t.sent.slice(sentBeforeTurn3);
+      assert.strictEqual(
+        turn3Msgs.some((m) => m.type === "user"),
+        false,
+        "user prompt must not be sent when deferred config flush fails",
+      );
+      assert.strictEqual(
+        (await driver.getSession(sessId))?.config?.permissionMode,
+        "plan",
+        "rejected deferred permission override must be cleared",
+      );
+
+      // 5. Mid-turn effort override followed by an idle model-only edit drops stale
+      //    pending effort rather than carrying it onto the new model.
+      await driver.sendMessage(sessId, { text: "Turn 4" });
+      await driver.updateSessionConfig(sessId, { effort: "xhigh" });
+      t.emitResult({ subtype: "success" });
+      const sentBeforeModelOnly = t.sent.length;
+      const switched = await driver.updateSessionConfig(sessId, {
+        model: "claude-opus-5-5",
+      });
+      assert.strictEqual(switched.config?.model, "claude-opus-5-5");
+      assert.strictEqual(switched.config?.effort, undefined);
+      const modelOnlyMsgs = t.sent.slice(sentBeforeModelOnly);
+      assert.strictEqual(
+        modelOnlyMsgs.some(
+          (m) =>
+            m.type === "control_request" &&
+            (m.request as Record<string, unknown>)?.subtype ===
+              "apply_flag_settings",
+        ),
+        false,
+        "idle model-only edit must not replay stale mid-turn effort",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("ClaudeDriver serializes concurrent sendMessage during delayed deferred config flush and defers pre-turn fork mode persistence until live confirmation", async () => {
+    const sessId = "97979797-9797-4979-8979-979797979797";
+    const sessionPath = await writeClaudeSession(tmpDir, sessId, {
+      cwd: workspaceDir,
+    });
+    // Mark as a pre-turn fork with safe mode "default" (via custom-title marker, matching forkSession).
+    const cwdIdentity = await captureDirectoryIdentity(workspaceDir);
+    await fs.appendFile(
+      sessionPath,
+      `${JSON.stringify({
+        type: "custom-title",
+        customTitle: "Forked Claude Session",
+        sessionId: sessId,
+        podiumForkSafeMode: "default",
+        podiumForkCwdIdentity: serializeCwdIdentity(cwdIdentity),
+      })}\n`,
+      "utf8",
+    );
+
+    let releaseSetModel: (() => void) | undefined;
+    let delayNextSetModel = false;
+    const spawned: ScriptedClaudeTransport[] = [];
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      managedIdleTimeoutMs: 60_000,
+      createStreamClient: (opts) => {
+        const transport = new ScriptedClaudeTransport({
+          onControlSend: (req, reqId, tr) => {
+            if (req.subtype === "set_model") {
+              const reply = () =>
+                tr.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { model: req.model },
+                  },
+                });
+              if (delayNextSetModel) {
+                delayNextSetModel = false;
+                releaseSetModel = reply;
+              } else {
+                queueMicrotask(reply);
+              }
+              return true;
+            }
+            if (req.subtype === "set_permission_mode") {
+              queueMicrotask(() => {
+                tr.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { mode: req.mode },
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        spawned.push(transport);
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+
+    try {
+      await driver.sendMessage(sessId, { text: "Fork Turn 1" });
+      const t = spawned[0];
+
+      // Mid-turn permissionMode edit on a pre-turn fork must NOT write
+      // `podiumForkExplicitMode` to disk before live confirmation!
+      await driver.updateSessionConfig(sessId, {
+        model: "claude-sonnet-5-5",
+        permissionMode: "bypassPermissions",
+      });
+      const jsonlMidTurn = await fs.readFile(sessionPath, "utf8");
+      assert.strictEqual(
+        jsonlMidTurn.includes('"podiumForkExplicitMode":"bypassPermissions"'),
+        false,
+        "mid-turn pre-turn fork permissionMode must not persist before live RPC confirmation",
+      );
+
+      // Finish Turn 1 and issue two concurrent sendMessage calls while set_model is delayed.
+      t.emitResult({ subtype: "success" });
+      delayNextSetModel = true;
+      const userCountBefore = t.sent.filter((m) => m.type === "user").length;
+      const firstSend = driver.sendMessage(sessId, { text: "Concurrent A" });
+      for (let i = 0; i < 40 && !releaseSetModel; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(releaseSetModel, "expected first send to pause on set_model");
+
+      await assert.rejects(
+        driver.sendMessage(sessId, { text: "Concurrent B" }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "turn_in_progress",
+      );
+      releaseSetModel();
+      await firstSend;
+
+      const userCountAfter = t.sent.filter((m) => m.type === "user").length;
+      assert.strictEqual(
+        userCountAfter,
+        userCountBefore + 1,
+        "only one user prompt may be dispatched across concurrent sendMessage calls",
+      );
+      const jsonlAfterConfirm = await fs.readFile(sessionPath, "utf8");
+      assert.strictEqual(
+        jsonlAfterConfirm.includes(
+          '"podiumForkExplicitMode":"bypassPermissions"',
+        ),
+        true,
+        "pre-turn fork permissionMode persists once confirmed live before Turn 2",
+      );
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("ClaudeDriver emits configureSession=true after sendMessage admission clears and persists pre-turn fork mode on cold resume", async () => {
+    const sessId = "98989898-9898-4989-8989-989898989898";
+    const sessionPath = await writeClaudeSession(tmpDir, sessId, {
+      cwd: workspaceDir,
+    });
+    const cwdIdentity = await captureDirectoryIdentity(workspaceDir);
+    await fs.appendFile(
+      sessionPath,
+      `${JSON.stringify({
+        type: "custom-title",
+        customTitle: "Cold Fork Claude Session",
+        sessionId: sessId,
+        podiumForkSafeMode: "default",
+        podiumForkCwdIdentity: serializeCwdIdentity(cwdIdentity),
+      })}\n`,
+      "utf8",
+    );
+
+    const deltas: Array<import("../../agents/types").SessionDelta> = [];
+    const spawned: ScriptedClaudeTransport[] = [];
+    const driver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      managedIdleTimeoutMs: 25,
+      createStreamClient: (opts) => {
+        const transport = new ScriptedClaudeTransport({
+          onControlSend: (req, reqId, tr) => {
+            if (req.subtype === "set_permission_mode") {
+              queueMicrotask(() => {
+                tr.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { mode: req.mode },
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        spawned.push(transport);
+        return new ClaudeStreamClient({ ...opts, transport });
+      },
+    });
+    driver.startWatching(
+      (delta) => deltas.push(delta),
+      () => undefined,
+    );
+
+    try {
+      await driver.sendMessage(sessId, { text: "Turn 1" });
+      await new Promise((r) => setTimeout(r, 30));
+      const upserts = deltas.filter(
+        (d) => d.type === "session_upsert" && d.session?.nativeId === sessId,
+      );
+      assert.ok(upserts.length > 0);
+      assert.strictEqual(
+        upserts.at(-1)?.session?.capabilities.configureSession,
+        true,
+        "last session_upsert after Claude sendMessage must have configureSession=true",
+      );
+
+      // Queue mid-turn permissionMode upgrade, let Turn 1 finish and idle-release
+      // so Turn 2 takes the cold `acquireSessionRuntime` path.
+      await driver.updateSessionConfig(sessId, {
+        permissionMode: "acceptEdits",
+      });
+      spawned[0].emitResult({ subtype: "success" });
+      for (let i = 0; i < 60 && !spawned[0].closed; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.strictEqual(spawned[0].closed, true);
+
+      await driver.sendMessage(sessId, { text: "Cold Turn 2" });
+      assert.strictEqual(spawned.length, 2);
+      const jsonlAfterCold = await fs.readFile(sessionPath, "utf8");
+      assert.strictEqual(
+        jsonlAfterCold.includes('"podiumForkExplicitMode":"acceptEdits"'),
+        true,
+        "cold resume must persist confirmed deferred pre-turn fork permissionMode",
+      );
+
+      // 3. Disposal during cold `persistPreTurnForkModeIfNeeded` must close
+      //    the connecting client and never register it in `runtimes`.
+      const disposeSessId = "98989898-9898-4989-8989-989898989899";
+      const disposeSessionPath = await writeClaudeSession(
+        tmpDir,
+        disposeSessId,
+        { cwd: workspaceDir },
+      );
+      await fs.appendFile(
+        disposeSessionPath,
+        `${JSON.stringify({
+          type: "custom-title",
+          customTitle: "Dispose Fork Claude Session",
+          sessionId: disposeSessId,
+          podiumForkSafeMode: "default",
+          podiumForkCwdIdentity: serializeCwdIdentity(cwdIdentity),
+        })}\n`,
+        "utf8",
+      );
+      const disposeDriver = new ClaudeDriver({
+        getClaudeHome: () => tmpDir,
+        checkCliAvailable: async () => true,
+        isPidAlive: () => false,
+        managedIdleTimeoutMs: 60_000,
+        createStreamClient: (opts) => {
+          const tr = new ScriptedClaudeTransport({
+            onControlSend: (req, reqId, transport) => {
+              if (req.subtype === "set_permission_mode") {
+                queueMicrotask(() => {
+                  transport.emit({
+                    type: "control_response",
+                    response: {
+                      subtype: "success",
+                      request_id: reqId,
+                      response: { mode: req.mode },
+                    },
+                  });
+                });
+                return true;
+              }
+              return false;
+            },
+          });
+          spawned.push(tr);
+          return new ClaudeStreamClient({ ...opts, transport: tr });
+        },
+      });
+      await disposeDriver.updateSessionConfig(disposeSessId, {
+        permissionMode: "acceptEdits",
+      });
+      let releasePersist: (() => void) | undefined;
+      (
+        disposeDriver as unknown as {
+          persistPreTurnForkModeIfNeeded: () => Promise<void>;
+        }
+      ).persistPreTurnForkModeIfNeeded = () =>
+        new Promise<void>((resolve) => {
+          releasePersist = resolve;
+        });
+      const coldSend = disposeDriver.sendMessage(disposeSessId, {
+        text: "Dispose during fork persist",
+      });
+      for (let i = 0; i < 40 && !releasePersist; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(
+        releasePersist,
+        "expected cold resume to pause on fork persist",
+      );
+      disposeDriver.dispose();
+      assert.strictEqual(
+        spawned.at(-1)?.closed,
+        true,
+        "dispose() must close client tracked in connectingClients during fork persistence",
+      );
+      releasePersist();
+      await assert.rejects(
+        coldSend,
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+      const rtMap = (
+        disposeDriver as unknown as { runtimes: Map<string, unknown> }
+      ).runtimes;
+      assert.strictEqual(
+        rtMap.has(disposeSessId),
+        false,
+        "disposed ClaudeDriver must never register runtime after fork persistence",
+      );
     } finally {
       driver.dispose();
     }

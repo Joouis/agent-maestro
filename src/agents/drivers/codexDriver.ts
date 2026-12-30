@@ -355,33 +355,55 @@ function codexPermissionModeToThreadStartArgs(permissionMode: string):
   }
 }
 
-function codexPermissionModeToTurnOverrides(permissionMode: string):
+function codexPermissionModeToTurnOverrides(
+  permissionMode: string,
+  options?: { confirmedApprovalPolicy?: string },
+):
   | {
-      approvalPolicy: "on-request" | "never";
+      approvalPolicy: "on-request" | "untrusted" | "never";
       sandboxPolicy:
         | { type: "readOnly" }
         | { type: "workspaceWrite" }
         | { type: "dangerFullAccess" };
     }
   | undefined {
+  const preservedApproval =
+    options?.confirmedApprovalPolicy === "on-request" ||
+    options?.confirmedApprovalPolicy === "untrusted" ||
+    options?.confirmedApprovalPolicy === "never"
+      ? options.confirmedApprovalPolicy
+      : undefined;
   switch (permissionMode) {
     case "read-only":
       return {
-        approvalPolicy: "on-request",
+        approvalPolicy: preservedApproval ?? "on-request",
         sandboxPolicy: { type: "readOnly" },
       };
     case "workspace-write":
       return {
-        approvalPolicy: "on-request",
+        approvalPolicy: preservedApproval ?? "on-request",
         sandboxPolicy: { type: "workspaceWrite" },
       };
     case "full-access":
       return {
-        approvalPolicy: "never",
+        approvalPolicy: preservedApproval ?? "never",
         sandboxPolicy: { type: "dangerFullAccess" },
       };
     default:
       return undefined;
+  }
+}
+
+function codexPermissionModeRank(permissionMode: string | undefined): number {
+  switch (permissionMode) {
+    case "read-only":
+      return 0;
+    case "workspace-write":
+      return 1;
+    case "full-access":
+      return 2;
+    default:
+      return -1;
   }
 }
 
@@ -527,6 +549,35 @@ interface ThreadRuntimeState {
   connSeq: number;
   status: SessionStatus;
   activeTurnId?: string;
+  /**
+   * Confirmed `thread/settings/update` (or `thread/settings/updated`) values
+   * that have not yet been observed in a subsequent rollout `turn_context` on
+   * disk. Protects `runtimeConfigSnapshots` from being reverted by the active
+   * turn's older `turn_context` and re-seeds `pendingConfigOverrides` if this
+   * managed child idle-releases before another turn writes them to disk.
+   */
+  unpersistedSettings?: SessionConfig;
+  /**
+   * Fields whose live runtime state became uncertain after an ambiguous
+   * mid-turn `thread/settings/update` failure (timeout / transport error) or
+   * failed mid-turn pre-turn fork sidecar persistence while the running child
+   * stays alive. Scoped per field so e.g. an effort-only timeout never rewrites
+   * an untouched `approvalPolicy: "untrusted"` thread.
+   */
+  uncertainSettingsFields?: Set<keyof SessionConfig>;
+  /**
+   * Last confirmed wire `approvalPolicy` on this live Codex runtime (e.g.
+   * `"untrusted"` vs `"on-request"` vs `"never"`). Preserved across uncertain
+   * permission recovery so a timed-out `read-only` edit on an `"untrusted"`
+   * thread never weakens approval handling to `"on-request"`.
+   */
+  confirmedApprovalPolicy?: string;
+  /**
+   * True when cold `thread/resume` during `resumeSessionQueue` did not confirm
+   * every requested override (including a pre-turn fork sidecar's required
+   * sandbox), so an auto-started turn cannot be reconciled as cleanly configured.
+   */
+  unconfirmedResumeOverrides?: boolean;
   idleTimer?: NodeJS.Timeout;
   /** File paths cached from `item/started` / `item/fileChange/patchUpdated` keyed by itemId. */
   fileChangePathsByItemId: Map<string, string[]>;
@@ -1092,6 +1143,7 @@ export class CodexRolloutNormalizer {
   private title = "";
   private config: SessionConfig = {};
   private hasTurnContextFlag = false;
+  private turnContextCount = 0;
   private forkedFromId: string | undefined;
   private currentTurnId: string | undefined;
   private readonly started = new Map<string | undefined, number>();
@@ -1131,6 +1183,7 @@ export class CodexRolloutNormalizer {
     updatedAt: string;
     lastTurnSignal?: "running" | "idle";
     hasTurnContext: boolean;
+    turnContextCount: number;
     forkedFromId?: string;
   } {
     return {
@@ -1142,6 +1195,7 @@ export class CodexRolloutNormalizer {
       updatedAt: this.updatedAt,
       lastTurnSignal: this.lastTurnSignal,
       hasTurnContext: this.hasTurnContextFlag,
+      turnContextCount: this.turnContextCount,
       ...(this.forkedFromId ? { forkedFromId: this.forkedFromId } : {}),
     };
   }
@@ -1184,6 +1238,7 @@ export class CodexRolloutNormalizer {
         return [];
       case "turn_context": {
         this.hasTurnContextFlag = true;
+        this.turnContextCount += 1;
         const extracted = extractTurnContextConfig(payload);
         if (extracted.model) {
           this.config.model = extracted.model;
@@ -3356,6 +3411,18 @@ export class CodexDriver implements AgentDriver {
       (runtime !== undefined &&
         (runtime.status === "running" || Boolean(runtime.activeTurnId))) ||
       pending.length > 0;
+    const isConfigTransitioning =
+      this.pendingRuntimes.has(base.nativeId) ||
+      (this.sendAdmissions.get(base.nativeId) ?? 0) > 0 ||
+      (this.closingSessionGuards.get(base.nativeId)?.size ?? 0) > 0;
+    const canConfigureRunningRuntime =
+      !isConfigTransitioning &&
+      runtime !== undefined &&
+      runtime.mode === "managed" &&
+      runtime.client.isOpen &&
+      pending.length === 0 &&
+      status !== "waiting_approval" &&
+      status !== "waiting_question";
     const capabilities: AgentCapabilities = canWrite
       ? {
           ...INTERACTIVE_CODEX_CAPABILITIES,
@@ -3364,7 +3431,9 @@ export class CodexDriver implements AgentDriver {
           // without needing `thread/resume`, so it works cleanly even mid-turn.
           forkSession: canFork,
           renameSession: true,
-          configureSession: !isBusyWithTurn,
+          configureSession:
+            !isConfigTransitioning &&
+            (!isBusyWithTurn || canConfigureRunningRuntime),
           createSession: true,
           deleteSession: !isBusyWithTurn && controlMode !== "attached",
         }
@@ -3863,7 +3932,6 @@ export class CodexDriver implements AgentDriver {
         status: "running",
         capabilities: {
           ...INTERACTIVE_CODEX_CAPABILITIES,
-          configureSession: false,
         },
         ...(initialConfig ? { config: initialConfig } : {}),
         createdAt: nowIso,
@@ -3904,64 +3972,73 @@ export class CodexDriver implements AgentDriver {
       }
 
       let turnRes: Record<string, unknown> | undefined;
+      const releaseCreateAdmission = this.reserveSendAdmission(nativeId);
       try {
-        turnRes = asRecord(await client.request("turn/start", turnStartParams));
-      } catch (error) {
-        const isUncertain =
-          !this.disposed &&
-          error instanceof CodexRpcError &&
-          (error.code === JSON_RPC_ERROR_TIMEOUT ||
-            error.code === JSON_RPC_ERROR_TRANSPORT_CLOSED);
+        try {
+          turnRes = asRecord(
+            await client.request("turn/start", turnStartParams),
+          );
+        } catch (error) {
+          const isUncertain =
+            !this.disposed &&
+            error instanceof CodexRpcError &&
+            (error.code === JSON_RPC_ERROR_TIMEOUT ||
+              error.code === JSON_RPC_ERROR_TRANSPORT_CLOSED);
 
-        if (isUncertain) {
-          const translated = this.translateRpcError(error);
-          if (client.isOpen && !runtime.activeTurnId) {
-            this.scheduleUncertainTurnReconcile(nativeId, runtime);
+          if (isUncertain) {
+            const translated = this.translateRpcError(error);
+            if (client.isOpen && !runtime.activeTurnId) {
+              this.scheduleUncertainTurnReconcile(nativeId, runtime);
+            }
+            throw new AgentControlError(translated.code, translated.message, {
+              uncertainDispatch: true,
+              sessionId: makeSessionId("codex", nativeId),
+            });
           }
-          throw new AgentControlError(translated.code, translated.message, {
-            uncertainDispatch: true,
-            sessionId: makeSessionId("codex", nativeId),
-          });
+
+          // Definite pre-dispatch rejection or driver disposal: tear down cleanly.
+          if (this.runtimes.get(nativeId) === runtime) {
+            this.clearIdleTimer(runtime);
+            this.runtimes.delete(nativeId);
+          }
+          this.createdSessions.delete(nativeId);
+          this.runtimeConfigSnapshots.delete(nativeId);
+          this.retainClosingGuard(nativeId, client);
+          client.close();
+          throw this.translateRpcError(error);
         }
 
-        // Definite pre-dispatch rejection or driver disposal: tear down cleanly.
-        if (this.runtimes.get(nativeId) === runtime) {
-          this.clearIdleTimer(runtime);
-          this.runtimes.delete(nativeId);
+        if (this.disposed) {
+          if (this.runtimes.get(nativeId) === runtime) {
+            this.clearIdleTimer(runtime);
+            this.runtimes.delete(nativeId);
+          }
+          this.createdSessions.delete(nativeId);
+          this.runtimeConfigSnapshots.delete(nativeId);
+          this.retainClosingGuard(nativeId, client);
+          client.close();
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Codex driver has been disposed",
+          );
         }
-        this.createdSessions.delete(nativeId);
-        this.runtimeConfigSnapshots.delete(nativeId);
-        this.retainClosingGuard(nativeId, client);
-        client.close();
-        throw this.translateRpcError(error);
+
+        const turnRec = asRecord(turnRes?.turn);
+        const turnId = asString(turnRec?.id) ?? asString(turnRes?.turnId);
+        // Only set `running` / `activeTurnId` if `turn/completed` has not already settled synchronously.
+        if (
+          this.runtimes.get(nativeId) === runtime &&
+          runtime.status === "running" &&
+          turnId &&
+          !runtime.activeTurnId
+        ) {
+          runtime.activeTurnId = turnId;
+        }
+      } finally {
+        releaseCreateAdmission();
       }
-
-      if (this.disposed) {
-        if (this.runtimes.get(nativeId) === runtime) {
-          this.clearIdleTimer(runtime);
-          this.runtimes.delete(nativeId);
-        }
-        this.createdSessions.delete(nativeId);
-        this.runtimeConfigSnapshots.delete(nativeId);
-        this.retainClosingGuard(nativeId, client);
-        client.close();
-        throw new AgentControlError(
-          "runtime_unavailable",
-          "Codex driver has been disposed",
-        );
-      }
-
       const turnRec = asRecord(turnRes?.turn);
       const turnId = asString(turnRec?.id) ?? asString(turnRes?.turnId);
-      // Only set `running` / `activeTurnId` if `turn/completed` has not already settled synchronously.
-      if (
-        this.runtimes.get(nativeId) === runtime &&
-        runtime.status === "running" &&
-        turnId &&
-        !runtime.activeTurnId
-      ) {
-        runtime.activeTurnId = turnId;
-      }
 
       // If a synchronous `turn/completed(failed)` or transport close already
       // tore down this fileless session before `turn/start` resumed, do NOT
@@ -4861,6 +4938,9 @@ export class CodexDriver implements AgentDriver {
       const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
       if (remaining <= 0) {
         this.sendAdmissions.delete(nativeId);
+        if (!this.disposed) {
+          void this.emitSessionUpdateForThread(nativeId);
+        }
       } else {
         this.sendAdmissions.set(nativeId, remaining);
       }
@@ -5126,38 +5206,90 @@ export class CodexDriver implements AgentDriver {
 
       try {
         const pendingOverride = this.pendingConfigOverrides.get(nativeId);
+        const activeForkSidecar = !this.hasRolloutTurnContext(nativeId)
+          ? this.forkSidecars.get(nativeId)
+          : undefined;
         const effectiveForkPermMode =
           this.resolveEffectiveForkPermissionMode(nativeId);
+        const uncertainFields = runtime.uncertainSettingsFields;
+        const cachedSnapshot = uncertainFields?.size
+          ? this.runtimeConfigSnapshots.get(nativeId)
+          : undefined;
         const turnStartParams: Record<string, unknown> = {
           threadId: nativeId,
           input: wireInput,
         };
-        if (pendingOverride?.model) {
-          turnStartParams.model = pendingOverride.model;
+        const modelForTurn =
+          pendingOverride?.model ??
+          (uncertainFields?.has("model") ? cachedSnapshot?.model : undefined);
+        if (modelForTurn) {
+          turnStartParams.model = modelForTurn;
         }
-        if (pendingOverride?.effort) {
-          turnStartParams.effort = pendingOverride.effort;
+        const effortForTurn =
+          pendingOverride?.effort ??
+          (uncertainFields?.has("effort") ? cachedSnapshot?.effort : undefined);
+        if (effortForTurn) {
+          turnStartParams.effort = effortForTurn;
         }
         // For pre-turn forks, the freshly re-read sidecar (`effectiveForkPermMode`)
         // is authoritative over any stale in-memory `pendingConfigOverrides` so
         // another host's downgrade is never overridden by an older local cache.
-        const permissionModeForTurn =
+        const explicitPermissionModeForTurn =
           effectiveForkPermMode ?? pendingOverride?.permissionMode;
+        const permissionModeForTurn =
+          explicitPermissionModeForTurn ??
+          (uncertainFields?.has("permissionMode")
+            ? cachedSnapshot?.permissionMode
+            : undefined);
+        // Preserve a confirmed `"untrusted"` wire `approvalPolicy` when
+        // recovering an uncertain field OR re-asserting the same sandbox
+        // baseline (e.g. pre-turn fork Turn 1 whose sidecar matches the resumed
+        // thread's sandbox) without a new user permission override. Never
+        // preserve inherited `"never"` on a safe pre-turn fork even after an
+        // ambiguous settings timeout marks `permissionMode` uncertain.
+        const forkDisallowsNever =
+          Boolean(activeForkSidecar) &&
+          permissionModeForTurn !== "full-access" &&
+          runtime.confirmedApprovalPolicy === "never";
+        const currentSnapshot = this.runtimeConfigSnapshots.get(nativeId);
+        const sameSandboxUntrusted =
+          permissionModeForTurn !== undefined &&
+          permissionModeForTurn === currentSnapshot?.permissionMode &&
+          runtime.confirmedApprovalPolicy === "untrusted";
+        const preserveConfirmedApproval =
+          !forkDisallowsNever &&
+          !pendingOverride?.permissionMode &&
+          (!explicitPermissionModeForTurn ||
+            Boolean(uncertainFields?.has("permissionMode")) ||
+            sameSandboxUntrusted);
+        let appliedApprovalPolicy: string | undefined;
         if (permissionModeForTurn) {
           const permOverrides = codexPermissionModeToTurnOverrides(
             permissionModeForTurn,
+            {
+              confirmedApprovalPolicy: preserveConfirmedApproval
+                ? runtime.confirmedApprovalPolicy
+                : undefined,
+            },
           );
           if (permOverrides) {
             turnStartParams.approvalPolicy = permOverrides.approvalPolicy;
             turnStartParams.sandboxPolicy = permOverrides.sandboxPolicy;
+            appliedApprovalPolicy = permOverrides.approvalPolicy;
           }
         }
 
         const res = asRecord(
           await runtime.client.request("turn/start", turnStartParams),
         );
+        if (appliedApprovalPolicy) {
+          runtime.confirmedApprovalPolicy = appliedApprovalPolicy;
+        }
         const appliedConfig = mergeConfigValues(
-          pendingOverride,
+          {
+            ...(modelForTurn ? { model: modelForTurn } : {}),
+            ...(effortForTurn ? { effort: effortForTurn } : {}),
+          },
           permissionModeForTurn
             ? { permissionMode: permissionModeForTurn }
             : undefined,
@@ -5170,6 +5302,11 @@ export class CodexDriver implements AgentDriver {
               appliedConfig,
             ) ?? appliedConfig,
           );
+          if (runtime.mode === "managed") {
+            runtime.unpersistedSettings =
+              mergeConfigValues(runtime.unpersistedSettings, appliedConfig) ??
+              appliedConfig;
+          }
         }
         if (
           pendingOverride &&
@@ -5180,6 +5317,20 @@ export class CodexDriver implements AgentDriver {
         const turnRec = asRecord(res?.turn);
         const turnId = asString(turnRec?.id) ?? asString(res?.turnId);
         runtime.status = "running";
+        if (runtime.uncertainSettingsFields) {
+          if (modelForTurn) {
+            runtime.uncertainSettingsFields.delete("model");
+          }
+          if (effortForTurn) {
+            runtime.uncertainSettingsFields.delete("effort");
+          }
+          if (permissionModeForTurn) {
+            runtime.uncertainSettingsFields.delete("permissionMode");
+          }
+          if (runtime.uncertainSettingsFields.size === 0) {
+            runtime.uncertainSettingsFields = undefined;
+          }
+        }
         if (turnId) {
           runtime.activeTurnId = turnId;
         }
@@ -5632,12 +5783,14 @@ export class CodexDriver implements AgentDriver {
    * Applies any pending model/effort/permission overrides onto an already-loaded
    * Codex runtime using experimental `thread/settings/update`.
    *
-   * - `strict: true` (used before `thread/queue/start` and `thread/queue/add`):
+   * - `strict: true` (used before `thread/queue/start`, `thread/queue/add`,
+   *   mid-turn `updateSessionConfig`, and pre-turn fork permission commits):
    *   fails closed on ANY error (including unsupported CLI) so queued turns
    *   never execute under stale/broader permissions.
-   * - `strict: false` (used eagerly inside `updateSessionConfig`): ignores
-   *   unsupported-method errors to preserve deferred `turn/start` behavior on
-   *   older CLIs, while rethrowing real RPC errors so the caller rolls back.
+   * - `strict: false` (used eagerly inside idle non-fork `updateSessionConfig`):
+   *   ignores unsupported-method errors to preserve deferred `turn/start`
+   *   behavior on older CLIs, while rethrowing real RPC errors so the caller
+   *   rolls back.
    */
   private async applyPendingConfigOverridesToLoadedRuntime(
     runtime: ThreadRuntimeState,
@@ -5657,26 +5810,53 @@ export class CodexDriver implements AgentDriver {
       await this.loadForkSidecar(nativeId, { fresh: true, strict: true });
     }
     const pendingOverride = this.pendingConfigOverrides.get(nativeId);
-    const effectiveForkPermMode =
-      this.resolveEffectiveForkPermissionMode(nativeId);
+    const activeForkSidecar = !this.hasRolloutTurnContext(nativeId)
+      ? this.forkSidecars.get(nativeId)
+      : undefined;
+    const effectiveForkPermMode = activeForkSidecar
+      ? (activeForkSidecar.explicitPermissionMode ??
+        activeForkSidecar.safePermissionMode)
+      : undefined;
+    const currentConfig = this.runtimeConfigSnapshots.get(nativeId);
+    const uncertainFields = runtime.uncertainSettingsFields;
+    const modelUncertain = Boolean(uncertainFields?.has("model"));
+    const effortUncertain = Boolean(uncertainFields?.has("effort"));
+    const permUncertain = Boolean(uncertainFields?.has("permissionMode"));
     // During an explicit `updateSessionConfig` edit, honor the caller's target
     // permissionMode BEFORE committing the sidecar; on all dispatch paths
     // (`enqueueSessionMessage`, `resumeSessionQueue`), keep the freshly loaded
     // pre-turn fork sidecar authoritative over any stale in-memory override.
-    const targetPermissionMode =
+    // For fields marked in `uncertainSettingsFields` after an ambiguous mid-turn
+    // settings failure, fall back to the last confirmed cached value and bypass
+    // equality checks ONLY for those specific fields.
+    const targetModel =
+      pendingOverride?.model ??
+      (modelUncertain ? currentConfig?.model : undefined);
+    const targetEffort =
+      pendingOverride?.effort ??
+      (effortUncertain ? currentConfig?.effort : undefined);
+    const explicitTargetPerm =
       options.explicitPermissionMode ??
       effectiveForkPermMode ??
       pendingOverride?.permissionMode;
-    const currentConfig = this.runtimeConfigSnapshots.get(nativeId);
+    const targetPermissionMode =
+      explicitTargetPerm ??
+      (permUncertain ? currentConfig?.permissionMode : undefined);
     const needsModelUpdate =
-      Boolean(pendingOverride?.model) &&
-      pendingOverride?.model !== currentConfig?.model;
+      Boolean(targetModel) &&
+      (modelUncertain || targetModel !== currentConfig?.model);
     const needsEffortUpdate =
-      Boolean(pendingOverride?.effort) &&
-      pendingOverride?.effort !== currentConfig?.effort;
+      Boolean(targetEffort) &&
+      (effortUncertain || targetEffort !== currentConfig?.effort);
+    const forkDisallowsNever =
+      Boolean(activeForkSidecar) &&
+      targetPermissionMode !== "full-access" &&
+      runtime.confirmedApprovalPolicy === "never";
     const needsPermUpdate =
       Boolean(targetPermissionMode) &&
-      targetPermissionMode !== currentConfig?.permissionMode;
+      (permUncertain ||
+        forkDisallowsNever ||
+        targetPermissionMode !== currentConfig?.permissionMode);
     if (!needsModelUpdate && !needsEffortUpdate && !needsPermUpdate) {
       if (pendingOverride) {
         this.pendingConfigOverrides.delete(nativeId);
@@ -5687,17 +5867,35 @@ export class CodexDriver implements AgentDriver {
     const params: Record<string, unknown> = {
       threadId: nativeId,
     };
-    if (needsModelUpdate && pendingOverride?.model) {
-      params.model = pendingOverride.model;
+    const attemptedFields: Array<keyof SessionConfig> = [];
+    if (needsModelUpdate && targetModel) {
+      params.model = targetModel;
+      attemptedFields.push("model");
     }
-    if (needsEffortUpdate && pendingOverride?.effort) {
-      params.effort = pendingOverride.effort;
+    if (needsEffortUpdate && targetEffort) {
+      params.effort = targetEffort;
+      attemptedFields.push("effort");
     }
+    let appliedApprovalPolicy: string | undefined;
+    const preserveConfirmedApproval =
+      !forkDisallowsNever &&
+      !options.explicitPermissionMode &&
+      !pendingOverride?.permissionMode &&
+      (!explicitTargetPerm || permUncertain);
     if (needsPermUpdate && targetPermissionMode) {
-      const turnPerm = codexPermissionModeToTurnOverrides(targetPermissionMode);
+      const turnPerm = codexPermissionModeToTurnOverrides(
+        targetPermissionMode,
+        {
+          confirmedApprovalPolicy: preserveConfirmedApproval
+            ? runtime.confirmedApprovalPolicy
+            : undefined,
+        },
+      );
       if (turnPerm) {
         params.approvalPolicy = turnPerm.approvalPolicy;
         params.sandboxPolicy = turnPerm.sandboxPolicy;
+        appliedApprovalPolicy = turnPerm.approvalPolicy;
+        attemptedFields.push("permissionMode");
       }
     }
 
@@ -5713,12 +5911,45 @@ export class CodexDriver implements AgentDriver {
           "Installed Codex CLI does not support updating settings on a loaded thread before starting queued messages (thread/settings/update).",
         );
       }
-      throw this.translateRpcError(error);
+      const translated = this.translateRpcError(error);
+      const isAmbiguous =
+        !(error instanceof AgentControlError) ||
+        translated.code === "runtime_unavailable" ||
+        translated.code === "endpoint_outcome_unknown" ||
+        Boolean(translated.uncertainDispatch);
+      if (
+        isAmbiguous &&
+        (runtime.status === "running" || Boolean(runtime.activeTurnId)) &&
+        attemptedFields.length > 0
+      ) {
+        const set =
+          runtime.uncertainSettingsFields ?? new Set<keyof SessionConfig>();
+        for (const field of attemptedFields) {
+          set.add(field);
+        }
+        runtime.uncertainSettingsFields = set;
+      }
+      throw translated;
     }
 
+    if (appliedApprovalPolicy) {
+      runtime.confirmedApprovalPolicy = appliedApprovalPolicy;
+    }
+
+    if (runtime.uncertainSettingsFields) {
+      for (const field of attemptedFields) {
+        runtime.uncertainSettingsFields.delete(field);
+      }
+      if (runtime.uncertainSettingsFields.size === 0) {
+        runtime.uncertainSettingsFields = undefined;
+      }
+    }
     const applied = mergeConfigValues(
-      pendingOverride,
-      targetPermissionMode
+      {
+        ...(needsModelUpdate && targetModel ? { model: targetModel } : {}),
+        ...(needsEffortUpdate && targetEffort ? { effort: targetEffort } : {}),
+      },
+      needsPermUpdate && targetPermissionMode
         ? { permissionMode: targetPermissionMode }
         : undefined,
     );
@@ -5728,6 +5959,10 @@ export class CodexDriver implements AgentDriver {
         mergeConfigValues(this.runtimeConfigSnapshots.get(nativeId), applied) ??
           applied,
       );
+      if (runtime.mode === "managed") {
+        runtime.unpersistedSettings =
+          mergeConfigValues(runtime.unpersistedSettings, applied) ?? applied;
+      }
     }
     if (
       pendingOverride &&
@@ -6448,18 +6683,187 @@ export class CodexDriver implements AgentDriver {
         // runtime cannot be closed mid-RPC.
         this.clearIdleTimer(runtime);
 
+        // If cold managed `thread/resume` did NOT confirm all requested
+        // overrides (including a pre-turn fork sidecar restriction), remember
+        // that before `applyPendingConfigOverridesToLoadedRuntime` consumes
+        // `pendingConfigOverrides`. If the CLI already auto-started (or
+        // consumed) the queued head during `thread/resume`, the head ran under
+        // stale settings before Podium's follow-up `thread/settings/update`
+        // arrived, so we still reconcile runtime/turn state (keeping Stop
+        // working and preserving 409 `queue_conflict` if the head was deleted)
+        // and then fail closed instead of reporting a clean start.
+        const coldHadUnconfirmedOverridesAfterResume =
+          wasCold &&
+          runtime.mode === "managed" &&
+          Boolean(runtime.unconfirmedResumeOverrides);
+        runtime.unconfirmedResumeOverrides = undefined;
+        const coldAutoStartedUnconfirmed =
+          coldHadUnconfirmedOverridesAfterResume &&
+          runtime.status === "running";
+
+        const activeRuntime = runtime;
+        const findColdOriginalHeadInRecentTurns = async (): Promise<{
+          matched: boolean;
+          inProgressTurnId?: string;
+        }> => {
+          if (!coldOriginalHead) {
+            return { matched: false };
+          }
+          const turns = asRecord(
+            await activeRuntime.client.request("thread/turns/list", {
+              threadId: nativeId,
+              limit: 5,
+              sortDirection: "desc",
+              itemsView: "full",
+            }),
+          );
+          const turnData = Array.isArray(turns?.data) ? turns.data : [];
+          for (const turn of turnData) {
+            const turnRec = asRecord(turn);
+            const turnItems = Array.isArray(turnRec?.items)
+              ? turnRec.items
+              : [];
+            for (const entry of turnItems) {
+              const itemRec = asRecord(entry);
+              if (itemRec?.type !== "userMessage") {
+                continue;
+              }
+              // When `clientMessageId` is known, require an exact `clientId`
+              // match (never fall back to text matching, which could match
+              // an unrelated older prompt with identical text like "continue").
+              const matchedHead = coldOriginalHead.clientMessageId
+                ? asString(itemRec.clientId) ===
+                  coldOriginalHead.clientMessageId
+                : matchesCodexReply(itemRec.content, coldOriginalHead.text);
+              if (matchedHead) {
+                const status = asString(turnRec?.status);
+                const inProgressTurnId =
+                  status === "inProgress" || status === "in_progress"
+                    ? asString(turnRec?.id)
+                    : undefined;
+                return { matched: true, inProgressTurnId };
+              }
+            }
+          }
+          return { matched: false };
+        };
+        const reconcileColdActiveTurnBestEffort = async (): Promise<void> => {
+          let observedTurnId = activeRuntime.activeTurnId;
+          try {
+            const latestTurn = await this.inspectLatestTurn(
+              activeRuntime.client,
+              nativeId,
+            );
+            if (latestTurn.kind === "in_progress") {
+              activeRuntime.status = "running";
+              activeRuntime.activeTurnId = latestTurn.turnId;
+              observedTurnId = latestTurn.turnId;
+              this.interruptedQueueThreads.delete(nativeId);
+            }
+          } catch {
+            // Best-effort turnId capture so Stop remains available.
+          }
+          if (!observedTurnId && coldOriginalHead) {
+            try {
+              const found = await findColdOriginalHeadInRecentTurns();
+              if (found.matched) {
+                this.interruptedQueueThreads.delete(nativeId);
+                if (found.inProgressTurnId) {
+                  activeRuntime.status = "running";
+                  activeRuntime.activeTurnId = found.inProgressTurnId;
+                }
+              }
+            } catch {
+              // Best-effort fallback when settings correction fails.
+            }
+          }
+          try {
+            const remaining = await this.fetchAllCodexQueuedItems(
+              activeRuntime.client,
+              nativeId,
+            );
+            const session = await this.getSession(nativeId);
+            const snapshot = this.buildCodexQueueSnapshot(
+              nativeId,
+              remaining,
+              session,
+              { bumpRevision: true },
+            );
+            this.onQueueStateChangedCb?.(nativeId, snapshot);
+          } catch {
+            this.scheduleQueueStateRefresh(nativeId);
+          }
+          void this.emitSessionUpdateForThread(nativeId);
+        };
+
         // Apply any pending config/permission overrides strictly BEFORE starting
         // the next queued item (critical for daemon-attached threads where
-        // `thread/resume` ignores permission/config overrides).
-        await this.applyPendingConfigOverridesToLoadedRuntime(
-          runtime,
-          nativeId,
-          {
-            strict: true,
-          },
-        );
+        // `thread/resume` ignores permission/config overrides). If settings
+        // correction fails after a cold `thread/resume`, still reconcile any
+        // auto-started active turn and publish updated queue/session state so
+        // Stop remains available before rethrowing the settings failure.
+        try {
+          await this.applyPendingConfigOverridesToLoadedRuntime(
+            runtime,
+            nativeId,
+            {
+              strict: true,
+            },
+          );
+        } catch (settingsError) {
+          if (wasCold && runtime.client.isOpen) {
+            void this.ensureActiveTail(nativeId);
+            await reconcileColdActiveTurnBestEffort();
+          }
+          throw settingsError;
+        }
 
         void this.ensureActiveTail(nativeId);
+
+        const refreshQueueAndThrowAutoStartWarning = async (
+          skipTurnProbe = false,
+        ): Promise<never> => {
+          if (!skipTurnProbe && !activeRuntime.activeTurnId) {
+            try {
+              const latestTurn = await this.inspectLatestTurn(
+                activeRuntime.client,
+                nativeId,
+              );
+              if (latestTurn.kind === "in_progress") {
+                activeRuntime.status = "running";
+                activeRuntime.activeTurnId = latestTurn.turnId;
+              }
+            } catch {
+              // Best-effort turnId capture so Stop remains available.
+            }
+          }
+          try {
+            const remaining = await this.fetchAllCodexQueuedItems(
+              activeRuntime.client,
+              nativeId,
+            );
+            const session = await this.getSession(nativeId);
+            const snapshot = this.buildCodexQueueSnapshot(
+              nativeId,
+              remaining,
+              session,
+              { bumpRevision: true },
+            );
+            this.onQueueStateChangedCb?.(nativeId, snapshot);
+          } catch {
+            this.scheduleQueueStateRefresh(nativeId);
+          }
+          void this.emitSessionUpdateForThread(nativeId);
+          throw new AgentControlError(
+            "unsupported",
+            "Codex CLI auto-started the queued turn during thread/resume before confirming all pending configuration overrides; updated settings will apply to subsequent turns.",
+          );
+        };
+
+        if (coldAutoStartedUnconfirmed) {
+          this.interruptedQueueThreads.delete(nativeId);
+          await refreshQueueAndThrowAutoStartWarning();
+        }
 
         try {
           const startRes = asRecord(
@@ -6478,6 +6882,9 @@ export class CodexDriver implements AgentDriver {
           // Cold `thread/resume` may have already started (and even consumed the
           // sole queued item) right before `thread/queue/start` arrived; confirm
           // whether a turn is now active or the pre-existing head actually ran.
+          // Always reconcile runtime state / `409 queue_conflict` first so Stop
+          // works and concurrently deleted queues are never misreported, then
+          // fail closed if `thread/resume` left requested overrides unconfirmed.
           const canReconcileColdEmpty =
             wasCold &&
             Boolean(coldOriginalHead) &&
@@ -6495,55 +6902,17 @@ export class CodexDriver implements AgentDriver {
               this.interruptedQueueThreads.delete(nativeId);
               runtime.status = "running";
               runtime.activeTurnId = latestTurn.turnId;
+              if (coldHadUnconfirmedOverridesAfterResume) {
+                await refreshQueueAndThrowAutoStartWarning();
+              }
             } else {
               let headConfirmedInHistory = !canReconcileColdEmpty;
               let matchedInProgressTurnId: string | undefined;
               if (canReconcileColdEmpty && coldOriginalHead) {
                 try {
-                  const turns = asRecord(
-                    await runtime.client.request("thread/turns/list", {
-                      threadId: nativeId,
-                      limit: 5,
-                      sortDirection: "desc",
-                      itemsView: "full",
-                    }),
-                  );
-                  const turnData = Array.isArray(turns?.data) ? turns.data : [];
-                  for (const turn of turnData) {
-                    const turnRec = asRecord(turn);
-                    const turnItems = Array.isArray(turnRec?.items)
-                      ? turnRec.items
-                      : [];
-                    for (const entry of turnItems) {
-                      const itemRec = asRecord(entry);
-                      if (itemRec?.type !== "userMessage") {
-                        continue;
-                      }
-                      // When `clientMessageId` is known, require an exact `clientId`
-                      // match (never fall back to text matching, which could match
-                      // an unrelated older prompt with identical text like "continue").
-                      const matchedHead = coldOriginalHead.clientMessageId
-                        ? asString(itemRec.clientId) ===
-                          coldOriginalHead.clientMessageId
-                        : matchesCodexReply(
-                            itemRec.content,
-                            coldOriginalHead.text,
-                          );
-                      if (matchedHead) {
-                        headConfirmedInHistory = true;
-                        if (
-                          asString(turnRec?.status) === "inProgress" ||
-                          asString(turnRec?.status) === "in_progress"
-                        ) {
-                          matchedInProgressTurnId = asString(turnRec?.id);
-                        }
-                        break;
-                      }
-                    }
-                    if (headConfirmedInHistory) {
-                      break;
-                    }
-                  }
+                  const found = await findColdOriginalHeadInRecentTurns();
+                  headConfirmedInHistory = found.matched;
+                  matchedInProgressTurnId = found.inProgressTurnId;
                 } catch {
                   headConfirmedInHistory = false;
                 }
@@ -6573,7 +6942,11 @@ export class CodexDriver implements AgentDriver {
               if (matchedInProgressTurnId) {
                 runtime.status = "running";
                 runtime.activeTurnId = matchedInProgressTurnId;
-              } else {
+              }
+              if (coldHadUnconfirmedOverridesAfterResume) {
+                await refreshQueueAndThrowAutoStartWarning(true);
+              }
+              if (!matchedInProgressTurnId) {
                 const remaining = await this.fetchAllCodexQueuedItems(
                   runtime.client,
                   nativeId,
@@ -6863,6 +7236,9 @@ export class CodexDriver implements AgentDriver {
         current.delete(client);
         if (current.size === 0) {
           this.closingSessionGuards.delete(nativeId);
+          if (!this.disposed) {
+            void this.emitSessionUpdateForThread(nativeId);
+          }
         }
       });
   }
@@ -7659,45 +8035,60 @@ export class CodexDriver implements AgentDriver {
         lock.reason ?? BUSY_LOCK_REASON,
       );
     }
-    const runtime = this.runtimes.get(nativeId);
     if (
-      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.getPendingInteractions(nativeId).length > 0 ||
       this.pendingRuntimes.has(nativeId) ||
-      (runtime &&
-        (runtime.status === "running" ||
-          Boolean(runtime.activeTurnId) ||
-          this.getPendingInteractions(nativeId).length > 0))
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      (this.closingSessionGuards.get(nativeId)?.size ?? 0) > 0
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is starting or waiting for input; wait for completion first",
+      );
+    }
+
+    const filePath = await this.resolveFilePath(nativeId);
+    const createdEntry = this.createdSessions.get(nativeId);
+    if (!filePath && !createdEntry) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    const runtime = this.runtimes.get(nativeId);
+    const hasOpenManagedRuntime = Boolean(
+      runtime?.client.isOpen && runtime.mode === "managed",
+    );
+    const activeBefore = this.activeTails.get(nativeId);
+    let currentSnap: UnifiedSession | undefined;
+    if (activeBefore) {
+      currentSnap = this.decorateSession(activeBefore.session);
+    } else if (filePath) {
+      const indexedBefore = await this.indexFileMetadata(filePath);
+      currentSnap = indexedBefore
+        ? this.decorateSession(indexedBefore.session)
+        : undefined;
+    } else if (createdEntry) {
+      currentSnap = this.decorateSession(createdEntry.session);
+    }
+    if (
+      currentSnap &&
+      (currentSnap.status === "waiting_approval" ||
+        currentSnap.status === "waiting_question" ||
+        (currentSnap.status === "running" && !hasOpenManagedRuntime))
     ) {
       throw new AgentControlError(
         "turn_in_progress",
         "Cannot change configuration while a turn is running; wait for completion first",
       );
     }
-
-    const filePath = await this.resolveFilePath(nativeId);
-    if (!filePath) {
-      throw new AgentControlError("session_not_found", "Session not found");
-    }
-
-    const activeBefore = this.activeTails.get(nativeId);
-    let currentSnap: UnifiedSession | undefined;
-    if (activeBefore) {
-      currentSnap = this.decorateSession(activeBefore.session);
-    } else {
-      const indexedBefore = await this.indexFileMetadata(filePath);
-      currentSnap = indexedBefore
-        ? this.decorateSession(indexedBefore.session)
-        : undefined;
-    }
     if (
-      currentSnap &&
-      (currentSnap.status === "running" ||
-        currentSnap.status === "waiting_approval" ||
-        currentSnap.status === "waiting_question")
+      this.getPendingInteractions(nativeId).length > 0 ||
+      this.pendingRuntimes.has(nativeId) ||
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      (this.closingSessionGuards.get(nativeId)?.size ?? 0) > 0
     ) {
       throw new AgentControlError(
         "turn_in_progress",
-        "Cannot change configuration while a turn is running; wait for completion first",
+        "Cannot change configuration while a turn is starting or waiting for input; wait for completion first",
       );
     }
 
@@ -7710,18 +8101,23 @@ export class CodexDriver implements AgentDriver {
 
     // Prepare pre-turn fork sidecar update in strict mode (re-read fresh from disk
     // so corrupt sidecars fail closed and cross-host updates are respected).
+    let existingForkSidecar: CodexForkSidecar | undefined;
     let pendingForkSidecarUpdate: CodexForkSidecar | undefined;
-    if (patch.permissionMode && !this.hasRolloutTurnContext(nativeId)) {
-      const existingSidecar = await this.loadForkSidecar(nativeId, {
+    if (
+      filePath &&
+      patch.permissionMode &&
+      !this.hasRolloutTurnContext(nativeId)
+    ) {
+      existingForkSidecar = await this.loadForkSidecar(nativeId, {
         fresh: true,
         strict: true,
       });
       if (
-        existingSidecar &&
+        existingForkSidecar &&
         CODEX_ALL_PERMISSION_MODES.has(patch.permissionMode)
       ) {
         pendingForkSidecarUpdate = {
-          ...existingSidecar,
+          ...existingForkSidecar,
           explicitPermissionMode: patch.permissionMode as
             "read-only" | "workspace-write" | "full-access",
         };
@@ -7729,33 +8125,64 @@ export class CodexDriver implements AgentDriver {
     }
 
     const liveRuntime = this.runtimes.get(nativeId);
-    const hasIdleLiveRuntime = Boolean(
+    const isLiveRuntimeRunning = Boolean(
       liveRuntime &&
-      liveRuntime.client.isOpen &&
-      liveRuntime.status !== "running" &&
-      !liveRuntime.activeTurnId &&
-      nextOverride,
+      (liveRuntime.status === "running" || Boolean(liveRuntime.activeTurnId)),
+    );
+    if (isLiveRuntimeRunning && liveRuntime?.mode !== "managed") {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while an externally attached turn is running; wait for completion first",
+      );
+    }
+    const hasOpenLiveRuntime = Boolean(
+      liveRuntime && liveRuntime.client.isOpen && nextOverride,
     );
 
-    if (hasIdleLiveRuntime && liveRuntime && nextOverride) {
+    if (hasOpenLiveRuntime && liveRuntime && nextOverride) {
+      // On a running pre-turn fork, reject permission UPGRADES while Turn 1 is
+      // still active: pushing a broader mode to Codex before the fork sidecar is
+      // durable on disk could let Codex's native queue auto-drain Turn 2 under an
+      // unpersisted higher permission mode if Turn 1 completes mid-write.
+      if (isLiveRuntimeRunning && pendingForkSidecarUpdate) {
+        const baselineForkPerm =
+          existingForkSidecar?.explicitPermissionMode ??
+          existingForkSidecar?.safePermissionMode;
+        const targetForkPerm = pendingForkSidecarUpdate.explicitPermissionMode;
+        if (
+          codexPermissionModeRank(targetForkPerm) >
+          codexPermissionModeRank(baselineForkPerm)
+        ) {
+          throw new AgentControlError(
+            "turn_in_progress",
+            "Cannot widen permissions on a newly forked Codex session while its first turn is still running; wait for completion first",
+          );
+        }
+      }
+
       // Disarm the managed idle-release timer across `thread/settings/update`
       // and pre-turn fork sidecar persistence so the idle client cannot be
       // closed mid-RPC, then restore it in `finally` if still idle and current.
       this.clearIdleTimer(liveRuntime);
+      const previousRuntimeSnapshot = this.runtimeConfigSnapshots.get(nativeId);
+      const previousUnpersisted = liveRuntime.unpersistedSettings;
+      const previousConfirmedApprovalPolicy =
+        liveRuntime.confirmedApprovalPolicy;
       try {
-        // Eagerly push overrides to the idle loaded runtime BEFORE persisting a
-        // pre-turn fork sidecar permission upgrade, so a rejected RPC or mid-RPC
+        // Eagerly push overrides to the loaded runtime BEFORE persisting a
+        // pre-turn fork sidecar permission update, so a rejected RPC or mid-RPC
         // crash can NEVER leave an unapproved mode durable on disk.
-        // For pre-turn fork permission updates, require `thread/settings/update`
-        // strictly (`strict: true`) so an older CLI returning `-32601` cannot
-        // write an unapplied upgrade to disk while the idle runtime stays open.
+        // Require `thread/settings/update` strictly (`strict: true`) whenever a
+        // turn is running (so Codex's native queue drains subsequent turns with
+        // the new settings instead of silently running under stale settings) or
+        // when committing a pre-turn fork permission update.
         this.pendingConfigOverrides.set(nativeId, nextOverride);
         try {
           await this.applyPendingConfigOverridesToLoadedRuntime(
             liveRuntime,
             nativeId,
             {
-              strict: Boolean(pendingForkSidecarUpdate),
+              strict: isLiveRuntimeRunning || Boolean(pendingForkSidecarUpdate),
               explicitPermissionMode: patch.permissionMode,
             },
           );
@@ -7767,47 +8194,173 @@ export class CodexDriver implements AgentDriver {
           }
           // If the `thread/settings/update` outcome was ambiguous (timeout / transport
           // disconnect where Codex may have already applied a broader permission mode),
-          // evict the idle managed runtime + cached settings snapshot so the next turn
+          // evict an IDLE managed runtime + cached settings snapshot so the next turn
           // reloads strictly from durable disk state instead of running with diverged access.
+          // Preserve any earlier confirmed unpersisted settings (e.g. a prior mid-turn
+          // `read-only` downgrade) when the runtime already crashed mid-RPC OR is being
+          // evicted here.
           const isAmbiguousSettingsWrite =
             !(error instanceof AgentControlError) ||
             error.code === "runtime_unavailable" ||
             error.code === "endpoint_outcome_unknown" ||
             Boolean(error.uncertainDispatch);
+          const stillRunning =
+            liveRuntime.status === "running" ||
+            Boolean(liveRuntime.activeTurnId);
+          let evictedOrClosed = this.runtimes.get(nativeId) !== liveRuntime;
           if (isAmbiguousSettingsWrite) {
-            this.runtimeConfigSnapshots.delete(nativeId);
-            if (
-              this.runtimes.get(nativeId) === liveRuntime &&
-              liveRuntime.mode === "managed"
-            ) {
-              this.clearIdleTimer(liveRuntime);
-              this.runtimes.delete(nativeId);
-              this.retainClosingGuard(nativeId, liveRuntime.client);
-              liveRuntime.client.close();
+            if (!stillRunning) {
+              this.runtimeConfigSnapshots.delete(nativeId);
+              if (
+                this.runtimes.get(nativeId) === liveRuntime &&
+                liveRuntime.mode === "managed"
+              ) {
+                this.clearIdleTimer(liveRuntime);
+                this.runtimes.delete(nativeId);
+                this.retainClosingGuard(nativeId, liveRuntime.client);
+                liveRuntime.client.close();
+                evictedOrClosed = true;
+              }
             }
+          }
+          if (evictedOrClosed && liveRuntime.mode === "managed") {
+            this.carryUnpersistedSettingsToPending({
+              ...liveRuntime,
+              unpersistedSettings: previousUnpersisted,
+            });
           }
           throw error;
         }
 
         // Now commit the pre-turn fork sidecar durably. If disk persistence fails
-        // after Codex already accepted the live update, close the diverged idle
-        // runtime so subsequent turns reload strictly from disk rather than
-        // dispatching with an unpersisted/diverged runtime mode.
+        // after Codex already accepted the live update, close an idle runtime or
+        // roll back only the live permission mode on a running child (retaining
+        // any confirmed model/effort changes from the same mixed-field patch).
         if (pendingForkSidecarUpdate) {
           try {
             await this.persistForkSidecar(nativeId, pendingForkSidecarUpdate);
           } catch (err) {
-            if (previousPending) {
-              this.pendingConfigOverrides.set(nativeId, previousPending);
+            const stillRunning =
+              liveRuntime.status === "running" ||
+              Boolean(liveRuntime.activeTurnId);
+            const currentSnapshot = this.runtimeConfigSnapshots.get(nativeId);
+            const rollbackMode =
+              existingForkSidecar?.explicitPermissionMode ??
+              existingForkSidecar?.safePermissionMode ??
+              previousRuntimeSnapshot?.permissionMode;
+            if (stillRunning && this.runtimes.get(nativeId) === liveRuntime) {
+              // Restore only `permissionMode` in `pendingConfigOverrides`,
+              // `runtimeConfigSnapshots`, and `unpersistedSettings`, keeping
+              // any already-confirmed model/effort from this PATCH in sync.
+              if (previousPending?.permissionMode) {
+                this.pendingConfigOverrides.set(
+                  nativeId,
+                  mergeConfigValues(this.pendingConfigOverrides.get(nativeId), {
+                    permissionMode: previousPending.permissionMode,
+                  }) ?? { permissionMode: previousPending.permissionMode },
+                );
+              }
+              const revertedSnapshot: SessionConfig = {
+                ...(currentSnapshot?.model
+                  ? { model: currentSnapshot.model }
+                  : {}),
+                ...(currentSnapshot?.effort
+                  ? { effort: currentSnapshot.effort }
+                  : {}),
+                ...(rollbackMode ? { permissionMode: rollbackMode } : {}),
+              };
+              if (Object.keys(revertedSnapshot).length > 0) {
+                this.runtimeConfigSnapshots.set(nativeId, revertedSnapshot);
+              } else {
+                this.runtimeConfigSnapshots.delete(nativeId);
+              }
+              const revertedUnpersisted: SessionConfig = {
+                ...(liveRuntime.unpersistedSettings?.model
+                  ? { model: liveRuntime.unpersistedSettings.model }
+                  : {}),
+                ...(liveRuntime.unpersistedSettings?.effort
+                  ? { effort: liveRuntime.unpersistedSettings.effort }
+                  : {}),
+                ...(previousUnpersisted?.permissionMode
+                  ? { permissionMode: previousUnpersisted.permissionMode }
+                  : {}),
+              };
+              liveRuntime.unpersistedSettings =
+                Object.keys(revertedUnpersisted).length > 0
+                  ? revertedUnpersisted
+                  : undefined;
+              const rollbackOverrides = rollbackMode
+                ? codexPermissionModeToTurnOverrides(rollbackMode, {
+                    confirmedApprovalPolicy: previousConfirmedApprovalPolicy,
+                  })
+                : undefined;
+              let rolledBack = false;
+              if (rollbackOverrides && liveRuntime.client.isOpen) {
+                try {
+                  await liveRuntime.client.request("thread/settings/update", {
+                    threadId: nativeId,
+                    approvalPolicy: rollbackOverrides.approvalPolicy,
+                    sandboxPolicy: rollbackOverrides.sandboxPolicy,
+                  });
+                  liveRuntime.confirmedApprovalPolicy =
+                    rollbackOverrides.approvalPolicy;
+                  rolledBack = true;
+                } catch {
+                  rolledBack = false;
+                }
+              }
+              if (!rolledBack) {
+                // Restore the last confirmed wire approvalPolicy so a later
+                // uncertain-field re-assertion replays the exact pre-edit policy
+                // (e.g. `"untrusted"` or `"on-request"` on `dangerFullAccess`).
+                liveRuntime.confirmedApprovalPolicy =
+                  previousConfirmedApprovalPolicy;
+                const set =
+                  liveRuntime.uncertainSettingsFields ??
+                  new Set<keyof SessionConfig>();
+                set.add("permissionMode");
+                liveRuntime.uncertainSettingsFields = set;
+              }
             } else {
-              this.pendingConfigOverrides.delete(nativeId);
-            }
-            this.runtimeConfigSnapshots.delete(nativeId);
-            if (this.runtimes.get(nativeId) === liveRuntime) {
-              this.clearIdleTimer(liveRuntime);
-              this.runtimes.delete(nativeId);
-              this.retainClosingGuard(nativeId, liveRuntime.client);
-              liveRuntime.client.close();
+              if (previousPending) {
+                this.pendingConfigOverrides.set(nativeId, previousPending);
+              } else {
+                this.pendingConfigOverrides.delete(nativeId);
+              }
+              this.runtimeConfigSnapshots.delete(nativeId);
+              if (this.runtimes.get(nativeId) === liveRuntime) {
+                this.clearIdleTimer(liveRuntime);
+                this.runtimes.delete(nativeId);
+                this.retainClosingGuard(nativeId, liveRuntime.client);
+                liveRuntime.client.close();
+              }
+              if (liveRuntime.mode === "managed") {
+                // Keep confirmed model/effort (from this or earlier edits) plus
+                // any earlier confirmed permissionMode pending for the next
+                // cold load, letting the newly confirmed model/effort override
+                // any older `previousPending` entries while excluding the
+                // unpersisted fork permission.
+                const carried: SessionConfig = {
+                  ...(liveRuntime.unpersistedSettings?.model
+                    ? { model: liveRuntime.unpersistedSettings.model }
+                    : {}),
+                  ...(liveRuntime.unpersistedSettings?.effort
+                    ? { effort: liveRuntime.unpersistedSettings.effort }
+                    : {}),
+                  ...(previousUnpersisted?.permissionMode
+                    ? { permissionMode: previousUnpersisted.permissionMode }
+                    : {}),
+                };
+                if (Object.keys(carried).length > 0) {
+                  this.carryUnpersistedSettingsToPending(
+                    {
+                      ...liveRuntime,
+                      unpersistedSettings: carried,
+                    },
+                    { preferCarried: true },
+                  );
+                }
+              }
             }
             throw new AgentControlError(
               "runtime_unavailable",
@@ -7849,9 +8402,14 @@ export class CodexDriver implements AgentDriver {
     let updated: UnifiedSession | undefined;
     if (active) {
       updated = this.decorateSession(active.session);
-    } else {
+    } else if (filePath) {
       const indexed = await this.indexFileMetadata(filePath);
       updated = indexed ? this.decorateSession(indexed.session) : undefined;
+    } else {
+      const latestCreated = this.createdSessions.get(nativeId);
+      updated = latestCreated
+        ? this.decorateSession(latestCreated.session)
+        : undefined;
     }
     if (!updated) {
       throw new AgentControlError("session_not_found", "Session not found");
@@ -8084,28 +8642,63 @@ export class CodexDriver implements AgentDriver {
 
     this.lockStates.delete(nativeId);
     this.captureResumeConfig(nativeId, resumeRes);
+    const resumedApprovalPolicy = asString(asRecord(resumeRes)?.approvalPolicy);
     // Keep `pendingConfigOverrides` intact for both `sendMessage` (`turn/start`)
     // and `resumeSessionQueue` (`applyPendingConfigOverridesToLoadedRuntime`,
     // which verifies/pushes via `thread/settings/update` and clears it on success)
     // unless `resumeRes` already confirmed all requested overrides on this fresh
     // managed load (preserving backward compatibility when an older CLI does not
     // implement `thread/settings/update` after `thread/resume` applied config).
+    // Even on partial confirmation (e.g., `thread/resume` applied `read-only`
+    // while omitting `effort`), seed `resumedUnpersisted` per confirmed field so
+    // an early exit or failed `thread/queue/start` still carries confirmed fields
+    // back to `pendingConfigOverrides`.
+    let resumedUnpersisted: SessionConfig | undefined;
+    let unconfirmedResumeOverrides = false;
     if (
       options?.skipColdQueueCheck &&
-      pendingOverride &&
-      this.pendingConfigOverrides.get(nativeId) === pendingOverride
+      (pendingOverride || effectiveResumePermMode)
     ) {
       const resumedConfig = this.runtimeConfigSnapshots.get(nativeId);
-      const modelApplied =
-        !pendingOverride.model ||
-        resumedConfig?.model === pendingOverride.model;
-      const effortApplied =
-        !pendingOverride.effort ||
-        resumedConfig?.effort === pendingOverride.effort;
-      const permApplied =
-        !effectiveResumePermMode ||
-        resumedConfig?.permissionMode === effectiveResumePermMode;
-      if (modelApplied && effortApplied && permApplied) {
+      const confirmedModel =
+        pendingOverride?.model && resumedConfig?.model === pendingOverride.model
+          ? pendingOverride.model
+          : undefined;
+      const confirmedEffort =
+        pendingOverride?.effort &&
+        resumedConfig?.effort === pendingOverride.effort
+          ? pendingOverride.effort
+          : undefined;
+      // A safe pre-turn fork (`effectiveForkPermMode` !== "full-access") never
+      // permits inherited `approvalPolicy: "never"`, even if the sandbox mode
+      // already matches (`workspaceWrite` / `readOnly`).
+      const forkApprovalRejected =
+        Boolean(effectiveForkPermMode) &&
+        effectiveForkPermMode !== "full-access" &&
+        resumedApprovalPolicy === "never";
+      const confirmedPerm =
+        effectiveResumePermMode &&
+        !forkApprovalRejected &&
+        resumedConfig?.permissionMode === effectiveResumePermMode
+          ? effectiveResumePermMode
+          : undefined;
+      resumedUnpersisted = mergeConfigValues(
+        {
+          ...(confirmedModel ? { model: confirmedModel } : {}),
+          ...(confirmedEffort ? { effort: confirmedEffort } : {}),
+        },
+        confirmedPerm ? { permissionMode: confirmedPerm } : undefined,
+      );
+      const allRequestedConfirmed =
+        (!pendingOverride?.model || Boolean(confirmedModel)) &&
+        (!pendingOverride?.effort || Boolean(confirmedEffort)) &&
+        (!effectiveResumePermMode || Boolean(confirmedPerm));
+      unconfirmedResumeOverrides = !allRequestedConfirmed;
+      if (
+        pendingOverride &&
+        this.pendingConfigOverrides.get(nativeId) === pendingOverride &&
+        allRequestedConfirmed
+      ) {
         this.pendingConfigOverrides.delete(nativeId);
       }
     }
@@ -8115,6 +8708,15 @@ export class CodexDriver implements AgentDriver {
       client,
       connSeq,
       status: this.extractInitialRuntimeStatus(resumeRes),
+      ...(resumedUnpersisted
+        ? { unpersistedSettings: resumedUnpersisted }
+        : {}),
+      ...(resumedApprovalPolicy
+        ? { confirmedApprovalPolicy: resumedApprovalPolicy }
+        : {}),
+      ...(unconfirmedResumeOverrides
+        ? { unconfirmedResumeOverrides: true }
+        : {}),
       fileChangePathsByItemId: new Map(),
     };
     this.runtimes.set(nativeId, runtime);
@@ -8217,6 +8819,9 @@ export class CodexDriver implements AgentDriver {
         resumeOverrides,
       );
       this.captureResumeConfig(nativeId, resumeRes);
+      const attachedApprovalPolicy = asString(
+        asRecord(resumeRes)?.approvalPolicy,
+      );
       const status = this.extractInitialRuntimeStatus(resumeRes);
       let activeTurnId: string | undefined;
 
@@ -8235,6 +8840,9 @@ export class CodexDriver implements AgentDriver {
         connSeq: this.daemonConnSeq,
         status,
         ...(activeTurnId ? { activeTurnId } : {}),
+        ...(attachedApprovalPolicy
+          ? { confirmedApprovalPolicy: attachedApprovalPolicy }
+          : {}),
         fileChangePathsByItemId: new Map(),
       };
       this.runtimes.set(nativeId, runtime);
@@ -8412,6 +9020,59 @@ export class CodexDriver implements AgentDriver {
     }
 
     switch (method) {
+      case "thread/settings/updated": {
+        const settings = asRecord(rec.threadSettings);
+        if (settings) {
+          const model = asString(settings.model);
+          const effort = asString(settings.effort)?.toLowerCase();
+          const wireApprovalPolicy = asString(settings.approvalPolicy);
+          if (wireApprovalPolicy) {
+            runtime.confirmedApprovalPolicy = wireApprovalPolicy;
+          }
+          const permissionMode = normalizeCodexPermissionMode(
+            settings.approvalPolicy,
+            settings.sandboxPolicy,
+          );
+          const updatedSettings = mergeConfigValues({
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+            ...(permissionMode ? { permissionMode } : {}),
+          });
+          if (updatedSettings) {
+            if (runtime.uncertainSettingsFields) {
+              if (updatedSettings.model) {
+                runtime.uncertainSettingsFields.delete("model");
+              }
+              if (updatedSettings.effort) {
+                runtime.uncertainSettingsFields.delete("effort");
+              }
+              if (updatedSettings.permissionMode) {
+                runtime.uncertainSettingsFields.delete("permissionMode");
+              }
+              if (runtime.uncertainSettingsFields.size === 0) {
+                runtime.uncertainSettingsFields = undefined;
+              }
+            }
+            this.runtimeConfigSnapshots.set(
+              threadId,
+              mergeConfigValues(
+                this.runtimeConfigSnapshots.get(threadId),
+                updatedSettings,
+              ) ?? updatedSettings,
+            );
+            if (runtime.mode === "managed") {
+              runtime.unpersistedSettings =
+                mergeConfigValues(
+                  runtime.unpersistedSettings,
+                  updatedSettings,
+                ) ?? updatedSettings;
+            }
+            void this.emitSessionUpdateForThread(threadId);
+          }
+        }
+        break;
+      }
+
       case "turn/started": {
         const turn = asRecord(rec.turn);
         const turnId = asString(turn?.id) ?? notificationTurnId;
@@ -8687,6 +9348,9 @@ export class CodexDriver implements AgentDriver {
         if (runtime.status === "running") {
           crashedRunningThreads.add(nativeId);
         }
+        if (runtime.mode === "managed") {
+          this.carryUnpersistedSettingsToPending(runtime);
+        }
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
         if (runtime.mode === "managed") {
@@ -8832,6 +9496,44 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
+  private carryUnpersistedSettingsToPending(
+    runtime: ThreadRuntimeState,
+    options?: { preferCarried?: boolean },
+  ): void {
+    if (!runtime.unpersistedSettings) {
+      return;
+    }
+    const diskConfig = this.activeTails.get(runtime.nativeId)?.session.config;
+    const carry: SessionConfig = {};
+    if (
+      runtime.unpersistedSettings.model &&
+      runtime.unpersistedSettings.model !== diskConfig?.model
+    ) {
+      carry.model = runtime.unpersistedSettings.model;
+    }
+    if (
+      runtime.unpersistedSettings.effort &&
+      runtime.unpersistedSettings.effort !== diskConfig?.effort
+    ) {
+      carry.effort = runtime.unpersistedSettings.effort;
+    }
+    if (
+      runtime.unpersistedSettings.permissionMode &&
+      runtime.unpersistedSettings.permissionMode !== diskConfig?.permissionMode
+    ) {
+      carry.permissionMode = runtime.unpersistedSettings.permissionMode;
+    }
+    if (Object.keys(carry).length > 0) {
+      const currentPending = this.pendingConfigOverrides.get(runtime.nativeId);
+      const nextPending = options?.preferCarried
+        ? mergeConfigValues(currentPending, carry)
+        : mergeConfigValues(carry, currentPending);
+      if (nextPending) {
+        this.pendingConfigOverrides.set(runtime.nativeId, nextPending);
+      }
+    }
+  }
+
   private scheduleIdleRelease(runtime: ThreadRuntimeState): void {
     if (runtime.mode !== "managed") {
       return;
@@ -8848,6 +9550,7 @@ export class CodexDriver implements AgentDriver {
       logger.debug(
         `Releasing idle managed Codex app-server for thread ${runtime.nativeId}`,
       );
+      this.carryUnpersistedSettingsToPending(runtime);
       this.runtimes.delete(runtime.nativeId);
       this.runtimeConfigSnapshots.delete(runtime.nativeId);
       this.retainClosingGuard(runtime.nativeId, runtime.client);
@@ -9481,6 +10184,7 @@ export class CodexDriver implements AgentDriver {
           }
         }
 
+        const prevTurnContextCount = state.normalizer.meta.turnContextCount;
         const firstNewEvent = state.events.length;
         const segments = history ?? [];
         segments.push(result.lines);
@@ -9522,16 +10226,36 @@ export class CodexDriver implements AgentDriver {
             prevSession.config?.effort !== nextSession.config?.effort ||
             prevSession.config?.permissionMode !==
               nextSession.config?.permissionMode);
-        if (diskConfigChanged && nextSession.config) {
-          const existingRtSnap = this.runtimeConfigSnapshots.get(
-            state.nativeId,
-          );
-          if (existingRtSnap) {
-            this.runtimeConfigSnapshots.set(
+        const sawNewTurnContext =
+          wasInitialized &&
+          state.normalizer.meta.turnContextCount > prevTurnContextCount;
+        if (nextSession.config) {
+          const liveRuntime = this.runtimes.get(state.nativeId);
+          if (sawNewTurnContext && liveRuntime?.unpersistedSettings) {
+            const unpersisted = liveRuntime.unpersistedSettings;
+            const matchesUnpersisted =
+              (unpersisted.model === undefined ||
+                nextSession.config.model === unpersisted.model) &&
+              (unpersisted.effort === undefined ||
+                nextSession.config.effort === unpersisted.effort) &&
+              (unpersisted.permissionMode === undefined ||
+                nextSession.config.permissionMode ===
+                  unpersisted.permissionMode);
+            if (matchesUnpersisted) {
+              liveRuntime.unpersistedSettings = undefined;
+            }
+          }
+          if (diskConfigChanged) {
+            const existingRtSnap = this.runtimeConfigSnapshots.get(
               state.nativeId,
-              mergeConfigValues(existingRtSnap, nextSession.config) ??
-                nextSession.config,
             );
+            if (existingRtSnap && !liveRuntime?.unpersistedSettings) {
+              this.runtimeConfigSnapshots.set(
+                state.nativeId,
+                mergeConfigValues(existingRtSnap, nextSession.config) ??
+                  nextSession.config,
+              );
+            }
           }
         }
 

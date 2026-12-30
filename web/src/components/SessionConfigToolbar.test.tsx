@@ -392,4 +392,31 @@ describe("SessionConfigToolbar", () => {
     expect(effortItems[1].textContent).toBe("XHigh");
     expect(effortItems[2].textContent).toBe("Max");
   });
+
+  it("shows Next turn indicator and tooltip context when editable while running", () => {
+    const runningSession = makeSession({ status: "running" });
+    const { rerender } = render(
+      <SessionConfigToolbar
+        session={runningSession}
+        options={makeOptions()}
+        onUpdateConfig={vi.fn().mockResolvedValue(runningSession)}
+      />,
+    );
+
+    expect(screen.getByTestId("next-turn-config-label").textContent).toBe(
+      "Next turn",
+    );
+    expect(
+      screen.getByRole("button", { name: "Permission mode" }).title,
+    ).toContain("(applies to next turn)");
+
+    rerender(
+      <SessionConfigToolbar
+        session={makeSession({ status: "idle" })}
+        options={makeOptions()}
+        onUpdateConfig={vi.fn().mockResolvedValue(runningSession)}
+      />,
+    );
+    expect(screen.queryByTestId("next-turn-config-label")).toBeNull();
+  });
 });
