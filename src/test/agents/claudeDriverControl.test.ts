@@ -3692,5 +3692,135 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
     } finally {
       timeoutDriver.dispose();
     }
+
+    // 3. Non-fork child exits during the post-flush external-owner scan (after
+    //    `applyLiveConfigPatch` succeeded, before `sendUserMessageConfirmed`):
+    //    the flushed `{ model, effort, permissionMode: "plan" }` selection must
+    //    be restored to `pendingConfigOverrides` so the retry spawns with Plan
+    //    and re-applies model + effort rather than silently dropping restrictions.
+    const crashFlushId = "abababab-abab-4bab-8bab-ababababab03";
+    await writeClaudeSession(tmpDir, crashFlushId, { cwd: workspaceDir });
+    const crashFlushTransports: ScriptedClaudeTransport[] = [];
+    const spawnCalls: Array<{
+      permissionMode?: string;
+      model?: string;
+      effort?: string;
+    }> = [];
+    const crashFlushDriver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      managedIdleTimeoutMs: 60_000,
+      createStreamClient: (opts) => {
+        spawnCalls.push({
+          permissionMode: opts.initialPermissionMode,
+          model: opts.initialModel,
+          effort: opts.initialEffort,
+        });
+        const tr = new ScriptedClaudeTransport({
+          pid: 7600 + crashFlushTransports.length,
+          initializePid: 7600 + crashFlushTransports.length,
+          onControlSend: (req, reqId, transport) => {
+            if (req.subtype === "set_model") {
+              queueMicrotask(() => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { model: req.model },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "set_permission_mode") {
+              queueMicrotask(() => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { mode: req.mode },
+                  },
+                });
+              });
+              return true;
+            }
+            if (req.subtype === "apply_flag_settings") {
+              queueMicrotask(() => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: {},
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        crashFlushTransports.push(tr);
+        return new ClaudeStreamClient({ ...opts, transport: tr });
+      },
+    });
+    try {
+      await crashFlushDriver.sendMessage(crashFlushId, { text: "Turn 1" });
+      await crashFlushDriver.updateSessionConfig(crashFlushId, {
+        model: "claude-opus-4-6",
+        effort: "low",
+        permissionMode: "plan",
+      });
+      crashFlushTransports[0].emitResult({ subtype: "success" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const origScan = (
+        crashFlushDriver as unknown as {
+          scanExternalSessionOwners: () => Promise<Map<string, number>>;
+        }
+      ).scanExternalSessionOwners.bind(crashFlushDriver);
+      let scanCount = 0;
+      (
+        crashFlushDriver as unknown as {
+          scanExternalSessionOwners: () => Promise<Map<string, number>>;
+        }
+      ).scanExternalSessionOwners = async () => {
+        scanCount += 1;
+        // Scan 1 is pre-flush; Scan 2 is immediately after `applyLiveConfigPatch`.
+        if (scanCount === 2) {
+          crashFlushTransports[0].simulateCrash("child crashed post-flush");
+        }
+        return origScan();
+      };
+
+      await assert.rejects(
+        crashFlushDriver.sendMessage(crashFlushId, {
+          text: "Turn 2 crashes during post-flush scan",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError &&
+          err.code === "runtime_unavailable",
+      );
+
+      // Snapshot must still reflect the restored Plan + model + effort overrides.
+      const snapAfterCrash = await crashFlushDriver.getSession(crashFlushId);
+      assert.strictEqual(snapAfterCrash?.config?.permissionMode, "plan");
+      assert.strictEqual(snapAfterCrash?.config?.model, "claude-opus-4-6");
+      assert.strictEqual(snapAfterCrash?.config?.effort, "low");
+
+      // Retry spawns child #2 with the restored Plan restriction, model, and effort.
+      await crashFlushDriver.sendMessage(crashFlushId, {
+        text: "Turn 2 retry on fresh child",
+      });
+      assert.strictEqual(crashFlushTransports.length, 2);
+      assert.strictEqual(spawnCalls[1]?.permissionMode, "plan");
+      assert.strictEqual(spawnCalls[1]?.model, "claude-opus-4-6");
+      assert.strictEqual(spawnCalls[1]?.effort, "low");
+    } finally {
+      crashFlushDriver.dispose();
+    }
   });
 });

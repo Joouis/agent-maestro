@@ -6223,5 +6223,117 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     } finally {
       replayDriver.dispose();
     }
+
+    // 3. Close during post-turn `onPollDisk` (after `turnInFlight` is already
+    //    false on a failed turn): `closingRuntimes` must keep a replacement
+    //    `sendMessage` blocked until `attachPromptCompletion` finishes polling
+    //    and delivers Turn 1's `failed` notification (without deadlocking), so
+    //    Turn 2 never completes before Turn 1's failure arrives.
+    const pollCloseId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f105";
+    await seedCopilotSession(tmpDir, pollCloseId, workspaceDir);
+    const pollCloseTransports: ScriptedAcpTransport[] = [];
+    const pollCloseDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 9270 + pollCloseTransports.length,
+        });
+        pollCloseTransports.push(t);
+        return t;
+      },
+    });
+    try {
+      const pollCloseOutcomes: string[] = [];
+      let sawActiveTurnDuringNotify: boolean | undefined;
+      pollCloseDriver.setOnTurnFinished((event) => {
+        if (event.nativeId === pollCloseId) {
+          if (pollCloseOutcomes.length === 0) {
+            sawActiveTurnDuringNotify =
+              pollCloseDriver.hasActiveManagedTurn(pollCloseId);
+          }
+          pollCloseOutcomes.push(event.outcome);
+        }
+      });
+
+      let postTurnPollEntered!: () => void;
+      const pollEnteredPromise = new Promise<void>((resolve) => {
+        postTurnPollEntered = resolve;
+      });
+      let releasePostTurnPoll!: () => void;
+      const postTurnPollGate = new Promise<void>((resolve) => {
+        releasePostTurnPoll = resolve;
+      });
+      const origPollCloseTail = (
+        pollCloseDriver as unknown as {
+          pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
+        }
+      ).pollSessionTail.bind(pollCloseDriver);
+      let holdPostTurnPoll = false;
+      (
+        pollCloseDriver as unknown as {
+          pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
+        }
+      ).pollSessionTail = async (id, emit) => {
+        if (id === pollCloseId && holdPostTurnPoll) {
+          holdPostTurnPoll = false;
+          postTurnPollEntered();
+          await postTurnPollGate;
+        }
+        return origPollCloseTail(id, emit);
+      };
+
+      await pollCloseDriver.sendMessage(pollCloseId, {
+        text: "Turn 1 fails then closes during post-turn poll",
+      });
+      holdPostTurnPoll = true;
+      pollCloseTransports[0].rejectPrompt(-32000, "model quota exceeded");
+      await pollEnteredPromise;
+
+      // Child exits while Turn 1 is already out of `turnInFlight` and paused
+      // inside post-turn `onPollDisk`.
+      pollCloseTransports[0].finishClose("child exited during post-turn poll");
+      await new Promise((r) => setTimeout(r, 25));
+
+      let replacementStarted = false;
+      const replacementPromise = pollCloseDriver
+        .sendMessage(pollCloseId, { text: "Turn 2 replacement" })
+        .then((res) => {
+          replacementStarted = true;
+          return res;
+        });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.strictEqual(
+        replacementStarted,
+        false,
+        "Turn 2 sendMessage must stay blocked while Turn 1 completion handler has not yet emitted onTurnFinished",
+      );
+      assert.deepStrictEqual(pollCloseOutcomes, []);
+
+      releasePostTurnPoll();
+      await replacementPromise;
+      assert.strictEqual(
+        sawActiveTurnDuringNotify,
+        false,
+        "hasActiveManagedTurn must already be false when Turn 1 onTurnFinished runs",
+      );
+      assert.deepStrictEqual(
+        pollCloseOutcomes,
+        ["failed"],
+        "Turn 1 failed notification must be delivered before Turn 2 sendMessage resolves",
+      );
+
+      pollCloseTransports[1].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepStrictEqual(
+        pollCloseOutcomes,
+        ["failed", "completed"],
+        "Turn 1 failure and Turn 2 completion must arrive strictly in order",
+      );
+    } finally {
+      pollCloseDriver.dispose();
+    }
   });
 });

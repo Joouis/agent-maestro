@@ -2065,6 +2065,8 @@ export class ClaudeDriver implements AgentDriver {
   private readonly sendAdmissions = new Map<string, number>();
   /** Per-session config overrides applied immediately on live runtimes or passed on next spawn. */
   private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  /** Config fields flushed on a live idle runtime before `sendUserMessageConfirmed`, retained until prompt write succeeds so a pre-dispatch close or write failure restores them for retry. */
+  private readonly unconfirmedFlushConfig = new Map<string, SessionConfig>();
   private readonly idleConfigs = new IdleSessionConfigs();
   /** Live config captured from `initialize` / control responses for active runtimes. */
   private readonly runtimeConfigSnapshots = new Map<string, SessionConfig>();
@@ -4333,10 +4335,27 @@ export class ClaudeDriver implements AgentDriver {
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
       const pendingBeforeTurn = this.pendingConfigOverrides.get(nativeId);
+      let flushedPreDispatch: SessionConfig | undefined;
+      const restoreUnconfirmedFlush = (): void => {
+        const toRestore =
+          this.unconfirmedFlushConfig.get(nativeId) ?? flushedPreDispatch;
+        this.unconfirmedFlushConfig.delete(nativeId);
+        flushedPreDispatch = undefined;
+        if (!toRestore || Object.keys(toRestore).length === 0) {
+          return;
+        }
+        const restored = applySessionSelection(
+          toRestore,
+          this.pendingConfigOverrides.get(nativeId),
+        );
+        if (restored) {
+          this.pendingConfigOverrides.set(nativeId, restored);
+        }
+      };
       if (pendingBeforeTurn) {
         runtime.dispatching = true;
         try {
-          await this.applyLiveConfigPatch(
+          const appliedFlush = await this.applyLiveConfigPatch(
             nativeId,
             runtime,
             pendingBeforeTurn,
@@ -4346,6 +4365,10 @@ export class ClaudeDriver implements AgentDriver {
               rescheduleIdle: false,
             },
           );
+          if (Object.keys(appliedFlush).length > 0) {
+            flushedPreDispatch = { ...appliedFlush };
+            this.unconfirmedFlushConfig.set(nativeId, { ...appliedFlush });
+          }
           // Re-check external owners after awaited config RPCs while still
           // holding `runtime.dispatching` so a terminal that ran
           // `claude --resume <id>` during the flush cannot collide with prompt dispatch.
@@ -4356,18 +4379,22 @@ export class ClaudeDriver implements AgentDriver {
             postFlushRuntime !== runtime ||
             !postFlushRuntime.client.isOpen
           ) {
+            restoreUnconfirmedFlush();
             if (postFlushOwners.has(nativeId)) {
               void this.emitSessionUpdateForThread(nativeId);
               throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
             }
+            void this.emitSessionUpdateForThread(nativeId);
             throw new AgentControlError(
               "runtime_unavailable",
               "Claude Code process closed before message could be sent",
             );
           }
           if (postFlushOwners.has(nativeId)) {
+            restoreUnconfirmedFlush();
             this.clearIdleTimer(postFlushRuntime);
             this.runtimes.delete(nativeId);
+            this.runtimeConfigSnapshots.delete(nativeId);
             this.retainClosingClient(nativeId, postFlushRuntime.client);
             postFlushRuntime.client.close();
             void this.emitSessionUpdateForThread(nativeId);
@@ -4376,10 +4403,11 @@ export class ClaudeDriver implements AgentDriver {
         } catch (error) {
           runtime.dispatching = false;
           if (
-            this.runtimes.get(nativeId) === runtime &&
-            runtime.client.isOpen &&
-            this.getPendingInteractions(nativeId).length === 0
+            this.runtimes.get(nativeId) !== runtime ||
+            !runtime.client.isOpen
           ) {
+            restoreUnconfirmedFlush();
+          } else if (this.getPendingInteractions(nativeId).length === 0) {
             this.scheduleIdleRelease(runtime, false);
           }
           throw error;
@@ -4391,6 +4419,8 @@ export class ClaudeDriver implements AgentDriver {
           refreshedRuntime !== runtime ||
           !refreshedRuntime.client.isOpen
         ) {
+          restoreUnconfirmedFlush();
+          void this.emitSessionUpdateForThread(nativeId);
           throw new AgentControlError(
             "runtime_unavailable",
             "Claude Code process closed before message could be sent",
@@ -4413,19 +4443,38 @@ export class ClaudeDriver implements AgentDriver {
       runtime.activeUserMessageUuid = turnUuid;
       try {
         await runtime.client.sendUserMessageConfirmed(text, turnUuid);
+        this.unconfirmedFlushConfig.delete(nativeId);
         this.idleConfigs.forget(nativeId);
       } catch (error) {
         if (runtime.activeUserMessageUuid === turnUuid) {
           runtime.activeUserMessageUuid = undefined;
           runtime.status = "idle";
+        }
+        const uncertain = error instanceof ClaudePromptWriteError;
+        if (
+          this.runtimes.get(nativeId) !== runtime ||
+          !runtime.client.isOpen ||
+          uncertain
+        ) {
+          restoreUnconfirmedFlush();
+          if (this.runtimes.get(nativeId) === runtime) {
+            this.clearIdleTimer(runtime);
+            this.runtimes.delete(nativeId);
+            this.runtimeConfigSnapshots.delete(nativeId);
+            this.retainClosingClient(nativeId, runtime.client);
+            runtime.client.close();
+          }
+          void this.emitSessionUpdateForThread(nativeId);
+        } else {
+          // Prompt write failed before closing the still-open child; restore
+          // flushed overrides if the child subsequently closes before retry.
+          restoreUnconfirmedFlush();
           this.scheduleIdleRelease(runtime);
         }
         throw new AgentControlError(
           "runtime_unavailable",
           error instanceof Error ? error.message : String(error),
-          error instanceof ClaudePromptWriteError
-            ? { uncertainDispatch: true }
-            : undefined,
+          uncertain ? { uncertainDispatch: true } : undefined,
         );
       }
 
@@ -6454,6 +6503,7 @@ export class ClaudeDriver implements AgentDriver {
     this.lastEmittedState.delete(nativeId);
     this.crashedSessions.delete(nativeId);
     this.pendingConfigOverrides.delete(nativeId);
+    this.unconfirmedFlushConfig.delete(nativeId);
     this.runtimeConfigSnapshots.delete(nativeId);
     this.idleConfigs.forget(nativeId);
 
@@ -6573,6 +6623,7 @@ export class ClaudeDriver implements AgentDriver {
     this.lastEmittedState.clear();
     this.crashedSessions.clear();
     this.pendingConfigOverrides.clear();
+    this.unconfirmedFlushConfig.clear();
     this.idleConfigs.clear();
     this.runtimeConfigSnapshots.clear();
     this.configCatalogCache = undefined;
@@ -7899,6 +7950,17 @@ export class ClaudeDriver implements AgentDriver {
         this.clearIdleTimer(runtime);
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        const unconfirmed = this.unconfirmedFlushConfig.get(nativeId);
+        this.unconfirmedFlushConfig.delete(nativeId);
+        if (unconfirmed && Object.keys(unconfirmed).length > 0) {
+          const restored = applySessionSelection(
+            unconfirmed,
+            this.pendingConfigOverrides.get(nativeId),
+          );
+          if (restored) {
+            this.pendingConfigOverrides.set(nativeId, restored);
+          }
+        }
         this.retainClosingClient(nativeId, client);
         affectedThreads.add(nativeId);
         if (runtime.status === "running" && !runtime.interruptRequested) {

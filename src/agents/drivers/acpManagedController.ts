@@ -204,6 +204,11 @@ interface ManagedTurnFinishState {
   notified: boolean;
   /** Terminal outcome captured synchronously by `handleUnexpectedClose` before clearing runtime flags. */
   unexpectedCloseEvent?: TurnFinishedEvent;
+  /** Optional hook invoked right before `onTurnFinishedCb` to release a waiting closing guard so `hasActiveTurn` is false during queue drain. */
+  beforeNotify?: () => void;
+  /** Resolves once `onTurnFinishedCb` has run (or been skipped on dispose) for this turn. */
+  done: Promise<void>;
+  markDone: () => void;
 }
 
 interface ManagedAcpRuntime {
@@ -354,6 +359,32 @@ export class AcpManagedSessionController {
   private readonly opts: AcpManagedControllerOptions;
   private readonly idleTimeoutMs: number;
   private readonly closingWaitTimeoutMs: number;
+  private createTurnFinishState(): ManagedTurnFinishState {
+    let markDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      markDone = resolve;
+    });
+    return { notified: false, done, markDone };
+  }
+
+  private emitTurnFinishedOnce(
+    turnFinish: ManagedTurnFinishState,
+    event: TurnFinishedEvent,
+  ): void {
+    if (turnFinish.notified) {
+      return;
+    }
+    turnFinish.notified = true;
+    turnFinish.beforeNotify?.();
+    try {
+      if (!this.disposed) {
+        this.onTurnFinishedCb?.(event);
+      }
+    } finally {
+      turnFinish.markDone();
+    }
+  }
+
   private readonly runtimes = new Map<string, ManagedAcpRuntime>();
   private readonly inFlightSpawns = new Map<
     string,
@@ -903,7 +934,7 @@ export class AcpManagedSessionController {
         );
       }
 
-      const turnFinish: ManagedTurnFinishState = { notified: false };
+      const turnFinish = this.createTurnFinishState();
       const runtime: ManagedAcpRuntime = {
         nativeId,
         cwd: canonicalCwd,
@@ -1214,7 +1245,7 @@ export class AcpManagedSessionController {
         );
       }
     }
-    const turnFinish: ManagedTurnFinishState = { notified: false };
+    const turnFinish = this.createTurnFinishState();
     runtime.turnInFlight = true;
     runtime.activeTurnFinish = turnFinish;
     runtime.interruptRequested = false;
@@ -1245,6 +1276,7 @@ export class AcpManagedSessionController {
       if (runtime.activeTurnFinish === turnFinish) {
         runtime.activeTurnFinish = undefined;
       }
+      turnFinish.markDone();
       runtime.interruptRequested = false;
       runtime.status = "idle";
       if (this.runtimes.get(nativeId) === runtime) {
@@ -1285,11 +1317,7 @@ export class AcpManagedSessionController {
   ): void {
     const nativeId = runtime.nativeId;
     const emitTurnFinishedOnce = (event: TurnFinishedEvent): void => {
-      if (turnFinish.notified) {
-        return;
-      }
-      turnFinish.notified = true;
-      this.onTurnFinishedCb?.(event);
+      this.emitTurnFinishedOnce(turnFinish, event);
     };
     void promptPromise
       .then(async (result) => {
@@ -1298,6 +1326,7 @@ export class AcpManagedSessionController {
             await runtime.teardownPromise.catch(() => undefined);
           }
           if (this.disposed) {
+            turnFinish.markDone();
             return;
           }
           if (turnFinish.unexpectedCloseEvent) {
@@ -1361,6 +1390,7 @@ export class AcpManagedSessionController {
           }
         }
         if (this.disposed) {
+          turnFinish.markDone();
           return;
         }
         const outcome: TurnFinishOutcome = wasInterrupted
@@ -1395,6 +1425,7 @@ export class AcpManagedSessionController {
             await runtime.teardownPromise.catch(() => undefined);
           }
           if (this.disposed) {
+            turnFinish.markDone();
             return;
           }
           if (turnFinish.unexpectedCloseEvent) {
@@ -1489,6 +1520,7 @@ export class AcpManagedSessionController {
           }
         }
         if (this.disposed) {
+          turnFinish.markDone();
           return;
         }
         if (filelessFailed) {
@@ -2227,31 +2259,50 @@ export class AcpManagedSessionController {
       exitDone.catch(() => undefined),
       notifyClose.catch(() => undefined),
     ]).then(() => undefined);
-    // Always expose the unexpected-close settlement promise so a concurrent
-    // `promptPromise.catch` waits for child exit (`closingClients` cleared) and
-    // `onRuntimeClosed`, while `closingRuntimes` keeps `sendMessage()` waiting
-    // until cleanup AND `onTurnFinishedCb` have completed in strict turn order.
+    // Expose `closeSettled` (NOT `guardPromise`) on `runtime.teardownPromise`
+    // so an in-flight `attachPromptCompletion` (e.g. closing during post-turn
+    // `onPollDisk` when `turnInFlight` is already false) awaits cleanup without
+    // deadlocking on its own `turnFinish.done` guard.
     if (!runtime.teardownPromise) {
-      runtime.teardownPromise = guardPromise;
+      runtime.teardownPromise = closeSettled;
     }
-    void closeSettled.finally(() => {
-      if (this.closingRuntimes.get(nativeId) === guardPromise) {
-        this.closingRuntimes.delete(nativeId);
-      }
-      if (!this.disposed && unexpectedEvent) {
-        let shouldEmit = true;
-        if (turnFinish) {
-          if (turnFinish.notified) {
-            shouldEmit = false;
-          } else {
-            turnFinish.notified = true;
+    const awaitingCompletionFinish =
+      !unexpectedEvent && turnFinish && !turnFinish.notified;
+    if (awaitingCompletionFinish) {
+      const prevBeforeNotify = turnFinish.beforeNotify;
+      turnFinish.beforeNotify = () => {
+        prevBeforeNotify?.();
+        if (this.closingRuntimes.get(nativeId) === guardPromise) {
+          this.closingRuntimes.delete(nativeId);
+        }
+      };
+    }
+    void (async () => {
+      await closeSettled;
+      if (awaitingCompletionFinish) {
+        // The retired turn already left `turnInFlight` and is still running
+        // post-turn polling in `attachPromptCompletion`; keep `closingRuntimes`
+        // (blocking `sendMessage`) until `beforeNotify` clears it right before
+        // `onTurnFinishedCb` runs, and resolve `guardPromise` right after so no
+        // replacement turn can finish ahead of the prior turn's notification.
+        await turnFinish.done;
+        if (this.closingRuntimes.get(nativeId) === guardPromise) {
+          this.closingRuntimes.delete(nativeId);
+        }
+        resolveGuard();
+      } else {
+        if (this.closingRuntimes.get(nativeId) === guardPromise) {
+          this.closingRuntimes.delete(nativeId);
+        }
+        if (unexpectedEvent) {
+          if (turnFinish) {
+            this.emitTurnFinishedOnce(turnFinish, unexpectedEvent);
+          } else if (!this.disposed) {
+            this.onTurnFinishedCb?.(unexpectedEvent);
           }
         }
-        if (shouldEmit) {
-          this.onTurnFinishedCb?.(unexpectedEvent);
-        }
+        resolveGuard();
       }
-      resolveGuard();
       if (
         !this.disposed &&
         !this.opts.onRuntimeClosed &&
@@ -2259,7 +2310,7 @@ export class AcpManagedSessionController {
       ) {
         void this.opts.onSessionChanged(nativeId).catch(() => undefined);
       }
-    });
+    })();
   }
 
   private retainClosingClient(
