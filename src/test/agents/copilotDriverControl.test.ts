@@ -3,11 +3,7 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import {
-  AcpClient,
-  AcpRpcError,
-  type AcpTransport,
-} from "../../agents/drivers/acpClient";
+import { AcpClient, AcpRpcError } from "../../agents/drivers/acpClient";
 import { AcpManagedSessionController } from "../../agents/drivers/acpManagedController";
 import {
   CopilotDriver,
@@ -19,182 +15,35 @@ import { SessionQueueManager } from "../../agents/sessionQueue";
 import { TurnJournal } from "../../agents/turnJournal";
 import {
   AgentControlError,
+  type SessionDelta,
   type SessionStreamEvent,
+  type TurnFinishedEvent,
   type UnifiedEvent,
 } from "../../agents/types";
 import { PodiumQueueStore } from "../../server/utils/podiumQueueStore";
+import {
+  type AcpConfigOptionEntry,
+  ScriptedAcpTransport,
+  configRpcSummary,
+  copilotConfigOptions,
+  hasConfigRpc,
+  isControlError,
+  makeCopilotDriver,
+  seedCopilotForkSession,
+  seedCopilotSession,
+  sleep,
+} from "./acpTestFixtures";
 
-class ScriptedAcpTransport implements AcpTransport {
-  readonly pid?: number;
-  readonly usesWindowsCmdWrapper?: boolean;
-  readonly sent: Array<Record<string, unknown>> = [];
-  closed = false;
+const THREE_STATE_COPILOT_PERMS: AcpConfigOptionEntry[] = [
+  { value: "off", name: "Manual" },
+  { value: "auto", name: "Assisted" },
+  { value: "on", name: "Allow All" },
+];
 
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
-  private readonly onCloseCall?: (transport: ScriptedAcpTransport) => void;
-  private readonly customWaitForExit?: () => Promise<void>;
-  pendingPromptId?: number;
-  private readonly onSend?: (
-    msg: Record<string, unknown>,
-    transport: ScriptedAcpTransport,
-  ) => boolean;
-
-  constructor(
-    options: {
-      pid?: number;
-      usesWindowsCmdWrapper?: boolean;
-      onSend?: (
-        msg: Record<string, unknown>,
-        transport: ScriptedAcpTransport,
-      ) => boolean;
-      onCloseCall?: (transport: ScriptedAcpTransport) => void;
-      waitForExit?: () => Promise<void>;
-    } = {},
-  ) {
-    this.pid = options.pid;
-    this.usesWindowsCmdWrapper = options.usesWindowsCmdWrapper;
-    this.onSend = options.onSend;
-    this.onCloseCall = options.onCloseCall;
-    this.customWaitForExit = options.waitForExit;
-  }
-
-  send(line: string): void {
-    if (this.closed) {
-      throw new Error("transport closed");
-    }
-    const msg = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(msg);
-
-    if (this.onSend?.(msg, this)) {
-      return;
-    }
-
-    const id = msg.id as number | undefined;
-    const method = msg.method as string | undefined;
-    if (method === "initialize" && id !== undefined) {
-      queueMicrotask(() => {
-        if (!this.closed) {
-          this.emit({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocolVersion: 1,
-              agentCapabilities: { loadSession: true },
-            },
-          });
-        }
-      });
-    } else if (method === "session/load" && id !== undefined) {
-      queueMicrotask(() => {
-        if (!this.closed) {
-          this.emit({ jsonrpc: "2.0", id, result: {} });
-        }
-      });
-    } else if (method === "session/prompt" && id !== undefined) {
-      this.pendingPromptId = id;
-    } else if (method === "session/close" && id !== undefined) {
-      queueMicrotask(() => {
-        if (!this.closed) {
-          this.emit({ jsonrpc: "2.0", id, result: {} });
-        }
-      });
-    }
-  }
-
-  close(): void {
-    this.closed = true;
-    this.onCloseCall?.(this);
-  }
-
-  finishClose(reason = "child exited"): void {
-    this.closed = true;
-    this.closeHandler?.(reason);
-  }
-
-  waitForExit(): Promise<void> {
-    if (this.customWaitForExit) {
-      return this.customWaitForExit();
-    }
-    return Promise.resolve();
-  }
-
-  rejectPrompt(code: number, message: string): void {
-    if (this.pendingPromptId === undefined) {
-      return;
-    }
-    const id = this.pendingPromptId;
-    this.pendingPromptId = undefined;
-    this.emit({
-      jsonrpc: "2.0",
-      id,
-      error: { code, message },
-    });
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-
-  emit(obj: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(obj));
-  }
-
-  resolvePrompt(stopReason = "end_turn"): void {
-    if (this.pendingPromptId === undefined) {
-      return;
-    }
-    const id = this.pendingPromptId;
-    this.pendingPromptId = undefined;
-    this.emit({
-      jsonrpc: "2.0",
-      id,
-      result: { stopReason },
-    });
-  }
-
-  simulateCrash(reason = "child exited"): void {
-    this.closed = true;
-    this.closeHandler?.(reason);
-  }
-}
-
-async function seedCopilotSession(
-  copilotHome: string,
-  sessionId: string,
-  cwd: string,
-): Promise<string> {
-  const dir = path.join(copilotHome, "session-state", sessionId);
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(
-    path.join(dir, "workspace.yaml"),
-    `id: ${sessionId}\ncwd: ${cwd}\nname: Managed Copilot Test\n`,
-    "utf8",
-  );
-  await fs.writeFile(
-    path.join(dir, "events.jsonl"),
-    [
-      JSON.stringify({
-        type: "session.start",
-        id: "s0",
-        timestamp: "2026-12-10T04:00:00.000Z",
-        data: { context: { cwd } },
-      }),
-      JSON.stringify({
-        type: "user.message",
-        id: "u1",
-        timestamp: "2026-12-10T04:00:01.000Z",
-        data: { content: "Initial Copilot prompt" },
-      }),
-    ].join("\n") + "\n",
-    "utf8",
-  );
-  return dir;
-}
+const R12_COPILOT_MODELS: AcpConfigOptionEntry[] = [
+  { value: "gpt-5", name: "GPT-5" },
+  { value: "claude-sonnet-4", name: "Claude Sonnet 4" },
+];
 
 suite("CopilotDriver Managed ACP Control Test Suite", () => {
   let tmpDir: string;
@@ -431,20 +280,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessId = "11111111-1111-4111-8111-111111111111";
     await seedCopilotSession(tmpDir, sessId, workspaceDir);
 
-    const transports: ScriptedAcpTransport[] = [];
     const streamEvents: SessionStreamEvent[] = [];
     let pendingChangeCount = 0;
 
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({ pid: 5500 });
-        transports.push(t);
-        return t;
-      },
+      createTransport: () => new ScriptedAcpTransport({ pid: 5500 }),
     });
     driver.setOnPendingInteractionsChanged(() => {
       pendingChangeCount++;
@@ -465,8 +306,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // Steer mode rejected with 400 unsupported.
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Steer me", mode: "steer" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Non-blocking sendMessage returns `{ action: "started" }` while prompt is still running.
@@ -483,8 +323,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // Second send while turn in flight throws 409 turn_in_progress.
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Concurrent" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
 
       // Permission request with allow_once, allow_always, reject_once (numeric rpcId = 0).
@@ -537,8 +376,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           kind: "user_input",
           answers: {},
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Accept session maps to allow_always optionId.
@@ -596,8 +434,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           kind: "approval",
           decision: "decline",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(driver.getPendingInteractions(sessId).length, 1);
       await driver.respondInteraction(
@@ -655,10 +492,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
       // Resolve prompt -> status becomes idle and idle timer closes runtime after 60ms.
       t.resolvePrompt("cancelled");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual((await driver.getSession(sessId))?.status, "idle");
 
-      await new Promise((r) => setTimeout(r, 100));
+      await sleep(100);
       assert.strictEqual(t.closed, true);
       assert.ok(t.sent.some((m) => m.method === "session/close"));
       assert.strictEqual(
@@ -675,34 +512,22 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessId = "22222222-2222-4222-8222-222222222222";
     const sessDir = await seedCopilotSession(tmpDir, sessId, workspaceDir);
     const alivePids = new Set<number>([7777]);
-    const transports: ScriptedAcpTransport[] = [];
     let failLoadWithNotFound = false;
 
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPidAlive: (pid) => alivePids.has(pid),
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
+      createTransport: () =>
+        new ScriptedAcpTransport({
           pid: 6600,
           onSend(msg, self) {
             if (failLoadWithNotFound && msg.method === "session/load") {
-              queueMicrotask(() => {
-                self.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  error: { code: -32002, message: "Session not found" },
-                });
-              });
+              self.replyError(msg.id, -32002, "Session not found");
               return true;
             }
             return false;
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
 
     try {
@@ -710,8 +535,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await fs.writeFile(path.join(sessDir, "inuse.7777.lock"), "", "utf8");
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Blocked" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(transports.length, 0);
 
@@ -720,8 +544,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       failLoadWithNotFound = true;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Race busy" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
 
       // Normal send succeeds and finishes, leaving an idle managed runtime.
@@ -737,15 +560,14 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       );
 
       activeTransport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       // Now an external PID (8888) acquires a lock while our managed child is idle.
       alivePids.add(8888);
       await fs.writeFile(path.join(sessDir, "inuse.8888.lock"), "", "utf8");
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Blocked on idle reuse" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         activeTransport.closed,
@@ -779,7 +601,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         (_id, ev) => resolvedEvents.push(ev),
       );
       crashTransport.simulateCrash("SIGSEGV");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(driver.getPendingInteractions(sessId).length, 0);
       assert.ok(
         resolvedEvents.some(
@@ -799,15 +621,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     // Simulate a Windows .cmd wrapper (pid 4000) spawning real copilot (pid 4001)
     // that creates `inuse.4001.lock` during `session/load`.
     const alivePids = new Set<number>([4000, 4001]);
-    let transportRef: ScriptedAcpTransport | undefined;
 
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPidAlive: (pid) => alivePids.has(pid),
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
+      createTransport: () =>
+        new ScriptedAcpTransport({
           pid: 4000,
           usesWindowsCmdWrapper: true,
           onSend(msg, self) {
@@ -821,16 +640,13 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
             }
             return false;
           },
-        });
-        transportRef = t;
-        return t;
-      },
+        }),
     });
 
     try {
       await driver.sendMessage(sessId, { text: "First Windows turn" });
-      transportRef!.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      transports[0].resolvePrompt("end_turn");
+      await sleep(20);
 
       // Real child PID 4001 must be tracked as AM-owned, so follow-up succeeds!
       const snap = await driver.getSession(sessId);
@@ -839,7 +655,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         text: "Second Windows turn",
       });
       assert.strictEqual(res2.action, "started");
-      transportRef!.resolvePrompt("end_turn");
+      transports[0].resolvePrompt("end_turn");
     } finally {
       driver.dispose();
     }
@@ -864,16 +680,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     );
 
     const alivePids = new Set<number>();
-    let transportRef: ScriptedAcpTransport | undefined;
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
+      idleTimeoutMs: undefined,
       isPidAlive: (pid) => alivePids.has(pid),
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({ pid: 5500 });
-        transportRef = t;
-        return t;
-      },
+      createTransport: () => new ScriptedAcpTransport({ pid: 5500 }),
     });
 
     try {
@@ -897,8 +707,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await fs.writeFile(lockPath, "", "utf8");
       await assert.rejects(
         driver.renameSession(sessId, "Blocked by lock"),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       alivePids.delete(9292);
       await fs.rm(lockPath, { force: true });
@@ -909,8 +718,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(runningSnap?.capabilities.renameSession, false);
       await assert.rejects(
         driver.renameSession(sessId, "Blocked by turn"),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
       // External lock appearing mid-turn keeps Stop (`interruptTurn`) enabled while hiding Rename.
       alivePids.add(9294);
@@ -922,8 +730,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(runningLockedSnap?.capabilities.interruptTurn, true);
       alivePids.delete(9294);
       await fs.rm(runningExtLock, { force: true });
-      transportRef!.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      transports[0].resolvePrompt("end_turn");
+      await sleep(20);
 
       // Idle managed session + live external PID lock -> lockState busy & renameSession false.
       alivePids.add(9293);
@@ -943,8 +751,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         await fs.symlink(target, yamlPath);
         await assert.rejects(
           driver.renameSession(sessId, "Should not follow symlink"),
-          (err: unknown) =>
-            err instanceof AgentControlError && err.code === "unsupported",
+          isControlError("unsupported"),
         );
         assert.strictEqual(
           await fs.readFile(target, "utf8"),
@@ -963,9 +770,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     try {
       await assert.rejects(
         noCliDriver.renameSession(sessId, "No CLI"),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
     } finally {
       noCliDriver.dispose();
@@ -1105,68 +910,33 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       "utf8",
     );
 
-    const sampleConfigOptions = [
+    const sampleConfigOptions = copilotConfigOptions(
       {
-        id: "model",
-        category: "model",
-        currentValue: "claude-sonnet-4.6",
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
+        model: "claude-sonnet-4.6",
+        reasoning_effort: "high",
+        allow_all: "off",
       },
       {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: "high",
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
+        permissionCategory: "permissions",
+        permissions: THREE_STATE_COPILOT_PERMS,
       },
-      {
-        id: "allow_all",
-        category: "permissions",
-        currentValue: "off",
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "auto", name: "Assisted" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
+    );
 
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
+      createTransport: () =>
+        new ScriptedAcpTransport({
           pid: 5800,
           onSend(msg, self) {
             if (msg.method === "session/new" && msg.id !== undefined) {
-              queueMicrotask(() => {
-                self.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: {
-                    sessionId: "ephemeral-probe-1",
-                    configOptions: sampleConfigOptions,
-                  },
-                });
+              self.replyResult(msg.id, {
+                sessionId: "ephemeral-probe-1",
+                configOptions: sampleConfigOptions,
               });
               return true;
             }
             if (msg.method === "session/load" && msg.id !== undefined) {
-              queueMicrotask(() => {
-                self.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: sampleConfigOptions },
-                });
-              });
+              self.replyResult(msg.id, { configOptions: sampleConfigOptions });
               return true;
             }
             if (
@@ -1179,21 +949,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
                   ? { ...item, currentValue: p.value }
                   : item,
               );
-              queueMicrotask(() => {
-                self.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: next },
-                });
-              });
+              self.replyResult(msg.id, { configOptions: next });
               return true;
             }
             return false;
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
 
     try {
@@ -1234,8 +995,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // Invalid permission mode rejected with 400 unsupported.
       await assert.rejects(
         driver.updateSessionConfig(sessId, { permissionMode: "yolo" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Cold update queues overrides, then replays via session/set_config_option during afterLoad.
@@ -1252,22 +1012,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Run with queued config" });
       assert.strictEqual(transports.length, 2);
       const liveT = transports[1];
-      assert.ok(
-        liveT.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "model" &&
-            (m.params as Record<string, unknown>)?.value === "gpt-5.4",
-        ),
-      );
-      assert.ok(
-        liveT.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "allow_all" &&
-            (m.params as Record<string, unknown>)?.value === "on",
-        ),
-      );
+      assert.ok(hasConfigRpc(liveT, "model", "gpt-5.4"));
+      assert.ok(hasConfigRpc(liveT, "allow_all", "on"));
 
       // Mid-turn config change defers until the next turn instead of throwing 409.
       const runningSnap = await driver.getSession(sessId);
@@ -1285,18 +1031,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
       // Finish turn -> live update sends session/set_config_option on open child.
       liveT.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       const live = await driver.updateSessionConfig(sessId, { effort: "low" });
       assert.strictEqual(live.config?.effort, "low");
-      assert.ok(
-        liveT.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId ===
-              "reasoning_effort" &&
-            (m.params as Record<string, unknown>)?.value === "low",
-        ),
-      );
+      assert.ok(hasConfigRpc(liveT, "reasoning_effort", "low"));
     } finally {
       driver.dispose();
     }
@@ -1318,68 +1056,32 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       "utf8",
     );
 
-    const makeOptions = (perm = "off", model = "claude-sonnet-4.6") => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: model,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: "high",
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        category: "permissions",
-        currentValue: perm,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "auto", name: "Assisted" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
+    const makeOptions = (perm = "off", model = "claude-sonnet-4.6") =>
+      copilotConfigOptions(
+        { model, reasoning_effort: "high", allow_all: perm },
+        {
+          permissionCategory: "permissions",
+          permissions: THREE_STATE_COPILOT_PERMS,
+        },
+      );
 
     let failConfigId: string | undefined = "allow_all";
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 30,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 5900 + transports.length,
+      createTransport: (index) =>
+        new ScriptedAcpTransport({
+          pid: 5900 + index,
           onSend(msg, self) {
             if (msg.method === "session/new" && msg.id !== undefined) {
-              queueMicrotask(() => {
-                self.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: {
-                    sessionId: "probe-iso",
-                    configOptions: makeOptions("off"),
-                  },
-                });
+              self.replyResult(msg.id, {
+                sessionId: "probe-iso",
+                configOptions: makeOptions("off"),
               });
               return true;
             }
             if (msg.method === "session/load" && msg.id !== undefined) {
-              queueMicrotask(() => {
-                self.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOptions("on", "gpt-5.4") },
-                });
+              self.replyResult(msg.id, {
+                configOptions: makeOptions("on", "gpt-5.4"),
               });
               return true;
             }
@@ -1388,36 +1090,21 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
               msg.id !== undefined
             ) {
               const p = msg.params as { configId?: string; value?: string };
-              queueMicrotask(() => {
-                if (failConfigId && p.configId === failConfigId) {
-                  self.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    error: { code: -32602, message: "config option rejected" },
-                  });
-                } else {
-                  self.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    result: {
-                      configOptions: makeOptions(
-                        p.configId === "allow_all" ? (p.value ?? "off") : "off",
-                        p.configId === "model"
-                          ? (p.value ?? "gpt-5.4")
-                          : "gpt-5.4",
-                      ),
-                    },
-                  });
-                }
-              });
+              if (failConfigId && p.configId === failConfigId) {
+                self.replyError(msg.id, -32602, "config option rejected");
+              } else {
+                self.replyResult(msg.id, {
+                  configOptions: makeOptions(
+                    p.configId === "allow_all" ? (p.value ?? "off") : "off",
+                    p.configId === "model" ? (p.value ?? "gpt-5.4") : "gpt-5.4",
+                  ),
+                });
+              }
               return true;
             }
             return false;
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
 
     try {
@@ -1425,8 +1112,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await driver.updateSessionConfig(sessA, { permissionMode: "on" });
       await assert.rejects(
         driver.sendMessage(sessA, { text: "Must not run with wrong mode" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(transports.length, 1);
       assert.strictEqual(
@@ -1446,7 +1132,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessA, { text: "Load A" });
       const liveA = transports[transports.length - 1];
       liveA.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
 
       const optsB = await driver.getConfigOptions(sessB);
       assert.strictEqual(optsB.current?.permissionMode, undefined);
@@ -1466,16 +1152,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       const concurrentSend = driver.sendMessage(sessA, {
         text: "Must abort when permission downgrade fails",
       });
-      await assert.rejects(
-        failingConfigUpdate,
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
-      );
-      await assert.rejects(
-        concurrentSend,
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
-      );
+      await assert.rejects(failingConfigUpdate, isControlError("unsupported"));
+      await assert.rejects(concurrentSend, isControlError("unsupported"));
       assert.strictEqual(
         (await driver.getSession(sessA))?.config?.model,
         "claude-sonnet-4.6",
@@ -1489,7 +1167,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(mixedEffort.config?.effort, "high");
 
       // 4. After idle release, live-applied overrides are not re-persisted so external disk updates win.
-      await new Promise((r) => setTimeout(r, 60));
+      await sleep(60);
       await fs.appendFile(
         path.join(dirA, "events.jsonl"),
         `${JSON.stringify({
@@ -1512,19 +1190,15 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessId = "57575757-5757-4575-8575-575757575757";
     await seedCopilotSession(tmpDir, sessId, workspaceDir);
 
-    const finished: Array<import("../../agents/types").TurnFinishedEvent> = [];
+    const finished: TurnFinishedEvent[] = [];
     let promptFailureMode: "none" | "write-error" | "pre-write-closed" = "none";
-    const transports: ScriptedAcpTransport[] = [];
 
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 6100 + transports.length,
-          onSend(msg) {
+      createTransport: (index) =>
+        new ScriptedAcpTransport({
+          pid: 6100 + index,
+          onSend(msg, t) {
             if (msg.method === "session/prompt") {
               if (promptFailureMode === "write-error") {
                 throw new Error("EPIPE during write");
@@ -1536,10 +1210,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
             }
             return false;
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
     driver.setOnTurnFinished((ev) => finished.push(ev));
 
@@ -1550,20 +1221,20 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       const snap = await driver.getSession(sessId);
       assert.strictEqual(snap?.capabilities.queueMessage, true);
       transports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(driver.hasActiveManagedTurn(sessId), false);
       assert.strictEqual(finished.at(-1)?.outcome, "completed");
 
       // 2. Cancelled stopReason -> interrupted.
       await driver.sendMessage(sessId, { text: "Turn 2" });
       transports[0].resolvePrompt("cancelled");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(finished.at(-1)?.outcome, "interrupted");
 
       // 3. Non-end_turn stopReason (max_tokens) -> failed.
       await driver.sendMessage(sessId, { text: "Turn 3" });
       transports[0].resolvePrompt("max_tokens");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(finished.at(-1)?.outcome, "failed");
 
       // 4. Write error during session/prompt sets uncertainDispatch: true so Host queue
@@ -1582,16 +1253,16 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Warm new child" });
       const live2 = transports[transports.length - 1];
       live2.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       live2.simulateCrash("exited before next write");
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       // Next sendMessage spawns a fresh client cleanly instead of throwing uncertainDispatch.
       const res = await driver.sendMessage(sessId, {
         text: "Fresh after crash",
       });
       assert.strictEqual(res.action, "started");
       transports[transports.length - 1].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
     } finally {
       driver.dispose();
     }
@@ -1601,18 +1272,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessId = "58585858-5858-4585-8585-585858585858";
     await seedCopilotSession(tmpDir, sessId, workspaceDir);
 
-    const transports: ScriptedAcpTransport[] = [];
     const streamEvents: SessionStreamEvent[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({ pid: 6200 });
-        transports.push(t);
-        return t;
-      },
+      createTransport: () => new ScriptedAcpTransport({ pid: 6200 }),
     });
     driver.startWatching(
       () => {},
@@ -1753,8 +1416,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           kind: "approval",
           decision: "accept",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Incomplete required answers and unknown keys are rejected and leave request pending.
@@ -1763,8 +1425,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           kind: "user_input",
           answers: { color: ["blue"] },
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       await assert.rejects(
         driver.respondInteraction(sessId, pending[0].requestId, {
@@ -1779,8 +1440,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
             extra: ["nope"],
           },
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(driver.getPendingInteractions(sessId).length, 1);
 
@@ -1896,8 +1556,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           kind: "user_input",
           answers: {},
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       await driver.respondInteraction(sessId, omittedReqPending[0].requestId, {
         kind: "user_input",
@@ -1952,7 +1611,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       assert.ok(t.sent.some((m) => m.method === "session/cancel"));
 
       t.resolvePrompt("cancelled");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual((await driver.getSession(sessId))?.status, "idle");
     } finally {
       driver.dispose();
@@ -1969,93 +1628,24 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       reasoning_effort: "high",
       allow_all: "off",
     };
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: currentConfig.model,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: currentConfig.reasoning_effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: currentConfig.allow_all,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
 
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              queueMicrotask(() => {
-                if (!t.closed) {
-                  t.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    result: { configOptions: makeOpts() },
-                  });
-                }
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId: string; value: string };
-              if (rejectNextSetConfig) {
-                rejectNextSetConfig = false;
-                queueMicrotask(() => {
-                  if (!t.closed) {
-                    t.emit({
-                      jsonrpc: "2.0",
-                      id: msg.id,
-                      error: {
-                        code: -32602,
-                        message: "Rejected config option",
-                      },
-                    });
-                  }
-                });
-                return true;
-              }
-              currentConfig[p.configId] = p.value;
-              queueMicrotask(() => {
-                if (!t.closed) {
-                  t.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    result: { configOptions: makeOpts() },
-                  });
-                }
-              });
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          config: { state: currentConfig, build: copilotConfigOptions },
+          onSend: (msg, t) => {
+            if (
+              msg.method === "session/set_config_option" &&
+              rejectNextSetConfig
+            ) {
+              rejectNextSetConfig = false;
+              t.replyError(msg.id, -32602, "Rejected config option");
               return true;
             }
             return false;
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
 
     try {
@@ -2096,8 +1686,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(waiting?.capabilities.configureSession, false);
       await assert.rejects(
         driver.updateSessionConfig(sessId, { effort: "high" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
       await driver.respondInteraction(
         sessId,
@@ -2107,29 +1696,19 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
       // 3. Finish Turn 1 -> reused idle child flushes deferred config before Turn 2 prompt.
       t.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       const sentBeforeTurn2 = t.sent.length;
       await driver.sendMessage(sessId, { text: "Queued Turn 2" });
       assert.strictEqual(transports.length, 1, "must reuse idle Copilot child");
       const turn2Msgs = t.sent.slice(sentBeforeTurn2);
-      const modelIdx = turn2Msgs.findIndex(
-        (m) =>
-          m.method === "session/set_config_option" &&
-          (m.params as Record<string, unknown>)?.configId === "model" &&
-          (m.params as Record<string, unknown>)?.value === "gpt-5.4",
+      const modelIdx = turn2Msgs.findIndex((m) =>
+        hasConfigRpc([m], "model", "gpt-5.4"),
       );
-      const effortIdx = turn2Msgs.findIndex(
-        (m) =>
-          m.method === "session/set_config_option" &&
-          (m.params as Record<string, unknown>)?.configId ===
-            "reasoning_effort" &&
-          (m.params as Record<string, unknown>)?.value === "low",
+      const effortIdx = turn2Msgs.findIndex((m) =>
+        hasConfigRpc([m], "reasoning_effort", "low"),
       );
-      const permIdx = turn2Msgs.findIndex(
-        (m) =>
-          m.method === "session/set_config_option" &&
-          (m.params as Record<string, unknown>)?.configId === "allow_all" &&
-          (m.params as Record<string, unknown>)?.value === "on",
+      const permIdx = turn2Msgs.findIndex((m) =>
+        hasConfigRpc([m], "allow_all", "on"),
       );
       const promptIdx = turn2Msgs.findIndex(
         (m) => m.method === "session/prompt",
@@ -2147,13 +1726,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // 4. Failure during beforePrompt aborts Turn 3 without sending session/prompt.
       await driver.updateSessionConfig(sessId, { permissionMode: "off" });
       t.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       rejectNextSetConfig = true;
       const sentBeforeTurn3 = t.sent.length;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Must abort" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const turn3Msgs = t.sent.slice(sentBeforeTurn3);
       assert.strictEqual(
@@ -2183,52 +1761,14 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     let releaseModelSet: (() => void) | undefined;
     let delayModelSetOnce = false;
 
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: currentConfig.model,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: currentConfig.reasoning_effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: currentConfig.allow_all,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
-
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          onSend: (msg) => {
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          onSend: (msg, t) => {
             if (msg.method === "session/load") {
-              queueMicrotask(() => {
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
+              t.replyResult(msg.id, {
+                configOptions: copilotConfigOptions(currentConfig),
               });
               return true;
             }
@@ -2236,13 +1776,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
               const p = msg.params as { configId: string; value: string };
               if (failEffortOnce && p.configId === "reasoning_effort") {
                 failEffortOnce = false;
-                queueMicrotask(() => {
-                  t.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    error: { code: -32602, message: "effort rejected" },
-                  });
-                });
+                t.replyError(msg.id, -32602, "effort rejected");
                 return true;
               }
               const commit = () => {
@@ -2250,22 +1784,17 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
                 t.emit({
                   jsonrpc: "2.0",
                   id: msg.id,
-                  result: { configOptions: makeOpts() },
+                  result: {
+                    configOptions: copilotConfigOptions(currentConfig),
+                  },
                 });
                 if (revertPermOnIdle && p.configId === "allow_all") {
                   revertPermOnIdle = false;
                   currentConfig.allow_all = "on";
-                  t.emit({
-                    jsonrpc: "2.0",
-                    method: "session/update",
-                    params: {
-                      sessionId: sessId,
-                      update: {
-                        sessionUpdate: "config_option_update",
-                        configOptions: makeOpts(),
-                      },
-                    },
-                  });
+                  t.emitConfigUpdate(
+                    sessId,
+                    copilotConfigOptions(currentConfig),
+                  );
                 }
               };
               if (delayModelSetOnce && p.configId === "model") {
@@ -2278,10 +1807,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
             }
             return false;
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
 
     try {
@@ -2303,12 +1829,11 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         permissionMode: "off",
       });
       t.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       failEffortOnce = true;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Turn 2 attempt 1" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (await driver.getSession(sessId))?.config?.permissionMode,
@@ -2320,11 +1845,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       const sentBeforeRetry = t.sent.length;
       await driver.sendMessage(sessId, { text: "Turn 2 retry" });
       const retryMsgs = t.sent.slice(sentBeforeRetry);
-      const allowAllOffIdx = retryMsgs.findIndex(
-        (m) =>
-          m.method === "session/set_config_option" &&
-          (m.params as Record<string, unknown>)?.configId === "allow_all" &&
-          (m.params as Record<string, unknown>)?.value === "off",
+      const allowAllOffIdx = retryMsgs.findIndex((m) =>
+        hasConfigRpc([m], "allow_all", "off"),
       );
       const retryPromptIdx = retryMsgs.findIndex(
         (m) => m.method === "session/prompt",
@@ -2334,20 +1856,19 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // 3. Concurrent sendMessage while beforePrompt is delayed rejects second caller with 409.
       await driver.updateSessionConfig(sessId, { model: "claude-sonnet-4.6" });
       t.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       delayModelSetOnce = true;
       const promptsBefore = t.sent.filter(
         (m) => m.method === "session/prompt",
       ).length;
       const sendA = driver.sendMessage(sessId, { text: "Concurrent ACP A" });
       for (let i = 0; i < 40 && !releaseModelSet; i++) {
-        await new Promise((r) => setTimeout(r, 5));
+        await sleep(5);
       }
       assert.ok(releaseModelSet);
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Concurrent ACP B" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
       releaseModelSet();
       await sendA;
@@ -2358,12 +1879,11 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
       // 4. Trailing `session/update` reverting `allow_all` back to `"on"` fails closed on idle edit.
       t.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       revertPermOnIdle = true;
       await assert.rejects(
         driver.updateSessionConfig(sessId, { permissionMode: "off" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (await driver.getSession(sessId))?.config?.permissionMode,
@@ -2385,53 +1905,15 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     };
     let failEffortOnce = true;
 
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: currentConfig.model,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: currentConfig.reasoning_effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: currentConfig.allow_all,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
-
-    const deltas: Array<import("../../agents/types").SessionDelta> = [];
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const deltas: SessionDelta[] = [];
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          onSend: (msg) => {
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          onSend: (msg, t) => {
             if (msg.method === "session/load") {
-              queueMicrotask(() => {
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
+              t.replyResult(msg.id, {
+                configOptions: copilotConfigOptions(currentConfig),
               });
               return true;
             }
@@ -2439,13 +1921,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
               const p = msg.params as { configId: string; value: string };
               if (failEffortOnce && p.configId === "reasoning_effort") {
                 failEffortOnce = false;
-                queueMicrotask(() => {
-                  t.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    error: { code: -32602, message: "effort rejected" },
-                  });
-                });
+                t.replyError(msg.id, -32602, "effort rejected");
                 return true;
               }
               queueMicrotask(() => {
@@ -2453,17 +1929,16 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
                 t.emit({
                   jsonrpc: "2.0",
                   id: msg.id,
-                  result: { configOptions: makeOpts() },
+                  result: {
+                    configOptions: copilotConfigOptions(currentConfig),
+                  },
                 });
               });
               return true;
             }
             return false;
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
     driver.startWatching(
       (delta) => deltas.push(delta),
@@ -2479,8 +1954,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       });
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Cold attempt 1" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (await driver.getSession(sessId))?.config?.permissionMode,
@@ -2491,15 +1965,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // 2. Retry applies allow_all="off" and emits configureSession=true after sendMessage.
       deltas.length = 0;
       await driver.sendMessage(sessId, { text: "Cold retry" });
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       const t2 = transports[1];
       assert.ok(
-        t2.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "allow_all" &&
-            (m.params as Record<string, unknown>)?.value === "off",
-        ),
+        hasConfigRpc(t2, "allow_all", "off"),
         "cold retry must apply preserved allow_all=off before prompt",
       );
       const upserts = deltas.filter(
@@ -2544,52 +2013,15 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       reasoning_effort: "high",
       allow_all: "on",
     };
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: currentConfig.model,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: currentConfig.reasoning_effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: currentConfig.allow_all,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
 
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          onSend: (msg) => {
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          onSend: (msg, t) => {
             if (msg.method === "session/load") {
-              queueMicrotask(() => {
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
+              t.replyResult(msg.id, {
+                configOptions: copilotConfigOptions(currentConfig),
               });
               return true;
             }
@@ -2600,17 +2032,16 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
                 t.emit({
                   jsonrpc: "2.0",
                   id: msg.id,
-                  result: { configOptions: makeOpts() },
+                  result: {
+                    configOptions: copilotConfigOptions(currentConfig),
+                  },
                 });
               });
               return true;
             }
             return false;
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
 
     try {
@@ -2631,25 +2062,17 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         if (revertDuringPollOnce && transports.length > 0) {
           revertDuringPollOnce = false;
           currentConfig.allow_all = "on";
-          transports[0].emit({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: sessId,
-              update: {
-                sessionUpdate: "config_option_update",
-                configOptions: makeOpts(),
-              },
-            },
-          });
+          transports[0].emitConfigUpdate(
+            sessId,
+            copilotConfigOptions(currentConfig),
+          );
         }
         return res;
       };
 
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Should abort on poll revert" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         transports[0].sent.filter((m) => m.method === "session/prompt").length,
@@ -2665,7 +2088,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         permissionMode: "on",
       });
       transports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       (
         driver as unknown as {
           persistPreTurnForkModeIfNeeded: () => Promise<void>;
@@ -2675,9 +2098,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       };
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Turn 2 fork persist fails" }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       const managed = (
         driver as unknown as {
@@ -2709,74 +2130,39 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessId = "copilot-r4-reg-1";
     await seedCopilotSession(tmpDir, sessId, workspaceDir);
 
-    let currentAllowAll = "on";
-    let currentModel = "claude-sonnet-4.6";
-    let currentEffort = "high";
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: currentModel,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: currentEffort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: currentAllowAll,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
+    const state: Record<string, string> = {
+      model: "claude-sonnet-4.6",
+      reasoning_effort: "high",
+      allow_all: "on",
+    };
 
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
       createTransport: () => {
         // Each fresh cold child starts with broader default `allow_all: "on"`.
-        currentAllowAll = "on";
-        const t = new ScriptedAcpTransport({
-          onSend: (msg) => {
+        state.allow_all = "on";
+        return new ScriptedAcpTransport({
+          onSend: (msg, t) => {
             if (msg.method === "session/load") {
-              queueMicrotask(() => {
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
+              t.replyResult(msg.id, {
+                configOptions: copilotConfigOptions(state),
               });
               return true;
             }
             if (msg.method === "session/set_config_option") {
               const p = msg.params as { configId: string; value: string };
               queueMicrotask(() => {
-                if (p.configId === "allow_all") {
-                  currentAllowAll = p.value;
-                } else if (p.configId === "model") {
-                  currentModel = p.value;
-                } else if (p.configId === "reasoning_effort") {
-                  currentEffort = p.value;
+                if (
+                  p.configId === "allow_all" ||
+                  p.configId === "model" ||
+                  p.configId === "reasoning_effort"
+                ) {
+                  state[p.configId] = p.value;
                 }
                 t.emit({
                   jsonrpc: "2.0",
                   id: msg.id,
-                  result: { configOptions: makeOpts() },
+                  result: { configOptions: copilotConfigOptions(state) },
                 });
               });
               return true;
@@ -2784,8 +2170,6 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
             return false;
           },
         });
-        transports.push(t);
-        return t;
       },
     });
 
@@ -2814,18 +2198,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           latest.simulateCrash("exited during onPollDisk");
         } else if (revertDuringIdlePollOnce && latest && !latest.closed) {
           revertDuringIdlePollOnce = false;
-          currentAllowAll = "on";
-          latest.emit({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: sessId,
-              update: {
-                sessionUpdate: "config_option_update",
-                configOptions: makeOpts(),
-              },
-            },
-          });
+          state.allow_all = "on";
+          latest.emitConfigUpdate(sessId, copilotConfigOptions(state));
         } else if (revertDuringWarmPollOnce && latest && !latest.closed) {
           // Only inject the revert during `beforePrompt`'s tail poll (once
           // `managed.isTransitioning(id)` is true because `runtime.dispatching`
@@ -2837,18 +2211,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           ).managed.isTransitioning(id);
           if (isDispatching) {
             revertDuringWarmPollOnce = false;
-            currentAllowAll = "on";
-            latest.emit({
-              jsonrpc: "2.0",
-              method: "session/update",
-              params: {
-                sessionId: sessId,
-                update: {
-                  sessionUpdate: "config_option_update",
-                  configOptions: makeOpts(),
-                },
-              },
-            });
+            state.allow_all = "on";
+            latest.emitConfigUpdate(sessId, copilotConfigOptions(state));
           }
         }
         return res;
@@ -2856,9 +2220,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Attempt 1 crashes in poll" }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       const pendingAfterCrash = (
         driver as unknown as {
@@ -2874,15 +2236,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // Retry spawns replacement child and replays `allow_all: "off"` before Turn 1.
       await driver.sendMessage(sessId, { text: "Turn 1 retry" });
       assert.strictEqual(transports.length, 2);
-      const retrySetPerm = transports[1].sent.filter(
-        (m) =>
-          m.method === "session/set_config_option" &&
-          (m.params as { configId?: string })?.configId === "allow_all",
-      );
       assert.ok(
-        retrySetPerm.some(
-          (m) => (m.params as { value?: string })?.value === "off",
-        ),
+        hasConfigRpc(transports[1], "allow_all", "off"),
         "replacement child must replay allow_all='off'",
       );
 
@@ -2891,12 +2246,11 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       //    idle PATCH's `pollSessionTail` await must fail closed and keep `"off"` pending.
       await driver.updateSessionConfig(sessId, { permissionMode: "off" });
       transports[1].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       revertDuringIdlePollOnce = true;
       await assert.rejects(
         driver.updateSessionConfig(sessId, { model: "gpt-5.4" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (
@@ -2911,24 +2265,13 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // 3. Even if an idle PATCH succeeds cleanly, a subsequent revert before
       //    `beforePrompt` runs must STILL be caught via `pendingColdPermissionChecks`.
       await driver.updateSessionConfig(sessId, { effort: "low" });
-      currentAllowAll = "on";
-      transports[1].emit({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sessId,
-          update: {
-            sessionUpdate: "config_option_update",
-            configOptions: makeOpts(),
-          },
-        },
-      });
+      state.allow_all = "on";
+      transports[1].emitConfigUpdate(sessId, copilotConfigOptions(state));
       await assert.rejects(
         driver.sendMessage(sessId, {
           text: "Must abort after post-PATCH revert",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         transports[1].sent.filter((m) => m.method === "session/prompt").length,
@@ -2954,8 +2297,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       revertDuringWarmPollOnce = true;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Warm non-empty revert" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const pendingAfterWarmRevert = (
         driver as unknown as {
@@ -2982,74 +2324,39 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessDir = await seedCopilotSession(tmpDir, sessId, workspaceDir);
     const eventsPath = path.join(sessDir, "events.jsonl");
 
-    let currentAllowAll = "on";
-    let currentModel = "claude-sonnet-4.6";
-    let currentEffort = "high";
+    const state: Record<string, string> = {
+      model: "claude-sonnet-4.6",
+      reasoning_effort: "high",
+      allow_all: "on",
+    };
     let failNextPromptWrite = false;
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: currentModel,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: currentEffort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: currentAllowAll,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
 
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 40,
       createTransport: () => {
-        currentAllowAll = "on";
-        const t = new ScriptedAcpTransport({
-          onSend: (msg) => {
+        state.allow_all = "on";
+        return new ScriptedAcpTransport({
+          onSend: (msg, t) => {
             if (msg.method === "session/load") {
-              queueMicrotask(() => {
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
+              t.replyResult(msg.id, {
+                configOptions: copilotConfigOptions(state),
               });
               return true;
             }
             if (msg.method === "session/set_config_option") {
               const p = msg.params as { configId: string; value: string };
               queueMicrotask(() => {
-                if (p.configId === "allow_all") {
-                  currentAllowAll = p.value;
-                } else if (p.configId === "model") {
-                  currentModel = p.value;
-                } else if (p.configId === "reasoning_effort") {
-                  currentEffort = p.value;
+                if (
+                  p.configId === "allow_all" ||
+                  p.configId === "model" ||
+                  p.configId === "reasoning_effort"
+                ) {
+                  state[p.configId] = p.value;
                 }
                 t.emit({
                   jsonrpc: "2.0",
                   id: msg.id,
-                  result: { configOptions: makeOpts() },
+                  result: { configOptions: copilotConfigOptions(state) },
                 });
               });
               return true;
@@ -3062,14 +2369,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
             return false;
           },
         });
-        transports.push(t);
-        return t;
       },
     });
 
     const waitForClose = async (t: ScriptedAcpTransport) => {
       for (let i = 0; i < 100 && !t.closed; i++) {
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.ok(t.closed, "expected idle child to close");
     };
@@ -3079,7 +2384,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       //    timeout when transcript revision is unchanged.
       await driver.sendMessage(sessId, { text: "Turn 1" });
       transports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       await driver.updateSessionConfig(sessId, { permissionMode: "off" });
       await waitForClose(transports[0]);
       assert.strictEqual(
@@ -3090,19 +2395,14 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Turn 2 Continue" });
       assert.strictEqual(transports.length, 2);
       assert.ok(
-        transports[1].sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "allow_all" &&
-            (m.params as { value?: string })?.value === "off",
-        ),
+        hasConfigRpc(transports[1], "allow_all", "off"),
         "Continue after ordinary idle release must replay allow_all='off'",
       );
 
       // 1b. External user turn appended after idle release invalidates saved "off".
       transports[1].resolvePrompt("end_turn");
       await waitForClose(transports[1]);
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       await fs.appendFile(
         eventsPath,
         `${JSON.stringify({
@@ -3126,11 +2426,9 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       failNextPromptWrite = true;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Turn 3 write fails" }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(
         (
           driver as unknown as {
@@ -3143,19 +2441,14 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Turn 3 retry" });
       const retryTransport = transports.at(-1)!;
       assert.ok(
-        retryTransport.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "allow_all" &&
-            (m.params as { value?: string })?.value === "off",
-        ),
+        hasConfigRpc(retryTransport, "allow_all", "off"),
         "retry after startPrompt write failure must replay allow_all='off'",
       );
 
       // 3. RC-51: Idle child exiting during post-RPC `pollSessionTail` must
       //    retain ALL applied fields (model, effort, permissionMode) pending.
       retryTransport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       const origPoll = (
         driver as unknown as {
           pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
@@ -3208,59 +2501,25 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessDir = await seedCopilotSession(tmpDir, sessId, workspaceDir);
     const eventsPath = path.join(sessDir, "events.jsonl");
 
-    let currentAllowAll = "on";
-    let currentModel = "claude-sonnet-4.6";
-    let currentEffort = "high";
+    const state: Record<string, string> = {
+      model: "claude-sonnet-4.6",
+      reasoning_effort: "high",
+      allow_all: "on",
+    };
     let writeModelChangeOnSet = false;
     let writeShutdownOnClose = false;
     let fakeLockAlive = false;
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: currentModel,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: currentEffort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: currentAllowAll,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
 
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       isPidAlive: (pid) => fakeLockAlive && pid === 9876,
       idleTimeoutMs: 40,
       createTransport: () => {
-        currentAllowAll = "on";
-        const t = new ScriptedAcpTransport({
-          onSend: (msg) => {
+        state.allow_all = "on";
+        return new ScriptedAcpTransport({
+          onSend: (msg, t) => {
             if (msg.method === "session/load") {
-              queueMicrotask(() => {
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
+              t.replyResult(msg.id, {
+                configOptions: copilotConfigOptions(state),
               });
               return true;
             }
@@ -3268,9 +2527,9 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
               const p = msg.params as { configId: string; value: string };
               void (async () => {
                 if (p.configId === "allow_all") {
-                  currentAllowAll = p.value;
+                  state.allow_all = p.value;
                 } else if (p.configId === "model") {
-                  currentModel = p.value;
+                  state.model = p.value;
                   if (writeModelChangeOnSet) {
                     const nextTime = new Date(Date.now() + 2_000);
                     await fs.appendFile(
@@ -3286,12 +2545,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
                     await fs.utimes(eventsPath, nextTime, nextTime);
                   }
                 } else if (p.configId === "reasoning_effort") {
-                  currentEffort = p.value;
+                  state.reasoning_effort = p.value;
                 }
                 t.emit({
                   jsonrpc: "2.0",
                   id: msg.id,
-                  result: { configOptions: makeOpts() },
+                  result: { configOptions: copilotConfigOptions(state) },
                 });
               })();
               return true;
@@ -3319,8 +2578,6 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
             return false;
           },
         });
-        transports.push(t);
-        return t;
       },
     });
 
@@ -3334,7 +2591,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         if (t.closed && !transitioning) {
           break;
         }
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.ok(t.closed, "expected idle child to close");
     };
@@ -3345,7 +2602,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       //    `session.shutdown` must both preserve Manual (`"off"`).
       await driver.sendMessage(sessId, { text: "Turn 1" });
       transports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       writeModelChangeOnSet = true;
       writeShutdownOnClose = true;
       await driver.updateSessionConfig(sessId, {
@@ -3383,8 +2640,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       ).pendingConfigOverrides.set(sessId, { permissionMode: "on" });
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Blocked by external CLI" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         (
@@ -3403,12 +2659,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Turn 2 after external lock" });
       assert.strictEqual(transports.length, 2);
       assert.strictEqual(
-        transports[1].sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "allow_all" &&
-            (m.params as { value?: string })?.value === "on",
-        ),
+        hasConfigRpc(transports[1], "allow_all", "on"),
         false,
         "child spawned after external lock must not replay cleared elevated allow_all='on'",
       );
@@ -3422,7 +2673,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessDir = await seedCopilotSession(tmpDir, sessId, workspaceDir);
     const eventsPath = path.join(sessDir, "events.jsonl");
 
-    let currentAllowAll = "on";
+    const state: Record<string, string> = {
+      model: "claude-sonnet-4.6",
+      allow_all: "on",
+    };
     let writeShutdownWithDelay = false;
     let releaseCloseRpc: (() => void) | undefined;
     let shutdownWrittenResolve: (() => void) | undefined;
@@ -3430,64 +2684,25 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       shutdownWrittenResolve = resolve;
     });
     let fakeLockAlive = false;
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: "claude-sonnet-4.6",
-        options: [{ value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" }],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: currentAllowAll,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
+    const buildR7Opts = (s: Record<string, string>) =>
+      copilotConfigOptions(s, {
+        models: [{ value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" }],
+      });
 
-    const transports: ScriptedAcpTransport[] = [];
     const emitted: Array<{
       configureSession?: boolean;
       permissionMode?: string;
       lockState?: string;
     }> = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       isPidAlive: (pid) => fakeLockAlive && pid === 9877,
       idleTimeoutMs: 40,
       pollIntervalMs: 60_000,
       createTransport: () => {
-        currentAllowAll = "on";
-        const t = new ScriptedAcpTransport({
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              queueMicrotask(() => {
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId: string; value: string };
-              if (p.configId === "allow_all") {
-                currentAllowAll = p.value;
-              }
-              queueMicrotask(() => {
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
-              });
-              return true;
-            }
+        state.allow_all = "on";
+        return new ScriptedAcpTransport({
+          config: { state, build: buildR7Opts },
+          onSend: (msg, t) => {
             if (msg.method === "session/close") {
               void (async () => {
                 if (writeShutdownWithDelay) {
@@ -3515,8 +2730,6 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
             return false;
           },
         });
-        transports.push(t);
-        return t;
       },
     });
 
@@ -3530,7 +2743,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         if (t.closed && !transitioning) {
           break;
         }
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.ok(t.closed, "expected idle child to close");
     };
@@ -3558,7 +2771,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       //    and the final emitted upsert must advertise `configureSession: true`.
       await driver.sendMessage(sessId, { text: "Turn 1" });
       transports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       writeShutdownWithDelay = true;
       await driver.updateSessionConfig(sessId, { permissionMode: "off" });
       await shutdownWritten;
@@ -3572,7 +2785,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       releaseCloseRpc?.();
       await waitForIdleRelease(transports[0]);
       // Allow the post-guard `onSessionChanged` emission to settle.
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       writeShutdownWithDelay = false;
 
       assert.strictEqual(
@@ -3589,48 +2802,18 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // 2. RC-62 + RC-70: Busy snapshot hides elevated Allow All ("on") read-only
       //    without mutating driver state, and the next write boundary (`sendMessage`)
       //    retires the idle child and clears pending elevated Allow All.
-      const r7Driver2Transports: ScriptedAcpTransport[] = [];
-      const driver2 = new CopilotDriver({
-        getCopilotHome: () => tmpDir,
-        checkCliAvailable: async () => true,
-        isPidAlive: (pid) => fakeLockAlive && pid === 9877,
-        idleTimeoutMs: 60_000,
-        pollIntervalMs: 60_000,
-        createTransport: () => {
-          currentAllowAll = "on";
-          const t = new ScriptedAcpTransport({
-            onSend: (msg) => {
-              if (msg.method === "session/load") {
-                queueMicrotask(() => {
-                  t.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    result: { configOptions: makeOpts() },
-                  });
-                });
-                return true;
-              }
-              if (msg.method === "session/set_config_option") {
-                const p = msg.params as { configId: string; value: string };
-                if (p.configId === "allow_all") {
-                  currentAllowAll = p.value;
-                }
-                queueMicrotask(() => {
-                  t.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    result: { configOptions: makeOpts() },
-                  });
-                });
-                return true;
-              }
-              return false;
-            },
-          });
-          r7Driver2Transports.push(t);
-          return t;
-        },
-      });
+      const { driver: driver2, transports: r7Driver2Transports } =
+        makeCopilotDriver(tmpDir, {
+          isPidAlive: (pid) => fakeLockAlive && pid === 9877,
+          idleTimeoutMs: 60_000,
+          pollIntervalMs: 60_000,
+          createTransport: () => {
+            state.allow_all = "on";
+            return new ScriptedAcpTransport({
+              config: { state, build: buildR7Opts },
+            });
+          },
+        });
       const waitForClose2 = async (t: ScriptedAcpTransport) => {
         for (let i = 0; i < 120; i++) {
           const transitioning = (
@@ -3641,14 +2824,14 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           if (t.closed && !transitioning) {
             break;
           }
-          await new Promise((r) => setTimeout(r, 10));
+          await sleep(10);
         }
         assert.ok(t.closed, "expected idle child to close");
       };
       try {
         await driver2.sendMessage(sessId, { text: "Turn 2" });
         r7Driver2Transports[0].resolvePrompt("end_turn");
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
         await driver2.updateSessionConfig(sessId, { permissionMode: "on" });
         (
           driver2 as unknown as {
@@ -3674,8 +2857,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
         await assert.rejects(
           driver2.sendMessage(sessId, { text: "Blocked by external CLI" }),
-          (err: unknown) =>
-            err instanceof AgentControlError && err.code === "session_busy",
+          isControlError("session_busy"),
         );
         await waitForClose2(r7Driver2Transports[0]);
         assert.strictEqual(
@@ -3697,12 +2879,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           "unlock after write-boundary lock retirement must spawn a fresh child",
         );
         assert.strictEqual(
-          r7Driver2Transports[1].sent.some(
-            (m) =>
-              m.method === "session/set_config_option" &&
-              (m.params as { configId?: string })?.configId === "allow_all" &&
-              (m.params as { value?: string })?.value === "on",
-          ),
+          hasConfigRpc(r7Driver2Transports[1], "allow_all", "on"),
           false,
           "fresh child after unlock must not replay cleared elevated allow_all='on'",
         );
@@ -3719,91 +2896,31 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const sessDir = await seedCopilotSession(tmpDir, sessId, workspaceDir);
     const eventsPath = path.join(sessDir, "events.jsonl");
 
+    const buildAllowAllOnly = (s: Record<string, string>) =>
+      copilotConfigOptions(s, {
+        permissionCategory: null,
+        permissionName: "Permissions",
+      });
+
     // 1. RC-66: Turn 1 running in Allow All ("on") -> mid-turn PATCH Manual ("off")
     //    -> brief external lock observed via `getSession` and cleared BEFORE Turn 1
     //    ends -> Turn 1 completes (even writing a trailing `session.shutdown` as the
     //    old Allow All child retires) -> Turn 2 spawns a fresh child and MUST replay
     //    `allow_all: "off"`.
     let extLockAlive = false;
-    const transports: ScriptedAcpTransport[] = [];
-    const driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
+    const { driver, transports } = makeCopilotDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPidAlive: (pid) => (pid === 9888 ? extLockAlive : false),
-      createTransport: () => {
-        const allowAllValues = new Map<string, string>();
-        let currentAllowAll = "on";
-        const t = new ScriptedAcpTransport({
-          pid: 9800 + transports.length,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: {
-                  configOptions: [
-                    {
-                      id: "allow_all",
-                      name: "Permissions",
-                      currentValue: currentAllowAll,
-                      options: [
-                        { value: "off", name: "Manual" },
-                        { value: "on", name: "Allow All" },
-                      ],
-                    },
-                  ],
-                },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                currentAllowAll = p.value;
-                allowAllValues.set("allow_all", p.value);
-              }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: {
-                  configOptions: [
-                    {
-                      id: "allow_all",
-                      name: "Permissions",
-                      currentValue: currentAllowAll,
-                      options: [
-                        { value: "off", name: "Manual" },
-                        { value: "on", name: "Allow All" },
-                      ],
-                    },
-                  ],
-                },
-              });
-              return true;
-            }
-            return false;
+      createTransport: (index) =>
+        new ScriptedAcpTransport({
+          pid: 9800 + index,
+          config: {
+            state: { allow_all: "on" },
+            build: buildAllowAllOnly,
+            syncReply: true,
           },
-        });
-        transports.push(t);
-        return t;
-      },
+        }),
     });
-
-    const waitForClose = async (t: ScriptedAcpTransport) => {
-      for (let i = 0; i < 120; i++) {
-        const transitioning = (
-          driver as unknown as {
-            managed: { isTransitioning: (id: string) => boolean };
-          }
-        ).managed.isTransitioning(sessId);
-        if (t.closed && !transitioning) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      assert.ok(t.closed, "expected retired child to close");
-    };
 
     try {
       await driver.sendMessage(sessId, { text: "Turn 1 in Allow All" });
@@ -3849,17 +2966,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await fs.utimes(eventsPath, turn1DoneTime, turn1DoneTime);
 
       transports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       // Queued Turn 2 flushes deferred Manual (`allow_all: "off"`) on the warm child.
       await driver.sendMessage(sessId, { text: "Turn 2 after downgrade" });
       assert.strictEqual(
-        transports[0].sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "allow_all" &&
-            (m.params as { value?: string })?.value === "off",
-        ),
+        hasConfigRpc(transports[0], "allow_all", "off"),
         true,
         "Turn 2 must flush restrictive allow_all='off' after brief mid-turn external lock",
       );
@@ -3884,81 +2996,44 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const winLockWritten = new Promise<void>((resolve) => {
       winLockWrittenResolve = resolve;
     });
-    const winTransports: ScriptedAcpTransport[] = [];
 
-    const winDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => aliveWinPids.has(pid),
-      createTransport: () => {
-        let currentPerm = "off";
-        const t = new ScriptedAcpTransport({
-          pid: 4100,
-          usesWindowsCmdWrapper: true,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              void (async () => {
-                await fs.writeFile(
-                  path.join(winSessDir, "inuse.4101.lock"),
-                  "",
-                  "utf8",
-                );
-                winLockWrittenResolve?.();
-                await new Promise<void>((resolve) => {
-                  releaseWinLoad = resolve;
-                });
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: {
-                    configOptions: [
-                      {
-                        id: "allow_all",
-                        name: "Permissions",
-                        currentValue: currentPerm,
-                        options: [
-                          { value: "off", name: "Manual" },
-                          { value: "on", name: "Allow All" },
-                        ],
-                      },
-                    ],
-                  },
-                });
-              })();
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                currentPerm = p.value;
+    const { driver: winDriver, transports: winTransports } = makeCopilotDriver(
+      tmpDir,
+      {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => aliveWinPids.has(pid),
+        createTransport: () => {
+          const s: Record<string, string> = { allow_all: "off" };
+          return new ScriptedAcpTransport({
+            pid: 4100,
+            usesWindowsCmdWrapper: true,
+            config: { state: s, build: buildAllowAllOnly, syncReply: true },
+            onSend: (msg, t) => {
+              if (msg.method === "session/load") {
+                void (async () => {
+                  await fs.writeFile(
+                    path.join(winSessDir, "inuse.4101.lock"),
+                    "",
+                    "utf8",
+                  );
+                  winLockWrittenResolve?.();
+                  await new Promise<void>((resolve) => {
+                    releaseWinLoad = resolve;
+                  });
+                  t.emit({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: { configOptions: buildAllowAllOnly(s) },
+                  });
+                })();
+                return true;
               }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: {
-                  configOptions: [
-                    {
-                      id: "allow_all",
-                      name: "Permissions",
-                      currentValue: currentPerm,
-                      options: [
-                        { value: "off", name: "Manual" },
-                        { value: "on", name: "Allow All" },
-                      ],
-                    },
-                  ],
-                },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        winTransports.push(t);
-        return t;
+              return false;
+            },
+          });
+        },
       },
-    });
+    );
 
     try {
       await winDriver.updateSessionConfig(winSessId, { permissionMode: "on" });
@@ -3978,12 +3053,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       releaseWinLoad?.();
       await sendPromise;
       assert.strictEqual(
-        winTransports[0].sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "allow_all" &&
-            (m.params as { value?: string })?.value === "on",
-        ),
+        hasConfigRpc(winTransports[0], "allow_all", "on"),
         true,
         "pending Allow All must survive concurrent snapshot during Windows .cmd wrapper session/load",
       );
@@ -3994,17 +3064,11 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
   });
 
   test("CopilotDriver R9 regressions: post-load external lock aborts prompt, warm beforePrompt lock aborts prompt, delayed retirement still auto-drains SessionQueue, newer post-unlock Allow All survives retirement, and busy snapshot hides fork Allow All", async () => {
-    const makeAllowAllOptions = (current: string) => [
-      {
-        id: "allow_all",
-        name: "Permissions",
-        currentValue: current,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
+    const buildAllowAllOptions = (s: Record<string, string>) =>
+      copilotConfigOptions(s, {
+        permissionCategory: null,
+        permissionName: "Permissions",
+      });
 
     // 1. Cold load external lock appearing during `session/load` must abort
     //    dispatch AFTER `afterLoad` instead of sending `session/prompt`, and
@@ -4021,50 +3085,35 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const coldLoadStarted = new Promise<void>((r) => {
       coldLoadStartedResolve = r;
     });
-    const coldTransports: ScriptedAcpTransport[] = [];
-    const coldDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => coldAlivePids.has(pid),
-      createTransport: () => {
-        let currentPerm = "off";
-        const t = new ScriptedAcpTransport({
-          pid: 6100,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              void (async () => {
-                coldLoadStartedResolve?.();
-                await new Promise<void>((r) => {
-                  releaseColdLoad = r;
-                });
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeAllowAllOptions(currentPerm) },
-                });
-              })();
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                currentPerm = p.value;
+    const { driver: coldDriver, transports: coldTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => coldAlivePids.has(pid),
+        createTransport: () => {
+          const s: Record<string, string> = { allow_all: "off" };
+          return new ScriptedAcpTransport({
+            pid: 6100,
+            config: { state: s, build: buildAllowAllOptions, syncReply: true },
+            onSend: (msg, t) => {
+              if (msg.method === "session/load") {
+                void (async () => {
+                  coldLoadStartedResolve?.();
+                  await new Promise<void>((r) => {
+                    releaseColdLoad = r;
+                  });
+                  t.emit({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: { configOptions: buildAllowAllOptions(s) },
+                  });
+                })();
+                return true;
               }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeAllowAllOptions(currentPerm) },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        coldTransports.push(t);
-        return t;
-      },
-    });
+              return false;
+            },
+          });
+        },
+      });
     try {
       await coldDriver.updateSessionConfig(coldLockId, {
         permissionMode: "on",
@@ -4075,11 +3124,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await coldLoadStarted;
       await fs.writeFile(path.join(coldLockDir, "inuse.6199.lock"), "", "utf8");
       releaseColdLoad?.();
-      await assert.rejects(
-        sendPromise,
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
-      );
+      await assert.rejects(sendPromise, isControlError("session_busy"));
       assert.strictEqual(
         coldTransports[0].sent.some((m) => m.method === "session/prompt"),
         false,
@@ -4114,64 +3159,39 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       warmConfigStartedResolve = r;
     });
     let releaseWarmConfig: (() => void) | undefined;
-    const warmTransports: ScriptedAcpTransport[] = [];
-    const warmDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => (pid === 6299 ? warmExtAlive : pid === 6200),
-      createTransport: () => {
-        let currentPerm = "on";
-        const t = new ScriptedAcpTransport({
-          pid: 6200,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeAllowAllOptions(currentPerm) },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                currentPerm = p.value;
-              }
-              const reply = () =>
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeAllowAllOptions(currentPerm) },
-                });
-              if (pauseWarmConfig) {
-                pauseWarmConfig = false;
-                void (async () => {
-                  warmConfigStartedResolve?.();
-                  await new Promise<void>((r) => {
-                    releaseWarmConfig = r;
-                  });
-                  reply();
-                })();
-                return true;
-              }
-              reply();
-              return true;
-            }
-            return false;
-          },
-        });
-        warmTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: warmDriver, transports: warmTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => (pid === 6299 ? warmExtAlive : pid === 6200),
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 6200,
+            config: {
+              state: { allow_all: "on" },
+              build: buildAllowAllOptions,
+              syncReply: true,
+              afterSetConfig: () => {
+                if (pauseWarmConfig) {
+                  pauseWarmConfig = false;
+                  return (async () => {
+                    warmConfigStartedResolve?.();
+                    await new Promise<void>((r) => {
+                      releaseWarmConfig = r;
+                    });
+                  })();
+                }
+                return undefined;
+              },
+            },
+          }),
+      });
     try {
       await warmDriver.sendMessage(warmLockId, { text: "Warm Turn 1" });
       await warmDriver.updateSessionConfig(warmLockId, {
         permissionMode: "off",
       });
       warmTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(warmTransports[0].closed, false);
 
       pauseWarmConfig = true;
@@ -4186,11 +3206,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(busySnap?.lockState, "busy");
 
       releaseWarmConfig?.();
-      await assert.rejects(
-        turn2Promise,
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
-      );
+      await assert.rejects(turn2Promise, isControlError("session_busy"));
       assert.strictEqual(
         warmTransports[0].sent.filter((m) => m.method === "session/prompt")
           .length,
@@ -4209,27 +3225,20 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     // 3. Busy snapshot hides elevated `forkExplicitMode: "on"` on an externally
     //    locked pre-turn fork while preserving the durable workspace.yaml marker.
     const forkBusyId = "dddddddd-dddd-4ddd-8ddd-dddddddddd04";
-    const forkBusyDir = await seedCopilotSession(
+    const { dir: forkBusyDir } = await seedCopilotForkSession(
       tmpDir,
       forkBusyId,
       workspaceDir,
-    );
-    await fs.writeFile(
-      path.join(forkBusyDir, "workspace.yaml"),
-      [
-        `id: ${forkBusyId}`,
-        `cwd: ${workspaceDir}`,
-        `name: Fork Busy Test`,
-        `podium_forked_from: copilot:${warmLockId}`,
-        `podium_fork_safe_mode: off`,
-        `podium_fork_explicit_mode: on`,
-      ].join("\n") + "\n",
-      "utf8",
+      {
+        forkedFrom: `copilot:${warmLockId}`,
+        explicitMode: "on",
+        name: "Fork Busy Test",
+        includeCwdIdentity: false,
+      },
     );
     await fs.writeFile(path.join(forkBusyDir, "inuse.6499.lock"), "", "utf8");
-    const forkBusyDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver: forkBusyDriver } = makeCopilotDriver(tmpDir, {
+      idleTimeoutMs: undefined,
       isPidAlive: (pid) => pid === 6499,
       createTransport: () => new ScriptedAcpTransport({ pid: 6400 }),
     });
@@ -4255,38 +3264,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
   });
 
   test("CopilotDriver R10 regressions (RC-76..RC-79): prepareIdleRelease preserves saved Manual, ambiguous Windows wrapper locks fail closed, cold/warm lock aborts keep model/effort without committing fork markers, and post-turn poll retirement delivers failure to SessionQueue", async () => {
-    const makeRichOptions = (model: string, effort: string, perm: string) => [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        currentValue: model,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        name: "Reasoning Effort",
-        category: "thought_level",
-        currentValue: effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "allow_all",
-        name: "Permissions",
-        category: "mode",
-        currentValue: perm,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
+    const buildRichOptions = (s: Record<string, string>) =>
+      copilotConfigOptions(s, { includeNames: true });
 
     // 1. RC-76: Idle child in Allow All ("on") with pending Manual ("off").
     //    External lock appears right before `sendMessage` -> `assertNotExternallyLocked`
@@ -4295,61 +3274,29 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const rc76Id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01";
     const rc76Dir = await seedCopilotSession(tmpDir, rc76Id, workspaceDir);
     let rc76ExtAlive = false;
-    const rc76Transports: ScriptedAcpTransport[] = [];
-    const rc76Driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => (pid === 7199 ? rc76ExtAlive : pid >= 7100),
-      createTransport: () => {
-        let currentPerm = "on";
-        const t = new ScriptedAcpTransport({
-          pid: 7100 + rc76Transports.length,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: {
-                  configOptions: makeRichOptions(
-                    "claude-sonnet-4.6",
-                    "high",
-                    currentPerm,
-                  ),
-                },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                currentPerm = p.value;
-              }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: {
-                  configOptions: makeRichOptions(
-                    "claude-sonnet-4.6",
-                    "high",
-                    currentPerm,
-                  ),
-                },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        rc76Transports.push(t);
-        return t;
-      },
-    });
+    const { driver: rc76Driver, transports: rc76Transports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => (pid === 7199 ? rc76ExtAlive : pid >= 7100),
+        createTransport: (index) =>
+          new ScriptedAcpTransport({
+            pid: 7100 + index,
+            config: {
+              state: {
+                model: "claude-sonnet-4.6",
+                reasoning_effort: "high",
+                allow_all: "on",
+              },
+              build: buildRichOptions,
+              syncReply: true,
+            },
+          }),
+      });
     try {
       await rc76Driver.sendMessage(rc76Id, { text: "Turn 1 in Allow All" });
       await rc76Driver.updateSessionConfig(rc76Id, { permissionMode: "off" });
       rc76Transports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
       assert.strictEqual(rc76Transports[0].closed, false);
 
       // Introduce the external lock AFTER `buildSessionSnapshot` has already
@@ -4383,14 +3330,13 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       };
       await assert.rejects(
         rc76Driver.sendMessage(rc76Id, { text: "Blocked by external lock" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.ok(
         rc76LockProbes >= 2,
         "external lock must be introduced on assertNotExternallyLocked after buildSessionSnapshot",
       );
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       // Unlock and send again: replacement child MUST replay `allow_all: "off"`.
       rc76ExtAlive = false;
@@ -4398,12 +3344,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await rc76Driver.sendMessage(rc76Id, { text: "Turn 2 after unlock" });
       assert.strictEqual(rc76Transports.length, 2);
       assert.strictEqual(
-        rc76Transports[1].sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "allow_all" &&
-            (m.params as { value?: string })?.value === "off",
-        ),
+        hasConfigRpc(rc76Transports[1], "allow_all", "off"),
         true,
         "prepareIdleRelease after assertNotExternallyLocked must preserve saved Manual ('off') instead of forgetting it with live 'on'",
       );
@@ -4417,58 +3358,52 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    ambiguous, fail closed with `session_busy`, and write zero prompts.
     const rc77Id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee02";
     const rc77Dir = await seedCopilotSession(tmpDir, rc77Id, workspaceDir);
-    const rc77Transports: ScriptedAcpTransport[] = [];
-    const rc77Driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      platform: "win32",
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => pid === 7201 || pid === 7299,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 7200,
-          usesWindowsCmdWrapper: true,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              void (async () => {
-                await fs.writeFile(
-                  path.join(rc77Dir, "inuse.7201.lock"),
-                  "",
-                  "utf8",
-                );
-                await fs.writeFile(
-                  path.join(rc77Dir, "inuse.7299.lock"),
-                  "",
-                  "utf8",
-                );
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: {
-                    configOptions: makeRichOptions(
-                      "claude-sonnet-4.6",
-                      "high",
-                      "off",
-                    ),
-                  },
-                });
-              })();
-              return true;
-            }
-            return false;
-          },
-        });
-        rc77Transports.push(t);
-        return t;
-      },
-    });
+    const { driver: rc77Driver, transports: rc77Transports } =
+      makeCopilotDriver(tmpDir, {
+        platform: "win32",
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => pid === 7201 || pid === 7299,
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 7200,
+            usesWindowsCmdWrapper: true,
+            onSend: (msg, t) => {
+              if (msg.method === "session/load") {
+                void (async () => {
+                  await fs.writeFile(
+                    path.join(rc77Dir, "inuse.7201.lock"),
+                    "",
+                    "utf8",
+                  );
+                  await fs.writeFile(
+                    path.join(rc77Dir, "inuse.7299.lock"),
+                    "",
+                    "utf8",
+                  );
+                  t.emit({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: {
+                      configOptions: buildRichOptions({
+                        model: "claude-sonnet-4.6",
+                        reasoning_effort: "high",
+                        allow_all: "off",
+                      }),
+                    },
+                  });
+                })();
+                return true;
+              }
+              return false;
+            },
+          }),
+      });
     try {
       await assert.rejects(
         rc77Driver.sendMessage(rc77Id, {
           text: "Ambiguous Windows wrapper lock",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         rc77Transports[0].sent.some((m) => m.method === "session/prompt"),
@@ -4486,88 +3421,44 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //        workspace.yaml, and MUST preserve pending `model`/`effort` while
     //        clearing elevated `"on"`.
     const rc78ColdId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee03";
-    const rc78ColdDir = await seedCopilotSession(
-      tmpDir,
-      rc78ColdId,
-      workspaceDir,
-    );
-    const wsId = await captureDirectoryIdentity(workspaceDir);
-    const rc78YamlPath = path.join(rc78ColdDir, "workspace.yaml");
-    await fs.writeFile(
-      rc78YamlPath,
-      [
-        `id: ${rc78ColdId}`,
-        `cwd: ${workspaceDir}`,
-        `name: RC78 Cold Fork`,
-        `podium_forked_from: copilot:${rc76Id}`,
-        `podium_fork_safe_mode: off`,
-        `podium_fork_cwd_dev: ${wsId.dev}`,
-        `podium_fork_cwd_ino: ${wsId.ino}`,
-      ].join("\n") + "\n",
-      "utf8",
-    );
+    const { dir: rc78ColdDir, yamlPath: rc78YamlPath } =
+      await seedCopilotForkSession(tmpDir, rc78ColdId, workspaceDir, {
+        forkedFrom: `copilot:${rc76Id}`,
+        name: "RC78 Cold Fork",
+      });
     let rc78ColdExtAlive = false;
-    const rc78ColdTransports: ScriptedAcpTransport[] = [];
-    const rc78ColdDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => (pid === 7399 ? rc78ColdExtAlive : pid === 7300),
-      createTransport: () => {
-        let model = "claude-sonnet-4.6";
-        let effort = "high";
-        let perm = "off";
-        const t = new ScriptedAcpTransport({
-          pid: 7300 + rc78ColdTransports.length,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeRichOptions(model, effort, perm) },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "model" && p.value) {
-                model = p.value;
-              } else if (p.configId === "reasoning_effort" && p.value) {
-                effort = p.value;
-              } else if (p.configId === "allow_all" && p.value) {
-                perm = p.value;
-                // Simulate external CLI locking the session mid-config replay.
-                void (async () => {
-                  await fs.writeFile(
-                    path.join(rc78ColdDir, "inuse.7399.lock"),
-                    "",
-                    "utf8",
-                  );
-                  rc78ColdExtAlive = true;
-                  t.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    result: {
-                      configOptions: makeRichOptions(model, effort, perm),
-                    },
-                  });
-                })();
-                return true;
-              }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeRichOptions(model, effort, perm) },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        rc78ColdTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: rc78ColdDriver, transports: rc78ColdTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => (pid === 7399 ? rc78ColdExtAlive : pid === 7300),
+        createTransport: (index) =>
+          new ScriptedAcpTransport({
+            pid: 7300 + index,
+            config: {
+              state: {
+                model: "claude-sonnet-4.6",
+                reasoning_effort: "high",
+                allow_all: "off",
+              },
+              build: buildRichOptions,
+              syncReply: true,
+              afterSetConfig: (configId) => {
+                if (configId === "allow_all") {
+                  // Simulate external CLI locking the session mid-config replay.
+                  return (async () => {
+                    await fs.writeFile(
+                      path.join(rc78ColdDir, "inuse.7399.lock"),
+                      "",
+                      "utf8",
+                    );
+                    rc78ColdExtAlive = true;
+                  })();
+                }
+                return undefined;
+              },
+            },
+          }),
+      });
     try {
       // Seed pending overrides directly (simulating mid-turn / deferred edits
       // before disk persistence, or cold override before replay).
@@ -4584,8 +3475,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         rc78ColdDriver.sendMessage(rc78ColdId, {
           text: "Cold fork aborted by external lock",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         rc78ColdTransports[0].sent.some((m) => m.method === "session/prompt"),
@@ -4621,69 +3511,39 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       workspaceDir,
     );
     let rc78WarmExtAlive = false;
-    const rc78WarmTransports: ScriptedAcpTransport[] = [];
-    const rc78WarmDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => (pid === 7499 ? rc78WarmExtAlive : pid === 7400),
-      createTransport: () => {
-        let model = "claude-sonnet-4.6";
-        let effort = "high";
-        let perm = "off";
-        const t = new ScriptedAcpTransport({
-          pid: 7400,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeRichOptions(model, effort, perm) },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "model" && p.value) {
-                model = p.value;
-                void (async () => {
+    const { driver: rc78WarmDriver, transports: rc78WarmTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => (pid === 7499 ? rc78WarmExtAlive : pid === 7400),
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 7400,
+            config: {
+              state: {
+                model: "claude-sonnet-4.6",
+                reasoning_effort: "high",
+                allow_all: "off",
+              },
+              build: buildRichOptions,
+              syncReply: true,
+              afterSetConfig: (configId) => {
+                if (configId === "model") {
                   // External CLI acquires lock during `beforePrompt` RPC without
                   // any concurrent `getSession` snapshot.
-                  await fs.writeFile(
-                    path.join(rc78WarmDir, "inuse.7499.lock"),
-                    "",
-                    "utf8",
-                  );
-                  rc78WarmExtAlive = true;
-                  t.emit({
-                    jsonrpc: "2.0",
-                    id: msg.id,
-                    result: {
-                      configOptions: makeRichOptions(model, effort, perm),
-                    },
-                  });
-                })();
-                return true;
-              }
-              if (p.configId === "reasoning_effort" && p.value) {
-                effort = p.value;
-              } else if (p.configId === "allow_all" && p.value) {
-                perm = p.value;
-              }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeRichOptions(model, effort, perm) },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        rc78WarmTransports.push(t);
-        return t;
-      },
-    });
+                  return (async () => {
+                    await fs.writeFile(
+                      path.join(rc78WarmDir, "inuse.7499.lock"),
+                      "",
+                      "utf8",
+                    );
+                    rc78WarmExtAlive = true;
+                  })();
+                }
+                return undefined;
+              },
+            },
+          }),
+      });
     try {
       await rc78WarmDriver.sendMessage(rc78WarmId, { text: "Warm Turn 1" });
       await rc78WarmDriver.updateSessionConfig(rc78WarmId, {
@@ -4692,14 +3552,13 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         permissionMode: "on",
       });
       rc78WarmTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       await assert.rejects(
         rc78WarmDriver.sendMessage(rc78WarmId, {
           text: "Warm Turn 2 without snapshot",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         rc78WarmTransports[0].sent.filter((m) => m.method === "session/prompt")
@@ -4737,37 +3596,32 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       releasePoll = resolve;
     });
     let pauseNextPoll = false;
-    const rc79Transports: ScriptedAcpTransport[] = [];
-    const rc79Driver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => (pid === 7599 ? rc79ExtAlive : pid === 7500),
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 7500,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: {
-                  configOptions: makeRichOptions(
-                    "claude-sonnet-4.6",
-                    "high",
-                    "off",
-                  ),
-                },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        rc79Transports.push(t);
-        return t;
-      },
-    });
+    const { driver: rc79Driver, transports: rc79Transports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => (pid === 7599 ? rc79ExtAlive : pid === 7500),
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 7500,
+            onSend: (msg, t) => {
+              if (msg.method === "session/load") {
+                t.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    configOptions: buildRichOptions({
+                      model: "claude-sonnet-4.6",
+                      reasoning_effort: "high",
+                      allow_all: "off",
+                    }),
+                  },
+                });
+                return true;
+              }
+              return false;
+            },
+          }),
+      });
     const origPoll = (
       rc79Driver as unknown as {
         pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
@@ -4841,7 +3695,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         if (rc79Outcomes.length > 0) {
           break;
         }
-        await new Promise((r) => setTimeout(r, 15));
+        await sleep(15);
       }
       assert.deepStrictEqual(
         rc79Outcomes,
@@ -4860,18 +3714,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
   });
 
   test("CopilotDriver R11 regressions (RC-82..RC-86): New Chat ambiguous Windows wrapper lock fails closed, warm post-disk lock probe aborts and rolls back fork marker, revert during lock probe rolls back fork marker, per-turn finish state does not suppress Turn 2, and Stop + child exit reports 'interrupted'", async () => {
-    const makeOpts = (perm: string) => [
-      {
-        id: "allow_all",
-        name: "Permissions",
-        category: "mode",
-        currentValue: perm,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
+    const buildPermOnly = (s: Record<string, string>) =>
+      copilotConfigOptions(s, { includeNames: true });
 
     // 1. RC-82: Windows `.cmd` wrapper `createSession` (`session/new`) with TWO
     //    live lock PIDs in the startup window MUST fail closed with `session_busy`
@@ -4879,54 +3723,49 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const newChatId = "ffffffff-ffff-4fff-8fff-ffffffffff01";
     const newChatDir = path.join(tmpDir, "session-state", newChatId);
     await fs.mkdir(newChatDir, { recursive: true });
-    const createTransports: ScriptedAcpTransport[] = [];
-    const createDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => pid === 8101 || pid === 8199,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 8100,
-          usesWindowsCmdWrapper: true,
-          onSend: (msg) => {
-            if (msg.method === "session/new") {
-              void (async () => {
-                await fs.writeFile(
-                  path.join(newChatDir, "inuse.8101.lock"),
-                  "",
-                  "utf8",
-                );
-                await fs.writeFile(
-                  path.join(newChatDir, "inuse.8199.lock"),
-                  "",
-                  "utf8",
-                );
-                t.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: {
-                    sessionId: newChatId,
-                    configOptions: makeOpts("off"),
-                  },
-                });
-              })();
-              return true;
-            }
-            return false;
-          },
-        });
-        createTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: createDriver, transports: createTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: undefined,
+        isPidAlive: (pid) => pid === 8101 || pid === 8199,
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 8100,
+            usesWindowsCmdWrapper: true,
+            onSend: (msg, t) => {
+              if (msg.method === "session/new") {
+                void (async () => {
+                  await fs.writeFile(
+                    path.join(newChatDir, "inuse.8101.lock"),
+                    "",
+                    "utf8",
+                  );
+                  await fs.writeFile(
+                    path.join(newChatDir, "inuse.8199.lock"),
+                    "",
+                    "utf8",
+                  );
+                  t.emit({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: {
+                      sessionId: newChatId,
+                      configOptions: buildPermOnly({ allow_all: "off" }),
+                    },
+                  });
+                })();
+                return true;
+              }
+              return false;
+            },
+          }),
+      });
     try {
       await assert.rejects(
         createDriver.createSession({
           cwd: workspaceDir,
           text: "Ambiguous New Chat lock",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         createTransports[0].sent.some((m) => m.method === "session/prompt"),
@@ -4942,59 +3781,29 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    ownership probe MUST abort before writing `podium_fork_explicit_mode: on`
     //    (and even if reverted during disk I/O, rolls back `workspace.yaml`).
     const revertId = "ffffffff-ffff-4fff-8fff-ffffffffff02";
-    const revertDir = await seedCopilotSession(tmpDir, revertId, workspaceDir);
-    const wsId = await captureDirectoryIdentity(workspaceDir);
-    const revertYamlPath = path.join(revertDir, "workspace.yaml");
-    await fs.writeFile(
-      revertYamlPath,
-      [
-        `id: ${revertId}`,
-        `cwd: ${workspaceDir}`,
-        `name: RC84 Revert Fork`,
-        `podium_forked_from: copilot:${newChatId}`,
-        `podium_fork_safe_mode: off`,
-        `podium_fork_cwd_dev: ${wsId.dev}`,
-        `podium_fork_cwd_ino: ${wsId.ino}`,
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    const revertTransports: ScriptedAcpTransport[] = [];
-    const revertDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => pid === 8200,
-      createTransport: () => {
-        let perm = "off";
-        const t = new ScriptedAcpTransport({
-          pid: 8200,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm) },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                perm = p.value;
-              }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm) },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        revertTransports.push(t);
-        return t;
+    const { yamlPath: revertYamlPath } = await seedCopilotForkSession(
+      tmpDir,
+      revertId,
+      workspaceDir,
+      {
+        forkedFrom: `copilot:${newChatId}`,
+        name: "RC84 Revert Fork",
       },
-    });
+    );
+    const { driver: revertDriver, transports: revertTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: undefined,
+        isPidAlive: (pid) => pid === 8200,
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 8200,
+            config: {
+              state: { allow_all: "off" },
+              build: buildPermOnly,
+              syncReply: true,
+            },
+          }),
+      });
     let revertInspectCalls = 0;
     const origRevertInspect = (
       revertDriver as unknown as {
@@ -5017,17 +3826,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         // 3: spawnAndLoadRuntime assertNotExternallyLocked, 4: afterLoad postLoadLock,
         // 5: afterLoad preCommitLock (only for pre-turn forks) -> inject trailing revert!
         if (revertInspectCalls === 5) {
-          revertTransports[0].emit({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: revertId,
-              update: {
-                sessionUpdate: "config_option_update",
-                configOptions: makeOpts("off"),
-              },
-            },
-          });
+          revertTransports[0].emitConfigUpdate(
+            revertId,
+            buildPermOnly({ allow_all: "off" }),
+          );
         }
       }
       return res;
@@ -5040,8 +3842,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       ).pendingConfigOverrides.set(revertId, { permissionMode: "on" });
       await assert.rejects(
         revertDriver.sendMessage(revertId, { text: "Reverted during probe" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const yamlAfterRevert = await fs.readFile(revertYamlPath, "utf8");
       assert.strictEqual(
@@ -5068,45 +3869,23 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     );
     let postDiskExtAlive = false;
     let injectLockOnNextPoll = false;
-    const postDiskTransports: ScriptedAcpTransport[] = [];
-    const postDiskDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => (pid === 8399 ? postDiskExtAlive : pid === 8300),
-      createTransport: () => {
-        let perm = "off";
-        const t = new ScriptedAcpTransport({
-          pid: 8300,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm) },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                perm = p.value;
-              }
-              injectLockOnNextPoll = true;
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm) },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        postDiskTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: postDiskDriver, transports: postDiskTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => (pid === 8399 ? postDiskExtAlive : pid === 8300),
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 8300,
+            config: {
+              state: { allow_all: "off" },
+              build: buildPermOnly,
+              syncReply: true,
+              afterSetConfig: () => {
+                injectLockOnNextPoll = true;
+              },
+            },
+          }),
+      });
     const origPostDiskPoll = (
       postDiskDriver as unknown as {
         pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
@@ -5135,14 +3914,13 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         permissionMode: "on",
       });
       postDiskTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       await assert.rejects(
         postDiskDriver.sendMessage(postDiskId, {
           text: "Turn 2 blocked after tail poll",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         postDiskTransports[0].sent.filter((m) => m.method === "session/prompt")
@@ -5199,7 +3977,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       onRuntimeClosed: async () => {
         // Delay `onRuntimeClosed` by a tick so `promptPromise.catch` runs
         // before `handleUnexpectedClose`'s `notifyClose` settles (reproducing RC-86).
-        await new Promise((r) => setTimeout(r, 20));
+        await sleep(20);
       },
       onStreamEvent: () => {},
       onTurnFinished: (ev) => {
@@ -5217,7 +3995,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await controller.sendMessage(finishId, workspaceDir, { text: "Turn 2" });
       emitGateResolve?.();
       for (let i = 0; i < 40 && finishEvents.length < 1; i++) {
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.strictEqual(finishEvents.length, 1);
       assert.strictEqual(finishEvents[0].outcome, "completed");
@@ -5225,7 +4003,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // Now finish Turn 2: its completion MUST still fire (not suppressed by Turn 1).
       finishTransports[0].resolvePrompt("end_turn");
       for (let i = 0; i < 40 && finishEvents.length < 2; i++) {
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.strictEqual(finishEvents.length, 2);
       assert.strictEqual(finishEvents[1].outcome, "completed");
@@ -5236,9 +4014,9 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await controller.interruptTurn(finishId);
       finishTransports[0].simulateCrash("SIGTERM");
       for (let i = 0; i < 40 && finishEvents.length < 3; i++) {
-        await new Promise((r) => setTimeout(r, 15));
+        await sleep(15);
       }
-      await new Promise((r) => setTimeout(r, 40));
+      await sleep(40);
       assert.strictEqual(
         finishEvents.length,
         3,
@@ -5256,54 +4034,22 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
   });
 
   test("CopilotDriver R12 regressions: send-time upgrades never write workspace.yaml, downgrades persist without rollback, idle PATCH revert never writes workspace.yaml, turn-identity/close-race guards, and strict failed->completed turn finish order", async () => {
-    const workspaceDir = path.join(tmpDir, "workspace-r12");
-    await fs.mkdir(workspaceDir, { recursive: true });
-    const wsId = await captureDirectoryIdentity(workspaceDir);
+    const r12WorkspaceDir = path.join(tmpDir, "workspace-r12");
+    await fs.mkdir(r12WorkspaceDir, { recursive: true });
 
-    const makeOpts = (perm: string, model = "gpt-5") => [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        currentValue: model,
-        options: [
-          { value: "gpt-5", name: "GPT-5" },
-          { value: "claude-sonnet-4", name: "Claude Sonnet 4" },
-        ],
-      },
-      {
-        id: "allow_all",
-        name: "Allow All",
-        category: "mode",
-        currentValue: perm,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
+    const buildR12Opts = (s: Record<string, string>) =>
+      copilotConfigOptions(s, {
+        includeNames: true,
+        permissionName: "Allow All",
+        models: R12_COPILOT_MODELS,
+      });
 
-    const seedFork = async (
-      id: string,
-      explicitMode?: string,
-    ): Promise<{ dir: string; yamlPath: string }> => {
-      const dir = await seedCopilotSession(tmpDir, id, workspaceDir);
-      const yamlPath = path.join(dir, "workspace.yaml");
-      const lines = [
-        `id: ${id}`,
-        `cwd: ${workspaceDir}`,
-        `name: R12 Fork ${id.slice(-2)}`,
-        `podium_forked_from: copilot:parent-r12`,
-        `podium_fork_safe_mode: off`,
-        ...(explicitMode !== undefined
-          ? [`podium_fork_explicit_mode: ${explicitMode}`]
-          : []),
-        `podium_fork_cwd_dev: ${wsId.dev}`,
-        `podium_fork_cwd_ino: ${wsId.ino}`,
-      ];
-      await fs.writeFile(yamlPath, `${lines.join("\n")}\n`, "utf8");
-      return { dir, yamlPath };
-    };
+    const seedFork = (id: string, explicitMode?: string) =>
+      seedCopilotForkSession(tmpDir, id, r12WorkspaceDir, {
+        forkedFrom: "copilot:parent-r12",
+        explicitMode,
+        name: `R12 Fork ${id.slice(-2)}`,
+      });
 
     // 1. Send-time upgrade (`undefined` -> `"on"`) on a pre-turn fork NEVER
     //    writes `podium_fork_explicit_mode: on` to `workspace.yaml`, so an
@@ -5311,43 +4057,22 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     const upId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01";
     const { dir: upDir, yamlPath: upYamlPath } = await seedFork(upId);
     let upExtAlive = false;
-    const upTransports: ScriptedAcpTransport[] = [];
-    const upDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => (pid === 8599 ? upExtAlive : pid === 8501),
-      createTransport: () => {
-        let perm = "off";
-        const t = new ScriptedAcpTransport({
-          pid: 8501,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm) },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                perm = p.value;
-              }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm) },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        upTransports.push(t);
-        return t;
+    const { driver: upDriver, transports: upTransports } = makeCopilotDriver(
+      tmpDir,
+      {
+        idleTimeoutMs: undefined,
+        isPidAlive: (pid) => (pid === 8599 ? upExtAlive : pid === 8501),
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 8501,
+            config: {
+              state: { model: "gpt-5", allow_all: "off" },
+              build: buildR12Opts,
+              syncReply: true,
+            },
+          }),
       },
-    });
+    );
     const origUpPoll = (
       upDriver as unknown as {
         pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
@@ -5375,8 +4100,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       ).pendingConfigOverrides.set(upId, { permissionMode: "on" });
       await assert.rejects(
         upDriver.sendMessage(upId, { text: "Send-time upgrade aborted" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       const upYamlAfter = await fs.readFile(upYamlPath, "utf8");
       assert.strictEqual(
@@ -5396,40 +4120,18 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       "on",
     );
     let downExtAlive = false;
-    const downDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver: downDriver } = makeCopilotDriver(tmpDir, {
+      idleTimeoutMs: undefined,
       isPidAlive: (pid) => (pid === 8699 ? downExtAlive : pid === 8601),
-      createTransport: () => {
-        let perm = "on";
-        const t = new ScriptedAcpTransport({
+      createTransport: () =>
+        new ScriptedAcpTransport({
           pid: 8601,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm) },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                perm = p.value;
-              }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm) },
-              });
-              return true;
-            }
-            return false;
+          config: {
+            state: { model: "gpt-5", allow_all: "on" },
+            build: buildR12Opts,
+            syncReply: true,
           },
-        });
-        return t;
-      },
+        }),
     });
     const origDownPersist = (
       downDriver as unknown as {
@@ -5463,8 +4165,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       ).pendingConfigOverrides.set(downId, { permissionMode: "off" });
       await assert.rejects(
         downDriver.sendMessage(downId, { text: "Downgrade aborted" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       const downYamlAfter = await fs.readFile(downYamlPath, "utf8");
       assert.strictEqual(
@@ -5483,48 +4184,20 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    `podium_fork_explicit_mode: on` to `workspace.yaml`.
     const patchId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee04";
     const { yamlPath: patchYamlPath } = await seedFork(patchId);
-    const patchTransports: ScriptedAcpTransport[] = [];
-    const patchDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: (pid) => pid === 8801,
-      createTransport: () => {
-        let perm = "off";
-        let model = "gpt-5";
-        const t = new ScriptedAcpTransport({
-          pid: 8801,
-          onSend: (msg) => {
-            if (msg.method === "session/load") {
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm, model) },
-              });
-              return true;
-            }
-            if (msg.method === "session/set_config_option") {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                perm = p.value;
-              }
-              if (p.configId === "model" && p.value) {
-                model = p.value;
-              }
-              t.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts(perm, model) },
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        patchTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: patchDriver, transports: patchTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPidAlive: (pid) => pid === 8801,
+        createTransport: () =>
+          new ScriptedAcpTransport({
+            pid: 8801,
+            config: {
+              state: { model: "gpt-5", allow_all: "off" },
+              build: buildR12Opts,
+              syncReply: true,
+            },
+          }),
+      });
     const origPatchPoll = (
       patchDriver as unknown as {
         pollSessionTail: (id: string, emit: boolean) => Promise<boolean>;
@@ -5539,17 +4212,10 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       const res = await origPatchPoll(id, emit);
       if (id === patchId && patchRevertArmed) {
         patchRevertArmed = false;
-        patchTransports[0].emit({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: {
-            sessionId: patchId,
-            update: {
-              sessionUpdate: "config_option_update",
-              configOptions: makeOpts("off", "claude-sonnet-4"),
-            },
-          },
-        });
+        patchTransports[0].emitConfigUpdate(
+          patchId,
+          buildR12Opts({ model: "claude-sonnet-4", allow_all: "off" }),
+        );
       }
       return res;
     };
@@ -5557,15 +4223,14 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       await patchDriver.sendMessage(patchId, { text: "Turn 1 on fork" });
       await patchDriver.updateSessionConfig(patchId, { permissionMode: "on" });
       patchTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       patchRevertArmed = true;
       await assert.rejects(
         patchDriver.updateSessionConfig(patchId, {
           model: "claude-sonnet-4",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const patchYamlAfter = await fs.readFile(patchYamlPath, "utf8");
       assert.strictEqual(
@@ -5584,7 +4249,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    `["failed", "completed"]`, and Turn 1's `finally` never clears Turn 2's
     //    `completingTurn` guard.
     const rc90Id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee05";
-    await seedCopilotSession(tmpDir, rc90Id, workspaceDir);
+    await seedCopilotSession(tmpDir, rc90Id, r12WorkspaceDir);
     const rc90Transports: ScriptedAcpTransport[] = [];
     const rc90Events: Array<{ outcome: string }> = [];
     let holdTurn1SessionChanged = false;
@@ -5636,7 +4301,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       },
     });
     try {
-      await rc90Controller.sendMessage(rc90Id, workspaceDir, {
+      await rc90Controller.sendMessage(rc90Id, r12WorkspaceDir, {
         text: "Turn 1",
       });
       holdTurn1SessionChanged = true;
@@ -5650,7 +4315,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         "onTurnFinished must emit failed Turn 1 before awaiting onSessionChanged",
       );
 
-      await rc90Controller.sendMessage(rc90Id, workspaceDir, {
+      await rc90Controller.sendMessage(rc90Id, r12WorkspaceDir, {
         text: "Turn 2",
       });
       holdTurn2PollDisk = true;
@@ -5659,21 +4324,20 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
 
       // Release Turn 1's `onSessionChanged` while Turn 2 is still in `onPollDisk`.
       releaseTurn1SessionChanged?.();
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
 
       // Turn 3 MUST still be rejected with `turn_in_progress` because Turn 2
       // owns `completingTurn`.
       await assert.rejects(
-        rc90Controller.sendMessage(rc90Id, workspaceDir, {
+        rc90Controller.sendMessage(rc90Id, r12WorkspaceDir, {
           text: "Turn 3 must not bypass Turn 2 completion",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
 
       releaseTurn2PollDisk?.();
       for (let i = 0; i < 40 && rc90Events.length < 2; i++) {
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.deepStrictEqual(
         rc90Events.map((e) => e.outcome),
@@ -5690,7 +4354,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    (BEFORE `attachPromptCompletion` runs) MUST fire `onTurnFinished`
     //    exactly ONCE (never twice via a newly allocated finish record).
     const rc91Id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee06";
-    await seedCopilotSession(tmpDir, rc91Id, workspaceDir);
+    await seedCopilotSession(tmpDir, rc91Id, r12WorkspaceDir);
     const rc91Events: Array<{ outcome: string }> = [];
     const rc91Controller = new AcpManagedSessionController({
       agentId: "copilot",
@@ -5714,7 +4378,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       onPollDisk: async () => true,
       onSessionChanged: async () => {},
       onRuntimeClosed: async () => {
-        await new Promise((r) => setTimeout(r, 15));
+        await sleep(15);
       },
       onStreamEvent: () => {},
       onTurnFinished: (ev) => {
@@ -5722,13 +4386,13 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       },
     });
     try {
-      await rc91Controller.sendMessage(rc91Id, workspaceDir, {
+      await rc91Controller.sendMessage(rc91Id, r12WorkspaceDir, {
         text: "Crash right after prompt frame write",
       });
       for (let i = 0; i < 40 && rc91Events.length < 1; i++) {
-        await new Promise((r) => setTimeout(r, 15));
+        await sleep(15);
       }
-      await new Promise((r) => setTimeout(r, 50));
+      await sleep(50);
       assert.strictEqual(
         rc91Events.length,
         1,
@@ -5746,88 +4410,36 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    even though model A already reported "high".
     const effortId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f101";
     await seedCopilotSession(tmpDir, effortId, workspaceDir);
-    let liveModel = "claude-sonnet-4.6";
-    let liveEffort = "high";
-    let livePerm = "off";
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: liveModel,
-        options: [
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-          { value: "gpt-5.4", name: "GPT-5.4" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        category: "thought_level",
-        currentValue: liveEffort,
-        options: [
+    const effortState: Record<string, string> = {
+      model: "claude-sonnet-4.6",
+      reasoning_effort: "high",
+      allow_all: "off",
+    };
+    const buildEffortOpts = (s: Record<string, string>) =>
+      copilotConfigOptions(s, {
+        efforts: [
           { value: "medium", name: "Medium" },
           { value: "high", name: "High" },
         ],
-      },
-      {
-        id: "allow_all",
-        category: "mode",
-        currentValue: livePerm,
-        options: [
-          { value: "off", name: "Manual" },
-          { value: "on", name: "Allow All" },
-        ],
-      },
-    ];
-    const effortTransports: ScriptedAcpTransport[] = [];
-    const effortDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 9100 + effortTransports.length,
-          onSend: (msg, tr) => {
-            if (msg.method === "session/load" && typeof msg.id === "number") {
-              queueMicrotask(() => {
-                tr.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
-              });
-              return true;
-            }
-            if (
-              msg.method === "session/set_config_option" &&
-              typeof msg.id === "number"
-            ) {
-              const p = msg.params as { configId: string; value: string };
-              if (p.configId === "model") {
-                liveModel = p.value;
-                // Switching to model B resets effort to medium on the CLI.
-                liveEffort = "medium";
-              } else if (p.configId === "reasoning_effort") {
-                liveEffort = p.value;
-              } else if (p.configId === "allow_all") {
-                livePerm = p.value;
-              }
-              queueMicrotask(() => {
-                tr.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makeOpts() },
-                });
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        effortTransports.push(t);
-        return t;
-      },
-    });
+      });
+    const { driver: effortDriver, transports: effortTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        createTransport: (index) =>
+          new ScriptedAcpTransport({
+            pid: 9100 + index,
+            config: {
+              state: effortState,
+              build: buildEffortOpts,
+              afterSetConfig: (configId) => {
+                if (configId === "model") {
+                  // Switching to model B resets effort to medium on the CLI.
+                  effortState.reasoning_effort = "medium";
+                }
+              },
+            },
+          }),
+      });
     try {
       await effortDriver.sendMessage(effortId, { text: "Turn 1 on model A" });
       await effortDriver.updateSessionConfig(effortId, {
@@ -5835,18 +4447,15 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         effort: "high",
       });
       effortTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       await effortDriver.sendMessage(effortId, { text: "Turn 2 on model B" });
-      const setCalls = effortTransports[0].sent
-        .filter((m) => m.method === "session/set_config_option")
-        .map((m) => m.params as { configId: string; value: string });
       assert.deepStrictEqual(
-        setCalls.map((c) => `${c.configId}=${c.value}`),
+        configRpcSummary(effortTransports[0]),
         ["model=gpt-5.4", "reasoning_effort=high"],
         "deferred model+effort switch must still send explicit effort after model change resets it",
       );
-      assert.strictEqual(liveEffort, "high");
+      assert.strictEqual(effortState.reasoning_effort, "high");
     } finally {
       effortDriver.dispose();
     }
@@ -5857,72 +4466,27 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    `"on"` explicitly replays `allow_all=off` before dispatching.
     const timeoutId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f102";
     await seedCopilotSession(tmpDir, timeoutId, workspaceDir);
-    const timeoutTransports: ScriptedAcpTransport[] = [];
-    const timeoutDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const spawnIdx = timeoutTransports.length;
-        // First child loads in Manual (`off`); replacement children default to
-        // permissive `on` so the test proves Manual is explicitly replayed.
-        let childPerm = spawnIdx === 0 ? "off" : "on";
-        const makePermOpts = () => [
-          {
-            id: "allow_all",
-            category: "mode",
-            currentValue: childPerm,
-            options: [
-              { value: "off", name: "Manual" },
-              { value: "on", name: "Allow All" },
-            ],
-          },
-        ];
-        const t = new ScriptedAcpTransport({
-          pid: 9200 + spawnIdx,
-          onSend: (msg, tr) => {
-            if (msg.method === "session/load" && typeof msg.id === "number") {
-              queueMicrotask(() => {
-                tr.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makePermOpts() },
-                });
-              });
-              return true;
-            }
-            if (
-              msg.method === "session/set_config_option" &&
-              typeof msg.id === "number"
-            ) {
-              const p = msg.params as { configId?: string; value?: string };
-              if (p.configId === "allow_all" && p.value) {
-                childPerm = p.value;
-              }
-              queueMicrotask(() => {
-                tr.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { configOptions: makePermOpts() },
-                });
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        timeoutTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: timeoutDriver, transports: timeoutTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        createTransport: (spawnIdx) =>
+          new ScriptedAcpTransport({
+            pid: 9200 + spawnIdx,
+            // First child loads in Manual (`off`); replacement children default to
+            // permissive `on` so the test proves Manual is explicitly replayed.
+            config: {
+              state: { allow_all: spawnIdx === 0 ? "off" : "on" },
+              build: copilotConfigOptions,
+            },
+          }),
+      });
     try {
       await timeoutDriver.sendMessage(timeoutId, { text: "Turn 1 Manual" });
       await timeoutDriver.updateSessionConfig(timeoutId, {
         permissionMode: "on",
       });
       timeoutTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       // Stub `applyCopilotAcpConfigPatch` on the first flush and later on an
       // idle PATCH to simulate a timed-out ACP permission RPC (`timedOut: true`).
@@ -5974,8 +4538,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         timeoutDriver.sendMessage(timeoutId, {
           text: "Turn 2 hits ambiguous permission timeout",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         timeoutTransports[0].closed,
@@ -5991,12 +4554,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         2,
         "retry after timed-out permission RPC must spawn a fresh child",
       );
-      const retrySetCalls = timeoutTransports[1].sent
-        .filter((m) => m.method === "session/set_config_option")
-        .map((m) => m.params as { configId: string; value: string })
-        .map((c) => `${c.configId}=${c.value}`);
       assert.deepStrictEqual(
-        retrySetCalls,
+        configRpcSummary(timeoutTransports[1]),
         ["allow_all=off"],
         "replacement child after deferred permission timeout must replay Manual (off) when session/load defaults to on",
       );
@@ -6004,14 +4563,13 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // Finish Turn 2 (now idle in Manual after `onPromptDispatched` cleared caches),
       // then hit an ambiguous timeout during an idle PATCH to `on`.
       timeoutTransports[1].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
       failNextOnUpgrade = true;
       await assert.rejects(
         timeoutDriver.updateSessionConfig(timeoutId, {
           permissionMode: "on",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         timeoutTransports[1].closed,
@@ -6022,12 +4580,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         text: "Turn 3 after idle PATCH permission timeout",
       });
       assert.strictEqual(timeoutTransports.length, 3);
-      const turn3SetCalls = timeoutTransports[2].sent
-        .filter((m) => m.method === "session/set_config_option")
-        .map((m) => m.params as { configId: string; value: string })
-        .map((c) => `${c.configId}=${c.value}`);
       assert.deepStrictEqual(
-        turn3SetCalls,
+        configRpcSummary(timeoutTransports[2]),
         ["allow_all=off"],
         "replacement child after idle PATCH permission timeout must also replay Manual (off)",
       );
@@ -6043,20 +4597,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    have run so Turn 2 never finishes ahead of Turn 1's failure notification.
     const orderId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f103";
     await seedCopilotSession(tmpDir, orderId, workspaceDir);
-    const orderTransports: ScriptedAcpTransport[] = [];
-    const orderDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 9250 + orderTransports.length,
-        });
-        orderTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: orderDriver, transports: orderTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        createTransport: (index) =>
+          new ScriptedAcpTransport({ pid: 9250 + index }),
+      });
     try {
       const outcomes: string[] = [];
       orderDriver.setOnTurnFinished((event) => {
@@ -6105,7 +4651,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // is still paused on `closeGate`.
       orderTransports[0].finishClose("child exited with code 1");
       await closeEntered;
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       let turn2Started = false;
       const turn2Promise = orderDriver
@@ -6114,7 +4660,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           turn2Started = true;
           return res;
         });
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       assert.strictEqual(
         turn2Started,
         false,
@@ -6135,7 +4681,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       );
 
       orderTransports[1].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       assert.deepStrictEqual(
         outcomes,
         ["failed", "completed"],
@@ -6152,81 +4698,43 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    does NOT repeat acknowledged RPCs on the same child.
     const replayId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f104";
     await seedCopilotSession(tmpDir, replayId, workspaceDir);
-    const replayTransports: ScriptedAcpTransport[] = [];
-    const replayDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 9260 + replayTransports.length,
-          onSend: (msg, tr) => {
-            if (msg.method === "session/load" && typeof msg.id === "number") {
-              queueMicrotask(() => {
+    const { driver: replayDriver, transports: replayTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        createTransport: (index) =>
+          new ScriptedAcpTransport({
+            pid: 9260 + index,
+            onSend: (msg, tr) => {
+              if (msg.method === "session/load" && typeof msg.id === "number") {
                 // Stateless/partial-echo server: only `allow_all` is echoed
                 // (`model`/`reasoning_effort` are acknowledged without echo,
                 // so `afterLoad` consumption is required to avoid repeating
                 // them in `beforePrompt` on the same child).
-                tr.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: {
-                    configOptions: [
-                      {
-                        id: "allow_all",
-                        category: "mode",
-                        currentValue: "off",
-                        options: [
-                          { value: "off", name: "Manual" },
-                          { value: "on", name: "Allow All" },
-                        ],
-                      },
-                    ],
-                  },
+                tr.replyResult(msg.id, {
+                  configOptions: copilotConfigOptions({ allow_all: "off" }),
                 });
-              });
-              return true;
-            }
-            if (
-              msg.method === "session/set_config_option" &&
-              typeof msg.id === "number"
-            ) {
-              const p = msg.params as { configId?: string; value?: string };
-              queueMicrotask(() => {
+                return true;
+              }
+              if (
+                msg.method === "session/set_config_option" &&
+                typeof msg.id === "number"
+              ) {
+                const p = msg.params as { configId?: string; value?: string };
                 // Partial echo (only `allow_all` echoed; `model`/`effort`
                 // rely on `afterLoad` consumption not to be re-sent on the same
                 // child in `beforePrompt`).
-                tr.emit({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: {
-                    configOptions:
-                      p.configId === "allow_all"
-                        ? [
-                            {
-                              id: "allow_all",
-                              category: "mode",
-                              currentValue: p.value ?? "off",
-                              options: [
-                                { value: "off", name: "Manual" },
-                                { value: "on", name: "Allow All" },
-                              ],
-                            },
-                          ]
-                        : [],
-                  },
+                tr.replyResult(msg.id, {
+                  configOptions:
+                    p.configId === "allow_all"
+                      ? copilotConfigOptions({ allow_all: p.value ?? "off" })
+                      : [],
                 });
-              });
-              return true;
-            }
-            return false;
-          },
-        });
-        replayTransports.push(t);
-        return t;
-      },
-    });
+                return true;
+              }
+              return false;
+            },
+          }),
+      });
     try {
       await replayDriver.updateSessionConfig(replayId, {
         model: "gpt-5.4",
@@ -6252,7 +4760,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         ) {
           crashOnFirstPostLoadPoll = false;
           replayTransports[0].finishClose("child exited with code 1");
-          await new Promise((r) => setTimeout(r, 15));
+          await sleep(15);
         }
         return origPoll(id, emit);
       };
@@ -6261,9 +4769,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         replayDriver.sendMessage(replayId, {
           text: "First attempt crashes during onPollDisk",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
 
       // Retry spawns a fresh child and must replay all three fields without
@@ -6272,12 +4778,8 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
         text: "Retry after pre-dispatch close",
       });
       assert.strictEqual(replayTransports.length, 2);
-      const retrySetCalls = replayTransports[1].sent
-        .filter((m) => m.method === "session/set_config_option")
-        .map((m) => m.params as { configId: string; value: string })
-        .map((c) => `${c.configId}=${c.value}`);
       assert.deepStrictEqual(
-        retrySetCalls,
+        configRpcSummary(replayTransports[1]),
         ["model=gpt-5.4", "reasoning_effort=high", "allow_all=on"],
         "retry after pre-dispatch close must replay model, effort, and permissionMode exactly once",
       );
@@ -6292,20 +4794,12 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
     //    Turn 2 never completes before Turn 1's failure arrives.
     const pollCloseId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f105";
     await seedCopilotSession(tmpDir, pollCloseId, workspaceDir);
-    const pollCloseTransports: ScriptedAcpTransport[] = [];
-    const pollCloseDriver = new CopilotDriver({
-      getCopilotHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPidAlive: () => false,
-      createTransport: () => {
-        const t = new ScriptedAcpTransport({
-          pid: 9270 + pollCloseTransports.length,
-        });
-        pollCloseTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: pollCloseDriver, transports: pollCloseTransports } =
+      makeCopilotDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        createTransport: (index) =>
+          new ScriptedAcpTransport({ pid: 9270 + index }),
+      });
     try {
       const pollCloseOutcomes: string[] = [];
       let sawActiveTurnDuringNotify: boolean | undefined;
@@ -6356,7 +4850,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       // Child exits while Turn 1 is already out of `turnInFlight` and paused
       // inside post-turn `onPollDisk`.
       pollCloseTransports[0].finishClose("child exited during post-turn poll");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       let replacementStarted = false;
       const replacementPromise = pollCloseDriver
@@ -6365,7 +4859,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
           replacementStarted = true;
           return res;
         });
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       assert.strictEqual(
         replacementStarted,
         false,
@@ -6387,7 +4881,7 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       );
 
       pollCloseTransports[1].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       assert.deepStrictEqual(
         pollCloseOutcomes,
         ["failed", "completed"],

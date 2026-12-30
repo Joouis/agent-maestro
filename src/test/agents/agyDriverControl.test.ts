@@ -3,130 +3,44 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import { AcpRpcError, type AcpTransport } from "../../agents/drivers/acpClient";
+import { AcpRpcError } from "../../agents/drivers/acpClient";
 import {
   AgyDriver,
   parseAgyModelsCliOutput,
   splitAgyModelAndEffort,
 } from "../../agents/drivers/agyDriver";
-import { captureDirectoryIdentity } from "../../agents/drivers/cwdValidation";
-import { serializeCwdIdentity } from "../../agents/drivers/pathSafety";
-import { AgentControlError, type SessionStreamEvent } from "../../agents/types";
+import {
+  AgentControlError,
+  type SessionDelta,
+  type SessionStreamEvent,
+} from "../../agents/types";
+import {
+  type AcpConfigOptionEntry,
+  ScriptedAcpTransport,
+  agyConfigOptions,
+  configRpcSummary,
+  hasConfigRpc,
+  isControlError,
+  makeAgyDriver,
+  seedAgyForkSession,
+  seedAgyManagedSession,
+  sleep,
+} from "./acpTestFixtures";
 
-class ScriptedAgyTransport implements AcpTransport {
-  readonly pid?: number;
-  readonly sent: Array<Record<string, unknown>> = [];
-  closed = false;
-  pendingPromptId?: number;
+const GEMINI_31_MODELS: AcpConfigOptionEntry[] = [
+  { value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" },
+  { value: "gemini-4-flash", name: "Gemini 4 Flash" },
+];
 
-  private lineHandler?: (line: string) => void;
-  private closeHandler?: (reason?: string) => void;
+const GEMINI_3_SONNET_MODELS: AcpConfigOptionEntry[] = [
+  { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+  { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
+];
 
-  constructor(pid = 7200) {
-    this.pid = pid;
-  }
-
-  send(line: string): void {
-    if (this.closed) {
-      throw new Error("transport closed");
-    }
-    const msg = JSON.parse(line) as Record<string, unknown>;
-    this.sent.push(msg);
-
-    const id = msg.id as number | undefined;
-    const method = msg.method as string | undefined;
-    if (method === "initialize" && id !== undefined) {
-      queueMicrotask(() => {
-        if (!this.closed) {
-          this.emit({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              protocolVersion: 1,
-              agentCapabilities: { loadSession: true },
-            },
-          });
-        }
-      });
-    } else if (method === "session/load" && id !== undefined) {
-      queueMicrotask(() => {
-        if (!this.closed) {
-          this.emit({ jsonrpc: "2.0", id, result: {} });
-        }
-      });
-    } else if (method === "session/prompt" && id !== undefined) {
-      this.pendingPromptId = id;
-    } else if (method === "session/close" && id !== undefined) {
-      queueMicrotask(() => {
-        if (!this.closed) {
-          this.emit({ jsonrpc: "2.0", id, result: {} });
-        }
-      });
-    }
-  }
-
-  close(): void {
-    this.closed = true;
-  }
-
-  onLine(handler: (line: string) => void): void {
-    this.lineHandler = handler;
-  }
-
-  onClose(handler: (reason?: string) => void): void {
-    this.closeHandler = handler;
-  }
-
-  emit(obj: Record<string, unknown>): void {
-    this.lineHandler?.(JSON.stringify(obj));
-  }
-
-  resolvePrompt(stopReason = "end_turn"): void {
-    if (this.pendingPromptId === undefined) {
-      return;
-    }
-    const id = this.pendingPromptId;
-    this.pendingPromptId = undefined;
-    this.emit({ jsonrpc: "2.0", id, result: { stopReason } });
-  }
-
-  simulateCrash(reason = "child exited"): void {
-    this.closed = true;
-    this.closeHandler?.(reason);
-  }
-}
-
-async function seedAgyManagedSession(
-  agyHome: string,
-  sessionId: string,
-): Promise<void> {
-  const logsDir = path.join(
-    agyHome,
-    "brain",
-    sessionId,
-    ".system_generated",
-    "logs",
-  );
-  await fs.mkdir(logsDir, { recursive: true });
-  await fs.writeFile(
-    path.join(logsDir, "transcript.jsonl"),
-    `${JSON.stringify({
-      step_index: 0,
-      type: "USER_INPUT",
-      source: "USER_EXPLICIT",
-      status: "DONE",
-      created_at: "2026-12-10T07:00:00.000Z",
-      content: "<USER_REQUEST>\nInitial agy prompt\n</USER_REQUEST>",
-    })}\n`,
-    "utf8",
-  );
-  const convDir = path.join(agyHome, "conversations");
-  await fs.mkdir(convDir, { recursive: true });
-  await fs.writeFile(path.join(convDir, `${sessionId}.db`), "db", "utf8");
-  const presDir = path.join(agyHome, "presence");
-  await fs.mkdir(presDir, { recursive: true });
-  await fs.writeFile(path.join(presDir, `${sessionId}.lock`), "", "utf8");
-}
+const GEMINI_3_FLASH_MODELS: AcpConfigOptionEntry[] = [
+  { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+  { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+];
 
 suite("AgyDriver Managed ACP Control Test Suite", () => {
   let tmpDir: string;
@@ -145,7 +59,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
   async function managedSession(idleTimeoutMs?: number) {
     const id = "33333333-3333-4333-8333-333333333333";
     await seedAgyManagedSession(tmpDir, id);
-    const transport = new ScriptedAgyTransport();
+    const transport = new ScriptedAcpTransport({ pid: 7200 });
     const driver = new AgyDriver({
       idleTimeoutMs,
       getAgyHome: () => tmpDir,
@@ -187,10 +101,10 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       transport.resolvePrompt();
       await finished;
       assert.equal(driver.hasPendingQuestion(id), true);
-      await new Promise((resolve) => setTimeout(resolve, 70));
+      await sleep(70);
       assert.equal(transport.closed, false);
       driver.unwatchSession(id);
-      await new Promise((resolve) => setTimeout(resolve, 70));
+      await sleep(70);
       assert.equal(transport.closed, true);
       assert.equal(driver.hasPendingQuestion(id), false);
     } finally {
@@ -320,6 +234,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       driver.dispose();
     }
   });
+
   test("an untracked retry cannot inherit a missing Agy prompt's outcome", async () => {
     const { id, file, driver, transport } = await managedSession();
     try {
@@ -388,22 +303,14 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     await seedAgyManagedSession(tmpDir, sessId);
 
     let presenceLocked = true;
-    const transports: ScriptedAgyTransport[] = [];
     const streamEvents: SessionStreamEvent[] = [];
-
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver, transports } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => presenceLocked,
       fetchAcpSessionList: async () => [
         { sessionId: sessId, cwd: workspaceDir, title: "Managed Agy" },
       ],
-      createTransport: () => {
-        const t = new ScriptedAgyTransport();
-        transports.push(t);
-        return t;
-      },
+      createTransport: () => new ScriptedAcpTransport({ pid: 7200 }),
     });
     driver.startWatching(
       () => {},
@@ -414,8 +321,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       // Cold send blocked when external presence lock is held.
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Blocked" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(transports.length, 0);
 
@@ -478,14 +384,13 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.ok(t.sent.some((m) => m.method === "session/cancel"));
 
       t.resolvePrompt("cancelled");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       // Re-acquire external presence lock while child is idle -> next send fails 409 and closes child.
       presenceLocked = true;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Blocked while idle" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(t.closed, true);
 
@@ -505,7 +410,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       });
       assert.strictEqual(driver.getPendingInteractions(sessId).length, 1);
       t2.simulateCrash("killed");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(driver.getPendingInteractions(sessId).length, 0);
       assert.ok(
         streamEvents.some(
@@ -519,7 +424,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Idle release" });
       const t3 = transports[2];
       t3.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 110));
+      await sleep(110);
       assert.strictEqual(t3.closed, true);
     } finally {
       driver.dispose();
@@ -579,92 +484,51 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       "utf8",
     );
 
-    const agyConfigOptions = [
+    const sampleAgyConfigOptions = agyConfigOptions(
+      { model: "gemini-4-neon", thought_level: "high", mode: "default" },
       {
-        id: "model",
-        category: "model",
-        currentValue: "gemini-4-neon",
-        options: [
-          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-          { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-        ],
-      },
-      {
-        id: "thought_level",
-        category: "thought_level",
-        currentValue: "high",
-        options: [
+        efforts: [
           { value: "low", name: "Low" },
           { value: "high", name: "High" },
           { value: "xhigh", name: "XHigh" },
         ],
-      },
-      {
-        id: "mode",
-        category: "mode",
-        currentValue: "default",
-        options: [
+        modes: [
           { value: "default", name: "Default" },
           { value: "accept-edits", name: "Accept edits" },
           { value: "plan", name: "Plan" },
         ],
       },
-    ];
+    );
 
-    class ConfigScriptedAgyTransport extends ScriptedAgyTransport {
-      override send(line: string): void {
-        const msg = JSON.parse(line) as Record<string, unknown>;
-        const id = msg.id as number | undefined;
-        const method = msg.method as string | undefined;
-        if (method === "session/load" && id !== undefined) {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: { configOptions: agyConfigOptions },
-              });
-            }
-          });
-          return;
-        }
-        if (method === "session/set_config_option" && id !== undefined) {
-          this.sent.push(msg);
-          const p = msg.params as { configId?: string; value?: string };
-          const updated = agyConfigOptions.map((c) =>
-            c.id === p.configId ? { ...c, currentValue: p.value } : c,
-          );
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: { configOptions: updated },
-              });
-            }
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
-    const transports: ConfigScriptedAgyTransport[] = [];
     let locked = false;
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver, transports } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => locked,
       fetchAcpSessionList: async () => [
         { sessionId: sessId, cwd: workspaceDir, title: "Agy Config Session" },
       ],
-      createTransport: () => {
-        const t = new ConfigScriptedAgyTransport();
-        transports.push(t);
-        return t;
-      },
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          pid: 7200,
+          onSend: (msg, t) => {
+            if (msg.method === "session/load" && msg.id !== undefined) {
+              t.replyResult(msg.id, { configOptions: sampleAgyConfigOptions });
+              return true;
+            }
+            if (
+              msg.method === "session/set_config_option" &&
+              msg.id !== undefined
+            ) {
+              const p = msg.params as { configId?: string; value?: string };
+              const updated = sampleAgyConfigOptions.map((c) =>
+                c.id === p.configId ? { ...c, currentValue: p.value } : c,
+              );
+              t.replyResult(msg.id, { configOptions: updated });
+              return true;
+            }
+            return false;
+          },
+        }),
     });
 
     try {
@@ -680,8 +544,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         driver.updateSessionConfig(sessId, {
           permissionMode: "bogusMode",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Cold update queues values and replays on session/load.
@@ -699,31 +562,9 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Run turn" });
       assert.strictEqual(transports.length, 1);
       const t = transports[0];
-      assert.ok(
-        t.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "model" &&
-            (m.params as Record<string, unknown>)?.value === "gemini-4-flash",
-        ),
-      );
-      assert.ok(
-        t.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId ===
-              "thought_level" &&
-            (m.params as Record<string, unknown>)?.value === "xhigh",
-        ),
-      );
-      assert.ok(
-        t.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "mode" &&
-            (m.params as Record<string, unknown>)?.value === "accept-edits",
-        ),
-      );
+      assert.ok(hasConfigRpc(t, "model", "gemini-4-flash"));
+      assert.ok(hasConfigRpc(t, "thought_level", "xhigh"));
+      assert.ok(hasConfigRpc(t, "mode", "accept-edits"));
 
       // Mid-turn update defers for the next turn without sending RPCs during the running turn.
       const runningSnap = await driver.getSession(sessId);
@@ -740,7 +581,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       );
 
       t.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       const opts = await driver.getConfigOptions(sessId);
       assert.deepStrictEqual(
@@ -767,8 +608,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual((await driver.getSession(sessId))?.lockState, "busy");
       await assert.rejects(
         driver.updateSessionConfig(sessId, { effort: "low" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
     } finally {
       driver.dispose();
@@ -778,74 +618,56 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
   test("restores managed settings after idle before the next Antigravity prompt", async () => {
     const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
     await seedAgyManagedSession(tmpDir, id);
-    const transports: ResumeTransport[] = [];
-    const bypassFlags: boolean[] = [];
     let ignoreModelChange = false;
-    class ResumeTransport extends ScriptedAgyTransport {
-      readonly current: Record<string, string> = {
-        model: "gemini-3.1-pro",
-        thought_level: "low",
-        mode: "default",
-      };
-      override send(line: string): void {
-        const msg = JSON.parse(line);
-        if (
-          msg.method !== "session/load" &&
-          msg.method !== "session/set_config_option"
-        ) {
-          super.send(line);
-          return;
-        }
-        this.sent.push(msg);
-        if (msg.method === "session/set_config_option") {
-          const { configId, value } = msg.params;
-          if (value === "unavailable-model") {
-            queueMicrotask(() =>
-              this.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                error: { code: -32602, message: "Model unavailable" },
-              }),
-            );
-            return;
-          }
-          if (configId !== "model" || !ignoreModelChange) {
-            this.current[configId] = value;
-          }
-          if (configId === "model") {
-            this.current.thought_level = "low";
-          }
-        }
-        const configOptions = Object.entries(this.current).map(
-          ([id, currentValue]) => ({
-            id,
-            currentValue,
-            options: [{ value: currentValue }],
-          }),
-        );
-        queueMicrotask(() =>
-          this.emit({ jsonrpc: "2.0", id: msg.id, result: { configOptions } }),
-        );
-      }
-    }
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const buildCurrentOptions = (current: Record<string, string>) =>
+      Object.entries(current).map(([optId, currentValue]) => ({
+        id: optId,
+        currentValue,
+        options: [{ value: currentValue }],
+      }));
+    const { driver, transports, spawned } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 30,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
       fetchAcpSessionList: async () => [
         { sessionId: id, cwd: workspaceDir, title: "Idle" },
       ],
-      createTransport: (_nativeId, _cwd, options) => {
-        const t = new ResumeTransport();
-        bypassFlags.push(options?.bypassPermissions === true);
-        transports.push(t);
-        return t;
+      createTransport: () => {
+        const current: Record<string, string> = {
+          model: "gemini-3.1-pro",
+          thought_level: "low",
+          mode: "default",
+        };
+        return new ScriptedAcpTransport({
+          pid: 7200,
+          config: { state: current, build: buildCurrentOptions },
+          onSend: (msg, t) => {
+            if (msg.method !== "session/set_config_option") {
+              return false;
+            }
+            const { configId, value } = msg.params as {
+              configId: string;
+              value: string;
+            };
+            if (value === "unavailable-model") {
+              t.replyError(msg.id, -32602, "Model unavailable");
+              return true;
+            }
+            if (configId !== "model" || !ignoreModelChange) {
+              current[configId] = value;
+            }
+            if (configId === "model") {
+              current.thought_level = "low";
+            }
+            t.replyResult(msg.id, {
+              configOptions: buildCurrentOptions(current),
+            });
+            return true;
+          },
+        });
       },
     });
-    const waitForRelease = async (t: ResumeTransport) => {
+    const waitForRelease = async (t: ScriptedAcpTransport) => {
       for (let i = 0; i < 100 && !t.closed; i++) {
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.ok(t.closed);
     };
@@ -889,7 +711,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       );
       await driver.sendMessage(id, { text: "second" });
       const second = transports[1];
-      assert.deepStrictEqual(second.current, {
+      assert.deepStrictEqual(second.configState, {
         model: config.model,
         thought_level: config.effort,
         mode: config.permissionMode,
@@ -928,20 +750,19 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       ignoreModelChange = true;
       await assert.rejects(
         driver.sendMessage(id, { text: "do not send to the default model" }),
-        (e: unknown) =>
-          e instanceof AgentControlError && e.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.ok(!transports[2].sent.some((m) => m.method === "session/prompt"));
-      assert.strictEqual(bypassFlags[2], true);
+      assert.strictEqual(spawned[2].bypassPermissions, true);
       assert.strictEqual(
         (await driver.getSession(id))?.config?.permissionMode,
         "plan",
       );
       ignoreModelChange = false;
       await driver.sendMessage(id, { text: "retry after recovery" });
-      assert.strictEqual(bypassFlags[3], false);
-      assert.strictEqual(transports[3].current.mode, "plan");
-      assert.strictEqual(transports[3].current.model, config.model);
+      assert.strictEqual(spawned[3].bypassPermissions, false);
+      assert.strictEqual(transports[3].configState?.mode, "plan");
+      assert.strictEqual(transports[3].configState?.model, config.model);
       assert.strictEqual(transports[3].sent.at(-1)?.method, "session/prompt");
       transports[3].resolvePrompt("end_turn");
       await waitForRelease(transports[3]);
@@ -1026,91 +847,50 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       "utf8",
     );
 
-    const agyConfigOptions = [
+    const agyOptions = agyConfigOptions(
+      { model: "gemini-4-flash", mode: "plan" },
       {
-        id: "model",
-        category: "model",
-        currentValue: "gemini-4-flash",
-        options: [
-          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-          { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-        ],
-      },
-      {
-        id: "mode",
-        category: "mode",
-        currentValue: "plan",
-        options: [
+        modes: [
           { value: "default", name: "Default" },
           { value: "accept-edits", name: "Accept edits" },
           { value: "plan", name: "Plan" },
         ],
       },
-    ];
+    );
 
     let failConfigId: string | undefined = "mode";
-    class EdgeAgyTransport extends ScriptedAgyTransport {
-      override send(line: string): void {
-        const msg = JSON.parse(line) as Record<string, unknown>;
-        const id = msg.id as number | undefined;
-        const method = msg.method as string | undefined;
-        if (method === "session/load" && id !== undefined) {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: { configOptions: agyConfigOptions },
-              });
-            }
-          });
-          return;
-        }
-        if (method === "session/set_config_option" && id !== undefined) {
-          this.sent.push(msg);
-          const p = msg.params as { configId?: string; value?: string };
-          queueMicrotask(() => {
-            if (!this.closed) {
-              if (failConfigId && p.configId === failConfigId) {
-                this.emit({
-                  jsonrpc: "2.0",
-                  id,
-                  error: { code: -32602, message: "unsupported option" },
-                });
-              } else {
-                const updated = agyConfigOptions.map((c) =>
-                  c.id === p.configId ? { ...c, currentValue: p.value } : c,
-                );
-                this.emit({
-                  jsonrpc: "2.0",
-                  id,
-                  result: { configOptions: updated },
-                });
-              }
-            }
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
-    const transports: EdgeAgyTransport[] = [];
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver, transports } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
       fetchAcpSessionList: async () => [
         { sessionId: sessA, cwd: workspaceDir, title: "Agy A" },
         { sessionId: sessB, cwd: workspaceDir, title: "Agy B" },
       ],
-      createTransport: () => {
-        const t = new EdgeAgyTransport();
-        transports.push(t);
-        return t;
-      },
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          pid: 7200,
+          onSend: (msg, t) => {
+            if (msg.method === "session/load" && msg.id !== undefined) {
+              t.replyResult(msg.id, { configOptions: agyOptions });
+              return true;
+            }
+            if (
+              msg.method === "session/set_config_option" &&
+              msg.id !== undefined
+            ) {
+              const p = msg.params as { configId?: string; value?: string };
+              if (failConfigId && p.configId === failConfigId) {
+                t.replyError(msg.id, -32602, "unsupported option");
+              } else {
+                const updated = agyOptions.map((c) =>
+                  c.id === p.configId ? { ...c, currentValue: p.value } : c,
+                );
+                t.replyResult(msg.id, { configOptions: updated });
+              }
+              return true;
+            }
+            return false;
+          },
+        }),
     });
 
     try {
@@ -1121,16 +901,14 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       // Invalid effort value rejected with 400 unsupported.
       await assert.rejects(
         driver.updateSessionConfig(sessA, { effort: "bogus" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
 
       // Failed afterLoad replay aborts sendMessage BEFORE session/prompt and clears override.
       await driver.updateSessionConfig(sessA, { permissionMode: "plan" });
       await assert.rejects(
         driver.sendMessage(sessA, { text: "Must abort" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(transports.length, 1);
       assert.strictEqual(
@@ -1180,15 +958,14 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
 
       // Partial live failure keeps earlier model update while failing mode.
       liveA.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 15));
+      await sleep(15);
       failConfigId = "mode";
       await assert.rejects(
         driver.updateSessionConfig(sessA, {
           model: "gemini-4-neon",
           permissionMode: "plan",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (await driver.getSession(sessA))?.config?.model,
@@ -1203,112 +980,56 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     const sessId = "77777777-7777-4777-8777-777777777777";
     await seedAgyManagedSession(tmpDir, sessId);
 
-    const agyConfigOptions = [
+    const agyOptions = agyConfigOptions(
+      { model: "gemini-4-neon", mode: "default" },
       {
-        id: "model",
-        name: "Model",
-        type: "select",
-        currentValue: "gemini-4-neon",
-        options: [
-          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-          { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-        ],
-      },
-      {
-        id: "mode",
-        name: "Mode",
-        type: "select",
-        currentValue: "default",
-        options: [
+        includeNames: true,
+        includeType: true,
+        omitCategory: true,
+        modes: [
           { value: "default", name: "Default" },
           { value: "accept-edits", name: "Accept edits" },
           { value: "plan", name: "Plan" },
         ],
       },
-    ];
+    );
 
     let nextNewIdx = 1;
-    class BypassAgyTransport extends ScriptedAgyTransport {
-      readonly bypassPermissions: boolean;
-      constructor(bypassPermissions: boolean) {
-        super();
-        this.bypassPermissions = bypassPermissions;
-      }
-      override send(line: string): void {
-        const msg = JSON.parse(line) as Record<string, unknown>;
-        const id = msg.id as number | undefined;
-        const method = msg.method as string | undefined;
-        if (method === "session/new" && id !== undefined) {
-          this.sent.push(msg);
-          const createdId = `88888888-8888-4888-8888-88888888888${nextNewIdx++}`;
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  sessionId: createdId,
-                  configOptions: agyConfigOptions,
-                },
-              });
-            }
-          });
-          return;
-        }
-        if (method === "session/load" && id !== undefined) {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: { configOptions: agyConfigOptions },
-              });
-            }
-          });
-          return;
-        }
-        if (method === "session/set_config_option" && id !== undefined) {
-          this.sent.push(msg);
-          const p = msg.params as { configId?: string; value?: string };
-          queueMicrotask(() => {
-            if (!this.closed) {
-              const updated = agyConfigOptions.map((c) =>
-                c.id === p.configId ? { ...c, currentValue: p.value } : c,
-              );
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: { configOptions: updated },
-              });
-            }
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
-    const spawned: Array<{
-      nativeId: string;
-      bypassPermissions: boolean;
-      transport: BypassAgyTransport;
-    }> = [];
-
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver, spawned } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
       fetchAcpSessionList: async () => [
         { sessionId: sessId, cwd: workspaceDir, title: "Existing Agy" },
       ],
-      createTransport: (nativeId, _cwd, opts) => {
-        const bypassPermissions = Boolean(opts?.bypassPermissions);
-        const t = new BypassAgyTransport(bypassPermissions);
-        spawned.push({ nativeId, bypassPermissions, transport: t });
-        return t;
-      },
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          pid: 7200,
+          onSend: (msg, t) => {
+            if (msg.method === "session/new" && msg.id !== undefined) {
+              const createdId = `88888888-8888-4888-8888-88888888888${nextNewIdx++}`;
+              t.replyResult(msg.id, {
+                sessionId: createdId,
+                configOptions: agyOptions,
+              });
+              return true;
+            }
+            if (msg.method === "session/load" && msg.id !== undefined) {
+              t.replyResult(msg.id, { configOptions: agyOptions });
+              return true;
+            }
+            if (
+              msg.method === "session/set_config_option" &&
+              msg.id !== undefined
+            ) {
+              const p = msg.params as { configId?: string; value?: string };
+              const updated = agyOptions.map((c) =>
+                c.id === p.configId ? { ...c, currentValue: p.value } : c,
+              );
+              t.replyResult(msg.id, { configOptions: updated });
+              return true;
+            }
+            return false;
+          },
+        }),
     });
 
     try {
@@ -1347,7 +1068,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         false,
       );
       spawned[0].transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       // 3) Switching an active idle session from safe -> bypassPermissions closes
       //    the safe ACP child and spawns a bypass ACP child on the next turn.
@@ -1355,7 +1076,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(spawned.length, 2);
       assert.strictEqual(spawned[1].bypassPermissions, false);
       spawned[1].transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       const switchedToBypass = await driver.updateSessionConfig(sessId, {
         permissionMode: "bypassPermissions",
@@ -1374,7 +1095,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(spawned.length, 3);
       assert.strictEqual(spawned[2].bypassPermissions, true);
       spawned[2].transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       // 4) Switching back from bypassPermissions -> accept-edits closes the bypass
       //    child and respawns a normal child with mode=accept-edits.
@@ -1387,14 +1108,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Accept-edits turn" });
       assert.strictEqual(spawned.length, 4);
       assert.strictEqual(spawned[3].bypassPermissions, false);
-      assert.ok(
-        spawned[3].transport.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "mode" &&
-            (m.params as Record<string, unknown>)?.value === "accept-edits",
-        ),
-      );
+      assert.ok(hasConfigRpc(spawned[3].transport, "mode", "accept-edits"));
       spawned[3].transport.resolvePrompt("end_turn");
     } finally {
       driver.dispose();
@@ -1405,100 +1119,26 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     const sessId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc1";
     await seedAgyManagedSession(tmpDir, sessId);
 
-    class MidTurnAgyTransport extends ScriptedAgyTransport {
-      readonly current: Record<string, string> = {
-        model: "gemini-3.1-pro",
-        thought_level: "high",
-        mode: "default",
-      };
-      override send(line: string): void {
-        const msg = JSON.parse(line) as {
-          id?: number;
-          method?: string;
-          params?: { configId?: string; value?: string };
-        };
-        const buildOptions = () => [
-          {
-            id: "model",
-            category: "model",
-            currentValue: this.current.model,
-            options: [
-              { value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" },
-              { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-            ],
-          },
-          {
-            id: "thought_level",
-            category: "thought_level",
-            currentValue: this.current.thought_level,
-            options: [
-              { value: "low", name: "Low" },
-              { value: "high", name: "High" },
-            ],
-          },
-          {
-            id: "mode",
-            category: "mode",
-            currentValue: this.current.mode,
-            options: [
-              { value: "default", name: "Default" },
-              { value: "plan", name: "Plan" },
-              { value: "accept-edits", name: "Accept Edits" },
-            ],
-          },
-        ];
-        if (msg.method === "session/load") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        if (msg.method === "session/set_config_option") {
-          this.sent.push(msg);
-          const { configId, value } = msg.params ?? {};
-          if (configId && value) {
-            this.current[configId] = value;
-          }
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
-    const spawned: Array<{
-      bypassPermissions: boolean;
-      transport: MidTurnAgyTransport;
-    }> = [];
     // Simulate `agy acp` holding `presence/<id>.lock` while our managed turn runs.
     let presenceLocked = false;
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver, spawned } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => presenceLocked,
       fetchAcpSessionList: async () => [
         { sessionId: sessId, cwd: workspaceDir, title: "Mid-turn Agy" },
       ],
-      createTransport: (_nativeId, _cwd, opts) => {
-        const t = new MidTurnAgyTransport();
-        spawned.push({
-          bypassPermissions: Boolean(opts?.bypassPermissions),
-          transport: t,
-        });
-        return t;
-      },
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          pid: 7200,
+          config: {
+            state: {
+              model: "gemini-3.1-pro",
+              thought_level: "high",
+              mode: "default",
+            },
+            build: (s) => agyConfigOptions(s, { models: GEMINI_31_MODELS }),
+          },
+        }),
     });
 
     try {
@@ -1542,8 +1182,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(waiting?.capabilities.configureSession, false);
       await assert.rejects(
         driver.updateSessionConfig(sessId, { effort: "high" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "turn_in_progress",
+        isControlError("turn_in_progress"),
       );
       await driver.respondInteraction(
         sessId,
@@ -1554,7 +1193,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       // 3. Finish Turn 1 -> reused idle child flushes deferred config before Turn 2 prompt.
       t1.resolvePrompt("end_turn");
       presenceLocked = false;
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       const sentBeforeTurn2 = t1.sent.length;
       await driver.sendMessage(sessId, { text: "Queued Turn 2" });
       assert.strictEqual(spawned.length, 1, "must reuse idle Agy child");
@@ -1608,33 +1247,22 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
 
       t1.resolvePrompt("end_turn");
       presenceLocked = false;
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       await driver.sendMessage(sessId, { text: "Queued Turn 3 (bypass)" });
       assert.strictEqual(t1.closed, true, "idle child must restart for bypass");
       assert.strictEqual(spawned.length, 2);
       assert.strictEqual(spawned[1].bypassPermissions, true);
       const t2 = spawned[1].transport;
       assert.ok(
-        t2.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "model" &&
-            (m.params as Record<string, unknown>)?.value === "gemini-4-flash",
-        ),
+        hasConfigRpc(t2, "model", "gemini-4-flash"),
         "respawned bypass child must preserve active model",
       );
       assert.ok(
-        t2.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId ===
-              "thought_level" &&
-            (m.params as Record<string, unknown>)?.value === "low",
-        ),
+        hasConfigRpc(t2, "thought_level", "low"),
         "respawned bypass child must preserve active effort",
       );
       t2.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
     } finally {
       driver.dispose();
     }
@@ -1646,119 +1274,36 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     const createdId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee99";
 
     let failEffortOnce = false;
-    class HardenedAgyTransport extends ScriptedAgyTransport {
-      readonly current: Record<string, string> = {
-        model: "gemini-3.1-pro",
-        thought_level: "high",
-        mode: "accept-edits",
-      };
-      override send(line: string): void {
-        const msg = JSON.parse(line);
-        const buildOptions = () => [
-          {
-            id: "model",
-            category: "model",
-            currentValue: this.current.model,
-            options: [
-              { value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" },
-              { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-            ],
-          },
-          {
-            id: "thought_level",
-            category: "thought_level",
-            currentValue: this.current.thought_level,
-            options: [
-              { value: "low", name: "Low" },
-              { value: "high", name: "High" },
-            ],
-          },
-          {
-            id: "mode",
-            category: "mode",
-            currentValue: this.current.mode,
-            options: [
-              { value: "default", name: "Default" },
-              { value: "plan", name: "Plan" },
-              { value: "accept-edits", name: "Accept Edits" },
-            ],
-          },
-        ];
-        if (msg.method === "session/new") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { sessionId: createdId, configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        if (msg.method === "session/load") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        if (msg.method === "session/set_config_option") {
-          this.sent.push(msg);
-          const { configId, value } = msg.params ?? {};
-          if (failEffortOnce && configId === "thought_level") {
-            failEffortOnce = false;
-            queueMicrotask(() => {
-              this.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                error: { code: -32602, message: "thought_level rejected" },
-              });
-            });
-            return;
-          }
-          if (configId && value) {
-            this.current[configId] = value;
-          }
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
-    const spawned: Array<{
-      nativeId: string;
-      bypassPermissions: boolean;
-      transport: HardenedAgyTransport;
-    }> = [];
-    const deltas: Array<import("../../agents/types").SessionDelta> = [];
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const deltas: SessionDelta[] = [];
+    const { driver, spawned } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
       fetchAcpSessionList: async () => [
         { sessionId: sessId, cwd: workspaceDir, title: "Hardened Agy" },
       ],
-      createTransport: (nativeId, _cwd, opts) => {
-        const t = new HardenedAgyTransport();
-        spawned.push({
-          nativeId,
-          bypassPermissions: Boolean(opts?.bypassPermissions),
-          transport: t,
-        });
-        return t;
-      },
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          pid: 7200,
+          config: {
+            state: {
+              model: "gemini-3.1-pro",
+              thought_level: "high",
+              mode: "accept-edits",
+            },
+            build: (s) => agyConfigOptions(s, { models: GEMINI_31_MODELS }),
+            newSessionId: () => createdId,
+          },
+          onSend: (msg, t) => {
+            if (msg.method === "session/set_config_option") {
+              const p = msg.params as { configId?: string };
+              if (failEffortOnce && p.configId === "thought_level") {
+                failEffortOnce = false;
+                t.replyError(msg.id, -32602, "thought_level rejected");
+                return true;
+              }
+            }
+            return false;
+          },
+        }),
     });
     driver.startWatching(
       (delta) => deltas.push(delta),
@@ -1775,12 +1320,11 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         permissionMode: "plan",
       });
       t1.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       failEffortOnce = true;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Turn 2 fail effort" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (await driver.getSession(sessId))?.config?.permissionMode,
@@ -1791,12 +1335,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Turn 2 retry" });
       const retryMsgs = t1.sent.slice(sentBeforeRetry);
       assert.ok(
-        retryMsgs.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "mode" &&
-            (m.params as Record<string, unknown>)?.value === "plan",
-        ),
+        hasConfigRpc(retryMsgs, "mode", "plan"),
         "retry must apply preserved plan downgrade before session/prompt",
       );
 
@@ -1806,7 +1345,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(optsMidTurn.current?.model, "gemini-4-flash");
       assert.strictEqual(optsMidTurn.current?.effort, undefined);
       t1.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
 
       // 3. Fileless newly created session toggling `bypassPermissions` mid-turn
       //    must NOT emit `session_removed` or drop session metadata on idle respawn.
@@ -1820,7 +1359,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         permissionMode: "bypassPermissions",
       });
       filelessTransport1.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       await driver.sendMessage(created.session.nativeId, {
         text: "Fileless Turn 2 (bypass)",
       });
@@ -1840,7 +1379,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         "bypassPermissions",
       );
       respawned.transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
     } finally {
       driver.dispose();
     }
@@ -1854,127 +1393,13 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     let stallCloseOnce = false;
     let releaseStalledClose: (() => void) | undefined;
 
-    class SlowCloseAgyTransport extends ScriptedAgyTransport {
-      readonly current: Record<string, string> = {
-        model: "gemini-4-neon",
-        thought_level: "high",
-        mode: "default",
-      };
-      private exitPromise: Promise<void> = Promise.resolve();
-      async closeAndWait(): Promise<boolean> {
-        if (stallCloseOnce) {
-          stallCloseOnce = false;
-          this.exitPromise = new Promise<void>((resolve) => {
-            releaseStalledClose = () => {
-              super.close();
-              resolve();
-            };
-          });
-          return false;
-        }
-        super.close();
-        return true;
-      }
-      waitForExit(): Promise<void> {
-        return this.exitPromise;
-      }
-      override send(line: string): void {
-        const msg = JSON.parse(line) as {
-          id?: number;
-          method?: string;
-          params?: { configId?: string; value?: string };
-        };
-        const buildOptions = () => [
-          {
-            id: "model",
-            category: "model",
-            currentValue: this.current.model,
-            options: [
-              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-              { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-            ],
-          },
-          {
-            id: "thought_level",
-            category: "thought_level",
-            currentValue: this.current.thought_level,
-            options: [
-              { value: "low", name: "Low" },
-              { value: "high", name: "High" },
-            ],
-          },
-          {
-            id: "mode",
-            category: "mode",
-            currentValue: this.current.mode,
-            options: [
-              { value: "default", name: "Default" },
-              { value: "plan", name: "Plan" },
-            ],
-          },
-        ];
-        if (msg.method === "session/new") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: {
-                sessionId: "agy-fileless-slow-close",
-                configOptions: buildOptions(),
-              },
-            });
-          });
-          return;
-        }
-        if (msg.method === "session/load") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        if (msg.method === "session/set_config_option") {
-          this.sent.push(msg);
-          const { configId, value } = msg.params ?? {};
-          if (failEffortOnce && configId === "thought_level") {
-            failEffortOnce = false;
-            queueMicrotask(() => {
-              this.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                error: { code: -32602, message: "thought_level rejected" },
-              });
-            });
-            return;
-          }
-          if (configId && value) {
-            this.current[configId] = value;
-          }
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
-    const spawned: SlowCloseAgyTransport[] = [];
-    const deltas: Array<import("../../agents/types").SessionDelta> = [];
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const twoModes: AcpConfigOptionEntry[] = [
+      { value: "default", name: "Default" },
+      { value: "plan", name: "Plan" },
+    ];
+    const deltas: SessionDelta[] = [];
+    const { driver, transports: spawned } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
       fetchAcpSessionList: async () => [
         { sessionId: coldId, cwd: workspaceDir, title: "Cold Plan Agy" },
         { sessionId: forkId, cwd: workspaceDir, title: "Cold Fork Plan Agy" },
@@ -1990,9 +1415,45 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         },
       ],
       createTransport: () => {
-        const t = new SlowCloseAgyTransport();
-        spawned.push(t);
-        return t;
+        let exitPromise: Promise<void> = Promise.resolve();
+        return new ScriptedAcpTransport({
+          pid: 7200,
+          config: {
+            state: {
+              model: "gemini-4-neon",
+              thought_level: "high",
+              mode: "default",
+            },
+            build: (s) => agyConfigOptions(s, { modes: twoModes }),
+            newSessionId: () => "agy-fileless-slow-close",
+          },
+          closeAndWait: async (t) => {
+            if (stallCloseOnce) {
+              stallCloseOnce = false;
+              exitPromise = new Promise<void>((resolve) => {
+                releaseStalledClose = () => {
+                  t.close();
+                  resolve();
+                };
+              });
+              return false;
+            }
+            t.close();
+            return true;
+          },
+          waitForExit: () => exitPromise,
+          onSend: (msg, t) => {
+            if (msg.method === "session/set_config_option") {
+              const p = msg.params as { configId?: string };
+              if (failEffortOnce && p.configId === "thought_level") {
+                failEffortOnce = false;
+                t.replyError(msg.id, -32602, "thought_level rejected");
+                return true;
+              }
+            }
+            return false;
+          },
+        });
       },
     });
     driver.startWatching(
@@ -2008,8 +1469,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       });
       await assert.rejects(
         driver.sendMessage(coldId, { text: "Cold attempt 1" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (await driver.getSession(coldId))?.config?.permissionMode,
@@ -2018,17 +1478,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       );
       await driver.sendMessage(coldId, { text: "Cold retry" });
       assert.ok(
-        spawned[1].sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as Record<string, unknown>)?.configId === "mode" &&
-            (m.params as Record<string, unknown>)?.value === "plan",
-        ),
+        hasConfigRpc(spawned[1], "mode", "plan"),
         "cold retry must apply preserved plan mode",
       );
 
       // 2. Last session_upsert after sendMessage restores configureSession=true.
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       const coldUpserts = deltas.filter(
         (d) => d.type === "session_upsert" && d.session?.nativeId === coldId,
       );
@@ -2045,7 +1500,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       });
       const filelessTransport = spawned.at(-1)!;
       filelessTransport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       stallCloseOnce = true;
       const managed = (
         driver as unknown as {
@@ -2068,13 +1523,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
           "test slow bypass switch",
           { silent: true, preserveFileless: true, timeoutMs: 25 },
         ),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.ok(releaseStalledClose, "expected stalled close hook");
       deltas.length = 0;
       releaseStalledClose();
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       const preserved = await driver.getSession(created.session.nativeId);
       assert.ok(
         preserved,
@@ -2093,43 +1547,21 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
 
       // 4. Cold pre-turn fork `afterLoad` marker persistence failure must keep
       //    restrictive `"plan"` pending so retry does not fall back to stale bypass.
-      const forkBrainDir = path.join(tmpDir, "brain", forkId);
-      await fs.mkdir(forkBrainDir, { recursive: true });
-      const forkConvDir = path.join(tmpDir, "conversations");
-      await fs.mkdir(forkConvDir, { recursive: true });
-      await fs.writeFile(
-        path.join(forkConvDir, `${forkId}.db`),
-        "stub",
-        "utf8",
-      );
-      const forkCwdId = await captureDirectoryIdentity(workspaceDir);
-      await fs.writeFile(
-        path.join(forkBrainDir, ".podium-fork.json"),
-        JSON.stringify({
-          safePermissionMode: "plan",
-          explicitPermissionMode: "bypassPermissions",
-          forkedFrom: `antigravity:${coldId}`,
-          cwd: workspaceDir,
-          cwdIdentity: serializeCwdIdentity(forkCwdId),
-          createdAt: new Date().toISOString(),
-        }),
-        "utf8",
-      );
+      await seedAgyForkSession(tmpDir, forkId, {
+        cwd: workspaceDir,
+        forkedFrom: `antigravity:${coldId}`,
+        explicitPermissionMode: "bypassPermissions",
+        presenceLock: false,
+      });
       await driver.updateSessionConfig(forkId, { permissionMode: "plan" });
       // Corrupt the in-memory pending back to test cold `afterLoad` persist failure:
       // simulate a mid-turn deferred `"plan"` hitting a fork-marker write error on cold load.
-      await fs.writeFile(
-        path.join(forkBrainDir, ".podium-fork.json"),
-        JSON.stringify({
-          safePermissionMode: "plan",
-          explicitPermissionMode: "bypassPermissions",
-          forkedFrom: `antigravity:${coldId}`,
-          cwd: workspaceDir,
-          cwdIdentity: serializeCwdIdentity(forkCwdId),
-          createdAt: new Date().toISOString(),
-        }),
-        "utf8",
-      );
+      await seedAgyForkSession(tmpDir, forkId, {
+        cwd: workspaceDir,
+        forkedFrom: `antigravity:${coldId}`,
+        explicitPermissionMode: "bypassPermissions",
+        presenceLock: false,
+      });
       const origPersist = (
         driver as unknown as {
           persistPreTurnForkModeIfNeeded: (
@@ -2155,9 +1587,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       };
       await assert.rejects(
         driver.sendMessage(forkId, { text: "Cold fork plan attempt 1" }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       const pendingFork = (
         driver as unknown as {
@@ -2174,25 +1604,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       //    effort + permissionMode must preserve model and effort as well as
       //    permissionMode when fork-marker persistence fails.
       const combinedForkId = "agy-r4-combined-fork-1";
-      const combinedBrainDir = path.join(tmpDir, "brain", combinedForkId);
-      await fs.mkdir(combinedBrainDir, { recursive: true });
-      await fs.writeFile(
-        path.join(forkConvDir, `${combinedForkId}.db`),
-        "stub",
-        "utf8",
-      );
-      await fs.writeFile(
-        path.join(combinedBrainDir, ".podium-fork.json"),
-        JSON.stringify({
-          safePermissionMode: "plan",
-          explicitPermissionMode: "bypassPermissions",
-          forkedFrom: `antigravity:${coldId}`,
-          cwd: workspaceDir,
-          cwdIdentity: serializeCwdIdentity(forkCwdId),
-          createdAt: new Date().toISOString(),
-        }),
-        "utf8",
-      );
+      await seedAgyForkSession(tmpDir, combinedForkId, {
+        cwd: workspaceDir,
+        forkedFrom: `antigravity:${coldId}`,
+        explicitPermissionMode: "bypassPermissions",
+        presenceLock: false,
+      });
       (
         driver as unknown as {
           pendingConfigOverrides: Map<string, Record<string, string>>;
@@ -2221,9 +1638,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         driver.sendMessage(combinedForkId, {
           text: "Cold combined fork attempt 1",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       const pendingCombined = (
         driver as unknown as {
@@ -2272,9 +1687,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       };
       await assert.rejects(
         driver.sendMessage(r4SessId, { text: "Attempt 1 exits in poll" }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       assert.strictEqual(
         (
@@ -2292,55 +1705,16 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.updateSessionConfig(r4SessId, { permissionMode: "plan" });
       const activeR4Transport = spawned.at(-1)!;
       activeR4Transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       await driver.updateSessionConfig(r4SessId, { model: "gemini-4-flash" });
       // Inject a trailing revert to `"default"` on the idle child after idle PATCH.
-      activeR4Transport.current.mode = "default";
-      activeR4Transport.emit({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: r4SessId,
-          update: {
-            sessionUpdate: "config_option_update",
-            configOptions: [
-              {
-                id: "model",
-                category: "model",
-                currentValue: activeR4Transport.current.model,
-                options: [
-                  { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-                  { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-                ],
-              },
-              {
-                id: "thought_level",
-                category: "thought_level",
-                currentValue: activeR4Transport.current.thought_level,
-                options: [
-                  { value: "low", name: "Low" },
-                  { value: "high", name: "High" },
-                ],
-              },
-              {
-                id: "mode",
-                category: "mode",
-                currentValue: "default",
-                options: [
-                  { value: "default", name: "Default" },
-                  { value: "plan", name: "Plan" },
-                ],
-              },
-            ],
-          },
-        },
-      });
+      activeR4Transport.configState!.mode = "default";
+      activeR4Transport.emitConfigUpdate(r4SessId);
       await assert.rejects(
         driver.sendMessage(r4SessId, {
           text: "Must abort after post-idle-PATCH revert",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         (
@@ -2367,11 +1741,9 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       };
       await assert.rejects(
         driver.sendMessage(r4SessId, { text: "Agy startPrompt fails" }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       assert.strictEqual(
         (
           driver as unknown as {
@@ -2384,19 +1756,14 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(r4SessId, { text: "Agy startPrompt retry" });
       const agyRetryTransport = spawned.at(-1)!;
       assert.ok(
-        agyRetryTransport.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "mode" &&
-            (m.params as { value?: string })?.value === "plan",
-        ),
+        hasConfigRpc(agyRetryTransport, "mode", "plan"),
         "retry after startPrompt failure must replay mode='plan'",
       );
 
       // 8. RC-51: Idle child exiting during post-RPC fork persistence must keep
       //    ALL applied fields (model, effort, permissionMode) pending.
       agyRetryTransport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       let crashOnForkPersistOnce = true;
       (
         driver as unknown as {
@@ -2446,102 +1813,28 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     const sessId = "agy-r6-reg-1";
     await seedAgyManagedSession(tmpDir, sessId);
 
-    class R6AgyTransport extends ScriptedAgyTransport {
-      readonly current: Record<string, string> = {
-        model: "gemini-4-neon",
-        thought_level: "high",
-        mode: "default",
-      };
-      override send(line: string): void {
-        const msg = JSON.parse(line) as {
-          id?: number;
-          method?: string;
-          params?: { configId?: string; value?: string };
-        };
-        const buildOptions = () => [
-          {
-            id: "model",
-            category: "model",
-            currentValue: this.current.model,
-            options: [
-              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-              { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-            ],
-          },
-          {
-            id: "thought_level",
-            category: "thought_level",
-            currentValue: this.current.thought_level,
-            options: [
-              { value: "low", name: "Low" },
-              { value: "high", name: "High" },
-            ],
-          },
-          {
-            id: "mode",
-            category: "mode",
-            currentValue: this.current.mode,
-            options: [
-              { value: "default", name: "Default" },
-              { value: "plan", name: "Plan" },
-              { value: "accept-edits", name: "Accept Edits" },
-            ],
-          },
-        ];
-        if (msg.method === "session/load") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        if (msg.method === "session/set_config_option") {
-          this.sent.push(msg);
-          const { configId, value } = msg.params ?? {};
-          if (configId && value) {
-            this.current[configId] = value;
-          }
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
     let presenceLocked = false;
-    const spawned: Array<{
-      bypassPermissions: boolean;
-      transport: R6AgyTransport;
-    }> = [];
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver, spawned } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 40,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => presenceLocked,
       fetchAcpSessionList: async () => [
         { sessionId: sessId, cwd: workspaceDir, title: "Agy R6" },
       ],
-      createTransport: (_nativeId, _cwd, opts) => {
-        const t = new R6AgyTransport();
-        spawned.push({
-          bypassPermissions: Boolean(opts?.bypassPermissions),
-          transport: t,
-        });
-        return t;
-      },
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          pid: 7200,
+          config: {
+            state: {
+              model: "gemini-4-neon",
+              thought_level: "high",
+              mode: "default",
+            },
+            build: (s) => agyConfigOptions(s),
+          },
+        }),
     });
 
-    const waitForIdleClose = async (t: R6AgyTransport) => {
+    const waitForIdleClose = async (t: ScriptedAcpTransport) => {
       for (let i = 0; i < 120; i++) {
         const transitioning = (
           driver as unknown as {
@@ -2551,7 +1844,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         if (t.closed && !transitioning) {
           break;
         }
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.ok(t.closed, "expected idle child to close");
     };
@@ -2564,49 +1857,19 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Turn 1" });
       const t1 = spawned[0].transport;
       t1.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       await driver.updateSessionConfig(sessId, { permissionMode: "plan" });
       // Emit trailing notification reporting `mode: "default"` before idle timeout.
-      t1.current.mode = "default";
-      t1.emit({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sessId,
-          update: {
-            sessionUpdate: "config_option_update",
-            configOptions: [
-              {
-                id: "model",
-                category: "model",
-                currentValue: t1.current.model,
-                options: [
-                  { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-                  { value: "gemini-4-flash", name: "Gemini 4 Flash" },
-                ],
-              },
-              {
-                id: "thought_level",
-                category: "thought_level",
-                currentValue: t1.current.thought_level,
-                options: [
-                  { value: "low", name: "Low" },
-                  { value: "high", name: "High" },
-                ],
-              },
-              {
-                id: "mode",
-                category: "mode",
-                currentValue: "default",
-                options: [
-                  { value: "default", name: "Default" },
-                  { value: "plan", name: "Plan" },
-                ],
-              },
-            ],
-          },
-        },
-      });
+      t1.configState!.mode = "default";
+      t1.emitConfigUpdate(
+        sessId,
+        agyConfigOptions(t1.configState!, {
+          modes: [
+            { value: "default", name: "Default" },
+            { value: "plan", name: "Plan" },
+          ],
+        }),
+      );
       await waitForIdleClose(t1);
       assert.strictEqual(
         (await driver.getSession(sessId))?.config?.permissionMode,
@@ -2617,12 +1880,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(spawned.length, 2);
       const t2 = spawned[1].transport;
       assert.ok(
-        t2.sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "mode" &&
-            (m.params as { value?: string })?.value === "plan",
-        ),
+        hasConfigRpc(t2, "mode", "plan"),
         "replacement child after idle release must replay mode='plan'",
       );
 
@@ -2632,7 +1890,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       //    elevated pending permission so the next child spawns WITHOUT
       //    `--dangerously-skip-permissions`.
       t2.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       await driver.updateSessionConfig(sessId, {
         permissionMode: "bypassPermissions",
       });
@@ -2641,13 +1899,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(spawned[2].bypassPermissions, true);
       const t3 = spawned[2].transport;
       t3.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       // Simulate an external writer opening the session while the bypass child is idle.
       presenceLocked = true;
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Blocked by external Agy CLI" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       await waitForIdleClose(t3);
       assert.strictEqual(
@@ -2685,33 +1942,20 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     await seedAgyManagedSession(tmpDir, sessId);
 
     let presenceLocked = false;
-    const spawned: Array<{
-      bypassPermissions: boolean;
-      transport: ScriptedAgyTransport;
-    }> = [];
     const emitted: Array<{
       configureSession?: boolean;
       lockState?: string;
     }> = [];
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver, spawned } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => presenceLocked,
       fetchAcpSessionList: async () => [
         { sessionId: sessId, cwd: workspaceDir, title: "Agy R7" },
       ],
-      createTransport: (_nativeId, _cwd, opts) => {
-        const t = new ScriptedAgyTransport();
-        spawned.push({
-          bypassPermissions: Boolean(opts?.bypassPermissions),
-          transport: t,
-        });
-        return t;
-      },
+      createTransport: () => new ScriptedAcpTransport({ pid: 7200 }),
     });
 
-    const waitForClose = async (t: ScriptedAgyTransport) => {
+    const waitForClose = async (t: ScriptedAcpTransport) => {
       for (let i = 0; i < 120; i++) {
         const transitioning = (
           driver as unknown as {
@@ -2721,7 +1965,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         if (t.closed && !transitioning) {
           break;
         }
-        await new Promise((r) => setTimeout(r, 10));
+        await sleep(10);
       }
       assert.ok(t.closed, "expected idle bypass child to close");
     };
@@ -2750,7 +1994,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(spawned.length, 1);
       assert.strictEqual(spawned[0].bypassPermissions, true);
       spawned[0].transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 10));
+      await sleep(10);
       (
         driver as unknown as {
           pendingConfigOverrides: Map<string, Record<string, string>>;
@@ -2779,11 +2023,10 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       // `sessionBypassEnabled` + pending `bypassPermissions`.
       await assert.rejects(
         driver.sendMessage(sessId, { text: "Blocked by external TUI" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       await waitForClose(spawned[0].transport);
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
       assert.strictEqual(
         emitted.some(
           (e) => e.lockState === "busy" && e.configureSession === false,
@@ -2828,81 +2071,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     const sessId = "agy-r8-reg-own-lock";
     await seedAgyManagedSession(tmpDir, sessId);
 
-    class R8AgyTransport extends ScriptedAgyTransport {
-      current: Record<string, string> = {
-        model: "gemini-4-neon",
-        thought_level: "high",
-        mode: "default",
-      };
-      override send(line: string): void {
-        const msg = JSON.parse(line) as {
-          id?: number;
-          method?: string;
-          params?: { configId?: string; value?: string };
-        };
-        const buildOptions = () => [
-          {
-            id: "model",
-            category: "model",
-            currentValue: this.current.model,
-            options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
-          },
-          {
-            id: "thought_level",
-            category: "thought_level",
-            currentValue: this.current.thought_level,
-            options: [{ value: "high", name: "High" }],
-          },
-          {
-            id: "mode",
-            category: "mode",
-            currentValue: this.current.mode,
-            options: [
-              { value: "default", name: "Default" },
-              { value: "plan", name: "Plan" },
-              { value: "accept-edits", name: "Accept Edits" },
-            ],
-          },
-        ];
-        if (msg.method === "session/load") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        if (msg.method === "session/set_config_option") {
-          this.sent.push(msg);
-          const { configId, value } = msg.params ?? {};
-          if (configId && value) {
-            this.current[configId] = value;
-          }
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: { configOptions: buildOptions() },
-            });
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
     // `agy acp --stdio` holds `presence/<id>.lock` while our own turn runs,
     // then releases it as the turn ends.
     let presenceLocked = false;
     let probeCount = 0;
-    const spawned: R8AgyTransport[] = [];
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver, transports: spawned } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => {
         probeCount += 1;
         return presenceLocked;
@@ -2910,11 +2084,22 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       fetchAcpSessionList: async () => [
         { sessionId: sessId, cwd: workspaceDir, title: "Agy R8 Own Lock" },
       ],
-      createTransport: () => {
-        const t = new R8AgyTransport();
-        spawned.push(t);
-        return t;
-      },
+      createTransport: () =>
+        new ScriptedAcpTransport({
+          pid: 7200,
+          config: {
+            state: {
+              model: "gemini-4-neon",
+              thought_level: "high",
+              mode: "default",
+            },
+            build: (s) =>
+              agyConfigOptions(s, {
+                models: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+                efforts: [{ value: "high", name: "High" }],
+              }),
+          },
+        }),
     });
 
     try {
@@ -2959,7 +2144,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       presenceLocked = false;
       const probesBeforeEnd = probeCount;
       spawned[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 30));
+      await sleep(30);
 
       assert.strictEqual(
         spawned[0].closed,
@@ -2984,12 +2169,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Turn 2 with accept-edits" });
       assert.strictEqual(spawned.length, 1);
       assert.strictEqual(
-        spawned[0].sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "mode" &&
-            (m.params as { value?: string })?.value === "accept-edits",
-        ),
+        hasConfigRpc(spawned[0], "mode", "accept-edits"),
         true,
         "Turn 2 must flush deferred mode='accept-edits'",
       );
@@ -3001,31 +2181,17 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
 
   test("AgyDriver R9 regression (RC-70): externally locked busy snapshot hides elevated pre-turn fork bypassPermissions while preserving durable marker", async () => {
     const forkId = "agy-r9-busy-fork-bypass";
-    const forkBrainDir = path.join(tmpDir, "brain", forkId);
-    const convDir = path.join(tmpDir, "conversations");
-    await fs.mkdir(forkBrainDir, { recursive: true });
-    await fs.mkdir(convDir, { recursive: true });
-    await fs.writeFile(path.join(convDir, `${forkId}.db`), "stub", "utf8");
-    const cwdId = await captureDirectoryIdentity(workspaceDir);
-    const markerPath = path.join(forkBrainDir, ".podium-fork.json");
-    await fs.writeFile(
-      markerPath,
-      JSON.stringify({
-        safePermissionMode: "plan",
-        explicitPermissionMode: "bypassPermissions",
-        forkedFrom: "antigravity:agy-parent",
-        cwd: workspaceDir,
-        cwdIdentity: serializeCwdIdentity(cwdId),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
+    const { markerPath } = await seedAgyForkSession(tmpDir, forkId, {
+      cwd: workspaceDir,
+      forkedFrom: "antigravity:agy-parent",
+      explicitPermissionMode: "bypassPermissions",
+      presenceLock: false,
+    });
 
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      checkCliAvailable: async () => true,
+    const { driver } = makeAgyDriver(tmpDir, {
+      idleTimeoutMs: undefined,
       isPresenceLocked: async (_lockPath, id) => id === forkId,
-      createTransport: () => new ScriptedAgyTransport(),
+      createTransport: () => new ScriptedAcpTransport({ pid: 7200 }),
     });
     try {
       const snap = await driver.getSession(forkId);
@@ -3049,133 +2215,33 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
   });
 
   test("AgyDriver R10 regressions (RC-76, RC-78): prepareIdleRelease preserves saved Plan on external lock, and cold/warm lock probes abort without committing fork markers or dropping model/effort", async () => {
-    const makeAgyOptions = (model: string, effort: string, mode: string) => [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        currentValue: model,
-        options: [
-          { value: "gemini-3-pro", name: "Gemini 3 Pro" },
-          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
-        ],
-      },
-      {
-        id: "thought_level",
-        name: "Thinking",
-        category: "thought_level",
-        currentValue: effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "mode",
-        name: "Mode",
-        category: "mode",
-        currentValue: mode,
-        options: [
-          { value: "default", name: "Default" },
-          { value: "plan", name: "Plan" },
-          { value: "accept-edits", name: "Accept Edits" },
-        ],
-      },
-    ];
-
-    class ConfigAgyTransport extends ScriptedAgyTransport {
-      private model = "gemini-3-pro";
-      private effort = "high";
-      private mode: string;
-      private readonly onSetConfig?: (
+    const makeR10Transport = (
+      initialMode: string,
+      afterSetConfig?: (
         configId: string,
         value: string,
-      ) => Promise<void> | void;
-
-      constructor(
-        initialMode: string,
-        onSetConfig?: (configId: string, value: string) => Promise<void> | void,
-      ) {
-        super(7600);
-        this.mode = initialMode;
-        this.onSetConfig = onSetConfig;
-      }
-
-      override send(line: string): void {
-        if (this.closed) {
-          throw new Error("transport closed");
-        }
-        const msg = JSON.parse(line) as Record<string, unknown>;
-        this.sent.push(msg);
-        const id = msg.id as number | undefined;
-        const method = msg.method as string | undefined;
-        if (method === "initialize" && id !== undefined) {
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  protocolVersion: 1,
-                  agentCapabilities: { loadSession: true },
-                },
-              });
-            }
-          });
-        } else if (method === "session/load" && id !== undefined) {
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  configOptions: makeAgyOptions(
-                    this.model,
-                    this.effort,
-                    this.mode,
-                  ),
-                },
-              });
-            }
-          });
-        } else if (method === "session/set_config_option" && id !== undefined) {
-          const p = msg.params as { configId?: string; value?: string };
-          if (p.configId === "model" && p.value) {
-            this.model = p.value;
-          } else if (p.configId === "thought_level" && p.value) {
-            this.effort = p.value;
-          } else if (p.configId === "mode" && p.value) {
-            this.mode = p.value;
-          }
-          void (async () => {
-            if (p.configId && p.value) {
-              await this.onSetConfig?.(p.configId, p.value);
-            }
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  configOptions: makeAgyOptions(
-                    this.model,
-                    this.effort,
-                    this.mode,
-                  ),
-                },
-              });
-            }
-          })();
-        } else if (method === "session/prompt" && id !== undefined) {
-          this.pendingPromptId = id;
-        } else if (method === "session/close" && id !== undefined) {
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({ jsonrpc: "2.0", id, result: {} });
-            }
-          });
-        }
-      }
-    }
+      ) => Promise<void> | void,
+    ) =>
+      new ScriptedAcpTransport({
+        pid: 7600,
+        config: {
+          state: {
+            model: "gemini-3-pro",
+            thought_level: "high",
+            mode: initialMode,
+          },
+          build: (s) =>
+            agyConfigOptions(s, {
+              includeNames: true,
+              models: GEMINI_3_SONNET_MODELS,
+            }),
+          afterSetConfig: afterSetConfig
+            ? async (configId, value) => {
+                await afterSetConfig(configId, value);
+              }
+            : undefined,
+        },
+      });
 
     // 1. RC-76: Idle child in Default with pending Plan ("plan"); external lock
     //    is introduced AFTER `buildSessionSnapshot` (on the controller's
@@ -3187,60 +2253,50 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     let planLocked = false;
     let planLockProbeArmed = false;
     let planLockProbes = 0;
-    const planTransports: ConfigAgyTransport[] = [];
-    const planDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => {
-        if (planLockProbeArmed) {
-          planLockProbes += 1;
-          // Probe 1 runs inside `buildSessionSnapshot`; Probe 2 runs inside
-          // `assertNotExternallyLocked`. Flip to locked on Probe 2.
-          if (planLockProbes === 2) {
-            planLocked = true;
+    const { driver: planDriver, transports: planTransports } = makeAgyDriver(
+      tmpDir,
+      {
+        idleTimeoutMs: 60_000,
+        isPresenceLocked: async () => {
+          if (planLockProbeArmed) {
+            planLockProbes += 1;
+            // Probe 1 runs inside `buildSessionSnapshot`; Probe 2 runs inside
+            // `assertNotExternallyLocked`. Flip to locked on Probe 2.
+            if (planLockProbes === 2) {
+              planLocked = true;
+            }
           }
-        }
-        return planLocked;
+          return planLocked;
+        },
+        fetchAcpSessionList: async () => [
+          { sessionId: planId, cwd: workspaceDir, title: "Agy RC76 Plan" },
+        ],
+        createTransport: () => makeR10Transport("default"),
       },
-      fetchAcpSessionList: async () => [
-        { sessionId: planId, cwd: workspaceDir, title: "Agy RC76 Plan" },
-      ],
-      createTransport: () => {
-        const t = new ConfigAgyTransport("default");
-        planTransports.push(t);
-        return t;
-      },
-    });
+    );
     try {
       await planDriver.sendMessage(planId, { text: "Turn 1 Default" });
       await planDriver.updateSessionConfig(planId, { permissionMode: "plan" });
       planTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       planLockProbeArmed = true;
       await assert.rejects(
         planDriver.sendMessage(planId, { text: "Blocked by external lock" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.ok(
         planLockProbes >= 2,
         "external lock must trigger on assertNotExternallyLocked after buildSessionSnapshot",
       );
       planLockProbeArmed = false;
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       planLocked = false;
       await planDriver.sendMessage(planId, { text: "Turn 2 after unlock" });
       assert.strictEqual(planTransports.length, 2);
       assert.strictEqual(
-        planTransports[1].sent.some(
-          (m) =>
-            m.method === "session/set_config_option" &&
-            (m.params as { configId?: string })?.configId === "mode" &&
-            (m.params as { value?: string })?.value === "plan",
-        ),
+        hasConfigRpc(planTransports[1], "mode", "plan"),
         true,
         "prepareIdleRelease after assertNotExternallyLocked must preserve saved Plan instead of overwriting with live 'default'",
       );
@@ -3251,44 +2307,24 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
 
     // 2. RC-78 (cold fork + warm beforePrompt without getSession):
     const forkId = "agy-r10-rc78-cold-fork";
-    const forkBrainDir = path.join(tmpDir, "brain", forkId);
-    const convDir = path.join(tmpDir, "conversations");
-    const presDir = path.join(tmpDir, "presence");
-    await fs.mkdir(forkBrainDir, { recursive: true });
-    await fs.mkdir(convDir, { recursive: true });
-    await fs.mkdir(presDir, { recursive: true });
-    await fs.writeFile(path.join(convDir, `${forkId}.db`), "stub", "utf8");
-    await fs.writeFile(path.join(presDir, `${forkId}.lock`), "", "utf8");
-    const cwdId = await captureDirectoryIdentity(workspaceDir);
-    const markerPath = path.join(forkBrainDir, ".podium-fork.json");
-    await fs.writeFile(
-      markerPath,
-      JSON.stringify({
-        safePermissionMode: "plan",
-        forkedFrom: "antigravity:agy-parent",
-        cwd: workspaceDir,
-        cwdIdentity: serializeCwdIdentity(cwdId),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
-    let coldLocked = false;
-    const coldTransports: ConfigAgyTransport[] = [];
-    const coldDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => coldLocked,
-      createTransport: () => {
-        const t = new ConfigAgyTransport("plan", (configId) => {
-          if (configId === "mode") {
-            coldLocked = true;
-          }
-        });
-        coldTransports.push(t);
-        return t;
-      },
+    const { markerPath } = await seedAgyForkSession(tmpDir, forkId, {
+      cwd: workspaceDir,
+      forkedFrom: "antigravity:agy-parent",
     });
+    let coldLocked = false;
+    const { driver: coldDriver, transports: coldTransports } = makeAgyDriver(
+      tmpDir,
+      {
+        idleTimeoutMs: 60_000,
+        isPresenceLocked: async () => coldLocked,
+        createTransport: () =>
+          makeR10Transport("plan", (configId) => {
+            if (configId === "mode") {
+              coldLocked = true;
+            }
+          }),
+      },
+    );
     try {
       (
         coldDriver as unknown as {
@@ -3301,8 +2337,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       });
       await assert.rejects(
         coldDriver.sendMessage(forkId, { text: "Cold fork aborted" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         coldTransports[0].sent.some((m) => m.method === "session/prompt"),
@@ -3334,25 +2369,22 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     const warmId = "agy-r10-rc78-warm";
     await seedAgyManagedSession(tmpDir, warmId);
     let warmLocked = false;
-    const warmTransports: ConfigAgyTransport[] = [];
-    const warmDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => warmLocked,
-      fetchAcpSessionList: async () => [
-        { sessionId: warmId, cwd: workspaceDir, title: "Agy RC78 Warm" },
-      ],
-      createTransport: () => {
-        const t = new ConfigAgyTransport("default", (configId) => {
-          if (configId === "model") {
-            warmLocked = true;
-          }
-        });
-        warmTransports.push(t);
-        return t;
+    const { driver: warmDriver, transports: warmTransports } = makeAgyDriver(
+      tmpDir,
+      {
+        idleTimeoutMs: 60_000,
+        isPresenceLocked: async () => warmLocked,
+        fetchAcpSessionList: async () => [
+          { sessionId: warmId, cwd: workspaceDir, title: "Agy RC78 Warm" },
+        ],
+        createTransport: () =>
+          makeR10Transport("default", (configId) => {
+            if (configId === "model") {
+              warmLocked = true;
+            }
+          }),
       },
-    });
+    );
     try {
       await warmDriver.sendMessage(warmId, { text: "Warm Turn 1" });
       await warmDriver.updateSessionConfig(warmId, {
@@ -3361,12 +2393,11 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         permissionMode: "accept-edits",
       });
       warmTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       await assert.rejects(
         warmDriver.sendMessage(warmId, { text: "Warm Turn 2 aborted" }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         warmTransports[0].sent.filter((m) => m.method === "session/prompt")
@@ -3389,57 +2420,33 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     // 3. RC-83 & RC-84: Antigravity cold fork trailing revert during lock probe
     //    does NOT persist upgraded `explicitPermissionMode`.
     const agyRevertId = "agy-r11-rc84-revert-fork";
-    const agyRevertBrainDir = path.join(tmpDir, "brain", agyRevertId);
-    await fs.mkdir(agyRevertBrainDir, { recursive: true });
-    await fs.writeFile(path.join(convDir, `${agyRevertId}.db`), "stub", "utf8");
-    await fs.writeFile(path.join(presDir, `${agyRevertId}.lock`), "", "utf8");
-    const agyRevertMarkerPath = path.join(
-      agyRevertBrainDir,
-      ".podium-fork.json",
+    const { markerPath: agyRevertMarkerPath } = await seedAgyForkSession(
+      tmpDir,
+      agyRevertId,
+      { cwd: workspaceDir, forkedFrom: "antigravity:agy-parent" },
     );
-    await fs.writeFile(
-      agyRevertMarkerPath,
-      JSON.stringify({
-        safePermissionMode: "plan",
-        forkedFrom: "antigravity:agy-parent",
-        cwd: workspaceDir,
-        cwdIdentity: serializeCwdIdentity(cwdId),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
-    );
-    const agyRevertTransports: ConfigAgyTransport[] = [];
     let agyRevertProbes = 0;
-    const agyRevertDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => {
-        agyRevertProbes += 1;
-        // 1: buildSessionSnapshot, 2: controller assertNotExternallyLocked,
-        // 3: spawnAndLoadRuntime assertNotExternallyLocked, 4: afterLoad post-load,
-        // 5: afterLoad pre-commit -> inject trailing revert to "plan" during probe.
-        if (agyRevertProbes === 5) {
-          agyRevertTransports[0].emit({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: agyRevertId,
-              update: {
-                sessionUpdate: "config_option_update",
-                configOptions: makeAgyOptions("gemini-3-pro", "high", "plan"),
-              },
-            },
-          });
-        }
-        return false;
-      },
-      createTransport: () => {
-        const t = new ConfigAgyTransport("plan");
-        agyRevertTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: agyRevertDriver, transports: agyRevertTransports } =
+      makeAgyDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPresenceLocked: async () => {
+          agyRevertProbes += 1;
+          // 1: buildSessionSnapshot, 2: controller assertNotExternallyLocked,
+          // 3: spawnAndLoadRuntime assertNotExternallyLocked, 4: afterLoad post-load,
+          // 5: afterLoad pre-commit -> inject trailing revert to "plan" during probe.
+          if (agyRevertProbes === 5) {
+            agyRevertTransports[0].emitConfigUpdate(
+              agyRevertId,
+              agyConfigOptions(
+                { model: "gemini-3-pro", thought_level: "high", mode: "plan" },
+                { includeNames: true, models: GEMINI_3_SONNET_MODELS },
+              ),
+            );
+          }
+          return false;
+        },
+        createTransport: () => makeR10Transport("plan"),
+      });
     try {
       (
         agyRevertDriver as unknown as {
@@ -3452,8 +2459,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         agyRevertDriver.sendMessage(agyRevertId, {
           text: "Reverted during lock probe",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const markerAfterRevert = JSON.parse(
         await fs.readFile(agyRevertMarkerPath, "utf8"),
@@ -3477,46 +2483,23 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     //    upgrade on a pre-turn fork, the lock probe aborts with `session_busy`,
     //    writes zero Turn 2 prompts, and `.podium-fork.json` is never upgraded.
     const agyWarmDiskId = "agy-r11-rc83-warm-postdisk";
-    const agyWarmDiskBrainDir = path.join(tmpDir, "brain", agyWarmDiskId);
-    await fs.mkdir(agyWarmDiskBrainDir, { recursive: true });
-    await fs.writeFile(
-      path.join(convDir, `${agyWarmDiskId}.db`),
-      "stub",
-      "utf8",
-    );
-    await fs.writeFile(path.join(presDir, `${agyWarmDiskId}.lock`), "", "utf8");
-    const agyWarmDiskMarkerPath = path.join(
-      agyWarmDiskBrainDir,
-      ".podium-fork.json",
-    );
-    await fs.writeFile(
-      agyWarmDiskMarkerPath,
-      JSON.stringify({
-        safePermissionMode: "plan",
-        forkedFrom: "antigravity:agy-parent",
-        cwd: workspaceDir,
-        cwdIdentity: serializeCwdIdentity(cwdId),
-        createdAt: new Date().toISOString(),
-      }),
-      "utf8",
+    const { markerPath: agyWarmDiskMarkerPath } = await seedAgyForkSession(
+      tmpDir,
+      agyWarmDiskId,
+      { cwd: workspaceDir, forkedFrom: "antigravity:agy-parent" },
     );
     let agyWarmDiskLocked = false;
-    const agyWarmDiskTransports: ConfigAgyTransport[] = [];
-    const agyWarmDiskDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => agyWarmDiskLocked,
-      createTransport: () => {
-        const t = new ConfigAgyTransport("plan", (configId, value) => {
-          if (configId === "mode" && value === "accept-edits") {
-            agyWarmDiskLocked = true;
-          }
-        });
-        agyWarmDiskTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: agyWarmDiskDriver, transports: agyWarmDiskTransports } =
+      makeAgyDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        isPresenceLocked: async () => agyWarmDiskLocked,
+        createTransport: () =>
+          makeR10Transport("plan", (configId, value) => {
+            if (configId === "mode" && value === "accept-edits") {
+              agyWarmDiskLocked = true;
+            }
+          }),
+      });
     try {
       // Load a warm runtime on Turn 1 (still fileless / no disk transcript yet).
       await agyWarmDiskDriver.sendMessage(agyWarmDiskId, { text: "Turn 1" });
@@ -3524,14 +2507,13 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         permissionMode: "accept-edits",
       });
       agyWarmDiskTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       await assert.rejects(
         agyWarmDiskDriver.sendMessage(agyWarmDiskId, {
           text: "Turn 2 blocked by external lock during beforePrompt",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       assert.strictEqual(
         agyWarmDiskTransports[0].sent.filter(
@@ -3554,156 +2536,37 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
   });
 
   test("Round 12 RC-87/RC-88/RC-89: Antigravity conditional fork rollback, fileless fork Plan retention across lock, recovery on failed rollback, and idle PATCH rollback", async () => {
-    const makeAgyOptions = (model: string, effort: string, mode: string) => [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        currentValue: model,
-        options: [
-          { value: "gemini-3-pro", name: "Gemini 3 Pro" },
-          { value: "gemini-3-flash", name: "Gemini 3 Flash" },
-        ],
-      },
-      {
-        id: "thought_level",
-        name: "Thinking",
-        category: "thought_level",
-        currentValue: effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-      {
-        id: "mode",
-        name: "Mode",
-        category: "mode",
-        currentValue: mode,
-        options: [
-          { value: "default", name: "Default" },
-          { value: "plan", name: "Plan" },
-          { value: "accept-edits", name: "Accept Edits" },
-        ],
-      },
-    ];
+    const r12Workspace = path.join(tmpDir, "workspace-r12");
+    await fs.mkdir(r12Workspace, { recursive: true });
 
-    class ConfigAgyTransport extends ScriptedAgyTransport {
-      private model = "gemini-3-pro";
-      private effort = "high";
-      private mode: string;
-
-      constructor(initialMode: string) {
-        super(7800);
-        this.mode = initialMode;
-      }
-
-      override send(line: string): void {
-        if (this.closed) {
-          throw new Error("transport closed");
-        }
-        const msg = JSON.parse(line) as Record<string, unknown>;
-        this.sent.push(msg);
-        const id = msg.id as number | undefined;
-        const method = msg.method as string | undefined;
-        if (method === "initialize" && id !== undefined) {
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  protocolVersion: 1,
-                  agentCapabilities: { loadSession: true },
-                },
-              });
-            }
-          });
-        } else if (method === "session/load" && id !== undefined) {
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  configOptions: makeAgyOptions(
-                    this.model,
-                    this.effort,
-                    this.mode,
-                  ),
-                },
-              });
-            }
-          });
-        } else if (method === "session/set_config_option" && id !== undefined) {
-          const p = msg.params as { configId?: string; value?: string };
-          if (p.configId === "model" && p.value) {
-            this.model = p.value;
-          } else if (p.configId === "thought_level" && p.value) {
-            this.effort = p.value;
-          } else if (p.configId === "mode" && p.value) {
-            this.mode = p.value;
-          }
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  configOptions: makeAgyOptions(
-                    this.model,
-                    this.effort,
-                    this.mode,
-                  ),
-                },
-              });
-            }
-          });
-        } else if (method === "session/prompt" && id !== undefined) {
-          this.pendingPromptId = id;
-        } else if (method === "session/close" && id !== undefined) {
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({ jsonrpc: "2.0", id, result: {} });
-            }
-          });
-        }
-      }
-    }
-
-    const convDir = path.join(tmpDir, "conversations");
-    const presDir = path.join(tmpDir, "presence");
-    const workspaceDir = path.join(tmpDir, "workspace-r12");
-    await fs.mkdir(convDir, { recursive: true });
-    await fs.mkdir(presDir, { recursive: true });
-    await fs.mkdir(workspaceDir, { recursive: true });
-    const cwdId = await captureDirectoryIdentity(workspaceDir);
+    const makeR12Transport = (initialMode: string) =>
+      new ScriptedAcpTransport({
+        pid: 7800,
+        config: {
+          state: {
+            model: "gemini-3-pro",
+            thought_level: "high",
+            mode: initialMode,
+          },
+          build: (s) =>
+            agyConfigOptions(s, {
+              includeNames: true,
+              models: GEMINI_3_FLASH_MODELS,
+            }),
+        },
+      });
 
     const seedAgyFork = async (
       id: string,
       explicitPermissionMode?: string,
-    ): Promise<string> => {
-      const brainDir = path.join(tmpDir, "brain", id);
-      await fs.mkdir(brainDir, { recursive: true });
-      await fs.writeFile(path.join(convDir, `${id}.db`), "stub", "utf8");
-      await fs.writeFile(path.join(presDir, `${id}.lock`), "", "utf8");
-      const markerPath = path.join(brainDir, ".podium-fork.json");
-      await fs.writeFile(
-        markerPath,
-        JSON.stringify({
-          safePermissionMode: "plan",
-          ...(explicitPermissionMode !== undefined
-            ? { explicitPermissionMode }
-            : {}),
+    ): Promise<string> =>
+      (
+        await seedAgyForkSession(tmpDir, id, {
+          cwd: r12Workspace,
           forkedFrom: "antigravity:agy-parent-r12",
-          cwd: workspaceDir,
-          cwdIdentity: serializeCwdIdentity(cwdId),
-          createdAt: new Date().toISOString(),
-        }),
-        "utf8",
-      );
-      return markerPath;
-    };
+          explicitPermissionMode,
+        })
+      ).markerPath;
 
     // 1. RC-87 & RC-88 (fileless fork Plan downgrade survives brief external lock
     //    appearing BOTH before AND during Plan persistence — Continue after
@@ -3715,17 +2578,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     );
     let lockBeforeFlag = false;
     const lockBeforeSpawns: Array<{ bypass?: boolean }> = [];
-    const lockBeforeTransports: ConfigAgyTransport[] = [];
-    const lockBeforeDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver: lockBeforeDriver } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => lockBeforeFlag,
-      createTransport: (_id, _cwd, opts) => {
+      createTransport: (_i, _id, _cwd, opts) => {
         lockBeforeSpawns.push({ bypass: opts?.bypassPermissions });
-        const t = new ConfigAgyTransport("default");
-        lockBeforeTransports.push(t);
-        return t;
+        return makeR12Transport("default");
       },
     });
     try {
@@ -3748,8 +2606,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         lockBeforeDriver.sendMessage(planLockBeforeId, {
           text: "Blocked by brief external lock",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       lockBeforeFlag = false;
 
@@ -3783,14 +2640,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     );
     let lockDuringFlag = false;
     const lockDuringSpawns: Array<{ bypass?: boolean }> = [];
-    const lockDuringDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver: lockDuringDriver } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => lockDuringFlag,
-      createTransport: (_id, _cwd, opts) => {
+      createTransport: (_i, _id, _cwd, opts) => {
         lockDuringSpawns.push({ bypass: opts?.bypassPermissions });
-        return new ConfigAgyTransport("default");
+        return makeR12Transport("default");
       },
     });
     const origDuringWrite = (
@@ -3837,8 +2692,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         lockDuringDriver.sendMessage(planLockDuringId, {
           text: "Plan write aborted by lock",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       const markerAfterDuring = JSON.parse(
         await fs.readFile(planLockDuringMarker, "utf8"),
@@ -3876,14 +2730,12 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     await fs.writeFile(path.join(emptyLogDir, "transcript.jsonl"), "", "utf8");
     let emptyLogLocked = false;
     const emptyLogSpawns: Array<{ bypass?: boolean }> = [];
-    const emptyLogDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
+    const { driver: emptyLogDriver } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
       isPresenceLocked: async () => emptyLogLocked,
-      createTransport: (_id, _cwd, opts) => {
+      createTransport: (_i, _id, _cwd, opts) => {
         emptyLogSpawns.push({ bypass: opts?.bypassPermissions });
-        return new ConfigAgyTransport("default");
+        return makeR12Transport("default");
       },
     });
     try {
@@ -3899,8 +2751,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         emptyLogDriver.sendMessage(emptyLogId, {
           text: "Blocked with 0-byte transcript",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "session_busy",
+        isControlError("session_busy"),
       );
       emptyLogLocked = false;
       await emptyLogDriver.sendMessage(emptyLogId, {
@@ -3924,22 +2775,15 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     //    MUST NOT be updated with `explicitPermissionMode: "bypassPermissions"`.
     const releaseFailId = "agy-r13-release-fail-bypass";
     const releaseFailMarker = await seedAgyFork(releaseFailId, "plan");
-    const releaseFailTransports: ConfigAgyTransport[] = [];
-    const releaseFailDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
-      createTransport: () => {
-        const t = new ConfigAgyTransport("plan");
-        releaseFailTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: releaseFailDriver, transports: releaseFailTransports } =
+      makeAgyDriver(tmpDir, {
+        idleTimeoutMs: 60_000,
+        createTransport: () => makeR12Transport("plan"),
+      });
     try {
       await releaseFailDriver.sendMessage(releaseFailId, { text: "Turn 1" });
       releaseFailTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       const managed = (
         releaseFailDriver as unknown as {
@@ -3963,9 +2807,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         releaseFailDriver.updateSessionConfig(releaseFailId, {
           permissionMode: "bypassPermissions",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
       const releaseFailMarkerAfter = JSON.parse(
         await fs.readFile(releaseFailMarker, "utf8"),
@@ -3986,42 +2828,38 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     //    and NEVER writes `accept-edits` to `.podium-fork.json`.
     const patchId = "agy-r12-rc89-idle-patch-rollback";
     const patchMarkerPath = await seedAgyFork(patchId);
-    const patchTransports: ConfigAgyTransport[] = [];
     let patchRevertArmed = false;
-    const patchDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => {
-        if (patchRevertArmed && patchTransports.length > 0) {
-          patchRevertArmed = false;
-          patchTransports[0].emit({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: patchId,
-              update: {
-                sessionUpdate: "config_option_update",
-                configOptions: makeAgyOptions("gemini-3-flash", "high", "plan"),
-              },
-            },
-          });
-        }
-        return false;
+    const { driver: patchDriver, transports: patchTransports } = makeAgyDriver(
+      tmpDir,
+      {
+        idleTimeoutMs: 60_000,
+        isPresenceLocked: async () => {
+          if (patchRevertArmed && patchTransports.length > 0) {
+            patchRevertArmed = false;
+            patchTransports[0].emitConfigUpdate(
+              patchId,
+              agyConfigOptions(
+                {
+                  model: "gemini-3-flash",
+                  thought_level: "high",
+                  mode: "plan",
+                },
+                { includeNames: true, models: GEMINI_3_FLASH_MODELS },
+              ),
+            );
+          }
+          return false;
+        },
+        createTransport: () => makeR12Transport("plan"),
       },
-      createTransport: () => {
-        const t = new ConfigAgyTransport("plan");
-        patchTransports.push(t);
-        return t;
-      },
-    });
+    );
     try {
       await patchDriver.sendMessage(patchId, { text: "Turn 1 on fork" });
       await patchDriver.updateSessionConfig(patchId, {
         permissionMode: "accept-edits",
       });
       patchTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       // Arm revert for the post-RPC lock probe inside `performUpdateSessionConfig`:
       // Probe 1 runs before snapshot; Probe 2 runs inside `buildSessionSnapshot`;
@@ -4041,21 +2879,17 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         if (id === patchId) {
           patchProbes += 1;
           if (patchProbes === 3) {
-            patchTransports[0].emit({
-              jsonrpc: "2.0",
-              method: "session/update",
-              params: {
-                sessionId: patchId,
-                update: {
-                  sessionUpdate: "config_option_update",
-                  configOptions: makeAgyOptions(
-                    "gemini-3-flash",
-                    "high",
-                    "plan",
-                  ),
+            patchTransports[0].emitConfigUpdate(
+              patchId,
+              agyConfigOptions(
+                {
+                  model: "gemini-3-flash",
+                  thought_level: "high",
+                  mode: "plan",
                 },
-              },
-            });
+                { includeNames: true, models: GEMINI_3_FLASH_MODELS },
+              ),
+            );
           }
         }
         return res;
@@ -4065,8 +2899,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         patchDriver.updateSessionConfig(patchId, {
           model: "gemini-3-flash",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       const patchMarkerAfter = JSON.parse(
         await fs.readFile(patchMarkerPath, "utf8"),
@@ -4087,98 +2920,45 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     //    though model A already reported "high".
     const effortId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f201";
     await seedAgyManagedSession(tmpDir, effortId);
-    let liveModel = "gemini-3-pro";
-    let liveEffort = "high";
-    let liveMode = "plan";
-    const makeOpts = () => [
-      {
-        id: "model",
-        category: "model",
-        currentValue: liveModel,
-        options: [
-          { value: "gemini-3-pro", name: "Gemini 3 Pro" },
-          { value: "gemini-3-flash", name: "Gemini 3 Flash" },
-        ],
-      },
-      {
-        id: "thought_level",
-        category: "thought_level",
-        currentValue: liveEffort,
-        options: [
+    const liveState: Record<string, string> = {
+      model: "gemini-3-pro",
+      thought_level: "high",
+      mode: "plan",
+    };
+    const buildResettingOpts = (s: Record<string, string>) =>
+      agyConfigOptions(s, {
+        models: GEMINI_3_FLASH_MODELS,
+        efforts: [
           { value: "medium", name: "Medium" },
           { value: "high", name: "High" },
         ],
-      },
-      {
-        id: "mode",
-        category: "mode",
-        currentValue: liveMode,
-        options: [
+        modes: [
           { value: "plan", name: "Plan" },
           { value: "accept-edits", name: "Accept Edits" },
         ],
-      },
-    ];
-    class ResettingAgyTransport extends ScriptedAgyTransport {
-      override send(line: string): void {
-        const msg = JSON.parse(line) as Record<string, unknown>;
-        if (msg.method === "session/load" && typeof msg.id === "number") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts() },
-              });
+      });
+    const makeResettingTransport = (pid: number) =>
+      new ScriptedAcpTransport({
+        pid,
+        config: {
+          state: liveState,
+          build: buildResettingOpts,
+          afterSetConfig: (configId) => {
+            if (configId === "model") {
+              liveState.thought_level = "medium";
             }
-          });
-          return;
-        }
-        if (
-          msg.method === "session/set_config_option" &&
-          typeof msg.id === "number"
-        ) {
-          this.sent.push(msg);
-          const p = msg.params as { configId: string; value: string };
-          if (p.configId === "model") {
-            liveModel = p.value;
-            liveEffort = "medium";
-          } else if (p.configId === "thought_level") {
-            liveEffort = p.value;
-          } else if (p.configId === "mode") {
-            liveMode = p.value;
-          }
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id: msg.id,
-                result: { configOptions: makeOpts() },
-              });
-            }
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-    const effortTransports: ResettingAgyTransport[] = [];
-    const effortDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      getHomeDir: () => os.tmpdir(),
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
-      fetchAcpSessionList: async () => [
-        { sessionId: effortId, cwd: workspaceDir, title: "Effort Reset" },
-      ],
-      createTransport: () => {
-        const t = new ResettingAgyTransport(9300 + effortTransports.length);
-        effortTransports.push(t);
-        return t;
-      },
-    });
+          },
+        },
+      });
+    const { driver: effortDriver, transports: effortTransports } =
+      makeAgyDriver(tmpDir, {
+        getHomeDir: () => os.tmpdir(),
+        idleTimeoutMs: 60_000,
+        fetchAcpSessionList: async () => [
+          { sessionId: effortId, cwd: workspaceDir, title: "Effort Reset" },
+        ],
+        createTransport: (i) => makeResettingTransport(9300 + i),
+      });
     try {
       await effortDriver.sendMessage(effortId, { text: "Turn 1 on model A" });
       await effortDriver.updateSessionConfig(effortId, {
@@ -4186,18 +2966,15 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         effort: "high",
       });
       effortTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       await effortDriver.sendMessage(effortId, { text: "Turn 2 on model B" });
-      const setCalls = effortTransports[0].sent
-        .filter((m) => m.method === "session/set_config_option")
-        .map((m) => m.params as { configId: string; value: string });
       assert.deepStrictEqual(
-        setCalls.map((c) => `${c.configId}=${c.value}`),
+        configRpcSummary(effortTransports[0]),
         ["model=gemini-3-flash", "thought_level=high"],
         "deferred model+effort switch must still send explicit thought_level after model change resets it",
       );
-      assert.strictEqual(liveEffort, "high");
+      assert.strictEqual(liveState.thought_level, "high");
     } finally {
       effortDriver.dispose();
     }
@@ -4208,32 +2985,27 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     //    `"default"` explicitly replays `mode=plan` before dispatching.
     const timeoutId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f202";
     await seedAgyManagedSession(tmpDir, timeoutId);
-    const timeoutTransports: ResettingAgyTransport[] = [];
-    const timeoutDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      getHomeDir: () => os.tmpdir(),
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
-      fetchAcpSessionList: async () => [
-        { sessionId: timeoutId, cwd: workspaceDir, title: "Perm Timeout" },
-      ],
-      createTransport: () => {
-        // First child loads in Plan; replacement children default to `"default"`
-        // so the test proves Plan is explicitly replayed on replacement.
-        liveMode = timeoutTransports.length === 0 ? "plan" : "default";
-        const t = new ResettingAgyTransport(9400 + timeoutTransports.length);
-        timeoutTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: timeoutDriver, transports: timeoutTransports } =
+      makeAgyDriver(tmpDir, {
+        getHomeDir: () => os.tmpdir(),
+        idleTimeoutMs: 60_000,
+        fetchAcpSessionList: async () => [
+          { sessionId: timeoutId, cwd: workspaceDir, title: "Perm Timeout" },
+        ],
+        createTransport: (i) => {
+          // First child loads in Plan; replacement children default to `"default"`
+          // so the test proves Plan is explicitly replayed on replacement.
+          liveState.mode = i === 0 ? "plan" : "default";
+          return makeResettingTransport(9400 + i);
+        },
+      });
     try {
       await timeoutDriver.sendMessage(timeoutId, { text: "Turn 1 in Plan" });
       await timeoutDriver.updateSessionConfig(timeoutId, {
         permissionMode: "accept-edits",
       });
       timeoutTransports[0].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
 
       const origApply = (
         timeoutDriver as unknown as {
@@ -4283,8 +3055,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         timeoutDriver.sendMessage(timeoutId, {
           text: "Turn 2 hits ambiguous permission timeout",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         timeoutTransports[0].closed,
@@ -4300,13 +3071,8 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         2,
         "retry after timed-out permission RPC must spawn a fresh child",
       );
-      const retryModeCalls = timeoutTransports[1].sent
-        .filter((m) => m.method === "session/set_config_option")
-        .map((m) => m.params as { configId: string; value: string })
-        .filter((c) => c.configId === "mode")
-        .map((c) => `${c.configId}=${c.value}`);
       assert.deepStrictEqual(
-        retryModeCalls,
+        configRpcSummary(timeoutTransports[1], "mode"),
         ["mode=plan"],
         "replacement child after deferred permission timeout must replay Plan when session/load defaults to default",
       );
@@ -4314,14 +3080,13 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       // Finish Turn 2 (now idle in Plan after `onPromptDispatched` cleared caches),
       // then hit an ambiguous timeout during an idle PATCH to `accept-edits`.
       timeoutTransports[1].resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 25));
+      await sleep(25);
       failNextAcceptEdits = true;
       await assert.rejects(
         timeoutDriver.updateSessionConfig(timeoutId, {
           permissionMode: "accept-edits",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError && err.code === "unsupported",
+        isControlError("unsupported"),
       );
       assert.strictEqual(
         timeoutTransports[1].closed,
@@ -4332,13 +3097,8 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         text: "Turn 3 after idle PATCH permission timeout",
       });
       assert.strictEqual(timeoutTransports.length, 3);
-      const turn3ModeCalls = timeoutTransports[2].sent
-        .filter((m) => m.method === "session/set_config_option")
-        .map((m) => m.params as { configId: string; value: string })
-        .filter((c) => c.configId === "mode")
-        .map((c) => `${c.configId}=${c.value}`);
       assert.deepStrictEqual(
-        turn3ModeCalls,
+        configRpcSummary(timeoutTransports[2], "mode"),
         ["mode=plan"],
         "replacement child after idle PATCH permission timeout must also replay Plan",
       );
@@ -4350,94 +3110,44 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
   test("cold replay restores model, effort, and permissionMode when child closes before prompt dispatch without duplicating RPCs on retry", async () => {
     const replayId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f203";
     await seedAgyManagedSession(tmpDir, replayId);
-    class PartialEchoAgyTransport extends ScriptedAgyTransport {
-      constructor(pid: number) {
-        super(pid);
-      }
-      override send(line: string): void {
-        const msg = JSON.parse(line) as {
-          id?: number;
-          method?: string;
-          params?: Record<string, unknown>;
-        };
-        if (msg.method === "session/load" && typeof msg.id === "number") {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            // Stateless/partial-echo server: only `mode` is echoed
-            // (`model`/`thought_level` are acknowledged without echo, so
-            // `afterLoad` consumption is required to avoid repeating them in
-            // `beforePrompt` on the same child).
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: {
-                configOptions: [
-                  {
-                    id: "mode",
-                    category: "mode",
-                    currentValue: "default",
-                    options: [
-                      { value: "default", name: "Default" },
-                      { value: "plan", name: "Plan" },
-                      { value: "accept-edits", name: "Accept Edits" },
-                    ],
-                  },
-                ],
-              },
-            });
-          });
-          return;
-        }
-        if (
-          msg.method === "session/set_config_option" &&
-          typeof msg.id === "number"
-        ) {
-          this.sent.push(msg);
-          const p = msg.params as { configId?: string; value?: string };
-          queueMicrotask(() => {
-            this.emit({
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: {
-                configOptions:
-                  p.configId === "mode"
-                    ? [
-                        {
-                          id: "mode",
-                          category: "mode",
-                          currentValue: p.value ?? "default",
-                          options: [
-                            { value: "default", name: "Default" },
-                            { value: "plan", name: "Plan" },
-                            { value: "accept-edits", name: "Accept Edits" },
-                          ],
-                        },
-                      ]
-                    : [],
-              },
-            });
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-    const replayTransports: PartialEchoAgyTransport[] = [];
-    const replayDriver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      getHomeDir: () => os.tmpdir(),
-      idleTimeoutMs: 60_000,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
-      fetchAcpSessionList: async () => [
-        { sessionId: replayId, cwd: workspaceDir, title: "Replay Restore" },
-      ],
-      createTransport: () => {
-        const t = new PartialEchoAgyTransport(9450 + replayTransports.length);
-        replayTransports.push(t);
-        return t;
-      },
-    });
+    const { driver: replayDriver, transports: replayTransports } =
+      makeAgyDriver(tmpDir, {
+        getHomeDir: () => os.tmpdir(),
+        idleTimeoutMs: 60_000,
+        fetchAcpSessionList: async () => [
+          { sessionId: replayId, cwd: workspaceDir, title: "Replay Restore" },
+        ],
+        createTransport: (i) =>
+          new ScriptedAcpTransport({
+            pid: 9450 + i,
+            onSend: (msg, t) => {
+              if (msg.method === "session/load" && typeof msg.id === "number") {
+                // Stateless/partial-echo server: only `mode` is echoed
+                // (`model`/`thought_level` are acknowledged without echo, so
+                // `afterLoad` consumption is required to avoid repeating them in
+                // `beforePrompt` on the same child).
+                t.replyResult(msg.id, {
+                  configOptions: agyConfigOptions({ mode: "default" }),
+                });
+                return true;
+              }
+              if (
+                msg.method === "session/set_config_option" &&
+                typeof msg.id === "number"
+              ) {
+                const p = msg.params as { configId?: string; value?: string };
+                t.replyResult(msg.id, {
+                  configOptions:
+                    p.configId === "mode"
+                      ? agyConfigOptions({ mode: p.value ?? "default" })
+                      : [],
+                });
+                return true;
+              }
+              return false;
+            },
+          }),
+      });
     try {
       await replayDriver.updateSessionConfig(replayId, {
         model: "gemini-3-flash",
@@ -4463,7 +3173,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         ) {
           crashOnFirstPostLoadPoll = false;
           replayTransports[0].simulateCrash("child exited with code 1");
-          await new Promise((r) => setTimeout(r, 15));
+          await sleep(15);
         }
         return origPoll(id, emit);
       };
@@ -4472,21 +3182,15 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         replayDriver.sendMessage(replayId, {
           text: "First attempt crashes during onPollDisk",
         }),
-        (err: unknown) =>
-          err instanceof AgentControlError &&
-          err.code === "runtime_unavailable",
+        isControlError("runtime_unavailable"),
       );
 
       await replayDriver.sendMessage(replayId, {
         text: "Retry after pre-dispatch close",
       });
       assert.strictEqual(replayTransports.length, 2);
-      const retrySetCalls = replayTransports[1].sent
-        .filter((m) => m.method === "session/set_config_option")
-        .map((m) => m.params as { configId: string; value: string })
-        .map((c) => `${c.configId}=${c.value}`);
       assert.deepStrictEqual(
-        retrySetCalls,
+        configRpcSummary(replayTransports[1]),
         ["model=gemini-3-flash", "thought_level=high", "mode=plan"],
         "retry after pre-dispatch close must replay model, effort, and permissionMode exactly once",
       );
@@ -4495,42 +3199,58 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     }
   });
 
-  test("preserves source: exec on an Antigravity print-mode session during and after a managed follow-up", async function () {
-    const sqlite = (
+  type NodeSqliteModule = {
+    DatabaseSync?: new (location: string) => {
+      exec: (sql: string) => void;
+      prepare: (sql: string) => {
+        run: (...args: unknown[]) => unknown;
+      };
+      close: () => void;
+    };
+  };
+
+  function loadNodeSqlite(): NodeSqliteModule | undefined {
+    const mod = (
       process as unknown as {
-        getBuiltinModule?: (id: string) => {
-          DatabaseSync?: new (location: string) => {
-            exec: (sql: string) => void;
-            prepare: (sql: string) => {
-              run: (...args: unknown[]) => unknown;
-            };
-            close: () => void;
-          };
-        };
+        getBuiltinModule?: (id: string) => NodeSqliteModule;
       }
     ).getBuiltinModule?.("node:sqlite");
-    if (typeof sqlite?.DatabaseSync !== "function") {
-      this.skip();
-      return;
-    }
+    return typeof mod?.DatabaseSync === "function" ? mod : undefined;
+  }
 
-    const sessId = "77777777-7777-4777-8777-777777777777";
-    await seedAgyManagedSession(tmpDir, sessId);
+  async function writeAgyHistoryEntry(
+    sessId: string,
+    display: string,
+  ): Promise<void> {
     await fs.writeFile(
       path.join(tmpDir, "history.jsonl"),
       `${JSON.stringify({
         conversationId: sessId,
         workspace: workspaceDir,
-        display: "Print run",
+        display,
         timestamp: Date.now(),
       })}\n`,
       "utf8",
     );
-    const db = new sqlite.DatabaseSync(
-      path.join(tmpDir, "conversation_summaries.db"),
-    );
+  }
+
+  function createAgySummaryDb(
+    sqlite: NodeSqliteModule,
+    options?: {
+      wal?: boolean;
+      rows?: Array<{
+        id: string;
+        nonTopLevel: number;
+        nestingDepth: number;
+        parentId: string;
+      }>;
+    },
+  ): string {
+    const dbPath = path.join(tmpDir, "conversation_summaries.db");
+    const db = new sqlite.DatabaseSync!(dbPath);
     try {
       db.exec(`
+        ${options?.wal ? "PRAGMA journal_mode = WAL;" : ""}
         CREATE TABLE conversation_summaries (
           conversation_id TEXT PRIMARY KEY,
           non_top_level NUMERIC NOT NULL DEFAULT 0,
@@ -4538,18 +3258,33 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
           parent_conversation_id TEXT NOT NULL DEFAULT ''
         );
       `);
-      db.prepare(
-        "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, 1, 0, '')",
-      ).run(sessId);
+      for (const row of options?.rows ?? []) {
+        db.prepare(
+          "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?)",
+        ).run(row.id, row.nonTopLevel, row.nestingDepth, row.parentId);
+      }
     } finally {
       db.close();
     }
+    return dbPath;
+  }
 
-    const transport = new ScriptedAgyTransport();
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
+  test("preserves source: exec on an Antigravity print-mode session during and after a managed follow-up", async function () {
+    const sqlite = loadNodeSqlite();
+    if (!sqlite) {
+      this.skip();
+      return;
+    }
+
+    const sessId = "77777777-7777-4777-8777-777777777777";
+    await seedAgyManagedSession(tmpDir, sessId);
+    await writeAgyHistoryEntry(sessId, "Print run");
+    createAgySummaryDb(sqlite, {
+      rows: [{ id: sessId, nonTopLevel: 1, nestingDepth: 0, parentId: "" }],
+    });
+
+    const transport = new ScriptedAcpTransport();
+    const { driver } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60,
       pollIntervalMs: 60_000,
       createTransport: () => transport,
@@ -4564,13 +3299,13 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(whileRunning?.source, "exec");
 
       transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 20));
+      await sleep(20);
       const whileIdleManaged = await driver.getSession(sessId);
       assert.strictEqual(whileIdleManaged?.controlMode, "managed");
       assert.strictEqual(whileIdleManaged?.source, "exec");
 
       // Wait for idle release and confirm source stays "exec" without flickering.
-      await new Promise((r) => setTimeout(r, 120));
+      await sleep(120);
       const afterRelease = await driver.getSession(sessId);
       assert.strictEqual(afterRelease?.controlMode, "discovered");
       assert.strictEqual(afterRelease?.source, "exec");
@@ -4580,20 +3315,8 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
   });
 
   test("retracts a late-indexed nested subagent with session_removed after managed runtime idle release", async function () {
-    const sqlite = (
-      process as unknown as {
-        getBuiltinModule?: (id: string) => {
-          DatabaseSync?: new (location: string) => {
-            exec: (sql: string) => void;
-            prepare: (sql: string) => {
-              run: (...args: unknown[]) => unknown;
-            };
-            close: () => void;
-          };
-        };
-      }
-    ).getBuiltinModule?.("node:sqlite");
-    if (typeof sqlite?.DatabaseSync !== "function") {
+    const sqlite = loadNodeSqlite();
+    if (!sqlite) {
       this.skip();
       return;
     }
@@ -4601,38 +3324,11 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
     const sessId = "88888888-8888-4888-8888-888888888888";
     const parentId = "99999999-9999-4999-8999-999999999999";
     await seedAgyManagedSession(tmpDir, sessId);
-    await fs.writeFile(
-      path.join(tmpDir, "history.jsonl"),
-      `${JSON.stringify({
-        conversationId: sessId,
-        workspace: workspaceDir,
-        display: "Transient subagent",
-        timestamp: Date.now(),
-      })}\n`,
-      "utf8",
-    );
+    await writeAgyHistoryEntry(sessId, "Transient subagent");
+    const dbPath = createAgySummaryDb(sqlite, { wal: true });
 
-    const dbPath = path.join(tmpDir, "conversation_summaries.db");
-    const initDb = new sqlite.DatabaseSync(dbPath);
-    try {
-      initDb.exec(`
-        PRAGMA journal_mode = WAL;
-        CREATE TABLE conversation_summaries (
-          conversation_id TEXT PRIMARY KEY,
-          non_top_level NUMERIC NOT NULL DEFAULT 0,
-          nesting_depth INTEGER NOT NULL DEFAULT 0,
-          parent_conversation_id TEXT NOT NULL DEFAULT ''
-        );
-      `);
-    } finally {
-      initDb.close();
-    }
-
-    const transport = new ScriptedAgyTransport();
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
+    const transport = new ScriptedAcpTransport();
+    const { driver } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60,
       pollIntervalMs: 60_000,
       createTransport: () => transport,
@@ -4657,7 +3353,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       await driver.sendMessage(sessId, { text: "Follow-up" });
 
       // While the managed runtime is open, record the session as a nested subagent.
-      const writer = new sqlite.DatabaseSync(dbPath);
+      const writer = new sqlite.DatabaseSync!(dbPath);
       try {
         writer
           .prepare(
@@ -4672,7 +3368,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       // must retract it via `session_removed` rather than leaving a stale row.
       assert.ok(await driver.getSession(sessId));
       transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 150));
+      await sleep(150);
 
       assert.strictEqual(await driver.getSession(sessId), undefined);
       assert.deepStrictEqual(
@@ -4686,20 +3382,8 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
   });
 
   test("keeps a Podium-created New Chat session classified as cli across consecutive snapshots after hydration even if non_top_level = 1", async function () {
-    const sqlite = (
-      process as unknown as {
-        getBuiltinModule?: (id: string) => {
-          DatabaseSync?: new (location: string) => {
-            exec: (sql: string) => void;
-            prepare: (sql: string) => {
-              run: (...args: unknown[]) => unknown;
-            };
-            close: () => void;
-          };
-        };
-      }
-    ).getBuiltinModule?.("node:sqlite");
-    if (typeof sqlite?.DatabaseSync !== "function") {
+    const sqlite = loadNodeSqlite();
+    if (!sqlite) {
       this.skip();
       return;
     }
@@ -4713,48 +3397,14 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
         options: [{ value: "default", name: "Default" }],
       },
     ];
-    class CreateSessionTransport extends ScriptedAgyTransport {
-      override send(line: string): void {
-        const msg = JSON.parse(line) as Record<string, unknown>;
-        const id = msg.id as number | undefined;
-        if (msg.method === "session/new" && id !== undefined) {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  sessionId: createdId,
-                  configOptions: defaultConfigOptions,
-                },
-              });
-            }
-          });
-          return;
-        }
-        if (msg.method === "session/set_config_option" && id !== undefined) {
-          this.sent.push(msg);
-          queueMicrotask(() => {
-            if (!this.closed) {
-              this.emit({
-                jsonrpc: "2.0",
-                id,
-                result: { configOptions: defaultConfigOptions },
-              });
-            }
-          });
-          return;
-        }
-        super.send(line);
-      }
-    }
-
-    const transport = new CreateSessionTransport();
-    const driver = new AgyDriver({
-      getAgyHome: () => tmpDir,
-      checkCliAvailable: async () => true,
-      isPresenceLocked: async () => false,
+    const transport = new ScriptedAcpTransport({
+      config: {
+        state: {},
+        build: () => defaultConfigOptions,
+        newSessionId: () => createdId,
+      },
+    });
+    const { driver } = makeAgyDriver(tmpDir, {
       idleTimeoutMs: 60,
       pollIntervalMs: 60_000,
       createTransport: () => transport,
@@ -4771,34 +3421,10 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       // Materialize transcript + history.jsonl so hydration deletes `createdSessions`,
       // and write a `non_top_level = 1` summary row to simulate an ACP-created DB row.
       await seedAgyManagedSession(tmpDir, nativeId);
-      await fs.writeFile(
-        path.join(tmpDir, "history.jsonl"),
-        `${JSON.stringify({
-          conversationId: nativeId,
-          workspace: workspaceDir,
-          display: "Start a Podium New Chat",
-          timestamp: Date.now(),
-        })}\n`,
-        "utf8",
-      );
-      const db = new sqlite.DatabaseSync(
-        path.join(tmpDir, "conversation_summaries.db"),
-      );
-      try {
-        db.exec(`
-          CREATE TABLE conversation_summaries (
-            conversation_id TEXT PRIMARY KEY,
-            non_top_level NUMERIC NOT NULL DEFAULT 0,
-            nesting_depth INTEGER NOT NULL DEFAULT 0,
-            parent_conversation_id TEXT NOT NULL DEFAULT ''
-          );
-        `);
-        db.prepare(
-          "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, 1, 0, '')",
-        ).run(nativeId);
-      } finally {
-        db.close();
-      }
+      await writeAgyHistoryEntry(nativeId, "Start a Podium New Chat");
+      createAgySummaryDb(sqlite, {
+        rows: [{ id: nativeId, nonTopLevel: 1, nestingDepth: 0, parentId: "" }],
+      });
 
       // First hydrated snapshot clears temporary `createdSessions`.
       const firstHydrated = await driver.getSession(nativeId);
@@ -4815,7 +3441,7 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(secondHydrated?.source, "cli");
 
       transport.resolvePrompt("end_turn");
-      await new Promise((r) => setTimeout(r, 140));
+      await sleep(140);
       const afterIdleRelease = await driver.getSession(nativeId);
       assert.strictEqual(afterIdleRelease?.controlMode, "discovered");
       assert.strictEqual(afterIdleRelease?.source, "cli");
