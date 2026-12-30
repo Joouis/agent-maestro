@@ -1391,4 +1391,194 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("preserves source: exec on an Antigravity print-mode session during and after a managed follow-up", async function () {
+    const sqlite = (
+      process as unknown as {
+        getBuiltinModule?: (id: string) => {
+          DatabaseSync?: new (location: string) => {
+            exec: (sql: string) => void;
+            prepare: (sql: string) => {
+              run: (...args: unknown[]) => unknown;
+            };
+            close: () => void;
+          };
+        };
+      }
+    ).getBuiltinModule?.("node:sqlite");
+    if (typeof sqlite?.DatabaseSync !== "function") {
+      this.skip();
+      return;
+    }
+
+    const sessId = "77777777-7777-4777-8777-777777777777";
+    await seedAgyManagedSession(tmpDir, sessId);
+    await fs.writeFile(
+      path.join(tmpDir, "history.jsonl"),
+      `${JSON.stringify({
+        conversationId: sessId,
+        workspace: workspaceDir,
+        display: "Print run",
+        timestamp: Date.now(),
+      })}\n`,
+      "utf8",
+    );
+    const db = new sqlite.DatabaseSync(
+      path.join(tmpDir, "conversation_summaries.db"),
+    );
+    try {
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          non_top_level NUMERIC NOT NULL DEFAULT 0,
+          nesting_depth INTEGER NOT NULL DEFAULT 0,
+          parent_conversation_id TEXT NOT NULL DEFAULT ''
+        );
+      `);
+      db.prepare(
+        "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, 1, 0, '')",
+      ).run(sessId);
+    } finally {
+      db.close();
+    }
+
+    const transport = new ScriptedAgyTransport();
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      idleTimeoutMs: 60,
+      pollIntervalMs: 60_000,
+      createTransport: () => transport,
+    });
+    try {
+      assert.strictEqual((await driver.getSession(sessId))?.source, "exec");
+
+      const sendRes = await driver.sendMessage(sessId, { text: "Follow-up" });
+      assert.strictEqual(sendRes.action, "started");
+      const whileRunning = await driver.getSession(sessId);
+      assert.strictEqual(whileRunning?.controlMode, "managed");
+      assert.strictEqual(whileRunning?.source, "exec");
+
+      transport.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 20));
+      const whileIdleManaged = await driver.getSession(sessId);
+      assert.strictEqual(whileIdleManaged?.controlMode, "managed");
+      assert.strictEqual(whileIdleManaged?.source, "exec");
+
+      // Wait for idle release and confirm source stays "exec" without flickering.
+      await new Promise((r) => setTimeout(r, 120));
+      const afterRelease = await driver.getSession(sessId);
+      assert.strictEqual(afterRelease?.controlMode, "discovered");
+      assert.strictEqual(afterRelease?.source, "exec");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  test("retracts a late-indexed nested subagent with session_removed after managed runtime idle release", async function () {
+    const sqlite = (
+      process as unknown as {
+        getBuiltinModule?: (id: string) => {
+          DatabaseSync?: new (location: string) => {
+            exec: (sql: string) => void;
+            prepare: (sql: string) => {
+              run: (...args: unknown[]) => unknown;
+            };
+            close: () => void;
+          };
+        };
+      }
+    ).getBuiltinModule?.("node:sqlite");
+    if (typeof sqlite?.DatabaseSync !== "function") {
+      this.skip();
+      return;
+    }
+
+    const sessId = "88888888-8888-4888-8888-888888888888";
+    const parentId = "99999999-9999-4999-8999-999999999999";
+    await seedAgyManagedSession(tmpDir, sessId);
+    await fs.writeFile(
+      path.join(tmpDir, "history.jsonl"),
+      `${JSON.stringify({
+        conversationId: sessId,
+        workspace: workspaceDir,
+        display: "Transient subagent",
+        timestamp: Date.now(),
+      })}\n`,
+      "utf8",
+    );
+
+    const dbPath = path.join(tmpDir, "conversation_summaries.db");
+    const initDb = new sqlite.DatabaseSync(dbPath);
+    try {
+      initDb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          non_top_level NUMERIC NOT NULL DEFAULT 0,
+          nesting_depth INTEGER NOT NULL DEFAULT 0,
+          parent_conversation_id TEXT NOT NULL DEFAULT ''
+        );
+      `);
+    } finally {
+      initDb.close();
+    }
+
+    const transport = new ScriptedAgyTransport();
+    const driver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      idleTimeoutMs: 60,
+      pollIntervalMs: 60_000,
+      createTransport: () => transport,
+    });
+    const removed: Array<{ sessionId: string; deleted?: boolean }> = [];
+    try {
+      driver.startWatching(
+        (delta) => {
+          if (delta.type === "session_removed") {
+            removed.push({
+              sessionId: delta.sessionId,
+              deleted: delta.deleted,
+            });
+          }
+        },
+        () => {},
+      );
+      await (
+        driver as unknown as { triggerRescan(): Promise<void> }
+      ).triggerRescan();
+
+      await driver.sendMessage(sessId, { text: "Follow-up" });
+
+      // While the managed runtime is open, record the session as a nested subagent.
+      const writer = new sqlite.DatabaseSync(dbPath);
+      try {
+        writer
+          .prepare(
+            "INSERT INTO conversation_summaries (conversation_id, non_top_level, nesting_depth, parent_conversation_id) VALUES (?, 1, 1, ?)",
+          )
+          .run(sessId, parentId);
+      } finally {
+        writer.close();
+      }
+
+      // Managed guard keeps it visible until idle release, then handlePostRuntimeClose
+      // must retract it via `session_removed` rather than leaving a stale row.
+      assert.ok(await driver.getSession(sessId));
+      transport.resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 150));
+
+      assert.strictEqual(await driver.getSession(sessId), undefined);
+      assert.deepStrictEqual(
+        removed.filter((r) => r.sessionId === `antigravity:${sessId}`),
+        [{ sessionId: `antigravity:${sessId}`, deleted: undefined }],
+      );
+      driver.stopWatching();
+    } finally {
+      driver.dispose();
+    }
+  });
 });

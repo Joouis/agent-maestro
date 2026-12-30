@@ -370,9 +370,6 @@ export function SessionSidebar({
   };
   const [query, setQuery] = useState("");
   const [showProgrammatic, setShowProgrammatic] = useState(false);
-  const hasProgrammatic =
-    sessions.some((s) => isProgrammaticSource(s.source)) ||
-    pins?.recent.some((s) => isProgrammaticSource(s.source));
   const [uncontrolledSelectedAgent, setUncontrolledSelectedAgent] = useState<
     AgentId | "all"
   >("all");
@@ -395,6 +392,9 @@ export function SessionSidebar({
       setUncontrolledEndpointFilter(next);
     }
   };
+  const hasProgrammatic =
+    sessions.some((s) => isProgrammaticSource(s.source)) ||
+    pins?.recent.some((s) => isProgrammaticSource(s.source));
   const [awayError, setAwayError] = useState<string | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -519,10 +519,9 @@ export function SessionSidebar({
     }
   }, [enabledEndpoints, selectedEndpointFilter, onSelectEndpointFilter]);
 
-  const matches = useMemo(() => {
+  const matchesScopeAndQuery = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
     return (s: UnifiedSession) => {
-      if (!showProgrammatic && isProgrammaticSource(s.source)) return false;
       if (selectedAgent !== "all" && s.agentId !== selectedAgent) {
         return false;
       }
@@ -549,7 +548,31 @@ export function SessionSidebar({
         meta.searchAliases.some((alias) => alias.includes(trimmed))
       );
     };
-  }, [query, selectedAgent, selectedEndpointFilter, showProgrammatic]);
+  }, [query, selectedAgent, selectedEndpointFilter]);
+  const programmaticCount = useMemo(() => {
+    let count = 0;
+    for (const s of sessions) {
+      if (isProgrammaticSource(s.source) && matchesScopeAndQuery(s)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [sessions, matchesScopeAndQuery]);
+  const hasHiddenMatchingRecent = useMemo(
+    () =>
+      !showProgrammatic &&
+      Boolean(
+        pins?.recent.some(
+          (s) => isProgrammaticSource(s.source) && matchesScopeAndQuery(s),
+        ),
+      ),
+    [pins?.recent, showProgrammatic, matchesScopeAndQuery],
+  );
+  const matches = useMemo(() => {
+    return (s: UnifiedSession) =>
+      (showProgrammatic || !isProgrammaticSource(s.source)) &&
+      matchesScopeAndQuery(s);
+  }, [matchesScopeAndQuery, showProgrammatic]);
   const matched = useMemo(() => sessions.filter(matches), [sessions, matches]);
 
   const unread = useUnreadResults(
@@ -1674,18 +1697,42 @@ export function SessionSidebar({
             </div>
           )}
           {(hasProgrammatic || showProgrammatic) && (
-            <label
-              title="Show background CLI exec and SDK sessions"
-              className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md text-slate-600 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300"
+            <div
+              role="group"
+              aria-label="Filter by session type"
+              className="mt-2 flex items-center gap-1 pb-0.5"
             >
-              <input
-                className="size-3.5 accent-indigo-600"
-                type="checkbox"
-                checked={showProgrammatic}
-                onChange={(event) => setShowProgrammatic(event.target.checked)}
-              />
-              Show SDK &amp; Exec
-            </label>
+              <button
+                type="button"
+                aria-pressed={showProgrammatic}
+                title="Include CLI exec, print-mode, and SDK sessions"
+                onClick={() => setShowProgrammatic((prev) => !prev)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium transition ${
+                  showProgrammatic
+                    ? "border-indigo-200 bg-indigo-100 text-indigo-800 dark:border-indigo-500/30 dark:bg-indigo-500/25 dark:text-indigo-200"
+                    : "border-slate-200/90 text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-700/80 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`size-1.5 shrink-0 rounded-full ${
+                    showProgrammatic
+                      ? "bg-indigo-500 dark:bg-indigo-400"
+                      : "bg-slate-300 dark:bg-slate-600"
+                  }`}
+                />
+                <span>Automated runs</span>
+                {programmaticCount > 0 && (
+                  <span
+                    className={`tabular-nums ${
+                      showProgrammatic ? "opacity-80" : "opacity-75"
+                    }`}
+                  >
+                    {programmaticCount}
+                  </span>
+                )}
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -1797,11 +1844,8 @@ export function SessionSidebar({
                   ? "Scanning sessions..."
                   : "Scanning local sessions..."
                 : !showProgrammatic &&
-                    hasProgrammatic &&
-                    !query.trim() &&
-                    selectedAgent === "all" &&
-                    selectedEndpointFilter === "all"
-                  ? "SDK and Exec sessions are hidden"
+                    (programmaticCount > 0 || hasHiddenMatchingRecent)
+                  ? "Automated runs are hidden"
                   : query.trim() ||
                       selectedAgent !== "all" ||
                       selectedEndpointFilter !== "all"

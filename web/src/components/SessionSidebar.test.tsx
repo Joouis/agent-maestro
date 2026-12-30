@@ -352,12 +352,12 @@ describe("SessionSidebar", () => {
         expect(screen.getByText("Claude Podium")).toBeTruthy();
       }
       fireEvent.click(
-        screen.getByRole("checkbox", { name: "Show SDK & Exec" }),
+        screen.getByRole("button", { name: /^Automated runs\b/ }),
       );
       expect(ids()).toEqual(sessions.map((s) => s.id));
     },
   );
-  it("hides SDK and Exec by source across views, pins, recents, counts and pending navigation", () => {
+  it("hides automated runs by source across views, pins, recents, counts and pending navigation", () => {
     vi.spyOn(api, "fetchSessionProjects").mockResolvedValue([]);
     const normal = makeSession({ title: "Review council", source: "desktop" });
     const sdk = makeSession({
@@ -399,16 +399,18 @@ describe("SessionSidebar", () => {
       Array.from(container.querySelectorAll("[data-session-row]"), (r) =>
         r.getAttribute("data-session-row"),
       );
-    const toggle = screen.getByRole("checkbox", {
-      name: "Show SDK & Exec",
-    }) as HTMLInputElement;
-    expect(toggle.checked).toBe(false);
+    const toggle = screen.getByRole("button", {
+      name: /^Automated runs\b/,
+    });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.textContent).toContain("2");
     expect(rows()).toEqual([normal.id]);
     expect(screen.getByText("Codex Desktop")).toBeTruthy();
     expect(container.querySelector("[data-recent]")).toBeNull();
     expect(targets).toHaveBeenLastCalledWith([]);
     expect(screen.getByText("1 of 3 loaded")).toBeTruthy();
     fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
     expect(rows()).toEqual([exec.id, sdk.id, normal.id]);
     expect(screen.getByText("Claude SDK")).toBeTruthy();
     expect(screen.getByText("Codex Exec")).toBeTruthy();
@@ -421,6 +423,7 @@ describe("SessionSidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "By project view" }));
     expect(rows()).toHaveLength(3);
     fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(rows()).toEqual([normal.id]);
     fireEvent.change(screen.getByLabelText("Filter sessions"), {
       target: { value: "Codex Desktop" },
@@ -435,8 +438,156 @@ describe("SessionSidebar", () => {
     });
     expect(container.querySelector("[data-session-row]")).toBeNull();
     expect(screen.queryByText("No sessions discovered yet")).toBeNull();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Show SDK & Exec" }));
+    expect(screen.getByText("Automated runs are hidden")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Automated runs\b/ }));
     expect(screen.getByText("Claude SDK")).toBeTruthy();
+  });
+  it("scopes Automated runs count and hidden empty state to agent and search filters", () => {
+    renderSidebar({
+      sessions: [
+        makeSession({
+          id: "codex:main",
+          agentId: "codex",
+          source: "cli",
+          title: "Interactive Codex work",
+        }),
+        makeSession({
+          id: "antigravity:exec1",
+          agentId: "antigravity",
+          source: "exec",
+          title: "Review council pass",
+        }),
+        makeSession({
+          id: "claude:sdk1",
+          agentId: "claude",
+          source: "sdk-cli",
+          title: "Nightly lint job",
+        }),
+      ],
+    });
+    const toggle = screen.getByRole("button", { name: /^Automated runs\b/ });
+    expect(toggle.textContent).toContain("2");
+
+    // Filtering to an agent whose only sessions are automated runs updates the
+    // badge count and shows "Automated runs are hidden" instead of "No matching sessions".
+    fireEvent.click(screen.getByRole("button", { name: "Agy" }));
+    expect(toggle.textContent).toContain("1");
+    expect(screen.getByText("Automated runs are hidden")).toBeTruthy();
+
+    // A search query matching only interactive sessions drops the automated
+    // badge count to 0 and hides the number.
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "Interactive Codex" },
+    });
+    expect(toggle.textContent).toBe("Automated runs");
+
+    // A search query matching only an automated run keeps its count and explains
+    // why the list is empty until Automated runs is enabled.
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "Nightly lint" },
+    });
+    expect(toggle.textContent).toContain("1");
+    expect(screen.getByText("Automated runs are hidden")).toBeTruthy();
+
+    // A recent-only automated visit outside loaded `sessions` still explains
+    // why the filtered list is empty without inflating the loaded-session count.
+    cleanup();
+    const recentOnlyExec = makeSession({
+      id: "antigravity:recent-only",
+      agentId: "antigravity",
+      source: "exec",
+      title: "Archived review council run",
+    });
+    const recentOnlySessions = [
+      makeSession({
+        id: "codex:main",
+        agentId: "codex",
+        source: "cli",
+        title: "Interactive Codex work",
+      }),
+    ];
+    renderSidebar({
+      sessions: recentOnlySessions,
+      pins: {
+        sessions: recentOnlySessions,
+        byId: new Map(),
+        recent: [recentOnlyExec],
+        unavailable: [],
+        enabled: true,
+        error: "",
+        saving: false,
+        canPin: () => true,
+        toggle: vi.fn(),
+        unpin: vi.fn(),
+        clearPrunedSessionId: vi.fn(),
+        pruneDeletedPins: vi.fn(),
+      },
+    });
+    const recentToggle = screen.getByRole("button", {
+      name: /^Automated runs\b/,
+    });
+    fireEvent.change(screen.getByLabelText("Filter sessions"), {
+      target: { value: "Archived review council" },
+    });
+    expect(recentToggle.textContent).toBe("Automated runs");
+    expect(screen.getByText("Automated runs are hidden")).toBeTruthy();
+  });
+  it("excludes automated runs from New results even when Automated runs is enabled", () => {
+    const interactive = makeSession({
+      id: "antigravity:main",
+      agentId: "antigravity",
+      source: "cli",
+      status: "running",
+      title: "Interactive work",
+    });
+    const agyExec = makeSession({
+      id: "antigravity:review",
+      agentId: "antigravity",
+      source: "exec",
+      status: "running",
+      title: "Review council pass",
+    });
+    const claudeSdk = makeSession({
+      id: "claude:sub",
+      agentId: "claude",
+      source: "sdk-cli",
+      status: "running",
+      title: "Claude check",
+    });
+    const { container, rerenderWith } = renderSidebar({
+      sessions: [interactive, agyExec, claudeSdk],
+    });
+    rerenderWith({
+      sessions: [
+        { ...interactive, status: "idle" },
+        { ...agyExec, status: "idle" },
+        { ...claudeSdk, status: "idle" },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Automated runs\b/ }));
+    const unreadGroup = container.querySelector(
+      '[data-session-group="unread"]',
+    );
+    expect(unreadGroup).toBeTruthy();
+    const unreadIds = Array.from(
+      unreadGroup!.querySelectorAll("[data-session-row]"),
+      (el) => el.getAttribute("data-session-row"),
+    );
+    expect(unreadIds).toEqual([interactive.id]);
+    expect(
+      observeResults(
+        {
+          active: new Set([agyExec.id, claudeSdk.id]),
+          unread: new Set([agyExec.id]),
+        },
+        [
+          { ...agyExec, status: "idle" },
+          { ...claudeSdk, status: "idle" },
+        ],
+        null,
+      ),
+    ).toEqual({ active: new Set(), unread: new Set() });
   });
   it("keeps running status accessible in each view and labels requests that need attention", () => {
     vi.spyOn(api, "fetchSessionProjects").mockResolvedValue([]);
