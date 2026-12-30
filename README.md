@@ -64,7 +64,7 @@ Expand an agent in **Environment Doctor** to see its session directory and avail
 
 Approval choices depend on the agent. **Allow once** applies to one request. Review the scope shown for **Allow for session** or **Allow and remember** before choosing it. **Decline** denies just the request. **Stop turn** ends the current turn.
 
-While a turn is running, you can queue follow-up messages to run in order after it finishes — edit, reorder, remove, or clear them in the queue tray above the input. Claude Code, GitHub Copilot, and Antigravity CLI queues pause on turn failure, stop, or restart with one-click **Continue**; Codex uses its native thread queue alongside mid-turn **Steer**.
+While a turn is running, you can queue follow-up messages to run in order after it finishes — edit, reorder, remove, or clear them in the queue tray above the input — and change model, reasoning effort, or permission mode for queued and subsequent turns. Claude Code, GitHub Copilot, and Antigravity CLI queues pause on turn failure, stop, or restart with one-click **Continue**; Codex uses its native thread queue alongside mid-turn **Steer**.
 
 Follow progress in the conversation. Expand a live tool summary to inspect individual calls. After a confirmed turn, choose **Worked for**, **Failed** or **Stopped** to revisit its activity. [Review a conversation](docs/user-guide.md#review-a-conversation)
 

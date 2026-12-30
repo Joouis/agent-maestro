@@ -705,6 +705,11 @@ export function SessionConfigToolbar({
     }
   };
 
+  const isNextTurnScope =
+    session.status === "running" &&
+    (canEditModel || canEditEffort || canEditPermission);
+  const nextTurnSuffix = isNextTurnScope ? " (applies to next turn)" : "";
+
   const permMeta = effective.permissionMode
     ? formatPermissionModeDisplay(effective.permissionMode, permOptions)
     : undefined;
@@ -721,11 +726,11 @@ export function SessionConfigToolbar({
         value={effective.model}
         displayLabel={selectedModelMeta?.label ?? effective.model}
         title={
-          selectedModelMeta?.description
+          (selectedModelMeta?.description
             ? `${selectedModelMeta.label} — ${selectedModelMeta.description}`
             : effective.model
               ? `Model: ${effective.model}`
-              : "Model"
+              : "Model") + nextTurnSuffix
         }
         icon={<Cpu className="h-3 w-3" />}
         options={modelOptions}
@@ -746,9 +751,9 @@ export function SessionConfigToolbar({
           effective.effort ? formatEffortDisplay(effective.effort) : undefined
         }
         title={
-          effective.effort
+          (effective.effort
             ? `Reasoning effort: ${formatEffortDisplay(effective.effort)}`
-            : "Reasoning effort"
+            : "Reasoning effort") + nextTurnSuffix
         }
         icon={<Gauge className="h-3 w-3" />}
         options={effortOptions}
@@ -768,11 +773,11 @@ export function SessionConfigToolbar({
         value={effective.permissionMode}
         displayLabel={permMeta?.label}
         title={
-          permMeta
+          (permMeta
             ? permMeta.dangerous
               ? `${permMeta.label} — skips approval prompts (elevated risk)`
               : `Permission mode: ${permMeta.label}`
-            : "Permission mode"
+            : "Permission mode") + nextTurnSuffix
         }
         icon={
           permMeta?.dangerous ? (
@@ -792,6 +797,16 @@ export function SessionConfigToolbar({
         onOpenChange={(next) => setOpenField(next ? "permissionMode" : null)}
         onSelect={(val) => void handleFieldChange("permissionMode", val)}
       />
+
+      {isNextTurnScope && (
+        <span
+          data-testid="next-turn-config-label"
+          title="Configuration changes apply to queued and subsequent turns, not the active turn"
+          className="ml-0.5 hidden shrink-0 text-[10px] font-medium text-slate-400 @sm:inline-flex dark:text-slate-500"
+        >
+          Next turn
+        </span>
+      )}
 
       {loading && savingField === null && (
         <span

@@ -146,15 +146,26 @@ export interface AcpManagedControllerOptions {
     nativeId: string,
     pid?: number,
     terminalError?: string,
-    options?: { silent?: boolean },
+    options?: {
+      silent?: boolean;
+      preserveFileless?: boolean;
+      idleRelease?: boolean;
+      externalLock?: boolean;
+    },
   ) => Promise<void> | void;
   /** Optional hook called when an active turn rejects with a non-interrupt error (e.g. model/auth error). */
   onPromptError?: (
     nativeId: string,
     errorMessage: string,
   ) => Promise<{ fileless: boolean }> | { fileless: boolean };
+  /** Optional hook called on an open idle runtime right before `startPrompt` (e.g. flush deferred mid-turn config changes). */
+  beforePrompt?: (nativeId: string, client: AcpClient) => Promise<void>;
   /** Optional hook called right before a new turn starts on an existing runtime (e.g. clear prior lastError). */
   onTurnStart?: (nativeId: string) => void;
+  /** Optional hook called when an active managed turn ends (before post-turn snapshot emission). */
+  onTurnEnded?: (nativeId: string) => void;
+  /** Optional hook called right after `startPrompt` confirms the prompt frame write succeeded. */
+  onPromptDispatched?: (nativeId: string) => void;
   beginTurn?: (
     nativeId: string,
     text: string,
@@ -189,6 +200,17 @@ interface PendingAcpInteractionEntry {
   rejectOnceOptionId?: string;
 }
 
+interface ManagedTurnFinishState {
+  notified: boolean;
+  /** Terminal outcome captured synchronously by `handleUnexpectedClose` before clearing runtime flags. */
+  unexpectedCloseEvent?: TurnFinishedEvent;
+  /** Optional hook invoked right before `onTurnFinishedCb` to release a waiting closing guard so `hasActiveTurn` is false during queue drain. */
+  beforeNotify?: () => void;
+  /** Resolves once `onTurnFinishedCb` has run (or been skipped on dispose) for this turn. */
+  done: Promise<void>;
+  markDone: () => void;
+}
+
 interface ManagedAcpRuntime {
   journal?: TurnJournal;
   nativeId: string;
@@ -197,6 +219,14 @@ interface ManagedAcpRuntime {
   client: AcpClient;
   status: SessionStatus;
   turnInFlight: boolean;
+  /** True while `beforePrompt` is flushing deferred config before `startPrompt`. */
+  dispatching?: boolean;
+  /** True while `attachPromptCompletion` is running post-turn disk polling / fileless error handling. */
+  completingTurn?: boolean;
+  /** Shared teardown promise when `teardownRuntime`, `releaseIdleRuntime`, or `handleUnexpectedClose` closes this runtime. */
+  teardownPromise?: Promise<void>;
+  /** Per-turn finish coordination state shared between `attachPromptCompletion` and `handleUnexpectedClose`. */
+  activeTurnFinish?: ManagedTurnFinishState;
   interruptRequested: boolean;
   idleTimer?: NodeJS.Timeout;
   onIdleRelease?: () => void;
@@ -329,6 +359,32 @@ export class AcpManagedSessionController {
   private readonly opts: AcpManagedControllerOptions;
   private readonly idleTimeoutMs: number;
   private readonly closingWaitTimeoutMs: number;
+  private createTurnFinishState(): ManagedTurnFinishState {
+    let markDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      markDone = resolve;
+    });
+    return { notified: false, done, markDone };
+  }
+
+  private emitTurnFinishedOnce(
+    turnFinish: ManagedTurnFinishState,
+    event: TurnFinishedEvent,
+  ): void {
+    if (turnFinish.notified) {
+      return;
+    }
+    turnFinish.notified = true;
+    turnFinish.beforeNotify?.();
+    try {
+      if (!this.disposed) {
+        this.onTurnFinishedCb?.(event);
+      }
+    } finally {
+      turnFinish.markDone();
+    }
+  }
+
   private readonly runtimes = new Map<string, ManagedAcpRuntime>();
   private readonly inFlightSpawns = new Map<
     string,
@@ -414,6 +470,7 @@ export class AcpManagedSessionController {
     }
     if (
       rt.turnInFlight ||
+      rt.dispatching ||
       this.getPendingEntriesForSession(nativeId).length > 0
     ) {
       throw new AgentControlError(
@@ -428,10 +485,39 @@ export class AcpManagedSessionController {
       confirmed = true;
       return { applied: true, result };
     } finally {
-      if (this.runtimes.get(nativeId) === rt && !rt.turnInFlight) {
+      if (
+        this.runtimes.get(nativeId) === rt &&
+        !rt.turnInFlight &&
+        !rt.dispatching
+      ) {
         this.scheduleIdleRelease(rt, confirmed);
       }
     }
+  }
+
+  /**
+   * Retires an idle managed runtime when an external CLI lock is observed at a
+   * write boundary (never kills an active or spawning runtime).
+   */
+  retireIdleForExternalLock(nativeId: string): boolean {
+    if (this.isSpawning(nativeId)) {
+      return false;
+    }
+    const rt = this.runtimes.get(nativeId);
+    if (
+      !rt ||
+      rt.turnInFlight ||
+      rt.dispatching ||
+      rt.completingTurn ||
+      rt.status === "running" ||
+      this.getPendingEntriesForSession(nativeId).length > 0
+    ) {
+      return false;
+    }
+    const capture = this.opts.prepareIdleRelease?.(nativeId);
+    capture?.();
+    this.teardownRuntime(rt, true, true, undefined, { externalLock: true });
+    return true;
   }
 
   /**
@@ -442,7 +528,11 @@ export class AcpManagedSessionController {
   async releaseIdleRuntime(
     nativeId: string,
     actionLabel = "changing configuration",
-    options?: { silent?: boolean; timeoutMs?: number },
+    options?: {
+      silent?: boolean;
+      preserveFileless?: boolean;
+      timeoutMs?: number;
+    },
   ): Promise<boolean> {
     if (this.creatingSessionIds.has(nativeId)) {
       throw new AgentControlError(
@@ -471,6 +561,8 @@ export class AcpManagedSessionController {
     }
     if (
       rt.turnInFlight ||
+      rt.dispatching ||
+      rt.completingTurn ||
       this.getPendingEntriesForSession(nativeId).length > 0
     ) {
       throw new AgentControlError(
@@ -480,6 +572,14 @@ export class AcpManagedSessionController {
     }
 
     const silent = Boolean(options?.silent);
+    const preserveFileless = Boolean(options?.preserveFileless);
+    const closeOpts =
+      silent || preserveFileless
+        ? {
+            ...(silent ? { silent: true } : {}),
+            ...(preserveFileless ? { preserveFileless: true } : {}),
+          }
+        : undefined;
     const timeoutMs = options?.timeoutMs ?? 5_000;
     this.clearIdleTimer(rt);
     if (rt.pollDebounceTimer) {
@@ -500,6 +600,7 @@ export class AcpManagedSessionController {
     const guardPromise = new Promise<void>((resolve) => {
       resolveGuard = resolve;
     });
+    rt.teardownPromise = guardPromise;
     this.closingRuntimes.set(nativeId, guardPromise);
 
     const finalizeGuard = () => {
@@ -530,12 +631,7 @@ export class AcpManagedSessionController {
             finalizeGuard();
             if (this.opts.onRuntimeClosed) {
               void Promise.resolve(
-                this.opts.onRuntimeClosed(
-                  nativeId,
-                  pid,
-                  undefined,
-                  silent ? { silent: true } : undefined,
-                ),
+                this.opts.onRuntimeClosed(nativeId, pid, undefined, closeOpts),
               ).catch(() => undefined);
             }
           });
@@ -548,12 +644,7 @@ export class AcpManagedSessionController {
       finalizeGuard();
       if (this.opts.onRuntimeClosed) {
         await Promise.resolve(
-          this.opts.onRuntimeClosed(
-            nativeId,
-            pid,
-            undefined,
-            silent ? { silent: true } : undefined,
-          ),
+          this.opts.onRuntimeClosed(nativeId, pid, undefined, closeOpts),
         );
       }
       return true;
@@ -577,12 +668,22 @@ export class AcpManagedSessionController {
     );
   }
 
+  isSpawning(nativeId: string): boolean {
+    return (
+      this.inFlightSpawns.has(nativeId) || this.creatingSessionIds.has(nativeId)
+    );
+  }
+
+  isTransitioning(nativeId: string): boolean {
+    return (
+      this.isSpawning(nativeId) ||
+      this.hasClosingRuntime(nativeId) ||
+      Boolean(this.runtimes.get(nativeId)?.dispatching)
+    );
+  }
+
   hasActiveTurn(nativeId: string): boolean {
-    if (
-      this.inFlightSpawns.has(nativeId) ||
-      this.creatingSessionIds.has(nativeId) ||
-      this.hasClosingRuntime(nativeId)
-    ) {
+    if (this.isTransitioning(nativeId)) {
       return true;
     }
     const rt = this.runtimes.get(nativeId);
@@ -591,6 +692,8 @@ export class AcpManagedSessionController {
     }
     return (
       rt.turnInFlight ||
+      Boolean(rt.dispatching) ||
+      Boolean(rt.completingTurn) ||
       rt.status === "running" ||
       this.getPendingInteractions(nativeId).length > 0
     );
@@ -831,6 +934,7 @@ export class AcpManagedSessionController {
         );
       }
 
+      const turnFinish = this.createTurnFinishState();
       const runtime: ManagedAcpRuntime = {
         nativeId,
         cwd: canonicalCwd,
@@ -838,6 +942,7 @@ export class AcpManagedSessionController {
         client,
         status: "running",
         turnInFlight: true,
+        activeTurnFinish: turnFinish,
         interruptRequested: false,
       };
       configuring = false;
@@ -886,7 +991,7 @@ export class AcpManagedSessionController {
       // write succeeded so a failed write never leaks a provisional sidebar row.
       this.opts.onCreateCommitted?.(nativeId);
       promptDispatched = true;
-      this.attachPromptCompletion(runtime, promptCompletion);
+      this.attachPromptCompletion(runtime, promptCompletion, turnFinish);
       if (closedDuringDispatch) {
         // Note: callers (CopilotDriver / AgyDriver) still verify snapshot state
         // after `createSession` resolves and throw `uncertainDispatch` if the
@@ -1010,7 +1115,11 @@ export class AcpManagedSessionController {
     }
 
     const existing = this.runtimes.get(nativeId);
-    if (existing?.turnInFlight) {
+    if (
+      existing?.turnInFlight ||
+      existing?.dispatching ||
+      existing?.completingTurn
+    ) {
       throw new AgentControlError(
         "turn_in_progress",
         "A turn is already running in this session; wait for completion or click Stop",
@@ -1022,8 +1131,18 @@ export class AcpManagedSessionController {
     try {
       await this.opts.assertNotExternallyLocked(nativeId);
     } catch (err) {
-      if (existing && !existing.turnInFlight) {
-        this.teardownRuntime(existing, false, true);
+      if (
+        existing &&
+        this.runtimes.get(nativeId) === existing &&
+        !existing.turnInFlight &&
+        !existing.dispatching &&
+        !existing.completingTurn
+      ) {
+        const capture = this.opts.prepareIdleRelease?.(nativeId);
+        capture?.();
+        void this.teardownRuntime(existing, true, true, undefined, {
+          externalLock: true,
+        });
       }
       throw err;
     }
@@ -1048,7 +1167,7 @@ export class AcpManagedSessionController {
         `${this.opts.displayName} session runtime closed before prompt could start`,
       );
     }
-    if (runtime.turnInFlight) {
+    if (runtime.turnInFlight || runtime.dispatching || runtime.completingTurn) {
       throw new AgentControlError(
         "turn_in_progress",
         "A turn is already running in this session; wait for completion or click Stop",
@@ -1056,7 +1175,79 @@ export class AcpManagedSessionController {
     }
 
     this.clearIdleTimer(runtime);
+    if (this.opts.beforePrompt) {
+      // Exclusively reserve this idle runtime across `beforePrompt` so a
+      // concurrent Send / queue drain cannot interleave deferred config RPCs.
+      runtime.dispatching = true;
+      try {
+        await this.opts.beforePrompt(nativeId, runtime.client);
+      } catch (err) {
+        runtime.dispatching = false;
+        const externalLockAbort =
+          err instanceof AgentControlError && err.code === "session_busy";
+        if (
+          this.runtimes.get(nativeId) === runtime &&
+          !runtime.turnInFlight &&
+          !runtime.client.isClosed
+        ) {
+          if (externalLockAbort) {
+            const capture = this.opts.prepareIdleRelease?.(nativeId);
+            capture?.();
+            // Do not await child exit here — `sendMessage` returns the
+            // rejection immediately while `teardownRuntime` registers
+            // `closingRuntimes`/`closingClients` so the next `sendMessage`
+            // waits for exit cleanly.
+            void this.teardownRuntime(runtime, true, true, undefined, {
+              externalLock: true,
+            });
+          } else {
+            this.scheduleIdleRelease(runtime, false);
+          }
+        } else if (
+          this.runtimes.get(nativeId) === runtime &&
+          runtime.client.isClosed
+        ) {
+          // `beforePrompt` explicitly closed the diverged runtime (e.g. failed
+          // pre-turn fork persistence). Evict it cleanly, track child exit, and
+          // clear driver runtime caches so retry does not race or read stale state.
+          this.runtimes.delete(nativeId);
+          this.retainClosingClient(nativeId, runtime.client);
+          void Promise.resolve(
+            this.opts.onRuntimeClosed?.(
+              nativeId,
+              runtime.client.pid,
+              undefined,
+              { silent: true, preserveFileless: true },
+            ),
+          ).catch(() => undefined);
+        }
+        throw err;
+      }
+      runtime.dispatching = false;
+      if (
+        this.disposed ||
+        this.runtimes.get(nativeId) !== runtime ||
+        runtime.client.isClosed
+      ) {
+        throw new AgentControlError(
+          "runtime_unavailable",
+          `${this.opts.displayName} session runtime closed before prompt could start`,
+        );
+      }
+      if (
+        runtime.turnInFlight ||
+        runtime.dispatching ||
+        runtime.completingTurn
+      ) {
+        throw new AgentControlError(
+          "turn_in_progress",
+          "A turn is already running in this session; wait for completion or click Stop",
+        );
+      }
+    }
+    const turnFinish = this.createTurnFinishState();
     runtime.turnInFlight = true;
+    runtime.activeTurnFinish = turnFinish;
     runtime.interruptRequested = false;
     runtime.status = "running";
     runtime.journal = this.opts.beginTurn?.(nativeId, input.text, refreshed);
@@ -1082,6 +1273,10 @@ export class AcpManagedSessionController {
         err instanceof AcpPromptWriteError &&
         !(err instanceof AcpPreWriteClosedError);
       runtime.turnInFlight = false;
+      if (runtime.activeTurnFinish === turnFinish) {
+        runtime.activeTurnFinish = undefined;
+      }
+      turnFinish.markDone();
       runtime.interruptRequested = false;
       runtime.status = "idle";
       if (this.runtimes.get(nativeId) === runtime) {
@@ -1108,8 +1303,9 @@ export class AcpManagedSessionController {
       );
     }
 
+    this.opts.onPromptDispatched?.(nativeId);
     void this.opts.onSessionChanged(nativeId);
-    this.attachPromptCompletion(runtime, promptPromise);
+    this.attachPromptCompletion(runtime, promptPromise, turnFinish);
 
     return { action: "started" };
   }
@@ -1117,11 +1313,44 @@ export class AcpManagedSessionController {
   private attachPromptCompletion(
     runtime: ManagedAcpRuntime,
     promptPromise: Promise<import("./acpClient").AcpPromptResult>,
+    turnFinish: ManagedTurnFinishState,
   ): void {
     const nativeId = runtime.nativeId;
+    const emitTurnFinishedOnce = (event: TurnFinishedEvent): void => {
+      this.emitTurnFinishedOnce(turnFinish, event);
+    };
     void promptPromise
       .then(async (result) => {
         if (this.runtimes.get(nativeId) !== runtime) {
+          if (runtime.teardownPromise) {
+            await runtime.teardownPromise.catch(() => undefined);
+          }
+          if (this.disposed) {
+            turnFinish.markDone();
+            return;
+          }
+          if (turnFinish.unexpectedCloseEvent) {
+            emitTurnFinishedOnce(turnFinish.unexpectedCloseEvent);
+            return;
+          }
+          const wasInterrupted =
+            runtime.interruptRequested || result.stopReason === "cancelled";
+          const outcome: TurnFinishOutcome = wasInterrupted
+            ? "interrupted"
+            : result.stopReason === "end_turn"
+              ? "completed"
+              : "failed";
+          const reason =
+            outcome === "failed"
+              ? result.stopReason
+                ? `${this.opts.displayName} turn ended with stopReason "${result.stopReason}"`
+                : `${this.opts.displayName} turn did not finish with end_turn`
+              : undefined;
+          emitTurnFinishedOnce({
+            nativeId,
+            outcome,
+            ...(reason ? { reason } : {}),
+          });
           return;
         }
         const wasInterrupted =
@@ -1132,16 +1361,37 @@ export class AcpManagedSessionController {
           runtime.journal?.finish("completed");
         }
         runtime.turnInFlight = false;
+        runtime.completingTurn = true;
         runtime.interruptRequested = false;
         this.resolvePendingForRuntime(
           runtime,
           wasInterrupted ? "cancelled" : "expired",
         );
         runtime.status = "idle";
-        await this.opts.onPollDisk(nativeId).catch(() => undefined);
-        if (this.runtimes.get(nativeId) === runtime) {
-          this.scheduleIdleRelease(runtime);
-          await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+        this.opts.onTurnEnded?.(nativeId);
+        let retirementDone: Promise<void> | undefined;
+        try {
+          await this.opts.onPollDisk(nativeId).catch(() => undefined);
+          retirementDone = runtime.teardownPromise;
+          if (
+            this.runtimes.get(nativeId) === runtime &&
+            !runtime.turnInFlight &&
+            !runtime.dispatching
+          ) {
+            this.scheduleIdleRelease(runtime);
+          }
+          if (retirementDone) {
+            await retirementDone.catch(() => undefined);
+          }
+        } finally {
+          runtime.completingTurn = false;
+          if (runtime.activeTurnFinish === turnFinish) {
+            runtime.activeTurnFinish = undefined;
+          }
+        }
+        if (this.disposed) {
+          turnFinish.markDone();
+          return;
         }
         const outcome: TurnFinishOutcome = wasInterrupted
           ? "interrupted"
@@ -1154,25 +1404,50 @@ export class AcpManagedSessionController {
               ? `${this.opts.displayName} turn ended with stopReason "${result.stopReason}"`
               : `${this.opts.displayName} turn did not finish with end_turn`
             : undefined;
-        this.onTurnFinishedCb?.({
+        // Emit the turn-finished notification synchronously right after
+        // releasing `completingTurn` (before awaiting `onSessionChanged`) so
+        // Turn 1's completion/failure is always delivered in strict turn order
+        // before any Turn 2 can start and finish.
+        emitTurnFinishedOnce({
           nativeId,
           outcome,
           ...(reason ? { reason } : {}),
         });
+        if (!retirementDone && this.runtimes.get(nativeId) === runtime) {
+          await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+        }
       })
       .catch(async (err) => {
+        const wasInterrupted = runtime.interruptRequested;
+        const errorMessage = err instanceof Error ? err.message : String(err);
         if (this.runtimes.get(nativeId) !== runtime) {
+          if (runtime.teardownPromise) {
+            await runtime.teardownPromise.catch(() => undefined);
+          }
+          if (this.disposed) {
+            turnFinish.markDone();
+            return;
+          }
+          if (turnFinish.unexpectedCloseEvent) {
+            emitTurnFinishedOnce(turnFinish.unexpectedCloseEvent);
+            return;
+          }
+          emitTurnFinishedOnce({
+            nativeId,
+            outcome: wasInterrupted ? "interrupted" : "failed",
+            ...(!wasInterrupted ? { reason: errorMessage } : {}),
+          });
           return;
         }
-        const wasInterrupted = runtime.interruptRequested;
         runtime.turnInFlight = false;
+        runtime.completingTurn = true;
         runtime.interruptRequested = false;
         this.resolvePendingForRuntime(
           runtime,
           wasInterrupted ? "cancelled" : "expired",
         );
         runtime.status = wasInterrupted ? "idle" : "error";
-        const errorMessage = err instanceof Error ? err.message : String(err);
+        this.opts.onTurnEnded?.(nativeId);
         if (!wasInterrupted) {
           runtime.journal?.finish("failed", errorMessage);
         }
@@ -1182,41 +1457,95 @@ export class AcpManagedSessionController {
             err,
           );
         }
-        await this.opts.onPollDisk(nativeId).catch(() => undefined);
-        if (this.runtimes.get(nativeId) !== runtime) {
+        let filelessFailed = false;
+        let shouldEmitSessionChanged = false;
+        try {
+          await this.opts.onPollDisk(nativeId).catch(() => undefined);
+          if (this.runtimes.get(nativeId) !== runtime) {
+            if (runtime.teardownPromise) {
+              await runtime.teardownPromise.catch(() => undefined);
+            }
+          } else {
+            if (!wasInterrupted && this.opts.onPromptError) {
+              const outcome = await this.opts.onPromptError(
+                nativeId,
+                errorMessage,
+              );
+              if (outcome.fileless) {
+                filelessFailed = true;
+                const filelessDone = this.teardownRuntime(
+                  runtime,
+                  false,
+                  true,
+                  errorMessage,
+                );
+                await filelessDone.catch(() => undefined);
+              }
+            }
+            if (!filelessFailed) {
+              let retirementDone: Promise<void> | undefined =
+                runtime.teardownPromise;
+              if (this.runtimes.get(nativeId) === runtime) {
+                if (runtime.client.isClosed) {
+                  this.runtimes.delete(nativeId);
+                  const exitDone = this.retainClosingClient(
+                    nativeId,
+                    runtime.client,
+                  );
+                  const closedDone = Promise.resolve(
+                    this.opts.onRuntimeClosed?.(
+                      nativeId,
+                      runtime.client.pid,
+                      wasInterrupted ? undefined : errorMessage,
+                    ),
+                  ).catch(() => undefined);
+                  retirementDone = Promise.all([exitDone, closedDone]).then(
+                    () => undefined,
+                  );
+                  runtime.teardownPromise = retirementDone;
+                } else {
+                  this.scheduleIdleRelease(runtime);
+                  shouldEmitSessionChanged = true;
+                }
+              }
+              if (retirementDone) {
+                await retirementDone.catch(() => undefined);
+              }
+            }
+          }
+        } finally {
+          runtime.completingTurn = false;
+          if (runtime.activeTurnFinish === turnFinish) {
+            runtime.activeTurnFinish = undefined;
+          }
+        }
+        if (this.disposed) {
+          turnFinish.markDone();
           return;
         }
-        if (!wasInterrupted && this.opts.onPromptError) {
-          const outcome = await this.opts.onPromptError(nativeId, errorMessage);
-          if (outcome.fileless) {
-            this.teardownRuntime(runtime, false, true, errorMessage);
-            this.onTurnFinishedCb?.({
-              nativeId,
-              outcome: "failed",
-              reason: errorMessage,
-            });
-            return;
-          }
+        if (filelessFailed) {
+          emitTurnFinishedOnce({
+            nativeId,
+            outcome: "failed",
+            reason: errorMessage,
+          });
+          return;
         }
-        if (this.runtimes.get(nativeId) === runtime) {
-          if (runtime.client.isClosed) {
-            this.runtimes.delete(nativeId);
-            this.retainClosingClient(nativeId, runtime.client);
-            this.opts.onRuntimeClosed?.(
-              nativeId,
-              runtime.client.pid,
-              wasInterrupted ? undefined : errorMessage,
-            );
-          } else {
-            this.scheduleIdleRelease(runtime);
-          }
-          await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+        if (turnFinish.unexpectedCloseEvent) {
+          emitTurnFinishedOnce(turnFinish.unexpectedCloseEvent);
+          return;
         }
-        this.onTurnFinishedCb?.({
+        emitTurnFinishedOnce({
           nativeId,
           outcome: wasInterrupted ? "interrupted" : "failed",
           ...(!wasInterrupted ? { reason: errorMessage } : {}),
         });
+        if (
+          shouldEmitSessionChanged &&
+          this.runtimes.get(nativeId) === runtime
+        ) {
+          await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+        }
       });
   }
 
@@ -1582,17 +1911,24 @@ export class AcpManagedSessionController {
       const capturedPreReplyUpdates = preReplyUpdates.splice(0);
       const capturedPostReplyUpdates = postReplyUpdates.splice(0);
 
-      await this.opts.afterLoad?.(nativeId, {
-        pid: client.pid,
-        usesWindowsCmdWrapper: client.usesWindowsCmdWrapper,
-        spawnStartedAtMs,
-        loadResolvedAtMs,
-        preSpawnContext,
-        loadResult,
-        preReplyUpdates: capturedPreReplyUpdates,
-        postReplyUpdates: capturedPostReplyUpdates,
-        client,
-      });
+      if (this.opts.afterLoad) {
+        await this.opts.afterLoad(nativeId, {
+          pid: client.pid,
+          usesWindowsCmdWrapper: client.usesWindowsCmdWrapper,
+          spawnStartedAtMs,
+          loadResolvedAtMs,
+          preSpawnContext,
+          loadResult,
+          preReplyUpdates: capturedPreReplyUpdates,
+          postReplyUpdates: capturedPostReplyUpdates,
+          client,
+        });
+      } else {
+        // Drivers with `afterLoad` perform ownership verification before
+        // committing fork markers or consuming pending overrides; drivers
+        // without `afterLoad` still verify ownership before registering.
+        await this.opts.assertNotExternallyLocked(nativeId);
+      }
 
       if (this.disposed || client.isClosed) {
         throw new AgentControlError(
@@ -1616,10 +1952,22 @@ export class AcpManagedSessionController {
       this.runtimes.set(nativeId, runtime);
       return runtime;
     } catch (err) {
+      const externalLockClose =
+        (err instanceof AgentControlError && err.code === "session_busy") ||
+        isBusyAcpLoadError(err);
+      if (externalLockClose) {
+        const capture = this.opts.prepareIdleRelease?.(nativeId);
+        capture?.();
+      }
       this.retainClosingClient(nativeId, client);
       client.close();
       this.connectingClients.delete(client);
-      this.opts.onRuntimeClosed?.(nativeId, client.pid);
+      this.opts.onRuntimeClosed?.(
+        nativeId,
+        client.pid,
+        undefined,
+        externalLockClose ? { externalLock: true } : undefined,
+      );
       if (err instanceof AgentControlError) {
         throw err;
       }
@@ -1816,6 +2164,8 @@ export class AcpManagedSessionController {
       if (
         this.runtimes.get(runtime.nativeId) !== runtime ||
         runtime.turnInFlight ||
+        runtime.dispatching ||
+        runtime.completingTurn ||
         this.getPendingEntriesForSession(runtime.nativeId).length > 0
       ) {
         return;
@@ -1825,7 +2175,9 @@ export class AcpManagedSessionController {
         return;
       }
       runtime.onIdleRelease?.();
-      this.teardownRuntime(runtime, true);
+      this.teardownRuntime(runtime, true, false, undefined, {
+        idleRelease: true,
+      });
     }, this.idleTimeoutMs);
     runtime.idleTimer.unref();
   }
@@ -1855,42 +2207,116 @@ export class AcpManagedSessionController {
     const terminalError = wasRunning
       ? (reason ?? `${this.opts.displayName} process closed unexpectedly`)
       : undefined;
+    const turnFinish = runtime.activeTurnFinish;
+    const unexpectedEvent: TurnFinishedEvent | undefined = wasTurnInFlight
+      ? {
+          nativeId: runtime.nativeId,
+          outcome: wasInterrupted ? "interrupted" : "failed",
+          ...(terminalError ? { reason: terminalError } : {}),
+        }
+      : undefined;
+    if (turnFinish && unexpectedEvent) {
+      // Preserve the authoritative terminal outcome synchronously BEFORE
+      // clearing `interruptRequested` so a concurrent rejected `promptPromise`
+      // microtask reports the exact same outcome (e.g. `"interrupted"` rather
+      // than `"failed"` after Stop + child exit) and waits for `teardownPromise`.
+      turnFinish.unexpectedCloseEvent = unexpectedEvent;
+    }
     runtime.turnInFlight = false;
+    runtime.completingTurn = false;
+    runtime.activeTurnFinish = undefined;
     runtime.interruptRequested = false;
     runtime.status = wasRunning ? "error" : "idle";
+    this.opts.onTurnEnded?.(runtime.nativeId);
     if (terminalError && runtime.journal) {
       runtime.journal.finish("failed", terminalError);
       void this.opts.onPollDisk(runtime.nativeId).catch(() => undefined);
     }
     this.runtimes.delete(runtime.nativeId);
     this.resolvePendingForRuntime(runtime, "expired");
-    this.retainClosingClient(runtime.nativeId, runtime.client);
+    const nativeId = runtime.nativeId;
+    const prevGuard = this.closingRuntimes.get(nativeId);
+    let resolveGuard!: () => void;
+    const guardPromise = new Promise<void>((resolve) => {
+      resolveGuard = resolve;
+    });
+    this.closingRuntimes.set(nativeId, guardPromise);
+    const exitDone = this.retainClosingClient(nativeId, runtime.client);
     // Let `onRuntimeClosed` own the post-close notification (`session_removed`
     // for fileless sessions or `session_upsert` for persisted sessions) so a
     // concurrent `onSessionChanged` never resurrects a removed fileless row.
     const notifyClose = this.opts.onRuntimeClosed
       ? Promise.resolve(
           this.opts.onRuntimeClosed(
-            runtime.nativeId,
+            nativeId,
             runtime.client.pid,
             terminalError,
           ),
         )
-      : this.opts.onSessionChanged(runtime.nativeId);
-    void notifyClose
-      .catch(() => undefined)
-      .finally(() => {
-        if (wasTurnInFlight) {
-          this.onTurnFinishedCb?.({
-            nativeId: runtime.nativeId,
-            outcome: wasInterrupted ? "interrupted" : "failed",
-            ...(terminalError ? { reason: terminalError } : {}),
-          });
+      : this.opts.onSessionChanged(nativeId);
+    const closeSettled = Promise.all([
+      prevGuard?.catch(() => undefined),
+      exitDone.catch(() => undefined),
+      notifyClose.catch(() => undefined),
+    ]).then(() => undefined);
+    // Expose `closeSettled` (NOT `guardPromise`) on `runtime.teardownPromise`
+    // so an in-flight `attachPromptCompletion` (e.g. closing during post-turn
+    // `onPollDisk` when `turnInFlight` is already false) awaits cleanup without
+    // deadlocking on its own `turnFinish.done` guard.
+    if (!runtime.teardownPromise) {
+      runtime.teardownPromise = closeSettled;
+    }
+    const awaitingCompletionFinish =
+      !unexpectedEvent && turnFinish && !turnFinish.notified;
+    if (awaitingCompletionFinish) {
+      const prevBeforeNotify = turnFinish.beforeNotify;
+      turnFinish.beforeNotify = () => {
+        prevBeforeNotify?.();
+        if (this.closingRuntimes.get(nativeId) === guardPromise) {
+          this.closingRuntimes.delete(nativeId);
         }
-      });
+      };
+    }
+    void (async () => {
+      await closeSettled;
+      if (awaitingCompletionFinish) {
+        // The retired turn already left `turnInFlight` and is still running
+        // post-turn polling in `attachPromptCompletion`; keep `closingRuntimes`
+        // (blocking `sendMessage`) until `beforeNotify` clears it right before
+        // `onTurnFinishedCb` runs, and resolve `guardPromise` right after so no
+        // replacement turn can finish ahead of the prior turn's notification.
+        await turnFinish.done;
+        if (this.closingRuntimes.get(nativeId) === guardPromise) {
+          this.closingRuntimes.delete(nativeId);
+        }
+        resolveGuard();
+      } else {
+        if (this.closingRuntimes.get(nativeId) === guardPromise) {
+          this.closingRuntimes.delete(nativeId);
+        }
+        if (unexpectedEvent) {
+          if (turnFinish) {
+            this.emitTurnFinishedOnce(turnFinish, unexpectedEvent);
+          } else if (!this.disposed) {
+            this.onTurnFinishedCb?.(unexpectedEvent);
+          }
+        }
+        resolveGuard();
+      }
+      if (
+        !this.disposed &&
+        !this.opts.onRuntimeClosed &&
+        !this.hasClosingRuntime(nativeId)
+      ) {
+        void this.opts.onSessionChanged(nativeId).catch(() => undefined);
+      }
+    })();
   }
 
-  private retainClosingClient(nativeId: string, client: AcpClient): void {
+  private retainClosingClient(
+    nativeId: string,
+    client: AcpClient,
+  ): Promise<void> {
     const pid = client.pid;
     if (pid !== undefined) {
       this.closingPids.add(pid);
@@ -1908,6 +2334,7 @@ export class AcpManagedSessionController {
         }
       });
     this.trackClosingClient(nativeId, client, exitDone);
+    return exitDone;
   }
 
   private trackClosingClient(
@@ -1939,7 +2366,11 @@ export class AcpManagedSessionController {
     emitSessionChange: boolean,
     immediate = false,
     terminalError?: string,
-  ): void {
+    closeOptions?: { idleRelease?: boolean; externalLock?: boolean },
+  ): Promise<void> {
+    if (runtime.teardownPromise) {
+      return runtime.teardownPromise;
+    }
     this.clearIdleTimer(runtime);
     if (runtime.pollDebounceTimer) {
       clearTimeout(runtime.pollDebounceTimer);
@@ -1951,29 +2382,10 @@ export class AcpManagedSessionController {
     this.resolvePendingForRuntime(runtime, "expired");
     const pid = runtime.client.pid;
     const nativeId = runtime.nativeId;
-    const notifyClosed = () => {
-      if (this.opts.onRuntimeClosed) {
-        void Promise.resolve(
-          this.opts.onRuntimeClosed(nativeId, pid, terminalError),
-        ).catch(() => undefined);
-      } else if (emitSessionChange && !this.disposed) {
-        void this.opts.onSessionChanged(nativeId).catch(() => undefined);
-      }
-    };
-    const retainUntilExit = (closeGracefully: boolean) => {
+    const retainUntilExit = (closeGracefully: boolean): Promise<void> => {
       if (pid !== undefined) {
         this.closingPids.add(pid);
       }
-      const finalizeClose = () => {
-        if (pid !== undefined) {
-          this.closingPids.delete(pid);
-        }
-        this.releaseClosingClient(nativeId, runtime.client);
-        if (this.closingRuntimes.get(nativeId) === closePromise) {
-          this.closingRuntimes.delete(nativeId);
-        }
-        notifyClosed();
-      };
       const closePromise = (
         closeGracefully
           ? runtime.client
@@ -1987,15 +2399,51 @@ export class AcpManagedSessionController {
               runtime.client.close();
               return runtime.client.waitForExit().catch(() => undefined);
             })()
-      ).finally(finalizeClose);
+      )
+        .then(async () => {
+          if (pid !== undefined) {
+            this.closingPids.delete(pid);
+          }
+          if (this.opts.onRuntimeClosed) {
+            await Promise.resolve(
+              this.opts.onRuntimeClosed(
+                nativeId,
+                pid,
+                terminalError,
+                closeOptions,
+              ),
+            ).catch(() => undefined);
+          } else if (emitSessionChange && !this.disposed) {
+            await this.opts.onSessionChanged(nativeId).catch(() => undefined);
+          }
+        })
+        .finally(() => {
+          if (pid !== undefined) {
+            this.closingPids.delete(pid);
+          }
+          this.releaseClosingClient(nativeId, runtime.client);
+          if (this.closingRuntimes.get(nativeId) === closePromise) {
+            this.closingRuntimes.delete(nativeId);
+          }
+          // Re-publish final capability state AFTER clearing closing guards so
+          // `configureSession` is not stuck `false` until the next periodic rescan.
+          if (
+            emitSessionChange &&
+            !this.disposed &&
+            !this.hasClosingRuntime(nativeId)
+          ) {
+            void this.opts.onSessionChanged(nativeId).catch(() => undefined);
+          }
+        });
+      runtime.teardownPromise = closePromise;
       this.trackClosingClient(nativeId, runtime.client, closePromise);
       this.closingRuntimes.set(nativeId, closePromise);
+      return closePromise;
     };
     if (immediate || runtime.client.isClosed) {
-      retainUntilExit(false);
-    } else {
-      retainUntilExit(true);
+      return retainUntilExit(false);
     }
+    return retainUntilExit(true);
   }
 
   private getPendingEntriesForSession(

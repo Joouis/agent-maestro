@@ -308,7 +308,10 @@ export class IdleSessionConfigs {
     const config = mergeConfigValues({
       model: current.model,
       effort: current.effort,
-      permissionMode: current.permissionMode === "plan" ? "plan" : undefined,
+      permissionMode:
+        current.permissionMode === "plan" || current.permissionMode === "off"
+          ? current.permissionMode
+          : undefined,
     });
     if (config) {
       this.saved.set(id, { revision, config });
