@@ -802,7 +802,7 @@ export function SessionConfigToolbar({
         <span
           data-testid="next-turn-config-label"
           title="Configuration changes apply to queued and subsequent turns, not the active turn"
-          className="ml-0.5 inline-flex shrink-0 text-[10px] font-medium text-slate-400 dark:text-slate-500"
+          className="ml-0.5 hidden shrink-0 text-[10px] font-medium text-slate-400 @sm:inline-flex dark:text-slate-500"
         >
           Next turn
         </span>
