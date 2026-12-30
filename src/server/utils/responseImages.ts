@@ -128,14 +128,126 @@ function hasSinglePngHeader(source: Buffer): boolean {
   return false;
 }
 
-function thumbnail(bytes: Uint8Array, retry: boolean, work: ImageWorkBudget) {
-  if (bytes.byteLength > work.bytes) {
-    return;
+// Reject progressive (SOF2) and multi-frame JPEGs before jpeg-js decodes them:
+// jpeg-js has no scan-count limit for progressive scans.
+function isSingleBaselineJpeg(source: Buffer): boolean {
+  if (source.length < 4 || source[0] !== 0xff || source[1] !== 0xd8) {
+    return false;
   }
-  work.bytes -= bytes.byteLength;
+  let offset = 2;
+  let frames = 0;
+  while (offset < source.length) {
+    if (source[offset] !== 0xff) {
+      return false;
+    }
+    while (offset < source.length && source[offset] === 0xff) {
+      offset++;
+    }
+    if (offset >= source.length) {
+      return false;
+    }
+    const marker = source[offset++];
+    if (marker === 0x00 || marker === 0xd8) {
+      return false;
+    }
+    if (marker === 0xd9) {
+      return false;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    if (offset + 2 > source.length) {
+      return false;
+    }
+    const length = source.readUInt16BE(offset);
+    if (length < 2 || offset + length > source.length) {
+      return false;
+    }
+    if (marker === 0xda) {
+      return frames === 1;
+    }
+    if (marker === 0xc0 || marker === 0xc1) {
+      frames++;
+      if (frames > 1) {
+        return false;
+      }
+    } else if (
+      marker >= 0xc2 &&
+      marker <= 0xcf &&
+      marker !== 0xc4 &&
+      marker !== 0xc8 &&
+      marker !== 0xcc
+    ) {
+      return false;
+    }
+    offset += length;
+  }
+  return false;
+}
+
+function downsampleRgba(
+  src: Uint8Array,
+  srcWidth: number,
+  srcHeight: number,
+  dst: Uint8Array,
+  dstWidth: number,
+  dstHeight: number,
+) {
+  // Exact fractional box/area averaging preserves thin 1px UI lines at >2x
+  // downscale ratios and weights RGB by alpha to avoid dark fringes on PNGs.
+  const xRatio = srcWidth / dstWidth;
+  const yRatio = srcHeight / dstHeight;
+  for (let y = 0; y < dstHeight; y++) {
+    const sy0 = y * yRatio;
+    const sy1 = Math.min(srcHeight, (y + 1) * yRatio);
+    const iy0 = Math.floor(sy0);
+    const iy1 = Math.min(srcHeight - 1, Math.ceil(sy1) - 1);
+    for (let x = 0; x < dstWidth; x++) {
+      const sx0 = x * xRatio;
+      const sx1 = Math.min(srcWidth, (x + 1) * xRatio);
+      const ix0 = Math.floor(sx0);
+      const ix1 = Math.min(srcWidth - 1, Math.ceil(sx1) - 1);
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      let area = 0;
+      for (let sy = iy0; sy <= iy1; sy++) {
+        const wy = Math.min(sy + 1, sy1) - Math.max(sy, sy0);
+        const row = sy * srcWidth;
+        for (let sx = ix0; sx <= ix1; sx++) {
+          const wx = Math.min(sx + 1, sx1) - Math.max(sx, sx0);
+          const weight = wx * wy;
+          const index = 4 * (row + sx);
+          const alpha = src[index + 3] / 255;
+          const premul = weight * alpha;
+          r += src[index] * premul;
+          g += src[index + 1] * premul;
+          b += src[index + 2] * premul;
+          a += premul;
+          area += weight;
+        }
+      }
+      const out = 4 * (y * dstWidth + x);
+      if (a > 0) {
+        dst[out] = Math.round(r / a);
+        dst[out + 1] = Math.round(g / a);
+        dst[out + 2] = Math.round(b / a);
+        dst[out + 3] = Math.round((a / area) * 255);
+      } else {
+        dst[out] = 0;
+        dst[out + 1] = 0;
+        dst[out + 2] = 0;
+        dst[out + 3] = 0;
+      }
+    }
+  }
+}
+
+function thumbnail(bytes: Uint8Array, retry: boolean, work: ImageWorkBudget) {
   const source = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const jpeg = source[0] === 0xff && source[1] === 0xd8;
-  if (!jpeg && !hasSinglePngHeader(source)) {
+  if (jpeg ? !isSingleBaselineJpeg(source) : !hasSinglePngHeader(source)) {
     return;
   }
   const { width, height, orientation } = imageSize(source);
@@ -153,15 +265,20 @@ function thumbnail(bytes: Uint8Array, retry: boolean, work: ImageWorkBudget) {
     (retry ? 512 : 768) / Math.max(width, height),
     (retry ? 384 : 576) / Math.min(width, height),
   );
-  if (scale >= 1 || width * height > work.pixels) {
+  if (
+    scale >= 1 ||
+    width * height > work.pixels ||
+    bytes.byteLength > work.bytes
+  ) {
     return;
   }
   // Charge failed decodes too, and share this allowance with the retry.
+  work.bytes -= bytes.byteLength;
   work.pixels -= width * height;
   const image = jpeg
     ? decode(source, {
         maxResolutionInMP: 10,
-        maxMemoryUsageInMB: 128,
+        maxMemoryUsageInMB: 256,
         tolerantDecoding: false,
       })
     : PNG.sync.read(source);
@@ -173,31 +290,7 @@ function thumbnail(bytes: Uint8Array, retry: boolean, work: ImageWorkBudget) {
   const out = jpeg
     ? { width: w, height: h, data: Buffer.alloc(w * h * 4) }
     : new PNG({ width: w, height: h });
-  // Bilinear sampling at pixel centers keeps fine UI strokes visible.
-  const pixels = image.data;
-  for (let y = 0; y < h; y++) {
-    const sy = ((y + 0.5) * height) / h - 0.5;
-    const top = Math.floor(sy),
-      fy = sy - top;
-    const bottom = Math.min(top + 1, height - 1);
-    for (let x = 0; x < w; x++) {
-      const sx = ((x + 0.5) * width) / w - 0.5;
-      const left = Math.floor(sx),
-        fx = sx - left;
-      const right = Math.min(left + 1, width - 1);
-      const a = 4 * (top * width + left),
-        b = 4 * (top * width + right);
-      const c = 4 * (bottom * width + left),
-        d = 4 * (bottom * width + right);
-      for (let channel = 0; channel < 4; channel++) {
-        const upper = pixels[a + channel] * (1 - fx) + pixels[b + channel] * fx;
-        const lower = pixels[c + channel] * (1 - fx) + pixels[d + channel] * fx;
-        out.data[4 * (y * w + x) + channel] = Math.round(
-          upper * (1 - fy) + lower * fy,
-        );
-      }
-    }
-  }
+  downsampleRgba(image.data, width, height, out.data, w, h);
   if (!(out instanceof PNG)) {
     return { data: encode(out, retry ? 65 : 82).data, mime: "image/jpeg" };
   }

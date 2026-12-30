@@ -287,4 +287,175 @@ suite("Copilot Responses image budget", () => {
       source.dispose();
     }
   });
+
+  test("skips interlaced PNGs before calling pngjs decode", async () => {
+    const image = new PNG({ width: 1024, height: 20 });
+    image.data.fill(255);
+    const valid = PNG.sync.write(image);
+    // Flip the IHDR interlace byte (offset 28) to Adam7 (1). Even with an
+    // invalid CRC, pngjs would only fail after parsing IHDR; the guard must
+    // reject it before PNG.sync.read is invoked at all.
+    const interlaced = Buffer.from(valid);
+    interlaced[28] = 1;
+    const parts = [interlaced, valid].map(
+      (data) => new vscode.LanguageModelDataPart(data, "image/png"),
+    );
+    const source = new vscode.CancellationTokenSource();
+    const read = PNG.sync.read;
+    let decoded = false;
+    try {
+      PNG.sync.read = (...args) => {
+        decoded = true;
+        return read(...args);
+      };
+      assert.strictEqual(
+        await shrinkHistoryImages(
+          [vscode.LanguageModelChatMessage.User(parts)],
+          source.token,
+          { budget: 1 },
+        ),
+        false,
+      );
+      assert.strictEqual(decoded, false);
+      assert.strictEqual(parts[0].data, interlaced);
+    } finally {
+      PNG.sync.read = read;
+      source.dispose();
+    }
+  });
+
+  test("skips progressive JPEGs without rejecting 0xFF 0xC2 inside metadata segments", async () => {
+    const baseline = encode(
+      { width: 1000, height: 800, data: Buffer.alloc(1000 * 800 * 4, 127) },
+      90,
+    ).data;
+    // Locate the SOF0 marker (0xFF 0xC0) by walking JPEG segments and swap it
+    // to SOF2 (0xFF 0xC2) to produce a progressive header that would otherwise
+    // enter jpeg-js.
+    const progressive = Buffer.from(baseline);
+    let sofOffset = -1;
+    for (let offset = 2; offset + 4 <= progressive.length;) {
+      assert.strictEqual(progressive[offset], 0xff);
+      const marker = progressive[offset + 1];
+      if (marker === 0xc0) {
+        sofOffset = offset + 1;
+        break;
+      }
+      offset += 2 + progressive.readUInt16BE(offset + 2);
+    }
+    assert.ok(sofOffset > 0);
+    progressive[sofOffset] = 0xc2;
+
+    // Insert a COM segment (0xFF 0xFE) whose payload contains raw bytes 0xFF 0xC2.
+    const comWithSof2Bytes = Buffer.from([0xff, 0xfe, 0x00, 0x04, 0xff, 0xc2]);
+    const baselineWithMetadata = Buffer.concat([
+      baseline.subarray(0, 2),
+      comWithSof2Bytes,
+      baseline.subarray(2),
+    ]);
+
+    const parts = [progressive, baselineWithMetadata, baseline].map(
+      (data) => new vscode.LanguageModelDataPart(data, "image/jpeg"),
+    );
+    const source = new vscode.CancellationTokenSource();
+    try {
+      assert.strictEqual(
+        await shrinkHistoryImages(
+          [vscode.LanguageModelChatMessage.User(parts)],
+          source.token,
+          { budget: 0 },
+        ),
+        true,
+      );
+      assert.strictEqual(parts[0].data, progressive);
+      assert.notStrictEqual(parts[1].data, baselineWithMetadata);
+      assert.deepStrictEqual(
+        [imageSize(parts[1].data).width, imageSize(parts[1].data).height],
+        [720, 576],
+      );
+      assert.strictEqual(parts[2].data, baseline);
+    } finally {
+      source.dispose();
+    }
+  });
+
+  test("area averaging preserves thin 1px strokes at >3x downscale", async () => {
+    const width = 2400;
+    const height = 60;
+    const image = new PNG({ width, height });
+    image.data.fill(255);
+    // Draw a single 1px black horizontal line at y = 30.
+    for (let x = 0; x < width; x++) {
+      const idx = 4 * (30 * width + x);
+      image.data[idx] = 0;
+      image.data[idx + 1] = 0;
+      image.data[idx + 2] = 0;
+    }
+    const original = PNG.sync.write(image, { filterType: 0, deflateLevel: 1 });
+    const parts = [original, original].map(
+      (data) => new vscode.LanguageModelDataPart(data, "image/png"),
+    );
+    const source = new vscode.CancellationTokenSource();
+    try {
+      assert.strictEqual(
+        await shrinkHistoryImages(
+          [vscode.LanguageModelChatMessage.User(parts)],
+          source.token,
+          { budget: 0 },
+        ),
+        true,
+      );
+      const resized = PNG.sync.read(Buffer.from(parts[0].data));
+      assert.strictEqual(resized.width, 768);
+      // Every column should darken the row covering y = 30 instead of skipping it.
+      let minChannel = 255;
+      for (let y = 0; y < resized.height; y++) {
+        minChannel = Math.min(
+          minChannel,
+          resized.data[4 * (y * resized.width + 100)],
+        );
+      }
+      assert.ok(
+        minChannel < 220,
+        `expected 1px dark line to darken resized row, got min channel ${minChannel}`,
+      );
+    } finally {
+      source.dispose();
+    }
+  });
+
+  test("skipped images do not consume the compressed byte work budget", async () => {
+    const alreadySmall = encode(
+      { width: 400, height: 300, data: Buffer.alloc(400 * 300 * 4, 127) },
+      95,
+    ).data;
+    const reducible = encode(
+      { width: 1000, height: 800, data: Buffer.alloc(1000 * 800 * 4, 127) },
+      95,
+    ).data;
+    const parts = [alreadySmall, reducible, reducible].map(
+      (data) => new vscode.LanguageModelDataPart(data, "image/jpeg"),
+    );
+    const work = { pixels: 10_000_000, bytes: reducible.length };
+    const source = new vscode.CancellationTokenSource();
+    try {
+      assert.strictEqual(
+        await shrinkHistoryImages(
+          [vscode.LanguageModelChatMessage.User(parts)],
+          source.token,
+          { budget: 0, work },
+        ),
+        true,
+      );
+      assert.strictEqual(parts[0].data, alreadySmall);
+      assert.notStrictEqual(parts[1].data, reducible);
+      assert.deepStrictEqual(
+        [imageSize(parts[1].data).width, imageSize(parts[1].data).height],
+        [720, 576],
+      );
+      assert.strictEqual(work.bytes, 0);
+    } finally {
+      source.dispose();
+    }
+  });
 });
