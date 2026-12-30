@@ -66,6 +66,7 @@ import {
   type ClaudeResultMessage,
   ClaudeStreamClient,
   type ClaudeStreamClientOptions,
+  ClaudeStreamError,
   isClaudeCliAvailable,
 } from "./claudeStreamClient";
 import {
@@ -442,6 +443,8 @@ interface ClaudeRuntimeState {
   cwd: string;
   status: SessionStatus;
   interruptRequested: boolean;
+  /** True while `sendMessage` is flushing deferred config overrides before writing the prompt. */
+  dispatching?: boolean;
   /** UUID of the active human turn dispatched by Agent Maestro (used to ignore unrelated background results). */
   activeUserMessageUuid?: string;
   idleTimer?: NodeJS.Timeout;
@@ -2062,6 +2065,8 @@ export class ClaudeDriver implements AgentDriver {
   private readonly sendAdmissions = new Map<string, number>();
   /** Per-session config overrides applied immediately on live runtimes or passed on next spawn. */
   private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  /** Config fields flushed on a live idle runtime before `sendUserMessageConfirmed`, retained until prompt write succeeds so a pre-dispatch close or write failure restores them for retry. */
+  private readonly unconfirmedFlushConfig = new Map<string, SessionConfig>();
   private readonly idleConfigs = new IdleSessionConfigs();
   /** Live config captured from `initialize` / control responses for active runtimes. */
   private readonly runtimeConfigSnapshots = new Map<string, SessionConfig>();
@@ -2637,13 +2642,24 @@ export class ClaudeDriver implements AgentDriver {
           deleteSession: false,
         };
       } else {
+        const isConfigTransitioning =
+          Boolean(runtime.dispatching) ||
+          (this.sendAdmissions.get(base.nativeId) ?? 0) > 0 ||
+          this.spawningRuntimes.has(base.nativeId) ||
+          this.pendingRuntimes.has(base.nativeId);
         capabilities = {
           ...MANAGED_CLAUDE_CAPABILITIES,
           forkSession: canFork,
-          renameSession: runtime.status !== "running" && pending.length === 0,
+          renameSession:
+            runtime.status !== "running" &&
+            !runtime.dispatching &&
+            pending.length === 0,
           configureSession:
-            runtime.status !== "running" && pending.length === 0,
-          deleteSession: canDelete,
+            !isConfigTransitioning &&
+            pending.length === 0 &&
+            status !== "waiting_approval" &&
+            status !== "waiting_question",
+          deleteSession: canDelete && !runtime.dispatching,
         };
       }
     } else if (lock?.state === "busy") {
@@ -2653,9 +2669,19 @@ export class ClaudeDriver implements AgentDriver {
         deleteSession: false,
       };
     } else {
+      const isConfigTransitioning =
+        (this.sendAdmissions.get(base.nativeId) ?? 0) > 0 ||
+        this.spawningRuntimes.has(base.nativeId) ||
+        this.pendingRuntimes.has(base.nativeId);
       capabilities = {
         ...DISCOVERED_CLAUDE_CAPABILITIES,
         forkSession: canFork,
+        configureSession:
+          !isConfigTransitioning &&
+          pending.length === 0 &&
+          status !== "running" &&
+          status !== "waiting_approval" &&
+          status !== "waiting_question",
         deleteSession: canDelete,
       };
     }
@@ -4010,7 +4036,9 @@ export class ClaudeDriver implements AgentDriver {
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
-          "Claude driver has been disposed",
+          this.disposed
+            ? "Claude driver has been disposed"
+            : "Claude Code process closed before message could be sent",
         );
       }
 
@@ -4081,7 +4109,6 @@ export class ClaudeDriver implements AgentDriver {
         capabilities: {
           ...MANAGED_CLAUDE_CAPABILITIES,
           renameSession: false,
-          configureSession: false,
         },
         ...(initialConfig ? { config: initialConfig } : {}),
         createdAt: nowIso,
@@ -4258,6 +4285,7 @@ export class ClaudeDriver implements AgentDriver {
       const runtime = await this.ensureSessionRuntime(nativeId);
       if (
         runtime.status === "running" ||
+        runtime.dispatching ||
         this.getPendingInteractions(nativeId).length > 0
       ) {
         throw new AgentControlError(
@@ -4287,6 +4315,7 @@ export class ClaudeDriver implements AgentDriver {
       }
       if (
         currentRuntime.status === "running" ||
+        currentRuntime.dispatching ||
         this.getPendingInteractions(nativeId).length > 0
       ) {
         throw new AgentControlError(
@@ -4297,6 +4326,8 @@ export class ClaudeDriver implements AgentDriver {
       if (owners.has(nativeId)) {
         this.clearIdleTimer(currentRuntime);
         this.runtimes.delete(nativeId);
+        this.runtimeConfigSnapshots.delete(nativeId);
+        this.unconfirmedFlushConfig.delete(nativeId);
         this.retainClosingClient(nativeId, currentRuntime.client);
         currentRuntime.client.close();
         void this.emitSessionUpdateForThread(nativeId);
@@ -4305,6 +4336,108 @@ export class ClaudeDriver implements AgentDriver {
 
       this.crashedSessions.delete(nativeId);
       this.clearIdleTimer(runtime);
+      const pendingBeforeTurn = this.pendingConfigOverrides.get(nativeId);
+      let flushedPreDispatch: SessionConfig | undefined;
+      const restoreUnconfirmedFlush = (): void => {
+        const toRestore =
+          this.unconfirmedFlushConfig.get(nativeId) ?? flushedPreDispatch;
+        this.unconfirmedFlushConfig.delete(nativeId);
+        flushedPreDispatch = undefined;
+        if (!toRestore || Object.keys(toRestore).length === 0) {
+          return;
+        }
+        const restored = applySessionSelection(
+          toRestore,
+          this.pendingConfigOverrides.get(nativeId),
+        );
+        if (restored) {
+          this.pendingConfigOverrides.set(nativeId, restored);
+        }
+      };
+      if (pendingBeforeTurn) {
+        runtime.dispatching = true;
+        try {
+          const appliedFlush = await this.applyLiveConfigPatch(
+            nativeId,
+            runtime,
+            pendingBeforeTurn,
+            {
+              filePath: await this.resolveFilePath(nativeId),
+              clearFailedFields: true,
+              rescheduleIdle: false,
+            },
+          );
+          if (Object.keys(appliedFlush).length > 0) {
+            flushedPreDispatch = { ...appliedFlush };
+            this.unconfirmedFlushConfig.set(nativeId, { ...appliedFlush });
+          }
+          // Re-check external owners after awaited config RPCs while still
+          // holding `runtime.dispatching` so a terminal that ran
+          // `claude --resume <id>` during the flush cannot collide with prompt dispatch.
+          const postFlushOwners = await this.scanExternalSessionOwners();
+          const postFlushRuntime = this.runtimes.get(nativeId);
+          if (
+            this.disposed ||
+            postFlushRuntime !== runtime ||
+            !postFlushRuntime.client.isOpen
+          ) {
+            restoreUnconfirmedFlush();
+            if (postFlushOwners.has(nativeId)) {
+              void this.emitSessionUpdateForThread(nativeId);
+              throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+            }
+            void this.emitSessionUpdateForThread(nativeId);
+            throw new AgentControlError(
+              "runtime_unavailable",
+              "Claude Code process closed before message could be sent",
+            );
+          }
+          if (postFlushOwners.has(nativeId)) {
+            restoreUnconfirmedFlush();
+            this.clearIdleTimer(postFlushRuntime);
+            this.runtimes.delete(nativeId);
+            this.runtimeConfigSnapshots.delete(nativeId);
+            this.retainClosingClient(nativeId, postFlushRuntime.client);
+            postFlushRuntime.client.close();
+            void this.emitSessionUpdateForThread(nativeId);
+            throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+          }
+        } catch (error) {
+          runtime.dispatching = false;
+          if (
+            this.runtimes.get(nativeId) !== runtime ||
+            !runtime.client.isOpen
+          ) {
+            restoreUnconfirmedFlush();
+          } else if (this.getPendingInteractions(nativeId).length === 0) {
+            this.scheduleIdleRelease(runtime, false);
+          }
+          throw error;
+        }
+        runtime.dispatching = false;
+        const refreshedRuntime = this.runtimes.get(nativeId);
+        if (
+          this.disposed ||
+          refreshedRuntime !== runtime ||
+          !refreshedRuntime.client.isOpen
+        ) {
+          restoreUnconfirmedFlush();
+          void this.emitSessionUpdateForThread(nativeId);
+          throw new AgentControlError(
+            "runtime_unavailable",
+            "Claude Code process closed before message could be sent",
+          );
+        }
+        if (
+          refreshedRuntime.status === "running" ||
+          this.getPendingInteractions(nativeId).length > 0
+        ) {
+          throw new AgentControlError(
+            "turn_in_progress",
+            "A turn is already running; wait for completion or interrupt first",
+          );
+        }
+      }
       const turnUuid = randomUUID();
       runtime.journal = this.beginTurn(nativeId, text, refreshed);
       runtime.interruptRequested = false;
@@ -4312,19 +4445,38 @@ export class ClaudeDriver implements AgentDriver {
       runtime.activeUserMessageUuid = turnUuid;
       try {
         await runtime.client.sendUserMessageConfirmed(text, turnUuid);
+        this.unconfirmedFlushConfig.delete(nativeId);
         this.idleConfigs.forget(nativeId);
       } catch (error) {
         if (runtime.activeUserMessageUuid === turnUuid) {
           runtime.activeUserMessageUuid = undefined;
           runtime.status = "idle";
+        }
+        const uncertain = error instanceof ClaudePromptWriteError;
+        if (
+          this.runtimes.get(nativeId) !== runtime ||
+          !runtime.client.isOpen ||
+          uncertain
+        ) {
+          restoreUnconfirmedFlush();
+          if (this.runtimes.get(nativeId) === runtime) {
+            this.clearIdleTimer(runtime);
+            this.runtimes.delete(nativeId);
+            this.runtimeConfigSnapshots.delete(nativeId);
+            this.retainClosingClient(nativeId, runtime.client);
+            runtime.client.close();
+          }
+          void this.emitSessionUpdateForThread(nativeId);
+        } else {
+          // Prompt write failed before closing the still-open child; restore
+          // flushed overrides if the child subsequently closes before retry.
+          restoreUnconfirmedFlush();
           this.scheduleIdleRelease(runtime);
         }
         throw new AgentControlError(
           "runtime_unavailable",
           error instanceof Error ? error.message : String(error),
-          error instanceof ClaudePromptWriteError
-            ? { uncertainDispatch: true }
-            : undefined,
+          uncertain ? { uncertainDispatch: true } : undefined,
         );
       }
 
@@ -4334,6 +4486,9 @@ export class ClaudeDriver implements AgentDriver {
       const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
       if (remaining <= 0) {
         this.sendAdmissions.delete(nativeId);
+        if (!this.disposed) {
+          void this.emitSessionUpdateForThread(nativeId);
+        }
       } else {
         this.sendAdmissions.set(nativeId, remaining);
       }
@@ -4641,7 +4796,11 @@ export class ClaudeDriver implements AgentDriver {
     return `${config?.model ?? ""}\0${config?.effort ?? ""}\0${config?.permissionMode ?? ""}`;
   }
 
-  private assertSafeForMutation(nativeId: string, action: string): void {
+  private assertSafeForMutation(
+    nativeId: string,
+    action: string,
+    options?: { allowRunningTurn?: boolean },
+  ): void {
     if (this.disposed) {
       throw new AgentControlError(
         "runtime_unavailable",
@@ -4653,10 +4812,11 @@ export class ClaudeDriver implements AgentDriver {
       throw new AgentControlError("session_busy", ATTACHED_LOCK_REASON);
     }
     const runtime = this.runtimes.get(nativeId);
+    const hasPending = this.getPendingInteractions(nativeId).length > 0;
     if (
-      runtime &&
-      (runtime.status === "running" ||
-        this.getPendingInteractions(nativeId).length > 0)
+      hasPending ||
+      runtime?.dispatching ||
+      (!options?.allowRunningTurn && runtime && runtime.status === "running")
     ) {
       throw new AgentControlError(
         "turn_in_progress",
@@ -5536,6 +5696,9 @@ export class ClaudeDriver implements AgentDriver {
         current.delete(client);
         if (current.size === 0) {
           this.closingClientsBySession.delete(nativeId);
+          if (!this.disposed) {
+            void this.emitSessionUpdateForThread(nativeId);
+          }
         }
       });
   }
@@ -6091,6 +6254,8 @@ export class ClaudeDriver implements AgentDriver {
     if (runtime) {
       if (
         runtime.status === "running" ||
+        runtime.dispatching ||
+        (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
         this.getPendingInteractions(nativeId).length > 0
       ) {
         throw new AgentControlError(
@@ -6340,6 +6505,7 @@ export class ClaudeDriver implements AgentDriver {
     this.lastEmittedState.delete(nativeId);
     this.crashedSessions.delete(nativeId);
     this.pendingConfigOverrides.delete(nativeId);
+    this.unconfirmedFlushConfig.delete(nativeId);
     this.runtimeConfigSnapshots.delete(nativeId);
     this.idleConfigs.forget(nativeId);
 
@@ -6459,6 +6625,7 @@ export class ClaudeDriver implements AgentDriver {
     this.lastEmittedState.clear();
     this.crashedSessions.clear();
     this.pendingConfigOverrides.clear();
+    this.unconfirmedFlushConfig.clear();
     this.idleConfigs.clear();
     this.runtimeConfigSnapshots.clear();
     this.configCatalogCache = undefined;
@@ -6635,14 +6802,6 @@ export class ClaudeDriver implements AgentDriver {
     if (!this.isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    if (await this.isCrossOsMountCanonical()) {
-      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
-    }
-    const available = await this.ensureCliAvailable();
-    if (!available) {
-      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
-    }
-    await this.assertNotCaseMismatchedMutation(nativeId);
     if (
       patch.permissionMode !== undefined &&
       !CLAUDE_VALID_PERMISSION_MODES.has(patch.permissionMode)
@@ -6685,6 +6844,9 @@ export class ClaudeDriver implements AgentDriver {
         : {}),
     };
 
+    // Register into `configChains` / `activeConfigUpdates` synchronously BEFORE
+    // any await so a concurrent `sendMessage` / queue auto-drain cannot slip
+    // ahead of an in-flight mid-turn permission downgrade.
     const prev = this.configChains.get(nativeId) ?? Promise.resolve();
     const run = prev
       .catch(() => undefined)
@@ -6709,32 +6871,59 @@ export class ClaudeDriver implements AgentDriver {
     }
   }
 
-  private async performUpdateSessionConfig(
+  private async persistPreTurnForkModeIfNeeded(
     nativeId: string,
-    patch: UpdateSessionConfigInput,
-  ): Promise<UnifiedSession> {
-    this.assertSafeForMutation(nativeId, "change configuration");
-    const owners = await this.scanExternalSessionOwners();
-    if (owners.has(nativeId)) {
-      void this.emitSessionUpdateForThread(nativeId);
-      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
-    }
-
-    const filePath = await this.resolveFilePath(nativeId);
+    filePath: string | undefined,
+    mode: string,
+  ): Promise<void> {
     if (!filePath) {
-      throw new AgentControlError("session_not_found", "Session not found");
+      return;
     }
+    const indexedBefore = await this.indexFileMetadata(filePath);
+    if (!indexedBefore?.forkSafeMode || indexedBefore.hasPostForkTurn) {
+      return;
+    }
+    const configRecord = `${JSON.stringify({
+      type: "podium-fork-config",
+      sessionId: nativeId,
+      podiumForkExplicitMode: mode,
+    })}\n`;
+    try {
+      await this.appendJsonlRecordSafely(filePath, configRecord);
+    } catch (err) {
+      if (err instanceof AgentControlError) {
+        throw err;
+      }
+      throw new AgentControlError(
+        "runtime_unavailable",
+        `Failed to persist Claude fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    this.metaCache.delete(filePath);
+    const activeForCfg = this.activeTails.get(nativeId);
+    if (activeForCfg) {
+      await this.pollActiveTail(activeForCfg, false);
+    }
+  }
 
-    this.assertSafeForMutation(nativeId, "change configuration");
-
+  private async applyLiveConfigPatch(
+    nativeId: string,
+    runtime: ClaudeRuntimeState,
+    patch: UpdateSessionConfigInput,
+    options: {
+      filePath?: string;
+      clearFailedFields?: boolean;
+      rescheduleIdle: boolean;
+    },
+  ): Promise<SessionConfig> {
     const applied: SessionConfig = {};
-    const runtime = this.runtimes.get(nativeId);
-    if (runtime && runtime.client.isOpen) {
-      this.clearIdleTimer(runtime);
-      const recordApplied = () => {
-        if (!applied.model && !applied.effort && !applied.permissionMode) {
-          return;
-        }
+    const preRequestPermissionMode =
+      this.runtimeConfigSnapshots.get(nativeId)?.permissionMode;
+    let failedField: keyof SessionConfig | undefined;
+    let ambiguousPermissionTimeout = false;
+    this.clearIdleTimer(runtime);
+    const recordApplied = () => {
+      if (applied.model || applied.effort || applied.permissionMode) {
         const nextRuntimeConfig = applySessionSelection(
           this.runtimeConfigSnapshots.get(nativeId),
           applied,
@@ -6742,129 +6931,279 @@ export class ClaudeDriver implements AgentDriver {
         if (nextRuntimeConfig) {
           this.runtimeConfigSnapshots.set(nativeId, nextRuntimeConfig);
         }
-        // Clear any pending override fields now acknowledged by the live process
-        // so closed/external sessions always follow native JSONL truth.
-        const existingPending = this.pendingConfigOverrides.get(nativeId);
-        if (existingPending) {
-          const remaining: SessionConfig = {
-            ...(existingPending.model && applied.model === undefined
-              ? { model: existingPending.model }
-              : {}),
-            ...(existingPending.effort && applied.effort === undefined
-              ? { effort: existingPending.effort }
-              : {}),
-            ...(existingPending.permissionMode &&
-            applied.permissionMode === undefined
-              ? { permissionMode: existingPending.permissionMode }
-              : {}),
-          };
-          if (Object.keys(remaining).length > 0) {
-            this.pendingConfigOverrides.set(nativeId, remaining);
-          } else {
-            this.pendingConfigOverrides.delete(nativeId);
-          }
-        }
-      };
-      try {
-        if (patch.model !== undefined) {
-          const resolved = await runtime.client.setModel(patch.model);
-          applied.model = resolved ?? patch.model;
-        }
-        if (patch.permissionMode !== undefined) {
-          // Confirm the live runtime transition FIRST so a rejected mode
-          // change is never persisted on disk as if it had succeeded.
-          const resolvedMode = await runtime.client.setPermissionMode(
-            patch.permissionMode,
-          );
-          if (resolvedMode && resolvedMode !== patch.permissionMode) {
-            applied.permissionMode = resolvedMode;
-            throw new Error(
-              `Claude Code remained in "${resolvedMode}" instead of "${patch.permissionMode}"`,
-            );
-          }
-          const confirmedMode = resolvedMode ?? patch.permissionMode;
-          applied.permissionMode = confirmedMode;
-          const indexedBefore = await this.indexFileMetadata(filePath);
-          if (indexedBefore?.forkSafeMode && !indexedBefore.hasPostForkTurn) {
-            const configRecord = `${JSON.stringify({
-              type: "podium-fork-config",
-              sessionId: nativeId,
-              podiumForkExplicitMode: confirmedMode,
-            })}\n`;
-            try {
-              await this.appendJsonlRecordSafely(filePath, configRecord);
-            } catch (err) {
-              throw new AgentControlError(
-                "runtime_unavailable",
-                `Failed to persist Claude fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
-            this.metaCache.delete(filePath);
-            const activeForCfg = this.activeTails.get(nativeId);
-            if (activeForCfg) {
-              await this.pollActiveTail(activeForCfg, false);
-            }
-          }
-        }
-        if (patch.effort !== undefined) {
-          await runtime.client.applyFlagSettings({ effortLevel: patch.effort });
-          applied.effort = patch.effort;
-        }
-        recordApplied();
-      } catch (error) {
-        // Persist any fields that succeeded before a later field failed so
-        // Podium stays synchronized with the live Claude process.
-        recordApplied();
-        if (applied.model || applied.effort || applied.permissionMode) {
-          void this.emitSessionUpdateForThread(nativeId);
-        }
-        if (error instanceof AgentControlError) {
-          throw error;
-        }
-        throw new AgentControlError(
-          "unsupported",
-          error instanceof Error
-            ? error.message
-            : "Failed to apply Claude configuration change",
+        // Retain live-applied overrides until a prompt is actually dispatched
+        // (or the runtime gracefully releases via `scheduleIdleRelease`, which
+        // hands them off to `idleConfigs`). That way, if a partial flush
+        // confirms `permissionMode: "plan"` and a later field rejects while the
+        // child stays open, an unexpected child exit before retry still
+        // restores the accepted selection instead of silently reverting to
+        // broader permissions.
+        const nextUnconfirmed = applySessionSelection(
+          this.unconfirmedFlushConfig.get(nativeId),
+          applied,
         );
-      } finally {
-        if (
-          this.runtimes.get(nativeId) === runtime &&
-          runtime.status !== "running" &&
-          this.getPendingInteractions(nativeId).length === 0
-        ) {
-          this.scheduleIdleRelease(runtime, Object.keys(applied).length > 0);
+        if (nextUnconfirmed) {
+          this.unconfirmedFlushConfig.set(nativeId, nextUnconfirmed);
         }
       }
-    } else {
-      // If this is a pre-turn fork and the user explicitly changed permissionMode,
-      // persist it to disk BEFORE publishing in memory so restrictive choices
-      // (e.g. `plan`) cannot succeed in UI without reaching disk.
-      if (patch.permissionMode !== undefined) {
-        const indexedBefore = await this.indexFileMetadata(filePath);
-        if (indexedBefore?.forkSafeMode && !indexedBefore.hasPostForkTurn) {
-          const configRecord = `${JSON.stringify({
-            type: "podium-fork-config",
-            sessionId: nativeId,
-            podiumForkExplicitMode: patch.permissionMode,
-          })}\n`;
-          try {
-            await this.appendJsonlRecordSafely(filePath, configRecord);
-          } catch (err) {
-            if (err instanceof AgentControlError) {
-              throw err;
-            }
-            throw new AgentControlError(
-              "runtime_unavailable",
-              `Failed to persist Claude fork permissionMode: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-          this.metaCache.delete(filePath);
-          const activeForCfg = this.activeTails.get(nativeId);
-          if (activeForCfg) {
-            await this.pollActiveTail(activeForCfg, false);
-          }
+      const existingPending = this.pendingConfigOverrides.get(nativeId);
+      if (existingPending) {
+        const dropStaleEffort =
+          applied.model !== undefined && patch.effort === undefined;
+        const remaining: SessionConfig = {
+          ...(existingPending.model &&
+          applied.model === undefined &&
+          !(options.clearFailedFields && failedField === "model")
+            ? { model: existingPending.model }
+            : {}),
+          ...(existingPending.effort &&
+          !dropStaleEffort &&
+          applied.effort === undefined &&
+          !(options.clearFailedFields && failedField === "effort")
+            ? { effort: existingPending.effort }
+            : {}),
+          ...(existingPending.permissionMode &&
+          applied.permissionMode === undefined &&
+          !(options.clearFailedFields && failedField === "permissionMode")
+            ? { permissionMode: existingPending.permissionMode }
+            : {}),
+        };
+        if (Object.keys(remaining).length > 0) {
+          this.pendingConfigOverrides.set(nativeId, remaining);
+        } else {
+          this.pendingConfigOverrides.delete(nativeId);
         }
+      }
+    };
+
+    try {
+      if (patch.model !== undefined) {
+        failedField = "model";
+        const resolved = await runtime.client.setModel(patch.model);
+        applied.model = resolved ?? patch.model;
+        failedField = undefined;
+      }
+      if (patch.permissionMode !== undefined) {
+        failedField = "permissionMode";
+        // Confirm the live runtime transition FIRST so a rejected mode
+        // change is never persisted on disk as if it had succeeded.
+        let resolvedMode: string | undefined;
+        try {
+          resolvedMode = await runtime.client.setPermissionMode(
+            patch.permissionMode,
+          );
+        } catch (permErr) {
+          // If `set_permission_mode` timed out (ambiguous outcome: the child
+          // may already have switched modes while its response was lost), do
+          // not leave a potentially more permissive idle child alive for reuse.
+          if (
+            permErr instanceof ClaudeStreamError &&
+            permErr.code === "timeout" &&
+            this.runtimes.get(nativeId) === runtime
+          ) {
+            ambiguousPermissionTimeout = true;
+            delete applied.model;
+            delete applied.effort;
+            delete applied.permissionMode;
+            this.clearIdleTimer(runtime);
+            this.runtimes.delete(nativeId);
+            this.runtimeConfigSnapshots.delete(nativeId);
+            this.unconfirmedFlushConfig.delete(nativeId);
+            this.retainClosingClient(nativeId, runtime.client);
+            runtime.client.close();
+            throw Object.assign(permErr, { runtimeEvicted: true });
+          }
+          throw permErr;
+        }
+        if (resolvedMode && resolvedMode !== patch.permissionMode) {
+          applied.permissionMode = resolvedMode;
+          throw new Error(
+            `Claude Code remained in "${resolvedMode}" instead of "${patch.permissionMode}"`,
+          );
+        }
+        const confirmedMode = resolvedMode ?? patch.permissionMode;
+        failedField = undefined;
+        // Persist pre-turn fork mode BEFORE marking `permissionMode` applied so
+        // a disk failure keeps `permissionMode` pending AND closes the diverged
+        // idle child so retry cannot run without the durable fork marker.
+        let runtimeEvicted = false;
+        try {
+          await this.persistPreTurnForkModeIfNeeded(
+            nativeId,
+            options.filePath,
+            confirmedMode,
+          );
+        } catch (persistErr) {
+          // The idle child is being discarded, so clear `applied` so any
+          // already-applied model stays pending for the replacement runtime.
+          delete applied.model;
+          delete applied.effort;
+          delete applied.permissionMode;
+          if (this.runtimes.get(nativeId) === runtime) {
+            this.clearIdleTimer(runtime);
+            this.runtimes.delete(nativeId);
+            this.runtimeConfigSnapshots.delete(nativeId);
+            this.unconfirmedFlushConfig.delete(nativeId);
+            this.retainClosingClient(nativeId, runtime.client);
+            runtime.client.close();
+            runtimeEvicted = true;
+          }
+          throw Object.assign(
+            persistErr instanceof Error
+              ? persistErr
+              : new Error(String(persistErr)),
+            { runtimeEvicted },
+          );
+        }
+        applied.permissionMode = confirmedMode;
+      }
+      if (patch.effort !== undefined) {
+        failedField = "effort";
+        await runtime.client.applyFlagSettings({ effortLevel: patch.effort });
+        applied.effort = patch.effort;
+        failedField = undefined;
+      }
+      recordApplied();
+      return applied;
+    } catch (error) {
+      const runtimeClosed =
+        this.runtimes.get(nativeId) !== runtime || !runtime.client.isOpen;
+      if (runtimeClosed) {
+        // The child exited mid-flush (e.g. after confirming `permissionMode: "plan"`
+        // and before/during `applyFlagSettings`). Preserve acknowledged fields —
+        // and on a transport close error also keep the interrupted field — in
+        // `pendingConfigOverrides` so a retry spawns with the full requested config.
+        delete applied.model;
+        delete applied.effort;
+        delete applied.permissionMode;
+        if (error instanceof ClaudeStreamError && error.code === "closed") {
+          failedField = undefined;
+        }
+      }
+      // Persist any fields that succeeded before a later field failed so
+      // Podium stays synchronized with the live Claude process.
+      recordApplied();
+      if (
+        ambiguousPermissionTimeout &&
+        preRequestPermissionMode === "plan" &&
+        this.pendingConfigOverrides.get(nativeId)?.permissionMode === undefined
+      ) {
+        // Evicting a timed-out child drops its live `plan` snapshot (and
+        // `idleConfigs` is cleared on prompt dispatch). Preserve `plan` as a
+        // pending override so the replacement child restores Plan instead of
+        // spawning with broader default permissions.
+        const restored = applySessionSelection(
+          this.pendingConfigOverrides.get(nativeId),
+          { permissionMode: "plan" },
+        );
+        if (restored) {
+          this.pendingConfigOverrides.set(nativeId, restored);
+        }
+      }
+      if (
+        runtimeClosed ||
+        applied.model ||
+        applied.effort ||
+        applied.permissionMode ||
+        (options.clearFailedFields && failedField) ||
+        Boolean(
+          typeof error === "object" &&
+          error !== null &&
+          "runtimeEvicted" in error &&
+          (error as { runtimeEvicted?: boolean }).runtimeEvicted,
+        )
+      ) {
+        void this.emitSessionUpdateForThread(nativeId);
+      }
+      if (error instanceof AgentControlError) {
+        throw error;
+      }
+      const isTransportClose =
+        error instanceof ClaudeStreamError && error.code === "closed";
+      throw new AgentControlError(
+        isTransportClose ? "runtime_unavailable" : "unsupported",
+        error instanceof Error
+          ? error.message
+          : "Failed to apply Claude configuration change",
+      );
+    } finally {
+      if (
+        options.rescheduleIdle &&
+        this.runtimes.get(nativeId) === runtime &&
+        runtime.status !== "running" &&
+        this.getPendingInteractions(nativeId).length === 0
+      ) {
+        this.scheduleIdleRelease(runtime, Object.keys(applied).length > 0);
+      }
+    }
+  }
+
+  private async performUpdateSessionConfig(
+    nativeId: string,
+    patch: UpdateSessionConfigInput,
+  ): Promise<UnifiedSession> {
+    if (this.disposed) {
+      throw new AgentControlError(
+        "runtime_unavailable",
+        "Claude driver has been disposed",
+      );
+    }
+    if (await this.isCrossOsMountCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    const available = await this.ensureCliAvailable();
+    if (!available) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    await this.assertNotCaseMismatchedMutation(nativeId);
+    this.assertSafeForMutation(nativeId, "change configuration", {
+      allowRunningTurn: true,
+    });
+    const owners = await this.scanExternalSessionOwners();
+    if (owners.has(nativeId)) {
+      void this.emitSessionUpdateForThread(nativeId);
+      throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+    }
+
+    const filePath = await this.resolveFilePath(nativeId);
+    const createdEntry = this.createdSessions.get(nativeId);
+    if (!filePath && !createdEntry) {
+      throw new AgentControlError("session_not_found", "Session not found");
+    }
+
+    this.assertSafeForMutation(nativeId, "change configuration", {
+      allowRunningTurn: true,
+    });
+
+    const runtime = this.runtimes.get(nativeId);
+    const isRunningTurn = Boolean(
+      runtime && runtime.client.isOpen && runtime.status === "running",
+    );
+    if (runtime && runtime.client.isOpen && !isRunningTurn) {
+      // Merge any earlier mid-turn deferred overrides with this idle edit so
+      // model/effort/permission stay coherent on the live child.
+      const effectivePatch =
+        applySessionSelection(
+          this.pendingConfigOverrides.get(nativeId),
+          patch,
+        ) ?? patch;
+      await this.applyLiveConfigPatch(nativeId, runtime, effectivePatch, {
+        filePath,
+        clearFailedFields: true,
+        rescheduleIdle: true,
+      });
+    } else {
+      // Cold offline path persists pre-turn fork mode BEFORE publishing in
+      // memory so restrictive choices reach disk. While a turn is running on a
+      // live child, defer disk persistence until `applyLiveConfigPatch` confirms
+      // `setPermissionMode` before the next turn so an unconfirmed mode is
+      // never written to disk.
+      if (!isRunningTurn && patch.permissionMode !== undefined) {
+        await this.persistPreTurnForkModeIfNeeded(
+          nativeId,
+          filePath,
+          patch.permissionMode,
+        );
       }
 
       const nextPending = applySessionSelection(
@@ -6890,17 +7229,26 @@ export class ClaudeDriver implements AgentDriver {
           active.lastMtimeMs,
           undefined,
         )
-      : await (async () => {
-          const indexed = await this.indexFileMetadata(filePath);
-          return indexed
-            ? this.decorateSession(
-                indexed.session,
-                indexed.lastTurnSignal,
-                indexed.mtimeMs,
-                undefined,
-              )
-            : undefined;
-        })();
+      : filePath
+        ? await (async () => {
+            const indexed = await this.indexFileMetadata(filePath);
+            return indexed
+              ? this.decorateSession(
+                  indexed.session,
+                  indexed.lastTurnSignal,
+                  indexed.mtimeMs,
+                  undefined,
+                )
+              : undefined;
+          })()
+        : createdEntry
+          ? this.decorateSession(
+              createdEntry,
+              undefined,
+              Date.parse(createdEntry.updatedAt) || this.now(),
+              undefined,
+            )
+          : undefined;
     if (!updated) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
@@ -7159,7 +7507,9 @@ export class ClaudeDriver implements AgentDriver {
         client.close();
         throw new AgentControlError(
           "runtime_unavailable",
-          "Claude driver has been disposed",
+          this.disposed
+            ? "Claude driver has been disposed"
+            : "Claude Code process closed before message could be sent",
         );
       }
 
@@ -7237,7 +7587,40 @@ export class ClaudeDriver implements AgentDriver {
       }
       throw new AgentControlError(
         "runtime_unavailable",
-        "Claude driver has been disposed",
+        this.disposed
+          ? "Claude driver has been disposed"
+          : "Claude Code process closed before message could be sent",
+      );
+    }
+
+    if (
+      pendingOverride?.permissionMode !== undefined &&
+      effectivePermissionMode
+    ) {
+      this.connectingClients.add(client);
+      try {
+        await this.persistPreTurnForkModeIfNeeded(
+          nativeId,
+          filePath,
+          effectivePermissionMode,
+        );
+      } catch (persistErr) {
+        this.retainClosingClient(nativeId, client);
+        client.close();
+        throw persistErr;
+      } finally {
+        this.connectingClients.delete(client);
+      }
+    }
+
+    if (this.disposed || !client.isOpen) {
+      this.retainClosingClient(nativeId, client);
+      client.close();
+      throw new AgentControlError(
+        "runtime_unavailable",
+        this.disposed
+          ? "Claude driver has been disposed"
+          : "Claude Code process closed before message could be sent",
       );
     }
 
@@ -7623,6 +8006,17 @@ export class ClaudeDriver implements AgentDriver {
         this.clearIdleTimer(runtime);
         this.runtimes.delete(nativeId);
         this.runtimeConfigSnapshots.delete(nativeId);
+        const unconfirmed = this.unconfirmedFlushConfig.get(nativeId);
+        this.unconfirmedFlushConfig.delete(nativeId);
+        if (unconfirmed && Object.keys(unconfirmed).length > 0) {
+          const restored = applySessionSelection(
+            unconfirmed,
+            this.pendingConfigOverrides.get(nativeId),
+          );
+          if (restored) {
+            this.pendingConfigOverrides.set(nativeId, restored);
+          }
+        }
         this.retainClosingClient(nativeId, client);
         affectedThreads.add(nativeId);
         if (runtime.status === "running" && !runtime.interruptRequested) {
@@ -7740,6 +8134,7 @@ export class ClaudeDriver implements AgentDriver {
       }
       if (
         runtime.status === "running" ||
+        runtime.dispatching ||
         this.getPendingInteractions(runtime.nativeId).length > 0
       ) {
         return;
@@ -7752,6 +8147,7 @@ export class ClaudeDriver implements AgentDriver {
         runtime.idleMessageId,
         this.runtimeConfigSnapshots.get(runtime.nativeId),
       );
+      this.unconfirmedFlushConfig.delete(runtime.nativeId);
       this.runtimes.delete(runtime.nativeId);
       this.runtimeConfigSnapshots.delete(runtime.nativeId);
       this.retainClosingClient(runtime.nativeId, runtime.client);

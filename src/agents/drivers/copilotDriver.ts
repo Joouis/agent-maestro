@@ -57,10 +57,13 @@ import {
 import {
   AcpClient,
   type AcpClientOptions,
+  AcpRpcError,
   type AcpTransport,
 } from "./acpClient";
 import {
+  IdleSessionConfigs,
   type ParsedAcpSessionConfigState,
+  applySessionSelection,
   formatEffortLabel,
   mergeConfigValues,
   parseAcpConfigOptionsList,
@@ -132,6 +135,23 @@ const MANAGED_COPILOT_CAPABILITIES: AgentCapabilities = {
 };
 
 const COPILOT_DANGEROUS_PERMISSION_VALUES = new Set(["on"]);
+
+const COPILOT_PERMISSION_RANK: Record<string, number> = {
+  off: 0,
+  auto: 1,
+  on: 2,
+};
+
+function isCopilotPermissionDowngrade(
+  nextMode: string,
+  priorMode: string | undefined,
+  safeMode: string | undefined,
+): boolean {
+  const baseline = priorMode ?? safeMode ?? "off";
+  const nextRank = COPILOT_PERMISSION_RANK[nextMode] ?? 2;
+  const baselineRank = COPILOT_PERMISSION_RANK[baseline] ?? 0;
+  return nextRank < baselineRank;
+}
 
 const COPILOT_FALLBACK_EFFORTS: readonly SessionConfigOption[] = [
   { value: "low", label: "Low" },
@@ -1262,6 +1282,17 @@ export class CopilotDriver implements AgentDriver {
   private configProbeFailedAt = 0;
   /** Per-session config overrides queued for `session/set_config_option` upon load or applied immediately on live runtimes. */
   private readonly pendingConfigOverrides = new Map<string, SessionConfig>();
+  /** Pending overrides verified in `beforePrompt` and consumed strictly in `onPromptDispatched` after `startPrompt` writes the frame. */
+  private readonly pendingDispatchConsume = new Map<
+    string,
+    { applied: SessionConfig; clearStaleEffort: boolean }
+  >();
+  /** Permission mode already confirmed on the live runtime (via `afterLoad` or idle PATCH) that must fail closed if a trailing `session/update` reverts it before `startPrompt`. */
+  private readonly confirmedLivePermission = new Map<string, string>();
+  /** Config fields replayed during `afterLoad` and consumed from `pendingConfigOverrides` so `beforePrompt` does not repeat RPCs, retained until `onPromptDispatched` so a pre-dispatch close restores them for retry. */
+  private readonly unconfirmedReplayConfig = new Map<string, SessionConfig>();
+  /** Turn-count-gated restrictive idle permissionMode (`"off"`) preserved across ordinary idle release when no external turn ran. */
+  private readonly idleConfigs = new IdleSessionConfigs();
   /** Latest ACP configOptions state observed per live session. */
   private readonly acpConfigBySession = new Map<
     string,
@@ -1328,6 +1359,7 @@ export class CopilotDriver implements AgentDriver {
       assertNotExternallyLocked: async (nativeId) => {
         const lock = await this.inspectExternalLock(nativeId);
         if (lock.busy) {
+          this.clearElevatedPendingOnExternalLock(nativeId);
           void this.emitSessionUpdate(nativeId);
           throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
         }
@@ -1399,12 +1431,61 @@ export class CopilotDriver implements AgentDriver {
           CopilotWorkspaceMeta | undefined;
         const isPreTurnFork = preCtx?.isPreTurnFork === true;
 
-        const pending = this.pendingConfigOverrides.get(nativeId);
-        const requiredForkPermissionMode = isPreTurnFork
-          ? (pending?.permissionMode ??
-            workspaceMeta?.forkExplicitMode ??
+        // Capture the Windows `.cmd` wrapper's single live lock PID BEFORE
+        // checking external ownership. If multiple live candidate PIDs appeared
+        // in the startup window, ownership is ambiguous (e.g. wrapper child +
+        // external terminal) — do NOT exempt either so the ownership check fails
+        // closed as `session_busy`.
+        if (info.usesWindowsCmdWrapper) {
+          const preExisting =
+            preCtx?.preExistingPids instanceof Set
+              ? (preCtx.preExistingPids as Set<number>)
+              : new Set<number>();
+          const ownedPids = this.managed.getOwnedPids();
+          const entries = await this.readLockEntries(nativeId);
+          const minTs = info.spawnStartedAtMs - WRAPPER_PID_WINDOW_MS;
+          const maxTs = info.loadResolvedAtMs + WRAPPER_PID_WINDOW_MS;
+          const candidates = entries.filter(
+            (entry) =>
+              !preExisting.has(entry.pid) &&
+              !ownedPids.has(entry.pid) &&
+              entry.mtimeMs >= minTs &&
+              entry.mtimeMs <= maxTs &&
+              this.isPidAliveFn(entry.pid),
+          );
+          if (candidates.length === 1) {
+            let set = this.extraOwnedPidsBySession.get(nativeId);
+            if (!set) {
+              set = new Set();
+              this.extraOwnedPidsBySession.set(nativeId, set);
+            }
+            set.add(candidates[0].pid);
+          }
+        }
+
+        // Verify external ownership BEFORE replaying config or writing fork
+        // downgrade markers so an external CLI that took ownership during
+        // `session/load` never mutates fork metadata or drops queued selections.
+        const postLoadLock = await this.inspectExternalLock(nativeId);
+        if (postLoadLock.busy) {
+          this.clearElevatedPendingOnExternalLock(nativeId);
+          void this.emitSessionUpdate(nativeId);
+          throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+        }
+
+        const queued = this.pendingConfigOverrides.get(nativeId);
+        const restored = this.idleConfigs.get(
+          nativeId,
+          this.getCopilotIdleRevision(nativeId),
+        );
+        const pending = applySessionSelection(restored, queued);
+        const forkEffectiveBaseline = isPreTurnFork
+          ? (workspaceMeta?.forkExplicitMode ??
             workspaceMeta?.forkSafeMode ??
             "off")
+          : undefined;
+        const requiredForkPermissionMode = isPreTurnFork
+          ? (pending?.permissionMode ?? forkEffectiveBaseline ?? "off")
           : pending?.permissionMode;
 
         const patchToApply: UpdateSessionConfigInput = {
@@ -1415,26 +1496,40 @@ export class CopilotDriver implements AgentDriver {
             : {}),
         };
 
+        const replayApplied: SessionConfig = {};
         if (
           patchToApply.model !== undefined ||
           patchToApply.effort !== undefined ||
           patchToApply.permissionMode !== undefined
         ) {
-          let replayApplied: SessionConfig = {};
+          const failureState: { failedField?: keyof SessionConfig } = {};
           try {
-            replayApplied = await this.applyCopilotAcpConfigPatch(
+            await this.applyCopilotAcpConfigPatch(
               nativeId,
               info.client,
               patchToApply,
+              replayApplied,
+              failureState,
             );
-            this.consumePendingOverrides(nativeId, replayApplied);
           } catch (error) {
             logger.warn(
               `[copilot] Failed to replay queued session config on load for ${nativeId}:`,
               error,
             );
             this.acpConfigBySession.delete(nativeId);
-            this.pendingConfigOverrides.delete(nativeId);
+            // The failed child is discarded, so keep already-applied and
+            // unattempted fields (especially restrictive `permissionMode: "off"`
+            // downgrades) pending for retry while dropping only the failing field.
+            if (
+              queued &&
+              this.pendingConfigOverrides.get(nativeId) === queued &&
+              failureState.failedField &&
+              queued[failureState.failedField] !== undefined
+            ) {
+              this.consumePendingOverrides(nativeId, {
+                [failureState.failedField]: queued[failureState.failedField],
+              });
+            }
             await this.pollSessionTail(nativeId, true).catch(() => undefined);
             this.lastEmittedState.delete(nativeId);
             void this.emitSessionUpdate(nativeId);
@@ -1450,34 +1545,9 @@ export class CopilotDriver implements AgentDriver {
           }
         }
 
-        // Capture Windows .cmd wrapper lock PIDs BEFORE final permission check so
-        // no await separates final permission verification from `startPrompt`.
-        if (info.usesWindowsCmdWrapper) {
-          const preExisting =
-            preCtx?.preExistingPids instanceof Set
-              ? (preCtx.preExistingPids as Set<number>)
-              : new Set<number>();
-          const entries = await this.readLockEntries(nativeId);
-          const minTs = info.spawnStartedAtMs - WRAPPER_PID_WINDOW_MS;
-          const maxTs = info.loadResolvedAtMs + WRAPPER_PID_WINDOW_MS;
-          for (const entry of entries) {
-            if (
-              !preExisting.has(entry.pid) &&
-              entry.mtimeMs >= minTs &&
-              entry.mtimeMs <= maxTs
-            ) {
-              let set = this.extraOwnedPidsBySession.get(nativeId);
-              if (!set) {
-                set = new Set();
-                this.extraOwnedPidsBySession.set(nativeId, set);
-              }
-              set.add(entry.pid);
-            }
-          }
-        }
-
-        // Fail-closed wire-order verification immediately before prompt dispatch
-        // when a fork permission guard or explicit pending permissionMode is required.
+        // Fail-closed wire-order verification before downgrade fork persistence
+        // and prompt dispatch when a fork permission guard or explicit pending
+        // permissionMode is required.
         if (requiredForkPermissionMode !== undefined) {
           let effectivePerm =
             this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
@@ -1502,6 +1572,75 @@ export class CopilotDriver implements AgentDriver {
                 `Copilot failed to confirm permission mode "${requiredForkPermissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
               );
             }
+          }
+        }
+
+        // At send time, persist ONLY strict permission downgrades to
+        // `workspace.yaml` (never send-time upgrades, so a failed/aborted send
+        // safely falls back to the narrower disk baseline without rollback).
+        if (isPreTurnFork && requiredForkPermissionMode !== undefined) {
+          const preCommitLock = await this.inspectExternalLock(nativeId);
+          if (preCommitLock.busy) {
+            this.clearElevatedPendingOnExternalLock(nativeId);
+            void this.emitSessionUpdate(nativeId);
+            throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+          }
+          try {
+            await this.persistPreTurnForkModeIfNeeded(
+              nativeId,
+              requiredForkPermissionMode,
+              { downgradesOnly: true },
+            );
+          } catch (persistErr) {
+            logger.warn(
+              `[copilot] Failed to persist fork explicit mode on load for ${nativeId}:`,
+              persistErr,
+            );
+            this.acpConfigBySession.delete(nativeId);
+            await this.pollSessionTail(nativeId, true).catch(() => undefined);
+            this.lastEmittedState.delete(nativeId);
+            void this.emitSessionUpdate(nativeId);
+            if (persistErr instanceof AgentControlError) {
+              throw persistErr;
+            }
+            throw new AgentControlError(
+              "unsupported",
+              persistErr instanceof Error
+                ? `Failed to apply queued Copilot configuration: ${persistErr.message}`
+                : "Failed to apply queued Copilot configuration",
+            );
+          }
+        }
+
+        // Re-verify effective permission mode synchronously after any
+        // post-RPC awaits so a trailing `session/update` revert aborts before
+        // `pendingConfigOverrides` is consumed.
+        if (requiredForkPermissionMode !== undefined) {
+          const postAwaitPerm =
+            this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+          if (postAwaitPerm !== requiredForkPermissionMode) {
+            throw new AgentControlError(
+              "unsupported",
+              `Copilot permission mode reverted to "${postAwaitPerm ?? "unknown"}" before prompt dispatch (expected "${requiredForkPermissionMode}")`,
+            );
+          }
+          this.confirmedLivePermission.set(
+            nativeId,
+            requiredForkPermissionMode,
+          );
+        }
+        // Consume fields already applied during `afterLoad` so `beforePrompt`
+        // does not repeat acknowledged RPCs on the same child, while retaining
+        // them in `unconfirmedReplayConfig` (and `confirmedLivePermission`)
+        // until `onPromptDispatched` so a pre-dispatch close restores them.
+        if (queued && this.pendingConfigOverrides.get(nativeId) === queued) {
+          if (Object.keys(replayApplied).length > 0) {
+            this.unconfirmedReplayConfig.set(nativeId, { ...replayApplied });
+            this.consumePendingOverrides(nativeId, replayApplied, {
+              clearStaleEffort:
+                replayApplied.model !== undefined &&
+                queued.effort === undefined,
+            });
           }
         }
       },
@@ -1582,26 +1721,35 @@ export class CopilotDriver implements AgentDriver {
           }
         }
 
-        // Capture Windows .cmd wrapper lock PIDs BEFORE final permission check so
-        // no await separates final permission verification from `startPrompt`.
+        // Capture the Windows .cmd wrapper's single live lock PID BEFORE
+        // verifying external ownership and final permission mode (skip if
+        // multiple live PIDs appeared ambiguously so ownership check fails
+        // closed with `session_busy`).
         if (info.usesWindowsCmdWrapper) {
+          const ownedPids = this.managed.getOwnedPids();
           const entries = await this.readLockEntries(nativeId);
           const minTs = info.spawnStartedAtMs - WRAPPER_PID_WINDOW_MS;
           const maxTs = info.createResolvedAtMs + WRAPPER_PID_WINDOW_MS;
-          for (const entry of entries) {
-            if (entry.mtimeMs >= minTs && entry.mtimeMs <= maxTs) {
-              let set = this.extraOwnedPidsBySession.get(nativeId);
-              if (!set) {
-                set = new Set();
-                this.extraOwnedPidsBySession.set(nativeId, set);
-              }
-              set.add(entry.pid);
+          const candidates = entries.filter(
+            (entry) =>
+              !ownedPids.has(entry.pid) &&
+              entry.mtimeMs >= minTs &&
+              entry.mtimeMs <= maxTs &&
+              this.isPidAliveFn(entry.pid),
+          );
+          if (candidates.length === 1) {
+            let set = this.extraOwnedPidsBySession.get(nativeId);
+            if (!set) {
+              set = new Set();
+              this.extraOwnedPidsBySession.set(nativeId, set);
             }
+            set.add(candidates[0].pid);
           }
         }
 
-        // Verify effective permission mode immediately before `startPrompt` dispatch
-        // (fail closed if missing/undefined OR reverted by a trailing notification).
+        // Verify effective permission mode BEFORE final external-ownership
+        // check, then re-verify effective permission mode synchronously right
+        // before `startPrompt` dispatch (fail closed on missing/reverted mode).
         let effectivePerm =
           this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
         if (effectivePerm !== targetPermission) {
@@ -1625,6 +1773,24 @@ export class CopilotDriver implements AgentDriver {
               `Copilot failed to confirm permission mode "${targetPermission}" (effective: ${effectivePerm ?? "unknown"})`,
             );
           }
+        }
+
+        // Verify external ownership after wrapper PID classification and any
+        // permission-confirmation RPC, immediately before final synchronous
+        // permission check and Turn 1 dispatch, so ambiguous Windows lock PIDs
+        // or a concurrent external writer fail closed.
+        const postCreateLock = await this.inspectExternalLock(nativeId);
+        if (postCreateLock.busy) {
+          throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+        }
+
+        const finalCreatePerm =
+          this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+        if (finalCreatePerm !== targetPermission) {
+          throw new AgentControlError(
+            "unsupported",
+            `Copilot permission mode reverted to "${finalCreatePerm ?? "unknown"}" before prompt dispatch (expected "${targetPermission}")`,
+          );
         }
 
         const effectiveConfig = mergeConfigValues(
@@ -1664,8 +1830,255 @@ export class CopilotDriver implements AgentDriver {
         (nativeId) => this.getTurnJournal(nativeId),
         this.newJournal,
       ),
+      beforePrompt: async (nativeId, client) => {
+        this.pendingDispatchConsume.delete(nativeId);
+        const pending = this.pendingConfigOverrides.get(nativeId);
+        const idlePerm = this.idleConfigs.get(
+          nativeId,
+          this.getCopilotIdleRevision(nativeId),
+        )?.permissionMode;
+        const workspaceMeta = await this.readWorkspaceMeta(nativeId);
+        const tail = this.activeTails.get(nativeId);
+        const isPreTurnFork = this.isPreTurnForkWorkspace(workspaceMeta, tail);
+        const forkRequiredPerm = isPreTurnFork
+          ? (workspaceMeta.forkExplicitMode ??
+            workspaceMeta.forkSafeMode ??
+            "off")
+          : undefined;
+        const confirmedPerm = this.confirmedLivePermission.get(nativeId);
+        const preRequestPerm =
+          confirmedPerm ??
+          this.acpConfigBySession.get(nativeId)?.current?.permissionMode ??
+          idlePerm;
+        const expectedPerm =
+          pending?.permissionMode ??
+          confirmedPerm ??
+          idlePerm ??
+          forkRequiredPerm;
+
+        const applied: SessionConfig = {};
+        const failureState: { failedField?: keyof SessionConfig } = {};
+        let preserveAllPending = false;
+        let skipConsumePerm = false;
+        let abortedForExternalLock = false;
+        try {
+          if (pending) {
+            const liveCurrent = this.acpConfigBySession.get(nativeId)?.current;
+            const diffPatch: UpdateSessionConfigInput = {};
+            if (
+              pending.model !== undefined &&
+              liveCurrent?.model !== pending.model
+            ) {
+              diffPatch.model = pending.model;
+            }
+            if (
+              pending.effort !== undefined &&
+              (diffPatch.model !== undefined ||
+                liveCurrent?.effort !== pending.effort)
+            ) {
+              diffPatch.effort = pending.effort;
+            }
+            if (
+              pending.permissionMode !== undefined &&
+              pending.permissionMode !== confirmedPerm &&
+              liveCurrent?.permissionMode !== pending.permissionMode
+            ) {
+              diffPatch.permissionMode = pending.permissionMode;
+            }
+            if (
+              diffPatch.model !== undefined ||
+              diffPatch.effort !== undefined ||
+              diffPatch.permissionMode !== undefined
+            ) {
+              await this.applyCopilotAcpConfigPatch(
+                nativeId,
+                client,
+                diffPatch,
+                applied,
+                failureState,
+              );
+              await this.pollSessionTail(nativeId, true).catch(() => undefined);
+            }
+            // At send time, persist ONLY strict permission downgrades on
+            // pre-turn forks (never upgrades, avoiding rollback complexity).
+            if (isPreTurnFork && pending.permissionMode !== undefined) {
+              try {
+                await this.persistPreTurnForkModeIfNeeded(
+                  nativeId,
+                  pending.permissionMode,
+                  { downgradesOnly: true },
+                );
+              } catch (persistErr) {
+                preserveAllPending = true;
+                client.close();
+                throw persistErr;
+              }
+            }
+          }
+
+          // End `beforePrompt` with one external-lock probe, followed by one
+          // synchronous check that the effective permission mode still matches.
+          const finalLock = await this.inspectExternalLock(nativeId);
+          if (finalLock.busy) {
+            preserveAllPending = true;
+            abortedForExternalLock = true;
+            this.clearElevatedPendingOnExternalLock(nativeId);
+            throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+          }
+
+          if (expectedPerm !== undefined) {
+            const finalPerm =
+              this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+            if (finalPerm !== expectedPerm) {
+              skipConsumePerm = true;
+              this.confirmedLivePermission.delete(nativeId);
+              if (pending?.permissionMode === undefined) {
+                const nextPending = applySessionSelection(
+                  this.pendingConfigOverrides.get(nativeId),
+                  { permissionMode: expectedPerm },
+                );
+                if (nextPending) {
+                  this.pendingConfigOverrides.set(nativeId, nextPending);
+                }
+              }
+              throw new AgentControlError(
+                "unsupported",
+                `Copilot permission mode reverted to "${finalPerm ?? "unknown"}" before prompt dispatch (expected "${expectedPerm}")`,
+              );
+            }
+          }
+
+          if (pending) {
+            this.pendingDispatchConsume.set(nativeId, {
+              applied: { ...pending },
+              clearStaleEffort:
+                pending.model !== undefined && pending.effort === undefined,
+            });
+          }
+        } catch (error) {
+          logger.warn(
+            `[copilot] Failed to apply deferred session config before prompt for ${nativeId}:`,
+            error,
+          );
+          // If a `permissionMode` RPC timed out (ambiguous outcome: the child
+          // may already have switched to a broader mode), close the child so a
+          // subsequent retry reloads with a clean explicit baseline.
+          const ambiguousPermTimeout =
+            failureState.failedField === "permissionMode" &&
+            error instanceof AcpRpcError &&
+            error.timedOut === true;
+          // If the child closed partway through `beforePrompt` (including on a
+          // timed-out `permissionMode` RPC), preserve acknowledged fields in
+          // `pendingConfigOverrides` so a retry reloads with the full selection.
+          const runtimeClosed =
+            client.isClosed || !this.managed.hasRuntime(nativeId);
+          if (ambiguousPermTimeout || runtimeClosed) {
+            delete applied.model;
+            delete applied.effort;
+            delete applied.permissionMode;
+            if (ambiguousPermTimeout) {
+              if (preRequestPerm === "off") {
+                // Preserve the last confirmed Manual (`"off"`) mode across the
+                // replacement `session/load` in case the server defaults broader
+                // (e.g. `"on"`), since `client.close()` bypasses `prepareIdleRelease`.
+                this.confirmedLivePermission.set(nativeId, "off");
+              }
+              client.close();
+            }
+            if (
+              runtimeClosed &&
+              !ambiguousPermTimeout &&
+              !(error instanceof AgentControlError) &&
+              !(error instanceof AcpRpcError && typeof error.code === "number")
+            ) {
+              failureState.failedField = undefined;
+            }
+          }
+          if (pending && !preserveAllPending) {
+            const toConsume: SessionConfig = { ...applied };
+            if (skipConsumePerm) {
+              delete toConsume.permissionMode;
+            }
+            if (
+              failureState.failedField &&
+              pending[failureState.failedField] !== undefined
+            ) {
+              toConsume[failureState.failedField] =
+                pending[failureState.failedField];
+            }
+            if (Object.keys(toConsume).length > 0) {
+              this.consumePendingOverrides(nativeId, toConsume, {
+                clearStaleEffort:
+                  applied.model !== undefined && pending.effort === undefined,
+              });
+            }
+          }
+          if (
+            ambiguousPermTimeout &&
+            preRequestPerm === "off" &&
+            this.pendingConfigOverrides.get(nativeId)?.permissionMode ===
+              undefined
+          ) {
+            const restored = applySessionSelection(
+              this.pendingConfigOverrides.get(nativeId),
+              { permissionMode: "off" },
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+          }
+          if (!abortedForExternalLock) {
+            await this.pollSessionTail(nativeId, true).catch(() => undefined);
+          }
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+          if (error instanceof AgentControlError) {
+            throw error;
+          }
+          throw new AgentControlError(
+            "unsupported",
+            error instanceof Error
+              ? `Failed to apply deferred Copilot configuration: ${error.message}`
+              : "Failed to apply deferred Copilot configuration",
+          );
+        }
+      },
       onTurnStart: (nativeId) => {
         this.lastErrorBySession.delete(nativeId);
+      },
+      onPromptDispatched: (nativeId) => {
+        const toConsume = this.pendingDispatchConsume.get(nativeId);
+        this.pendingDispatchConsume.delete(nativeId);
+        this.confirmedLivePermission.delete(nativeId);
+        this.unconfirmedReplayConfig.delete(nativeId);
+        if (toConsume) {
+          this.consumePendingOverrides(nativeId, toConsume.applied, {
+            clearStaleEffort: toConsume.clearStaleEffort,
+          });
+        }
+        this.idleConfigs.forget(nativeId);
+      },
+      prepareIdleRelease: (nativeId) => {
+        const revision = this.getCopilotIdleRevision(nativeId);
+        return () => {
+          const savedIdlePerm = this.idleConfigs.get(
+            nativeId,
+            revision,
+          )?.permissionMode;
+          const outstandingPerm =
+            this.pendingConfigOverrides.get(nativeId)?.permissionMode ??
+            this.confirmedLivePermission.get(nativeId) ??
+            (savedIdlePerm === "off"
+              ? "off"
+              : this.acpConfigBySession.get(nativeId)?.current?.permissionMode);
+          if (outstandingPerm === "off") {
+            this.idleConfigs.remember(nativeId, revision, {
+              permissionMode: "off",
+            });
+          } else {
+            this.idleConfigs.forget(nativeId);
+          }
+        };
       },
       onPromptError: async (nativeId, errorMessage) => {
         const hasDisk = await this.hasDisplayableDiskSession(nativeId);
@@ -1676,8 +2089,45 @@ export class CopilotDriver implements AgentDriver {
         return { fileless: false };
       },
       onRuntimeClosed: async (nativeId, _pid, terminalError, closeOpts) => {
+        const confirmedPerm = this.confirmedLivePermission.get(nativeId);
+        this.confirmedLivePermission.delete(nativeId);
+        const replayed = this.unconfirmedReplayConfig.get(nativeId);
+        this.unconfirmedReplayConfig.delete(nativeId);
         this.extraOwnedPidsBySession.delete(nativeId);
         this.acpConfigBySession.delete(nativeId);
+        this.pendingDispatchConsume.delete(nativeId);
+        if (closeOpts?.externalLock) {
+          if (replayed) {
+            const restored = applySessionSelection(
+              replayed,
+              this.pendingConfigOverrides.get(nativeId),
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+          }
+          this.clearElevatedPendingOnExternalLock(nativeId);
+        } else if (!closeOpts?.idleRelease) {
+          // Unexpected close before `onPromptDispatched` must re-queue both
+          // cold-replayed config (`model`/`effort`/`permissionMode`) and any
+          // confirmed idle-PATCH `permissionMode` for the replacement child,
+          // with any newer `pendingConfigOverrides` winning over older replay.
+          const restoreBase = applySessionSelection(
+            replayed,
+            confirmedPerm !== undefined
+              ? { permissionMode: confirmedPerm }
+              : undefined,
+          );
+          if (restoreBase) {
+            const restored = applySessionSelection(
+              restoreBase,
+              this.pendingConfigOverrides.get(nativeId),
+            );
+            if (restored) {
+              this.pendingConfigOverrides.set(nativeId, restored);
+            }
+          }
+        }
         await this.handlePostRuntimeClose(
           nativeId,
           terminalError,
@@ -3044,6 +3494,9 @@ export class CopilotDriver implements AgentDriver {
       const remaining = (this.sendAdmissions.get(nativeId) ?? 1) - 1;
       if (remaining <= 0) {
         this.sendAdmissions.delete(nativeId);
+        if (!this.disposed) {
+          void this.emitSessionUpdate(nativeId);
+        }
       } else {
         this.sendAdmissions.set(nativeId, remaining);
       }
@@ -3900,6 +4353,10 @@ export class CopilotDriver implements AgentDriver {
     this.lastErrorBySession.delete(nativeId);
     this.extraOwnedPidsBySession.delete(nativeId);
     this.pendingConfigOverrides.delete(nativeId);
+    this.pendingDispatchConsume.delete(nativeId);
+    this.confirmedLivePermission.delete(nativeId);
+    this.unconfirmedReplayConfig.delete(nativeId);
+    this.idleConfigs.forget(nativeId);
     this.acpConfigBySession.delete(nativeId);
   }
 
@@ -4305,6 +4762,10 @@ export class CopilotDriver implements AgentDriver {
     this.lastErrorBySession.clear();
     this.pendingTails.clear();
     this.pendingConfigOverrides.clear();
+    this.pendingDispatchConsume.clear();
+    this.confirmedLivePermission.clear();
+    this.unconfirmedReplayConfig.clear();
+    this.idleConfigs.clear();
     this.acpConfigBySession.clear();
     this.latestAcpCatalog = undefined;
     this.stopWatching();
@@ -4446,6 +4907,7 @@ export class CopilotDriver implements AgentDriver {
   private consumePendingOverrides(
     nativeId: string,
     applied: SessionConfig,
+    options?: { clearStaleEffort?: boolean },
   ): void {
     const prev = this.pendingConfigOverrides.get(nativeId);
     if (!prev) {
@@ -4455,7 +4917,7 @@ export class CopilotDriver implements AgentDriver {
     if (applied.model !== undefined) {
       delete remaining.model;
     }
-    if (applied.effort !== undefined) {
+    if (applied.effort !== undefined || options?.clearStaleEffort) {
       delete remaining.effort;
     }
     if (applied.permissionMode !== undefined) {
@@ -4468,11 +4930,41 @@ export class CopilotDriver implements AgentDriver {
     }
   }
 
+  private async persistPreTurnForkModeIfNeeded(
+    nativeId: string,
+    mode: string,
+    options?: { downgradesOnly?: boolean },
+  ): Promise<void> {
+    const wsMeta = await this.readWorkspaceMeta(nativeId);
+    const tail = await this.ensureTail(nativeId);
+    if (tail) {
+      await this.pollTail(tail, false);
+    }
+    if (!this.isPreTurnForkWorkspace(wsMeta, tail)) {
+      return;
+    }
+    if (wsMeta.forkExplicitMode === mode) {
+      return;
+    }
+    if (
+      options?.downgradesOnly &&
+      !isCopilotPermissionDowngrade(
+        mode,
+        wsMeta.forkExplicitMode,
+        wsMeta.forkSafeMode,
+      )
+    ) {
+      return;
+    }
+    await this.persistCopilotForkExplicitMode(nativeId, mode);
+  }
+
   private async applyCopilotAcpConfigPatch(
     nativeId: string,
     client: AcpClient,
     patch: UpdateSessionConfigInput,
     appliedOut: SessionConfig = {},
+    failureState?: { failedField?: keyof SessionConfig },
   ): Promise<SessionConfig> {
     const applyOne = async (configId: string, value: string) => {
       // Apply `res.configOptions` synchronously inside `onResult` (wire receive order)
@@ -4495,16 +4987,58 @@ export class CopilotDriver implements AgentDriver {
     };
 
     if (patch.model !== undefined) {
+      if (failureState) {
+        failureState.failedField = "model";
+      }
       await applyOne("model", patch.model);
+      const effectiveModel =
+        this.acpConfigBySession.get(nativeId)?.current?.model;
+      if (effectiveModel !== undefined && effectiveModel !== patch.model) {
+        throw new AgentControlError(
+          "unsupported",
+          `Copilot failed to confirm model "${patch.model}" (effective: ${effectiveModel})`,
+        );
+      }
       appliedOut.model = patch.model;
+      if (failureState) {
+        failureState.failedField = undefined;
+      }
     }
     if (patch.effort !== undefined) {
+      if (failureState) {
+        failureState.failedField = "effort";
+      }
       await applyOne("reasoning_effort", patch.effort);
+      const effectiveEffort =
+        this.acpConfigBySession.get(nativeId)?.current?.effort;
+      if (effectiveEffort !== undefined && effectiveEffort !== patch.effort) {
+        throw new AgentControlError(
+          "unsupported",
+          `Copilot failed to confirm reasoning effort "${patch.effort}" (effective: ${effectiveEffort})`,
+        );
+      }
       appliedOut.effort = patch.effort;
+      if (failureState) {
+        failureState.failedField = undefined;
+      }
     }
     if (patch.permissionMode !== undefined) {
+      if (failureState) {
+        failureState.failedField = "permissionMode";
+      }
       await applyOne("allow_all", patch.permissionMode);
+      const effectivePerm =
+        this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+      if (effectivePerm !== patch.permissionMode) {
+        throw new AgentControlError(
+          "unsupported",
+          `Copilot failed to confirm permission mode "${patch.permissionMode}" (effective: ${effectivePerm ?? "unknown"})`,
+        );
+      }
       appliedOut.permissionMode = patch.permissionMode;
+      if (failureState) {
+        failureState.failedField = undefined;
+      }
     }
     return appliedOut;
   }
@@ -4665,7 +5199,7 @@ export class CopilotDriver implements AgentDriver {
     // session-scoped calls use only that session's live ACP state + snapshot,
     // while agent-level calls (`nativeId === undefined`) use the probe default.
     const current = nativeId
-      ? mergeConfigValues(sessionCatalog?.current, session?.config)
+      ? applySessionSelection(sessionCatalog?.current, session?.config)
       : mergeConfigValues(sharedCatalog?.defaultCurrent);
 
     const rawModels =
@@ -4676,14 +5210,33 @@ export class CopilotDriver implements AgentDriver {
     if (current?.model && !models.some((m) => m.value === current.model)) {
       models.unshift({ value: current.model, label: current.model });
     }
-    const rawEfforts =
-      sessionCatalog && sessionCatalog.efforts.length > 0
+    const selectedModelMeta = current?.model
+      ? models.find((m) => m.value === current.model)
+      : undefined;
+    const pendingModelDiffers = Boolean(
+      sessionCatalog &&
+      current?.model &&
+      sessionCatalog.current?.model &&
+      current.model !== sessionCatalog.current.model,
+    );
+    const rawEfforts = pendingModelDiffers
+      ? selectedModelMeta?.supportedEfforts !== undefined
+        ? selectedModelMeta.supportedEfforts.map((value) => ({
+            value,
+            label: formatEffortLabel(value),
+          }))
+        : []
+      : sessionCatalog && sessionCatalog.efforts.length > 0
         ? sessionCatalog.efforts
         : sharedCatalog && sharedCatalog.efforts.length > 0
           ? sharedCatalog.efforts
           : COPILOT_FALLBACK_EFFORTS;
     const efforts = rawEfforts.slice();
-    if (current?.effort && !efforts.some((e) => e.value === current.effort)) {
+    if (
+      !pendingModelDiffers &&
+      current?.effort &&
+      !efforts.some((e) => e.value === current.effort)
+    ) {
       efforts.push({
         value: current.effort,
         label: formatEffortLabel(current.effort),
@@ -4727,13 +5280,6 @@ export class CopilotDriver implements AgentDriver {
     if (!isSafeNativeId(nativeId)) {
       throw new AgentControlError("session_not_found", "Session not found");
     }
-    if (await this.isCrossOsHomeCanonical()) {
-      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
-    }
-    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
-      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
-    }
-    await this.assertNotCaseMismatchedMutation(nativeId);
     if (
       patch.permissionMode !== undefined &&
       !COPILOT_VALID_PERMISSION_VALUES.has(patch.permissionMode)
@@ -4760,6 +5306,9 @@ export class CopilotDriver implements AgentDriver {
         ? { permissionMode: patch.permissionMode }
         : {}),
     };
+    // Register into `configChains` / `activeConfigUpdates` synchronously BEFORE
+    // any await so a concurrent `sendMessage` / queue auto-drain cannot slip
+    // ahead of an in-flight mid-turn permission downgrade.
     const prev = this.configChains.get(nativeId) ?? Promise.resolve();
     const run = prev
       .catch(() => undefined)
@@ -4794,17 +5343,27 @@ export class CopilotDriver implements AgentDriver {
         "Copilot driver has been disposed",
       );
     }
+    if (await this.isCrossOsHomeCanonical()) {
+      throw new AgentControlError("unsupported", CROSS_OS_MOUNT_WARNING);
+    }
+    if (!this.createTransportFn && !(await this.isCliAvailableCached())) {
+      throw new AgentControlError("runtime_unavailable", CLI_MISSING_REASON);
+    }
+    await this.assertNotCaseMismatchedMutation(nativeId);
     if (
       (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
-      this.managed.hasActiveTurn(nativeId)
+      this.managed.isTransitioning(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
     ) {
       throw new AgentControlError(
         "turn_in_progress",
-        "Cannot change configuration while a turn is running; wait for completion first",
+        "Cannot change configuration while a turn is starting or waiting for input; wait for completion first",
       );
     }
     const externalLock = await this.inspectExternalLock(nativeId);
     if (externalLock.busy) {
+      this.managed.retireIdleForExternalLock(nativeId);
+      this.clearElevatedPendingOnExternalLock(nativeId);
       void this.emitSessionUpdate(nativeId);
       throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
     }
@@ -4814,67 +5373,241 @@ export class CopilotDriver implements AgentDriver {
       throw new AgentControlError("session_not_found", "Session not found");
     }
 
-    const persistPreTurnForkMode = async (mode: string): Promise<void> => {
-      const wsMeta = await this.readWorkspaceMeta(nativeId);
-      const tail = await this.ensureTail(nativeId);
-      if (tail) {
-        await this.pollTail(tail, false);
-      }
-      if (this.isPreTurnForkWorkspace(wsMeta, tail)) {
-        await this.persistCopilotForkExplicitMode(nativeId, mode);
-      }
-    };
-
-    const appliedLive: SessionConfig = {};
-    let activeApply: { applied: true; result: void } | { applied: false };
-    try {
-      activeApply = await this.managed.withActiveClient(
-        nativeId,
-        async (client) => {
-          await this.applyCopilotAcpConfigPatch(
-            nativeId,
-            client,
-            patch,
-            appliedLive,
-          );
-        },
-      );
-    } catch (error) {
-      if (Object.keys(appliedLive).length > 0) {
-        this.consumePendingOverrides(nativeId, appliedLive);
-        await this.pollSessionTail(nativeId, true).catch(() => undefined);
-        this.lastEmittedState.delete(nativeId);
-        void this.emitSessionUpdate(nativeId);
-      }
-      if (error instanceof AgentControlError) {
-        throw error;
-      }
+    if (
+      (this.sendAdmissions.get(nativeId) ?? 0) > 0 ||
+      this.managed.isTransitioning(nativeId) ||
+      this.managed.getPendingInteractions(nativeId).length > 0
+    ) {
       throw new AgentControlError(
-        "unsupported",
-        error instanceof Error
-          ? error.message
-          : "Failed to apply Copilot configuration change",
+        "turn_in_progress",
+        "Cannot change configuration while a turn is starting or waiting for input; wait for completion first",
       );
     }
 
-    if (activeApply.applied) {
-      // Live runtime acknowledged the patch — persist pre-turn explicit mode
-      // only AFTER live RPC confirmation so a rejected mode is never saved.
-      if (appliedLive.permissionMode !== undefined) {
-        await persistPreTurnForkMode(appliedLive.permissionMode);
+    const appliedLive: SessionConfig = {};
+    const runtime = this.managed.getRuntime(nativeId);
+    if (
+      existingSnap.status === "waiting_approval" ||
+      existingSnap.status === "waiting_question" ||
+      (existingSnap.status === "running" && !runtime)
+    ) {
+      throw new AgentControlError(
+        "turn_in_progress",
+        "Cannot change configuration while a turn is waiting for input or running externally; wait for completion first",
+      );
+    }
+    const isRunningTurn = Boolean(
+      runtime && (runtime.turnInFlight || runtime.status === "running"),
+    );
+    let activeApply: { applied: true; result: void } | { applied: false } = {
+      applied: false,
+    };
+    if (!isRunningTurn) {
+      const existingPending = this.pendingConfigOverrides.get(nativeId);
+      const livePatch = applySessionSelection(existingPending, patch) ?? patch;
+      const preRequestPerm =
+        this.confirmedLivePermission.get(nativeId) ??
+        this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+      const failureState: { failedField?: keyof SessionConfig } = {};
+      try {
+        activeApply = await this.managed.withActiveClient(
+          nativeId,
+          async (client) => {
+            await this.applyCopilotAcpConfigPatch(
+              nativeId,
+              client,
+              livePatch,
+              appliedLive,
+              failureState,
+            );
+          },
+        );
+      } catch (error) {
+        const ambiguousPermTimeout =
+          failureState.failedField === "permissionMode" &&
+          error instanceof AcpRpcError &&
+          error.timedOut === true;
+        const runtimeClosed = !this.managed.hasRuntime(nativeId);
+        if (ambiguousPermTimeout || runtimeClosed) {
+          delete appliedLive.model;
+          delete appliedLive.effort;
+          delete appliedLive.permissionMode;
+          if (ambiguousPermTimeout) {
+            if (preRequestPerm === "off") {
+              this.confirmedLivePermission.set(nativeId, "off");
+            }
+            await this.managed
+              .releaseIdleRuntime(
+                nativeId,
+                "closing runtime after timed-out permission update",
+                { silent: true },
+              )
+              .catch(() => undefined);
+          }
+          if (
+            runtimeClosed &&
+            !ambiguousPermTimeout &&
+            !(error instanceof AgentControlError) &&
+            !(error instanceof AcpRpcError && typeof error.code === "number")
+          ) {
+            failureState.failedField = undefined;
+          }
+        }
+        const toConsume: SessionConfig = { ...appliedLive };
+        if (
+          failureState.failedField &&
+          patch[failureState.failedField] === undefined &&
+          existingPending?.[failureState.failedField] !== undefined
+        ) {
+          toConsume[failureState.failedField] =
+            existingPending[failureState.failedField];
+        }
+        if (Object.keys(toConsume).length > 0) {
+          this.consumePendingOverrides(nativeId, toConsume, {
+            clearStaleEffort:
+              appliedLive.model !== undefined && patch.effort === undefined,
+          });
+          await this.pollSessionTail(nativeId, true).catch(() => undefined);
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+        }
+        if (ambiguousPermTimeout && preRequestPerm === "off") {
+          const revision = this.getCopilotIdleRevision(nativeId);
+          this.idleConfigs.remember(nativeId, revision, {
+            permissionMode: "off",
+          });
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+        }
+        if (error instanceof AgentControlError) {
+          throw error;
+        }
+        throw new AgentControlError(
+          "unsupported",
+          error instanceof Error
+            ? error.message
+            : "Failed to apply Copilot configuration change",
+        );
       }
-      // Clear any queued override for applied fields so future external CLI edits
-      // are not shadowed after idle release.
-      this.consumePendingOverrides(nativeId, appliedLive);
+    }
+
+    if (activeApply.applied) {
       // Refresh disk tail in case `session/set_config_option` wrote a `session.model_change` event.
       await this.pollSessionTail(nativeId, true).catch(() => undefined);
-    } else {
-      // Offline branch: persist pre-turn mode BEFORE recording in-memory pending
-      // overrides so a write failure never leaves UI state ahead of disk.
-      if (patch.permissionMode !== undefined) {
-        await persistPreTurnForkMode(patch.permissionMode);
+      const liveRuntime = this.managed.getRuntime(nativeId);
+      if (!liveRuntime) {
+        const restored = applySessionSelection(
+          this.pendingConfigOverrides.get(nativeId),
+          appliedLive,
+        );
+        if (restored) {
+          this.pendingConfigOverrides.set(nativeId, restored);
+        }
+      } else {
+        const postPatchLock = await this.inspectExternalLock(nativeId);
+        if (postPatchLock.busy) {
+          const restored = applySessionSelection(
+            this.pendingConfigOverrides.get(nativeId),
+            appliedLive,
+          );
+          if (restored) {
+            this.pendingConfigOverrides.set(nativeId, restored);
+          }
+          this.managed.retireIdleForExternalLock(nativeId);
+          this.clearElevatedPendingOnExternalLock(nativeId);
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+          throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+        }
+        const expectedLivePerm = appliedLive.permissionMode;
+        if (expectedLivePerm !== undefined) {
+          const finalPerm =
+            this.acpConfigBySession.get(nativeId)?.current?.permissionMode;
+          if (finalPerm !== expectedLivePerm) {
+            const toConsume: SessionConfig = { ...appliedLive };
+            delete toConsume.permissionMode;
+            if (Object.keys(toConsume).length > 0) {
+              this.consumePendingOverrides(nativeId, toConsume, {
+                clearStaleEffort:
+                  appliedLive.model !== undefined && patch.effort === undefined,
+              });
+            }
+            const nextPending = applySessionSelection(
+              this.pendingConfigOverrides.get(nativeId),
+              { permissionMode: expectedLivePerm },
+            );
+            if (nextPending) {
+              this.pendingConfigOverrides.set(nativeId, nextPending);
+            }
+            this.lastEmittedState.delete(nativeId);
+            void this.emitSessionUpdate(nativeId);
+            throw new AgentControlError(
+              "unsupported",
+              `Copilot permission mode reverted to "${finalPerm ?? "unknown"}" (expected "${expectedLivePerm}")`,
+            );
+          }
+          // Persist pre-turn fork mode as the LAST step that can fail, only
+          // after live RPC confirmation, tail poll, lock recheck, and sync mode
+          // verification all succeeded.
+          try {
+            await this.persistPreTurnForkModeIfNeeded(
+              nativeId,
+              expectedLivePerm,
+            );
+          } catch (persistErr) {
+            await this.managed
+              .releaseIdleRuntime(
+                nativeId,
+                "closing runtime after failed fork mode persistence",
+                { silent: true },
+              )
+              .catch(() => undefined);
+            throw persistErr;
+          }
+        }
+        if (this.managed.hasRuntime(nativeId)) {
+          this.consumePendingOverrides(nativeId, appliedLive, {
+            clearStaleEffort:
+              appliedLive.model !== undefined && patch.effort === undefined,
+          });
+          if (expectedLivePerm !== undefined) {
+            this.confirmedLivePermission.set(nativeId, expectedLivePerm);
+          }
+        } else {
+          // Idle child exited during `persistPreTurnForkModeIfNeeded`: restore
+          // all applied fields so the replacement child replays them.
+          const restored = applySessionSelection(
+            this.pendingConfigOverrides.get(nativeId),
+            appliedLive,
+          );
+          if (restored) {
+            this.pendingConfigOverrides.set(nativeId, restored);
+          }
+        }
       }
-      const nextPending = mergeConfigValues(
+    } else {
+      // Offline branch persists pre-turn mode as the LAST fallible step before
+      // recording in-memory pending overrides, so a write failure never leaves
+      // UI state ahead of disk. Mid-turn edits on a running child defer disk
+      // persistence until `beforePrompt` (downgrades only).
+      if (!isRunningTurn && patch.permissionMode !== undefined) {
+        const preOfflineLock = await this.inspectExternalLock(nativeId);
+        if (preOfflineLock.busy) {
+          this.managed.retireIdleForExternalLock(nativeId);
+          this.clearElevatedPendingOnExternalLock(nativeId);
+          this.lastEmittedState.delete(nativeId);
+          void this.emitSessionUpdate(nativeId);
+          throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+        }
+        await this.persistPreTurnForkModeIfNeeded(
+          nativeId,
+          patch.permissionMode,
+        );
+      }
+      if (patch.permissionMode !== undefined) {
+        this.confirmedLivePermission.delete(nativeId);
+      }
+      const nextPending = applySessionSelection(
         this.pendingConfigOverrides.get(nativeId),
         {
           ...(patch.model !== undefined ? { model: patch.model } : {}),
@@ -5235,7 +5968,13 @@ export class CopilotDriver implements AgentDriver {
       Boolean(this.createTransportFn) || (await this.isCliAvailableCached());
     const runtime = this.managed.getRuntime(nativeId);
     const pendingInteractions = this.managed.getPendingInteractions(nativeId);
-    const externalLock = await this.inspectExternalLock(nativeId);
+    const rawExternalLock = this.managed.isSpawning(nativeId)
+      ? { busy: false }
+      : await this.inspectExternalLock(nativeId);
+    const externalLock =
+      rawExternalLock.busy && this.managed.isSpawning(nativeId)
+        ? { busy: false }
+        : rawExternalLock;
     const lastError = this.lastErrorBySession.get(nativeId);
 
     const controlMode: SessionControlMode = runtime ? "managed" : "discovered";
@@ -5312,8 +6051,11 @@ export class CopilotDriver implements AgentDriver {
           forkSession: canFork,
           renameSession: !this.managed.hasActiveTurn(nativeId),
           configureSession:
-            !this.managed.hasActiveTurn(nativeId) &&
-            pendingInteractions.length === 0,
+            !this.managed.isTransitioning(nativeId) &&
+            (this.sendAdmissions.get(nativeId) ?? 0) === 0 &&
+            pendingInteractions.length === 0 &&
+            status !== "waiting_approval" &&
+            status !== "waiting_question",
           deleteSession: canDelete,
         };
       }
@@ -5344,6 +6086,13 @@ export class CopilotDriver implements AgentDriver {
       capabilities = {
         ...DISCOVERED_COPILOT_CAPABILITIES,
         forkSession: canFork,
+        configureSession:
+          !this.managed.isTransitioning(nativeId) &&
+          (this.sendAdmissions.get(nativeId) ?? 0) === 0 &&
+          pendingInteractions.length === 0 &&
+          status !== "running" &&
+          status !== "waiting_approval" &&
+          status !== "waiting_question",
         deleteSession: canDelete,
       };
     }
@@ -5396,17 +6145,25 @@ export class CopilotDriver implements AgentDriver {
     });
     const acpConfig = runtime
       ? this.acpConfigBySession.get(nativeId)?.current
-      : undefined;
-    const sessionConfig = mergeConfigValues(
-      mergeConfigValues(
-        mergeConfigValues(
-          mergeConfigValues(created?.config, diskConfig),
-          forkPermissionConfig,
-        ),
-        acpConfig,
-      ),
-      this.pendingConfigOverrides.get(nativeId),
+      : externalLock.busy || this.managed.isTransitioning(nativeId)
+        ? undefined
+        : this.idleConfigs.get(nativeId, this.getCopilotIdleRevision(nativeId));
+    const rawPending = this.pendingConfigOverrides.get(nativeId);
+    const rawSessionConfig = applySessionSelection(
+      mergeConfigValues(created?.config, diskConfig),
+      forkPermissionConfig,
+      acpConfig,
+      rawPending,
     );
+    const sessionConfig =
+      externalLock.busy &&
+      !this.managed.hasActiveTurn(nativeId) &&
+      rawSessionConfig?.permissionMode === "on"
+        ? mergeConfigValues({
+            model: rawSessionConfig.model,
+            effort: rawSessionConfig.effort,
+          })
+        : rawSessionConfig;
 
     return {
       id: makeSessionId(this.id, nativeId),
@@ -5439,6 +6196,7 @@ export class CopilotDriver implements AgentDriver {
       session.status,
       session.controlMode,
       session.lockState,
+      session.capabilities.configureSession,
       session.capabilities.deleteSession,
       this.connector?.state(session.nativeId),
       session.lastError,
@@ -5531,6 +6289,39 @@ export class CopilotDriver implements AgentDriver {
       this.rescanInFlight = undefined;
     });
     return this.rescanInFlight;
+  }
+
+  /**
+   * Key saved idle Manual (`"off"`) to the observed user-turn count rather than
+   * file mtime so Copilot's own `session.model_change` and `session.shutdown`
+   * writes never lose Manual, while an external CLI running a new turn invalidates it.
+   */
+  private getCopilotIdleRevision(nativeId: string): string | undefined {
+    const tail = this.activeTails.get(nativeId);
+    if (!tail) {
+      return undefined;
+    }
+    return `turns:${tail.normalizer.userTurnCount ?? 0}`;
+  }
+
+  /**
+   * Drops only the most permissive pending permission mode (`"on"`) when an
+   * external CLI lock is observed at a write boundary, leaving `"off"` / `"auto"`
+   * and queued model/effort edits intact in `pendingConfigOverrides`.
+   */
+  private clearElevatedPendingOnExternalLock(nativeId: string): void {
+    const pending = this.pendingConfigOverrides.get(nativeId);
+    if (pending?.permissionMode === "on") {
+      const remaining = mergeConfigValues({
+        model: pending.model,
+        effort: pending.effort,
+      });
+      if (remaining) {
+        this.pendingConfigOverrides.set(nativeId, remaining);
+      } else {
+        this.pendingConfigOverrides.delete(nativeId);
+      }
+    }
   }
 
   private pruneInactiveTails(keepIds?: Set<string>): void {

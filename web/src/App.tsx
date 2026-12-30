@@ -3880,6 +3880,7 @@ export function App() {
   );
   const selectedSessionModel = selectedRow?.config?.model;
   const selectedSessionControlMode = selectedRow?.controlMode;
+  const selectedSessionRunning = selectedRow?.status === "running";
 
   useEffect(() => {
     if (!isAuthorized || !selectedSessionId) {
@@ -3895,6 +3896,7 @@ export function App() {
     selectedSessionConfigurable,
     selectedSessionModel,
     selectedSessionControlMode,
+    selectedSessionRunning,
     refreshSelectedConfigOptions,
   ]);
 

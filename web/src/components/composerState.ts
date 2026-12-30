@@ -381,7 +381,10 @@ export function getComposerState({
         : canSubmitNow && ready) && !sending,
     showClaudeHint: session.lockState === "busy" && !isWaitingInteraction,
     configDisabled:
-      sending || isBusyLocked || isWaitingInteraction || isRunning,
+      sending ||
+      isBusyLocked ||
+      isWaitingInteraction ||
+      session.status === "waiting_question",
     input: {
       disabled:
         !ownerReady ||

@@ -104,12 +104,19 @@ export interface AcpClientOptions {
 export class AcpRpcError extends Error {
   readonly code?: number;
   readonly data?: unknown;
+  readonly timedOut?: boolean;
 
-  constructor(message: string, code?: number, data?: unknown) {
+  constructor(
+    message: string,
+    code?: number,
+    data?: unknown,
+    timedOut?: boolean,
+  ) {
     super(message);
     this.name = "AcpRpcError";
     this.code = code;
     this.data = data;
+    this.timedOut = timedOut;
   }
 }
 
@@ -802,6 +809,9 @@ export class AcpClient {
           reject(
             new AcpRpcError(
               `ACP request "${method}" timed out after ${timeoutMs}ms`,
+              undefined,
+              undefined,
+              true,
             ),
           );
         }, timeoutMs);

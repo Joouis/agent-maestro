@@ -748,4 +748,156 @@ suite("Idle external replies", () => {
       hub.dispose();
     }
   });
+
+  test("SessionHub waits for in-flight config PATCHes before and after requireSessionDriver for sendMessage, enqueueSessionMessage, and resumeSessionQueue", async () => {
+    const { driver } = createFakeDriver();
+    const lookupGate: { release?: () => void } = {};
+    const releaseLookup = () => {
+      const fn = lookupGate.release;
+      lookupGate.release = undefined;
+      fn?.();
+    };
+    const configGate: { release?: () => void } = {};
+    const releaseConfig = () => {
+      const fn = configGate.release;
+      configGate.release = undefined;
+      fn?.();
+    };
+    let holdNextLookup = false;
+    let holdNextConfig = false;
+    let failNextConfig = false;
+    const events: string[] = [];
+
+    const origGetSession = driver.getSession.bind(driver);
+    driver.getSession = async (nativeId: string) => {
+      if (holdNextLookup) {
+        holdNextLookup = false;
+        await new Promise<void>((resolve) => {
+          lookupGate.release = resolve;
+        });
+      }
+      return origGetSession(nativeId);
+    };
+    driver.updateSessionConfig = async (nativeId, patch) => {
+      events.push("config:start");
+      if (holdNextConfig) {
+        holdNextConfig = false;
+        await new Promise<void>((resolve) => {
+          configGate.release = resolve;
+        });
+      }
+      if (failNextConfig) {
+        failNextConfig = false;
+        events.push("config:fail");
+        throw new AgentControlError(
+          "unsupported",
+          "permission downgrade failed",
+        );
+      }
+      events.push("config:done");
+      const existing = await origGetSession(nativeId);
+      return {
+        ...existing!,
+        config: { ...existing?.config, ...patch },
+      };
+    };
+    const makeQueueSnapshot = (items: Array<{ id: string; text: string }>) => ({
+      sessionId: "codex:s1",
+      backend: "native" as const,
+      generation: "gen-1",
+      revision: 1,
+      items: items.map((it) => ({
+        ...it,
+        status: "queued" as const,
+        createdAt: "2026-12-29T00:00:00.000Z",
+        updatedAt: "2026-12-29T00:00:00.000Z",
+        editable: true,
+      })),
+      paused: false,
+      canResume: true,
+      writable: true,
+      canEnqueue: true,
+    });
+    driver.enqueueSessionMessage = async (_nativeId, input) => {
+      events.push("enqueue");
+      const queue = makeQueueSnapshot([{ id: "q1", text: input.text }]);
+      return { item: queue.items[0], queue };
+    };
+    driver.resumeSessionQueue = async () => {
+      events.push("resume");
+      return makeQueueSnapshot([]);
+    };
+    driver.sendMessage = async () => {
+      events.push("send");
+      return { action: "started" as const };
+    };
+
+    const hub = new SessionHub([driver]);
+    try {
+      // 1. enqueueSessionMessage waits for a PATCH that started during requireSessionDriver
+      //    and fails closed if that in-flight PATCH rejects.
+      holdNextLookup = true;
+      holdNextConfig = true;
+      failNextConfig = true;
+      const enqueuePromise = hub.enqueueSessionMessage("codex:s1", {
+        text: "Queued behind in-flight failing downgrade",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      const patch1 = hub.updateSessionConfig("codex:s1", {
+        permissionMode: "read-only",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      releaseLookup();
+      await new Promise((r) => setTimeout(r, 10));
+      releaseConfig();
+      await assert.rejects(
+        patch1,
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      await assert.rejects(
+        enqueuePromise,
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.deepStrictEqual(events, ["config:start", "config:fail"]);
+
+      // 2. resumeSessionQueue waits for an in-flight PATCH started during lookup
+      //    and proceeds only after the PATCH finishes.
+      events.length = 0;
+      holdNextLookup = true;
+      holdNextConfig = true;
+      const resumePromise = hub.resumeSessionQueue("codex:s1");
+      await new Promise((r) => setTimeout(r, 10));
+      const patch2 = hub.updateSessionConfig("codex:s1", {
+        permissionMode: "read-only",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      releaseLookup();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepStrictEqual(events, ["config:start"]);
+      releaseConfig();
+      await Promise.all([patch2, resumePromise]);
+      assert.deepStrictEqual(events, ["config:start", "config:done", "resume"]);
+
+      // 3. sendMessage waits for an already in-flight PATCH (pre-lookup barrier)
+      //    and succeeds once the PATCH completes.
+      events.length = 0;
+      holdNextConfig = true;
+      const patch3 = hub.updateSessionConfig("codex:s1", { effort: "low" });
+      await new Promise((r) => setTimeout(r, 10));
+      const sendPromise = hub.sendMessage("codex:s1", {
+        text: "Send after in-flight PATCH",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepStrictEqual(events, ["config:start"]);
+      releaseConfig();
+      await Promise.all([patch3, sendPromise]);
+      assert.deepStrictEqual(events, ["config:start", "config:done", "send"]);
+    } finally {
+      releaseLookup();
+      releaseConfig();
+      hub.dispose();
+    }
+  });
 });

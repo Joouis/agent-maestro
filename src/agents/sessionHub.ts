@@ -164,6 +164,10 @@ export class SessionHub {
   >();
   private readonly inFlightDeletes = new Set<string>();
   private readonly activeMutations = new Map<string, number>();
+  private readonly activeConfigUpdates = new Map<
+    string,
+    Set<Promise<unknown>>
+  >();
   private readonly suppressedDeleteDeltas = new Map<string, SessionDelta>();
   private readonly idleGraceMs: number;
   private readonly createIdempotencyTtlMs: number;
@@ -501,6 +505,7 @@ export class SessionHub {
           "Waiting for the external client to pick up the previous message",
         );
       }
+      await this.awaitPendingConfigUpdates(sessionId, "sending a message");
       const { driver, nativeId } = await this.requireSessionDriver(sessionId);
       if (!driver.sendMessage) {
         throw new AgentControlError(
@@ -508,6 +513,7 @@ export class SessionHub {
           `Agent "${driver.id}" does not support sending messages`,
         );
       }
+      await this.awaitPendingConfigUpdates(sessionId, "sending a message");
       return await driver.sendMessage(nativeId, input);
     } finally {
       releaseMutation();
@@ -1136,12 +1142,45 @@ export class SessionHub {
     return driver.getConfigOptions(nativeId);
   }
 
+  private async awaitPendingConfigUpdates(
+    sessionId: string,
+    actionLabel: string,
+  ): Promise<void> {
+    // Loop because a newer config update can be registered while awaiting an
+    // earlier one; wait until all concurrent config updates for this session
+    // have settled, failing closed if any fails.
+    while (true) {
+      const active = Array.from(this.activeConfigUpdates.get(sessionId) ?? []);
+      if (active.length === 0) {
+        return;
+      }
+      const results = await Promise.allSettled(active);
+      const failed = results.find(
+        (r): r is PromiseRejectedResult => r.status === "rejected",
+      );
+      if (failed) {
+        if (failed.reason instanceof AgentControlError) {
+          throw failed.reason;
+        }
+        throw new AgentControlError(
+          "unsupported",
+          `Cannot proceed with ${actionLabel} because a concurrent configuration update failed: ${failed.reason instanceof Error ? failed.reason.message : String(failed.reason)}`,
+        );
+      }
+    }
+  }
+
   async updateSessionConfig(
     sessionId: string,
     patch: UpdateSessionConfigInput,
   ): Promise<UnifiedSession> {
     const releaseMutation = this.enterSessionMutation(sessionId);
-    try {
+    let activeSet = this.activeConfigUpdates.get(sessionId);
+    if (!activeSet) {
+      activeSet = new Set();
+      this.activeConfigUpdates.set(sessionId, activeSet);
+    }
+    const task = (async (): Promise<UnifiedSession> => {
       const { driver, nativeId } = await this.requireSessionDriver(sessionId);
       if (!driver.updateSessionConfig) {
         throw new AgentControlError(
@@ -1160,7 +1199,15 @@ export class SessionHub {
         );
       }
       return await driver.updateSessionConfig(nativeId, patch);
+    })();
+    activeSet.add(task);
+    try {
+      return await task;
     } finally {
+      activeSet.delete(task);
+      if (activeSet.size === 0) {
+        this.activeConfigUpdates.delete(sessionId);
+      }
       releaseMutation();
     }
   }
@@ -1185,7 +1232,9 @@ export class SessionHub {
     }
     const releaseMutation = this.enterSessionMutation(sessionId);
     try {
+      await this.awaitPendingConfigUpdates(sessionId, "queueing a message");
       const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      await this.awaitPendingConfigUpdates(sessionId, "queueing a message");
       if (driver.enqueueSessionMessage) {
         const trimmedText = input.text.trim();
         if (!trimmedText) {
@@ -1354,7 +1403,9 @@ export class SessionHub {
     }
     const releaseMutation = this.enterSessionMutation(sessionId);
     try {
+      await this.awaitPendingConfigUpdates(sessionId, "resuming the queue");
       const { driver, nativeId } = await this.requireSessionDriver(sessionId);
+      await this.awaitPendingConfigUpdates(sessionId, "resuming the queue");
       if (driver.resumeSessionQueue) {
         return await driver.resumeSessionQueue(nativeId, input);
       }

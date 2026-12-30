@@ -98,9 +98,12 @@ export interface ClaudeInitializeResult {
 }
 
 export class ClaudeStreamError extends Error {
-  constructor(message: string) {
+  readonly code?: "timeout" | "closed" | "rpc_error";
+
+  constructor(message: string, code?: "timeout" | "closed" | "rpc_error") {
     super(message);
     this.name = "ClaudeStreamError";
+    this.code = code;
   }
 }
 
@@ -529,7 +532,7 @@ export class ClaudeStreamClient {
 
   async connect(): Promise<ClaudeInitializeResult> {
     if (this.closed) {
-      throw new ClaudeStreamError("ClaudeStreamClient is closed");
+      throw new ClaudeStreamError("ClaudeStreamClient is closed", "closed");
     }
     if (this.connected) {
       return { pid: this.reportedPid, raw: {} };
@@ -667,6 +670,7 @@ export class ClaudeStreamClient {
           this.closeReason
             ? `Claude process closed: ${this.closeReason}`
             : "Claude stream client is not connected",
+          "closed",
         ),
       );
     }
@@ -678,6 +682,7 @@ export class ClaudeStreamClient {
         reject(
           new ClaudeStreamError(
             `Claude control request "${String(request.subtype ?? "unknown")}" timed out after ${timeoutMs}ms`,
+            "timeout",
           ),
         );
       }, timeoutMs);
@@ -708,7 +713,7 @@ export class ClaudeStreamClient {
     response: Record<string, unknown>,
   ): void {
     if (this.closed || !this.transport) {
-      throw new ClaudeStreamError("Claude stream client is closed");
+      throw new ClaudeStreamError("Claude stream client is closed", "closed");
     }
     this.transport.send(
       JSON.stringify({
@@ -824,7 +829,7 @@ export class ClaudeStreamClient {
             typeof resp.error === "string"
               ? resp.error
               : "Claude control request failed";
-          entry.reject(new ClaudeStreamError(errMsg));
+          entry.reject(new ClaudeStreamError(errMsg, "rpc_error"));
         } else {
           entry.resolve(asRecord(resp?.response) ?? {});
         }
@@ -954,7 +959,10 @@ export class ClaudeStreamClient {
   }
 
   private rejectAllPending(reason: string): void {
-    const error = new ClaudeStreamError(`Claude process closed: ${reason}`);
+    const error = new ClaudeStreamError(
+      `Claude process closed: ${reason}`,
+      "closed",
+    );
     for (const [id, entry] of this.pendingControls) {
       clearTimeout(entry.timer);
       entry.reject(error);

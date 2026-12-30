@@ -771,8 +771,8 @@ describe("Composer", () => {
     expect(toolbar.textContent).toContain("Opus 5.5");
   });
 
-  it("disables SessionConfigToolbar while a turn is running and passes explicit sessionId when idle", async () => {
-    const idleSession = makeSession({
+  it("keeps SessionConfigToolbar enabled while a configurable turn is running, disables when non-configurable or awaiting interaction, and gates Send/Queue while updating", async () => {
+    const runningSession = makeSession({
       id: "codex:run-guard",
       agentId: "codex",
       status: "running",
@@ -791,17 +791,53 @@ describe("Composer", () => {
       permissionModes: [{ value: "workspace-write", label: "Workspace Write" }],
       editable: { model: true, effort: true, permissionMode: true },
     };
-    const onUpdateSessionConfig = vi.fn().mockResolvedValue(idleSession);
+    const onUpdateSessionConfig = vi.fn().mockResolvedValue(runningSession);
 
-    const { rerenderWith } = renderComposer(idleSession, {
+    const { rerenderWith } = renderComposer(runningSession, {
       configOptions: options,
       onUpdateSessionConfig,
     });
-    // Running session must disable triggers even if capabilities.configureSession is still true.
+    // Running configurable session allows switching model/effort/mode for queued/next turns.
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    fireEvent.click(screen.getByRole("option", { name: /GPT-6 Mini/i }));
+    await waitFor(() => {
+      expect(onUpdateSessionConfig).toHaveBeenCalledWith("codex:run-guard", {
+        model: "gpt-6-mini",
+      });
+    });
+
+    // Running session with configureSession: false (e.g. external observed session) stays read-only.
+    rerenderWith({
+      ...runningSession,
+      capabilities: {
+        ...runningSession.capabilities,
+        configureSession: false,
+      },
+    });
+    expect(screen.queryByRole("button", { name: "Model" })).toBeNull();
+
+    // Waiting approval/question disables triggers even if capabilities.configureSession were true
+    // (including steerable Codex sessions with status === "waiting_question").
+    rerenderWith({
+      ...runningSession,
+      status: "waiting_approval",
+    });
+    expect(screen.queryByRole("button", { name: "Model" })).toBeNull();
+
+    rerenderWith({
+      ...runningSession,
+      status: "waiting_question",
+      capabilities: {
+        ...runningSession.capabilities,
+        steerTurn: true,
+        configureSession: true,
+      },
+    });
     expect(screen.queryByRole("button", { name: "Model" })).toBeNull();
 
     // Idle session enables trigger and forwards `(session.id, patch)`.
-    rerenderWith({ ...idleSession, status: "idle" });
+    onUpdateSessionConfig.mockClear();
+    rerenderWith({ ...runningSession, status: "idle" });
     fireEvent.click(screen.getByRole("button", { name: "Model" }));
     fireEvent.click(screen.getByRole("option", { name: /GPT-6 Mini/i }));
     await waitFor(() => {
@@ -820,7 +856,7 @@ describe("Composer", () => {
     );
     const onSendMessage = vi.fn().mockResolvedValue(undefined);
     rerenderWith(
-      { ...idleSession, status: "idle" },
+      { ...runningSession, status: "idle" },
       {
         onUpdateSessionConfig: pendingConfigUpdate,
         onSendMessage,
@@ -838,9 +874,66 @@ describe("Composer", () => {
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onSendMessage).not.toHaveBeenCalled();
 
-    resolveConfig({ ...idleSession, status: "idle" });
+    resolveConfig({ ...runningSession, status: "idle" });
     await waitFor(() => {
       expect(sendBtn.disabled).toBe(false);
+    });
+
+    // While a mid-turn config update is in flight on a running queue-capable session,
+    // both Steer/Queue buttons and Enter are gated until the update finishes.
+    let resolveRunningConfig!: (value: UnifiedSession) => void;
+    const pendingRunningConfigUpdate = vi.fn(
+      () =>
+        new Promise<UnifiedSession>((resolve) => {
+          resolveRunningConfig = resolve;
+        }),
+    );
+    const onEnqueueMessage = vi.fn().mockResolvedValue(undefined);
+    const claudeRunning = makeSession({
+      id: "claude:run-queue-guard",
+      agentId: "claude",
+      status: "running",
+      capabilities: {
+        discoverSessions: true,
+        liveTail: true,
+        sendMessage: true,
+        queueMessage: true,
+        steerTurn: false,
+        approveInteraction: true,
+        interruptTurn: true,
+        forkSession: false,
+        renameSession: false,
+        configureSession: true,
+        createSession: true,
+      },
+      config: {
+        model: "gpt-6.2-astra",
+        effort: "high",
+        permissionMode: "workspace-write",
+      },
+    });
+    rerenderWith(claudeRunning, {
+      onUpdateSessionConfig: pendingRunningConfigUpdate,
+      onEnqueueMessage,
+    });
+    const queueTextarea = screen.getByLabelText("Message input");
+    fireEvent.change(queueTextarea, { target: { value: "Queued after edit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    fireEvent.click(screen.getByRole("option", { name: /GPT-6 Mini/i }));
+
+    const queueBtn = screen.getByRole("button", {
+      name: "Queue message",
+    }) as HTMLButtonElement;
+    expect(queueBtn.disabled).toBe(true);
+    fireEvent.keyDown(queueTextarea, { key: "Enter" });
+    expect(onEnqueueMessage).not.toHaveBeenCalled();
+
+    resolveRunningConfig({
+      ...claudeRunning,
+      config: { ...claudeRunning.config, model: "gpt-6-mini" },
+    });
+    await waitFor(() => {
+      expect(queueBtn.disabled).toBe(false);
     });
   });
 
