@@ -3,7 +3,7 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import type { AcpTransport } from "../../agents/drivers/acpClient";
+import { AcpRpcError, type AcpTransport } from "../../agents/drivers/acpClient";
 import {
   AgyDriver,
   parseAgyModelsCliOutput,
@@ -4078,6 +4078,227 @@ suite("AgyDriver Managed ACP Control Test Suite", () => {
       );
     } finally {
       patchDriver.dispose();
+    }
+  });
+
+  test("PR review regressions: model+effort switch re-applies same effort after model reset, and ambiguous permission timeout closes idle child", async () => {
+    // 1. Model A uses thought_level="high"; deferred `{ model: "B", effort: "high" }`
+    //    must still send `thought_level="high"` after switching to model B even
+    //    though model A already reported "high".
+    const effortId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f201";
+    await seedAgyManagedSession(tmpDir, effortId);
+    let liveModel = "gemini-3-pro";
+    let liveEffort = "high";
+    let liveMode = "plan";
+    const makeOpts = () => [
+      {
+        id: "model",
+        category: "model",
+        currentValue: liveModel,
+        options: [
+          { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+          { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+        ],
+      },
+      {
+        id: "thought_level",
+        category: "thought_level",
+        currentValue: liveEffort,
+        options: [
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+      {
+        id: "mode",
+        category: "mode",
+        currentValue: liveMode,
+        options: [
+          { value: "plan", name: "Plan" },
+          { value: "accept-edits", name: "Accept Edits" },
+        ],
+      },
+    ];
+    class ResettingAgyTransport extends ScriptedAgyTransport {
+      override send(line: string): void {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        if (msg.method === "session/load" && typeof msg.id === "number") {
+          this.sent.push(msg);
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { configOptions: makeOpts() },
+              });
+            }
+          });
+          return;
+        }
+        if (
+          msg.method === "session/set_config_option" &&
+          typeof msg.id === "number"
+        ) {
+          this.sent.push(msg);
+          const p = msg.params as { configId: string; value: string };
+          if (p.configId === "model") {
+            liveModel = p.value;
+            liveEffort = "medium";
+          } else if (p.configId === "thought_level") {
+            liveEffort = p.value;
+          } else if (p.configId === "mode") {
+            liveMode = p.value;
+          }
+          queueMicrotask(() => {
+            if (!this.closed) {
+              this.emit({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { configOptions: makeOpts() },
+              });
+            }
+          });
+          return;
+        }
+        super.send(line);
+      }
+    }
+    const effortTransports: ResettingAgyTransport[] = [];
+    const effortDriver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      getHomeDir: () => os.tmpdir(),
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [
+        { sessionId: effortId, cwd: workspaceDir, title: "Effort Reset" },
+      ],
+      createTransport: () => {
+        const t = new ResettingAgyTransport(9300 + effortTransports.length);
+        effortTransports.push(t);
+        return t;
+      },
+    });
+    try {
+      await effortDriver.sendMessage(effortId, { text: "Turn 1 on model A" });
+      await effortDriver.updateSessionConfig(effortId, {
+        model: "gemini-3-flash",
+        effort: "high",
+      });
+      effortTransports[0].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 25));
+
+      await effortDriver.sendMessage(effortId, { text: "Turn 2 on model B" });
+      const setCalls = effortTransports[0].sent
+        .filter((m) => m.method === "session/set_config_option")
+        .map((m) => m.params as { configId: string; value: string });
+      assert.deepStrictEqual(
+        setCalls.map((c) => `${c.configId}=${c.value}`),
+        ["model=gemini-3-flash", "thought_level=high"],
+        "deferred model+effort switch must still send explicit thought_level after model change resets it",
+      );
+      assert.strictEqual(liveEffort, "high");
+    } finally {
+      effortDriver.dispose();
+    }
+
+    // 2. Ambiguous `mode` timeout in `beforePrompt` must close the idle child
+    //    so a subsequent retry spawns a fresh child instead of reusing one that
+    //    may have silently switched from Plan to Accept Edits.
+    const timeoutId = "f2f2f2f2-f2f2-4f2f-8f2f-f2f2f2f2f202";
+    await seedAgyManagedSession(tmpDir, timeoutId);
+    liveMode = "plan";
+    const timeoutTransports: ResettingAgyTransport[] = [];
+    const timeoutDriver = new AgyDriver({
+      getAgyHome: () => tmpDir,
+      getHomeDir: () => os.tmpdir(),
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPresenceLocked: async () => false,
+      fetchAcpSessionList: async () => [
+        { sessionId: timeoutId, cwd: workspaceDir, title: "Perm Timeout" },
+      ],
+      createTransport: () => {
+        const t = new ResettingAgyTransport(9400 + timeoutTransports.length);
+        timeoutTransports.push(t);
+        return t;
+      },
+    });
+    try {
+      await timeoutDriver.sendMessage(timeoutId, { text: "Turn 1 in Plan" });
+      await timeoutDriver.updateSessionConfig(timeoutId, {
+        permissionMode: "accept-edits",
+      });
+      timeoutTransports[0].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 25));
+
+      const origApply = (
+        timeoutDriver as unknown as {
+          applyAgyAcpConfigPatch: (
+            id: string,
+            client: unknown,
+            patch: Record<string, unknown>,
+            appliedOut?: Record<string, unknown>,
+            failureState?: { failedField?: string },
+          ) => Promise<Record<string, unknown>>;
+        }
+      ).applyAgyAcpConfigPatch.bind(timeoutDriver);
+      let timedOutOnce = false;
+      (
+        timeoutDriver as unknown as {
+          applyAgyAcpConfigPatch: (
+            id: string,
+            client: unknown,
+            patch: Record<string, unknown>,
+            appliedOut?: Record<string, unknown>,
+            failureState?: { failedField?: string },
+          ) => Promise<Record<string, unknown>>;
+        }
+      ).applyAgyAcpConfigPatch = async (
+        id,
+        client,
+        patch,
+        appliedOut,
+        failureState,
+      ) => {
+        if (!timedOutOnce && patch.permissionMode === "accept-edits") {
+          timedOutOnce = true;
+          if (failureState) {
+            failureState.failedField = "permissionMode";
+          }
+          throw new AcpRpcError(
+            'ACP request "session/set_config_option" timed out after 30000ms',
+            undefined,
+            undefined,
+            true,
+          );
+        }
+        return origApply(id, client, patch, appliedOut, failureState);
+      };
+
+      await assert.rejects(
+        timeoutDriver.sendMessage(timeoutId, {
+          text: "Turn 2 hits ambiguous permission timeout",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        timeoutTransports[0].closed,
+        true,
+        "timed-out permissionMode RPC in beforePrompt must close the idle child",
+      );
+
+      await timeoutDriver.sendMessage(timeoutId, {
+        text: "Turn 2 retry on fresh child",
+      });
+      assert.strictEqual(
+        timeoutTransports.length,
+        2,
+        "retry after timed-out permission RPC must spawn a fresh child",
+      );
+    } finally {
+      timeoutDriver.dispose();
     }
   });
 });

@@ -66,6 +66,7 @@ import {
   type ClaudeResultMessage,
   ClaudeStreamClient,
   type ClaudeStreamClientOptions,
+  ClaudeStreamError,
   isClaudeCliAvailable,
 } from "./claudeStreamClient";
 import {
@@ -4345,6 +4346,33 @@ export class ClaudeDriver implements AgentDriver {
               rescheduleIdle: false,
             },
           );
+          // Re-check external owners after awaited config RPCs while still
+          // holding `runtime.dispatching` so a terminal that ran
+          // `claude --resume <id>` during the flush cannot collide with prompt dispatch.
+          const postFlushOwners = await this.scanExternalSessionOwners();
+          const postFlushRuntime = this.runtimes.get(nativeId);
+          if (
+            this.disposed ||
+            postFlushRuntime !== runtime ||
+            !postFlushRuntime.client.isOpen
+          ) {
+            if (postFlushOwners.has(nativeId)) {
+              void this.emitSessionUpdateForThread(nativeId);
+              throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+            }
+            throw new AgentControlError(
+              "runtime_unavailable",
+              "Claude Code process closed before message could be sent",
+            );
+          }
+          if (postFlushOwners.has(nativeId)) {
+            this.clearIdleTimer(postFlushRuntime);
+            this.runtimes.delete(nativeId);
+            this.retainClosingClient(nativeId, postFlushRuntime.client);
+            postFlushRuntime.client.close();
+            void this.emitSessionUpdateForThread(nativeId);
+            throw new AgentControlError("session_busy", BUSY_LOCK_REASON);
+          }
         } catch (error) {
           runtime.dispatching = false;
           if (
@@ -6889,9 +6917,32 @@ export class ClaudeDriver implements AgentDriver {
         failedField = "permissionMode";
         // Confirm the live runtime transition FIRST so a rejected mode
         // change is never persisted on disk as if it had succeeded.
-        const resolvedMode = await runtime.client.setPermissionMode(
-          patch.permissionMode,
-        );
+        let resolvedMode: string | undefined;
+        try {
+          resolvedMode = await runtime.client.setPermissionMode(
+            patch.permissionMode,
+          );
+        } catch (permErr) {
+          // If `set_permission_mode` timed out (ambiguous outcome: the child
+          // may already have switched modes while its response was lost), do
+          // not leave a potentially more permissive idle child alive for reuse.
+          if (
+            permErr instanceof ClaudeStreamError &&
+            permErr.code === "timeout" &&
+            this.runtimes.get(nativeId) === runtime
+          ) {
+            delete applied.model;
+            delete applied.effort;
+            delete applied.permissionMode;
+            this.clearIdleTimer(runtime);
+            this.runtimes.delete(nativeId);
+            this.runtimeConfigSnapshots.delete(nativeId);
+            this.retainClosingClient(nativeId, runtime.client);
+            runtime.client.close();
+            throw Object.assign(permErr, { runtimeEvicted: true });
+          }
+          throw permErr;
+        }
         if (resolvedMode && resolvedMode !== patch.permissionMode) {
           applied.permissionMode = resolvedMode;
           throw new Error(

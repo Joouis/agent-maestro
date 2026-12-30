@@ -3,7 +3,11 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 
-import { AcpClient, type AcpTransport } from "../../agents/drivers/acpClient";
+import {
+  AcpClient,
+  AcpRpcError,
+  type AcpTransport,
+} from "../../agents/drivers/acpClient";
 import { AcpManagedSessionController } from "../../agents/drivers/acpManagedController";
 import {
   CopilotDriver,
@@ -5733,6 +5737,241 @@ suite("CopilotDriver Managed ACP Control Test Suite", () => {
       assert.strictEqual(rc91Events[0]?.outcome, "failed");
     } finally {
       rc91Controller.dispose();
+    }
+  });
+
+  test("PR review regressions: model+effort switch re-applies same effort after model reset, and ambiguous permission timeout closes idle child", async () => {
+    // 1. Model A uses effort="high"; deferred `{ model: "B", effort: "high" }`
+    //    must still send `reasoning_effort="high"` after switching to model B
+    //    even though model A already reported "high".
+    const effortId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f101";
+    await seedCopilotSession(tmpDir, effortId, workspaceDir);
+    let liveModel = "claude-sonnet-4.6";
+    let liveEffort = "high";
+    let livePerm = "off";
+    const makeOpts = () => [
+      {
+        id: "model",
+        category: "model",
+        currentValue: liveModel,
+        options: [
+          { value: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },
+          { value: "gpt-5.4", name: "GPT-5.4" },
+        ],
+      },
+      {
+        id: "reasoning_effort",
+        category: "thought_level",
+        currentValue: liveEffort,
+        options: [
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+      {
+        id: "allow_all",
+        category: "mode",
+        currentValue: livePerm,
+        options: [
+          { value: "off", name: "Manual" },
+          { value: "on", name: "Allow All" },
+        ],
+      },
+    ];
+    const effortTransports: ScriptedAcpTransport[] = [];
+    const effortDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 9100 + effortTransports.length,
+          onSend: (msg, tr) => {
+            if (msg.method === "session/load" && typeof msg.id === "number") {
+              queueMicrotask(() => {
+                tr.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { configOptions: makeOpts() },
+                });
+              });
+              return true;
+            }
+            if (
+              msg.method === "session/set_config_option" &&
+              typeof msg.id === "number"
+            ) {
+              const p = msg.params as { configId: string; value: string };
+              if (p.configId === "model") {
+                liveModel = p.value;
+                // Switching to model B resets effort to medium on the CLI.
+                liveEffort = "medium";
+              } else if (p.configId === "reasoning_effort") {
+                liveEffort = p.value;
+              } else if (p.configId === "allow_all") {
+                livePerm = p.value;
+              }
+              queueMicrotask(() => {
+                tr.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { configOptions: makeOpts() },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        effortTransports.push(t);
+        return t;
+      },
+    });
+    try {
+      await effortDriver.sendMessage(effortId, { text: "Turn 1 on model A" });
+      await effortDriver.updateSessionConfig(effortId, {
+        model: "gpt-5.4",
+        effort: "high",
+      });
+      effortTransports[0].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 25));
+
+      await effortDriver.sendMessage(effortId, { text: "Turn 2 on model B" });
+      const setCalls = effortTransports[0].sent
+        .filter((m) => m.method === "session/set_config_option")
+        .map((m) => m.params as { configId: string; value: string });
+      assert.deepStrictEqual(
+        setCalls.map((c) => `${c.configId}=${c.value}`),
+        ["model=gpt-5.4", "reasoning_effort=high"],
+        "deferred model+effort switch must still send explicit effort after model change resets it",
+      );
+      assert.strictEqual(liveEffort, "high");
+    } finally {
+      effortDriver.dispose();
+    }
+
+    // 2. Ambiguous `allow_all` timeout in `beforePrompt` must close the idle
+    //    child so a subsequent retry spawns a fresh child instead of reusing one
+    //    that may have silently switched to Allow All.
+    const timeoutId = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f102";
+    await seedCopilotSession(tmpDir, timeoutId, workspaceDir);
+    const timeoutTransports: ScriptedAcpTransport[] = [];
+    const timeoutDriver = new CopilotDriver({
+      getCopilotHome: () => tmpDir,
+      idleTimeoutMs: 60_000,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      createTransport: () => {
+        const t = new ScriptedAcpTransport({
+          pid: 9200 + timeoutTransports.length,
+          onSend: (msg, tr) => {
+            if (msg.method === "session/load" && typeof msg.id === "number") {
+              queueMicrotask(() => {
+                tr.emit({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    configOptions: [
+                      {
+                        id: "allow_all",
+                        category: "mode",
+                        currentValue: "off",
+                        options: [
+                          { value: "off", name: "Manual" },
+                          { value: "on", name: "Allow All" },
+                        ],
+                      },
+                    ],
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        timeoutTransports.push(t);
+        return t;
+      },
+    });
+    try {
+      await timeoutDriver.sendMessage(timeoutId, { text: "Turn 1 Manual" });
+      await timeoutDriver.updateSessionConfig(timeoutId, {
+        permissionMode: "on",
+      });
+      timeoutTransports[0].resolvePrompt("end_turn");
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Stub `applyCopilotAcpConfigPatch` on the first flush to simulate a
+      // timed-out ACP permission RPC (`AcpRpcError` with `timedOut: true`).
+      const origApply = (
+        timeoutDriver as unknown as {
+          applyCopilotAcpConfigPatch: (
+            id: string,
+            client: AcpClient,
+            patch: Record<string, unknown>,
+            appliedOut?: Record<string, unknown>,
+            failureState?: { failedField?: string },
+          ) => Promise<Record<string, unknown>>;
+        }
+      ).applyCopilotAcpConfigPatch.bind(timeoutDriver);
+      let timedOutOnce = false;
+      (
+        timeoutDriver as unknown as {
+          applyCopilotAcpConfigPatch: (
+            id: string,
+            client: AcpClient,
+            patch: Record<string, unknown>,
+            appliedOut?: Record<string, unknown>,
+            failureState?: { failedField?: string },
+          ) => Promise<Record<string, unknown>>;
+        }
+      ).applyCopilotAcpConfigPatch = async (
+        id,
+        client,
+        patch,
+        appliedOut,
+        failureState,
+      ) => {
+        if (!timedOutOnce && patch.permissionMode === "on") {
+          timedOutOnce = true;
+          if (failureState) {
+            failureState.failedField = "permissionMode";
+          }
+          throw new AcpRpcError(
+            'ACP request "session/set_config_option" timed out after 30000ms',
+            undefined,
+            undefined,
+            true,
+          );
+        }
+        return origApply(id, client, patch, appliedOut, failureState);
+      };
+
+      await assert.rejects(
+        timeoutDriver.sendMessage(timeoutId, {
+          text: "Turn 2 hits ambiguous permission timeout",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        timeoutTransports[0].closed,
+        true,
+        "timed-out permissionMode RPC in beforePrompt must close the idle child",
+      );
+
+      await timeoutDriver.sendMessage(timeoutId, {
+        text: "Turn 2 retry on fresh child",
+      });
+      assert.strictEqual(
+        timeoutTransports.length,
+        2,
+        "retry after timed-out permission RPC must spawn a fresh child",
+      );
+    } finally {
+      timeoutDriver.dispose();
     }
   });
 });

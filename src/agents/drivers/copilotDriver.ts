@@ -57,6 +57,7 @@ import {
 import {
   AcpClient,
   type AcpClientOptions,
+  AcpRpcError,
   type AcpTransport,
 } from "./acpClient";
 import {
@@ -1866,7 +1867,8 @@ export class CopilotDriver implements AgentDriver {
             }
             if (
               pending.effort !== undefined &&
-              liveCurrent?.effort !== pending.effort
+              (diffPatch.model !== undefined ||
+                liveCurrent?.effort !== pending.effort)
             ) {
               diffPatch.effort = pending.effort;
             }
@@ -1952,6 +1954,19 @@ export class CopilotDriver implements AgentDriver {
             `[copilot] Failed to apply deferred session config before prompt for ${nativeId}:`,
             error,
           );
+          // If a `permissionMode` RPC timed out (ambiguous outcome: the child
+          // may already have switched to a broader mode), close the child so a
+          // subsequent retry reloads with a clean explicit baseline.
+          const ambiguousPermTimeout =
+            failureState.failedField === "permissionMode" &&
+            error instanceof AcpRpcError &&
+            error.timedOut === true;
+          if (ambiguousPermTimeout) {
+            delete applied.model;
+            delete applied.effort;
+            delete applied.permissionMode;
+            client.close();
+          }
           if (pending && !preserveAllPending) {
             const toConsume: SessionConfig = { ...applied };
             if (skipConsumePerm) {
@@ -5345,6 +5360,22 @@ export class CopilotDriver implements AgentDriver {
           },
         );
       } catch (error) {
+        const ambiguousPermTimeout =
+          failureState.failedField === "permissionMode" &&
+          error instanceof AcpRpcError &&
+          error.timedOut === true;
+        if (ambiguousPermTimeout) {
+          delete appliedLive.model;
+          delete appliedLive.effort;
+          delete appliedLive.permissionMode;
+          await this.managed
+            .releaseIdleRuntime(
+              nativeId,
+              "closing runtime after timed-out permission update",
+              { silent: true },
+            )
+            .catch(() => undefined);
+        }
         const toConsume: SessionConfig = { ...appliedLive };
         if (
           failureState.failedField &&

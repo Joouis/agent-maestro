@@ -98,9 +98,12 @@ export interface ClaudeInitializeResult {
 }
 
 export class ClaudeStreamError extends Error {
-  constructor(message: string) {
+  readonly code?: "timeout" | "closed" | "rpc_error";
+
+  constructor(message: string, code?: "timeout" | "closed" | "rpc_error") {
     super(message);
     this.name = "ClaudeStreamError";
+    this.code = code;
   }
 }
 
@@ -678,6 +681,7 @@ export class ClaudeStreamClient {
         reject(
           new ClaudeStreamError(
             `Claude control request "${String(request.subtype ?? "unknown")}" timed out after ${timeoutMs}ms`,
+            "timeout",
           ),
         );
       }, timeoutMs);
@@ -824,7 +828,7 @@ export class ClaudeStreamClient {
             typeof resp.error === "string"
               ? resp.error
               : "Claude control request failed";
-          entry.reject(new ClaudeStreamError(errMsg));
+          entry.reject(new ClaudeStreamError(errMsg, "rpc_error"));
         } else {
           entry.resolve(asRecord(resp?.response) ?? {});
         }

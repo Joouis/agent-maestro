@@ -3526,4 +3526,171 @@ suite("ClaudeDriver Interactive Control Test Suite", () => {
       driver.dispose();
     }
   });
+
+  test("PR review regressions: rechecks external owner after deferred flush and closes idle child on timed-out permission upgrade", async () => {
+    // 1. External terminal starts `claude --resume <id>` WHILE deferred `set_model`
+    //    RPC is in flight during `sendMessage`: post-flush scan must retire the
+    //    idle child and reject with `session_busy` without dispatching a prompt.
+    const extSessId = "abababab-abab-4bab-8bab-ababababab01";
+    await writeClaudeSession(tmpDir, extSessId, { cwd: workspaceDir });
+    const alivePids = new Set<number>();
+    let releaseSetModel: (() => void) | undefined;
+    const extTransports: ScriptedClaudeTransport[] = [];
+    const extDriver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: (pid) => alivePids.has(pid),
+      managedIdleTimeoutMs: 60_000,
+      createStreamClient: (opts) => {
+        const tr = new ScriptedClaudeTransport({
+          pid: 7400,
+          initializePid: 7401,
+          onControlSend: (req, reqId, transport) => {
+            if (req.subtype === "set_model") {
+              releaseSetModel = () => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { model: req.model },
+                  },
+                });
+              };
+              return true;
+            }
+            return false;
+          },
+        });
+        extTransports.push(tr);
+        return new ClaudeStreamClient({ ...opts, transport: tr });
+      },
+    });
+    try {
+      await extDriver.sendMessage(extSessId, { text: "Turn 1" });
+      await extDriver.updateSessionConfig(extSessId, {
+        model: "claude-opus-4-6",
+      });
+      extTransports[0].emitResult({ subtype: "success" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const turn2 = extDriver.sendMessage(extSessId, {
+        text: "Turn 2 races external terminal",
+      });
+      for (let i = 0; i < 40 && !releaseSetModel; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(releaseSetModel, "expected deferred set_model to be in flight");
+
+      // External terminal opens the session while `set_model` is in flight.
+      alivePids.add(9888);
+      await writePidFile(tmpDir, 9888, {
+        pid: 9888,
+        sessionId: extSessId,
+        cwd: workspaceDir,
+        status: "busy",
+        startedAt: Date.now() + 1_000,
+      });
+      releaseSetModel();
+
+      await assert.rejects(
+        turn2,
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "session_busy",
+      );
+      assert.strictEqual(
+        extTransports[0].closed,
+        true,
+        "post-flush external owner collision must close idle managed child",
+      );
+      const userMsgs = extTransports[0].sent.filter((m) => m.type === "user");
+      assert.strictEqual(
+        userMsgs.length,
+        1,
+        "Turn 2 prompt must NOT be written after post-flush external owner detection",
+      );
+    } finally {
+      extDriver.dispose();
+    }
+
+    // 2. Ambiguous `set_permission_mode` timeout during deferred flush closes
+    //    the potentially diverged idle child so a subsequent Send spawns a fresh
+    //    child with the explicit safe baseline rather than reusing it.
+    const timeoutSessId = "abababab-abab-4bab-8bab-ababababab02";
+    await writeClaudeSession(tmpDir, timeoutSessId, { cwd: workspaceDir });
+    const timeoutTransports: ScriptedClaudeTransport[] = [];
+    const timeoutDriver = new ClaudeDriver({
+      getClaudeHome: () => tmpDir,
+      checkCliAvailable: async () => true,
+      isPidAlive: () => false,
+      managedIdleTimeoutMs: 60_000,
+      createStreamClient: (opts) => {
+        const idx = timeoutTransports.length;
+        const tr = new ScriptedClaudeTransport({
+          pid: 7500 + idx,
+          initializePid: 7500 + idx,
+          onControlSend: (req, reqId, transport) => {
+            if (req.subtype === "set_permission_mode") {
+              if (idx === 0 && req.mode === "acceptEdits") {
+                // Swallow response so `sendControlRequest` hits its timeout.
+                return true;
+              }
+              queueMicrotask(() => {
+                transport.emit({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: reqId,
+                    response: { mode: req.mode },
+                  },
+                });
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        timeoutTransports.push(tr);
+        return new ClaudeStreamClient({
+          ...opts,
+          requestTimeoutMs: 40,
+          transport: tr,
+        });
+      },
+    });
+    try {
+      await timeoutDriver.sendMessage(timeoutSessId, { text: "Turn 1" });
+      await timeoutDriver.updateSessionConfig(timeoutSessId, {
+        permissionMode: "acceptEdits",
+      });
+      timeoutTransports[0].emitResult({ subtype: "success" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      await assert.rejects(
+        timeoutDriver.sendMessage(timeoutSessId, {
+          text: "Turn 2 hits ambiguous permission timeout",
+        }),
+        (err: unknown) =>
+          err instanceof AgentControlError && err.code === "unsupported",
+      );
+      assert.strictEqual(
+        timeoutTransports[0].closed,
+        true,
+        "ambiguous set_permission_mode timeout must close the idle child",
+      );
+
+      // Retry spawns a fresh child initialized with the safe baseline instead
+      // of reusing the timed-out child.
+      await timeoutDriver.sendMessage(timeoutSessId, {
+        text: "Turn 2 retry on fresh child",
+      });
+      assert.strictEqual(
+        timeoutTransports.length,
+        2,
+        "retry after timed-out permission upgrade must spawn a fresh child",
+      );
+    } finally {
+      timeoutDriver.dispose();
+    }
+  });
 });
