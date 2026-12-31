@@ -852,6 +852,122 @@ suite("OpenAI Responses Server Web Search Test Suite", () => {
       );
     }
   });
+
+  test("preserves chatCompletions plaintext reasoning_text between search and synthesis rounds", async () => {
+    const runtime = getThinkingRuntime()!;
+    for (const stream of [false, true]) {
+      const requests: Array<{
+        messages: readonly vscode.LanguageModelChatMessage[];
+        options: vscode.LanguageModelChatRequestOptions;
+      }> = [];
+      const app = createTestApp({
+        requests,
+        rounds: [
+          {
+            chunks: [
+              new runtime.Thinking("Plan search ", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new runtime.Thinking("query carefully.", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new runtime.Thinking("", "gem_search_sig", {
+                encrypted_content: "opaque-gem-search",
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new vscode.LanguageModelToolCallPart(
+                "search",
+                "agent_maestro_web_search",
+                { query: "latest result" },
+              ),
+              usagePart(),
+            ],
+          },
+          {
+            chunks: [
+              new runtime.Thinking("Synthesize ", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new runtime.Thinking("search answer.", undefined, {
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              new vscode.LanguageModelTextPart("ready"),
+              new runtime.Thinking("", "gem_synthesis_sig", {
+                encrypted_content: "opaque-gem-synthesis",
+                vscode_thinking_origin_api: "chatCompletions",
+              }),
+              usagePart(),
+            ],
+          },
+        ],
+        provider: createProvider(async () => []),
+      });
+      const response = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          input: "Search",
+          tools: [webSearchTool()],
+          stream,
+        }),
+      });
+      assert.strictEqual(response.status, 200);
+      const body = await response.text();
+      const output = stream
+        ? parseSseData(body).find(
+            (event) => event.type === "response.completed",
+          )!.response.output
+        : JSON.parse(body).output;
+
+      // Verify internal continuation to synthesis round preserved first-round plaintext reasoning_text.
+      assert.strictEqual(requests.length, 2);
+      const continuedThinking = requests[1].messages
+        .flatMap(({ content }) => content)
+        .find(
+          (part) => part instanceof runtime.Thinking,
+        ) as unknown as ThinkingPart;
+      assert.ok(continuedThinking);
+      assert.strictEqual(continuedThinking.id, "gem_search_sig");
+      assert.strictEqual(
+        continuedThinking.value,
+        "Plan search query carefully.",
+      );
+      assert.strictEqual(
+        continuedThinking.metadata?.encrypted_content,
+        "opaque-gem-search",
+      );
+      assert.strictEqual(
+        continuedThinking.metadata?.vscode_thinking_origin_api,
+        "chatCompletions",
+      );
+
+      // Verify final output preserves synthesis round's reasoning_text in reasoning.content and SSE events.
+      assert.deepStrictEqual(
+        output.map(({ type }: { type: string }) => type),
+        ["web_search_call", "message", "reasoning"],
+      );
+      assert.deepStrictEqual(output[2].content, [
+        { type: "reasoning_text", text: "Synthesize search answer." },
+      ]);
+      if (stream) {
+        const events = parseSseData(body);
+        assert.strictEqual(
+          events
+            .filter((event) => event.type === "response.reasoning_text.delta")
+            .map((event) => event.delta)
+            .join(""),
+          "Synthesize search answer.",
+        );
+        assert.deepStrictEqual(
+          events
+            .filter((event) => event.type === "response.output_item.done")
+            .map((event) => event.item),
+          output,
+        );
+      }
+    }
+  });
   suite("classification and validation", () => {
     test("exposes the private tool with decision guidance and query description", () => {
       const prepared = prepareSearch();

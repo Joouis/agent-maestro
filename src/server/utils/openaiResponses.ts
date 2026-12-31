@@ -1457,20 +1457,42 @@ export const convertResponsesInputToVSCode = (
           hasEncryptedThinking(part.part) &&
           part.part.metadata.vscode_thinking_origin_api === "chatCompletions",
       );
-    const previous = mergedHistory.at(-1);
     // Copilot's chatCompletions stream emits Gemini's thoughtSignature after
-    // visible assistant text, so outbound Responses output orders it as
-    // [message, reasoning, ...calls]. Reattach that trailing carrier to the
-    // preceding assistant message instead of splitting one model turn into an
-    // unsigned text turn plus a standalone/empty signature turn.
-    if (
-      isChatCompletionsReasoningOnly &&
-      previous?.role === "assistant" &&
-      !previous.boundary &&
-      !previous.parts.some((part) => part.kind === "reasoning")
-    ) {
-      previous.parts.unshift(...message.parts);
-      continue;
+    // visible assistant text (and sometimes after tool calls), so outbound
+    // Responses output orders it as [message, reasoning, ...calls] or
+    // [message, ...calls, reasoning]. Reattach that trailing carrier to its
+    // same-turn preceding assistant message — scanning past any intervening
+    // call-only items — so one model turn stays a single signed assistant
+    // message instead of an unsigned text turn plus a standalone signature.
+    if (isChatCompletionsReasoningOnly) {
+      let callRunStart = mergedHistory.length;
+      while (callRunStart > 0) {
+        const candidate = mergedHistory[callRunStart - 1];
+        if (
+          candidate.role === "assistant" &&
+          !candidate.boundary &&
+          candidate.parts.length > 0 &&
+          candidate.parts.every((part) => part.kind === "call")
+        ) {
+          callRunStart--;
+        } else {
+          break;
+        }
+      }
+      const preceding =
+        callRunStart > 0 ? mergedHistory[callRunStart - 1] : undefined;
+      const target =
+        preceding?.role === "assistant" &&
+        !preceding.boundary &&
+        !preceding.parts.some((part) => part.kind === "reasoning")
+          ? preceding
+          : callRunStart < mergedHistory.length
+            ? mergedHistory[callRunStart]
+            : undefined;
+      if (target) {
+        target.parts.unshift(...message.parts);
+        continue;
+      }
     }
     mergedHistory.push(message);
   }

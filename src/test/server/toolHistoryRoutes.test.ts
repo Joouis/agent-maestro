@@ -1203,6 +1203,125 @@ suite("Normalized history through official SDKs", () => {
     }
   });
 
+  test("Responses regroups post-tool-call Gemini chatCompletions reasoning with commentary on SDK replay", async () => {
+    const runtime = getThinkingRuntime()!;
+    for (const stream of [false, true]) {
+      const capturedMessages: vscode.LanguageModelChatMessage[][] = [];
+      let callCount = 0;
+      const model = {
+        ...modelMetadata,
+        id: "gemini-4-neon",
+        family: "gemini-4-neon",
+        sendRequest: async (messages: vscode.LanguageModelChatMessage[]) => {
+          capturedMessages.push(messages);
+          callCount++;
+          if (callCount === 1) {
+            return {
+              stream: (async function* () {
+                yield new runtime.Thinking("Inspect after call.", undefined, {
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+                yield new vscode.LanguageModelTextPart("Running lookup.");
+                yield new vscode.LanguageModelToolCallPart("call_1", "lookup", {
+                  q: "status",
+                });
+                yield new runtime.Thinking("", "gem-post-call-sig", {
+                  encrypted_content: "opaque-post-call-sig",
+                  vscode_thinking_origin_api: "chatCompletions",
+                });
+              })(),
+              text: (async function* () {})(),
+            };
+          }
+          return {
+            stream: (async function* () {
+              yield new vscode.LanguageModelTextPart("Done.");
+            })(),
+            text: (async function* () {})(),
+          };
+        },
+      } as unknown as vscode.LanguageModelChat;
+
+      const app = responsesApp(model);
+      const client = responsesClient(app);
+      const firstResponse = await client.responses.create({
+        model: model.id,
+        input: "Check status",
+        tools: [
+          {
+            type: "function",
+            name: "lookup",
+            description: "Lookup",
+            parameters: {
+              type: "object",
+              properties: { q: { type: "string" } },
+            },
+            strict: false,
+          },
+        ],
+        stream,
+      });
+      let firstOutput: OpenAI.Responses.ResponseOutputItem[] = [];
+      if ("output" in firstResponse) {
+        firstOutput = firstResponse.output;
+      } else {
+        for await (const event of firstResponse) {
+          if (event.type === "response.completed") {
+            firstOutput = event.response.output;
+          }
+        }
+      }
+      assert.deepStrictEqual(
+        firstOutput.map((item) => item.type),
+        ["message", "function_call", "reasoning"],
+      );
+
+      const secondResponse = await client.responses.create({
+        model: model.id,
+        input: [
+          { role: "user", content: "Check status" },
+          ...(firstOutput as OpenAI.Responses.ResponseInputItem[]),
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: "ok",
+          },
+        ],
+        stream,
+      });
+      if (!("output" in secondResponse)) {
+        for await (const _event of secondResponse) {
+          // Drain SSE stream
+        }
+      }
+
+      const secondAssistantMessages = capturedMessages[1].filter(
+        (msg) => msg.role === vscode.LanguageModelChatMessageRole.Assistant,
+      );
+      assert.strictEqual(secondAssistantMessages.length, 1);
+      assert.deepStrictEqual(
+        secondAssistantMessages[0].content.map((part) => {
+          if (part instanceof runtime.Thinking) {
+            const thinking = part as unknown as {
+              id?: string;
+              value?: string;
+            };
+            return `thinking:${thinking.id}:${thinking.value}`;
+          }
+          if (part instanceof vscode.LanguageModelTextPart) {
+            return `text:${part.value}`;
+          }
+          return `call:${(part as vscode.LanguageModelToolCallPart).callId}`;
+        }),
+        [
+          "thinking:gem-post-call-sig:Inspect after call.",
+          "text:Running lookup.",
+          "call:call_1",
+        ],
+      );
+    }
+  });
+
   test("Responses matches JSON and SSE whitespace handling across repeated thinking boundaries", async () => {
     const runtime = getThinkingRuntime()!;
     const scenarios: Array<{
@@ -1325,6 +1444,31 @@ suite("Normalized history through official SDKs", () => {
         assert.strictEqual(result.error.param, "input");
         assert.strictEqual(requests, 0);
       }
+      const badContentResponse = await app.request("/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: model.id,
+          stream,
+          input: [
+            {
+              type: "reasoning",
+              id: "gem-sig",
+              encrypted_content:
+                "am_reasoning_v2:chatCompletions:7:gem-sigopaque",
+              summary: [],
+              content: "not-an-array",
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(badContentResponse.status, 400);
+      const badContentResult = (await badContentResponse.json()) as {
+        error: { code: string; param: string };
+      };
+      assert.strictEqual(badContentResult.error.code, "invalid_reasoning");
+      assert.strictEqual(badContentResult.error.param, "input");
+      assert.strictEqual(requests, 0);
     }
   });
   test("Responses rejects metadata-discarding hosts before dispatch in JSON and SSE", async () => {
