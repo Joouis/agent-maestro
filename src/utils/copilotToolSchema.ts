@@ -363,24 +363,53 @@ function distributeUnionSiblingKeywords(
         (typeof b.$ref === "string" || typeof b.$dynamicRef === "string"),
     );
   // Gemini rejects `required` keys that are missing from a branch's sibling
-  // `properties`, so route those unions through Path A (`allOf: [{ required }, { anyOf/oneOf }]`).
+  // `properties` (including object-capable branches that omit `properties`),
+  // so route those unions through Path A (`allOf: [{ required }, { anyOf/oneOf }]`).
+  const parentTypes = getSchemaTypes(node);
+  const parentNullable = node.nullable === true;
+  const effectiveParentTypes =
+    parentTypes && parentNullable && !parentTypes.includes("null")
+      ? [...parentTypes, "null"]
+      : parentTypes;
   const hasBranchMissingParentRequired =
     singleUnionBranches !== undefined &&
     parentRequired !== undefined &&
     parentRequired.length > 0 &&
-    singleUnionBranches.some(
-      (b) =>
-        isPlainRecord(b) &&
-        isPlainRecord(b.properties) &&
-        parentRequired.some(
-          (key) => !Object.hasOwn(b.properties as object, key),
-        ),
-    );
+    singleUnionBranches.some((b) => {
+      if (b === true) {
+        return (
+          effectiveParentTypes === undefined ||
+          effectiveParentTypes.includes("object")
+        );
+      }
+      if (!isPlainRecord(b)) {
+        return false;
+      }
+      const bTypes = getSchemaTypes(b);
+      const effectiveBTypes =
+        bTypes && b.nullable === true && !bTypes.includes("null")
+          ? [...bTypes, "null"]
+          : bTypes;
+      const resultingTypes =
+        effectiveParentTypes && effectiveBTypes
+          ? intersectSchemaTypes(effectiveParentTypes, effectiveBTypes)
+          : (effectiveBTypes ?? effectiveParentTypes);
+      const canBeObject =
+        resultingTypes === undefined || resultingTypes.includes("object");
+      if (!canBeObject) {
+        return false;
+      }
+      if (!isPlainRecord(b.properties)) {
+        return true;
+      }
+      return parentRequired.some(
+        (key) => !Object.hasOwn(b.properties as object, key),
+      );
+    });
   // Gemini requires `items` alongside `type: "array"`, so when an array parent
   // declares `items` alongside a union, keep `type` and `items` on the parent
   // via Path A rather than pushing bare `type: "array"` into branches without
   // `items` (which also avoids stripping valid array-level `enum` branches).
-  const parentTypes = getSchemaTypes(node);
   const hasArrayItemsParent =
     Object.hasOwn(node, "items") && Boolean(parentTypes?.includes("array"));
 
@@ -463,12 +492,7 @@ function distributeUnionSiblingKeywords(
     return null;
   }
   const rawBranches = node[unionKey] as unknown[];
-  const parentNullable = node.nullable === true;
   const absorbedParentNullable = Boolean(parentTypes && parentNullable);
-  const effectiveParentTypes =
-    parentTypes && parentNullable && !parentTypes.includes("null")
-      ? [...parentTypes, "null"]
-      : parentTypes;
   const requiredKeys = parentRequired ?? [];
 
   let hasUnsatisfiableBranch = false;

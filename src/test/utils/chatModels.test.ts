@@ -1025,6 +1025,14 @@ suite("Chat Models QuickPick Test Suite", () => {
             { type: "object", properties: { id: { type: "string" } } },
           ],
         },
+        objectBranchWithoutProps: {
+          type: "object",
+          required: ["id"],
+          anyOf: [
+            { type: "object" },
+            { type: "object", properties: { id: { type: "string" } } },
+          ],
+        },
         untypedNullableParent: {
           nullable: true,
           required: ["id"],
@@ -1056,6 +1064,18 @@ suite("Chat Models QuickPick Test Suite", () => {
             {
               anyOf: [
                 { type: "object", properties: { a: { type: "string" } } },
+                { type: "object", properties: { id: { type: "string" } } },
+              ],
+            },
+          ],
+        },
+        objectBranchWithoutProps: {
+          type: "object",
+          allOf: [
+            { required: ["id"] },
+            {
+              anyOf: [
+                { type: "object" },
                 { type: "object", properties: { id: { type: "string" } } },
               ],
             },
